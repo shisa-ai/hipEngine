@@ -10,6 +10,7 @@ from hipengine.generation.deadline import (
 from hipengine.generation.registry import FinishDetails
 from hipengine.generation import qwen35_gguf_dms
 from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+from tests.support.gguf_prompts import no_prompts
 
 
 @pytest.mark.parametrize('native', ['greedy', 'sampled'])
@@ -178,7 +179,7 @@ def test_legacy_dms_route_checks_a_deadline_that_expires_during_prefill(monkeypa
 
     session.prefill = prefill
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache_mode = 'off'
+    runner._prompts = no_prompts('off')
     runner._acquire_lease = lambda: SimpleNamespace(session=session)
     runner._begin_mtp2_prompt_streaming = lambda rows: (None,)
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None

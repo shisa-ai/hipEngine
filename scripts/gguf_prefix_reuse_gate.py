@@ -307,18 +307,20 @@ def _lifecycle_exact(
     source_session_reset: bool,
     snapshot_evicted: bool,
 ) -> bool:
+    # The stored prompt holds the shared pages too, from the prefill of the source on.
     if source_lifecycle == "active":
         return bool(
-            source_refcount_before_release == 2
-            and source_refcount_after_release == 1
-            and shared_refcount_after_admission == 2
-            and shared_refcount_after_continuation_release == 0
+            source_refcount_before_release == 3
+            and source_refcount_after_release == 2
+            and shared_refcount_after_admission == 3
+            and shared_refcount_after_continuation_release == 1
             and final_refcounted_pages == workspace_lease_pages
             and final_pinned_pages == workspace_lease_pages
+            and snapshot_evicted
         )
     if source_lifecycle == "completed":
         return bool(
-            source_refcount_before_release == 1
+            source_refcount_before_release == 2
             and source_refcount_after_release == 1
             and shared_refcount_after_admission == 2
             and shared_refcount_after_continuation_release == 1
@@ -335,21 +337,15 @@ def _production_metadata_exact(
     *,
     boundary: int,
     reused_tokens: int,
-    source_request_id: int | None,
-    source_id: int,
     clone_bytes: int,
     snapshot_hit: bool,
 ) -> bool:
-    if source_lifecycle == "active":
-        source_exact = source_request_id == int(source_id) and not snapshot_hit
-    elif source_lifecycle == "completed":
-        source_exact = source_request_id is None and snapshot_hit
-    else:
+    if source_lifecycle not in ("active", "completed"):
         raise ValueError(f"unsupported source_lifecycle {source_lifecycle!r}")
     return bool(
         int(reused_tokens) == int(boundary)
         and int(clone_bytes) > 0
-        and source_exact
+        and snapshot_hit
     )
 
 
@@ -514,10 +510,10 @@ def _prefill_reference_suffix(
                 int(token), return_logits=return_logits and index == len(suffix) - 1,
             )
         return result
-    segments = _gguf_prefix_suffix_segments(session.position, full_prompt_length, suffix)
+    boundary = (int(full_prompt_length) // 256) * 256
+    segments = _gguf_prefix_suffix_segments(session.position, boundary, suffix)
     eligible = getattr(session, "prefix_state_snapshot_in_kernel_eligible", None)
     if callable(eligible):
-        boundary = (int(full_prompt_length) // 256) * 256
         if eligible(
             boundary=boundary,
             chunk_start=int(session.position),
@@ -700,10 +696,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("GGUF prefix source has no device KV blocks")
         if source_lifecycle == "completed":
             source_refcount_before_release = int(pool.refcount(source_block_ids[0]))
-            runner._release_row_resources(
-                source_row,
-                retain_prefix_snapshots=True,
-            )
+            runner._release_row_resources(source_row)
             runner._rows.pop(source_id)
             source_released = True
             source_refcount_after_release = int(pool.refcount(source_block_ids[0]))
@@ -1032,8 +1025,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             pool.refcount(shared_blocks[0])
         )
         pool_after_continuation_release = pool.stats.to_json_dict()
-        if source_lifecycle == "completed":
-            snapshot_evicted = bool(runner._evict_prefix_snapshot(prefix))
+        snapshot_evicted = runner.evict_prefix_cache_for_pressure(1) == 1
+        runner._prompts.clear()
         oracle_session.reset()
         detached = oracle_session.unbind_device_kv_allocation()
         if detached is not oracle_allocation:
@@ -1090,8 +1083,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             source_lifecycle,
             boundary=boundary,
             reused_tokens=int(continuation_row.prefix_reused_tokens),
-            source_request_id=continuation_row.prefix_source_request_id,
-            source_id=source_id,
             clone_bytes=int(continuation_row.prefix_state_clone_bytes),
             snapshot_hit=bool(continuation_row.prefix_snapshot_hit),
         )

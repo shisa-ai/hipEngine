@@ -7,6 +7,7 @@ from hipengine import DMSConfig, LLM
 from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 from hipengine.generation.qwen35_gguf_mtp2 import _target_verify_mode_for_context
 from hipengine.server.config import ServerConfig
+from tests.support.gguf_prompts import no_prompts
 
 
 def test_llm_accepts_dms_and_defaults_to_single_resident_request():
@@ -107,7 +108,7 @@ def test_dms_ar_prefill_does_not_pass_a_hidden_sink_request_id():
     session = SimpleNamespace(prefill=lambda tokens, **kwargs: calls.append(kwargs) or SimpleNamespace(token_id=42))
     session._check_prefill_control = lambda: session.prefill_control()
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache_mode = "off"
+    runner._prompts = no_prompts()
     runner._acquire_lease = lambda: SimpleNamespace(session=session)
     runner._begin_mtp2_prompt_streaming = lambda rows: (None,)
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None
@@ -128,7 +129,7 @@ def test_dms_reconfigure_for_recreated_session_preserves_owned_snapshot():
 
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
     runner._rows = {}
-    runner._clear_prefix_snapshots = lambda: None
+    runner._prompts = no_prompts()
     runner.generator = SimpleNamespace(dms_metadata_path="sidecar.json")
     runner.capacity = 1
     config = SimpleNamespace(prefix_cache="radix")
@@ -151,7 +152,7 @@ def test_dms_ar_cache_hit_restores_state_instead_of_calling_prefill(monkeypatch)
     monkeypatch.setattr(dms_prefix, "restore_prompt",
                         lambda s, p: restored.append((s, p)) or SimpleNamespace(token_id=42))
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache_mode = "radix"
+    runner._prompts = no_prompts("radix")
     runner._dms_prefix_cache = SimpleNamespace(lookup=lambda *a: snapshot)
     runner._acquire_lease = lambda: SimpleNamespace(session=session)
     runner._begin_mtp2_prompt_streaming = lambda rows: (None,)
@@ -171,7 +172,7 @@ def test_dms_explicit_mtp_cannot_silently_prefill_without_provider():
     from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache_mode = "off"
+    runner._prompts = no_prompts()
     runner._acquire_lease = lambda: SimpleNamespace(session=SimpleNamespace())
     runner._begin_mtp2_prompt_streaming = lambda rows: (None,)
     row = SimpleNamespace(lease=None, request=SimpleNamespace(max_tokens=10, deadline_at=None),

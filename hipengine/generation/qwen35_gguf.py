@@ -34,7 +34,7 @@ from hipengine.generation.speculative_failure import (
     has_device_fault,
 )
 from hipengine.core.dtype import DType
-from hipengine.core.failure import raise_all
+from hipengine.core.failure import is_out_of_memory
 from hipengine.core.hip import HipError
 from hipengine.core.memory import free, malloc, memory_stats
 from hipengine.dispatch import (
@@ -81,6 +81,14 @@ from hipengine.generation.engine_loop import (
     ExecutionFailure,
     GenerationAdmissionRejected,
 )
+from hipengine.generation.qwen35_gguf_prompts import (
+    PAGE_TOKENS,
+    PlacementRefused,
+    PromptPages,
+    PromptSlot,
+    names,
+    snapshots,
+)
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -124,10 +132,11 @@ from hipengine.models.kv_capabilities import (
     resolve_kv_capability,
 )
 from hipengine.kvcache.pool import DeviceKVContiguityError
-from hipengine.kvcache.prefix_store import eviction_order, host_available_bytes, stored_prefix_budget
+from hipengine.kvcache.prefix_store import host_available_bytes, stored_prefix_budget
+from hipengine.kvcache.prompt_parts import StoredState
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.kvcache import (
     FixedPagedKVPolicy,
-    RadixCache,
     resolve_kv_policy,
     resolve_prefix_cache_mode,
 )
@@ -526,10 +535,9 @@ def _gguf_prefix_gapped_suffix_max_tokens() -> int:
     )
 
 
-def _gguf_prefix_gapped_fast_route_available(lease: Any, context_tokens: int) -> bool:
-    """Whether a gapped hit on this lease gathers onto the fast slot-local route."""
+def _gguf_prefix_gapped_fast_route_available(session: Any, context_tokens: int) -> bool:
+    """Whether a gapped hit in this session gathers onto the fast slot-local route."""
 
-    session = getattr(lease, "session", None)
     runner = getattr(session, "runner", None)
     if runner is None:
         return False
@@ -610,18 +618,15 @@ def _gguf_whole_prompt_segments(
 
 def _gguf_prefix_suffix_segments(
     session_position: int,
-    prompt_length: int,
+    boundary: int,
     chunk: tuple[int, ...],
 ) -> tuple[tuple[int, ...], ...]:
-    """Split one reused-suffix chunk at the deepest prompt-aligned boundary.
+    """Split one reused-suffix chunk at ``boundary``, where its state is stored.
 
-    A boundary snapshot is only capturable while the session sits exactly on
-    it, so a batched suffix prefill that would cross the deepest 256-aligned
-    prompt boundary in one call runs as two batched segments with the capture
-    in between.
+    That state can only be copied while the session is exactly there, so a batched
+    suffix prefill that would cross it in one call runs as two batched segments.
     """
 
-    boundary = (int(prompt_length) // 256) * 256
     start = int(session_position)
     end = start + len(chunk)
     if start < boundary < end:
@@ -632,6 +637,8 @@ def _gguf_prefix_suffix_segments(
         if cut >= 1 and len(chunk) - cut >= 2:
             return (chunk[:cut], chunk[cut:])
     return (chunk,)
+
+
 # The standard non-resident path implements widths 1..8. Resident owners use
 # their backend's declared set; process environment cannot replace it.
 _GGUF_AR_PHYSICAL_BUCKET_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
@@ -7159,29 +7166,6 @@ class _GGUFResidentSessionLease:
 
 
 @dataclass(slots=True)
-class _GGUFPrefixSnapshotEntry:
-    tokens: tuple[int, ...]
-    block_ids: tuple[int, ...]
-    snapshot: Any
-    owner_request_id: int | None
-    retained: bool = False
-    # True for the deepest 256-aligned boundary at or before the request's own
-    # prompt end. Every following turn reaches it -- a resend matches it and a
-    # cumulative turn passes through it first -- so it outranks a decode-time
-    # boundary, which only a client resending this request's generated text
-    # verbatim can reach.
-    prompt_boundary: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class _GGUFPrefixReuseSource:
-    matched_tokens: tuple[int, ...]
-    block_ids: tuple[int, ...]
-    source_row: _GGUFResidentLoopRow | None = None
-    snapshot: Any | None = None
-
-
-@dataclass(slots=True)
 class _GGUFResidentLoopRow:
     request_id: int
     batch_id: int
@@ -7223,6 +7207,7 @@ class _GGUFResidentLoopRow:
     prefix_admission_fallback: bool = False
     prefix_fallback_reason: str | None = None
     cohort_prefix_target: int = 0
+    prompt_run: Any | None = None  # What the store of prompts knows about this one.
     mtp2_candidate_budget: int = 0
     mtp2_requested_budget: int = 0
     mtp2_prompt_streaming: bool = False
@@ -7369,6 +7354,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     # Device memory that sizing left out of the KV pool for the state of prompt
     # prefixes: that of captures, and that of retained prompts.
     _prefix_state_reserved_bytes = (0, 0)
+    # The state that kernels write during the prefill call that is running now.
+    _prefix_copy_under_way: Any = None
 
     def __init__(
         self,
@@ -7409,14 +7396,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._kv_pool: Any | None = None
         self._kv_pool_generation = 0
         self._engine_loop_config: Any | None = None
-        self._prefix_cache_mode = "off"
-        self._prefix_cache: RadixCache | None = None
-        self._prefix_state_snapshots: dict[tuple[int, ...], _GGUFPrefixSnapshotEntry] = {}
-        self._prefix_snapshot_limit = max(1, int(capacity))
-        # Retained snapshots are the durable, cross-request working set; transient
-        # ones are the current request's captures. They are trimmed separately so
-        # a request's own capture can never evict the boundary that served it.
-        self._prefix_retained_limit = _gguf_prefix_retained_snapshot_limit()
         self._prefix_retained_state_bytes_limit = (
             _gguf_prefix_retained_state_bytes_limit(
                 dms=getattr(generator, "dms_metadata_path", None) is not None,
@@ -7424,12 +7403,15 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         )
         self._prefix_host_bytes_limit = self._prefix_retained_state_bytes_limit
         self._prefix_arena_pools: dict[int, Any] = {}
-        self._prefix_retained_evictions_by_reason: dict[str, int] = {}
-        self._prefix_snapshot_promotions = 0
-        self._prefix_snapshot_hits = 0
-        self._prefix_snapshot_evictions = 0
-        self._prefix_snapshot_captures = 0
-        self._prefix_snapshot_capture_bytes = 0
+        self._prefix_pressure_evictions = 0
+        self._prompt_pages: PromptPages | None = None
+        self._prompts = PromptReuse(
+            0, limit=sys.maxsize,
+            available=lambda: self._prefix_retained_state_bytes_limit - self._prompts.nbytes,
+        )
+        self._prompts.mode = "off"
+        self._prompts.most = _gguf_prefix_retained_snapshot_limit()
+        self._prompts.settle = self._settle_stored_state
         self._cohort_prefix_sources = 0
         self._cohort_prefix_reuses = 0
         self._cohort_prefix_reused_tokens = 0
@@ -7441,6 +7423,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._prefix_fallback_reasons: dict[str, int] = {}
         self._prefix_reused_tokens = 0
         self._prefix_state_clone_bytes = 0
+        self._prefix_snapshot_hits = 0
         self._prefix_phase_ms: dict[str, float] = {}
         self._prefix_phase_calls: dict[str, int] = {}
         self._kv_hip_used_peak_sampled_bytes = 0
@@ -7938,18 +7921,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         if self._rows:
             raise RuntimeError("cannot configure GGUF device KV pool while requests are active")
-        self._clear_prefix_snapshots()
+        self._prompts.clear()
         if config != getattr(self, "_engine_loop_config", None):
             self._dms_prefix_cache = None
         self._engine_loop_config = config
-        self._prefix_cache_mode = resolve_prefix_cache_mode(
-            getattr(config, "prefix_cache", "off")
-        )
-        self._prefix_cache = (
-            RadixCache(block_size=256)
-            if self._prefix_cache_mode == "radix"
-            else None
-        )
+        self._prompts.configure(config)
         if getattr(self.generator, "dms_metadata_path", None) is not None:
             if self.capacity != 1:
                 raise NotImplementedError("DMS requires singleton ownership")
@@ -8108,6 +8084,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 chunk_pages=chunk_pages,
                 idle_grace_seconds=float(config.kv_pool_idle_grace_seconds),
             )
+        self._prompt_pages = PromptPages(self._kv_pool)
         self._sample_kv_hip_memory()
 
     def acquire_c1_shadow_resources(
@@ -8298,7 +8275,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         limit = max(0, int(max_items))
         if limit <= 0 or not pending_rows:
             return ()
-        if self._kv_pool is None or getattr(self, "_prefix_cache", None) is None:
+        if self._kv_pool is None or self._prefix_cache_mode == "off":
             return tuple(int(request.request_id) for request in pending_rows[:limit])
         selected: list[int] = []
         held: set[int] = set()
@@ -8429,8 +8406,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _active_cohort_prefix_source(
         self,
         row: _GGUFResidentLoopRow,
-    ) -> _GGUFPrefixReuseSource | None:
-        if getattr(self, "_prefix_cache", None) is None:
+    ) -> tuple[_GGUFResidentLoopRow, int] | None:
+        """The running request that stopped where the prompts of its cohort part, and that position."""
+
+        if self._prefix_cache_mode == "off":
             return None
         prompt = row.prompt_ids
         if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
@@ -8452,21 +8431,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 continue
             if self._processed_tokens(source) != tuple(source.prompt_ids[:target]):
                 continue
-            if target % 256 == 0:
-                prefix_pages = target // 256
-                block_ids = tuple(
-                    int(block_id)
-                    for block_id in source.kv_allocation.block_ids[:prefix_pages]
-                )
-                if len(block_ids) != prefix_pages:
-                    continue
-            else:
-                block_ids = ()
-            return _GGUFPrefixReuseSource(
-                matched_tokens=tuple(source.prompt_ids[:target]),
-                block_ids=block_ids,
-                source_row=source,
-            )
+            return source, target
         return None
 
     def reserve_admission(self, request: RequestState) -> None:
@@ -8510,214 +8475,55 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise ValueError(
                 f"GGUF request requires {positions} KV positions but resident capacity is {capacity}"
             )
-        pages = (positions + 255) // 256
-        start = time.perf_counter()
-        prefix_source = self._prefix_source_for(row)
-        self._prefix_phase_add("admission_lookup", start)
-        if prefix_source is not None and len(prefix_source.matched_tokens) % 256 != 0:
-            matched_tokens = prefix_source.matched_tokens
-            source_row = prefix_source.source_row
-            if source_row is None or source_row.lease is None:
-                prefix_source = None
+        session = lease.session
+        slot = PromptSlot(self, row, session, self._prompt_pages)
+        cohort = self._active_cohort_prefix_source(row)
+        try:
+            if cohort is not None and cohort[1] % PAGE_TOKENS:
+                # Too short to share pages. The running request's state is copied with its rows.
+                self._allocate_own_pages(row, session)
+                start = time.perf_counter()
+                slot.copied_bytes = int(session.clone_current_state_from(cohort[0].lease.session, position=cohort[1]))
+                self._prefix_phase_add("admission_restore_state", start)
+                run = self._prompts.begin(slot, row.prompt_ids, held=cohort[1])
             else:
                 start = time.perf_counter()
-                try:
-                    allocation = pool.allocate(
-                        row.request_id,
-                        pages,
-                        now_seconds=time.monotonic(),
-                        require_contiguous=False,
-                    )
-                except MemoryError as exc:
-                    stats = pool.stats
-                    raise GenerationAdmissionRejected(
-                        str(exc),
-                        resource="device_kv_pool",
-                        request_id=int(row.request_id),
-                        requested_units=pages,
-                        current_units=int(stats.current_pages),
-                        capacity_units=(
-                            int(pool.high_water_pages)
-                            if pool.high_water_pages is not None
-                            else None
-                        ),
-                    ) from exc
-                try:
-                    lease.session.bind_device_kv_allocation(pool, allocation)
-                except Exception:
-                    pool.release(row.request_id, now_seconds=time.monotonic())
-                    raise
-                self._prefix_phase_add("admission_pool", start)
-                try:
-                    restore_start = time.perf_counter()
-                    cloned_bytes = int(
-                        lease.session.clone_current_state_from(
-                            source_row.lease.session,
-                            position=len(matched_tokens),
-                        )
-                    )
-                    self._prefix_phase_add("admission_restore_state", restore_start)
-                except Exception:
-                    if getattr(lease.session, "device_kv_allocation", None) is not None or getattr(
-                        lease.session, "allocation", None
-                    ) is not None:
-                        lease.session.unbind_device_kv_allocation()
-                    pool.release(row.request_id, now_seconds=time.monotonic())
-                    raise
-                if not self._available or self._available[-1] is not lease:
-                    lease.session.invalidate_device_kv_graphs()
-                    lease.session.unbind_device_kv_allocation()
-                    pool.release(row.request_id, now_seconds=time.monotonic())
-                    raise RuntimeError("GGUF available-session order changed during cohort admission")
-                self._available.pop()
-                row.lease = lease
-                row.kv_allocation = allocation
-                row.prefix_matched_tokens = len(matched_tokens)
-                row.prefix_reused_tokens = len(matched_tokens)
-                row.prefix_source_request_id = int(source_row.request_id)
-                row.prefix_source_kind = "active_current"
-                row.prefix_state_clone_bytes = cloned_bytes
-                row.prefix_snapshot_hit = False
-                row.prefix_fallback_reason = None
-                self._prefix_usable_hits += 1
-                self._prefix_reused_tokens += len(matched_tokens)
-                self._prefix_state_clone_bytes += cloned_bytes
-                self._cohort_prefix_reuses += 1
-                self._cohort_prefix_reused_tokens += len(matched_tokens)
-                refresh_start = time.perf_counter()
-                self._refresh_prefix_cache(row)
-                self._prefix_phase_add("admission_refresh", refresh_start)
-                self._sample_kv_hip_memory()
-                return
-        if prefix_source is not None:
-            matched_tokens = prefix_source.matched_tokens
-            prefix_pages = len(matched_tokens) // 256
-            # Placement decides which prefill route the hit gets, and the two
-            # are not close. A gapped block table has no contiguous base row, so
-            # `prefill_batch_native` drops to the packed paged route and imports
-            # the session's history into the packed planes; a contiguous run
-            # keeps the slot-local AOTriton route. Measured on Qwen3.5-0.8B, the
-            # paged route does the same attention work about 2.5x slower, which
-            # is what pushes a hit's break-even down to a suffix of roughly 12%
-            # of the prompt.
-            #
-            # So ask for contiguity first and accept a gapped placement rather
-            # than refusing: a slower hit still beats re-prefilling the whole
-            # prompt. Requiring contiguity outright (the earlier policy) turned
-            # fragmented placements into full-prefill misses, and never asking
-            # (the policy this replaces) put every hit on the slow route.
-            start = time.perf_counter()
-            allocation = None
-            try:
-                allocation = pool.admit_with_shared_prefix(
-                    row.request_id,
-                    prefix_source.block_ids,
-                    suffix_pages=pages - prefix_pages,
-                    now_seconds=time.monotonic(),
-                    require_contiguous=True,
-                )
-                self._prefix_contiguous_admissions += 1
-            except (DeviceKVContiguityError, MemoryError):
-                suffix_tokens = len(row.prompt_ids) - len(matched_tokens)
-                if (
-                    suffix_tokens > _gguf_prefix_gapped_suffix_max_tokens()
-                    and not _gguf_prefix_gapped_fast_route_available(lease, positions)
-                ):
-                    # Only a gapped placement is available and the suffix is
-                    # long enough that the slow paged route costs more than
-                    # the full prefill it would replace. The fast gapped
-                    # gather route is unavailable for this lease, so declining
-                    # the hit is still the cheaper answer.
-                    self._note_prefix_admission_fallback(
-                        row, "gapped_suffix_exceeds_paged_budget"
-                    )
-                else:
-                    try:
-                        allocation = pool.admit_with_shared_prefix(
-                            row.request_id,
-                            prefix_source.block_ids,
-                            suffix_pages=pages - prefix_pages,
-                            now_seconds=time.monotonic(),
-                            require_contiguous=False,
-                        )
-                        self._prefix_gapped_admissions += 1
-                    except MemoryError:
-                        self._note_prefix_admission_fallback(
-                            row, "shared_admission_capacity"
-                        )
-            if allocation is not None:
-                self._prefix_phase_add("admission_pool", start)
-                try:
-                    lease.session.bind_device_kv_allocation(pool, allocation)
-                    restore_start = time.perf_counter()
-                    if prefix_source.source_row is not None:
-                        source_row = prefix_source.source_row
-                        assert source_row.lease is not None
-                        cloned_bytes = int(
-                            lease.session.clone_prefix_state_from(
-                                source_row.lease.session,
-                                position=len(matched_tokens),
-                            )
-                        )
-                    else:
-                        cloned_bytes = int(
-                            lease.session.clone_prefix_state_from_snapshot(
-                                prefix_source.snapshot,
-                            )
-                        )
-                    self._prefix_phase_add("admission_restore_state", restore_start)
-                except Exception:
-                    if getattr(lease.session, "device_kv_allocation", None) is not None or getattr(
-                        lease.session, "allocation", None
-                    ) is not None:
-                        lease.session.unbind_device_kv_allocation()
-                    pool.release(row.request_id, now_seconds=time.monotonic())
-                    raise
-                if not self._available or self._available[-1] is not lease:
-                    lease.session.invalidate_device_kv_graphs()
-                    lease.session.unbind_device_kv_allocation()
-                    pool.release(row.request_id, now_seconds=time.monotonic())
-                    raise RuntimeError("GGUF available-session order changed during shared admission")
-                self._available.pop()
-                row.lease = lease
-                row.kv_allocation = allocation
-                row.prefix_matched_tokens = len(matched_tokens)
-                row.prefix_reused_tokens = len(matched_tokens)
-                row.prefix_source_request_id = (
-                    None
-                    if prefix_source.source_row is None
-                    else int(prefix_source.source_row.request_id)
-                )
-                row.prefix_source_kind = (
-                    "completed_snapshot"
-                    if prefix_source.snapshot is not None
-                    else "active_current"
-                )
-                if row.prefix_source_kind == "active_current":
-                    self._cohort_prefix_reuses += 1
-                    self._cohort_prefix_reused_tokens += len(matched_tokens)
-                row.prefix_state_clone_bytes = cloned_bytes
-                row.prefix_snapshot_hit = prefix_source.snapshot is not None
-                row.prefix_fallback_reason = None
-                if row.prefix_snapshot_hit:
-                    self._prefix_snapshot_hits += 1
-                self._prefix_usable_hits += 1
-                self._prefix_reused_tokens += len(matched_tokens)
-                self._prefix_state_clone_bytes += cloned_bytes
-                refresh_start = time.perf_counter()
-                self._refresh_prefix_cache(row)
-                self._prefix_phase_add("admission_refresh", refresh_start)
-                self._sample_kv_hip_memory()
-                return
+                if self._prefix_cache_mode != "off" and len(row.prompt_ids) > PAGE_TOKENS:
+                    self._flush_all_packed_owners()
+                    for other in tuple(self._rows.values()):
+                        if other is not row:
+                            self._store_where_it_stands(other, row.prompt_ids)
+                run = self._prompts.begin(slot, row.prompt_ids)
+                self._prefix_phase_add("admission_lookup", start)
+                if not run.start:
+                    self._allocate_own_pages(row, session)
+            if not self._available or self._available[-1] is not lease:
+                raise RuntimeError("GGUF available-session order changed during admission")
+        except BaseException:
+            self.release_request_pages(row, session)
+            raise
+        self._available.pop()
+        row.lease, row.prompt_run = lease, run
+        self._note_prompt_reuse(row, slot, None if cohort is None or run.start != cohort[1] else cohort[0])
+        self._sample_kv_hip_memory()
 
+    @staticmethod
+    def _request_positions(row: _GGUFResidentLoopRow) -> int:
+        return len(row.prompt_ids) + max(0, int(row.request.max_tokens) - 1)
+
+    def _allocate_own_pages(self, row: _GGUFResidentLoopRow, session: Any) -> None:
+        """Pages for a prompt that is read from the start."""
+
+        pool, positions = self._kv_pool, self._request_positions(row)
+        pages = (positions + 255) // 256
         # A long prompt on scattered pages is gathered into one run at no measured
         # cost (BF16). Other storage prefers a run, and gives up stored prompts for it.
         needs_run = len(row.prompt_ids) >= PACKED_AR_PREFILL_CONTEXT_LIMIT and not (
-            getattr(lease.session, "kv_storage_dtype", None) == DType.BF16
-            and _gguf_prefix_gapped_fast_route_available(lease, positions)
+            getattr(session, "kv_storage_dtype", None) == DType.BF16
+            and _gguf_prefix_gapped_fast_route_available(session, positions)
         )
+        start = time.perf_counter()
         try:
-            start = time.perf_counter()
             try:
                 allocation = pool.allocate(
                     row.request_id, pages, now_seconds=time.monotonic(), require_contiguous=needs_run,
@@ -8739,21 +8545,110 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     else None
                 ),
             ) from exc
-        try:
-            lease.session.bind_device_kv_allocation(pool, allocation)
-        except Exception:
-            pool.release(row.request_id, now_seconds=time.monotonic())
-            raise
-        self._prefix_phase_add("admission_pool", start)
-        if not self._available or self._available[-1] is not lease:
-            lease.session.invalidate_device_kv_graphs()
-            lease.session.unbind_device_kv_allocation()
-            pool.release(row.request_id, now_seconds=time.monotonic())
-            raise RuntimeError("GGUF available-session order changed during atomic admission")
-        self._available.pop()
-        row.lease = lease
         row.kv_allocation = allocation
-        self._sample_kv_hip_memory()
+        session.bind_device_kv_allocation(pool, allocation)
+        self._prefix_phase_add("admission_pool", start)
+
+    def place_on_stored_pages(self, slot: PromptSlot, shared: Sequence[int]) -> None:
+        """Put a request behind stored pages, or refuse when that costs more than it saves.
+
+        Placement decides which prefill route the hit gets, and the two are not close. A
+        gapped block table has no contiguous base row, so ``prefill_batch_native`` drops to
+        the packed paged route and imports the session's history into the packed planes; a
+        contiguous run keeps the slot-local AOTriton route. Measured on Qwen3.5-0.8B, the
+        paged route does the same attention work about 2.5x slower, which is what pushes a
+        hit's break-even down to a suffix of roughly 12% of the prompt.
+
+        So ask for contiguity first and accept a gapped placement rather than refusing: a
+        slower hit still beats reading the whole prompt again.
+        """
+
+        row, session, pool = slot.row, slot.session, self._kv_pool
+        positions = self._request_positions(row)
+        start = time.perf_counter()
+
+        def admit(contiguous: bool) -> None:
+            row.kv_allocation = pool.admit_with_shared_prefix(
+                row.request_id, tuple(shared), suffix_pages=(positions + 255) // 256 - len(shared),
+                now_seconds=time.monotonic(), require_contiguous=contiguous,
+            )
+
+        def refuse(reason: str) -> None:
+            slot.refused = reason, len(shared) * PAGE_TOKENS
+            raise PlacementRefused(reason)
+
+        try:
+            admit(True)
+            self._prefix_contiguous_admissions += 1
+        except (DeviceKVContiguityError, MemoryError):
+            if (
+                len(row.prompt_ids) - len(shared) * PAGE_TOKENS > _gguf_prefix_gapped_suffix_max_tokens()
+                and not _gguf_prefix_gapped_fast_route_available(session, positions)
+            ):
+                # The suffix is long enough that the slow paged route costs more than the
+                # full prefill it would replace.
+                refuse("gapped_suffix_exceeds_paged_budget")
+            try:
+                admit(False)
+            except MemoryError:
+                refuse("shared_admission_capacity")
+            self._prefix_gapped_admissions += 1
+        session.bind_device_kv_allocation(pool, row.kv_allocation)
+        self._prefix_phase_add("admission_pool", start)
+
+    def release_request_pages(self, row: _GGUFResidentLoopRow, session: Any) -> None:
+        """Take a request's pages back from its session before it has run."""
+
+        if row.kv_allocation is None:
+            return
+        if session.device_kv_allocation is not None:
+            session.reset()
+            session.invalidate_device_kv_graphs()
+            session.unbind_device_kv_allocation()
+        self._kv_pool.release(row.request_id, now_seconds=time.monotonic())
+        row.kv_allocation = None
+
+    def _note_prompt_reuse(
+        self, row: _GGUFResidentLoopRow, slot: PromptSlot, source: _GGUFResidentLoopRow | None,
+    ) -> None:
+        """Report what admission found. ``source`` is the running request it came from, if any."""
+
+        run, looked = row.prompt_run, self._prefix_cache_mode != "off"
+        row.prefix_eligible = row.prefix_lookup = looked and (run.start > 0 or len(row.prompt_ids) > PAGE_TOKENS)
+        if run.start:
+            copied = run.start % PAGE_TOKENS != 0
+            row.prefix_matched_tokens = row.prefix_reused_tokens = run.start
+            row.prefix_source_request_id = None if source is None else int(source.request_id)
+            row.prefix_source_kind = "active_current" if copied else "completed_snapshot"
+            row.prefix_snapshot_hit = not copied
+            row.prefix_state_clone_bytes = slot.copied_bytes
+            self._prefix_snapshot_hits += not copied
+            self._prefix_usable_hits += 1
+            self._prefix_reused_tokens += run.start
+            self._prefix_state_clone_bytes += slot.copied_bytes
+            if source is not None:
+                self._cohort_prefix_reuses += 1
+                self._cohort_prefix_reused_tokens += run.start
+            return
+        if slot.refused is not None:
+            reason, row.prefix_matched_tokens = slot.refused
+            row.prefix_admission_fallback = True
+            self._prefix_admission_fallbacks += 1
+        elif not looked:
+            reason = "cache_off"
+        elif not row.prefix_eligible:
+            reason = "prompt_too_short"
+        elif slot.lacking:
+            reason, row.prefix_matched_tokens = "provider_checkpoint_unavailable", slot.lacking
+            self._prefix_unusable_hits += 1
+        else:
+            reason = "miss"
+        row.prefix_fallback_reason = reason
+        self._prefix_fallback_reasons[reason] = self._prefix_fallback_reasons.get(reason, 0) + 1
+
+    @property
+    def _prefix_cache_mode(self) -> str:
+        return self._prompts.mode
 
     def _prefix_phase_add(self, name: str, start: float) -> None:
         """Accumulate one named prefix-cache phase for serving diagnostics.
@@ -8769,118 +8664,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         calls = self._prefix_phase_calls
         calls[name] = int(calls.get(name, 0)) + 1
 
-    def _prefix_source_for(
-        self,
-        row: _GGUFResidentLoopRow,
-    ) -> _GGUFPrefixReuseSource | None:
-        cache = getattr(self, "_prefix_cache", None)
-        if cache is None:
-            self._note_prefix_fallback(row, "cache_off")
-            return None
-        cohort_source = self._active_cohort_prefix_source(row)
-        if cohort_source is not None:
-            row.prefix_eligible = True
-            row.prefix_lookup = True
-            return cohort_source
-        if len(row.prompt_ids) <= 256:
-            self._note_prefix_fallback(row, "prompt_too_short")
-            return None
-        row.prefix_eligible = True
-        start = time.perf_counter()
-        self._flush_all_packed_owners()
-        self._prefix_phase_add("lookup_flush_packed", start)
-        start = time.perf_counter()
-        for candidate in tuple(self._rows.values()):
-            if candidate.request_id != row.request_id:
-                self._refresh_prefix_cache(candidate)
-        self._prefix_phase_add("lookup_refresh_others", start)
-        row.prefix_lookup = True
-        start = time.perf_counter()
-        match = cache.match(row.prompt_ids)
-        self._prefix_phase_add("lookup_match", start)
-        row.prefix_matched_tokens = int(match.matched_token_count)
-        if not match.hit:
-            self._note_prefix_fallback(row, "miss")
-            return None
-        if match.matched_token_count >= len(row.prompt_ids):
-            self._prefix_unusable_hits += 1
-            self._note_prefix_fallback(row, "full_prompt_boundary_requires_suffix")
-            return None
-        if int(getattr(row, "mtp2_candidate_budget", 0)) > 0:
-            provider_has_prefix = getattr(
-                getattr(self, "_mtp2_adapter", None), "has_prefix_checkpoint", None,
-            )
-            if not callable(provider_has_prefix) or not provider_has_prefix(
-                match.matched_tokens, match.block_ids,
-            ):
-                self._prefix_unusable_hits += 1
-                self._note_prefix_fallback(row, "provider_checkpoint_unavailable")
-                return None
-        start = time.perf_counter()
-        state = cache.entry_state(match.matched_tokens)
-        for request_id in state.owner_request_ids:
-            source = self._rows.get(int(request_id))
-            if source is None or source.request_id == row.request_id:
-                continue
-            if source.lease is None or source.kv_allocation is None:
-                continue
-            processed_start = time.perf_counter()
-            source_tokens = tuple(self._processed_tokens(source))
-            self._prefix_phase_add("processed_tokens", processed_start)
-            if source_tokens != match.matched_tokens:
-                continue
-            session = source.lease.session
-            if int(getattr(session, "position", -1)) != match.matched_token_count:
-                continue
-            if tuple(source.kv_allocation.block_ids[: match.matched_block_count]) != match.block_ids:
-                continue
-            self._prefix_phase_add("lookup_resolve", start)
-            return _GGUFPrefixReuseSource(
-                matched_tokens=match.matched_tokens,
-                block_ids=match.block_ids,
-                source_row=source,
-            )
-        snapshot_entry = self._prefix_state_snapshots.get(match.matched_tokens)
-        if snapshot_entry is not None:
-            snapshot = snapshot_entry.snapshot
-            valid = (
-                not bool(getattr(snapshot, "closed", False))
-                and snapshot_entry.block_ids == match.block_ids
-                and int(getattr(snapshot, "position", -1)) == match.matched_token_count
-            )
-            if valid and snapshot_entry.retained:
-                valid = (
-                    self._kv_pool is not None
-                    and all(
-                        self._kv_pool.refcount(block_id) > 0
-                        for block_id in snapshot_entry.block_ids
-                    )
-                )
-            elif valid:
-                owner = self._rows.get(int(snapshot_entry.owner_request_id or -1))
-                valid = (
-                    owner is not None
-                    and owner.kv_allocation is not None
-                    and tuple(
-                        int(block_id)
-                        for block_id in owner.kv_allocation.block_ids[: len(snapshot_entry.block_ids)]
-                    )
-                    == snapshot_entry.block_ids
-                )
-            if valid:
-                self._prefix_state_snapshots.pop(match.matched_tokens)
-                self._prefix_state_snapshots[match.matched_tokens] = snapshot_entry
-                self._prefix_phase_add("lookup_resolve", start)
-                return _GGUFPrefixReuseSource(
-                    matched_tokens=match.matched_tokens,
-                    block_ids=match.block_ids,
-                    snapshot=snapshot,
-                )
-        self._prefix_phase_add("lookup_resolve", start)
-        self._prefix_unusable_hits += 1
-        self._note_prefix_fallback(row, "state_source_unavailable")
-        return None
-
     @staticmethod
     def _processed_tokens(row: _GGUFResidentLoopRow) -> tuple[int, ...]:
         lease = row.lease
@@ -8895,19 +8678,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             return ()
         return tuple(known[:position])
 
-    def _prefix_prompt_boundary(self, row: _GGUFResidentLoopRow) -> int:
-        """Deepest 256-token boundary at or before the end of this row's prompt.
+    @staticmethod
+    def _prefix_prompt_boundary(row: _GGUFResidentLoopRow) -> int:
+        """Where the state of this prompt is stored, if a call ends there. 0 for nowhere."""
 
-        This is the one boundary a following turn can reach: a cumulative
-        client resends the whole transcript, and a client that rebuilds the
-        transcript from its own normalized assistant/tool text still starts
-        with the previous prompt verbatim.  Boundaries below it are superseded
-        by it for both styles.
-        """
-
-        if self._prefix_cache is None:
-            return 0
-        return (len(row.prompt_ids) // 256) * 256
+        return 0 if row.prompt_run is None else row.prompt_run.last
 
     def _int8_boundary_split_boundary(self, row: _GGUFResidentLoopRow) -> int:
         """Deepest reusable boundary for a prefix-eligible compact-INT8 miss.
@@ -8921,7 +8696,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         if row.prefix_reused_tokens:
             return 0
-        if self._prefix_cache is None or not row.prefix_eligible:
+        if not row.prefix_eligible:
             return 0
         lease = row.lease
         if lease is None or row.kv_allocation is None:
@@ -8939,8 +8714,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         The compact-INT8 executors commit the session cursor only at the
         (usually unaligned) prompt end -- the fallback full-prompt route in one
         call, the resumable layer-outer route when the last layer completes --
-        so ``_refresh_prefix_cache`` never observes a 256-token boundary and
-        the radix cache stays empty. Prefilling the aligned prefix and the tail
+        so no call ends on a 256-token boundary and nothing could be stored. Prefilling the aligned prefix and the tail
         as two block-table-aware calls, the same shape the reused-suffix path
         uses, makes the deepest boundary a real cursor position; the state
         captured there is the true Conv/GDN state at that boundary, not the
@@ -9000,7 +8774,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     "GGUF INT8 boundary split prefix prefill ended at position "
                     f"{position}, expected {boundary}"
                 )
-            self._refresh_prefix_cache(row)
+            row.prompt_run.done(boundary)
             results = prefill_batch(
                 [tail],
                 sessions=[session],
@@ -9035,71 +8809,33 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         # resumable path does.
         row.resumable_prefill = _RESUMABLE_PREFILL_DONE
 
-    def _refresh_prefix_cache(self, row: _GGUFResidentLoopRow) -> bool:
-        cache = getattr(self, "_prefix_cache", None)
-        if cache is None:
-            return False
-        if row.lease is None or row.kv_allocation is None:
-            return False
-        phase_start = time.perf_counter()
-        processed_start = time.perf_counter()
+    def _store_where_it_stands(self, row: _GGUFResidentLoopRow, wanted: Sequence[int] | None = None) -> None:
+        """Store the state of a running request if it is at the end of a page.
+
+        With ``wanted``, only if that prompt goes on from there.
+        """
+
+        run, session = row.prompt_run, None if row.lease is None else row.lease.session
+        at = int(getattr(session, "position", 0))
+        if run is None or at <= 0 or at % PAGE_TOKENS or wanted is not None and at >= len(wanted):
+            return
         tokens = self._processed_tokens(row)
-        self._prefix_phase_add("processed_tokens", processed_start)
-        if not tokens or len(tokens) % 256 != 0:
-            # Keep the latest exact aligned boundary live while the request
-            # advances through a partial page. Normal completion can then
-            # promote that historical snapshot before request ownership drops.
-            self._prefix_phase_add("refresh_unaligned", phase_start)
-            return False
-        trie_start = time.perf_counter()
-        cache.cancel(row.request_id)
-        block_count = len(tokens) // 256
-        block_ids = tuple(int(block_id) for block_id in row.kv_allocation.block_ids[:block_count])
-        if len(block_ids) != block_count:
-            self._prefix_phase_add("refresh_trie", trie_start)
-            self._prefix_phase_add("refresh_unaligned", phase_start)
-            return False
-        try:
-            cache.insert(row.request_id, tokens, block_ids)
-        except ValueError as exc:
-            self._prefix_phase_add("refresh_trie", trie_start)
-            if "conflicting block ids" not in str(exc):
-                raise
-            self._prefix_unusable_hits += 1
-            self._prefix_phase_add("refresh_conflict", phase_start)
-            return False
-        self._prefix_phase_add("refresh_trie", trie_start)
-        self._capture_prefix_snapshot(row, tokens=tokens, block_ids=block_ids)
-        self._prefix_phase_add("refresh_total", phase_start)
-        return True
+        if len(tokens) == at and (wanted is None or tuple(wanted[:at]) == tokens):
+            run.here(tokens)
 
     def _prefix_cache_observability(self) -> dict[str, Any]:
-        cache = getattr(self, "_prefix_cache", None)
-        pool = getattr(self, "_kv_pool", None)
-        entries = tuple(getattr(self, "_prefix_state_snapshots", {}).values())
-        retained_entries = tuple(entry for entry in entries if entry.retained)
-        retained_blocks = {
-            int(block_id)
-            for entry in retained_entries
-            for block_id in entry.block_ids
-        }
+        prompts, pool = self._prompts, self._kv_pool
+        states = prompts.states()
+        retained_blocks = {page for _tokens, pages in names(states) for page in pages}
         page_bytes = 0 if pool is None else int(pool.page_bytes)
-        snapshot_bytes = sum(
-            int(getattr(entry.snapshot, "nbytes", 0)) for entry in entries
-        )
-        max_snapshot_bytes = max(
-            (int(getattr(entry.snapshot, "nbytes", 0)) for entry in entries),
-            default=0,
-        )
+        sizes = [int(getattr(snapshot, "nbytes", 0)) for snapshot in snapshots(states)]
+        snapshot_bytes = sum(sizes)
         retained_kv_bytes = len(retained_blocks) * page_bytes
         provider_store = getattr(getattr(self, "_mtp2_adapter", None),
                                  "_prefix_checkpoint_store_instance", None)
         provider_device_bytes = 0 if provider_store is None else provider_store.nbytes
         provider_host_bytes = 0 if provider_store is None else provider_store.host_nbytes
-        retained_keys = tuple(key for key, entry in
-                              getattr(self, "_prefix_state_snapshots", {}).items()
-                              if entry.retained)
-        retained_owner_bytes = self._retained_prefix_device_bytes(retained_keys)
+        retained_owner_bytes = self._retained_prefix_device_bytes(states)
         pool_capacity_bytes = 0
         if pool is not None:
             capacity_pages = (
@@ -9109,9 +8845,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
             pool_capacity_bytes = capacity_pages * page_bytes
         return {
-            "mode": getattr(self, "_prefix_cache_mode", "off"),
+            "mode": self._prefix_cache_mode,
             "block_size_tokens": 256,
-            "stats": None if cache is None else cache.stats.to_json_dict(),
+            "stats": None if prompts.mode == "off" else {
+                "entries": len(states), "live_requests": sum(row.lease is not None for row in self._rows.values()),
+                **prompts.counts},
             "usable_hits": int(getattr(self, "_prefix_usable_hits", 0)),
             "unusable_hits": int(getattr(self, "_prefix_unusable_hits", 0)),
             # Which prefill route the hits got: a contiguous run keeps the
@@ -9130,42 +8868,23 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "state_clone_bytes": int(
                 getattr(self, "_prefix_state_clone_bytes", 0)
             ),
-            "snapshot_entries": len(entries),
-            "snapshot_limit": int(
-                getattr(self, "_prefix_snapshot_limit", getattr(self, "capacity", 0))
-            ),
+            # Every stored prompt is there for all requests, so these are the same.
+            "snapshot_entries": len(states),
+            "retained_snapshot_entries": len(states),
             # None: only memory limits how many there are.
-            "retained_snapshot_limit": getattr(self, "_prefix_retained_limit", None),
-            "retained_snapshot_state_limit_bytes": int(
-                getattr(
-                    self,
-                    "_prefix_retained_state_bytes_limit",
-                    _PREFIX_RETAINED_STATE_BYTES_LIMIT,
-                )
-            ),
-            "retained_snapshot_state_bytes": int(
-                sum(
-                    int(getattr(entry.snapshot, "nbytes", 0))
-                    for entry in retained_entries
-                )
-            ),
-            "retained_snapshot_evictions_by_reason": dict(
-                getattr(self, "_prefix_retained_evictions_by_reason", {})
-            ),
-            "snapshot_promotions": int(
-                getattr(self, "_prefix_snapshot_promotions", 0)
-            ),
-            "retained_snapshot_entries": len(retained_entries),
-            "snapshot_hits": int(getattr(self, "_prefix_snapshot_hits", 0)),
-            "snapshot_evictions": int(
-                getattr(self, "_prefix_snapshot_evictions", 0)
-            ),
-            "snapshot_captures": int(
-                getattr(self, "_prefix_snapshot_captures", 0)
-            ),
-            "snapshot_capture_bytes": int(
-                getattr(self, "_prefix_snapshot_capture_bytes", 0)
-            ),
+            "snapshot_limit": prompts.most,
+            "retained_snapshot_limit": prompts.most,
+            "retained_snapshot_state_limit_bytes": int(self._prefix_retained_state_bytes_limit),
+            "retained_snapshot_state_bytes": snapshot_bytes,
+            "retained_snapshot_evictions_by_reason": {
+                reason: count for reason, count in (
+                    ("trim_retained", prompts.counts["evictions"] - self._prefix_pressure_evictions),
+                    ("pool_pressure", self._prefix_pressure_evictions),
+                ) if count
+            },
+            "snapshot_hits": int(self._prefix_snapshot_hits),
+            "snapshot_evictions": prompts.counts["evictions"],
+            "snapshot_captures": prompts.counts["saves"],
             "phase_ms": dict(getattr(self, "_prefix_phase_ms", {})),
             "phase_calls": dict(getattr(self, "_prefix_phase_calls", {})),
             "snapshot_bytes": snapshot_bytes,
@@ -9191,16 +8910,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             ) * page_bytes if callable(getattr(pool, "actively_leased", None)) else 0,
             "resident_bytes": snapshot_bytes + retained_kv_bytes,
             "resident_limit_bytes": (
-                int(
-                    getattr(
-                        self,
-                        "_prefix_snapshot_limit",
-                        getattr(self, "capacity", 0),
-                    )
-                )
-                * max_snapshot_bytes
-                + int(getattr(self, "_prefix_retained_state_bytes_limit", 0))
-                + pool_capacity_bytes
+                int(self._prefix_retained_state_bytes_limit) + pool_capacity_bytes
             ),
         }
 
@@ -9225,7 +8935,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             residency = {**residency, "snapshot_entries": 0 if dms_cache is None else len(dms_cache.entries),
                          "retained_kv_pages": 0,
                          "resident_bytes": (0 if dms_cache is None else dms_cache.nbytes) + provider_bytes}
-        mode = getattr(self, "_prefix_cache_mode", "off")
+        mode = self._prefix_cache_mode
         fallback_reason = row.prefix_fallback_reason
         if fallback_reason is None and mode == "off":
             fallback_reason = "cache_off"
@@ -9298,102 +9008,12 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _publish_prefill(
         self, row: _GGUFResidentLoopRow, elapsed_ms: float, *, calls: int = 1
     ) -> None:
-        """Record prefill work that just ran, and cache its boundary if it ends on one."""
+        """Record prefill work that just ran, and let its state be stored."""
 
         row.prefill_ms += float(elapsed_ms)
         row.prefill_chunk_count += int(calls)
-        if row.lease is not None:
-            self._refresh_prefix_cache_at_prompt_boundary(row, row.lease)
-
-    def _refresh_prefix_cache_at_prompt_boundary(
-        self,
-        row: _GGUFResidentLoopRow,
-        lease: _GGUFResidentSessionLease,
-    ) -> bool:
-        """Capture the single reusable boundary of this request.
-
-        Each captured boundary clones the full hybrid Conv/GDN state and
-        synchronizes the device.  Capturing every 256-token prefill chunk
-        therefore costs one full state clone per chunk while only the deepest
-        prompt-aligned boundary is reachable by the next turn, so the chunked
-        greedy prefill path captures exactly that one.
-        """
-
-        boundary = self._prefix_prompt_boundary(row)
-        if boundary <= 0:
-            return False
-        if boundary != int(getattr(lease.session, "position", -1)):
-            return False
-        return self._refresh_prefix_cache(row)
-
-    def _capture_prefix_snapshot(
-        self,
-        row: _GGUFResidentLoopRow,
-        *,
-        tokens: tuple[int, ...],
-        block_ids: tuple[int, ...],
-        snapshot=None,
-    ) -> None:
-        def _close_snapshot() -> None:
-            if snapshot is not None:
-                close = getattr(snapshot, "close", None)
-                if callable(close):
-                    close()
-
-        if tokens in self._prefix_state_snapshots:
-            _close_snapshot()
-            return
-        lease = row.lease
-        if lease is None:
-            _close_snapshot()
-            return
-        session = lease.session
-        scratch = getattr(session, "scratch", None)
-        if scratch is None or len(tokens) >= int(getattr(scratch, "max_positions", 0)):
-            _close_snapshot()
-            return
-        phase_start = time.perf_counter()
-        if snapshot is None:
-            capture = getattr(session, "capture_prefix_state_snapshot", None)
-            if not callable(capture):
-                return
-            clone_start = time.perf_counter()
-            snapshot = capture(position=len(tokens))
-            self._prefix_phase_add("capture_clone_state", clone_start)
-        if int(getattr(snapshot, "position", -1)) != len(tokens):
-            _close_snapshot()
-            raise RuntimeError("GGUF prefix snapshot returned the wrong position")
-        if tuple(int(block_id) for block_id in getattr(snapshot, "block_ids", ())) != block_ids:
-            _close_snapshot()
-            raise RuntimeError("GGUF prefix snapshot returned the wrong block ids")
-        for prior_tokens, entry in tuple(self._prefix_state_snapshots.items()):
-            if not entry.retained and entry.owner_request_id == row.request_id:
-                if entry.prompt_boundary:
-                    # The prompt-aligned boundary is the one every following turn
-                    # reaches. A decode-time capture -- the decode path refreshes
-                    # the cache after every token, so any reply long enough to
-                    # cross the next 256-token boundary makes one -- is reachable
-                    # only by a client that resends this request's generated text
-                    # verbatim, so it may not evict the boundary entry: doing that
-                    # left the next turn with no live prefix at all and made it
-                    # re-prefill the whole prompt.
-                    continue
-                self._evict_prefix_snapshot(prior_tokens, reason="superseded_by_row")
-        self._prefix_state_snapshots[tokens] = _GGUFPrefixSnapshotEntry(
-            tokens=tokens,
-            block_ids=block_ids,
-            snapshot=snapshot,
-            owner_request_id=int(row.request_id),
-            prompt_boundary=len(tokens) == self._prefix_prompt_boundary(row),
-        )
-        self._prefix_snapshot_captures += 1
-        self._prefix_snapshot_capture_bytes += int(
-            getattr(snapshot, "nbytes", 0)
-        )
-        evict_start = time.perf_counter()
-        self._trim_prefix_snapshots()
-        self._prefix_phase_add("capture_evict", evict_start)
-        self._prefix_phase_add("capture_total", phase_start)
+        if row.prompt_run is not None and row.lease is not None:
+            row.prompt_run.done(int(getattr(row.lease.session, "position", 0)))
 
     def _begin_in_kernel_prefix_snapshot(
         self,
@@ -9404,84 +9024,49 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     ):
         lease = row.lease
         if lease is None:
-            return None, 0
+            return None
         session = lease.session
-        boundary = (len(row.prompt_ids) // 256) * 256
+        boundary = self._prefix_prompt_boundary(row)
         chunk_abs_start = int(chunk_abs_start)
         if boundary <= chunk_abs_start or boundary > chunk_abs_start + len(chunk):
-            return None, 0
+            return None
         if not _gguf_prefix_batched_suffix_chunk_eligible(chunk):
-            return None, 0
+            return None
         begin = getattr(session, "begin_prefix_state_snapshot_in_kernel", None)
         if not callable(begin):
-            return None, 0
-        target = begin(
-            boundary=boundary,
-            chunk_start=chunk_abs_start,
-            chunk_rows=len(chunk),
-        )
-        if target is None:
-            return None, 0
-        return target, boundary
-
-    def _register_in_kernel_prefix_snapshot(
-        self,
-        row: _GGUFResidentLoopRow,
-        *,
-        boundary: int,
-        snapshot,
-    ) -> None:
+            return None
         try:
-            cache = getattr(self, "_prefix_cache", None)
-            lease = row.lease
-            if cache is None or lease is None or row.kv_allocation is None:
-                raise RuntimeError(
-                    "in-kernel prefix snapshot requires a live prefix cache and allocation"
-                )
-            boundary = int(boundary)
-            processed = self._processed_tokens(row)
-            if len(processed) < boundary:
-                raise RuntimeError(
-                    "in-kernel prefix snapshot boundary exceeds processed tokens"
-                )
-            tokens = tuple(processed[:boundary])
-            if tokens != tuple(int(token) for token in row.prompt_ids[:boundary]):
-                raise RuntimeError(
-                    "in-kernel prefix snapshot boundary does not match prompt prefix"
-                )
-            block_count = boundary // 256
-            block_ids = tuple(
-                int(block_id) for block_id in row.kv_allocation.block_ids[:block_count]
+            self._prefix_copy_under_way = begin(
+                boundary=boundary,
+                chunk_start=chunk_abs_start,
+                chunk_rows=len(chunk),
             )
-            if len(block_ids) != block_count:
-                raise RuntimeError(
-                    "in-kernel prefix snapshot allocation does not cover its boundary"
-                )
-            cache.cancel(row.request_id)
-            try:
-                cache.insert(row.request_id, tokens, block_ids)
-            except ValueError as exc:
-                if "conflicting block ids" not in str(exc):
-                    raise
-                self._prefix_unusable_hits += 1
+        except Exception as error:
+            if not is_out_of_memory(error):
+                raise
+            return None
+        self._prompts.fit()  # The copy takes memory from here on.
+        return self._prefix_copy_under_way
+
+    def _store_copied_state(self, row: _GGUFResidentLoopRow, snapshot: Any) -> None:
+        """Store a state that the kernels copied within the call that just ended."""
+
+        slot, self._prefix_copy_under_way = row.prompt_run.session, None
+        slot.captured = snapshot
+        try:
+            row.prompt_run.done(int(row.lease.session.position))
+        finally:
+            snapshot, slot.captured = slot.captured, None
+            if snapshot is not None:
                 snapshot.close()
-                return
-            self._capture_prefix_snapshot(
-                row,
-                tokens=tokens,
-                block_ids=block_ids,
-                snapshot=snapshot,
-            )
-        except BaseException:
-            close = getattr(snapshot, "close", None)
-            if callable(close):
-                close()
-            raise
 
     def _retained_prefix_device_bytes(
-        self, tokens: Sequence[tuple[int, ...]], *, all_provider: bool = False,
+        self, states: Sequence[StoredState], *, all_provider: bool = False,
     ) -> int:
-        """Union target/provider owning allocations for retained boundaries.
+        """Union target/provider owning allocations for stored prompts.
+
+        ``all_provider`` adds what belongs to none of them yet: checkpoints that a drafter
+        stored on its own, and the copy that a prefill call is writing.
 
         Legacy payloads without inventories retain their reported byte charge,
         deduplicated by payload identity. Idle arena-pool owners are separate
@@ -9491,91 +9076,52 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         legacy: dict[int, int] = {}
         store = getattr(getattr(self, "_mtp2_adapter", None),
                         "_prefix_checkpoint_store_instance", None)
-        for key in tokens:
-            snapshot = self._prefix_state_snapshots[key].snapshot
+        copies = snapshots(states)
+        if all_provider and self._prefix_copy_under_way is not None:
+            copies.append(self._prefix_copy_under_way)
+        for snapshot in copies:
             inventory = getattr(snapshot, "device_allocations", None)
             if inventory is None:
                 legacy[id(snapshot)] = int(getattr(snapshot, "nbytes", 0))
             else:
                 for ptr, size in inventory:
                     allocations[int(ptr)] = max(allocations.get(int(ptr), 0), int(size))
-            if store is not None:
-                for (kind, identity), size in store.device_owner_charges_for(key):
-                    charges = allocations if kind == "device" else legacy
-                    charges[identity] = max(charges.get(identity, 0), size)
-        if all_provider and store is not None:
-            for key in store.token_keys():
+        if store is not None:
+            for key in store.token_keys() if all_provider else [tokens for tokens, _pages in names(states)]:
                 for (kind, identity), size in store.device_owner_charges_for(key):
                     charges = allocations if kind == "device" else legacy
                     charges[identity] = max(charges.get(identity, 0), size)
         return sum(allocations.values()) + sum(legacy.values())
 
     def _trim_prefix_snapshots(self) -> None:
-        """Bound transient and retained snapshots independently.
+        """A drafter or DMS has stored something. Make it fit."""
 
-        A transient snapshot belongs to the request that captured it and can be
-        dropped freely. A retained one is the durable boundary another request
-        may still match, so the transient trim must never take it: doing so made
-        a request's own second capture evict the entry that had just served it
-        and limited reuse to one hand-off per conversation.
+        self._prompts.fit()
+
+    def _trim_drafter_checkpoints(self, states: Sequence[StoredState]) -> None:
+        """Bound what the drafter stores, without giving up a target's state for it.
+
+        Its host memory is separate from device memory. DMS prompts already use a part of
+        that. On the device, checkpoints that belong to no stored prompt go first.
         """
 
-        provider_store = getattr(getattr(self, "_mtp2_adapter", None),
-                                 "_prefix_checkpoint_store_instance", None)
-        if provider_store is not None:
-            # Host storage is separate from device residency. DMS target
-            # snapshots already consume part of this host allowance.
-            dms_cache = getattr(self, "_dms_prefix_cache", None)
-            host_remaining = max(
-                0, getattr(self, "_prefix_host_bytes_limit", self._prefix_retained_state_bytes_limit)
-                - (0 if dms_cache is None else int(dms_cache.nbytes)),
-            )
-            provider_store.trim_host_bytes(host_remaining)
-        self._known_prefix_arena_pools()  # Before an eviction, which can remove the last link to one.
-        transient = [
-            tokens
-            for tokens, entry in self._prefix_state_snapshots.items()
-            if not entry.retained and not entry.prompt_boundary
-        ]
-        while len(transient) > self._prefix_snapshot_limit:
-            self._evict_prefix_snapshot(transient.pop(0), reason="trim_transient")
-        retained = [
-            tokens
-            for tokens, entry in self._prefix_state_snapshots.items()
-            if entry.retained
-        ]
-        # Unpaired provider records cannot be evicted by target-boundary trim.
-        # Drop their LRU owners first rather than sacrificing reusable targets.
-        if provider_store is not None:
-            for key in reversed(provider_store.token_keys()):
-                if self._retained_prefix_device_bytes(
-                    retained, all_provider=True,
-                ) <= self._prefix_retained_state_bytes_limit:
-                    break
-                if key not in retained:
-                    provider_store.drop(key)
-        limit = self._prefix_retained_limit
+        store = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None)
+        if store is None:
+            return
+        dms_cache = getattr(self, "_dms_prefix_cache", None)
+        store.trim_host_bytes(max(0, self._prefix_host_bytes_limit - (0 if dms_cache is None else int(dms_cache.nbytes))))
+        paired = {tokens for tokens, _pages in names(states)}
+        for key in reversed(store.token_keys()):
+            if self._retained_prefix_device_bytes(states, all_provider=True) <= self._prefix_retained_state_bytes_limit:
+                break
+            if key not in paired:
+                store.drop(key)
 
-        def fits() -> bool:
-            charged = self._settle_stored_state(retained)
-            return charged and (limit is None or len(retained) <= limit) and (
-                self._retained_prefix_device_bytes(retained, all_provider=True)
-                <= self._prefix_retained_state_bytes_limit
-            )
-
-        if not fits():
-            retained[:] = self._prefix_eviction_order(retained)
-            while retained:
-                self._evict_prefix_snapshot(retained.pop(0), reason="trim_retained")
-                if fits():
-                    break
-
-    def _known_prefix_arena_pools(self) -> list[Any]:
+    def _known_prefix_arena_pools(self, states: Sequence[StoredState] = ()) -> list[Any]:
         """Every arena pool a snapshot came from, also after the snapshot is gone."""
 
         known = self.__dict__.setdefault("_prefix_arena_pools", {})
-        entries = getattr(self, "_prefix_state_snapshots", {})
-        found = [getattr(entry.snapshot, "arena_pool", None) for entry in entries.values()]
+        found = [getattr(snapshot, "arena_pool", None) for snapshot in snapshots(states)]
         sessions = [lease.session for lease in getattr(self, "_available", ())]
         sessions.extend(row.lease.session for row in getattr(self, "_rows", {}).values()
                         if row.lease is not None)
@@ -9585,39 +9131,29 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             del known[key]
         return list(known.values())
 
-    def _settle_stored_state(self, retained: Sequence[tuple[int, ...]]) -> bool:
+    def _settle_stored_state(self, states: Sequence[StoredState]) -> bool:
         """Free idle arenas, and charge the pool for all state the device still holds.
 
-        Sizing left memory out of the pool for the captures of running requests and for
-        one retained prompt per slot. What is beyond that counts in the pool's budget,
-        whatever holds it. An evicted snapshot is not free memory yet: its arena waits
-        for the next capture, and one whose copies may still run waits in quarantine.
-        False when the pool is over its budget.
+        Sizing left memory out of the pool for the state of running requests and for one
+        stored prompt per slot. What is beyond that counts in the pool's budget, whatever
+        holds it. The state of a dropped prompt is not free memory yet: its arena waits for
+        the next copy, and one whose copies may still run waits in quarantine. False when
+        stored prompts have more than their limit, or the pool is over its budget.
         """
 
-        capture_reserve, retained_reserve = self._prefix_state_reserved_bytes
-        state = self._retained_prefix_device_bytes(retained, all_provider=True)
-        # Memory that a capture shares with a retained prompt counts once.
-        captures = self._retained_prefix_device_bytes(tuple(self._prefix_state_snapshots), all_provider=True) - state
-        room = retained_reserve - state
-        capture_room = capture_reserve - captures
-        idle_room = max(0, room) + max(0, capture_room)
+        self._trim_drafter_checkpoints(states)
+        state = self._retained_prefix_device_bytes(states, all_provider=True)
+        limit, room = self._prefix_retained_state_bytes_limit, sum(self._prefix_state_reserved_bytes) - state
         # An operator's limit covers idle arenas too.
-        allowed = min(idle_room, max(0, self._prefix_retained_state_bytes_limit - state))
+        allowed = min(max(0, room), max(0, limit - state))
         held = 0
-        for arenas in self._known_prefix_arena_pools():
+        for arenas in self._known_prefix_arena_pools(states):
             arenas.trim_idle(max(0, allowed - held))
             # Quarantine remains charged but is never freed before retirement.
             held += sum(size for _ptr, size in getattr(arenas, "device_allocations", ()))
         charge = getattr(self._kv_pool, "set_cached_bytes", None)
-        if not callable(charge):
-            return True
-        return charge("stored_prompts", max(0, -room) + max(0, -capture_room) + max(0, held - idle_room))
-
-    def _prefix_eviction_order(self, tokens: Sequence[tuple[int, ...]]) -> list[tuple[int, ...]]:
-        entries = self._prefix_state_snapshots
-        order = eviction_order(tokens, [key for key in tokens if entries[key].prompt_boundary])
-        return [tokens[position] for position in order]
+        fits = not callable(charge) or charge("stored_prompts", max(0, held - room))
+        return fits and state <= limit
 
     def keep_stored_prefixes(self) -> bool:
         """Whether stored prompts, with their KV pages, are within their share of the device.
@@ -9628,170 +9164,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """
 
         pool = self._kv_pool
-        retained = [key for key, entry in self._prefix_state_snapshots.items() if entry.retained]
-        pages = {int(page) for key in retained for page in self._prefix_state_snapshots[key].block_ids}
+        states = self._prompts.states()
+        pages = {page for _tokens, held in names(states) for page in held}
         stored = (
-            self._retained_prefix_device_bytes(retained, all_provider=True)
+            self._retained_prefix_device_bytes(states, all_provider=True)
             + sum(not pool.actively_leased(page) for page in pages) * int(pool.page_bytes)
         )
         return stored <= self._prefix_retained_state_bytes_limit
 
-    def _promote_prefix_snapshots(self, row: _GGUFResidentLoopRow) -> None:
-        cache = self._prefix_cache
-        pool = self._kv_pool
-        allocation = row.kv_allocation
-        if cache is None or pool is None or allocation is None:
-            self._drop_prefix_snapshots_for_row(row.request_id)
-            return
-        for tokens, entry in tuple(self._prefix_state_snapshots.items()):
-            if entry.retained or entry.owner_request_id != row.request_id:
-                continue
-            prefix = tuple(
-                int(block_id)
-                for block_id in allocation.block_ids[: len(entry.block_ids)]
-            )
-            if prefix != entry.block_ids:
-                self._evict_prefix_snapshot(tokens, reason="promote_mismatch")
-                continue
-            pool.retain_blocks(entry.block_ids)
-            try:
-                cache.retain_entry(tokens, entry.block_ids)
-            except Exception:
-                pool.release_blocks(entry.block_ids)
-                self._evict_prefix_snapshot(tokens, reason="promote_failed")
-                raise
-            entry.owner_request_id = None
-            entry.retained = True
-            self._prefix_snapshot_promotions += 1
-        # Retained entries are trimmed oldest-first, and a decode-time boundary
-        # is inserted after the prompt-aligned one it must never outlive: move
-        # the boundary entry last so a budget squeeze drops the boundary only a
-        # verbatim continuation could reach first.
-        for tokens, entry in tuple(self._prefix_state_snapshots.items()):
-            if entry.retained and entry.prompt_boundary:
-                self._prefix_state_snapshots.pop(tokens)
-                self._prefix_state_snapshots[tokens] = entry
-        self._trim_prefix_snapshots()
-
-    def _drop_prefix_snapshots_for_row(self, request_id: int) -> None:
-        rid = int(request_id)
-        for tokens, entry in tuple(self._prefix_state_snapshots.items()):
-            if not entry.retained and entry.owner_request_id == rid:
-                self._evict_prefix_snapshot(tokens, reason="row_released")
-
-    def _note_prefix_fallback(
-        self, row: _GGUFResidentLoopRow, reason: str | None
-    ) -> None:
-        """Record why one row could not reuse a prefix, per reason.
-
-        The served harness only sees process-wide counters, so a fallback that
-        is not counted here is invisible in a serving artifact.
-        """
-
-        row.prefix_fallback_reason = reason
-        if reason:
-            counts = self._prefix_fallback_reasons
-            counts[reason] = int(counts.get(reason, 0)) + 1
-
-    def _note_prefix_admission_fallback(
-        self, row: _GGUFResidentLoopRow, reason: str
-    ) -> None:
-        self._prefix_admission_fallbacks += 1
-        row.prefix_admission_fallback = True
-        self._note_prefix_fallback(row, reason)
-
-    def _evict_prefix_snapshot(
-        self,
-        tokens: Sequence[int],
-        *,
-        reason: str = "unspecified",
-    ) -> bool:
-        token_tuple = tuple(int(token) for token in tokens)
-        entry = self._prefix_state_snapshots.pop(token_tuple, None)
-        if entry is None:
-            return False
-        discard_provider = getattr(
-            getattr(self, "_mtp2_adapter", None), "discard_prefix_checkpoint", None,
-        )
-        failures: list[BaseException] = []
-
-        def release(action, *args) -> None:
-            try:
-                action(*args)
-            except BaseException as exc:
-                failures.append(exc)
-
-        if callable(discard_provider):
-            release(discard_provider, token_tuple)
-        if entry.retained:
-            cache = self._prefix_cache
-            pool = self._kv_pool
-            if cache is None or pool is None:
-                failures.append(RuntimeError("GGUF retained prefix snapshot outlived cache ownership"))
-            if cache is not None:
-                release(cache.evict_entry, token_tuple)
-            if pool is not None:
-                release(pool.release_blocks, entry.block_ids)
-        close = getattr(entry.snapshot, "close", None)
-        if callable(close):
-            release(close)
-        self._prefix_snapshot_evictions += 1
-        if entry.retained:
-            by_reason = self._prefix_retained_evictions_by_reason
-            by_reason[reason] = int(by_reason.get(reason, 0)) + 1
-        raise_all(failures)
-        return True
-
-    def _clear_prefix_snapshots(self) -> None:
-        failures: list[BaseException] = []
-        for tokens in tuple(self._prefix_state_snapshots):
-            try:
-                self._evict_prefix_snapshot(tokens, reason="clear")
-            except BaseException as exc:
-                failures.append(exc)
-        try:
-            self._settle_stored_state(())
-        except BaseException as exc:
-            failures.append(exc)
-        raise_all(failures)
-
     def evict_prefix_cache_for_pressure(self, required_pages: int) -> int:
-        """Release reclaimable prefix pages before device-pool growth.
+        """The pool is short of pages: drop one stored prompt. It asks again while that is not enough."""
 
-        A retained entry whose pages are still actively leased cannot be
-        reclaimed: dropping its cache references frees no page until the live
-        lease releases, and it destroys a boundary the admission may be about
-        to reuse. That includes the transient guard a shared-prefix admission
-        holds, which is exactly the prefix being admitted. Evicting it there
-        freed the prefix pages between the contiguous and gapped placement
-        attempts, so the fallback then refused to share them and surfaced a
-        400 instead of a clean private allocation. Skip those entries and let
-        the caller decline the hit or grow.
-        """
-
-        needed = max(1, int(required_pages))
-        released = 0
-        pool = self._kv_pool
-        actively_leased = getattr(pool, "actively_leased", None)
-        # Retained boundaries first, then transient captures of finished
-        # prompts: a long prompt's transient capture otherwise pins its pages
-        # after the request ends, and packed decode for the next requests
-        # could not grow (24 GB card, BF16, radix on).
-        entries = self._prefix_state_snapshots
-        self._known_prefix_arena_pools()  # Before an eviction, which can remove the last link to one.
-        order = self._prefix_eviction_order([key for key, entry in entries.items() if entry.retained])
-        order += [key for key, entry in entries.items() if not entry.retained]
-        for tokens in order:
-            block_ids = entries[tokens].block_ids
-            if callable(actively_leased) and any(actively_leased(int(block_id)) for block_id in block_ids):
-                continue
-            if self._evict_prefix_snapshot(tokens, reason="pool_pressure"):
-                released += len(block_ids)
-            if released >= needed:
-                break
-        # The state that went with them is room for pages too, once the device has it back.
-        self._settle_stored_state([key for key, entry in entries.items() if entry.retained])
-        return released
+        dropped = self._prompt_pages is not None and self._prompt_pages.reclaim()
+        self._prefix_pressure_evictions += dropped
+        return int(dropped)
 
     def rollback_admission(self, request: RequestState) -> None:
         """Undo a bound KV/session lease that was never published active."""
@@ -9941,7 +9327,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         capacity = (
             _gguf_mtp2_prefix_checkpoint_entries()
-            if getattr(self, "_prefix_cache_mode", "off") != "off" else 0
+            if self._prefix_cache_mode != "off" else 0
         )
         adapter.prefix_checkpoint_capacity = capacity
         adapter.prefix_checkpoint_block_size = (
@@ -9995,16 +9381,12 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         available = tuple(int(block_id) for block_id in block_ids)
         if len(available) < block_count:
             return None
-        cache = getattr(self, "_prefix_cache", None)
-        if cache is not None:
-            # An earlier request may already hold these tokens under its own
-            # pages. The cache keeps that entry, and a later lookup matches its
-            # pages, so a checkpoint keyed by this row's pages is never found.
-            # Provider state depends on the tokens only, not on the pages.
-            try:
-                return cache.entry_state(row.prompt_ids[: int(prefix_len)]).block_ids
-            except KeyError:
-                pass
+        # An earlier request may have stored these tokens under its own pages. A later lookup
+        # finds those, so a checkpoint keyed by this row's pages would never be found.
+        # Provider state depends on the tokens only, not on the pages.
+        stored = None if row.prompt_run is None else row.prompt_run.stored(row.prompt_ids[: int(prefix_len)])
+        if stored is not None:
+            return names((stored,))[0][1]
         return available[:block_count]
 
     def register_speculative_request(
@@ -10204,18 +9586,19 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 boundary = (index + 1) * 256
         if not boundary:
             return None
-        entry = self._prefix_state_snapshots.get(tokens[:boundary])
+        stored = None if row.prompt_run is None else row.prompt_run.stored(tokens[:boundary])
+        snapshot = None if stored is None else snapshots((stored,))[0]
         if (
             boundary >= len(tokens)
-            or entry is None
-            or entry.snapshot.closed
-            or entry.snapshot.position != boundary
-            or entry.snapshot.block_ids != blocks[:boundary // 256]
+            or snapshot is None
+            or snapshot.closed
+            or snapshot.position != boundary
+            or snapshot.block_ids != blocks[:boundary // 256]
         ):
             raise SharedPrefixReplayUnavailable(
                 "no exact target snapshot before the private suffix"
             )
-        return entry.snapshot
+        return snapshot
 
     def restore_speculative_target_request_ids(
         self,
@@ -10446,7 +9829,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             fallback_active = _gguf_auto_context_enabled()
             attempts = _gguf_auto_context_attempts() if fallback_active else 1
             for attempt in range(attempts):
-                self._clear_prefix_snapshots()
+                self._prompts.clear()
                 if self._kv_pool is not None:
                     self._teardown_kv_pool(release_workspace_state=True)
                 self._release_available_sessions()
@@ -11224,7 +10607,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._recent_completed_routes.append(
                 {"request_id": request_id, **copy.deepcopy(metadata)}
             )
-            self._release_row_resources(row, retain_prefix_snapshots=True)
+            self._release_row_resources(row)
             self._rows.pop(request_id, None)
 
     def has_outputs(self, request_ids: Sequence[int]) -> bool:
@@ -11344,7 +10727,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 getattr(self, "_stream_decoders", {}).clear()
                 self._outputs.clear()
                 self._completed_metadata.clear()
-                self._clear_prefix_snapshots()
+                self._prompts.clear()
                 self._dms_prefix_cache = None
                 if self._kv_pool is not None:
                     # The owner's packed workspace holds a private-workspace
@@ -11441,13 +10824,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._resident_batch_owner_pool_key = None
         owner.close()
 
-    def _release_row_resources(
-        self,
-        row: _GGUFResidentLoopRow,
-        *,
-        retain_prefix_snapshots: bool = False,
-    ) -> None:
-        prefix_cache = getattr(self, "_prefix_cache", None)
+    def _release_row_resources(self, row: _GGUFResidentLoopRow) -> None:
         # A row cancelled or reclaimed mid-prefill owns suspended-state buffers
         # (P6b); they must not outlive the row. release() is idempotent.
         suspended = row.resumable_prefill
@@ -11457,12 +10834,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 scratch.release()
                 suspended.scratch = None
         row.resumable_prefill = None
-        if retain_prefix_snapshots:
-            self._promote_prefix_snapshots(row)
-        else:
-            self._drop_prefix_snapshots_for_row(row.request_id)
-        if prefix_cache is not None:
-            prefix_cache.cancel(row.request_id)
+        if row.prompt_run is not None:
+            row.prompt_run.close()
+            row.prompt_run = None
         lease = row.lease
         if lease is None:
             if row.kv_allocation is not None:
@@ -12316,7 +11690,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
             if callable(prefill_batch):
                 chunk_abs_start = int(getattr(session, "position", 0))
-                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
+                snapshot_target = self._begin_in_kernel_prefix_snapshot(
                     row, chunk_abs_start=chunk_abs_start, chunk=chunk
                 )
                 segments = (
@@ -12324,7 +11698,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     if snapshot_target is not None
                     else _gguf_prefix_suffix_segments(
                         chunk_abs_start,
-                        len(row.prompt_ids),
+                        self._prefix_prompt_boundary(row),
                         chunk,
                     )
                 )
@@ -12363,7 +11737,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         if not last_segment:
                             # The segment ended exactly on the deepest prompt-
                             # aligned boundary; capture it before continuing.
-                            self._refresh_prefix_cache(row)
+                            self._publish_prefill(row, 0.0, calls=0)
                         elif final_chunk:
                             result_list = [] if results is None else list(results)
                             if len(result_list) != 1 or result_list[0] is None:
@@ -12372,12 +11746,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                                 )
                             result = result_list[0]
                     if snapshot_target is not None:
-                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
-                        self._register_in_kernel_prefix_snapshot(
-                            row, boundary=snapshot_boundary, snapshot=snapshot
-                        )
+                        self._store_copied_state(row, session.finish_prefix_state_snapshot_in_kernel())
                 except BaseException:
                     if snapshot_target is not None:
+                        self._prefix_copy_under_way = None
                         abort = getattr(
                             session, "abort_prefix_state_snapshot_in_kernel", None
                         )
@@ -13408,7 +12780,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 slot.native_c1_decode_steps += 1
             else:
                 slot.serial_decode_steps += 1
-            self._refresh_prefix_cache(row)
+            self._store_where_it_stands(row)
 
     def _step_native_c1_graph(self, row: _GGUFResidentLoopRow) -> Any:
         slot = row.slot

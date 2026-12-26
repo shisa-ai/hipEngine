@@ -13,7 +13,6 @@ form that suits its architecture:
 
 Prefixes are named by a digest of their token ids and image tags, so prompts
 share the entries of their common beginning and different images never match.
-Models whose whole state lives in the shared page pool use ``RadixCache``.
 """
 from __future__ import annotations
 

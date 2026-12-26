@@ -55,7 +55,7 @@ def test_a_seed_picks_the_same_tokens_from_a_cached_prefix(monkeypatch):
 
     def observed_barrier(self, **counts):
         if empty_cache and not self._rows:
-            self._clear_prefix_snapshots()
+            self._prompts.clear()
             empty_cache.clear()
         return barrier(self, **counts)
 

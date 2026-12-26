@@ -51,7 +51,6 @@ def _runner(monkeypatch, *, profile: str = "production"):
     runner._execution_device_phase_empty = False
     runner._begin_execution_step = lambda: None
     runner._mark_execution_stepped = lambda ids: runner._execution_stepped_request_ids.update(ids)
-    runner._refresh_prefix_cache_at_prompt_boundary = lambda row, lease: None
     runner._native_stream_chunk = lambda row: GenerationStreamChunk(text="")
     runner._finish_native_prefill = lambda row, result, *, native_compact_prefill: setattr(
         row, "slot", SimpleNamespace(generated_ids=[int(result.token_id)])
@@ -113,6 +112,7 @@ def _rows(runner):
         request=_request(0),
         sampling_request=None,
         prompt_ids=(1, 2, 3, 4),
+        prompt_run=None,
         prefill_tokens_seen=0,
         prefill_ms=0.0,
         prefill_chunk_count=0,
@@ -130,6 +130,7 @@ def _rows(runner):
         request=_request(1),
         sampling_request=None,
         prompt_ids=(1, 2),
+        prompt_run=None,
         prefill_tokens_seen=2,
         prefill_ms=0.0,
         prefill_chunk_count=1,

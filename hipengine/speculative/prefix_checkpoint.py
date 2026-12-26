@@ -248,13 +248,23 @@ class PrefixCheckpointStore:
         self._hits += 1
         return entry.payload
 
-    def drop(self, tokens: Sequence[int]) -> bool:
-        """Release and remove the entry for ``tokens``; True when one existed."""
+    def peek(self, tokens: Sequence[int], block_ids: Sequence[int]) -> Any | None:
+        """What ``get`` would return, without counting, moving or dropping anything."""
+
+        entry = self._entries.get(_token_key(tokens))
+        return None if entry is None or entry.block_ids != _block_key(block_ids) else entry.payload
+
+    def drop(self, tokens: Sequence[int], block_ids: Sequence[int] | None = None) -> bool:
+        """Release and remove the entry for ``tokens``; True when one existed.
+
+        With ``block_ids``, only the one that describes those blocks.
+        """
 
         key = _token_key(tokens)
-        entry = self._entries.pop(key, None)
-        if entry is None:
+        entry = self._entries.get(key)
+        if entry is None or block_ids is not None and entry.block_ids != _block_key(block_ids):
             return False
+        del self._entries[key]
         self._release_entry(entry)
         return True
 

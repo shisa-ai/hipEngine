@@ -58,6 +58,8 @@ from hipengine.speculative.policy import plan_speculative_requests
 from hipengine.speculative.serving import SpeculativeMTPServingKey
 from hipengine.speculative.accounting import speculative_output_accounting
 from tests.support.failures import FAULTS, shortage
+from hipengine.generation.qwen35_gguf_prompts import PromptSlot
+from tests.support.gguf_prompts import no_prompts, prompt_runner, store_prompt, stored
 
 
 class _AdapterDouble:
@@ -1100,6 +1102,7 @@ def test_resident_runner_resolves_model_plugin_mtp2_adapter_without_model_branch
     register_gguf_mtp2_adapter(key, factory)
     try:
         runner = object.__new__(Qwen35GGUFResidentModelRunner)
+        runner._prompts = no_prompts()
         runner._mtp2_adapter = None
         runner._mtp2_adapter_resolved = False
         runner.capacity = 1
@@ -1142,6 +1145,7 @@ def test_resident_adapter_uses_generator_default_before_budget_publication(pinne
     register_gguf_mtp2_adapter(key, factory)
     try:
         runner = object.__new__(Qwen35GGUFResidentModelRunner)
+        runner._prompts = no_prompts()
         runner._mtp2_adapter = None
         runner._mtp2_adapter_resolved = False
         runner.capacity = 4
@@ -3889,7 +3893,6 @@ def _recovery_runner_and_adapter(rows):
     runner._execution_committed_request_ids = set()
     runner._rows = rows
     runner._kv_pool = rows[10].lease.session.pool
-    runner._prefix_state_snapshots = {}
     runner._flush_rows = lambda selected: None
     runner._packed_execution_owner = lambda session: session
     adapter = _recovering_adapter()
@@ -3912,6 +3915,7 @@ def _recovery_row(
         request_id=int(request_id),
         native_sampled=False,
         prompt_ids=prompt_ids,
+        prompt_run=None,
         slot=SimpleNamespace(
             generated_ids=list(generated_ids),
             prev_token=int(prev_token),
@@ -3995,7 +3999,9 @@ def test_physical_commit_recovery_does_not_replay_into_shared_prefix_pages(bound
                 closed=boundary == "closed", position=256,
                 block_ids=(99,) if boundary == "mismatched" else (shared_page,),
             )
-            runner._prefix_state_snapshots[prefix] = SimpleNamespace(snapshot=snapshot)
+            stored = {prefix: SimpleNamespace(kept={("recurrent",): snapshot})}
+            for row in rows.values():
+                row.prompt_run = SimpleNamespace(stored=stored.get)
         plan = SimpleNamespace(speculative_request_ids=(10, 20))
         error = _PhysicalTargetCommitError("selected target state may be committed")
         error.target_ids = plan.speculative_request_ids
@@ -7069,7 +7075,6 @@ def test_sampled_prefill_hands_the_row_to_its_mtp_provider(monkeypatch) -> None:
     runner.generator = SimpleNamespace(tokenizer=object(), target_arch="gfx1100")
     runner._route_counts = defaultdict(int)
     runner._fallback_reasons = defaultdict(int)
-    runner._refresh_prefix_cache = lambda row: None
     sampling_request = SimpleNamespace(max_tokens=8)
     runner._prepare_sampled_prefill = lambda row: (sampling_request, object())
 
@@ -7090,6 +7095,7 @@ def test_sampled_prefill_hands_the_row_to_its_mtp_provider(monkeypatch) -> None:
         return SimpleNamespace(
             request_id=7,
             prompt_ids=(1, 2, 3),
+            prompt_run=None,
             slot=None,
             lease=SimpleNamespace(session=SimpleNamespace(position=5), pool_key="pool"),
             native_sampler=False,
@@ -7253,7 +7259,6 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
 
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._resident_batch_owner = None
-    runner._prefix_cache = None
     runner._prefix_phase_add = lambda *a: None
     runner._route_counts = defaultdict(int)
     runner._packed_execution_owner = lambda lease_session: owner
@@ -7275,6 +7280,7 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
         return SimpleNamespace(
             request_id=7,
             prompt_ids=(1, 2, 3),
+            prompt_run=None,
             slot=None,
             lease=SimpleNamespace(session=session, pool_key="pool"),
             native_sampler=False,
@@ -7678,17 +7684,9 @@ def test_prefix_capture_overwrite_applies_owner_host_bound(monkeypatch):
 
     monkeypatch.setattr(executor, "snapshot_prefix_state", snapshot)
     adapter = _prefix_capture_adapter(monkeypatch, executor)
-    from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
-    owner = object.__new__(Qwen35GGUFResidentModelRunner)
-    owner.capacity = 1
-    owner._mtp2_adapter = adapter
-    owner._prefix_state_snapshots = {
-        tuple(range(100, 108)): SimpleNamespace(
-            snapshot=SimpleNamespace(nbytes=10), retained=True)}
-    owner._kv_pool = None
-    owner._prefix_retained_state_bytes_limit = 50
-    owner._prefix_retained_limit = 2
-    owner._prefix_snapshot_limit = 2
+    owner = prompt_runner(limit=50, drafter=adapter)
+    prompt = (1,) * 256
+    store_prompt(owner, prompt, (1,), nbytes=10)
     adapter.owner = owner
     provider = SimpleNamespace(executor=executor)
     target = SimpleNamespace(runtime=SimpleNamespace())
@@ -7701,7 +7699,7 @@ def test_prefix_capture_overwrite_applies_owner_host_bound(monkeypatch):
     assert executor.released == payloads
     assert store.stats().replaced == 1
     assert store.stats().evicted == 1
-    assert tuple(owner._prefix_state_snapshots) == (tuple(range(100, 108)),)
+    assert stored(owner) == [prompt]
 
 
 def test_prefix_checkpoint_capture_takes_one_snapshot_at_the_aligned_boundary(
@@ -7908,7 +7906,7 @@ def test_runner_publishes_the_prefix_capture_key_for_the_boundary_prefix(
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._rows = {
         7: SimpleNamespace(
-            kv_allocation=SimpleNamespace(block_ids=[41, 42, 43, 44, 45])
+            prompt_run=None, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43, 44, 45])
         )
     }
     runner._row = lambda request_id: runner._rows.get(int(request_id))
@@ -7921,37 +7919,32 @@ def test_runner_publishes_the_prefix_capture_key_for_the_boundary_prefix(
     assert runner._prefix_checkpoint_block_ids(7, 256 * 6) is None
     # An unknown request, or one whose allocation is gone, is not an error.
     assert runner._prefix_checkpoint_block_ids(99, 512) is None
-    runner._rows[8] = SimpleNamespace(kv_allocation=None)
+    runner._rows[8] = SimpleNamespace(prompt_run=None, kv_allocation=None)
     assert runner._prefix_checkpoint_block_ids(8, 512) is None
 
 
 def test_provider_checkpoint_is_keyed_by_the_pages_the_cache_holds() -> None:
     """Otherwise one entry without a checkpoint refuses that prefix forever."""
 
-    from hipengine.kvcache.radix import RadixCache
-
-    prompt = tuple(range(600))
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache = cache = RadixCache(block_size=256)
+    tokens, runner = tuple(range(600)), prompt_runner()
     row = SimpleNamespace(
-        prompt_ids=prompt, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43]))
+        prompt_ids=tokens, slot=None, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43]))
+    row.prompt_run = runner._prompts.begin(
+        PromptSlot(runner, row, SimpleNamespace(scratch=None), runner._prompt_pages), tokens)
     runner._row = lambda request_id: row
     assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
 
-    cache.insert(1, prompt[:512], (11, 12))
-    cache.retain_entry(prompt[:512], (11, 12))
-    cache.cancel(1)
-    key = runner._prefix_checkpoint_block_ids(7, 512)
-    assert key == cache.match(prompt).block_ids == (11, 12)
+    store_prompt(runner, tokens[:512], (11, 12))
+    assert runner._prefix_checkpoint_block_ids(7, 512) == (11, 12)
 
-    # A cached prefix of different tokens says nothing about this one.
-    row.prompt_ids = tuple(token + 1 for token in prompt)
+    # A stored prompt of different tokens says nothing about this one.
+    row.prompt_ids = tuple(token + 1 for token in tokens)
     assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
 
 
 def test_runner_captures_provider_prefix_when_radix_is_enabled(monkeypatch) -> None:
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache_mode = "radix"
+    runner._prompts = no_prompts("radix")
     runner._prefix_checkpoint_block_ids = lambda request_id, prefix_len: (1,)
     adapter = SimpleNamespace()
 
@@ -7980,7 +7973,7 @@ def test_runner_captures_provider_prefix_when_radix_is_enabled(monkeypatch) -> N
     assert adapter.prefix_checkpoint_key is None
 
     monkeypatch.setenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", "4")
-    runner._prefix_cache_mode = "off"
+    runner._prompts = no_prompts()
     runner._configure_mtp2_prefix_checkpoint_capture(adapter)
     assert adapter.prefix_checkpoint_capacity == 0
     assert adapter.prefix_checkpoint_key is None

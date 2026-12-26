@@ -62,10 +62,13 @@ class PromptRun:
         self._reuse, self._state, self.prompt_tokens, self.start = reuse, state, prompt_tokens, 0
         self._names: dict[int, bytes] = {}  # Of every beginning that ends with a full step.
         self._passing: StoredPrefix | None = None  # What ``here`` stored last.
-        self.unfit = False  # Whether a stored beginning lacked a part that this session needs.
         self._saved = 0  # What ends before was stored when it was read, or never will be.
         self._tail: StoredPrefix | None = None  # What the next step to be saved continues.
         self._loan: Any = None
+
+    @property
+    def session(self) -> Any:
+        return None if self._state is None else self._state.session
 
     @property
     def last(self) -> int:
@@ -119,6 +122,11 @@ class PromptRun:
         if state is not None and not state.follows and len(tokens) % state.step == 0 and state.reaches(len(tokens), len(tokens)):
             self._passing = self._reuse._save_passing(state, tokens, tags, self._passing)
 
+    def stored(self, tokens: Sequence[int], tags: Any = None) -> StoredState | None:
+        """What is stored of exactly ``tokens``, if anything is. It stays only until the next call."""
+
+        return None if self._state is None else self._reuse._find(self._state, tokens, tags)
+
     def close(self) -> None:
         """The prompt has been read, or given up."""
 
@@ -161,6 +169,13 @@ class PromptReuse:
     @property
     def nbytes(self) -> int:
         return self._store.nbytes
+
+    @property
+    def counts(self) -> dict[str, int]:
+        """What happened since the start, for reports."""
+
+        store = self._store
+        return {"hits": store.hits, "misses": store.misses, "saves": store.saves, "evictions": store.evictions}
 
     def configure(self, config: Any) -> None:
         """Bind ``--prefix-cache``."""
@@ -253,14 +268,8 @@ class PromptReuse:
             run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
             return run
         live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
-
-        def usable(stored: StoredState) -> bool:
-            fits = state.fits(stored)
-            run.unfit |= not fits
-            return fits
-
         with self._lock:
-            entry = self._store.find(ids, tags, scope=state.scope, usable=usable)
+            entry = self._store.find(ids, tags, scope=state.scope, usable=state.fits)
             run._loan = self._store.borrow(entry)
             run._loan.__enter__()
         try:
@@ -345,18 +354,16 @@ class PromptReuse:
                 return old
             if old is not None and not old.turn and not old.leases and self._store.get(old.key) is old:
                 self._store.remove(old)
-            entry = self._save_one(state, names, end, end, None)
+            own = [entry for entry in map(self._store.get, names.values()) if entry is not None]
+            with self._store.borrow(own[-1] if own else None):  # It does not make room for this.
+                entry = self._save_one(state, names, end, end, None)
             if entry is not None:
                 entry.turn = False
-                for name in names.values():
-                    if name != entry.key:
-                        self._store.get(name)
+                for prompt in own:
+                    self._store.get(prompt.key)
             return entry
 
-    def stored(self, session: Any, ids: Sequence[int], tags: Any = None) -> StoredState | None:
-        """What is stored of exactly ``ids``, if anything is. It stays only until the next call."""
-
-        state = SessionState(session)
+    def _find(self, state: SessionState, ids: Sequence[int], tags: Any) -> StoredState | None:
         with self._lock:
             entry = self._store.get(prefix_keys(ids, (len(ids),), tags, state.scope)[len(ids)])
             return None if entry is None else entry.state

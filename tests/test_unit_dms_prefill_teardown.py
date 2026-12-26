@@ -10,6 +10,7 @@ from hipengine.generation.qwen35_gguf import (
 from hipengine.runtime.qwen35_gguf_runner import (
     Qwen35GGUFFullStackRunner, Qwen35GGUFResidentSession,
 )
+from tests.support.gguf_prompts import no_prompts
 
 
 def _unprepared(cls):
@@ -62,7 +63,7 @@ def test_failed_drain_retains_shared_weights_and_public_close_is_retryable(surfa
     model._kv_pool = None
     model._mtp2_adapter = None
     model._flush_all_packed_owners = lambda: None
-    model._clear_prefix_snapshots = lambda: None
+    model._prompts = no_prompts()
     model._release_available_sessions = lambda: None
     owner = {'model': model, 'generator': generator, 'shared': shared}[surface]
     with pytest.raises(RuntimeError, match='did not quiesce'):

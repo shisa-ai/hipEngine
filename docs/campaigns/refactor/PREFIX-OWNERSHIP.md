@@ -16,8 +16,8 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | --- | --- | --- |
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
-| **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3 | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families) and [NemoChonk](#nemochonk-and-the-parts-of-a-state) use it | Generators no longer implement common policy |
+| **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
+| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state) and [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages) use it | Generators no longer implement common policy |
 | **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state). Open: [shared segments and storage on the host](#what-qwen-needs-from-the-contracts) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
@@ -99,7 +99,7 @@ Read from the code on 26 December 2026.
 
 | Family | State | Store | Checkpoints | Limit |
 | --- | --- | --- | --- | --- |
-| Qwen GGUF, paged | Shared pages and a recurrent snapshot | `RadixCache` | 256-token pages | A quarter of the free memory, from 1 to 32 GiB |
+| Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens | A quarter of the free memory, from 1 to 32 GiB |
 | Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
 | Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | Where two prompts parted, and 32 tokens before the end | Four copies, one session |
 | Qwen GGUF, DMS from a metadata path | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
@@ -280,6 +280,35 @@ The review of this stage found three errors where eviction meets the pool. All o
 | When several stored prompts failed to release, only the first error was raised, and it could hide a device fault | All of them are raised as one group |
 
 Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
+
+### Qwen GGUF on shared pages
+
+`generation/qwen35_gguf_prompts.py` states what a slot has: its pages, the recurrent state, and for a drafting request the drafter's checkpoint. The trie, the two kinds of stored state (of running and of finished requests), the search for a usable one, the trimming and the reports are gone from the generator.
+
+Two things in the shared code are new, and neither names Qwen:
+
+- **A copy can be costly.** Copying this recurrent state waits for the device, so a part can say `costly`. Then a prompt is stored once, at its last full page, and not at the last two.
+- **What a session generates never pushes out its own prompt.** A state saved while decoding takes the place of the one before it. If only one state fits, the prompt's stays, because more clients send that again.
+
+What changed for users:
+
+| Before | Now |
+| --- | --- |
+| A stored beginning belonged to its running request and was kept or dropped at the end | It is stored once and stays by the common rules, also if the request is cancelled |
+| A drafting request whose longest beginning had no drafter checkpoint started cold | It uses the longest beginning that has one |
+| An exact repeat of a prompt of `256 n` tokens reported `full_prompt_boundary_requires_suffix` | It reports `miss`, with no matched tokens |
+| The report counted `snapshot_promotions` and `partial_block_misses` | Both are gone, because nothing is promoted and a part of a page never matches |
+
+Measured on `zbook` (gfx1151) through the server with four slots, the code before (`c11eace9b`) against this code. 54 requests to each model: conversations of three turns up to 10,000 tokens, exact repeats, a long answer that is sent back, four requests at once that share a beginning, with and without drafts.
+
+| Model | Texts | Tokens from the cache | Time for all |
+| --- | --- | --- | --- |
+| Qwen3.8-27B Q4_K_M | Same, 54 of 54 | The same 102,144 | 577 s before, 628 s now |
+| Qwen3.6-35B-A3B Q4_K_M | Same, 54 of 54 | The same 102,144 | 241 s before, 230 s now, 256 s for the old code once more |
+
+The times say little: they move by 6% between two runs of the old code, and the new code ran second on the 27B.
+
+This comparison found an error that is older than the campaign. A follow-up on Qwen3.6-35B-A3B failed when it resumed from a stored beginning and its next step ended past 8,192 tokens. The check that allows a snapshot inside the prefill looked at the step, and the choice of the kernel at the whole context. Both now ask the same function. Releases 0.11.0 to 0.12.1 have the error.
 
 ### What Qwen needs from the contracts
 

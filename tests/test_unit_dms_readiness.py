@@ -96,13 +96,11 @@ def test_release_records_observed_format_before_closing_the_store():
     gen._record_dms_serving_policy(session)
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
     runner.generator = gen
-    runner._prefix_cache = None
-    runner._drop_prefix_snapshots_for_row = lambda request_id: None
     runner._close_c1_decode_graph = lambda row: None
     runner._resident_batch_owner = None
     closed = []
     session.close = lambda: closed.append(True)
-    row = SimpleNamespace(resumable_prefill=None, lease=SimpleNamespace(session=session),
+    row = SimpleNamespace(resumable_prefill=None, prompt_run=None, lease=SimpleNamespace(session=session),
                           kv_allocation=None, request_id=7)
     runner._release_row_resources(row)
     assert closed == [True]

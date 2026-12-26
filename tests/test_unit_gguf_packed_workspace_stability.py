@@ -24,6 +24,7 @@ import hipengine.runtime.qwen35_gguf_runner as gguf_runner
 from tests.test_unit_qwen35_gguf_prefill_scratch_liveness import (
     _install_fake_device,
 )
+from tests.support.gguf_prompts import no_prompts
 
 
 class _AllocRecorder:
@@ -1652,11 +1653,7 @@ def test_engine_close_releases_the_owner_workspace_before_the_pool(monkeypatch) 
         "_flush_all_packed_owners",
         lambda self: None,
     )
-    monkeypatch.setattr(
-        gguf_engine.Qwen35GGUFResidentModelRunner,
-        "_clear_prefix_snapshots",
-        lambda self: None,
-    )
+    runner._prompts = no_prompts()
 
     runner.close()
 

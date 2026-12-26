@@ -32,6 +32,7 @@ from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
 from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
+from tests.support.gguf_prompts import no_prompts, without_prompts
 
 
 class _FakeTokenizer:
@@ -2607,6 +2608,7 @@ def test_gguf_sampled_packed_unavailable_reports_model_serial_fallback(monkeypat
     runner = qwen35_gguf.Qwen35GGUFResidentModelRunner.__new__(
         qwen35_gguf.Qwen35GGUFResidentModelRunner
     )
+    without_prompts(runner)
     runner.generator = generator
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
@@ -2706,6 +2708,7 @@ def test_gguf_resident_stream_reuses_registered_sampler_plan(monkeypatch) -> Non
     runner = qwen35_gguf.Qwen35GGUFResidentModelRunner.__new__(
         qwen35_gguf.Qwen35GGUFResidentModelRunner
     )
+    without_prompts(runner)
     runner.generator = SimpleNamespace(tokenizer=_FakeTokenizer())
 
     monkeypatch.setattr(
@@ -2831,9 +2834,7 @@ def test_gguf_resident_full_prefill_uses_block_table_path_when_required(
     )
     runner.generator = SimpleNamespace(tokenizer=_FakeTokenizer())
     runner._route_counts = Counter()
-    runner._prefix_cache = None
-    runner._prefix_cache_mode = "off"
-    runner._refresh_prefix_cache = lambda candidate: None
+    runner._prompts = no_prompts()
     runner._mtp2_adapter = None
     runner._mtp2_adapter_resolved = True
 
@@ -2914,7 +2915,6 @@ def test_gguf_resident_sampled_prefill_uses_block_table_path_when_required(
     runner.generator = SimpleNamespace(tokenizer=_FakeTokenizer())
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._prefix_cache = None
     runner._prefix_phase_add = lambda *args: None
 
     runner._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
@@ -3947,8 +3947,7 @@ def test_gguf_resident_runner_retains_packed_workspace_across_reclaim() -> None:
             qwen35_gguf.Qwen35GGUFResidentModelRunner
         )
         runner.capacity = capacity
-        runner._prefix_cache = None
-        runner._prefix_state_snapshots = {}
+        runner._prompts = no_prompts()
         runner._available = []
         runner._kv_pool = None
         runner._kv_graph_invalidation_count = 0
@@ -4417,12 +4416,10 @@ def test_gguf_resident_runner_skips_sampling_for_nonfinal_prefill_chunks() -> No
         qwen35_gguf.Qwen35GGUFResidentModelRunner
     )
     runner._route_counts = Counter()
-    runner._refresh_prefix_cache = lambda row: None
     runner._mtp2_adapter = None
     runner._mtp2_adapter_resolved = True
     runner._prefix_phase_ms = Counter()
     runner._prefix_phase_calls = Counter()
-    runner._prefix_cache = None
 
     runner._prefill_native_chunk(row, (10, 11), final_chunk=False)
 
@@ -4472,8 +4469,7 @@ def test_gguf_resident_direct_int8_buffers_scheduler_chunks_for_exact_full_prefi
         qwen35_gguf.Qwen35GGUFResidentModelRunner
     )
     runner._fallback_reasons = Counter()
-    runner._prefix_cache = None
-    runner._prefix_cache_mode = "off"
+    runner._prompts = no_prompts()
 
     runner._prefill_native_chunk(row, (10, 11), final_chunk=False)
 
@@ -4530,9 +4526,7 @@ def test_gguf_resident_native_prefill_falls_back_when_packed_route_refuses_conte
     )
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._prefix_cache = None
-    runner._prefix_cache_mode = "off"
-    runner._refresh_prefix_cache = lambda row: None
+    runner._prompts = no_prompts()
     runner._resolved_mtp2_adapter = lambda: None
     runner._finish_native_prefill = (
         lambda row, result, *, native_compact_prefill: finished.append(
@@ -4590,9 +4584,7 @@ def test_gguf_resident_native_prefill_keeps_block_table_route_fail_closed() -> N
     )
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._prefix_cache = None
-    runner._prefix_cache_mode = "off"
-    runner._refresh_prefix_cache = lambda row: None
+    runner._prompts = no_prompts()
     runner._resolved_mtp2_adapter = lambda: None
 
     with pytest.raises(NotImplementedError, match="requires context < 1024"):
@@ -5324,6 +5316,8 @@ def test_resident_ar_packed_prefill_survives_one_over_long_lane(monkeypatch) -> 
             request_id=request_id,
             prompt_ids=prompt,
             request=SimpleNamespace(deadline_at=None, cancellation_token=None),
+            prompt_run=None,
+            prefix_eligible=False,
             lease=FakeLease(request_id),
             native_greedy=True,
             slot=None,
@@ -5337,7 +5331,6 @@ def test_resident_ar_packed_prefill_survives_one_over_long_lane(monkeypatch) -> 
 
     owner = FakeOwner()
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache = None
     runner.generator = SimpleNamespace(_ar_packed_prefill_enabled=lambda: True)
     runner.packed_prefill_max_rows = 8
     runner._route_counts = Counter(native_full_prefill_rows=0)
@@ -5345,7 +5338,6 @@ def test_resident_ar_packed_prefill_survives_one_over_long_lane(monkeypatch) -> 
     runner._packed_execution_owner = lambda session: owner
     runner._begin_mtp2_prompt_streaming = lambda _rows: [None] * len(prompts)
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None
-    runner._refresh_prefix_cache = lambda _row: None
     runner._finish_native_prefill = lambda *args, **kwargs: None
     monkeypatch.setenv("HIPENGINE_GGUF_AR_PACKED_PREFILL", "1")
 
@@ -5426,6 +5418,8 @@ def test_resident_packed_prefill_falls_back_when_the_slab_hits_the_context_bound
             request_id=request_id,
             prompt_ids=prompt,
             request=SimpleNamespace(deadline_at=None, cancellation_token=None),
+            prompt_run=None,
+            prefix_eligible=False,
             lease=FakeLease(request_id),
             native_greedy=True,
             native_sampled=False,
@@ -5452,9 +5446,7 @@ def test_resident_packed_prefill_falls_back_when_the_slab_hits_the_context_bound
     runner._packed_execution_owner = lambda session: owner
     runner._begin_mtp2_prompt_streaming = lambda _rows: [None] * len(tuple(_rows))
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None
-    runner._prefix_cache = None
-    runner._prefix_cache_mode = "off"
-    runner._refresh_prefix_cache = lambda _row: None
+    runner._prompts = no_prompts()
     runner._finish_native_prefill = lambda *args, **kwargs: None
     monkeypatch.setenv("HIPENGINE_GGUF_AR_PACKED_PREFILL", "1")
 
@@ -5644,6 +5636,8 @@ def test_resident_ar_packed_prefill_groups_mixed_prompt_lengths(monkeypatch) -> 
             request_id=request_id,
             prompt_ids=prompt,
             request=SimpleNamespace(deadline_at=None, cancellation_token=None),
+            prompt_run=None,
+            prefix_eligible=False,
             lease=FakeLease(request_id),
             native_greedy=True,
             slot=None,
@@ -5657,7 +5651,6 @@ def test_resident_ar_packed_prefill_groups_mixed_prompt_lengths(monkeypatch) -> 
 
     owner = FakeOwner()
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache = None
     runner.generator = SimpleNamespace(_ar_packed_prefill_enabled=lambda: True)
     runner.packed_prefill_max_rows = 8
     runner._route_counts = Counter(native_full_prefill_rows=0)
@@ -5665,7 +5658,6 @@ def test_resident_ar_packed_prefill_groups_mixed_prompt_lengths(monkeypatch) -> 
     runner._packed_execution_owner = lambda session: owner
     runner._begin_mtp2_prompt_streaming = lambda _rows: [None] * len(prompts)
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None
-    runner._refresh_prefix_cache = lambda _row: None
     runner._finish_native_prefill = lambda *args, **kwargs: None
     monkeypatch.setenv("HIPENGINE_GGUF_AR_PACKED_PREFILL", "1")
 

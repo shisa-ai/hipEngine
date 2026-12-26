@@ -3,66 +3,60 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
+from tests.support.gguf_prompts import prompt, prompt_runner, store_prompt, stored
 
 
-def _runner(entries, discard):
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._mtp2_adapter = SimpleNamespace(discard_prefix_checkpoint=discard)
-    runner._kv_pool, runner.capacity, runner._prefix_retained_state_bytes_limit = None, 1, 0
-    runner._prefix_state_snapshots = entries
-    runner._prefix_snapshot_evictions = 0
-    runner._prefix_retained_evictions_by_reason = {}
-    return runner
+def _runner(discard):
+    return prompt_runner(drafter=SimpleNamespace(discard_prefix_checkpoint=discard))
 
 
-def test_clear_attempts_every_prefix_after_one_release_failure():
+def test_clear_attempts_every_prefix_and_tries_what_failed_again():
     events = []
-    def discard(tokens):
-        events.append(("provider", tokens))
-        if tokens == (1,):
+
+    def discard(tokens, pages):
+        events.append(("provider", tokens[0]))
+        if len(events) < 4 and tokens == prompt(1):
             raise RuntimeError("first prefix release failed")
-    entries = {key: SimpleNamespace(
-        retained=False,
-        snapshot=SimpleNamespace(close=lambda key=key: events.append(("state", key))),
-    ) for key in ((1,), (2,))}
-    runner = _runner(entries, discard)
+
+    runner = _runner(discard)
+    for token in (1, 2):
+        store_prompt(runner, prompt(token), (token,), close=lambda token=token: events.append(("state", token)))
     with pytest.raises(RuntimeError, match="first prefix release failed"):
-        runner._clear_prefix_snapshots()
-    assert runner._prefix_state_snapshots == {}
-    assert events == [("provider", (1,)), ("state", (1,)),
-                      ("provider", (2,)), ("state", (2,))]
+        runner._prompts.clear()
+    assert stored(runner) == [] and not +runner._kv_pool.refs
+    assert events == [("state", 1), ("provider", 1), ("state", 2), ("provider", 2)]
+    runner._prompts.clear()
+    assert events[4:] == [("provider", 1)]
+    runner._prompts.clear()
+    assert len(events) == 5
 
 
 def test_a_failed_release_is_reported_although_the_account_fails_too():
-    def discard(tokens):
+    def discard(tokens, pages):
         raise RuntimeError("prefix release failed")
-    def settle(retained):
+
+    def settle(states):
         raise MemoryError("arena release failed")
-    runner = _runner({(1,): SimpleNamespace(retained=False, snapshot=None)}, discard)
-    runner._settle_stored_state = settle
+
+    runner = _runner(discard)
+    store_prompt(runner, prompt(1), (1,))
+    runner._prompts.settle = settle
     with pytest.raises(ExceptionGroup, match="prefix release failed; arena release failed") as caught:
-        runner._clear_prefix_snapshots()
+        runner._prompts.clear()
     assert [type(error) for error in caught.value.exceptions] == [RuntimeError, MemoryError]
 
 
 def test_provider_discard_failure_does_not_leak_target_prefix():
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
     events = []
-    def discard(tokens):
+
+    def discard(tokens, pages):
         events.append("provider")
         raise RuntimeError("provider release failed")
-    runner._mtp2_adapter = SimpleNamespace(discard_prefix_checkpoint=discard)
-    runner._prefix_cache = SimpleNamespace(evict_entry=lambda tokens: events.append("cache"))
-    runner._kv_pool = SimpleNamespace(release_blocks=lambda blocks: events.append("blocks"))
-    runner._prefix_state_snapshots = {(1, 2): SimpleNamespace(
-        retained=True, block_ids=(9,),
-        snapshot=SimpleNamespace(close=lambda: events.append("state")),
-    )}
-    runner._prefix_snapshot_evictions = 0
-    runner._prefix_retained_evictions_by_reason = {}
+
+    runner = _runner(discard)
+    store_prompt(runner, prompt(1), (9,), close=lambda: events.append("state"))
+    assert runner._kv_pool.refcount(9) == 1
     with pytest.raises(RuntimeError, match="provider release failed"):
-        runner._evict_prefix_snapshot((1, 2), reason="test")
-    assert events == ["provider", "cache", "blocks", "state"]
-    assert runner._prefix_state_snapshots == {}
-    assert runner._prefix_snapshot_evictions == 1
+        runner.evict_prefix_cache_for_pressure(1)
+    assert events == ["state", "provider"]
+    assert stored(runner) == [] and runner._kv_pool.refcount(9) == 0

@@ -28414,6 +28414,11 @@ class Qwen35GGUFResidentSession:
         if self._packed_slots.waits_for(self):
             self._flush_packed_decode_before(work, stream=stream)
 
+    def finish_own_writes(self) -> None:
+        """Write this session's deferred results into its own state and pages, before others may read them."""
+
+        self._use_own_state("sharing K/V pages", stream=0)
+
     def _require_verified_rows(self, deferred: object, session: object) -> None:
         """The slot must still hold the rows a verification left for ``session``."""
 

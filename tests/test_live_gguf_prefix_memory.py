@@ -55,9 +55,11 @@ def _live():
 def _owned(loop):
     """Device memory of stored state, by address: live, idle and in quarantine."""
 
+    from hipengine.generation.qwen35_gguf_prompts import snapshots
+
     owned = {}
-    for entry in loop._prefix_state_snapshots.values():
-        owned.update(entry.snapshot.device_allocations)
+    for snapshot in snapshots(loop._prompts.states()):
+        owned.update(snapshot.device_allocations)
     for arenas in loop._known_prefix_arena_pools():
         owned.update(arenas.device_allocations)
     store = loop._mtp2_adapter._prefix_checkpoint_store_instance
@@ -163,7 +165,7 @@ def test_stored_prompts_under_memory_pressure(monkeypatch):
 
         with ThreadPoolExecutor(12) as threads:
             results = list(threads.map(session, range(12)))
-        evictions = dict(loop._prefix_retained_evictions_by_reason)
+        evictions = loop._prefix_cache_observability()["retained_snapshot_evictions_by_reason"]
         assert sum(evictions.values()) > 0, results
 
         # Rest: every request is done. The account agrees with the device.
@@ -176,12 +178,12 @@ def test_stored_prompts_under_memory_pressure(monkeypatch):
         settle()
         warm_accepted = accepted[-1]
         assert warm[2] > 0 and sum(warm_accepted) > 0
-        loop._clear_prefix_snapshots()
+        loop._prompts.clear()
         assert not any(item.name == "stored_prompts" for item in loop._kv_pool.resident_consumers)
         cold = ask(prompt, tokens=48, speculative_mtp=True)
         settle()
         assert cold[2] == 0 and cold[0] == warm[0] and accepted[-1] == warm_accepted
         print({"evictions": evictions, "owned": sum(owned.values()), "charged": charged,
-               "entries": len(loop._prefix_state_snapshots), "results": results, "accepted": sum(warm_accepted)})
+               "entries": len(loop._prompts), "results": results, "accepted": sum(warm_accepted)})
     # Closing the server frees what the store still owned.
     assert not set(owned) & set(_live())

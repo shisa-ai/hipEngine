@@ -415,16 +415,18 @@ def test_a_short_pool_keeps_prompts_whose_pages_a_running_request_holds(setup):
     memory, reuse = setup
     pool = Pool(40)
     running, other = Paged(memory, pool), Paged(memory, pool, 1)
-    read_all(reuse, running, A)
+    with reuse.prompt(running, A) as run:
+        running.read(A)
+        run.done(len(A))
     read_all(reuse, other, B)
     pool.restore_prefix(1, ())
-    held = {end for end in (4, 8, 12, 16, 20) if reuse.stored(running, A[:end])}
+    held = {end for end in (4, 8, 12, 16, 20) if run.stored(A[:end])}
     assert held == {4, 8, 12, 16, 20}
     while pool.reclaim():
         pass
     # Dropping the stored beginnings of A would free nothing while its slot has the pages.
-    assert held == {end for end in held if reuse.stored(running, A[:end])}
-    assert not any(reuse.stored(running, B[:end]) for end in (12, 16, 20))
+    assert held == {end for end in held if run.stored(A[:end])}
+    assert not any(run.stored(B[:end]) for end in (12, 16, 20))
     pool.restore_prefix(0, ())
     while pool.reclaim():
         pass
@@ -534,19 +536,38 @@ def test_what_a_session_generates_is_stored_once_and_goes_first(setup):
     assert reuse.give_way() and [entry.tokens for entry in reuse._store] == [36, 40]
 
 
+def test_what_a_session_generates_never_costs_its_own_prompt(setup):
+    memory, reuse = setup
+    pool, reuse.most = Pool(60), 1
+    read_all(reuse, Hybrid(memory, pool, 1), B)
+    model = Hybrid(memory, pool)
+    run = reuse.begin(model, A)
+    model.read(A[:20])
+    run.done(20)
+    model.read([*A[20:], 1, 2])
+    run.here([*A, 1, 2])  # There is only room for one. Clients send the prompt again more often than the answer.
+    assert model.copies == [20, 24] and [entry.tokens for entry in reuse._store] == [20]
+    reuse.most = 2
+    read_all(reuse, Hybrid(memory, pool, 1), B)
+    model.read([1, 2, 3, 4])
+    run.here([*A, 1, 2, 1, 2, 3, 4])  # Now that of another prompt goes, which was used longer ago.
+    run.close()
+    assert [entry.tokens for entry in reuse._store] == [20, 28]
+
+
 def test_a_drafting_request_uses_the_longest_beginning_that_has_its_part(setup):
     memory, reuse = setup
     pool = Pool(60)
     read_all(reuse, Hybrid(memory, pool, drafting=True), A[:9])
     read_all(reuse, Hybrid(memory, pool), A)
     run = reuse.begin(Hybrid(memory, pool, drafting=True), A)
-    assert run.start == 8 and run.unfit
+    assert run.start == 8
     run.close()
     # It stores the long one again, now with its part. Then both kinds can use it.
     read_all(reuse, Hybrid(memory, pool, drafting=True), A)
     for drafting in (True, False):
         run = reuse.begin(Hybrid(memory, pool, drafting=drafting), A)
-        assert run.start == 20 and not run.unfit
+        assert run.start == 20
         run.close()
     assert [entry.tokens for entry in reuse._store] == [8, 20]
 
