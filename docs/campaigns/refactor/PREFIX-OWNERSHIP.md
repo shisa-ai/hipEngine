@@ -18,10 +18,12 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3 | How many prompts stay depends on memory and reuse, not on request slots |
 | **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families) and [NemoChonk](#nemochonk-and-the-parts-of-a-state) use it | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state) | The existing strategies work without their own coordination |
-| **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay | Drafting does not turn off reuse of the target's state |
-| **P6. Inheritance** | Capabilities come from the registered backend and model metadata | An ordinary new model reuses prompts with no prefix code |
-| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure | Correct output, real reuse, safe eviction and true accounting |
+| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state). Open: [shared segments and storage on the host](#what-qwen-needs-from-the-contracts) | The existing strategies work without their own coordination |
+| **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
+| **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
+| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the three families that moved | Correct output, real reuse, safe eviction and true accounting |
+
+P3 to P5 overlap, and work done in one of them is not repeated in another. What counts is the last column.
 
 Take Hy4 and Muse Glimmer as the first pair. NemoChonk is the counterexample with recurrent state. Qwen's paged and DMS paths check that the contract is not just a wrapper around copied blocks. Do not force one physical representation on all of them.
 
@@ -248,7 +250,8 @@ Measured on Nano (95B), gfx1151 (`zbook`), 14 prompts of real text from 700 to 9
 
 | Comparison | Result |
 | --- | --- |
-| Logits for the first output token, restored against cold | Same bits, 14 of 14 |
+| Logits for the first output token, restored against cold, in the calls of the library | Same bits, 14 of 14 |
+| The same for six of the prompts in the calls of the server | Same bits, 6 of 6 |
 | The same logits, this code against `5d1c01481`, also with the server's calls | Same bits, 40 of 40 |
 | Time to the first token, 9,000 tokens, cold and restored | 8.02 s and 0.49 s; before 8.07 s and 0.49 s |
 | Two running prompts share 1,536 tokens, one is cancelled, a third takes its slot, and three of six stored prompts go for lack of pages | The other two give the same bits as alone, whichever is cancelled |
@@ -268,7 +271,29 @@ Direct drafting calls (`generate_speculative_mtp_detailed` on the generator, whi
 
 NemoChonk Flash 422B was not measured. Its state uses the same code, with 59 MB for each stored prompt.
 
+The review of this stage found three errors where eviction meets the pool. All of them were older than the coordinator, and each has a test that fails on the old code:
+
+| Finding | Correction |
+| --- | --- |
+| A writer that shares a page with a stored prompt was refused when the pool was full. Dropping that prompt had left the page to the writer alone, but the pool still waited for a free one | The writer stops asking once the page is its own. A stored prompt that shares just this page counts as one that helps, so no other conversation goes for it |
+| A failed copy of a page lost the new page for good | It goes back to the pool. After a device fault it stays in use, because the device may still write to it. The slot keeps its old page table either way, and a table that an error kept from the device is sent before the next write |
+| When several stored prompts failed to release, only the first error was raised, and it could hide a device fault | All of them are raised as one group |
+
 Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
+
+### What Qwen needs from the contracts
+
+**A drafter answers with a position, not with yes or no.** `SessionState.fits` asks whether every part of a session is in the stored state. For NemoChonk that is enough. A Qwen drafter can often go on without having been stored: MTP replays a few tokens of the target, DFlash2 rebuilds its window, and either can sit out the first cycles. So a missing or shorter provider state must not cost the target its match. The coordinator takes the target's longest beginning, and the provider says from where it has to read again, and what that costs.
+
+**Memory is asked for, not added up.** A stored state in Qwen 4 can share its segments with others, hold logits, and move to the host. A strategy therefore reports owners and not views:
+
+- Each physical owner counts once, however many stored states refer to it.
+- Device and host memory have a budget each.
+- What is idle or in quarantine counts until it is free.
+- What dropping a state frees is a question of its own.
+- What a session reserves comes from the sizing of its context.
+
+Neither goes into `SessionState` as a field that one family needs. They extend the parts and the store.
 
 ### What a failure may cost
 
