@@ -413,7 +413,7 @@ class PromptReuse:
                 if settled and not many:
                     return True
                 with self._store.hold(*(() if entry is None else (entry,))):
-                    if self._store.evict():
+                    if self._store.evict(move=not many):
                         continue
                 if settled and entry is not None and entry.parent is not None and entry.parent.leases:
                     return True  # It takes the place of what it continues, as soon as that is returned.

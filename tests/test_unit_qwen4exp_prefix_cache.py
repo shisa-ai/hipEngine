@@ -539,6 +539,24 @@ def test_the_host_keeps_what_is_worth_most_and_nothing_without_a_limit():
         assert not arena.host_live
 
 
+def test_a_limit_on_the_number_counts_those_on_the_host():
+    """A move there made room for bytes, and the number stayed the same."""
+    arena = _HostArena()
+    reuse, runner = _reuse(arena, _size(900) + 4 * STATE, host_limit=1 << 20), _ArenaRunner(arena)
+    prompts = [_tokens(900, seed=seed) for seed in range(40, 44)]
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+    assert reuse.counts["host_moves"] and len(reuse.states()) >= 4
+    reuse.most = 2
+    assert reuse.fit() and len(reuse.states()) == 2
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+        assert len(reuse.states()) <= 2
+    assert _probe(reuse, runner, [*prompts[-1], 1]) == 900
+    reuse.close()
+    assert not arena.host_live
+
+
 def _probe(reuse, runner, tokens):
     runner.reset()
     with reuse.prompt(FlashNextPrompt(runner, len(tokens)), tokens) as run:

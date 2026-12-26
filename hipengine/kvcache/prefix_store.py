@@ -235,17 +235,18 @@ class PrefixStore:
 
         return self.hold(*(() if entry is None else entry.chain()))
 
-    def evict(self, helps: Callable[[Any], int] | None = None) -> bool:
+    def evict(self, helps: Callable[[Any], int] | None = None, *, move: bool = True) -> bool:
         """Drop the entry that is worth least, of those that no other needs and nobody borrows.
 
         ``eviction_order`` says which. If something is short, only the states that ``helps``
         rates highest are considered. One that it rates 0 stays, because dropping it is for nothing.
-        With room on the host, its memory moves there, and it can still be matched.
+        With room on the host, its memory moves there, and it can still be matched. Not without ``move``:
+        then there are too many, wherever they are.
         """
-        entry = self._least(helps, lambda e: e.nbytes or not e.hosted)
+        entry = self._least(helps, lambda e: not move or e.nbytes or not e.hosted)
         if entry is None:
             return False
-        if self._move(entry):
+        if move and self._move(entry):
             self.moves += 1
         else:
             self._drop(entry)
