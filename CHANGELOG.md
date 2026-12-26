@@ -8,6 +8,18 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
+- **Full model length.** Several models stopped far below the length they were published
+  with: Hy4.1 Flash at 131,072 of 1,048,576 tokens, Laguna S 2.1 at 4,096 of 262,144,
+  YuE2 at 16,000 of 24,576, and VibeVoice at 16,000 of 65,536 or 131,072. Gemma 4 with
+  INT8 history and some Llama models stopped near 15,800. Now memory is the only limit.
+- **Hy4 keeps memory free.** Stored prompts of Hy4 and Hy4.1 Flash now leave 8 GiB of
+  system memory. Before, a long conversation could use all of it, and Linux then ended
+  other programs. A request that does not fit fails with an out-of-memory error.
+- **Longer context by default.** Hy4.1, Laguna, Maple, Muse Glimmer, Gemma 4, NemoChonk
+  and VibeVoice started with 4,096 to 32,768 tokens unless you asked for more. They now
+  start with the model's full length, or as much as half of the free memory holds. Set
+  `--max-context-tokens` to use less memory. See
+  [Context length](docs/API.md#context-length).
 - **One rule for seeds.** A seed now draws the same numbers with the GPU sampler, the
   host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
   request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.

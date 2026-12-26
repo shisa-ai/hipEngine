@@ -34,8 +34,9 @@ Read the `LICENSE.md` that comes with the model before offering it to others.
 | KV cache and sparse-attention index | FP8 | about 62 MiB per 8,192 tokens |
 
 The weights take 97.7 GiB. With eight request slots, the GPU uses 104.4 GiB at
-the default context of 32,768 tokens and 106.6 GiB at 131,072. Use a machine
-with 128 GB and let the GPU address 120 GiB of it.
+a context of 32,768 tokens and 106.6 GiB at 131,072. Use a machine with 128 GB
+and let the GPU address 120 GiB of it. Without `--max-context-tokens` the server
+picks a [length that fits](../API.md#context-length).
 
 Requests and stored prefixes share the KV pool. It holds every slot at full
 context, and at least four contexts while the prefix cache is on, up to 4 GiB

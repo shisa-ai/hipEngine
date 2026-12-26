@@ -86,8 +86,9 @@ contract and response metadata.
   heads when a resident score row would exceed 64 KiB of shared memory. The
   fallback preserves the strict reduction order and batches at most four query
   rows to bound per-layer global scratch. Other head geometries retain their
-  shared-memory capability limit. Available GPU memory can impose a lower
-  practical capacity; the default context is 8192.
+  shared-memory capability limit. The INT8 KV path has no such limit. Without
+  `--max-context-tokens` the server picks a
+  [length that fits](../API.md#context-length), and at least 8192.
 - The text generator normally processes prompts in blocks of up to 1024
   tokens. On gfx1151 the production 26B-A4B BF16 KV path can use 2048
   when the context and free memory permit. It halves the block to fit
