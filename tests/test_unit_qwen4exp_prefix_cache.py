@@ -1,7 +1,7 @@
 """Flash-Next prompt-prefix checkpoints over a host-memory device model.
 
 The fake runtime backs every "device" allocation with one bytearray, so the
-store's copies run for real. The fake runner writes position- and
+copies run for real. The fake runner writes position- and
 token-dependent rows into its append-only planes and folds every token into its
 private state, which makes a wrong offset, granularity or segment visible as a
 byte mismatch against a cold prefill.
@@ -24,13 +24,9 @@ from hipengine.generation.qwen4_exp_gguf import (
     _Qwen4ExpServingRow,
 )
 from hipengine.generation.registry import GenerationRequest
-from hipengine.runtime.qwen4_exp_prefix_cache import (
-    ParkedPrefixSnapshot,
-    PrefixCacheUnsupported,
-    PrefixChain,
-    Qwen4ExpPrefixCache,
-    capture_targets,
-)
+from hipengine.generation.qwen4_exp_serving_prefix import FlashNextPrompt, FlashNextStops
+from hipengine.kvcache.prompt_parts import Answer
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
 ROW = 8  # K/V bytes per token per layer
@@ -292,470 +288,344 @@ def _tokens(count, seed):
     return [int(value) for value in rng.integers(1, 200, size=count)]
 
 
-def _entry_bytes(depth=600):
-    return (
-        depth * (2 * ROW + INDEX) * 2
-        + depth // RATIO * INDEX * 2
-        + 2 * STATE
-    )
-
-
 def _prefill(runner, tokens, chunk=64):
     for start in range(0, len(tokens), chunk):
         runner.prefill_append(tokens[start:start + chunk])
 
 
-def test_restore_plus_suffix_matches_cold_prefill_through_shared_segments() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    first = _tokens(1003, seed=1)
-    writer = _ArenaRunner(arena)
-    chain = PrefixChain()
-    # Two checkpoints from one request: the second shares the first's rows.
-    _prefill(writer, first[:640])
-    chain, early, _ = cache.capture(first[:640], writer, None, chain=chain,
-                                    previous_hidden=None, kind="grid")
-    _prefill(writer, first[640:])
-    chain, late, _ = cache.capture(first, writer, None, chain=chain,
-                                   previous_hidden=None, kind="prompt_end")
-    assert early is not None and late is not None
-    assert late.segments[0] is early.segments[0]
-    assert len(late.segments) == 2
-    cache.release_chain(chain)
+def _read(reuse, runner, tokens, *, draft=None, chunk=64, **begin):
+    """Read a prompt as the generator does. Its logits tell which prompt they belong to."""
 
-    second = first + _tokens(301, seed=2)
-    branch = first[:700] + _tokens(400, seed=3)
-    for prompt, expected_depth in ((second, 1003), (branch, 640)):
-        lookup = cache.lookup(prompt, need_draft=False)
-        assert lookup.snapshot is not None
-        assert lookup.snapshot.depth == expected_depth
-        warm = _ArenaRunner(arena)
-        warm.reset()
-        restored_chain, copied = cache.restore(lookup.snapshot, warm, None)
-        assert copied > 0 and warm.position == expected_depth
-        _prefill(warm, prompt[expected_depth:])
-        cold = _ArenaRunner(arena)
-        _prefill(cold, prompt)
-        assert warm.dump() == cold.dump()
-        cache.release_chain(restored_chain)
-    assert cache.lookup(branch, need_draft=False).matched_tokens == 700
-
-
-def test_lookup_needs_an_unmatched_suffix_and_draft_state_for_mtp() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    prompt = _tokens(512, seed=4)
-    runner = _ArenaRunner(arena)
-    _prefill(runner, prompt)
-    chain, snapshot, _ = cache.capture(prompt, runner, None, chain=PrefixChain(),
-                                       previous_hidden=None, kind="prompt_end")
-    assert snapshot is not None and not snapshot.has_draft
-    identical = cache.lookup(prompt, need_draft=False)
-    assert identical.snapshot is None and identical.matched_tokens == 512
-    longer = prompt + [7]
-    assert cache.lookup(longer, need_draft=False).snapshot is snapshot
-    mtp = cache.lookup(longer, need_draft=True)
-    assert mtp.snapshot is None and mtp.reason == "draft_state_not_cached"
-    # A repeat capture of identical tokens refreshes the entry, never duplicates it.
-    _, again, reason = cache.capture(prompt, runner, None, chain=chain,
-                                     previous_hidden=None, kind="prompt_end")
-    assert again is None and reason == "duplicate" and cache.entries == 1
-
-
-def test_rebalanced_tail_reuses_the_matching_chunk_boundary_not_a_later_prompt_end():
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    prompt = _tokens(1536, seed=4)
-    runner = _ArenaRunner(arena)
-    chain = PrefixChain()
+    runner.reset()
+    if draft is not None:
+        draft.reset()
+    row = SimpleNamespace(draft=draft, previous_hidden=None)
+    run = reuse.begin(FlashNextPrompt(runner, len(tokens), row), tokens, **begin)
+    at = run.start
     try:
-        for start, end in ((0, 512), (512, 1152)):
-            _prefill(runner, prompt[start:end])
-            chain, snapshot, _ = cache.capture(
-                prompt[:end], runner, None, chain=chain, previous_hidden=None,
-                kind="grid" if end == 512 else "prompt_end")
-            assert snapshot is not None
-        # The deeper match leaves only 128 rows and would change arithmetic.
-        result = cache.lookup(prompt[:1280], need_draft=False, chunk_grid=(1024, 512))
-        assert result.matched_tokens == 1152
-        assert result.snapshot.depth == 512
-        # A request without the shifted boundary cannot reuse either checkpoint.
-        result = cache.lookup(prompt, need_draft=False, chunk_grid=(1024, 1024))
-        assert result.snapshot is None and result.reason == "prefill_boundary_mismatch"
+        while at < len(tokens):
+            part = tokens[at:at + run.take(at, chunk)]
+            runner.prefill_append(part)
+            if draft is not None:
+                draft.write_tokens(part, start=at)
+                row.previous_hidden = np.full(3, sum(tokens[:at + len(part)]), np.float32)
+            at += len(part)
+            done = at == len(tokens) and draft is None
+            run.done(at, Answer(7, np.full(8, sum(tokens), np.float32)) if done else None)
     finally:
-        cache.release_chain(chain)
-        cache.close()
+        run.close()
+    run.hidden = row.previous_hidden
+    return run
 
 
-def test_shorter_edit_keeps_wide_tail_and_can_restore_an_earlier_branch():
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    prompt = _tokens(1536, seed=4)
-    runner = _ArenaRunner(arena)
-    chain = PrefixChain()
-    for start, end in ((0, 516), (516, 1020)):
-        _prefill(runner, prompt[start:end])
-        chain, snapshot, _ = cache.capture(prompt[:end], runner, None, chain=chain,
-                                           previous_hidden=None, kind='divergence')
-        assert snapshot is not None
-    for suffix, expected in ((63, 516), (511, 516), (512, 1020), (516, 1020)):
-        lookup = cache.lookup(prompt[:1020 + suffix], need_draft=False)
-        assert lookup.matched_tokens == 1020
-        assert lookup.snapshot.depth == expected
-    cache.release_chain(chain)
-    cache.close()
+def _cold(arena, tokens, *, draft=None, positions=2048):
+    runner = _ArenaRunner(arena, positions=positions)
+    for start in range(0, len(tokens), 64):
+        runner.prefill_append(tokens[start:start + 64])
+    if draft is not None:
+        draft.write_tokens(tokens)
+    return runner.dump()
 
 
-def test_budget_evicts_least_recently_used_and_frees_unshared_rows() -> None:
-    arena = _Arena()
-    runner = _ArenaRunner(arena)
-    prompt = _tokens(600, seed=5)
-    _prefill(runner, prompt)
-    per_entry = 600 * (2 * ROW + INDEX) * 2 + 600 // RATIO * INDEX * 2 + 2 * STATE
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=int(per_entry * 1.5))
-    other = _ArenaRunner(arena)
-    other_prompt = _tokens(600, seed=6)
-    _prefill(other, other_prompt)
-    baseline = len(arena.live)
-    live, first, _ = cache.capture(prompt, runner, None, chain=PrefixChain(),
-                                   previous_hidden=None, kind="prompt_end")
-    # While the first row is live its rows stay resident, so nothing fits.
-    _, refused, reason = cache.capture(other_prompt, other, None, chain=PrefixChain(),
-                                       previous_hidden=None, kind="prompt_end")
-    assert first is not None and refused is None and reason == "budget"
-    assert cache.entries == 1 and cache.counters["evictions"] == 0
-    cache.release_chain(live)
-    _, second, _ = cache.capture(other_prompt, other, None, chain=PrefixChain(),
-                                 previous_hidden=None, kind="prompt_end")
-    assert second is not None
-    assert cache.entries == 1 and cache.counters["evictions"] == 1
-    assert cache.lookup(prompt + [1], need_draft=False).snapshot is None
-    assert cache.resident_bytes <= cache.limit_bytes
-    cache.close()
-    assert len(arena.live) == baseline
+def _reuse(arena, limit=1 << 20, **options):
+    return PromptReuse(2048, limit=limit, available=lambda: limit, **options)
 
 
-@pytest.mark.parametrize("depths", [(512, 512), (512, 997), (4096, 8138)])
-def test_lru_eviction_removes_the_selected_owner_not_array_equal_snapshot(depths) -> None:
-    arena = _Arena()
-    runner = _ArenaRunner(arena, positions=16384)
-    baseline = dict(arena.live)
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 21, max_entries=2)
-    prompts = [_tokens(depth, seed=index + 31) for index, depth in enumerate((*depths, 257))]
-    snapshots = []
-    for prompt in prompts[:2]:
-        runner.reset()
-        _prefill(runner, prompt)
-        chain, snapshot, _ = cache.capture(prompt, runner, None, chain=PrefixChain(),
-                                          previous_hidden=None, kind="prompt_end")
-        assert snapshot is not None
-        snapshots.append(snapshot)
-        cache.release_chain(chain)
-    # Refresh the first entry so eviction must remove the second list element.
-    assert cache.lookup(prompts[0] + [7], need_draft=False).snapshot is snapshots[0]
-    runner.reset()
-    _prefill(runner, prompts[2])
-    chain, newest, _ = cache.capture(prompts[2], runner, None, chain=PrefixChain(),
-                                    previous_hidden=None, kind="prompt_end")
-    assert newest is not None and cache.counters["evictions"] == 1
-    assert cache.lookup(prompts[1] + [7], need_draft=False).snapshot is None
-    assert cache.lookup(prompts[0] + [7], need_draft=False).snapshot is snapshots[0]
-    assert snapshots[1].recurrent.ptr not in arena.live
-    assert snapshots[0].recurrent.ptr in arena.live and newest.recurrent.ptr in arena.live
-    cache.release_chain(chain)
-    cache.close()
-    assert arena.live == baseline
+def _size(tokens):
+    """Device memory of a stored prompt: its rows and one private state."""
+
+    return tokens * (2 * ROW + INDEX) * 2 + tokens // RATIO * INDEX * 2 + 2 * STATE
 
 
-def test_protected_lru_keeps_hit_checkpoint_over_one_off_prompts() -> None:
-    arena = _Arena()
-    per_entry = _entry_bytes(600)
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry * 3, max_entries=3)
-    shared = _tokens(600, seed=71)
-    writer = _ArenaRunner(arena)
-    _prefill(writer, shared)
-    chain, snapshot, _ = cache.capture(
-        shared, writer, None, chain=PrefixChain(),
-        previous_hidden=None, kind="prompt_end",
-    )
-    assert snapshot is not None
-    cache.release_chain(chain)
-    lookup = cache.lookup(shared + [1], need_draft=False)
-    assert lookup.snapshot is snapshot
-    warm = _ArenaRunner(arena)
-    warm.reset()
-    restored, _ = cache.restore(snapshot, warm, None)
-    cache.release_chain(restored)
-    assert snapshot.hits == 1 and snapshot.protected
-    assert cache.protected_entries == 1
-    assert cache.protected_bytes <= cache.limit_bytes // 2
-    assert cache.counters["protected_promotions"] == 1
-
-    one_offs = []
-    for seed in (72, 73, 74):
-        prompt = _tokens(600, seed=seed)
-        other = _ArenaRunner(arena)
-        _prefill(other, prompt)
-        chain, new_snapshot, _ = cache.capture(
-            prompt, other, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert new_snapshot is not None
-        cache.release_chain(chain)
-        one_offs.append((prompt, new_snapshot))
-    # Three one-off prompt endings passed through a three-slot cache; the
-    # oldest one-off was evicted and the reused shared checkpoint survived.
-    assert cache.entries == 3 and cache.counters["evictions"] == 1
-    assert cache.counters["protected_promotions"] == 1
-    assert cache.lookup(shared + [1], need_draft=False).snapshot is snapshot
-    assert cache.lookup(one_offs[0][0] + [1], need_draft=False).snapshot is None
-    assert cache.lookup(one_offs[1][0] + [1], need_draft=False).snapshot is one_offs[1][1]
-    assert cache.lookup(one_offs[2][0] + [1], need_draft=False).snapshot is one_offs[2][1]
-    assert cache.resident_bytes <= cache.limit_bytes
-    assert cache.protected_bytes <= cache.limit_bytes // 2
-    cache.close()
+def _released(arena, reuse, before):
+    reuse.close()
+    assert not reuse.nbytes and set(arena.live) == before
 
 
-def test_shared_capture_protects_and_demotes_oldest_within_half_budget() -> None:
-    arena = _Arena()
-    per_entry = _entry_bytes(600)
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry * 4, max_entries=4)
-    snapshots = []
-    for seed in (80, 81, 82):
-        prompt = _tokens(600, seed=seed)
-        runner = _ArenaRunner(arena)
-        _prefill(runner, prompt)
-        chain, snapshot, _ = cache.capture(
-            prompt, runner, None, chain=PrefixChain(),
-            previous_hidden=None, kind="cohort", shared=True,
-        )
-        assert snapshot is not None
-        cache.release_chain(chain)
-        snapshots.append(snapshot)
-    assert cache.entries == 3
-    assert cache.protected_entries == 2
-    assert cache.protected_bytes <= cache.limit_bytes // 2
-    assert cache.counters["protected_promotions"] == 3
-    assert cache.counters["protected_demotions"] == 1
-    # New shared cohorts age the oldest protected checkpoint out of the
-    # protected segment without evicting it from the cache.
-    assert snapshots[0].protected is False
-    assert snapshots[1].protected and snapshots[2].protected
-    cache.close()
-
-
-def test_protected_segment_rejects_entry_larger_than_half_budget() -> None:
-    arena = _Arena()
-    per_entry = _entry_bytes(600)
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry, max_entries=4)
-    prompt = _tokens(600, seed=90)
-    runner = _ArenaRunner(arena)
-    _prefill(runner, prompt)
-    chain, snapshot, _ = cache.capture(
-        prompt, runner, None, chain=PrefixChain(),
-        previous_hidden=None, kind="prompt_end",
-    )
-    assert snapshot is not None
-    cache.release_chain(chain)
-    warm = _ArenaRunner(arena)
-    warm.reset()
-    restored, _ = cache.restore(snapshot, warm, None)
-    cache.release_chain(restored)
-    assert snapshot.hits == 1 and not snapshot.protected
-    assert cache.protected_entries == 0
-    assert cache.counters["protected_promotions"] == 0
-    other_prompt = _tokens(600, seed=91)
-    other = _ArenaRunner(arena)
-    _prefill(other, other_prompt)
-    chain, second, _ = cache.capture(
-        other_prompt, other, None, chain=PrefixChain(),
-        previous_hidden=None, kind="prompt_end",
-    )
-    assert second is not None
-    cache.release_chain(chain)
-    assert cache.entries == 1 and cache.counters["evictions"] == 1
-    assert cache.lookup(prompt + [1], need_draft=False).snapshot is None
-    cache.close()
-
-
-def test_capture_targets_cover_the_root_tail_and_long_prompt_grid() -> None:
-    assert capture_targets(200, 1024) == ()
-    assert capture_targets(3000, 1024) == (256, 1976)
-    targets = capture_targets(40_000, 1024)
-    assert 256 in targets and 38_976 in targets
-    assert {10_000, 20_000, 30_000} <= set(targets)
-
-
-def test_exact_retry_requires_allow_exact_and_preserves_raw_logits() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    prompt = _tokens(600, seed=9)
-    runner = _ArenaRunner(arena)
-    _prefill(runner, prompt)
-    raw = np.linspace(-2.0, 2.0, 64, dtype=np.float32)
-    chain, snapshot, _ = cache.capture(
-        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
-        kind="prompt_end", logits=raw, token_id=17,
-    )
-    assert snapshot is not None and snapshot.token_id == 17
-    assert snapshot.logits is not None and snapshot.logits is not raw
-    assert cache.lookup(prompt, need_draft=False).snapshot is None
-    exact = cache.lookup(
-        prompt, need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert exact.exact and exact.snapshot is snapshot
-    assert exact.matched_tokens == len(prompt)
-    warm = _ArenaRunner(arena)
-    warm.reset()
-    restored, copied = cache.restore(exact.snapshot, warm, None)
-    assert copied > 0 and warm.position == len(prompt)
-    cold = _ArenaRunner(arena)
-    _prefill(cold, prompt)
-    assert warm.dump() == cold.dump()
-    cache.note_exact_retry(used_logits=True)
-    assert cache.stats()["exact_logit_retries"] == 1
-    different = prompt[:-1] + [prompt[-1] ^ 1]
-    assert cache.lookup(
-        different, need_draft=False, allow_exact=True, need_logits=True,
-    ).snapshot is None
-    longer = cache.lookup(
-        prompt + [1], need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert longer.snapshot is snapshot and not longer.exact
-    assert longer.matched_tokens == len(prompt)
-    cache.release_chain(chain)
-    cache.close()
-    assert cache.entries == 0 and cache.stats()["resident_bytes"] == 0
-
-
-def test_exact_token_only_payload_serves_greedy_but_not_logit_requests() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
-    prompt = _tokens(600, seed=10)
-    runner = _ArenaRunner(arena)
-    _prefill(runner, prompt)
-    chain, snapshot, _ = cache.capture(
-        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
-        kind="prompt_end", token_id=23,
-    )
-    assert snapshot is not None and snapshot.logits is None and snapshot.token_id == 23
-    greedy = cache.lookup(
-        prompt, need_draft=False, allow_exact=True, need_logits=False,
-    )
-    assert greedy.exact and greedy.snapshot is snapshot
-    controlled = cache.lookup(
-        prompt, need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
-    cache.release_chain(chain)
-    cache.close()
-
-
-def test_exact_logits_are_bounded_and_evicted_with_their_snapshot() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(
-        arena, limit_bytes=1 << 20, max_logit_entries=1,
-    )
-    runner = _ArenaRunner(arena)
-    first = _tokens(600, seed=11)
-    second = _tokens(600, seed=12)
-    _prefill(runner, first)
-    chain, first_snapshot, _ = cache.capture(
-        first, runner, None, chain=PrefixChain(), previous_hidden=None,
-        kind="prompt_end", logits=np.ones(32, dtype=np.float32),
-    )
-    runner.reset()
-    _prefill(runner, second)
-    chain, second_snapshot, _ = cache.capture(
-        second, runner, None, chain=chain, previous_hidden=None,
-        kind="prompt_end", logits=np.full(32, 2.0, dtype=np.float32),
-    )
-    assert first_snapshot is not None and second_snapshot is not None
-    assert first_snapshot.logits is None and second_snapshot.logits is not None
-    assert cache.stats()["logit_entries"] == 1
-    assert cache.stats()["logit_evictions"] == 1
-    controlled = cache.lookup(
-        first, need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
-    greedy = cache.lookup(
-        first, need_draft=False, allow_exact=True, need_logits=False,
-    )
-    assert greedy.exact and greedy.snapshot is first_snapshot
-    cache.release_chain(chain)
-    cache.close()
-
-
-def test_exact_logit_bytes_bound_and_duplicate_payload_refresh() -> None:
-    arena = _Arena()
-    cache = Qwen4ExpPrefixCache(
-        arena, limit_bytes=1 << 20, max_logit_bytes=64,
-    )
-    prompt = _tokens(600, seed=15)
-    runner = _ArenaRunner(arena)
-    _prefill(runner, prompt)
-    chain, snapshot, _ = cache.capture(
-        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
-        kind="prompt_end", logits=np.ones(32, dtype=np.float32), token_id=4,
-    )
-    assert snapshot is not None and snapshot.logits is None and snapshot.token_id == 4
-    assert cache.stats()["logit_entries"] == 0
-    controlled = cache.lookup(
-        prompt, need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
-    # A duplicate capture with a fitting payload refreshes the exact entry.
-    small = np.linspace(-1.0, 1.0, 16, dtype=np.float32)
-    _, again, reason = cache.capture(
-        prompt, runner, None, chain=chain, previous_hidden=None,
-        kind="prompt_end", logits=small,
-    )
-    assert again is None and reason == "duplicate"
-    assert snapshot.logits is not None and np.array_equal(snapshot.logits, small)
-    assert snapshot.token_id == int(np.argmax(small))
-    assert cache.lookup(
-        prompt, need_draft=False, allow_exact=True, need_logits=True,
-    ).snapshot is snapshot
-    cache.release_chain(chain)
-    cache.close()
-
-
-def test_host_parking_preserves_exact_retry_payload_and_restores_state() -> None:
+def test_a_restored_prompt_continues_as_a_cold_one_does():
     arena = _HostArena()
-    cache = Qwen4ExpPrefixCache(
-        arena, limit_bytes=1 << 20, max_entries=1,
-        host_limit_bytes=1 << 20, host_slab_bytes=4096,
-    )
-    runner = _ArenaRunner(arena)
-    first = _tokens(300, seed=13)
-    second = _tokens(300, seed=14)
-    _prefill(runner, first)
-    logits = np.linspace(-1.0, 1.0, 32, dtype=np.float32)
-    chain, first_snapshot, _ = cache.capture(
-        first, runner, None, chain=PrefixChain(), previous_hidden=None,
-        kind="prompt_end", logits=logits, token_id=5,
-    )
+    reuse, runner = _reuse(arena), _ArenaRunner(arena)
+    before = set(arena.live)
+    first = _tokens(700, seed=1)
+    second = [*first, *_tokens(300, seed=2)]
+    third = [*second, *_tokens(17, seed=3)]
+    assert _read(reuse, runner, first).start == 0
+    # Its first stop behind a page, and its end. Each has only the rows that the one before it lacks.
+    assert sorted(entry.tokens for entry in reuse._store) == [256, 700]
+    assert reuse.nbytes == _size(700) + 2 * STATE
+    for prompt, start in ((second, 700), (third, 1000)):
+        run = _read(reuse, runner, prompt)
+        assert (run.start, run.matched) == (start, start)
+        assert run.copied >= start * (2 * ROW + INDEX) * 2
+        assert runner.dump() == _cold(_HostArena(), prompt)
+    _released(arena, reuse, before)
+
+
+def test_a_prompt_stores_its_quarters_and_an_edit_deep_in_it_resumes_near():
+    arena = _HostArena(1 << 24)
+    runner, reuse = _ArenaRunner(arena, positions=16384), _reuse(arena, 1 << 23)
+    prompt = _tokens(9000, seed=4)
+    _read(reuse, runner, prompt)
+    ends = sorted(entry.tokens for entry in reuse._store)
+    assert ends[0] == 256 and ends[-1] == 9000 and 9000 - 64 <= ends[-2]
+    assert len(ends) == 6 and all(0 <= end - 2250 * quarter < 64 for quarter, end in enumerate(ends[1:4], 1))
+    edited = [*prompt[:7000], *_tokens(1500, seed=5)]
+    assert _read(reuse, runner, edited).start == ends[3]
+    assert runner.dump() == _cold(_HostArena(1 << 24), edited, positions=16384)
+
+
+def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _DraftRunner(arena)
+    before = set(arena.live)
+    first = _tokens(700, seed=6)
+    second = [*first, *_tokens(300, seed=7)]
+    _read(reuse, runner, first)
+    plain = reuse.nbytes
+    # It cannot use the ordinary prompt, but what is stored of that stays and gets the draft's rows.
+    assert _read(reuse, runner, first, draft=draft).start == 0
+    rows = 700 * (2 * ROW + INDEX) + 700 // RATIO * INDEX
+    assert reuse.nbytes == plain + rows and len(reuse) == 2
+    run = _read(reuse, runner, second, draft=draft)
+    assert run.start == 700 and run.hidden[0] == sum(second)
+    other = _DraftRunner(_HostArena())
+    assert runner.dump() == _cold(_HostArena(), second, draft=other) and draft.dump() == other.dump()
+    assert _read(reuse, runner, [*second, 5, 6]).start == 1000  # An ordinary request can use it as well.
+    _released(arena, reuse, before)
+
+
+def test_the_draft_goes_on_with_the_hidden_state_of_the_stored_prompt():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _DraftRunner(arena)
+    prompt = _tokens(700, seed=8)
+    _read(reuse, runner, prompt, draft=draft)
+    row = SimpleNamespace(draft=draft, previous_hidden=None)
+    with reuse.prompt(FlashNextPrompt(runner, 701, row), [*prompt, 9]) as run:
+        assert run.start == 700 and row.previous_hidden.tolist() == [sum(prompt)] * 3
+        row.previous_hidden[:] = 0
+    with reuse.prompt(FlashNextPrompt(runner, 701, row), [*prompt, 9]):
+        assert row.previous_hidden.tolist() == [sum(prompt)] * 3
+
+
+def test_a_beginning_that_others_continue_gives_up_its_private_state_and_gets_it_back():
+    arena = _HostArena()
+    reuse, runner = _reuse(arena), _ArenaRunner(arena)
+    before = set(arena.live)
+    first = _tokens(700, seed=9)
+    second = [*first, *_tokens(600, seed=10)]
+    _read(reuse, runner, first)
+    _read(reuse, runner, second)
+    full = reuse.nbytes
+    ends = {entry.tokens: entry for entry in reuse._store}
+    assert reuse.give_way() and ends[256].bare  # The oldest one goes first. Its rows stay, for the others.
+    assert reuse.nbytes == full - 2 * STATE and len(reuse) == len(ends)
+    branch = [*first[:256], *_tokens(500, seed=11)]
+    assert _read(reuse, runner, branch).start == 0  # This prompt stops at 256 as well, and completes what is there.
+    assert not ends[256].bare
+    assert _read(reuse, runner, [*first[:256], *_tokens(520, seed=12)]).start == 256
+    assert runner.dump() == _cold(_HostArena(), [*first[:256], *_tokens(520, seed=12)])
+    while reuse.give_way():
+        pass
+    assert not reuse.nbytes and not len(reuse) and set(arena.live) == before
+
+
+def test_a_running_prompt_keeps_what_it_continues():
+    arena = _HostArena()
+    reuse, runner, other = _reuse(arena), _ArenaRunner(arena), _ArenaRunner(arena)
+    first = _tokens(700, seed=13)
+    second = [*first, *_tokens(300, seed=14)]
+    _read(reuse, runner, first)
+    run = reuse.begin(FlashNextPrompt(runner, 1000), second)
+    assert run.start == 700
+    while reuse.give_way():
+        pass
+    assert {entry.tokens for entry in reuse._store} == {256, 700}
+    _read(reuse, other, _tokens(400, seed=15))
+    runner.prefill_append(second[700:])
+    run.done(1000)
+    run.close()
+    assert _read(reuse, other, [*second, 1]).start == 1000 and other.dump() == _cold(_HostArena(), [*second, 1])
+
+
+def test_what_the_device_has_no_room_for_waits_on_the_host():
+    arena = _HostArena()
+    before = set(arena.live)
+    first, second = _tokens(900, seed=16), _tokens(900, seed=17)
+    reuse, runner = _reuse(arena, _size(900) + 4 * STATE, host_limit=1 << 20), _ArenaRunner(arena)
+    before |= set(arena.live)
+    _read(reuse, runner, first)
+    assert not reuse.counts["host_moves"]
+    one = reuse.nbytes
+    _read(reuse, runner, second)
+    assert reuse.nbytes <= reuse.budget and reuse.counts["host_moves"] and not reuse.counts["evictions"]
+    assert reuse.counts["host_bytes"] + reuse.nbytes == 2 * one
+    longer = [*first, *_tokens(30, seed=18)]
+    run = _read(reuse, runner, longer)
+    assert run.hosted and run.start == 900 and runner.dump() == _cold(_HostArena(), longer)
+    _released(arena, reuse, before)
+    assert not arena.host_live
+
+
+def test_the_host_keeps_what_is_worth_most_and_nothing_without_a_limit():
+    prompts = [_tokens(900, seed=seed) for seed in range(20, 26)]
+    limit = _size(900) + 4 * STATE
+    for host, kept in ((0, 1), (3 << 16, 4)):
+        arena = _HostArena()
+        reuse, runner = _reuse(arena, limit, host_limit=host), _ArenaRunner(arena)
+        for prompt in prompts:
+            _read(reuse, runner, prompt)
+        starts = [_probe(reuse, runner, [*prompt, 1]) for prompt in prompts]
+        assert starts[-1] == 900 and 0 in starts and sum(start == 900 for start in starts) in (kept, kept + 1)
+        assert reuse.counts.get("host_bytes", 0) <= host
+        reuse.close()
+        assert not arena.host_live
+
+
+def _probe(reuse, runner, tokens):
     runner.reset()
-    _prefill(runner, second)
-    chain, second_snapshot, _ = cache.capture(
-        second, runner, None, chain=chain, previous_hidden=None,
-        kind="prompt_end", logits=np.zeros(32, dtype=np.float32),
-    )
-    assert first_snapshot is not None and second_snapshot is not None
-    assert cache.parked_entries == 1 and cache.stats()["host_parks"] == 1
-    exact = cache.lookup(
-        first, need_draft=False, allow_exact=True, need_logits=True,
-    )
-    assert exact.exact and isinstance(exact.snapshot, ParkedPrefixSnapshot)
-    assert exact.snapshot.logits is not None
-    assert np.array_equal(exact.snapshot.logits, logits)
-    warm = _ArenaRunner(arena)
-    warm.reset()
-    restored, _ = cache.restore(exact.snapshot, warm, None)
-    assert warm.position == len(first)
-    cache.release_chain(restored)
-    cache.release_chain(chain)
-    cache.close()
+    with reuse.prompt(FlashNextPrompt(runner, len(tokens)), tokens) as run:
+        return run.start
+
+
+def test_a_repeated_prompt_is_answered_as_long_as_there_is_room(monkeypatch):
+    arena = _HostArena()
+    reuse, runner = _reuse(arena), _ArenaRunner(arena)
+    prompts = [_tokens(300, seed=seed) for seed in range(30, 33)]
+    monkeypatch.setattr("hipengine.kvcache.prompt_reuse.STORED_ANSWER_BYTES", 2 * 32)
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+
+    def again(prompt, repeat):
+        run = _read(reuse, runner, prompt, repeat=repeat)
+        assert runner.dump() == _cold(_HostArena(), prompt)
+        return run
+
+    run = again(prompts[2], lambda answer: answer.logits is not None)
+    assert run.start == 300 and run.answer.token == 7 and run.answer.logits[0] == sum(prompts[2])
+    assert again(prompts[2], None).answer is None  # Nobody asked. It reads the end once more.
+    assert again(prompts[2], lambda answer: False).answer is None
+    assert again(prompts[0], lambda answer: True).answer is None  # Two others were answered later.
+
+
+def test_an_unusual_layout_is_not_stored():
+    arena = _HostArena()
+    reuse, runner = _reuse(arena), _ArenaRunner(arena)
+    runner.attention_states[1].block_host = runner.attention_states[1].block_host[::-1]
+    run = _read(reuse, runner, _tokens(600, seed=40))
+    assert run.missed == "unsupported_layout" and not len(reuse)
+
+
+def _wide(prompt_tokens, *, grid=None, chunk=2048):
+    return FlashNextStops(SimpleNamespace(prefill_chunk_size=chunk, prefill_chunk_grid=lambda length: grid), prompt_tokens)
+
+
+def test_a_long_prompt_goes_on_only_where_a_cold_one_stops():
+    stops = _wide(6300, grid=(2048, 5632))
+    assert [at for at in (256, 2048, 4096, 5120, 5632, 6144) if stops.resumes(at, 6300, True)] == [2048, 4096, 5632]
+    assert stops.split(4096, 5000, 6144) == 4096
+
+
+@pytest.mark.parametrize("length, split", [(1027, 0), (1028, 516), (1080, 564), (1537, 768)])
+def test_a_call_that_stops_where_two_prompts_part_leaves_a_wide_rest(length, split):
+    stops = _wide(length)
+    at = stops.split(0, 769, length)
+    assert at == {1027: 504}.get(length, split)
+    assert length - at >= 512 and at % 12 == 0
+
+
+def test_a_narrow_rest_goes_on_only_from_the_end_of_a_prompt():
+    stops = _wide(1500)
+    assert stops.resumes(988, 1500, False) and not stops.resumes(989, 1500, False) and stops.resumes(1400, 1500, True)
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "memory", "layout", "failed-reset"])
+def test_a_failed_restore_becomes_a_cold_prompt_unless_the_device_failed(monkeypatch, name) -> None:
+    error = {**FAULTS, "memory": shortage}.get(name, lambda: ValueError("layout"))()
+    driver, generator = _serving(monkeypatch, prefix_cache="radix")
+    native = generator._resident_model_runner
+    arena, copy = generator.runner.runtime, generator.runner.runtime.memcpy
+    copies = []
+
+    def fail(*args):
+        copies.append(args)
+        if len(copies) == 3:
+            raise error
+        copy(*args)
+
+    try:
+        first, second = _turns()
+        driver.generate_detailed(GenerationRequest(
+            prompts=(first,), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True))
+        ids = tuple(_Tokenizer().encode(second))
+        native.register_batch((901,), GenerationRequest(
+            prompts=(second,), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True), prompt_rows=(ids,))
+        row, free = native._row(901), len(native._available)
+        runner = native._available[-1]
+        state = RequestState.from_tokens(901, ids, max_new_tokens=1)
+        arena.memcpy = fail
+        if name == "failed-reset":
+            adopt = runner.adopt_prefix_cursor
+
+            def broken(position, ngrams):
+                if position == len(ids):
+                    raise OSError("state is unknown")
+                adopt(position, ngrams)
+
+            monkeypatch.setattr(runner, "adopt_prefix_cursor", broken)
+        if name in ("memory", "layout"):
+            assert native.reserve_admission(state) is None
+            assert native._prefix_reason(row) == "restore_failed" and row.runner.position == 0
+            assert not any(arena.read(buffer).strip(b"\0") for buffer in row.runner.state.owned_buffers.values())
+        else:
+            with pytest.raises(OSError if name == "failed-reset" else type(error)) as caught:
+                native.reserve_admission(state)
+            assert name == "failed-reset" or caught.value is error
+            assert row.runner is None and len(native._available) == free
+        native.discard((901,))
+    finally:
+        arena.memcpy = copy
+        driver.close()
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "memory"])
+@pytest.mark.parametrize("stage", ["save", "host copy", "host allocation"])
+def test_a_failed_save_costs_a_stored_prompt_unless_the_device_failed(monkeypatch, stage, name) -> None:
+    error = {**FAULTS, "memory": shortage}[name]()
+    arena = _HostArena()
+    reuse, runner = _reuse(arena, _size(600) + 2 * STATE, host_limit=1 << 20), _ArenaRunner(arena)
+    before, copy, host_malloc = set(arena.live), arena.memcpy, arena.host_malloc
+    first, second = _tokens(600, seed=71), _tokens(600, seed=72)
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    def fail_copy(dst, src, nbytes, kind):
+        if stage == "save" or dst >= _HOST_BASE:
+            raise error
+        copy(dst, src, nbytes, kind)
+
+    if stage != "save":  # The second prompt moves this one to the host.
+        _read(reuse, runner, first)
+    held = reuse.nbytes
+    if stage == "host allocation":
+        monkeypatch.setattr("hipengine.kvcache.host_parking.HostParkingArena.allocate", fail)
+    else:
+        arena.memcpy = fail_copy
+    if name in FAULTS:
+        with pytest.raises(type(error)) as caught:
+            _read(reuse, runner, second)
+        assert caught.value is error and reuse.nbytes == held
+    elif stage == "save":
+        _read(reuse, runner, second)
+        assert not len(reuse) and not reuse.nbytes
+    else:
+        _read(reuse, runner, second)
+        assert not reuse.counts["host_moves"] and _probe(reuse, runner, [*first, 1]) == 0
+    monkeypatch.undo()
+    arena.memcpy = copy
+    assert arena.host_malloc == host_malloc
+    _released(arena, reuse, before)
+    assert not arena.host_live
 
 
 # -- resident serving integration --------------------------------------------
@@ -889,7 +759,7 @@ def test_exact_greedy_retry_skips_prefill_and_matches_cold_output(monkeypatch) -
     phases = warm[1].telemetry.diagnostics["request_phases"]
     assert phases["cached_prompt_tokens"] == len(_Tokenizer().encode(prompt))
     assert phases["new_prompt_tokens"] == 0
-    assert observability["stats"]["exact_token_retries"] == 1
+    assert observability["stats"]["exact_retries"] == 1 and not observability["stats"]["exact_logit_retries"]
 
 
 class _FakeARBatch:
@@ -1022,7 +892,6 @@ def test_exact_logit_retry_reuses_raw_logits_for_controlled_sampling(monkeypatch
     assert block["reused_tokens"] == len(_Tokenizer().encode(prompt))
     assert block["executed_prefill_tokens"] == 0
     assert observability["stats"]["exact_logit_retries"] == 1
-    assert observability["stats"]["logit_entries"] >= 1
 
 
 @pytest.mark.parametrize(
@@ -1133,23 +1002,19 @@ def test_unstarted_request_does_not_fabricate_phase_durations(monkeypatch) -> No
     assert phases["complete"] is False
 
 
-@pytest.mark.parametrize('length, split', [(1027, 1027), (1028, 516), (1080, 564), (1537, 768)])
-def test_branch_split_keeps_a_wide_suffix(length, split):
-    row = SimpleNamespace(prefill_tokens_seen=0, prefix_last_capture=0,
-                          prefix_targets=[(1, 769, 'divergence')])
-    assert Qwen4ExpResidentServingRunner._prefix_chunk_length(row, length) == split
-
-
 def test_suspended_branch_prefill_finishes_shared_rows_before_suffix(monkeypatch):
     driver, generator = _serving(monkeypatch, prefix_cache="radix", chunk=1024)
     native = generator._resident_model_runner
-    prompt = tuple([1] * 521 + [2] * 512)
-    request = GenerationRequest(prompts=(prompt,), max_tokens=4, temperature=0.0,
+    first, second = "a" * 521 + "b" * 512, "a" * 521 + "c" * 512
+    prompt = tuple(_Tokenizer().encode(second))
+    driver.generate_detailed(GenerationRequest(prompts=(first,), max_tokens=1, temperature=0.0,
+                                               top_p=1.0, ignore_eos=True))
+    request = GenerationRequest(prompts=(second,), max_tokens=4, temperature=0.0,
                                 top_p=1.0, ignore_eos=True)
     native.register_batch((9,), request, prompt_rows=(prompt,))
+    assert native.reserve_admission(RequestState.from_tokens(9, prompt, max_new_tokens=4)) is None
     row = native._row(9)
-    row.runner = generator.runner
-    row.prefix_targets = [(1, 521, "divergence")]
+    row.runner.prefill_calls.clear()
     calls = []
 
     def resume(tokens, **kwargs):
@@ -1160,13 +1025,14 @@ def test_suspended_branch_prefill_finishes_shared_rows_before_suffix(monkeypatch
         row.runner._pending_prefill_append = None
         return row.runner.prefill_append(tokens, **kwargs)
 
-    monkeypatch.setattr(row.runner, "prefill_append_resumable", resume, raising=False)
+    runner = row.runner
+    monkeypatch.setattr(runner, "prefill_append_resumable", resume, raising=False)
     try:
         assert not native._prefill_row(row, prompt, resumable=True)
         assert row.prefill_tokens_seen == 0
         assert native._prefill_row(row, prompt, resumable=True)
         assert calls == [prompt[:516], prompt[:516]]
-        assert generator.runner.prefill_calls == [516, 517]
+        assert runner.prefill_calls == [516, 517]
         assert row.prefill_tokens_seen == len(prompt)
     finally:
         driver.close()
@@ -1235,218 +1101,8 @@ def test_served_phase_accounting_covers_cold_cached_and_streamed_requests(monkey
     assert warm.telemetry.diagnostics["request_phases"]["cached_prompt_tokens"] == len(_Tokenizer().encode(first))
 
 
-# -- host-parked multi-session checkpoints ----------------------------------
-
-
-def test_host_parking_parks_an_evicted_checkpoint_and_restores_exact_state() -> None:
-    arena = _HostArena()
-    cache = Qwen4ExpPrefixCache(
-        arena,
-        limit_bytes=1 << 20,
-        max_entries=1,
-        host_limit_bytes=1 << 20,
-        host_slab_bytes=4096,
-    )
-    prompt_a = _tokens(600, seed=21)
-    prompt_b = _tokens(600, seed=22)
-    suffix_a = _tokens(301, seed=23)
-    suffix_b = _tokens(257, seed=24)
-    writer_a = _ArenaRunner(arena)
-    writer_b = _ArenaRunner(arena)
-    try:
-        _prefill(writer_a, prompt_a)
-        chain_a, snapshot_a, _ = cache.capture(
-            prompt_a, writer_a, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert snapshot_a is not None
-        a_segment_ptr = snapshot_a.segments[0].buffer.ptr
-        a_recurrent_ptr = snapshot_a.recurrent.ptr
-        cache.release_chain(chain_a)
-
-        _prefill(writer_b, prompt_b)
-        chain_b, snapshot_b, _ = cache.capture(
-            prompt_b, writer_b, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert snapshot_b is not None
-        cache.release_chain(chain_b)
-        assert cache.entries == 1 and cache.parked_entries == 1
-        assert cache.counters["host_parks"] == 1
-        assert cache.counters["evictions"] == 0
-        assert a_segment_ptr not in arena.live and a_recurrent_ptr not in arena.live
-        assert arena.host_live
-        assert cache.host_bytes <= cache.host_limit_bytes
-
-        parked = cache.lookup(prompt_a + suffix_a, need_draft=False)
-        assert isinstance(parked.snapshot, ParkedPrefixSnapshot)
-        assert parked.snapshot.depth == 600
-        warm = _ArenaRunner(arena)
-        warm.reset()
-        restored_chain, copied = cache.restore(parked.snapshot, warm, None)
-        assert copied > 0 and warm.position == 600
-        assert cache.counters["host_restores"] == 1
-        assert cache.counters["host_restore_bytes"] > 0
-        _prefill(warm, (prompt_a + suffix_a)[600:])
-        cold = _ArenaRunner(arena)
-        _prefill(cold, prompt_a + suffix_a)
-        assert warm.dump() == cold.dump()
-        cache.release_chain(restored_chain)
-
-        # B was parked when A was rehydrated; returning to B restores it too.
-        parked_b = cache.lookup(prompt_b + suffix_b, need_draft=False)
-        assert isinstance(parked_b.snapshot, ParkedPrefixSnapshot)
-        warm_b = _ArenaRunner(arena)
-        warm_b.reset()
-        restored_b, _ = cache.restore(parked_b.snapshot, warm_b, None)
-        _prefill(warm_b, (prompt_b + suffix_b)[600:])
-        cold_b = _ArenaRunner(arena)
-        _prefill(cold_b, prompt_b + suffix_b)
-        assert warm_b.dump() == cold_b.dump()
-        cache.release_chain(restored_b)
-        assert cache.resident_bytes <= cache.limit_bytes
-        assert cache.host_bytes <= cache.host_limit_bytes
-        assert cache.counters["evictions"] == 0
-    finally:
-        cache.close()
-    assert not arena.host_live
-
-
-def test_host_parked_restore_direct_h2d_when_device_budget_cannot_rehydrate() -> None:
-    arena = _HostArena()
-    per_entry = _entry_bytes(600)
-    cache = Qwen4ExpPrefixCache(
-        arena,
-        limit_bytes=per_entry + 4096,
-        max_entries=1,
-        host_limit_bytes=1 << 20,
-        host_slab_bytes=4096,
-    )
-    prompt_a = _tokens(600, seed=31)
-    prompt_b = _tokens(600, seed=32)
-    suffix = _tokens(64, seed=33)
-    writer_a = _ArenaRunner(arena)
-    writer_b = _ArenaRunner(arena)
-    try:
-        _prefill(writer_a, prompt_a)
-        chain_a, snapshot_a, _ = cache.capture(
-            prompt_a, writer_a, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert snapshot_a is not None
-        cache.release_chain(chain_a)
-        _prefill(writer_b, prompt_b)
-        # Keep B's chain live so its rows are pinned on the device.
-        chain_b, snapshot_b, _ = cache.capture(
-            prompt_b, writer_b, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert snapshot_b is not None and cache.parked_entries == 1
-        parked = cache.lookup(prompt_a + suffix, need_draft=False)
-        assert isinstance(parked.snapshot, ParkedPrefixSnapshot)
-        warm = _ArenaRunner(arena)
-        warm.reset()
-        restored_chain, copied = cache.restore(parked.snapshot, warm, None)
-        assert restored_chain.segments == () and restored_chain.depth == 0
-        assert cache.counters["host_direct_restores"] == 1
-        assert cache.counters["host_restores"] == 0
-        assert copied > 0 and cache.parked_entries == 1
-        _prefill(warm, suffix)
-        cold = _ArenaRunner(arena)
-        _prefill(cold, prompt_a + suffix)
-        assert warm.dump() == cold.dump()
-        cache.release_chain(chain_b)
-    finally:
-        cache.close()
-    assert not arena.host_live
-
-
-def test_host_parking_disabled_or_failed_falls_back_to_device_eviction() -> None:
-    for host_limit, fail_host in ((0, False), (1 << 20, True)):
-        arena = _HostArena()
-        arena.host_fail = fail_host
-        cache = Qwen4ExpPrefixCache(
-            arena, limit_bytes=1 << 20, max_entries=1,
-            host_limit_bytes=host_limit, host_slab_bytes=4096,
-        )
-        prompt_a = _tokens(600, seed=41)
-        prompt_b = _tokens(600, seed=42)
-        try:
-            first = _ArenaRunner(arena)
-            _prefill(first, prompt_a)
-            chain, snapshot, _ = cache.capture(
-                prompt_a, first, None, chain=PrefixChain(),
-                previous_hidden=None, kind="prompt_end",
-            )
-            assert snapshot is not None
-            cache.release_chain(chain)
-            second = _ArenaRunner(arena)
-            _prefill(second, prompt_b)
-            chain, snapshot, reason = cache.capture(
-                prompt_b, second, None, chain=PrefixChain(),
-                previous_hidden=None, kind="prompt_end",
-            )
-            assert snapshot is not None and reason is None
-            cache.release_chain(chain)
-            assert cache.entries == 1 and cache.parked_entries == 0
-            assert cache.counters["evictions"] == 1
-            assert not arena.host_live
-        finally:
-            cache.close()
-        assert not arena.host_live
-
-
-def test_host_parking_evicts_oldest_lineage_as_a_whole() -> None:
-    arena = _HostArena()
-    cache = Qwen4ExpPrefixCache(
-        arena,
-        limit_bytes=1 << 20,
-        max_entries=2,
-        host_limit_bytes=100_000,
-        host_slab_bytes=4096,
-    )
-    prompt_a = _tokens(1000, seed=50)
-    others = [_tokens(600, seed=51 + index) for index in range(3)]
-    try:
-        # Two snapshots from one conversation lineage.
-        runner_a = _ArenaRunner(arena)
-        _prefill(runner_a, prompt_a[:600])
-        chain_a, early, _ = cache.capture(
-            prompt_a[:600], runner_a, None, chain=PrefixChain(),
-            previous_hidden=None, kind="grid",
-        )
-        assert early is not None
-        _prefill(runner_a, prompt_a[600:])
-        chain_a, late, _ = cache.capture(
-            prompt_a, runner_a, None, chain=chain_a,
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert late is not None
-        cache.release_chain(chain_a)
-        for prompt in others:
-            runner = _ArenaRunner(arena)
-            _prefill(runner, prompt)
-            chain, snapshot, _ = cache.capture(
-                prompt, runner, None, chain=PrefixChain(),
-                previous_hidden=None, kind="prompt_end",
-            )
-            assert snapshot is not None
-            cache.release_chain(chain)
-        # A's two parked snapshots are evicted together before B's snapshot
-        # can be parked; C and D remain as the hot residents.
-        assert cache.counters["host_evictions"] == 2
-        assert cache.parked_entries == 1
-        assert cache.host_bytes <= cache.host_limit_bytes
-        assert cache.lookup(prompt_a[:600] + [1], need_draft=False).snapshot is None
-        assert cache.lookup(prompt_a + [1], need_draft=False).snapshot is None
-        assert cache.lookup(others[0] + [1], need_draft=False).snapshot is not None
-    finally:
-        cache.close()
-    assert not arena.host_live
-
-
 def test_served_session_switches_report_host_parked_restore(monkeypatch) -> None:
-    monkeypatch.setenv("HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES", str(_entry_bytes(900) + 4096))
+    monkeypatch.setenv("HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES", str(_size(900) + 4096))
     monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", str(1 << 20))
     system_a = "".join(chr(65 + (index * 7) % 26) for index in range(900))
     system_b = "".join(chr(90 - (index * 5) % 26) for index in range(900))
@@ -1481,75 +1137,6 @@ def test_served_session_switches_report_host_parked_restore(monkeypatch) -> None
     assert observability["host_parks"] >= 1
     assert observability["host_restores"] >= 1
     assert observability["host_bytes"] <= observability["host_limit_bytes"]
-
-
-def test_host_parking_round_trips_draft_planes_and_previous_hidden() -> None:
-    arena = _HostArena()
-    cache = Qwen4ExpPrefixCache(
-        arena,
-        limit_bytes=1 << 20,
-        max_entries=1,
-        host_limit_bytes=1 << 20,
-        host_slab_bytes=4096,
-    )
-    prompt_a = _tokens(600, seed=71)
-    prompt_b = _tokens(600, seed=72)
-    previous_hidden = np.linspace(-0.5, 0.75, 16, dtype=np.float32)
-    writer = _ArenaRunner(arena)
-    draft_writer = _DraftRunner(arena)
-    try:
-        _prefill(writer, prompt_a)
-        draft_writer.write_tokens(prompt_a)
-        chain, snapshot, _ = cache.capture(
-            prompt_a, writer, draft_writer, chain=PrefixChain(),
-            previous_hidden=previous_hidden, kind="prompt_end",
-        )
-        assert snapshot is not None and snapshot.has_draft
-        cache.release_chain(chain)
-
-        other = _ArenaRunner(arena)
-        _prefill(other, prompt_b)
-        chain, snapshot_b, _ = cache.capture(
-            prompt_b, other, None, chain=PrefixChain(),
-            previous_hidden=None, kind="prompt_end",
-        )
-        assert snapshot_b is not None
-        cache.release_chain(chain)
-        assert cache.parked_entries == 1
-
-        lookup = cache.lookup(prompt_a + [3], need_draft=True)
-        assert isinstance(lookup.snapshot, ParkedPrefixSnapshot)
-        warm = _ArenaRunner(arena)
-        warm.reset()
-        draft = _DraftRunner(arena)
-        draft.reset()
-        restored_chain, _ = cache.restore(lookup.snapshot, warm, draft)
-        assert draft.position == 600
-        assert np.array_equal(
-            lookup.snapshot.previous_hidden, previous_hidden
-        )
-        cold = _ArenaRunner(arena)
-        _prefill(cold, prompt_a)
-        cold_draft = _DraftRunner(arena)
-        cold_draft.write_tokens(prompt_a)
-        assert warm.dump() == cold.dump()
-        assert draft.dump() == cold_draft.dump()
-        cache.release_chain(restored_chain)
-    finally:
-        cache.close()
-    assert not arena.host_live
-
-
-def test_host_park_budget_env_override(monkeypatch) -> None:
-    from hipengine.runtime.qwen4_exp_prefix_cache import default_host_park_limit_bytes
-
-    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "0")
-    assert default_host_park_limit_bytes() == 0
-    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "12345")
-    assert default_host_park_limit_bytes() == 12345
-    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "-1")
-    with pytest.raises(ValueError):
-        default_host_park_limit_bytes()
 
 
 def _serving_capacity(monkeypatch, *, prefix_cache, chunk=64, capacity=3):
@@ -1613,91 +1200,3 @@ def test_empty_cache_shared_prefix_cohort_admits_one_representative_and_reuses_p
     assert blocks[2]["executed_prefill_tokens"] == 16
     assert blocks[1]["source"] == "checkpoint"
     assert observability["mode"] == "radix"
-
-
-RECOVERABLE = {"memory": shortage, "host": lambda: ValueError("layout"), "unsupported": lambda: PrefixCacheUnsupported("x")}
-
-
-@pytest.mark.parametrize("name", [*FAULTS, *RECOVERABLE, "failed-reset"])
-def test_a_restore_becomes_a_cold_prompt_unless_the_device_failed(monkeypatch, name) -> None:
-    error = {**FAULTS, **RECOVERABLE, "failed-reset": RECOVERABLE["host"]}[name]()
-    driver, generator = _serving(monkeypatch, prefix_cache="radix")
-    native = generator._resident_model_runner
-
-    def restore(*_args):
-        raise error
-
-    def reset(*_args):
-        raise OSError("state is unknown")
-
-    try:
-        first, second = _turns()
-        driver.generate_detailed(GenerationRequest(
-            prompts=(first,), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True))
-        ids = tuple(_Tokenizer().encode(second))
-        native.register_batch((901,), GenerationRequest(
-            prompts=(second,), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True), prompt_rows=(ids,))
-        monkeypatch.setattr(native._prefix, "restore", restore)
-        if name == "failed-reset":
-            monkeypatch.setattr(native, "_reset_after_failed_restore", reset)
-        state, row, free = RequestState.from_tokens(901, ids, max_new_tokens=1), native._row(901), len(native._available)
-        if name in RECOVERABLE:
-            assert native.reserve_admission(state) is None
-            expected = "unsupported_layout: x" if name == "unsupported" else f"restore_failed: {type(error).__name__}"
-            assert row.prefix_reason == expected and row.runner.position == 0
-        else:
-            with pytest.raises(OSError if name == "failed-reset" else type(error)) as caught:
-                native.reserve_admission(state)
-            assert name == "failed-reset" or caught.value is error
-            assert row.runner is None and len(native._available) == free
-        native.discard((901,))
-    finally:
-        driver.close()
-
-
-@pytest.mark.parametrize("name", [*FAULTS, "memory"])
-@pytest.mark.parametrize("stage", ["capture", "park", "park-allocation"])
-def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(monkeypatch, stage, name) -> None:
-    error = {**FAULTS, "memory": shortage}[name]()
-    arena = _HostArena()
-    cache = Qwen4ExpPrefixCache(
-        arena, limit_bytes=1 << 20, max_entries=1, host_limit_bytes=1 << 20, host_slab_bytes=4096)
-
-    def capture(seed):
-        prompt, runner = _tokens(600, seed=seed), _ArenaRunner(arena)
-        _prefill(runner, prompt)
-        return cache.capture(prompt, runner, None, chain=PrefixChain(), previous_hidden=None, kind="prompt_end")
-
-    copy = arena.memcpy
-
-    def fail(*_args, **_kwargs):
-        raise error
-
-    def fail_copy(dst, src, nbytes, kind):
-        if stage == "capture" or dst >= _HOST_BASE:
-            raise error
-        copy(dst, src, nbytes, kind)
-
-    try:
-        if stage != "capture":  # The next capture moves this one to the host.
-            chain, _snapshot, _reason = capture(71)
-            cache.release_chain(chain)
-        held = cache.resident_bytes
-        if stage == "park-allocation":
-            monkeypatch.setattr(cache._host_arena, "allocate", fail)
-        else:
-            arena.memcpy = fail_copy
-        if name in FAULTS:
-            with pytest.raises(type(error)) as caught:
-                capture(72)
-            assert caught.value is error
-            assert cache.resident_bytes == held and cache.entries == (stage != "capture")
-        else:
-            chain, _snapshot, reason = capture(72)
-            assert reason == ("device_alloc_failed" if stage == "capture" else None)
-            assert cache.parked_entries == 0
-            cache.release_chain(chain)
-    finally:
-        arena.memcpy = copy
-        cache.close()
-    assert not arena.host_live

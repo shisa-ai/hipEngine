@@ -257,10 +257,7 @@ def _run_case(
         runtime.device_synchronize()
         if source_lifecycle == "completed":
             if mode == "radix":
-                runner._release_row_resources(
-                    source_row,
-                    retain_prefix_snapshots=True,
-                )
+                runner._release_row_resources(source_row)
                 runner._rows.pop(source_id)
                 cache_refcount_after_source_release = int(
                     pool.refcount(source_block_ids[0])
@@ -381,15 +378,14 @@ def _run_case(
             else int(pool.refcount(allocation.reused_block_ids[0]))
         )
         row["snapshot_evicted"] = False
-        if source_lifecycle == "completed" and mode == "radix":
-            row["snapshot_evicted"] = bool(
-                runner._evict_prefix_snapshot(prefix)
-            )
+        if mode == "radix":
+            row["snapshot_evicted"] = runner.evict_prefix_cache_for_pressure(1) == 1
+            runner._prompts.clear()
         row["final_refcounted_pages"] = int(pool.stats.refcounted_pages)
         return row
     finally:
         runner.discard((source_id, continuation_id))
-        runner._clear_prefix_snapshots()
+        runner._prompts.clear()
 
 
 def _repo_state() -> dict[str, Any]:

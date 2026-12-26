@@ -7,6 +7,7 @@ from hipengine import DMSConfig
 from hipengine.generation import GenerationRequest
 from hipengine.generation.engine_loop import EngineLoopConfig
 from hipengine.generation.qwen35_gguf_dms import Qwen35GGUFDMSModelRunner
+from tests.support.gguf_prompts import no_prompts
 
 
 @pytest.fixture
@@ -285,5 +286,5 @@ def test_delayed_compact_admission_reserves_under_the_target_arch(runner, monkey
 def test_dms_observability_uses_the_resolved_prefix_mode(runner):
     owner, _ = runner
     owner.generator._dms_serving_policy = {'metadata_path': 'sidecar.json', 'prefix_cache': 'off'}
-    owner._prefix_cache_mode = 'radix'
+    owner._prompts = no_prompts('radix')
     assert owner.observability_snapshot()['model_runner']['dms']['prefix_cache'] == 'radix'

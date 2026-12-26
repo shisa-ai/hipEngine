@@ -24,7 +24,7 @@ import pytest
 from hipengine.core.memory import DeviceBuffer
 from hipengine.kvcache import dms_device as dms_device_module
 from hipengine.kvcache.dms import build_dms_exact_budget_eviction
-from hipengine.runtime import dms_prefill_cache
+from hipengine.generation import qwen35_gguf_dms_prompts as dms_prompts
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
 from hipengine.runtime.qwen35_gguf_runner import _ExternalDMSDevicePrefillCollector
 
@@ -223,8 +223,8 @@ class _Harness:
         monkeypatch.setattr(gguf_runner, "copy_host_array_to_device", self.device.copy_host_array_to_device)
         monkeypatch.setattr(gguf_runner, "copy_device_to_host", self.device.copy_device_to_host)
         # Prefix seeding writes through the cache module's own copy bindings.
-        monkeypatch.setattr(dms_prefill_cache, "copy_host_array_to_device", self.device.copy_host_array_to_device)
-        monkeypatch.setattr(dms_prefill_cache, "copy_device_to_host", self.device.copy_device_to_host)
+        monkeypatch.setattr(dms_prompts, "copy_host_array_to_device", self.device.copy_host_array_to_device)
+        monkeypatch.setattr(dms_prompts, "copy_device_to_host", self.device.copy_device_to_host)
         monkeypatch.setattr(
             dms_device_module,
             "DMSExternalLinearDeviceProjector",
@@ -402,18 +402,10 @@ def test_finalize_layer_includes_seeded_prefix_scores(monkeypatch) -> None:
     prefix_scores = np.full((prefix, harness.kv_heads), 100.0, dtype=np.float32)
     predictor_logits = np.zeros((harness.layers, prefix, harness.kv_heads), np.float32)
     predictor_logits[0, :prefix] = prefix_scores
-    cold = dms_prefill_cache.DMSColdPrefill(
-        tuple(range(prefix)),
-        tuple((np.zeros(1, np.uint8), np.zeros(1, np.uint8)) for _ in range(harness.layers)),
-        predictor_logits,
-        np.zeros((harness.layers, prefix, harness.kv_heads), np.uint8),
-        np.zeros((prefix, 4), np.uint8),
-        {},
-    )
-    seed = getattr(dms_prefill_cache, "seed_collector_prefix", None) or (
-        dms_prefill_cache.seed_collector
-    )
-    seed(harness.collector, cold)
+    segment = dms_prompts.Segment(0, prefix, 4)
+    segment.scores = predictor_logits
+    segment.decisions = np.zeros((harness.layers, prefix, harness.kv_heads), np.uint8)
+    dms_prompts.DMSPrompt.seed(SimpleNamespace(prefix=[segment], start=prefix), harness.collector)
     harness.capture(0, prefix)
 
     decisions = harness.collector.finalize_layer(0)

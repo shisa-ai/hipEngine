@@ -190,8 +190,8 @@ class KVColdTier(Protocol):
     """Optional component of one resolved KVCacheBackend."""
 
     def plan_pools(self, hot_spec: KVBackendSpec) -> KVPoolPlan: ...
-    def estimate_store(self, snapshot: KVSnapshotHandle) -> ResourceClaimSet: ...
-    def store(self, snapshot: KVSnapshotHandle) -> MaintenanceWork: ...
+    def estimate_store(self, snapshot: StoredState) -> ResourceClaimSet: ...
+    def store(self, snapshot: StoredState) -> MaintenanceWork: ...
     def estimate_restore(self, object_id: str) -> ResourceClaimSet: ...
     def restore(self, object_id: str, hot_backend: KVCacheBackend) -> MaintenanceWork: ...
     def evict(self, pressure: ResourceClaimSet) -> list[str]: ...
@@ -448,7 +448,7 @@ in HTTP composition; the generation service still owns device work.
 │  DISPATCH (~700 new + ~10,900 adapted, Python)                   │
 │  • Scheduler        — chunked prefill, decode batching           │
 │  • KV Pool/Ledger   — backend-declared global pools + claims     │
-│  • Prefix Cache     — RadixCache trie (default) or prefix_lru    │
+│  • Prefix Cache     — PromptReuse, one store per loaded model    │
 │  • Fusion Planner   — op chain → kernel plan, prefers fused      │
 │  • Model Plugin     — Qwen3.5, Gemma 4, sansho, Llama            │
 │  • Quant Plugin     — fp16, w8a8, w8a16, w4_paro, gguf           │
@@ -1808,17 +1808,17 @@ A KV-cache backend's optional cold-tier capability manages:
 The common EngineService still schedules requests. Tier code may not own a
 parallel request lifecycle or block due decode work.
 
-### RadixCache vs. vLLM Prefix Caching
+### Prompt reuse vs. vLLM Prefix Caching
 
-| Feature | vLLM Prefix Caching | hipEngine RadixCache (mini-sglang) |
-|---------|---------------------|-----------------------------------|
-| Structure | Hash-based block matching | Trie-based prefix tree |
-| Granularity | Block-level (256 tokens) | Token-level exact prefix |
-| Sharing | Copy-on-write blocks | Reference-counted trie nodes |
-| Eviction | LRU on blocks | LRU on trie nodes (finer-grained) |
-| Overhead | Lower | Slightly higher CPU, better hit rate |
+| Feature | vLLM Prefix Caching | hipEngine `PromptReuse` |
+|---------|---------------------|-------------------------|
+| Structure | Hash-based block matching | A digest of tokens and image content for each stored beginning |
+| Granularity | Block | Where the architecture can resume: a page, a prefill step or a recurrent checkpoint |
+| Sharing | Copy-on-write blocks | Copy-on-write pages, or copied rows that each beginning shares with the next |
+| Eviction | LRU on blocks | Earlier turns of a conversation first, then LRU, within a share of the free memory |
+| Other state | None | Recurrent state, compact rows and a drafter's state are parts of the same entry |
 
-hipEngine defaults to **RadixCache** for better prefix sharing in multi-turn chat and API serving. Each resolved KV backend declares whether radix entries hold immutable pages, snapshot overlays, or are unsupported; incompatible backend/artifact fingerprints never share physical state.
+Reuse is on by default (`--prefix-cache radix`, a name from the first design). The scope of an entry has its layout, prefill step, pool and architecture-specific state, so state never goes to a session of another kind. [Campaign L](campaigns/refactor/PREFIX-OWNERSHIP.md) has the contract.
 
 ### DMS Support Plan (and why it shapes Phase-0 design)
 
@@ -1912,7 +1912,6 @@ hipengine/
 │   │   ├── engine.py            # Forward loop, hipGraph capture+replay
 │   │   ├── scheduler.py         # Chunked prefill + decode scheduling
 │   │   ├── block_manager.py     # Paged backend compatibility adapter
-│   │   ├── prefix_cache.py      # RadixCache or prefix_lru
 │   │   └── fusion.py            # Op chain -> kernel plan (longest-match)
 │   ├── models/
 │   │   ├── __init__.py
@@ -1965,7 +1964,9 @@ hipengine/
 │   │   ├── __init__.py
 │   │   ├── base.py              # KVCache, BlockRange
 │   │   ├── policy.py            # Legacy KVPolicy adapter + backend contracts
-│   │   ├── radix.py             # RadixCache implementation
+│   │   ├── prompt_reuse.py      # When a prompt's state is stored, reused and dropped
+│   │   ├── prompt_parts.py      # How each kind of state is kept
+│   │   ├── prefix_store.py      # The index: names, budget, eviction
 │   │   └── offload.py           # KVTC tiered offloading (device -> host -> disk)
 │   ├── distributed/             # Multi-GPU (Phase 3+)
 │   │   ├── __init__.py
@@ -4653,7 +4654,7 @@ numerics waiver.
 | FP8 weight | Yes (sm90+) | No | No | Yes (sm90+) | Yes | **Phase 5, backend-gated (not on gfx1100)** |
 | FP8 KV | Yes | No | No | — | Yes | **Phase 3 (software, all backends)** |
 | MoE native kernels | No | No | No | Some | Dense-focused | **W8A16 fused** |
-| Prefix caching | Prefix | No | No | Yes | Disabled in DMS mode | **RadixCache** |
+| Prefix caching | Prefix | No | No | Yes | Disabled in DMS mode | **On by default, also with DMS** |
 | OpenAI API | Yes | Via TabbyAPI | No | Yes | Yes | **Built-in (optional)** |
 | Library API | No | No | Bindings | No | Yes | **Primary** |
 | Benchmark harness | Internal | No | llama-bench | — | Yes | **Built-in, comparable** |
@@ -4682,7 +4683,7 @@ numerics waiver.
 | Build | `hipcc` / `nvcc` via `subprocess.run` + `ctypes.CDLL` + hash cache | Drop `torch.utils.cpp_extension`; 3 profiles (decode `-mcumode`, prefill WGP, baseline) |
 | Correctness oracle | `hipengine/kernels/cpu_reference/` torch-free numpy | Every `layer` key has a CPU implementation; operator gate by precision class |
 | Quantization | Plugin registry with six orthogonal axes (weight storage / activation preprocess / compute dtype / scale granularity / calibration artifact / kernel family) | Lets GPTQ, GPTAQ, AWQ, PARO-W4, W8A16 all share the `gemm_dequant` kernel family. EXL3/QTIP adds `codebook_lut` family (Phase 5). FastKron adds `kronecker` family (research). FP8 weight is backend-gated (not gfx1100). |
-| KV cache | `KVCacheBackend` with `KVLiveSpans` + registered `KVStorageView` as the kernel ABI and atomic `ResourceClaimSet`/delta accounting as the scheduler boundary | Makes retention topology, hot codec/layout, and cold tiering replaceable without request-lifecycle forks. Avoids both vLLM-DMS surgery and the current separate-INT8-concurrency trap. RadixCache uses backend snapshot capabilities. |
+| KV cache | `KVCacheBackend` with `KVLiveSpans` + registered `KVStorageView` as the kernel ABI and atomic `ResourceClaimSet`/delta accounting as the scheduler boundary | Makes retention topology, hot codec/layout, and cold tiering replaceable without request-lifecycle forks. Avoids both vLLM-DMS surgery and the current separate-INT8-concurrency trap. Prompt reuse has its own [parts](campaigns/refactor/PREFIX-OWNERSHIP.md) for each kind of state. |
 | DMS support | Phase 4 topology/backend composition + compact HIP kernel families + loader | `KVLiveSpans`, global backend pool sets, and generic resource claims are designed before DMS so BF16/FP8/INT8 payload changes do not rewrite concurrency |
 | Server | FastAPI installed by default, launched via `hipengine serve` | Most users want the OpenAI-compatible API; server deps remain outside the torch-free inference hot path |
 | Wavefront | Wave32 default for gfx1100 HIP device code | `-mcumode` is orthogonal to wavefront size; wave64 is only an isolated experiment with explicit flags/probes/gates |
@@ -4777,10 +4778,10 @@ These are deliberately deferred. Each has a `rocprofv3` or benchmarking prerequi
 | AQUA-KV + HIGGS 4-bit KV stack (the 25.6× sansho finding)? | HIGGS is ~50% BF16 speed in `kvcache-quantization-research/`; defer until kernel faster | Research |
 | Keep the aspirational GGUF loader, or punt to a llama.cpp FFI shim? | Measure loader complexity for Q4_K_M + Q8_0 | Phase 5 |
 | Structural/thinking tokens (ds4-style thinking modes) as first-class sampling options? | User demand; see `docs/STRUCTURED-COT.md` from nano-vllm research | Phase 4 |
-| Session save/restore: filesystem layout + compression policy | Decide after RadixCache is stable | Phase 5 |
+| Session save/restore: filesystem layout + compression policy | Decide after Campaign L | Phase 5 |
 | NVFP4 / MXFP8 support (atlas-style NVIDIA-only formats) | Only on CUDA backend; not a blocker for gfx1100 | Phase 5+ |
 | Multi-tenant server with fair-share scheduling | Only if someone runs hipEngine in production | Research |
-| DMS scheduler interaction with RadixCache prefix overlays | FastDMS disables prefix caching entirely; can we do per-sequence eviction overlays on shared prefix blocks? | Phase 4+ |
+| DMS scheduler interaction with prefix overlays | FastDMS disables prefix caching entirely; can we do per-sequence eviction overlays on shared prefix blocks? | Phase 4+ |
 
 ## Evidence Policy
 

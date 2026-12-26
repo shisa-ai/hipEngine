@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hipengine.runtime import dms_prefill_cache
 from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from tests.test_unit_dms_layer_outer_lifetime import (
     _layer_outer_dms_session,
@@ -138,23 +137,21 @@ def test_one_pass_cold_capture_precedes_score_release(monkeypatch):
     session, collector, backend, events, _ = _layer_outer_dms_session(monkeypatch)
     session._dms_source.config.target_compression_ratio = 2
     session._dms_source.config.prefill_selection_mode = "exact_budget"
-    session._dms_cache_capture_tokens = (1, 2, 3, 4)
     collector.finalize_layer = lambda layer, **kw: events.append("layer_finalize") or np.zeros(
         (4, 1), bool
     )
     backend.device_streaming_pack_layer = lambda *a, **kw: events.append("pack")
     backend.stage_device_prefill_layer = lambda layer: events.append("stage")
 
-    def capture(owner, captured, tokens):
+    def read_scores(captured):
         assert captured._logits is not None
-        assert len(owner._dms_cache_layers[0]) == 2
-        events.append("cold_capture")
-        return "cold"
+        events.append("read_scores")
 
-    monkeypatch.setattr(dms_prefill_cache, "capture_cold_prefill", capture)
-    monkeypatch.setattr(
-        dms_prefill_cache, "read_prefix", lambda buf, nbytes: np.zeros(nbytes, np.uint8)
-    )
+    def read_rows(layer, buffers):
+        assert layer == 0 and len(buffers) == 2
+        events.append("read_rows")
+
+    session._dms_prompt = SimpleNamespace(read_scores=read_scores, read_rows=read_rows)
 
     def bulk(token_ids, **kw):
         assert kw.get("dms_capture") is collector
@@ -168,6 +165,4 @@ def test_one_pass_cold_capture_precedes_score_release(monkeypatch):
         return_logits=False,
         record_gpu_stage_timings=False,
     )
-    assert events.index("cold_capture") < events.index("release_inputs")
-    assert session._dms_cold_prefill == "cold"
-    assert session._dms_cache_layers == {}
+    assert events.index("read_rows") < events.index("read_scores") < events.index("release_inputs")

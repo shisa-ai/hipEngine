@@ -14,12 +14,10 @@ from hipengine.generation import (
     run_load_scenario,
 )
 from hipengine.kvcache import (
-    BackendRadixCache,
     DenseKVAdmissionManager,
     DenseKVResidentRunnerAdapter,
     GraphReplayBindingRegistry,
     KVPageState,
-    PrefixCompatibilityKey,
     create_dense_bf16_backend,
 )
 
@@ -35,30 +33,6 @@ def _request(request_id: int, tokens: tuple[int, ...], *, max_new_tokens: int = 
 def _reserve(backend, request_id: int, tokens: tuple[int, ...]):
     request = _request(request_id, tokens)
     return backend.reserve(backend.estimate(request, None, {"kind": "admission"}))
-
-
-def _scope(backend) -> PrefixCompatibilityKey:
-    return PrefixCompatibilityKey.for_backend(
-        backend.spec,
-        model_artifact_fingerprint="model:graph-load",
-        model_revision="revision:test",
-        hardware_backend="hip_gfx1100",
-        model_key="qwen-test",
-        weight_quant="q4_k_m",
-        rope_fingerprint="rope:default",
-    )
-
-
-def _cache(backend) -> BackendRadixCache:
-    return BackendRadixCache(
-        spec=backend.spec,
-        generation=backend.generation,
-        block_size=backend.block_size,
-        pool=backend.pool,
-        ledger=backend.ledger,
-        page_pool_ids=backend.page_pool_ids,
-        max_cached_pages=backend.page_capacity,
-    )
 
 
 def test_graph_replay_accepts_changing_page_ids_and_slot_reuse_with_stable_planes() -> None:
@@ -110,24 +84,24 @@ def test_graph_replay_accepts_changing_page_ids_and_slot_reuse_with_stable_plane
     backend.ledger.assert_conserved()
 
 
-def test_graph_replay_survives_prefix_eviction_while_shared_pages_are_in_flight() -> None:
+def test_graph_replay_survives_the_owner_of_shared_pages() -> None:
     backend = create_dense_bf16_backend(
         page_capacity=8,
         block_size=2,
         backend_fingerprint="dense-bf16:graph-prefix",
     )
-    cache = _cache(backend)
-    scope = _scope(backend)
     source = _reserve(backend, 1, (1, 2, 3, 4))
-    snapshot = cache.publish(scope, source, (1, 2, 3, 4))
-    assert snapshot is not None
-    backend.reclaim(source)
-
-    hit = cache.lookup(scope, (1, 2, 3, 4, 5))
-    request = _request(2, (1, 2, 3, 4, 5))
-    child = backend.reserve(
-        backend.estimate(request, hit.snapshot, {"kind": "admission"})
+    stored = SimpleNamespace(
+        backend_fingerprint=backend.spec.fingerprint,
+        artifact_fingerprint=backend.spec.artifact_fingerprint,
+        generation=backend.generation,
+        matched_tokens=(1, 2, 3, 4),
+        page_ids=backend.page_lease(source).private_page_ids,
     )
+    child = backend.reserve(
+        backend.estimate(_request(2, (1, 2, 3, 4, 5)), stored, {"kind": "admission"})
+    )
+    assert backend.page_lease(child).shared_page_ids == stored.page_ids
     view = backend.prepare(SimpleNamespace(request_ids=(2,), context_lengths=(5,)))
     graphs = GraphReplayBindingRegistry(backend.pool)
     graphs.capture("decode:prefix", view)
@@ -139,7 +113,7 @@ def test_graph_replay_survives_prefix_eviction_while_shared_pages_are_in_flight(
         slot_ids=(0,),
     )
 
-    cache.evict(snapshot, reason="graph-pressure")
+    backend.reclaim(source)
     backend.reclaim(child)
     assert all(
         backend.pool.page(page_id).state is KVPageState.IN_FLIGHT
@@ -147,7 +121,6 @@ def test_graph_replay_survives_prefix_eviction_while_shared_pages_are_in_flight(
     )
     graphs.retire(binding)
     assert backend.pool.free_pages == backend.pool.page_capacity
-    cache.assert_conserved()
     graphs.assert_conserved()
 
 

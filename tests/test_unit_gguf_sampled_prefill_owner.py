@@ -62,7 +62,6 @@ def test_native_prefill_samples_from_logits_owner_and_commits_to_slot(
     runner._resident_batch_owner = owner if shared_owner else None
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._prefix_cache = None
     runner._prefix_phase_add = lambda *a: None
 
     runner._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
@@ -101,12 +100,11 @@ def test_sampled_prefill_is_cut_to_the_row_cap(monkeypatch, native, cap, length,
 
     session = Session()
     row = SimpleNamespace(
-        slot=None, request_id=1, prompt_ids=tuple(range(length)), native_sampler=native,
+        slot=None, request_id=1, prompt_ids=tuple(range(length)), native_sampler=native, prompt_run=None,
         mtp2_candidate_budget=1, prefix_reused_tokens=0, incremental_prefill=None, prefill_ms=0.0, prefill_chunk_count=0,
         lease=SimpleNamespace(session=session))
     runner = gguf.Qwen35GGUFResidentModelRunner.__new__(gguf.Qwen35GGUFResidentModelRunner)
     runner._resident_batch_owner = None
-    runner._prefix_cache = None
     monkeypatch.setattr(runner, "_prepare_sampled_prefill", lambda row: (None, None), raising=False)
     monkeypatch.setattr(runner, "_packed_execution_owner", lambda s: s, raising=False)
     monkeypatch.setattr(

@@ -43,6 +43,10 @@ class FeatureDraftTextProvider:
             raise ValueError("request and draft workspace exceed target context capacity")
         return int(limit)
 
+    def with_room(self, make):
+        """``make()``, which allocates. A provider that stores prompts lets them give way."""
+        return make()
+
     def create_child(self, request):
         # Admission does not tokenize, allocate, or execute model work.
         with self._lock:
@@ -139,12 +143,15 @@ class FeatureDraftChild:
                     owner._ensure_loaded()
                     required = len(self._prompt) + self.request.max_tokens + owner._workspace_tokens()
                     maximum = owner._request_context(required)
-                    scope = owner.target._resident_session_scope(
-                        shared_runner=owner.target._get_shared_runner(),
-                        pool_name=f"{owner.provider_name}_target", max_sequence_length=maximum,
-                    )
-                    session, self._reused = scope.__enter__()
-                    self._scope = scope
+
+                    def lease():
+                        scope = owner.target._resident_session_scope(
+                            shared_runner=owner.target._get_shared_runner(),
+                            pool_name=f"{owner.provider_name}_target", max_sequence_length=maximum,
+                        )
+                        return scope, *scope.__enter__()
+
+                    self._scope, session, self._reused = owner.with_room(lease)
                     self.native, owner._native = owner._native, None
                     grow = getattr(self.native, "grow_context", None)
                     if grow is not None:
@@ -153,7 +160,7 @@ class FeatureDraftChild:
                         native, self.native = self.native, None
                         native.close()
                     if self.native is None:
-                        self.native = owner._make_native(session, maximum)
+                        self.native = owner.with_room(lambda: owner._make_native(session, maximum))
                     self._steps = owner._cycle_steps(session, self.native, self._prompt, self.request)
                     self._between_steps = True
                     tokenizer = owner.target.tokenizer

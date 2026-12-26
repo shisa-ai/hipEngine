@@ -280,8 +280,8 @@ def test_laguna_native_runner_admits_later_prefill_between_decode_ticks(generato
             "sessions": {
                 "resident": 2,
                 "active": 0,
-                "available": 2,
-                "retained": 0,
+                "available": 1,
+                "retained": 1,  # The last conversation, until a slot needs its session.
             },
             "active_request_ids": [],
             "outputs_buffered": 0,
@@ -366,7 +366,8 @@ def test_laguna_native_runner_recovers_after_pending_overload(generator) -> None
         assert recovered.generated_token_ids == (11,)
         snapshot = adapter.live_loop_snapshot()
         assert snapshot["loop"]["requests"]["reclaimed_total"] == 3
-        assert snapshot["runner"]["sessions"]["available"] == 2
+        sessions = snapshot["runner"]["sessions"]
+        assert sessions["available"] + sessions["retained"] == 2
     finally:
         adapter.close()
 
@@ -384,8 +385,8 @@ def test_laguna_native_runner_soaks_without_losing_session_ownership(generator) 
         assert snapshot["runner"]["sessions"] == {
             "resident": 2,
             "active": 0,
-            "available": 2,
-            "retained": 0,
+            "available": 1,
+            "retained": 1,  # The last conversation, until a slot needs its session.
         }
         assert snapshot["loop"]["requests"]["reclaimed_total"] == 20
     finally:
@@ -603,13 +604,12 @@ def test_laguna_prepared_prompt_preserves_server_preprocessing_telemetry(generat
     assert output.telemetry.timing["admission_prepare_ms"] == 0.5
 
 
-def test_laguna_stateful_session_reuses_exact_committed_prefix_and_pending_token(generator) -> None:
+@pytest.mark.parametrize("session_fields", [
+    {},
+    {"resident_session_key": "principal-session-hash", "resident_session_cache_action": "append_visible_only"},
+])
+def test_laguna_session_reuses_exact_committed_prefix_and_pending_token(generator, session_fields) -> None:
     _FakeSession.sequences = [(10, 11), (13,)]
-    session_fields = {
-        "resident_session_key": "principal-session-hash",
-        "resident_session_cache_action": "append_visible_only",
-    }
-
     first = generator.instance.generate_detailed(
         _request(max_tokens=2, **session_fields)
     )[0]
@@ -636,20 +636,22 @@ def test_laguna_stateful_session_reuses_exact_committed_prefix_and_pending_token
 
 
 @pytest.mark.parametrize(
-    ("second_key", "second_prompt", "first_cache_action"),
+    ("second_prompt", "first_cache_action", "mode"),
     [
-        ("principal-session-hash", (7, 9, 10, 11, 12), "append_visible_only"),
-        ("different-principal-or-session", (7, 8, 10, 11, 12), "append_visible_only"),
-        ("principal-session-hash", (7, 8, 10, 11, 12), "append_none"),
+        ((7, 9, 10, 11, 12), "append_visible_only", "radix"),
+        ((7, 8, 10), "append_visible_only", "radix"),
+        ((7, 8, 10, 11, 12), "append_none", "radix"),
+        ((7, 8, 10, 11, 12), "append_visible_only", "off"),
     ],
 )
-def test_laguna_stateful_session_falls_back_to_reset_on_unsafe_reuse(
+def test_laguna_session_starts_over_where_it_cannot_go_on(
     generator,
-    second_key,
     second_prompt,
     first_cache_action,
+    mode,
 ) -> None:
     _FakeSession.sequences = [(10, 11), (13,)]
+    generator.instance.configure_engine_loop(SimpleNamespace(prefix_cache=mode))
     generator.instance.generate_detailed(
         _request(
             max_tokens=2,
@@ -662,7 +664,7 @@ def test_laguna_stateful_session_falls_back_to_reset_on_unsafe_reuse(
         _request(
             prompts=(second_prompt,),
             max_tokens=1,
-            resident_session_key=second_key,
+            resident_session_key="principal-session-hash",
             resident_session_cache_action="append_visible_only",
         )
     )[0]
@@ -674,6 +676,25 @@ def test_laguna_stateful_session_falls_back_to_reset_on_unsafe_reuse(
     assert second.telemetry.diagnostics["session_prepare_mode"] == "reset"
     assert second.telemetry.diagnostics["resident_kv_reused"] is False
     assert second.telemetry.diagnostics["prefix_reused_tokens"] == 0
+    assert second.telemetry.diagnostics["prefix_cache"]["mode"] == mode
+
+
+def test_laguna_native_runner_honours_the_cache_switch_and_reports_cached_tokens(generator) -> None:
+    from hipengine.server.usage import _prefix_cached_token_total
+
+    _FakeSession.sequences = [(10, 11), (13, 14), (15,), (16,)]
+    adapter = SubmitPollTextGenerator(generator.instance, capacity=2)
+    try:
+        ask = lambda *prompt, tokens=2: adapter.generate_detailed(_request(prompts=(prompt,), max_tokens=tokens))
+        assert _prefix_cached_token_total(ask(1, 2, 3)) == 0
+        assert _prefix_cached_token_total(ask(1, 2, 3, 10, 7)) == 4
+        runner = adapter._runner
+        runner.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
+        assert runner._retained_session is None and len(runner._available) == len(runner._all_sessions)
+        for _ in range(2):
+            assert _prefix_cached_token_total(ask(1, 2, 3, 10, 7, 13, 8, tokens=1)) == 0
+    finally:
+        adapter.close()
 
 
 def test_laguna_prepare_eagerly_materializes_pooled_session(generator) -> None:

@@ -15,7 +15,6 @@ driver.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 
 import numpy as np
 
@@ -115,19 +114,6 @@ def _quantize_q4_k_tiles(arr: np.ndarray) -> np.ndarray:
 def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
     tiles = repack_gguf_q8_0_tile16(_quantize_q8_0_raw(arr))
     return np.ascontiguousarray(tiles.tiles)
-
-
-@dataclass
-class DraftWindow:
-    """An owned copy of a drafter's projected context, ending at ``position``."""
-
-    position: int
-    rows: int
-    buffers: list  # K then V for each layer
-
-    @property
-    def nbytes(self) -> int:
-        return sum(buffer.nbytes for buffer in self.buffers)
 
 
 class DFlash2NativeDrafter:
@@ -325,8 +311,6 @@ class DFlash2NativeDrafter:
         self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
         self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
-        # Attached by the provider; released with the drafter whose window it copies.
-        self.prefix_cache = None
 
     def _upload_rope(self, positions: int):
         buffers = []
@@ -361,9 +345,6 @@ class DFlash2NativeDrafter:
         return True
 
     def close(self) -> None:
-        if getattr(self, "prefix_cache", None) is not None:
-            self.prefix_cache.clear()
-            self.prefix_cache = None
         if getattr(self, '_loom_draft', None):
             self._loom_draft[1].close()
             self._loom_draft = None
@@ -531,40 +512,23 @@ class DFlash2NativeDrafter:
         self.ctx_len = 0
         self._kv_start = 0
 
-    def save_window(self) -> DraftWindow:
-        """Copy the context rows attention can still reach at the current position."""
-        held = self.ctx_len - self._kv_start
-        rows = min(held, self.sliding_window) if self.sliding_window > 0 else held
-        window = DraftWindow(self.ctx_len, rows, [])
-        try:
-            for source, features in [
-                (buffer, self.kv_features * width)
-                for k, v in zip(self.ctx_k, self.ctx_v, strict=True) for buffer, width in ((k, 4), (v, 2))
-            ] if rows else ():
-                window.buffers.append(malloc(rows * features, runtime=self.runtime))
-                self.runtime.memcpy(
-                    window.buffers[-1].ptr, source.ptr + (held - rows) * features, rows * features,
-                    HipMemcpyKind.DEVICE_TO_DEVICE)
-        except BaseException:
-            self.release_window(window)
-            raise
-        return window
+    def window_rows(self, end: int) -> list[tuple[int, int]]:
+        """Address and size of the rows that attention can still reach at ``end``, in each K and V array.
 
-    def restore_window(self, window: DraftWindow) -> None:
-        """Make a saved window the whole resident context."""
-        if window.position > self.max_context_len or window.rows > self._kv_capacity:
+        A context that stands there has them behind older ones. One that was reset gets them where ``stand_at``
+        expects them.
+        """
+        rows = min(end, self.sliding_window) if self.sliding_window > 0 else end
+        first = self.ctx_len - self._kv_start - rows if self.ctx_len == end else 0
+        return [(buffer.ptr + first * width * self.kv_features, rows * width * self.kv_features)
+                for k, v in zip(self.ctx_k, self.ctx_v, strict=True) for buffer, width in ((k, 4), (v, 2))]
+
+    def stand_at(self, position: int) -> None:
+        """The rows of ``window_rows(position)`` have been put in place: they are the whole context now."""
+        if position > self.max_context_len:
             raise ValueError("DFlash2 draft window does not fit its context")
-        live = [buffer for pair in zip(self.ctx_k, self.ctx_v, strict=True) for buffer in pair]
-        for target, saved in zip(live, window.buffers, strict=bool(window.rows)):
-            self.runtime.memcpy(target.ptr, saved.ptr, saved.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
-        self.ctx_len = window.position
-        self._kv_start = window.position - window.rows
-
-    def release_window(self, window: DraftWindow) -> None:
-        if window.buffers:
-            self.runtime.device_synchronize()  # a queued copy may still use them
-        while window.buffers:
-            free(window.buffers.pop(), runtime=self.runtime)
+        self.ctx_len = position
+        self._kv_start = max(0, position - self.sliding_window) if self.sliding_window > 0 else 0
 
     def can_resume(self, length: int) -> bool:
         length = int(length)

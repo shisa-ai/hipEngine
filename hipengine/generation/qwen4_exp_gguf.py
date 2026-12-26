@@ -1180,20 +1180,9 @@ class _Qwen4ExpServingRow:
     prompt_lookup: Any | None = None
     mixed_widths: dict[int, int] = field(default_factory=dict)
     mixed_target_rows: int = 0
-    prefix_chain: Any | None = None
-    prefix_eligible: bool = False
-    prefix_lookup: bool = False
-    prefix_matched_tokens: int = 0
+    prompt_run: Any | None = None
     prefix_reused_tokens: int = 0
-    prefix_source: str | None = None
-    prefix_restore_bytes: int = 0
     prefix_restore_ms: float = 0.0
-    prefix_reason: str | None = None
-    prefix_targets: list = field(default_factory=list)
-    prefix_last_capture: int = 0
-    prefix_captures: int = 0
-    prefix_exact_retry: bool = False
-    prefix_exact_logits: bool = False
     cohort_prefix_target: int = 0
 
     @property
@@ -1528,8 +1517,7 @@ class Qwen4ExpResidentServingRunner(
 
     def _cohort_eligible_row(self, row) -> bool:
         return bool(
-            self._prefix is not None
-            and self._prefix_unsupported is None
+            self._prompts.mode != "off"
             and row is not None
             and int(row.request.max_tokens) > 0
             and not row.mtp_budget
@@ -1537,18 +1525,6 @@ class Qwen4ExpResidentServingRunner(
             and not bool(getattr(row.request, "speculative_mtp", False))
             and not bool(getattr(row.request, "speculative_mtp_automatic", False))
             and len(row.prompt_ids) > MIN_COHORT_PREFIX_TOKENS
-        )
-
-    def _cohort_snapshot_ready(self, row, target: int) -> bool:
-        cache = self._prefix
-        if cache is None or target < MIN_COHORT_PREFIX_TOKENS:
-            return False
-        return bool(
-            cache.has_cohort_prefix(
-                row.prompt_ids,
-                depth=target,
-                need_draft=row.draft is not None,
-            )
         )
 
     def _cohort_source_pending_for(self, row) -> bool:
@@ -1563,7 +1539,7 @@ class Qwen4ExpResidentServingRunner(
                 continue
             if tuple(prompt[:target]) != tuple(source.prompt_ids[:target]):
                 continue
-            if self._cohort_snapshot_ready(row, target):
+            if self._holds_prefix(row, target):
                 continue
             if source.runner is not None and int(source.prefill_tokens_seen) < target:
                 return True
@@ -1640,7 +1616,7 @@ class Qwen4ExpResidentServingRunner(
                 continue
             if self._cohort_eligible_row(row):
                 target = int(getattr(row, "cohort_prefix_target", 0))
-                if target > 0 and self._cohort_snapshot_ready(row, target):
+                if target > 0 and self._holds_prefix(row, target):
                     pass
                 elif self._cohort_source_pending_for(row):
                     held.add(request_id)
@@ -1759,10 +1735,10 @@ class Qwen4ExpResidentServingRunner(
         # MTP primes the draft over the original chunk's hidden-seed buffer.
         if pending is not None:
             pending_tokens = pending[2]
-        elif row.mtp_budget or not row.prefix_targets:
+        elif row.mtp_budget or row.prompt_run is None:
             pending_tokens = chunk
         else:
-            pending_tokens = chunk[:self._prefix_chunk_length(row, len(chunk))]
+            pending_tokens = chunk[:row.prompt_run.take(start, len(chunk))]
         rest = chunk[len(pending_tokens):]
         final_chunk = (
             not rest

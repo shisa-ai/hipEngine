@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import KVRows, StatePart, block_bytes
+from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
@@ -225,6 +225,54 @@ def test_images_name_a_prompt(setup):
     check(reuse, Model(memory), A, 20, tags(7))
     check(reuse, Model(memory), A, 4, tags(8))
     check(reuse, Model(memory), A, 4)
+
+
+class Wide(Model):
+    """The same tokens and steps in rows of another type."""
+
+    def __init__(self, runtime):
+        super().__init__(runtime)
+        self.keys = [keys.astype(np.float64) for keys in self.keys]
+
+    def kv_rows(self):
+        return [KVRows(k.ctypes.data, WIDTH * 8, len(k)) for k in self.keys]
+
+
+class Short(Model):
+    prefill_rows = STEP // 2
+
+
+class Extra(Model):
+    """With a state of its own beside the rows: ``name`` and size are the model's."""
+
+    def __init__(self, runtime, name, size):
+        super().__init__(runtime)
+        self.sum = np.zeros(size, np.float32)
+        self.part = CopiedArrays(runtime, name, lambda end: [(self.sum.ctypes.data, self.sum.nbytes)])
+
+    def other_state(self):
+        return [self.part]
+
+    def step(self, tokens, tags):
+        for token in tokens:
+            self.sum[:] = self.sum * .5 + token
+        return super().step(tokens, tags) + self.sum.sum()
+
+
+def test_no_state_goes_to_another_layout_step_or_model(setup):
+    memory, reuse = setup
+    kinds = [Model, Wide, Short, lambda m: Extra(m, "sums", 2), lambda m: Extra(m, "sums", 3), lambda m: Extra(m, "other", 2)]
+    # All of them store the same prompt in one place, and each finds only its own.
+    for start in (0, 20):
+        for kind in kinds:
+            tags = np.zeros(len(A), np.uint64)
+            logits, run = generate(reuse, kind(memory), A)
+            cold = kind(memory)
+            for at in range(0, len(A), STEP):
+                expected = cold.step(A[at:at + STEP], tags[at:at + STEP])
+            assert run.start == start and logits == expected
+    # Another loaded model has a store of its own.
+    check(PromptReuse(48), Model(memory), A, 0)
 
 
 def test_off_stores_nothing_and_says_so(setup):
@@ -466,20 +514,35 @@ def test_a_paged_model_reuses_prompts_without_cache_code_and_without_extra_calls
     assert not any(pool.refs)
 
 
+def test_no_state_goes_to_a_pool_that_was_built_again(setup):
+    memory, reuse = setup
+    seen = set()
+    for _ in range(20):  # Nothing but a stored prompt holds the pool before, so only that keeps its id from the next one.
+        pool = Pool(40)
+        assert read_all(reuse, Paged(memory, pool), A)[:2] == (Paged(memory, Pool(40)).read(A), 0)
+        assert read_all(reuse, Paged(memory, pool), A)[1] == 20
+        seen.add(id(pool))
+        del pool
+    assert len(seen) == 20
+    reuse.close()
+
+
 def test_a_short_pool_keeps_prompts_whose_pages_a_running_request_holds(setup):
     memory, reuse = setup
     pool = Pool(40)
     running, other = Paged(memory, pool), Paged(memory, pool, 1)
-    read_all(reuse, running, A)
+    with reuse.prompt(running, A) as run:
+        running.read(A)
+        run.done(len(A))
     read_all(reuse, other, B)
     pool.restore_prefix(1, ())
-    held = {end for end in (4, 8, 12, 16, 20) if reuse.stored(running, A[:end])}
+    held = {end for end in (4, 8, 12, 16, 20) if run.stored(A[:end])}
     assert held == {4, 8, 12, 16, 20}
     while pool.reclaim():
         pass
     # Dropping the stored beginnings of A would free nothing while its slot has the pages.
-    assert held == {end for end in held if reuse.stored(running, A[:end])}
-    assert not any(reuse.stored(running, B[:end]) for end in (12, 16, 20))
+    assert held == {end for end in held if run.stored(A[:end])}
+    assert not any(run.stored(B[:end]) for end in (12, 16, 20))
     pool.restore_prefix(0, ())
     while pool.reclaim():
         pass
@@ -494,10 +557,10 @@ class Summary(StatePart):
     def __init__(self, model):
         self.model = model
 
-    def reaches(self, end, cursor):
+    def reaches(self, start, end, cursor):
         return end == cursor or end == self.model.inside
 
-    def save(self, state, end, cursor):
+    def save(self, state, start, end, cursor):
         self.model.copies.append(end)
         return state.own(self.model.sums[end], self.model.gone.append)
 
@@ -513,13 +576,13 @@ class Drafts(StatePart):
     def __init__(self, model):
         self.model = model
 
-    def reaches(self, end, cursor):
+    def reaches(self, start, end, cursor):
         return True
 
     def fits(self, stored):
         return not self.model.drafting or stored.kept[self.kind]
 
-    def save(self, state, end, cursor):
+    def save(self, state, start, end, cursor):
         return state.own((self.model.drafting,), lambda _: None)[0] or ()
 
     def restore(self, kept, done, end):
@@ -589,19 +652,38 @@ def test_what_a_session_generates_is_stored_once_and_goes_first(setup):
     assert reuse.give_way() and [entry.tokens for entry in reuse._store] == [36, 40]
 
 
+def test_what_a_session_generates_never_costs_its_own_prompt(setup):
+    memory, reuse = setup
+    pool, reuse.most = Pool(60), 1
+    read_all(reuse, Hybrid(memory, pool, 1), B)
+    model = Hybrid(memory, pool)
+    run = reuse.begin(model, A)
+    model.read(A[:20])
+    run.done(20)
+    model.read([*A[20:], 1, 2])
+    run.here([*A, 1, 2])  # There is only room for one. Clients send the prompt again more often than the answer.
+    assert model.copies == [20, 24] and [entry.tokens for entry in reuse._store] == [20]
+    reuse.most = 2
+    read_all(reuse, Hybrid(memory, pool, 1), B)
+    model.read([1, 2, 3, 4])
+    run.here([*A, 1, 2, 1, 2, 3, 4])  # Now that of another prompt goes, which was used longer ago.
+    run.close()
+    assert [entry.tokens for entry in reuse._store] == [20, 28]
+
+
 def test_a_drafting_request_uses_the_longest_beginning_that_has_its_part(setup):
     memory, reuse = setup
     pool = Pool(60)
     read_all(reuse, Hybrid(memory, pool, drafting=True), A[:9])
     read_all(reuse, Hybrid(memory, pool), A)
     run = reuse.begin(Hybrid(memory, pool, drafting=True), A)
-    assert run.start == 8 and run.unfit
+    assert run.start == 8
     run.close()
     # It stores the long one again, now with its part. Then both kinds can use it.
     read_all(reuse, Hybrid(memory, pool, drafting=True), A)
     for drafting in (True, False):
         run = reuse.begin(Hybrid(memory, pool, drafting=drafting), A)
-        assert run.start == 20 and not run.unfit
+        assert run.start == 20
         run.close()
     assert [entry.tokens for entry in reuse._store] == [8, 20]
 

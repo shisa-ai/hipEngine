@@ -210,10 +210,9 @@ def test_a_drafting_prompt_needs_more_than_an_ordinary_one_and_leaves_more(model
 
 @pytest.mark.parametrize(("prompt", "widest", "calls"), [
     (18, 8, [8, 8, 2]),
-    (18, 16, [16, 2]),  # Position 8 would save the next prompt one step, for one more call.
-    (22, 18, [8, 8, 6]),  # This call has to end earlier in any case.
-    (34, 32, [24, 8, 2]),  # Here a slightly different prompt would start from nothing.
-    (54, 16, [16, 16, 16, 6]),
+    (18, 16, [8, 8, 2]),  # The next prompt may differ before position 16.
+    (34, 32, [24, 8, 2]),
+    (54, 16, [16, 16, 8, 8, 6]),
     (6, 16, [6]),
 ])
 def test_where_the_calls_of_a_prompt_end(model, prompt, widest, calls):
@@ -417,9 +416,7 @@ def test_a_part_whose_release_faults_is_not_released_again(model, fault_at):
             raise HipError(719, "launch failure")
         free(model.runtime, ptr)
 
-    for entry in model.reuse._store:
-        entry.state._owned = [(release if owner == model.runtime.free else owner, thing)
-                              for owner, thing in entry.state._owned]
+    model.runtime.free = release
     with pytest.raises(HipError):
         model.reuse.clear()
     model.reuse.clear()

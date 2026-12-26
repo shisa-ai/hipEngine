@@ -9,7 +9,6 @@ from hipengine.generation import qwen35_gguf as qwen35_gguf_generation
 from hipengine.generation.engine_loop import EngineLoopConfig
 from hipengine.generation.qwen35_gguf import (
     _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV,
-    _PREFIX_RETAINED_SNAPSHOTS_WIDE,
     Qwen35GGUFResidentModelRunner,
 )
 from hipengine.generation.registry import GenerationRequest
@@ -18,16 +17,19 @@ from hipengine.core.dtype import DType
 from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
+from tests.support.gguf_prompts import prompt_runner, store_prompt, stored
+
+_MANY_PROMPTS = 16
 
 
 @pytest.mark.parametrize("free_bytes,expected", [(1024, False), (16 * 1024**3, True)])
 def test_gapped_fast_route_accounts_for_rounded_allocation_headroom(monkeypatch, free_bytes, expected):
     monkeypatch.setattr(qwen35_gguf_generation, "_gguf_gapped_slot_local_fast_route_available", lambda **kw: True)
-    lease = SimpleNamespace(session=SimpleNamespace(
+    session = SimpleNamespace(
         runner=SimpleNamespace(backend="hip_gfx1100", kv_width=1024),
         runtime=SimpleNamespace(mem_get_info=lambda: (free_bytes, 16 * 1024**3)),
-    ))
-    assert qwen35_gguf_generation._gguf_prefix_gapped_fast_route_available(lease, 4097) is expected
+    )
+    assert qwen35_gguf_generation._gguf_prefix_gapped_fast_route_available(session, 4097) is expected
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -44,9 +46,7 @@ def test_gapped_fast_route_reuses_existing_pair_under_low_headroom(monkeypatch, 
             head_major_key_cache=object(), head_major_value_cache=object(),
             head_major_kv_capacity=5000,
         )
-    assert qwen35_gguf_generation._gguf_prefix_gapped_fast_route_available(
-        SimpleNamespace(session=session), 4097,
-    )
+    assert qwen35_gguf_generation._gguf_prefix_gapped_fast_route_available(session, 4097)
 
 
 class _FakePrefixSnapshot:
@@ -183,6 +183,10 @@ class _FakePrefixSession:
     def invalidate_device_kv_graphs(self) -> int:
         return 0
 
+    @property
+    def device_kv_allocation(self):
+        return self.allocation
+
     def unbind_device_kv_allocation(self):
         allocation = self.allocation
         assert allocation is not None
@@ -296,6 +300,25 @@ def _request(
     )
 
 
+def _longest(runner, prompt) -> int:
+    """How many tokens of ``prompt`` are stored. This does not count as a use."""
+
+    return max((len(tokens) for tokens in stored(runner) if prompt[:len(tokens)] == tokens), default=0)
+
+
+def _read_to(runner, row, position: int) -> None:
+    """The prompt was read, and one call ended at ``position``."""
+
+    row.prefill_tokens_seen = len(row.prompt_ids)
+    row.lease.session.position = position
+    runner._publish_prefill(row, 0.0)
+
+
+def _finish(runner, request_id: int) -> None:
+    runner._release_row_resources(runner._rows[request_id])
+    runner._rows.pop(request_id)
+
+
 def test_dms_owner_budget_uses_dms_default(monkeypatch):
     monkeypatch.delenv("HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES", raising=False)
     owner = _FakePrefixOwner()
@@ -307,7 +330,7 @@ def test_dms_owner_budget_uses_dms_default(monkeypatch):
     assert runner._prefix_retained_state_bytes_limit == 2097152
 
 
-def test_resident_runner_reuses_exact_current_prefix_and_reclaims_source_first() -> None:
+def test_a_request_shares_the_prompt_of_one_that_still_runs_and_outlives_it() -> None:
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
     runner.configure_engine_loop(
@@ -326,9 +349,7 @@ def test_resident_runner_reuses_exact_current_prefix_and_reclaims_source_first()
     runner.reserve_admission(SimpleNamespace(request_id=1))
     source_row = runner._rows[1]
     assert source_row.lease is not None
-    source_row.prefill_tokens_seen = len(prefix)
-    source_row.lease.session.position = len(prefix)
-    runner._refresh_prefix_cache(source_row)
+    _read_to(runner, source_row, len(prefix))
 
     continued_prompt = (*prefix, 999)
     continued_request = _request(continued_prompt, max_tokens=2)
@@ -339,32 +360,12 @@ def test_resident_runner_reuses_exact_current_prefix_and_reclaims_source_first()
     continued_session = continued_row.lease.session
 
     assert continued_row.prefix_reused_tokens == 256
-    assert continued_row.prefix_source_request_id == 1
+    assert continued_row.prefix_source_kind == "completed_snapshot"
     assert continued_row.prefix_state_clone_bytes == 384
     assert continued_row.kv_allocation.reused_block_ids == source_row.kv_allocation.block_ids[:1]
-    assert continued_session.clone_calls == [(source_row.lease.session.slot_id, 256)]
-    assert runner.kv_pool.refcount(source_row.kv_allocation.block_ids[0]) == 2
-    assert runner._prefix_request_telemetry(continued_row) == {
-        "mode": "radix",
-        "block_size_tokens": 256,
-        "eligible": True,
-        "lookup": True,
-        "hit": True,
-        "source": "active_current",
-        "matched_tokens": 256,
-        "reused_tokens": 256,
-        "avoided_prefill_tokens": 256,
-        "executed_prefill_tokens": 1,
-        "reused_pages": 1,
-        "reused_page_bytes": 4096,
-        "state_clone_bytes": 384,
-        "snapshot_hit": False,
-        "admission_fallback": False,
-        "fallback_reason": None,
-        "cache_resident_entries": 1,
-        "cache_resident_pages": 0,
-        "cache_resident_bytes": 384,
-    }
+    assert continued_session.snapshot_clone_calls == [(source_row.lease.session.slot_id, 256)]
+    # Both requests and the stored prompt hold the page.
+    assert runner.kv_pool.refcount(source_row.kv_allocation.block_ids[0]) == 3
 
     runner.prefill_batch(
         WorkItem(
@@ -396,7 +397,7 @@ def test_resident_runner_reuses_exact_current_prefix_and_reclaims_source_first()
 
     shared_block = source_row.kv_allocation.block_ids[0]
     runner.rollback_admission(SimpleNamespace(request_id=1))
-    assert runner.kv_pool.refcount(shared_block) == 1
+    assert runner.kv_pool.refcount(shared_block) == 2
     assert continued_row.lease is not None
     assert continued_row.lease.session.position == 257
 
@@ -407,9 +408,10 @@ def test_resident_runner_reuses_exact_current_prefix_and_reclaims_source_first()
     assert snapshot["state_clone_bytes"] == 384
 
     runner.rollback_admission(SimpleNamespace(request_id=2))
-    assert runner.kv_pool.refcount(shared_block) == 0
-    assert runner.kv_pool.stats.refcounted_pages == 0
+    assert runner.kv_pool.refcount(shared_block) == 1
     assert runner.available_session_count == 3
+    runner._prompts.clear()
+    assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
 
@@ -432,14 +434,11 @@ def test_processed_argmax_reuses_completed_prefix_with_suffix_only_prefill() -> 
     runner.reserve_admission(SimpleNamespace(request_id=10))
     source = runner._rows[10]
     assert source.lease is not None
-    source.prefill_tokens_seen = len(prefix)
-    source.lease.session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, len(prefix))
     source_snapshot = source.lease.session.snapshots[-1]
     shared_block = source.kv_allocation.block_ids[0]
 
-    runner._release_row_resources(source, retain_prefix_snapshots=True)
-    runner._rows.pop(10)
+    _finish(runner, 10)
     assert runner.kv_pool.refcount(shared_block) == 1
 
     continued_prompt = (*prefix, 999)
@@ -501,7 +500,7 @@ def test_processed_argmax_reuses_completed_prefix_with_suffix_only_prefill() -> 
 
     runner.rollback_admission(SimpleNamespace(request_id=11))
     assert runner.kv_pool.refcount(shared_block) == 1
-    assert runner._evict_prefix_snapshot(prefix) is True
+    runner._prompts.clear()
     assert runner.kv_pool.refcount(shared_block) == 0
     runner.close()
 
@@ -530,9 +529,7 @@ def test_single_token_reused_suffix_keeps_serial_capability_fallback(
     runner.reserve_admission(SimpleNamespace(request_id=1))
     source_row = runner._rows[1]
     assert source_row.lease is not None
-    source_row.prefill_tokens_seen = len(prefix)
-    source_row.lease.session.position = len(prefix)
-    runner._refresh_prefix_cache(source_row)
+    _read_to(runner, source_row, len(prefix))
 
     continued_prompt = (*prefix, 999)
     continued_request = _request(continued_prompt, max_tokens=2)
@@ -561,6 +558,7 @@ def test_single_token_reused_suffix_keeps_serial_capability_fallback(
 
     runner.rollback_admission(SimpleNamespace(request_id=1))
     runner.rollback_admission(SimpleNamespace(request_id=2))
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -584,9 +582,7 @@ def test_a_one_token_suffix_still_primes_a_drafter() -> None:
     runner.register_batch((1,), _request(prefix, max_tokens=3), prompt_rows=(prefix,))
     runner.reserve_admission(SimpleNamespace(request_id=1))
     source_row = runner._rows[1]
-    source_row.prefill_tokens_seen = len(prefix)
-    source_row.lease.session.position = len(prefix)
-    runner._refresh_prefix_cache(source_row)
+    _read_to(runner, source_row, len(prefix))
 
     prompt = (*prefix, 999)
     runner.register_batch((2,), _request(prompt, max_tokens=2), prompt_rows=(prompt,))
@@ -644,9 +640,7 @@ def test_batched_reused_suffix_splits_at_an_interior_prompt_boundary(monkeypatch
     runner.reserve_admission(SimpleNamespace(request_id=1))
     source_row = runner._rows[1]
     assert source_row.lease is not None
-    source_row.prefill_tokens_seen = len(prefix)
-    source_row.lease.session.position = len(prefix)
-    runner._refresh_prefix_cache(source_row)
+    _read_to(runner, source_row, len(prefix))
 
     # 600-token prompt: reuse 256, suffix 344, deepest prompt boundary 512 sits
     # inside the suffix (256 < 512 < 600).
@@ -723,10 +717,7 @@ def test_processed_argmax_radix_miss_captures_aligned_boundaries() -> None:
     assert session.snapshots[0].closed is False
     assert row.slot is not None
     assert row.slot.generated_ids == [811]
-    assert runner._prefix_cache is not None
-    match = runner._prefix_cache.match(prompt)
-    assert match.hit is True
-    assert match.matched_token_count == 512
+    assert _longest(runner, prompt) == 512
     telemetry = runner._prefix_request_telemetry(row)
     assert telemetry["eligible"] is True
     assert telemetry["lookup"] is True
@@ -735,9 +726,8 @@ def test_processed_argmax_radix_miss_captures_aligned_boundaries() -> None:
     assert telemetry["executed_prefill_tokens"] == 513
     assert telemetry["fallback_reason"] == "miss"
 
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(12)
-    assert runner._evict_prefix_snapshot(prompt[:512]) is True
+    _finish(runner, 12)
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -781,11 +771,8 @@ def test_incremental_prefill_captures_only_the_prompt_aligned_boundary() -> None
     # once per chunk and is the measured prefill regression on real multi-turn
     # traffic; only the deepest boundary is reachable by the next turn.
     assert session.snapshot_capture_calls == [512]
-    assert tuple(runner._prefix_state_snapshots) == (prompt,)
-    assert runner._prefix_cache is not None
-    match = runner._prefix_cache.match(prompt)
-    assert match.hit is True
-    assert match.matched_token_count == 512
+    assert stored(runner) == [prompt]
+    assert _longest(runner, prompt) == 512
 
     # The captured boundary is what a following turn actually reuses.
     continued_prompt = (*prompt, 900, 901)
@@ -796,9 +783,8 @@ def test_incremental_prefill_captures_only_the_prompt_aligned_boundary() -> None
     assert continued_row.prefix_reused_tokens == 512
     assert continued_row.prefix_fallback_reason is None
 
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(13)
-    assert runner._evict_prefix_snapshot(prompt) is True
+    _finish(runner, 13)
+    runner._prompts.clear()
     runner.rollback_admission(SimpleNamespace(request_id=14))
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
@@ -877,8 +863,8 @@ def test_int8_miss_prefill_splits_at_the_aligned_boundary_and_reuses() -> None:
         (prompt[256:], 256, 445),
     ]
     assert session.snapshot_capture_calls == [256]
-    assert int8._prefix_cache.stats.entries == 1
-    assert tuple(int8._prefix_state_snapshots) == (prompt[:256],)
+    assert len(stored(int8)) == 1
+    assert stored(int8) == [prompt[:256]]
     assert row.prefix_reused_tokens == 0
     assert int8._fallback_reasons.get("int8_direct_full_prompt_prefill", 0) == 0
 
@@ -912,7 +898,7 @@ def test_int8_miss_single_chunk_fallback_also_splits_at_the_boundary() -> None:
         (prompt[256:], 256, 445),
     ]
     assert session.snapshot_capture_calls == [256]
-    assert int8._prefix_cache.stats.entries == 1
+    assert len(stored(int8)) == 1
     int8.close()
 
 
@@ -923,7 +909,7 @@ def test_int8_miss_without_prefix_cache_keeps_the_full_prompt_prefill() -> None:
     int8 = _kv_source_prefix_runner("int8_direct", prefix_cache="off")
     row = _drive_chunked_prefill(int8, 13, prompt, (prompt[:256], prompt[256:]))
     session = row.lease.session
-    assert int8._prefix_cache is None
+    assert stored(int8) == []
     assert session.prefill_calls == [(prompt, 0, 445)]
     assert session.snapshot_capture_calls == []
     assert row.prefix_eligible is False
@@ -937,7 +923,7 @@ def test_bf16_miss_prefill_still_captures_the_aligned_boundary() -> None:
     bf16 = _kv_source_prefix_runner("bf16_mirror")
     row = _drive_chunked_prefill(bf16, 13, prompt, (prompt[:256], prompt[256:]))
     assert row.lease.session.snapshot_capture_calls == [256]
-    assert bf16._prefix_cache.stats.entries == 1
+    assert len(stored(bf16)) == 1
     bf16.close()
 
 
@@ -955,7 +941,7 @@ def test_int8_aligned_prompt_keeps_the_single_full_prompt_capture() -> None:
     session = row.lease.session
     assert session.prefill_calls == [(prompt, 0, 512)]
     assert session.snapshot_capture_calls == [512]
-    assert tuple(int8._prefix_state_snapshots) == (prompt,)
+    assert stored(int8) == [prompt]
     int8.close()
 
 
@@ -969,19 +955,15 @@ def test_int8_prompt_below_one_block_does_not_split() -> None:
     assert row.prefix_eligible is False
     assert session.prefill_calls == [(prompt, 0, 99)]
     assert session.snapshot_capture_calls == []
-    assert int8._prefix_cache.stats.entries == 0
+    assert len(stored(int8)) == 0
     int8.close()
 
 
 def test_decode_time_capture_keeps_the_reachable_prompt_boundary() -> None:
-    """A decode-time capture must not supersede the prompt-aligned boundary.
+    """What a request generates is stored beside the state of its prompt, not in its place.
 
-    The decode path refreshes the prefix cache after every token, so a reply
-    long enough to cross the next 256-token boundary captures a boundary *past*
-    this request's own prompt. Capturing it used to evict the prompt-aligned
-    snapshot (``superseded_by_row``), so the one entry a following turn can
-    reach died with the row: that turn then matched no live prefix at all and
-    re-prefilled the whole prompt instead of reusing it.
+    Many clients do not send the reply back as it was generated. Their next turn
+    can only use the state of the prompt.
     """
 
     owner = _FakePrefixOwner()
@@ -1016,18 +998,16 @@ def test_decode_time_capture_keeps_the_reachable_prompt_boundary() -> None:
     assert row.lease is not None
     session = row.lease.session
     assert session.snapshot_capture_calls == [512]
-    assert tuple(runner._prefix_state_snapshots) == (prompt[:512],)
+    assert stored(runner) == [prompt[:512]]
 
-    # Decode across the next 256-token boundary.  This is the per-step
-    # ``_refresh_prefix_cache`` call the native decode path makes after each
-    # token; the row's own prompt ended at 700, so 768 is a boundary only a
-    # client resending this request's generated text verbatim could reach.
+    # Decode across the next 256-token boundary. The prompt ended at 700, so only a
+    # client that sends the generated text back can use the state at 768.
     for _ in range(768 - len(prompt)):
         session.step(901, return_logits=False)
         assert row.slot is not None
         row.slot.generated_ids.append(901)
     assert int(session.position) == 768
-    runner._refresh_prefix_cache(row)
+    runner._store_where_it_stands(row)
 
     # Both boundaries are captured; neither replaces the other.
     assert row.slot is not None
@@ -1036,20 +1016,15 @@ def test_decode_time_capture_keeps_the_reachable_prompt_boundary() -> None:
     )
     assert len(deeper) == 768
     assert session.snapshot_capture_calls == [512, 768]
-    assert tuple(runner._prefix_state_snapshots) == (prompt[:512], deeper)
+    assert stored(runner) == [prompt[:512], deeper]
 
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(21)
-    assert runner._prefix_cache is not None
-    match = runner._prefix_cache.match(prompt)
-    assert match.hit is True, "the following turn matched no live prefix"
-    assert match.matched_token_count == 512
+    _finish(runner, 21)
+    assert _longest(runner, prompt) == 512, "the following turn matched no live prefix"
     # A cumulative turn that resends the generated text still reaches deeper.
-    assert runner._prefix_cache.match(deeper).matched_token_count == 768
+    assert _longest(runner, deeper) == 768
     assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == 2
 
-    for tokens in (prompt[:512], deeper):
-        assert runner._evict_prefix_snapshot(tokens) is True
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1098,20 +1073,16 @@ def test_retained_budget_drops_the_decode_time_boundary_before_the_prompt_one(mo
         session.step(901, return_logits=False)
         assert row.slot is not None
         row.slot.generated_ids.append(901)
-    runner._refresh_prefix_cache(row)
+    runner._store_where_it_stands(row)
 
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(22)
+    _finish(runner, 22)
 
     observability = runner.observability_snapshot()["prefix_cache"]
     assert observability["retained_snapshot_entries"] == 1
-    assert tuple(runner._prefix_state_snapshots) == (prompt[:512],)
-    assert runner._prefix_cache is not None
-    match = runner._prefix_cache.match(prompt)
-    assert match.hit is True
-    assert match.matched_token_count == 512
+    assert stored(runner) == [prompt[:512]]
+    assert _longest(runner, prompt) == 512
 
-    assert runner._evict_prefix_snapshot(prompt[:512]) is True
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1136,14 +1107,11 @@ def test_resident_runner_reuses_completed_prefix_snapshot_and_evicts_cleanly() -
     source_row = runner._rows[1]
     assert source_row.lease is not None
     source_session = source_row.lease.session
-    source_row.prefill_tokens_seen = len(prefix)
-    source_session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source_row) is True
+    _read_to(runner, source_row, len(prefix))
     snapshot = source_session.snapshots[-1]
     shared_block = source_row.kv_allocation.block_ids[0]
 
-    runner._release_row_resources(source_row, retain_prefix_snapshots=True)
-    runner._rows.pop(1)
+    _finish(runner, 1)
     assert snapshot.closed is False
     assert runner.kv_pool.refcount(shared_block) == 1
     assert runner.kv_pool.stats.refcounted_pages == 1
@@ -1188,14 +1156,14 @@ def test_resident_runner_reuses_completed_prefix_snapshot_and_evicts_cleanly() -
     assert prefix_observability["snapshot_hits"] == 1
     assert prefix_observability["snapshot_bytes"] == 384
 
-    assert runner._evict_prefix_snapshot(prefix) is True
+    runner._prompts.clear()
     assert snapshot.closed is True
     assert runner.kv_pool.refcount(shared_block) == 0
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
 
-def test_completed_prefix_survives_unaligned_tail_and_lru_residency_is_bounded() -> None:
+def test_one_state_is_stored_for_a_prompt_with_an_unaligned_tail() -> None:
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
     runner.configure_engine_loop(
@@ -1215,26 +1183,14 @@ def test_completed_prefix_survives_unaligned_tail_and_lru_residency_is_bounded()
     row = runner._rows[10]
     assert row.lease is not None
     session = row.lease.session
-    row.prefill_tokens_seen = len(prompt)
+    for position in (256, 512, 513):
+        _read_to(runner, row, position)
+    (snapshot,) = session.snapshots
+    assert snapshot.position == 512 and _longest(runner, prompt) == 512
 
-    session.position = 256
-    assert runner._refresh_prefix_cache(row) is True
-    first_snapshot = session.snapshots[-1]
-    session.position = 512
-    assert runner._refresh_prefix_cache(row) is True
-    second_snapshot = session.snapshots[-1]
-    assert first_snapshot.closed is True
-    assert second_snapshot.closed is False
-
-    session.position = 513
-    assert runner._refresh_prefix_cache(row) is False
-    assert runner._prefix_cache is not None
-    assert runner._prefix_cache.match(prompt).matched_token_count == 512
-
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(10)
+    _finish(runner, 10)
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["snapshot_limit"] == 1
+    assert cache["snapshot_limit"] is None
     assert cache["snapshot_entries"] == 1
     assert cache["retained_snapshot_entries"] == 1
     assert cache["retained_kv_pages"] == 2
@@ -1243,19 +1199,14 @@ def test_completed_prefix_survives_unaligned_tail_and_lru_residency_is_bounded()
     assert cache["resident_bytes"] == 8576
     assert runner.kv_pool.stats.refcounted_pages == 2
 
-    assert runner._evict_prefix_snapshot(prompt[:512]) is True
-    assert second_snapshot.closed is True
+    runner._prompts.clear()
+    assert snapshot.closed is True
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
 
 def test_retained_prefix_survives_a_later_requests_capture() -> None:
-    """A retained boundary must outlive the next request's own captures.
-
-    Multi-turn serving only reuses anything if the boundary captured for turn N
-    is still resolvable when turn N+1 arrives. A transient (unretained) snapshot
-    from the current request must be sacrificed first.
-    """
+    """Turn N+1 of a conversation can come after other requests have stored theirs."""
 
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
@@ -1275,12 +1226,9 @@ def test_retained_prefix_survives_a_later_requests_capture() -> None:
     runner.reserve_admission(SimpleNamespace(request_id=10))
     source = runner._rows[10]
     assert source.lease is not None
-    source.prefill_tokens_seen = len(prompt)
-    source.lease.session.position = 512
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, 512)
     retained_snapshot = source.lease.session.snapshots[-1]
-    runner._release_row_resources(source, retain_prefix_snapshots=True)
-    runner._rows.pop(10)
+    _finish(runner, 10)
     assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == 1
 
     later_prompt = tuple(range(1, 257))
@@ -1289,19 +1237,15 @@ def test_retained_prefix_survives_a_later_requests_capture() -> None:
     runner.reserve_admission(SimpleNamespace(request_id=11))
     later = runner._rows[11]
     assert later.lease is not None
-    later.prefill_tokens_seen = len(later_prompt)
-    later.lease.session.position = 256
-    assert runner._refresh_prefix_cache(later) is True
+    _read_to(runner, later, 256)
 
     assert retained_snapshot.closed is False, (
         "the later request's capture evicted the retained snapshot"
     )
-    assert runner._prefix_cache is not None
-    assert runner._prefix_cache.match(prompt[:512]).matched_token_count == 512
-    assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == 1
+    assert stored(runner) == [prompt[:512], later_prompt]
 
     runner.rollback_admission(SimpleNamespace(request_id=11))
-    runner._evict_prefix_snapshot(prompt[:512])
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1319,11 +1263,8 @@ def _retain_boundary(
     runner.reserve_admission(SimpleNamespace(request_id=request_id))
     row = runner._rows[request_id]
     assert row.lease is not None
-    row.prefill_tokens_seen = len(prompt)
-    row.lease.session.position = boundary
-    assert runner._refresh_prefix_cache(row) is True
-    runner._release_row_resources(row, retain_prefix_snapshots=True)
-    runner._rows.pop(request_id)
+    _read_to(runner, row, boundary)
+    _finish(runner, request_id)
 
 
 def test_retained_prefixes_from_two_conversations_coexist(
@@ -1339,7 +1280,7 @@ def test_retained_prefixes_from_two_conversations_coexist(
     """
 
     monkeypatch.setenv(
-        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_PREFIX_RETAINED_SNAPSHOTS_WIDE)
+        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_MANY_PROMPTS)
     )
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
@@ -1360,12 +1301,10 @@ def test_retained_prefixes_from_two_conversations_coexist(
 
     cache = runner.observability_snapshot()["prefix_cache"]
     assert cache["retained_snapshot_entries"] == 2
-    assert runner._prefix_cache is not None
-    assert runner._prefix_cache.match(first).matched_token_count == 256
-    assert runner._prefix_cache.match(second).matched_token_count == 256
+    assert _longest(runner, first) == 256
+    assert _longest(runner, second) == 256
 
-    for tokens in (first[:256], second[:256]):
-        assert runner._evict_prefix_snapshot(tokens) is True
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1384,7 +1323,7 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     """
 
     monkeypatch.setenv(
-        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_PREFIX_RETAINED_SNAPSHOTS_WIDE)
+        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_MANY_PROMPTS)
     )
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
@@ -1400,23 +1339,22 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     )
     conversations = {
         index: tuple(range(1 + index * 1000, 1 + index * 1000 + 900))
-        for index in range(_PREFIX_RETAINED_SNAPSHOTS_WIDE + 1)
+        for index in range(_MANY_PROMPTS + 1)
     }
     for index, prompt in conversations.items():
         _retain_boundary(runner, 100 + index, prompt, 768)
 
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["retained_snapshot_limit"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE
-    assert cache["retained_snapshot_entries"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE
+    assert cache["retained_snapshot_limit"] == _MANY_PROMPTS
+    assert cache["retained_snapshot_entries"] == _MANY_PROMPTS
     assert cache["retained_snapshot_evictions_by_reason"] == {"trim_retained": 1}
-    assert cache["retained_kv_pages"] == 3 * _PREFIX_RETAINED_SNAPSHOTS_WIDE
-    assert runner._prefix_cache is not None
+    assert cache["retained_kv_pages"] == 3 * _MANY_PROMPTS
 
     # The oldest conversation was dropped; the rest still resolve.
-    assert runner._prefix_cache.match(conversations[0]).hit is False
-    for index in range(1, _PREFIX_RETAINED_SNAPSHOTS_WIDE + 1):
+    assert _longest(runner, conversations[0]) == 0
+    for index in range(1, _MANY_PROMPTS + 1):
         assert (
-            runner._prefix_cache.match(conversations[index]).matched_token_count == 768
+            _longest(runner, conversations[index]) == 768
         ), f"conversation {index} lost its retained boundary under pressure"
 
     # An evicted conversation reports a clean miss and re-prefills everything.
@@ -1447,7 +1385,7 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     # A survivor still reuses, and only the suffix is prefilled.  The fake
     # session asserts the reused block ids equal the snapshot's, so a corrupted
     # boundary cannot pass this.
-    survivor = _PREFIX_RETAINED_SNAPSHOTS_WIDE
+    survivor = _MANY_PROMPTS
     resumed = _request(conversations[survivor], max_tokens=2)
     runner.register_batch((201,), resumed, prompt_rows=(conversations[survivor],))
     runner.reserve_admission(SimpleNamespace(request_id=201))
@@ -1473,39 +1411,32 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     runner.rollback_admission(SimpleNamespace(request_id=201))
     runner._rows.pop(201)
 
-    # Pool pressure releases the oldest retained entries first, accounting the
-    # pages it actually freed, and leaves the newest ones reusable.
-    released = runner.evict_prefix_cache_for_pressure(9)
-    assert released == 9
+    # A pool without pages drops the oldest ones first, one each time it asks.
+    free = runner.kv_pool.stats.free_pages
+    assert [runner.evict_prefix_cache_for_pressure(9) for _ in range(3)] == [1, 1, 1]
+    assert runner.kv_pool.stats.free_pages == free + 9
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["retained_snapshot_entries"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE - 3
+    assert cache["retained_snapshot_entries"] == _MANY_PROMPTS - 3
     assert cache["retained_snapshot_evictions_by_reason"] == {
         "trim_retained": 1,
         "pool_pressure": 3,
     }
     for index in range(1, 4):
-        assert runner._prefix_cache.match(conversations[index]).hit is False
+        assert _longest(runner, conversations[index]) == 0
     assert (
-        runner._prefix_cache.match(conversations[survivor]).matched_token_count == 768
+        _longest(runner, conversations[survivor]) == 768
     )
 
-    for tokens in tuple(runner._prefix_state_snapshots):
-        assert runner._evict_prefix_snapshot(tokens) is True
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == 0
     runner.close()
 
 
 @pytest.mark.parametrize("temperature", (0.0, 0.7))
-def test_cancelled_request_drops_its_prefix_state_and_nothing_else(temperature) -> None:
-    """Cancellation releases the cancelled row's boundary, not the cache.
-
-    A cancelled request releases its lease without promoting its capture, so its
-    transient boundary, trie entry, and pinned pages must go with it. A later
-    identical request then misses cleanly instead of resuming from a boundary
-    whose blocks were released underneath it, and other conversations keep
-    theirs.
-    """
+@pytest.mark.parametrize("reached", (512, 768))
+def test_a_cancelled_request_leaves_only_a_complete_state(temperature, reached) -> None:
+    """A client that gives up often sends the same prompt again."""
 
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=2)
@@ -1527,32 +1458,22 @@ def test_cancelled_request_drops_its_prefix_state_and_nothing_else(temperature) 
     runner.register_batch((301,), request, prompt_rows=(cancelled,))
     runner.reserve_admission(SimpleNamespace(request_id=301))
     row = runner._rows[301]
-    assert row.lease is not None
-    row.prefill_tokens_seen = len(cancelled)
-    row.lease.session.position = 768
-    assert runner._refresh_prefix_cache(row) is True
-    cancelled_snapshot = row.lease.session.snapshots[-1]
-    assert tuple(runner._prefix_state_snapshots) == (kept[:768], cancelled[:768])
-
+    _read_to(runner, row, reached)
+    snapshots = tuple(row.lease.session.snapshots[1:] if row.lease.session.slot_id == 1 else ())
     runner.rollback_admission(SimpleNamespace(request_id=301))
     runner._rows.pop(301)
+    left = 768 if reached == 768 else 0
+    assert stored(runner) == [kept[:768], cancelled[:768]][: 1 + (left > 0)]
+    assert not any(snapshot.closed for snapshot in snapshots)
 
-    assert cancelled_snapshot.closed is True
-    assert tuple(runner._prefix_state_snapshots) == (kept[:768],)
-    assert runner._prefix_cache is not None
-    assert runner._prefix_cache.match(cancelled).hit is False
-    assert runner._prefix_cache.match(kept).matched_token_count == 768
-
-    # A later identical request misses cleanly and prefills from the start.
     retry = _request(cancelled, max_tokens=2)
     runner.register_batch((302,), retry, prompt_rows=(cancelled,))
     runner.reserve_admission(SimpleNamespace(request_id=302))
     retry_row = runner._rows[302]
-    assert retry_row.prefix_fallback_reason == "miss"
-    assert retry_row.prefix_reused_tokens == 0
-    assert retry_row.lease is not None
-    retry_session = retry_row.lease.session
-    before = len(retry_session.prefill_calls)
+    assert retry_row.prefix_reused_tokens == left
+    assert retry_row.prefix_fallback_reason == (None if left else "miss")
+    session = retry_row.lease.session
+    before = len(session.prefill_calls)
     runner.prefill_batch(
         WorkItem(
             kind=WorkKind.PREFILL,
@@ -1562,13 +1483,13 @@ def test_cancelled_request_drops_its_prefix_state_and_nothing_else(temperature) 
         ),
         commit=True,
     )
-    executed = retry_session.prefill_calls[before:]
-    assert [start for _, start, _ in executed] == [0]
-    assert sum(end - start for _, start, end in executed) == len(cancelled)
+    executed = session.prefill_calls[before:]
+    assert executed[0][1] == left
+    assert sum(end - start for _, start, end in executed) == len(cancelled) - left
     runner.rollback_admission(SimpleNamespace(request_id=302))
     runner._rows.pop(302)
 
-    assert runner._evict_prefix_snapshot(kept[:768]) is True
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1603,7 +1524,7 @@ def test_free_memory_decides_how_many_prompts_one_slot_keeps(monkeypatch, free, 
     cache = runner.observability_snapshot()["prefix_cache"]
     assert cache["retained_snapshot_entries"] == kept
     assert cache["retained_snapshot_limit"] is None
-    hits = [runner._prefix_cache.match(prompt).matched_token_count for prompt in prompts]
+    hits = [_longest(runner, prompt) for prompt in prompts]
     assert hits == [0] * (5 - kept) + [256] * kept
     runner.close()
 
@@ -1619,7 +1540,7 @@ def test_agents_that_take_turns_find_their_last_turn(monkeypatch) -> None:
     for turn in range(turns):
         for agent in range(agents):
             prompt = tuple(range(1 + 1000 * agent, 1 + 1000 * agent + 256 * (turn + 1) + 40))
-            assert runner._prefix_cache.match(prompt).matched_token_count == 256 * turn, (turn, agent)
+            assert _longest(runner, prompt) == 256 * turn, (turn, agent)
             _retain_boundary(runner, 100 * turn + agent, prompt, 256 * (turn + 1))
     assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == agents + 1
     runner.close()
@@ -1643,7 +1564,7 @@ def test_a_long_prompt_takes_scattered_pages_rather_than_a_refusal(monkeypatch) 
     assert asked == [True, False] and runner._rows[5].kv_allocation is not None
     runner.rollback_admission(SimpleNamespace(request_id=5))
     # With the gathered route there is no reason to ask for a run, or to evict for one.
-    monkeypatch.setattr(qwen35_gguf_generation, "_gguf_prefix_gapped_fast_route_available", lambda lease, n: True)
+    monkeypatch.setattr(qwen35_gguf_generation, "_gguf_prefix_gapped_fast_route_available", lambda session, n: True)
     for session in runner._resident_sessions():
         session.kv_storage_dtype = DType.BF16
     asked.clear()
@@ -1658,32 +1579,30 @@ def test_stored_state_counts_in_the_pool_and_gives_way_to_requests() -> None:
     """State beyond what sizing set aside takes pages from the pool's budget until a request needs them."""
 
     pool, grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
+    runner = prompt_runner(pool)
     pool._on_pressure, pool._keep_cached = runner.evict_prefix_cache_for_pressure, runner.keep_stored_prefixes
-    runner._prefix_retained_state_bytes_limit = 1 << 20
-    runner._prefix_state_reserved_bytes = (12 * 4096, 6 * 4096)
+    runner._prefix_state_reserved_bytes = (0, 6 * 4096)
     prompts = [tuple(range(1000 * i, 1000 * i + 512)) for i in range(3)]
     for i, tokens in enumerate(prompts):
         allocation = pool.allocate(i, 2)
-        _retain_pressure_prefix(runner, pool, request_id=i, tokens=tokens, block_ids=allocation.block_ids)
-        runner._prefix_state_snapshots[tokens].snapshot.nbytes = 6 * 4096
+        store_prompt(runner, tokens, allocation.block_ids, nbytes=6 * 4096)
         pool.release(i)
     # One state was set aside. The other two take what the 12 pages leave of the budget of 24.
-    assert runner._settle_stored_state(prompts) and pool.accounted_bytes == pool.budget_bytes
+    assert stored(runner) == prompts and pool.accounted_bytes == pool.budget_bytes
     assert runner.keep_stored_prefixes()
     # Six pages are free. A request for eight takes those of the oldest prompt, and its state is room again.
     pool.allocate(9, 8)
-    assert list(runner._prefix_state_snapshots) == prompts[1:]
+    assert stored(runner) == prompts[1:]
     assert grown == [] and pool.private_workspace_bytes == 6 * 4096
     # Scratch memory of a request has the same right. It stops when no charge is left to give back.
     scratch = pool.reserve_resident_bytes("scratch", 10 * 4096)
-    assert list(runner._prefix_state_snapshots) == prompts[2:]
+    assert stored(runner) == prompts[2:]
     with pytest.raises(MemoryError, match="scratch"):
         pool.reserve_resident_bytes("scratch", 10 * 4096)
-    assert list(runner._prefix_state_snapshots) == prompts[2:]
+    assert stored(runner) == prompts[2:]
     pool.release_private_workspace(scratch)
     pool.release(9)
-    runner._clear_prefix_snapshots()
+    runner._prompts.clear()
     pool.close()
 
 
@@ -1702,82 +1621,73 @@ class _CountingRuntime:
         del self.live[int(ptr)]
 
 
-@pytest.mark.parametrize("first, kept", [("release", 2), ("quarantine", 1)])
-def test_scratch_memory_waits_until_the_device_has_the_state_back(first, kept) -> None:
+@pytest.mark.parametrize("first, dropped", [("release", 1), ("quarantine", 2)])
+def test_scratch_memory_waits_until_the_device_has_the_state_back(first, dropped) -> None:
     """An evicted state is not free memory while its arena is idle or in quarantine."""
 
     from hipengine.runtime.qwen35_gguf_prefix_state import _GGUFPrefixSnapshotArenaPool
 
     unit = 6 * 4096
     pool, _grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
+    runner = prompt_runner(pool)
     pool._on_pressure = runner.evict_prefix_cache_for_pressure
-    runner._prefix_retained_state_bytes_limit = 1 << 20
     runner._prefix_state_reserved_bytes = (2 * unit, unit)
     runtime = _CountingRuntime()
     arenas = _GGUFPrefixSnapshotArenaPool(runtime)
 
-    def snapshot(close="release"):
-        arena = arenas.acquire(unit)
-        return SimpleNamespace(nbytes=unit, arena_pool=arenas, close=lambda: getattr(arenas, close)(arena),
-                               device_allocations=((arena.owner.ptr, arena.owner.nbytes),))
-
-    prompts = [tuple(range(1000 * i, 1000 * i + 256)) for i in range(3)]
+    prompts = [tuple(range(1000 * i, 1000 * i + 256)) for i in range(5)]
     for i, tokens in enumerate(prompts):
         allocation = pool.allocate(i, 1)
-        _retain_pressure_prefix(runner, pool, request_id=i, tokens=tokens, block_ids=allocation.block_ids)
-        runner._prefix_state_snapshots[tokens].snapshot = snapshot("release" if i else first)
+        arena, close = arenas.acquire(unit), arenas.release if i else getattr(arenas, first)
+        store_prompt(runner, tokens, allocation.block_ids, nbytes=unit, arena_pool=arenas,
+                      close=lambda close=close, arena=arena: close(arena),
+                      device_allocations=((arena.owner.ptr, arena.owner.nbytes),))
         pool.release(i)
-    # Two captures of running requests use the rest of what sizing set aside for one slot.
-    for i in range(2):
-        runner._prefix_state_snapshots[(-1 - i,)] = SimpleNamespace(
-            snapshot=snapshot(), retained=False, prompt_boundary=False, block_ids=(), tokens=(-1 - i,))
     set_aside = 3 * unit
     beyond = lambda: sum(runtime.live.values()) - set_aside
-    assert runner._settle_stored_state(prompts)
     assert beyond() == pool.private_workspace_bytes == 2 * unit and pool.accounted_bytes == pool.budget_bytes
     report = runner._prefix_cache_observability()
-    assert (report["retained_checkpoint_owner_device_bytes"], report["idle_state_device_bytes"]) == (3 * unit, 0)
-    assert report["retained_kv_bytes"] == report["reclaimable_kv_bytes"] == 3 * 4096
+    assert (report["retained_checkpoint_owner_device_bytes"], report["idle_state_device_bytes"]) == (5 * unit, 0)
+    assert report["retained_kv_bytes"] == report["reclaimable_kv_bytes"] == 5 * 4096
     scratch = pool.reserve_resident_bytes("scratch", unit)
     assert runner._prefix_cache_observability()["idle_state_device_bytes"] == (unit if first == "quarantine" else 0)
-    assert [key for key in runner._prefix_state_snapshots if key[0] >= 0] == prompts[3 - kept:]
+    assert stored(runner) == prompts[dropped:]
     assert beyond() + unit <= pool.private_workspace_bytes
     # Pages of requests see the same truth: the budget is full, so there is nothing to grow into.
     assert pool.accounted_bytes == pool.budget_bytes and pool._growth_within_budget(1) == 0
     pool.release_private_workspace(scratch)
     # Turning the cache off gives back all but what is in quarantine, and that still counts.
-    for key in ((-1,), (-2,)):
-        runner._evict_prefix_snapshot(key, reason="test")
-    runner._clear_prefix_snapshots()
+    runner._prompts.configure(SimpleNamespace(prefix_cache="off"))
     arenas.trim_idle(0)
     assert sum(runtime.live.values()) == (unit if first == "quarantine" else 0)
     pool.close()
 
 
 @pytest.mark.parametrize("case, charged", [
-    ("drafter", 9), ("padding", 2), ("shared", 2), ("captures", 1), ("idle", 0), ("quarantine", 1),
+    ("drafter", 7), ("padding", 2), ("shared", 2), ("copy", 1), ("idle", 0), ("quarantine", 1),
 ])
 def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) -> None:
-    """Sizing set aside one page for a retained prompt and two for captures. All else has to be charged."""
+    """Sizing set aside three pages for state. All else has to be charged, whoever holds it."""
 
+    from hipengine.kvcache.prompt_parts import StoredState
     from hipengine.runtime.qwen35_gguf_prefix_state import _GGUFPrefixSnapshotArenaPool
 
     page = 4096
     pool, _grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
+    runner = prompt_runner(pool)
     runner._prefix_state_reserved_bytes = (2 * page, page)
     runtime = _CountingRuntime()
     arenas = _GGUFPrefixSnapshotArenaPool(runtime)
     snapshot = lambda *owners: SimpleNamespace(
         arena_pool=arenas, close=lambda: None, device_allocations=tuple((ptr, runtime.live[ptr]) for ptr in owners))
+    states = []
 
-    def store(key, *owners, retained=True):
-        runner._prefix_state_snapshots[key] = SimpleNamespace(
-            snapshot=snapshot(*owners), retained=retained, prompt_boundary=retained, block_ids=(), tokens=key)
+    def store(key, *owners):
+        states.append(StoredState())
+        states[-1].kept = {("recurrent",): snapshot(*owners), "drafter": (key, ())}
 
     def settle():
-        assert runner._settle_stored_state([k for k, e in runner._prefix_state_snapshots.items() if e.retained])
+        assert runner._settle_stored_state(states)
         assert sum(runtime.live.values()) <= sum(runner._prefix_state_reserved_bytes) + pool.private_workspace_bytes
         return pool.private_workspace_bytes // page
 
@@ -1786,17 +1696,17 @@ def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) 
         runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
             device_owner_charges_for=lambda key: tuple(
                 (("device", ptr), size) for ptr, size in provider.device_allocations),
-            token_keys=lambda: ((1,),)))
+            token_keys=lambda: ((1,),), trim_host_bytes=lambda limit: None))
         store((1,), runtime.malloc(page))
     elif case == "padding":
-        store((1,), runtime.malloc(3 * page))
+        store((1,), runtime.malloc(5 * page))
     elif case == "shared":
-        owner = runtime.malloc(3 * page)
+        owner = runtime.malloc(5 * page)
         store((1,), owner)
         store((2,), owner)
-        store((3,), owner, retained=False)
-    elif case == "captures":
-        store((1,), runtime.malloc(3 * page), retained=False)
+    elif case == "copy":  # Kernels are still writing it. No prompt has it yet.
+        store((1,), runtime.malloc(page))
+        runner._prefix_copy_under_way = snapshot(runtime.malloc(3 * page))
     else:
         store((1,), runtime.malloc(page))
         held = [arenas.acquire(page) for _ in range(3)]
@@ -1805,8 +1715,8 @@ def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) 
     assert settle() == charged
     if case == "padding":
         # A large checkpoint leaves nothing behind once a small one has taken its place.
-        runtime.free(runner._prefix_state_snapshots.pop((1,)).snapshot.device_allocations[0][0])
-        store((2,), runtime.malloc(2 * page))
+        runtime.free(states.pop().kept[("recurrent",)].device_allocations[0][0])
+        store((2,), runtime.malloc(4 * page))
         assert settle() == 1
     pool.close()
 
@@ -1823,21 +1733,20 @@ def test_stored_state_counts_even_when_it_does_not_fit() -> None:
 
 def test_what_a_drafter_stores_on_the_host_does_not_use_up_the_device() -> None:
     pool, _grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
+    runner = prompt_runner(pool)
     prompt = tuple(range(256))
-    allocation = pool.allocate(1, 1)
-    _retain_pressure_prefix(runner, pool, request_id=1, tokens=prompt, block_ids=allocation.block_ids)
-    pool.release(1)
     trimmed = []
     runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
         host_nbytes=1 << 30, device_owner_charges_for=lambda key: (), token_keys=lambda: (prompt,),
         trim_host_bytes=trimmed.append))
-    runner._prefix_snapshot_limit, runner._prefix_retained_limit = 1, None
-    runner._prefix_retained_state_bytes_limit, runner._prefix_host_bytes_limit = 1 << 20, 1 << 31
+    runner._prefix_host_bytes_limit = 1 << 31
+    allocation = pool.allocate(1, 1)
+    store_prompt(runner, prompt, allocation.block_ids)
+    pool.release(1)
     assert runner.keep_stored_prefixes()
     runner._trim_prefix_snapshots()
-    assert trimmed == [1 << 31] and list(runner._prefix_state_snapshots) == [prompt]
-    runner._clear_prefix_snapshots()
+    assert set(trimmed) == {1 << 31} and stored(runner) == [prompt]
+    runner._prompts.clear()
     pool.close()
 
 
@@ -1879,11 +1788,8 @@ def test_reuse_chain_deepens_across_three_turns() -> None:
     # Turn 1: no reuse, capture the prompt boundary, retain it.
     first = admit(30, first_prompt)
     assert first.prefix_fallback_reason == "miss"
-    first.prefill_tokens_seen = len(first_prompt)
-    first.lease.session.position = 256
-    assert runner._refresh_prefix_cache(first) is True
-    runner._release_row_resources(first, retain_prefix_snapshots=True)
-    runner._rows.pop(30)
+    _read_to(runner, first, 256)
+    _finish(runner, 30)
 
     # Turn 2: the client resends the transcript including the reply, so the
     # boundary turn 1 reached during decode is now inside the prompt.
@@ -1902,9 +1808,8 @@ def test_reuse_chain_deepens_across_three_turns() -> None:
     assert second.slot is not None
     second.slot.generated_ids = [811] * 256
     second.lease.session.position = 768
-    assert runner._refresh_prefix_cache(second) is True
-    runner._release_row_resources(second, retain_prefix_snapshots=True)
-    runner._rows.pop(31)
+    runner._store_where_it_stands(second)
+    _finish(runner, 31)
 
     # Turn 3: the client adds the next user turn, so the prompt extends past the
     # boundary turn 2 retained and can reuse it.
@@ -1915,8 +1820,7 @@ def test_reuse_chain_deepens_across_three_turns() -> None:
     )
 
     runner.rollback_admission(SimpleNamespace(request_id=32))
-    for tokens in tuple(runner._prefix_state_snapshots):
-        runner._evict_prefix_snapshot(tokens)
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -1954,7 +1858,7 @@ def test_prefix_fallback_reasons_are_counted_per_reason(prompt_tokens: int) -> N
     runner.close()
 
 
-def test_prefix_phase_counters_attribute_admission_refresh_and_capture() -> None:
+def test_prefix_phase_counters_attribute_admission_and_capture() -> None:
     """Serving diagnostics attribute prefix cost to the phase that paid it."""
 
     owner = _FakePrefixOwner()
@@ -1978,27 +1882,17 @@ def test_prefix_phase_counters_attribute_admission_refresh_and_capture() -> None
 
     admission = runner._prefix_cache_observability()
     admission_calls = admission["phase_calls"]
-    # A miss still pays the packed-owner flush, the trie probe, and the pool
-    # reservation; it pays nothing for state restore because there is no source.
+    # A miss pays for the lookup and its pages, but not for a restore.
     assert admission_calls["admission_lookup"] == 1
-    assert admission_calls["lookup_flush_packed"] == 1
-    assert admission_calls["lookup_match"] == 1
     assert admission_calls["admission_pool"] == 1
     assert "admission_restore_state" not in admission_calls
-    assert "capture_total" not in admission_calls
+    assert "capture_clone_state" not in admission_calls
 
-    assert source.lease is not None
-    source.prefill_tokens_seen = len(prefix)
-    source.lease.session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, len(prefix))
 
     captured = runner._prefix_cache_observability()
     captured_calls = captured["phase_calls"]
-    assert captured_calls["capture_total"] == 1
     assert captured_calls["capture_clone_state"] == 1
-    assert captured_calls["refresh_trie"] == 1
-    assert captured_calls["processed_tokens"] >= 1
-    assert captured_calls["refresh_total"] == 1
     # Every recorded phase carries a non-negative wall time and a call count.
     assert set(captured["phase_ms"]) == set(captured_calls)
     for name, calls in captured_calls.items():
@@ -2008,8 +1902,7 @@ def test_prefix_phase_counters_attribute_admission_refresh_and_capture() -> None
     assert captured_calls["admission_lookup"] == 1
     assert captured["phase_ms"]["admission_lookup"] >= admission["phase_ms"]["admission_lookup"]
 
-    runner._release_row_resources(source, retain_prefix_snapshots=True)
-    runner._rows.pop(10)
+    _finish(runner, 10)
     continued_prompt = (*prefix, 999, 998)
     continued_request = _request(continued_prompt, max_tokens=2, forced_token_id=812)
     runner.register_batch((11,), continued_request, prompt_rows=(continued_prompt,))
@@ -2020,22 +1913,16 @@ def test_prefix_phase_counters_attribute_admission_refresh_and_capture() -> None
     reused = runner._prefix_cache_observability()
     reused_calls = reused["phase_calls"]
     assert reused_calls["admission_lookup"] == 2
-    assert reused_calls["lookup_resolve"] == 1
     assert reused_calls["admission_restore_state"] == 1
-    # A hit refreshes the new owner's boundary from the cloned session position,
-    # so it re-inserts the trie entry; the capture is skipped because the same
-    # token tuple is already resident.
-    assert reused_calls["admission_refresh"] == 1
-    assert reused_calls["refresh_trie"] == 2
-    assert reused_calls["capture_total"] == 1
+    # The prompt ends within the page that follows, so there is nothing new to store.
     assert reused_calls["capture_clone_state"] == 1
 
     runner.rollback_admission(SimpleNamespace(request_id=11))
-    runner._evict_prefix_snapshot(prefix)
+    runner._prompts.clear()
     runner.close()
 
 
-def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
+def test_the_same_prompt_needs_a_token_after_the_stored_state() -> None:
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
     runner.configure_engine_loop(
@@ -2054,17 +1941,15 @@ def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
     runner.reserve_admission(SimpleNamespace(request_id=20))
     source = runner._rows[20]
     assert source.lease is not None
-    source.prefill_tokens_seen = len(prefix)
-    source.lease.session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, len(prefix))
 
     runner.register_batch((21,), source_request, prompt_rows=(prefix,))
     runner.reserve_admission(SimpleNamespace(request_id=21))
     exact = runner._rows[21]
     assert exact.kv_allocation.reused_block_ids == ()
     assert exact.prefix_lookup is True
-    assert exact.prefix_matched_tokens == 512
-    assert exact.prefix_fallback_reason == "full_prompt_boundary_requires_suffix"
+    assert exact.prefix_matched_tokens == 0
+    assert exact.prefix_fallback_reason == "miss"
     assert runner._prefix_request_telemetry(exact) == {
         "mode": "radix",
         "block_size_tokens": 256,
@@ -2072,7 +1957,7 @@ def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
         "lookup": True,
         "hit": False,
         "source": None,
-        "matched_tokens": 512,
+        "matched_tokens": 0,
         "reused_tokens": 0,
         "avoided_prefill_tokens": 0,
         "executed_prefill_tokens": 512,
@@ -2081,10 +1966,10 @@ def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
         "state_clone_bytes": 0,
         "snapshot_hit": False,
         "admission_fallback": False,
-        "fallback_reason": "full_prompt_boundary_requires_suffix",
+        "fallback_reason": "miss",
         "cache_resident_entries": 1,
-        "cache_resident_pages": 0,
-        "cache_resident_bytes": 384,
+        "cache_resident_pages": 2,
+        "cache_resident_bytes": 8576,
     }
     runner.rollback_admission(SimpleNamespace(request_id=21))
 
@@ -2116,6 +2001,7 @@ def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
     runner.rollback_admission(SimpleNamespace(request_id=22))
 
     runner.rollback_admission(SimpleNamespace(request_id=20))
+    runner._prompts.clear()
     assert runner.kv_pool.stats.refcounted_pages == 0
     runner.close()
 
@@ -2415,9 +2301,7 @@ def test_gapped_placement_declines_a_hit_whose_suffix_exceeds_the_paged_budget(
     runner.register_batch((60,), source_request, prompt_rows=(prefix,))
     runner.reserve_admission(SimpleNamespace(request_id=60))
     source = runner._rows[60]
-    source.prefill_tokens_seen = len(prefix)
-    source.lease.session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, len(prefix))
 
     pool = runner.kv_pool
     real_admit = pool.admit_with_shared_prefix
@@ -2467,7 +2351,7 @@ def test_gapped_placement_takes_a_long_suffix_when_the_gather_route_is_fast(
     monkeypatch.setattr(
         qwen35_gguf_generation,
         "_gguf_prefix_gapped_fast_route_available",
-        lambda lease, context_tokens: True,
+        lambda session, context_tokens: True,
     )
     from hipengine.kvcache.pool import DeviceKVContiguityError
 
@@ -2488,9 +2372,7 @@ def test_gapped_placement_takes_a_long_suffix_when_the_gather_route_is_fast(
     runner.register_batch((70,), source_request, prompt_rows=(prefix,))
     runner.reserve_admission(SimpleNamespace(request_id=70))
     source = runner._rows[70]
-    source.prefill_tokens_seen = len(prefix)
-    source.lease.session.position = len(prefix)
-    assert runner._refresh_prefix_cache(source) is True
+    _read_to(runner, source, len(prefix))
 
     pool = runner.kv_pool
     real_admit = pool.admit_with_shared_prefix
@@ -2539,39 +2421,6 @@ def test_workspace_telemetry_separates_private_kv_and_request_pins():
     pool.unpin(allocation.block_ids)
     pool.release(99)
     runner.close()
-
-
-def _pressure_guard_runner(pool) -> Qwen35GGUFResidentModelRunner:
-    """Minimal runner carrying the real prefix-retention state for one pool."""
-
-    from hipengine.kvcache.radix import RadixCache
-
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner.capacity = 1
-    runner._kv_pool = pool
-    runner._prefix_cache = RadixCache(block_size=256)
-    runner._prefix_state_snapshots = {}
-    runner._prefix_snapshot_evictions = 0
-    runner._prefix_retained_evictions_by_reason = {}
-    runner._mtp2_adapter = None
-    runner._prefix_retained_state_bytes_limit = 1 << 20
-    return runner
-
-
-def _retain_pressure_prefix(runner, pool, *, request_id, tokens, block_ids) -> None:
-    from hipengine.generation.qwen35_gguf import _GGUFPrefixSnapshotEntry
-
-    pool.retain_blocks(block_ids)
-    runner._prefix_cache.insert(request_id, tokens, block_ids)
-    runner._prefix_cache.retain_entry(tokens, block_ids)
-    runner._prefix_state_snapshots[tokens] = _GGUFPrefixSnapshotEntry(
-        tokens=tuple(tokens),
-        block_ids=tuple(block_ids),
-        snapshot=SimpleNamespace(close=lambda: None),
-        owner_request_id=None,
-        retained=True,
-        prompt_boundary=True,
-    )
 
 
 def _guard_pressure_pool():
@@ -2626,14 +2475,12 @@ def test_pressure_skips_a_prefix_an_admission_is_still_holding() -> None:
     from hipengine.kvcache.pool import DeviceKVContiguityError
 
     pool, grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
+    runner = prompt_runner(pool)
 
     guarded_tokens = tuple(range(512))
     guarded = pool.allocate(1, 2)
     assert guarded.block_ids == (0, 1)
-    _retain_pressure_prefix(
-        runner, pool, request_id=1, tokens=guarded_tokens, block_ids=guarded.block_ids
-    )
+    store_prompt(runner, guarded_tokens, guarded.block_ids)
     pool.release(1)
     # Pages 2,3 block a contiguous suffix after the guarded prefix.
     pool.allocate(90, 2)
@@ -2641,9 +2488,7 @@ def test_pressure_skips_a_prefix_an_admission_is_still_holding() -> None:
     idle_tokens = tuple(range(1000, 1512))
     idle = pool.allocate(2, 2)
     assert idle.block_ids == (4, 5)
-    _retain_pressure_prefix(
-        runner, pool, request_id=2, tokens=idle_tokens, block_ids=idle.block_ids
-    )
+    store_prompt(runner, idle_tokens, idle.block_ids)
     pool.release(2)
     pool._on_pressure = runner.evict_prefix_cache_for_pressure
     assert pool.stats.free_pages == 6
@@ -2657,8 +2502,7 @@ def test_pressure_skips_a_prefix_an_admission_is_still_holding() -> None:
 
     # Pressure reclaimed the idle entry and skipped the guarded one: the guard
     # still retains its pages as cache-owned rather than free.
-    assert idle_tokens not in runner._prefix_state_snapshots
-    assert runner._prefix_state_snapshots[guarded_tokens].retained is True
+    assert stored(runner) == [guarded_tokens]
     assert pool.refcount(0) == 1
     assert pool.global_pool.page(0).state is KVPageState.CACHED_EVICTABLE
 
@@ -2671,9 +2515,8 @@ def test_pressure_skips_a_prefix_an_admission_is_still_holding() -> None:
     pool.release(3)
 
     # With no live lease left, the same pressure callback reclaims the entry.
-    released = runner.evict_prefix_cache_for_pressure(2)
-    assert released == 2
-    assert guarded_tokens not in runner._prefix_state_snapshots
+    assert runner.evict_prefix_cache_for_pressure(2) == 1
+    assert stored(runner) == [] and runner.evict_prefix_cache_for_pressure(2) == 0
     pool.release(90)
     assert pool.stats.free_pages == pool.current_pages
     pool.close()
@@ -2720,32 +2563,6 @@ def test_global_pool_refuses_to_share_free_or_credit_owned_pages() -> None:
     pool.assert_conserved()
 
 
-def test_pressure_reclaims_an_idle_transient_capture_after_retained_entries() -> None:
-    """A finished prompt's transient capture must not pin pages under pressure.
-
-    On a 24 GB card a long prompt's transient boundary kept ~180 BF16 pages
-    after its request ended, so packed decode for the next requests could not
-    lease pool pages and was refused. Retained entries are still tried first.
-    """
-
-    import dataclasses
-
-    pool, _grown = _guard_pressure_pool()
-    runner = _pressure_guard_runner(pool)
-    tokens = tuple(range(512))
-    allocation = pool.allocate(1, 2)
-    _retain_pressure_prefix(
-        runner, pool, request_id=1, tokens=tokens, block_ids=allocation.block_ids
-    )
-    runner._prefix_state_snapshots[tokens] = dataclasses.replace(
-        runner._prefix_state_snapshots[tokens], retained=False
-    )
-    pool.release(1)
-
-    assert runner.evict_prefix_cache_for_pressure(2) == 2
-    assert tokens not in runner._prefix_state_snapshots
-
-
 def test_in_kernel_snapshot_keeps_reused_suffix_one_slab_and_registers_boundary() -> None:
     owner = _FakeInKernelPrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
@@ -2777,9 +2594,8 @@ def test_in_kernel_snapshot_keeps_reused_suffix_one_slab_and_registers_boundary(
         commit=True,
     )
     assert source_session.snapshot_capture_calls == [512]
-    assert tuple(runner._prefix_state_snapshots) == (prefix,)
-    runner._release_row_resources(source_row, retain_prefix_snapshots=True)
-    runner._rows.pop(31)
+    assert stored(runner) == [prefix]
+    _finish(runner, 31)
 
     suffix = tuple(range(1001, 1345))
     assert len(suffix) == 344
@@ -2820,7 +2636,7 @@ def test_in_kernel_snapshot_keeps_reused_suffix_one_slab_and_registers_boundary(
     assert continued_session.in_kernel_finishes == [768]
     assert continued_session.in_kernel_aborts == []
     assert continued_session.snapshot_capture_calls == [512]
-    assert tuple(runner._prefix_state_snapshots) == (prefix, continued_prompt[:768])
+    assert stored(runner) == [prefix, continued_prompt[:768]]
     assert continued_row.slot is not None
     assert continued_row.slot.generated_ids == [777]
 
@@ -2859,8 +2675,7 @@ def test_in_kernel_snapshot_accepts_boundary_at_chunk_end() -> None:
         commit=True,
     )
     assert source_session.snapshot_capture_calls == [256]
-    runner._release_row_resources(source_row, retain_prefix_snapshots=True)
-    runner._rows.pop(41)
+    _finish(runner, 41)
 
     suffix = tuple(range(2001, 2257))
     continued_prompt = (*prefix, *suffix)
@@ -2896,7 +2711,7 @@ def test_in_kernel_snapshot_accepts_boundary_at_chunk_end() -> None:
     assert continued_session.in_kernel_begins == [(512, 256, 256)]
     assert continued_session.in_kernel_finishes == [512]
     assert continued_session.snapshot_capture_calls == [256]
-    assert tuple(runner._prefix_state_snapshots) == (prefix, continued_prompt[:512])
+    assert stored(runner) == [prefix, continued_prompt[:512]]
     runner.rollback_admission(SimpleNamespace(request_id=42))
     runner.close()
 
@@ -3000,12 +2815,13 @@ def test_shared_prefix_cohort_aligned_prefix_shares_kv_pages() -> None:
     peer = runner._rows[2]
     shared_page = representative.kv_allocation.block_ids[0]
     assert peer.kv_allocation.reused_block_ids == (shared_page,)
-    assert runner.kv_pool.refcount(shared_page) == 2
-    assert peer.lease.session.clone_calls == [
+    assert runner.kv_pool.refcount(shared_page) == 3
+    assert peer.lease.session.snapshot_clone_calls == [
         (representative.lease.session.slot_id, 256)
     ]
     assert peer.prefix_reused_tokens == 256
-    assert peer.prefix_source_kind == "active_current"
+    assert peer.prefix_source_kind == "completed_snapshot"
+    assert peer.prefix_source_request_id == 1
     runner.close()
 
 

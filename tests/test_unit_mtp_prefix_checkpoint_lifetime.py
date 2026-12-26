@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 
-from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
+import pytest
+
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
+from hipengine.generation.qwen35_gguf_prompts import PromptSlot
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
+from tests.support.gguf_prompts import prompt, prompt_runner, store_prompt, stored
 
 
 def _adapter(released):
@@ -35,38 +38,37 @@ def test_adapter_close_releases_provider_checkpoints_exactly_once():
 def test_target_prefix_eviction_also_releases_provider_checkpoint():
     released = []
     adapter = _adapter(released)
-    adapter._prefix_checkpoint_store_instance.put((1, 2), (4,), "provider")
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._mtp2_adapter = adapter
-    runner._prefix_state_snapshots = {
-        (1, 2): SimpleNamespace(
-            retained=False,
-            snapshot=SimpleNamespace(close=lambda: released.append("target")),
-        ),
-    }
-    runner._prefix_snapshot_evictions = 0
-    assert runner._evict_prefix_snapshot((1, 2), reason="pool_pressure")
+    runner = prompt_runner(drafter=adapter)
+    store_prompt(runner, prompt(1), (4,), close=lambda: released.append("target"))
+    adapter._prefix_checkpoint_store_instance.put(prompt(1), (4,), "provider")
+    assert runner.evict_prefix_cache_for_pressure(1) == 1
     assert sorted(released) == ["provider", "target"]
     assert len(adapter._prefix_checkpoint_store_instance) == 0
-    assert not runner._evict_prefix_snapshot((1, 2), reason="pool_pressure")
+    assert runner.evict_prefix_cache_for_pressure(1) == 0
     adapter.close()
     assert sorted(released) == ["provider", "target"]
 
 
-def test_mtp_prefix_hit_without_provider_checkpoint_reprefills():
-    reasons = []
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prefix_cache = SimpleNamespace(match=lambda tokens: SimpleNamespace(
-        hit=True, matched_token_count=512, matched_tokens=(1,) * 512, block_ids=(3, 4),
-    ))
-    runner._prefix_reuse_supported = lambda row: True
-    runner._flush_all_packed_owners = lambda: None
-    runner._prefix_phase_add = lambda *args: None
-    runner._note_prefix_fallback = lambda row, reason: reasons.append(reason)
-    runner._rows = {}
-    runner._prefix_unusable_hits = 0
-    runner._mtp2_adapter = _adapter([])
-    row = SimpleNamespace(request_id=9, prompt_ids=(1,) * 513, mtp2_candidate_budget=3)
-    assert runner._prefix_source_for(row) is None
-    assert reasons == ["provider_checkpoint_unavailable"]
-    assert row.mtp2_candidate_budget == 3
+@pytest.mark.parametrize("budget, shorter, start, lacking", [
+    (0, False, 512, 0), (3, False, 0, 512), (3, True, 256, 512),
+])
+def test_a_drafting_request_goes_on_where_the_drafter_can(budget, shorter, start, lacking):
+    """Without a checkpoint for the longest beginning, a shorter one that has it still saves work."""
+
+    adapter = _adapter([])
+    runner = prompt_runner(drafter=adapter)
+    tokens = (1,) * 513
+    store_prompt(runner, tokens[:256], (3,))
+    store_prompt(runner, tokens[:512], (3, 4))
+    if shorter:
+        adapter._prefix_checkpoint_store_instance.put(tokens[:256], (3,), SimpleNamespace(boundary_hidden=1))
+    placed = []
+    runner.place_on_stored_pages = lambda slot, pages: placed.append(tuple(pages))
+    runner.release_request_pages = lambda row, session: None
+    row = SimpleNamespace(prompt_ids=tokens, slot=None, mtp2_candidate_budget=budget)
+    session = SimpleNamespace(scratch=None, clone_prefix_state_from_snapshot=lambda snapshot: 1)
+    slot = PromptSlot(runner, row, session, runner._prompt_pages)
+    run = runner._prompts.begin(slot, tokens)
+    run.close()
+    assert (run.start, slot.lacking) == (start, lacking) and stored(runner) == [tokens[:256], tokens[:512]]
+    assert placed == ([(3, 4)[: start // 256]] if start else [])

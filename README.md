@@ -134,7 +134,7 @@ benchmark report, not adjacent columns.
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
 | Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
-| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **427.1** | **19.0** | **37.0** (DFly) |
+| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **938.8** | **19.0** | **37.0** (DFly) |
 | Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |

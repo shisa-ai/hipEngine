@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -22,13 +21,11 @@ from hipengine.kvcache import (
     KVLiveSpans,
     KVScaleMetadata,
     KVTransaction,
-    RadixCache,
     resolve_kv_policy,
     PREFIX_CACHE_DEFAULT,
     resolve_prefix_cache_mode,
 )
 from hipengine.kvcache.pool import DeviceKVContiguityError, backing_pages, contiguous_backing_page
-from hipengine.kvcache.radix import _RadixNode
 
 
 def _tensor(ptr: int, shape: tuple[int, ...], dtype: str, device: Device | None = None) -> Tensor:
@@ -128,7 +125,7 @@ def test_resolve_kv_policy_records_explicit_selection() -> None:
         resolve_args_kv_policy(Namespace(), admission_gated_int8=True)
 
 
-def test_radix_cache_hits_full_blocks_and_misses_partial_edges() -> None:
+def test_prefix_cache_mode_is_on_by_default() -> None:
     # Prefix reuse is the default; an unset mode resolves to it, and "off" is
     # the explicit opt-out.
     assert resolve_prefix_cache_mode(None) == PREFIX_CACHE_DEFAULT == "radix"
@@ -137,224 +134,6 @@ def test_radix_cache_hits_full_blocks_and_misses_partial_edges() -> None:
     assert resolve_prefix_cache_mode("RADIX") == "radix"
     with pytest.raises(ValueError, match="prefix cache"):
         resolve_prefix_cache_mode("tree")
-
-    cache = RadixCache(block_size=4)
-    inserted = cache.insert(1, [10, 11, 12, 13, 14, 15], [100, 101])
-
-    assert inserted.cached_tokens == 4
-    assert inserted.cached_blocks == 1
-    assert cache.stats.entries == 1
-
-    hit = cache.match([10, 11, 12, 13, 99])
-    assert hit.hit is True
-    assert hit.matched_tokens == (10, 11, 12, 13)
-    assert hit.block_ids == (100,)
-    assert hit.remaining_tokens == (99,)
-
-    partial = cache.match([10, 11, 12, 99])
-    assert partial.hit is False
-    assert partial.matched_tokens == ()
-    assert partial.remaining_tokens == (10, 11, 12, 99)
-    assert cache.stats.partial_block_misses == 1
-
-
-def test_radix_cache_long_context_stats_and_entry_states_are_iterative() -> None:
-    cache = RadixCache(block_size=256)
-    tokens = tuple(range(8192))
-    blocks = tuple(range(32))
-
-    inserted = cache.insert(1, tokens, blocks)
-
-    assert inserted.cached_tokens == 8192
-    assert inserted.cached_blocks == 32
-    assert cache.stats.entries == 32
-    states = cache.entry_states()
-    assert len(states) == 32
-    assert states[-1].matched_tokens == tokens
-    assert states[-1].block_ids == blocks
-
-
-def test_radix_cache_cancellation_removes_live_prefix_ownership() -> None:
-    cache = RadixCache(block_size=2)
-    cache.insert(1, [1, 2, 3, 4], [10, 11])
-    cache.insert(2, [1, 2], [10])
-
-    assert cache.match([1, 2, 5]).block_ids == (10,)
-    cancel_one = cache.cancel(1)
-    assert cancel_one.removed_entries == 2
-    assert cancel_one.removed_blocks == (10, 11)
-    assert cache.match([1, 2, 5]).block_ids == (10,)
-    assert cache.stats.entries == 1
-
-    cancel_two = cache.cancel(2)
-    assert cancel_two.removed_entries == 1
-    assert cancel_two.removed_blocks == (10,)
-    assert cache.match([1, 2, 5]).hit is False
-    assert cache.stats.entries == 0
-
-
-def test_radix_cache_retained_entry_survives_request_cancel_until_eviction() -> None:
-    cache = RadixCache(block_size=2)
-    cache.insert(1, [1, 2, 3, 4], [10, 11])
-
-    retained = cache.retain_entry([1, 2], [10])
-    assert retained.cache_owned is True
-    assert retained.owner_request_ids == (1,)
-
-    cache.cancel(1)
-    cached = cache.entry_state([1, 2])
-    assert cached.cache_owned is True
-    assert cached.owner_request_ids == ()
-    assert cache.match([1, 2, 9]).block_ids == (10,)
-
-    evicted = cache.evict_entry([1, 2])
-    assert evicted.cache_owned is False
-    assert evicted.block_ids == ()
-    assert cache.match([1, 2, 9]).hit is False
-
-
-def test_radix_cache_conflicting_insert_owns_nothing() -> None:
-    """A refused insert must not keep the entries above the conflict alive."""
-
-    cache = RadixCache(block_size=2)
-    cache.insert(1, (1, 2, 3, 4), (10, 11))
-    cache.retain_entry((1, 2), (10,))
-    cache.cancel(1)
-    cache.insert(2, (1, 2, 3, 4), (10, 12))
-    with pytest.raises(ValueError, match="conflicting block ids"):
-        cache.insert(3, (1, 2, 3, 4), (10, 13))
-    assert cache.entry_state((1, 2)).owner_request_ids == (2,)
-
-    cache.cancel(3)
-    cache.cancel(2)
-    cache.evict_entry((1, 2))
-    assert cache.match((1, 2, 3)).hit is False
-    # The prefix can be cached again, on other pages.
-    cache.insert(4, (1, 2), (20,))
-    assert cache.match((1, 2, 3)).block_ids == (20,)
-
-
-def test_radix_cache_drops_the_tokens_of_finished_prompts() -> None:
-    cache = RadixCache(block_size=2)
-    cache.insert(1, (1, 2, 3, 4), (10, 11))
-    cache.insert(2, (1, 2, 5, 6), (10, 12))
-    cache.retain_entry((1, 2, 5, 6), (10, 12))
-    cache.cancel(1)
-
-    def kept(node):
-        return {token: kept(child) for token, child in node.children.items()}
-
-    assert kept(cache._root) == {1: {2: {5: {6: {}}}}}
-    cache.cancel(2)
-    assert kept(cache._root) == {1: {2: {5: {6: {}}}}}
-    cache.evict_entry((1, 2, 5, 6))
-    assert kept(cache._root) == {}
-
-
-@pytest.mark.parametrize("retained", (0, 3, 16), ids=lambda blocks: f"{blocks} blocks kept")
-@pytest.mark.parametrize("order", tuple(permutations("abc")), ids="".join)
-def test_radix_cache_cancel_checks_each_dropped_token_once(monkeypatch, order, retained) -> None:
-    """Cancelling a prompt costs its length, not its length times its blocks."""
-
-    block, prompt = 32, tuple(range(16 * 32))
-    prompts = {
-        "a": prompt,
-        "b": prompt[: 5 * block] + tuple(range(1000, 1000 + 11 * block)),  # leaves after 5 blocks
-        "c": prompt[: 2 * block],  # ends above the others
-    }
-    pages = {"a": tuple(range(16)), "b": (*range(5), *range(20, 31)), "c": (0, 1)}
-    cache = RadixCache(block_size=block)
-    for name, tokens in prompts.items():
-        cache.insert(ord(name), tokens, pages[name])
-    if retained:
-        cache.retain_entry(prompt[: retained * block], pages["a"][:retained])
-
-    def tokens_kept() -> int:
-        count, stack = -1, [cache._root]  # the root holds no token
-        while stack:
-            count += 1
-            stack.extend(stack.pop().children.values())
-        return count
-
-    checks = []
-    live = _RadixNode.live
-    monkeypatch.setattr(
-        _RadixNode, "live", property(lambda node: checks.append(node) or live.fget(node)))
-    waiting = set(prompts)
-    for name in order:
-        before = tokens_kept()
-        checks.clear()
-        cache.cancel(ord(name))
-        waiting.remove(name)
-        assert len(checks) <= before - tokens_kept() + 1
-        for other in waiting:
-            assert cache.match(prompts[other]).block_ids == pages[other]
-    assert tokens_kept() == retained * block
-    assert cache.match(prompt).matched_block_count == retained
-
-
-def test_radix_cache_split_entry_keeps_prefix_and_clears_tail() -> None:
-    cache = RadixCache(block_size=2)
-    cache.insert(1, [1, 2, 3, 4, 5, 6], [10, 11, 12])
-    cache.retain_entry([1, 2, 3, 4, 5, 6], [10, 11, 12])
-    cache.cancel(1)
-
-    state = cache.split_entry([1, 2, 3, 4, 5, 6], [1, 2, 3, 4], [10, 11])
-    assert state.matched_tokens == (1, 2, 3, 4)
-    assert state.block_ids == (10, 11)
-    assert state.cache_owned is True
-    assert state.owner_request_ids == ()
-    match = cache.match([1, 2, 3, 4, 5, 6, 7])
-    assert match.hit is True
-    assert match.matched_tokens == (1, 2, 3, 4)
-    assert match.block_ids == (10, 11)
-    assert match.remaining_tokens == (5, 6, 7)
-    with pytest.raises(KeyError):
-        cache.entry_state([1, 2, 3, 4, 5, 6])
-    with pytest.raises(ValueError, match="page-aligned"):
-        cache.split_entry([1, 2, 3, 4], [1, 2, 3], [10])
-
-
-def test_radix_cache_entry_state_is_pointer_independent_kvtc_guardrail() -> None:
-    cache = RadixCache(block_size=2)
-    cache.insert(1, [1, 2, 3, 4], [10, 11])
-    cache.insert(2, [1, 2], [10])
-
-    state = cache.entry_state([1, 2])
-    assert state.block_ids == (10,)
-    assert state.owner_request_ids == (1, 2)
-    assert state.refcount == 2
-    assert state.eviction_state == "resident"
-    assert "pointer" not in state.to_json_dict()
-
-    tiered = cache.mark_entry_eviction_state([1, 2], "tiered:host")
-    assert tiered.block_ids == (10,)
-    assert tiered.refcount == 2
-    assert tiered.eviction_state == "tiered:host"
-    assert cache.match([1, 2, 99]).block_ids == (10,)
-
-    states = {entry.matched_tokens: entry for entry in cache.entry_states()}
-    assert states[(1, 2)].block_ids == (10,)
-    assert states[(1, 2, 3, 4)].block_ids == (10, 11)
-    assert states[(1, 2)].to_json_dict() == {
-        "matched_tokens": [1, 2],
-        "block_ids": [10],
-        "owner_request_ids": [1, 2],
-        "refcount": 2,
-        "cache_owned": False,
-        "eviction_state": "tiered:host",
-    }
-
-    cache.cancel(1)
-    shared = cache.entry_state([1, 2])
-    assert shared.block_ids == (10,)
-    assert shared.owner_request_ids == (2,)
-    assert shared.refcount == 1
-    assert shared.eviction_state == "tiered:host"
-
-    cache.cancel(2)
-    with pytest.raises(KeyError, match="no live prefix cache entry"):
-        cache.entry_state([1, 2])
 
 
 def test_chunked_kv_pool_grows_and_shrinks_on_burst_idle() -> None:

@@ -43,11 +43,13 @@ Greedy output can differ from AR at near-ties, and a seeded sample can differ
 where a draw lands on a probability boundary, because block and single-row
 target kernels round differently. Repeats of one request are exact.
 
-A prompt that continues an earlier one prefills only its new part. The session
-keeps one conversation's K/V plus up to four copies of the recurrent state and
-drafter window (about 0.2 GiB each): near the end of the prompt, at the end of
-the reply, and where an earlier prompt diverged, such as after a shared system
-prompt. `usage.prompt_tokens_details.cached_tokens` reports the reused tokens.
+A prompt that continues an earlier one prefills only its new part, also when other
+conversations came between. The state is stored near the end of the prompt, at the
+end of the reply, and where an earlier prompt diverged, such as after a shared
+system prompt. Each stored state takes about 0.2 GiB, plus the K/V rows that the one
+before it lacks. All of them together stay within a quarter of the free memory, or
+`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES`. `--prefix-cache off` turns this off.
+`usage.prompt_tokens_details.cached_tokens` reports the reused tokens.
 Resuming rounds differently from one full prefill, as any other chunk split does.
 
 Not implemented: grammars, and more than one active DFlash2 request.

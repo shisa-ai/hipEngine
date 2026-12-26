@@ -55,8 +55,8 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Vocabulary / head | 262144, untied BF16 LM head |
 | Context | checkpoint declares 1,048,576; the default is that or [what memory holds](../API.md#context-length), and at least 32768; set `max_sequence_length` or `--max-context-tokens` to choose |
 | KV pool | requests and stored prefixes share pages: 4 GiB, or one full context if that is larger, or every slot (at least four with the prefix cache on) at full context if that is smaller. A request reserves its prompt and output limit and queues until they fit |
-| Stored prefixes | recurrent state at the last two 512-token positions of a prompt, 28 MB each, within a quarter of the free memory and at most 32 GiB; their KV pages are shared with the pool. Earlier turns of a conversation are dropped first. A beginning that several prompts share counts as much as a latest turn |
-| Prompt calls | 4096 tokens until a request generates, then 512; stops at the last two 512-token positions when the prefix cache is on |
+| Stored prefixes | recurrent state at the last 512-token position of a prompt, and at the one before if the prompt ends within 32 tokens behind it; 28 MB each, within a quarter of the free memory and at most 32 GiB; their KV pages are shared with the pool. Earlier turns of a conversation are dropped first. A beginning that several prompts share counts as much as a latest turn |
+| Prompt calls | 4096 tokens until a request generates, then 512; stops where the prefix cache stores a state |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
 | Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
 

@@ -33,6 +33,11 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kvcache.prefix_store import (
+    PREFIX_CACHE_DEFAULT,
+    prefix_cache_diagnostics,
+    resolve_prefix_cache_mode,
+)
 from hipengine.loading.gguf import GGUFModelInfo
 from hipengine.loading.laguna_gguf import FULL_ATTENTION, laguna_gguf_config_from_metadata
 from hipengine.loading.laguna_gguf_materialize import (
@@ -48,8 +53,6 @@ _LAGUNA_DEFAULT_CONTEXT = 4_096
 _LAGUNA_QUANT = "gguf_q4_k_m"
 _LAGUNA_EXECUTION_PATH = "laguna_eager_c1"
 _LAGUNA_RESIDENT_EXECUTION_PATH = "laguna_resident_scheduler_c1"
-_LAGUNA_RESIDENT_SESSION_TTL_SECONDS = 900.0
-_SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 
 
 @dataclass(frozen=True)
@@ -81,9 +84,8 @@ class LagunaGGUFGenerator:
     _weights: LagunaGGUFResidentWeights | None = field(default=None, init=False, repr=False)
     _session: LagunaGGUFResidentSession | None = field(default=None, init=False, repr=False)
     _session_recreate_pending: bool = field(default=False, init=False, repr=False)
-    _retained_session_key: str | None = field(default=None, init=False, repr=False)
+    prefix_cache_mode: str = field(default=PREFIX_CACHE_DEFAULT, init=False)
     _retained_token_ids: tuple[int, ...] = field(default=(), init=False, repr=False)
-    _retained_at: float | None = field(default=None, init=False, repr=False)
     _resident_model_runner: "LagunaGGUFResidentModelRunner | None" = field(
         default=None,
         init=False,
@@ -464,7 +466,7 @@ class LagunaGGUFGenerator:
             session, self._session = self._session, None
             weights, self._weights = self._weights, None
             self._session_recreate_pending = False
-            self._clear_retained_session_locked()
+            self._retained_token_ids = ()
             error: BaseException | None = None
             if provider is not None:
                 try:
@@ -567,9 +569,10 @@ class LagunaGGUFGenerator:
                         session_prepare_seconds=session_prepare_seconds,
                         session_prepare_mode=session_prepare_mode,
                         prefix_reused_tokens=prefix_reused_tokens,
+                        prefix_cache_mode=self.prefix_cache_mode,
                     )
                     if finish is not None:
-                        self._retain_session_state_locked(
+                        self._retained_token_ids = self._tokens_to_keep(
                             session,
                             request,
                             prompt_ids,
@@ -656,13 +659,9 @@ class LagunaGGUFGenerator:
                 self._session_recreate_pending = True
                 raise
             self._session_recreate_pending = False
-            self._clear_retained_session_locked()
+            self._retained_token_ids = ()
         else:
-            reused_tokens = self._reusable_prefix_tokens_locked(
-                session,
-                request,
-                prompt_ids,
-            )
+            reused_tokens = _continued_tokens(session, self._retained_token_ids, prompt_ids)
             if reused_tokens:
                 assert self._runtime is not None
                 self._runtime.device_synchronize()
@@ -678,61 +677,37 @@ class LagunaGGUFGenerator:
                 session.reset_state()
                 assert self._runtime is not None
                 self._runtime.device_synchronize()
-                self._clear_retained_session_locked()
+                self._retained_token_ids = ()
             except BaseException:
                 self._retire_session_locked(session, suppress_errors=True)
                 raise
         return session, prompt_ids, 0, time.perf_counter() - started, mode
 
-    def _reusable_prefix_tokens_locked(
-        self,
-        session: LagunaGGUFResidentSession,
-        request: GenerationRequest,
-        prompt_ids: tuple[int, ...],
-    ) -> int:
-        key = request.resident_session_key
-        retained = self._retained_token_ids
-        retained_at = self._retained_at
-        if (
-            key is None
-            or key != self._retained_session_key
-            or not retained
-            or retained_at is None
-            or time.monotonic() - retained_at > _LAGUNA_RESIDENT_SESSION_TTL_SECONDS
-            or len(prompt_ids) <= len(retained)
-            or prompt_ids[: len(retained)] != retained
-            or int(getattr(session, "position", -1)) != len(retained) - 1
-        ):
-            return 0
-        return len(retained)
+    def configure_engine_loop(self, config: Any) -> None:
+        """Bind ``--prefix-cache``."""
 
-    def _retain_session_state_locked(
+        with self._lock:
+            self.prefix_cache_mode = resolve_prefix_cache_mode(getattr(config, "prefix_cache", None))
+            if self.prefix_cache_mode == "off":
+                self._retained_token_ids = ()
+
+    def _tokens_to_keep(
         self,
         session: LagunaGGUFResidentSession,
         request: GenerationRequest,
         prompt_ids: tuple[int, ...],
         generated_ids: Sequence[int],
-    ) -> None:
-        key = request.resident_session_key
+    ) -> tuple[int, ...]:
+        """The tokens whose state ``session`` has after a request, if a later one may go on from there."""
+
         if (
-            key is None
-            or request.resident_session_cache_action not in _SAFE_RESIDENT_CACHE_ACTIONS
+            self.prefix_cache_mode == "off"
+            or request.resident_session_cache_action == "append_none"
             or not generated_ids
         ):
-            self._clear_retained_session_locked()
-            return
-        retained = (*prompt_ids, *(int(token) for token in generated_ids[:-1]))
-        if int(getattr(session, "position", -1)) != len(retained) - 1:
-            self._clear_retained_session_locked()
-            return
-        self._retained_session_key = str(key)
-        self._retained_token_ids = tuple(retained)
-        self._retained_at = time.monotonic()
-
-    def _clear_retained_session_locked(self) -> None:
-        self._retained_session_key = None
-        self._retained_token_ids = ()
-        self._retained_at = None
+            return ()
+        held = (*prompt_ids, *(int(token) for token in generated_ids[:-1]))
+        return held if int(getattr(session, "position", -1)) == len(held) - 1 else ()
 
     def _retire_session_locked(
         self,
@@ -743,7 +718,7 @@ class LagunaGGUFGenerator:
         if self._session is session:
             self._session = None
         self._session_recreate_pending = True
-        self._clear_retained_session_locked()
+        self._retained_token_ids = ()
         try:
             session.close()
         except BaseException:
@@ -775,6 +750,7 @@ class LagunaGGUFGenerator:
                 prompt_timing=prompt_timing,
                 session_prepare_seconds=0.0,
                 session_prepare_mode="none",
+                prefix_cache_mode=self.prefix_cache_mode,
             ),
         )
 
@@ -839,9 +815,7 @@ class LagunaGGUFResidentModelRunner:
         self._available: list[LagunaGGUFResidentSession] = []
         self._all_sessions: list[LagunaGGUFResidentSession] = []
         self._retained_session: LagunaGGUFResidentSession | None = None
-        self._retained_session_key: str | None = None
         self._retained_token_ids: tuple[int, ...] = ()
-        self._retained_at: float | None = None
         self._prepared = False
         self._closed = False
 
@@ -891,7 +865,7 @@ class LagunaGGUFResidentModelRunner:
                 raise
             self._all_sessions = list(acquired)
             self._available = list(reversed(acquired))
-            self.generator._clear_retained_session_locked()
+            self.generator._retained_token_ids = ()
             self._prepared = True
 
     def prepare_request_scratch(
@@ -1126,6 +1100,7 @@ class LagunaGGUFResidentModelRunner:
                 session_prepare_seconds=row.session_prepare_seconds,
                 session_prepare_mode=row.session_prepare_mode,
                 prefix_reused_tokens=row.prefix_reused_tokens,
+                prefix_cache_mode=self.generator.prefix_cache_mode,
                 execution_path=_LAGUNA_RESIDENT_EXECUTION_PATH,
             )
             generated.append(
@@ -1198,6 +1173,7 @@ class LagunaGGUFResidentModelRunner:
                 session_prepare_seconds=row.session_prepare_seconds,
                 session_prepare_mode=row.session_prepare_mode,
                 prefix_reused_tokens=row.prefix_reused_tokens,
+                prefix_cache_mode=self.generator.prefix_cache_mode,
                 execution_path=_LAGUNA_RESIDENT_EXECUTION_PATH,
             )
             output = GenerationOutput(
@@ -1317,50 +1293,34 @@ class LagunaGGUFResidentModelRunner:
         except BaseException:
             pass
 
+    def configure_engine_loop(self, config: Any) -> None:
+        self.generator.configure_engine_loop(config)
+        if self.generator.prefix_cache_mode == "off":
+            self._release_retained_session()
+
     def _take_reusable_session(
         self,
         row: _LagunaResidentLoopRow,
     ) -> LagunaGGUFResidentSession | None:
         session = self._retained_session
-        retained_at = self._retained_at
-        retained = self._retained_token_ids
-        key = row.request.resident_session_key
-        if (
-            session is None
-            or key is None
-            or str(key) != self._retained_session_key
-            or not retained
-            or retained_at is None
-            or time.monotonic() - retained_at > _LAGUNA_RESIDENT_SESSION_TTL_SECONDS
-            or len(row.prompt_ids) <= len(retained)
-            or row.prompt_ids[: len(retained)] != retained
-            or int(getattr(session, "position", -1)) != len(retained) - 1
-        ):
+        reused = _continued_tokens(session, self._retained_token_ids, row.prompt_ids)
+        if not reused:
             return None
-        row.prefix_reused_tokens = len(retained)
+        row.prefix_reused_tokens = reused
         self._clear_retained_metadata()
         return session
 
     def _retain_session(self, row: _LagunaResidentLoopRow) -> bool:
         session = row.session
-        key = row.request.resident_session_key
-        if (
-            session is None
-            or key is None
-            or row.request.resident_session_cache_action not in _SAFE_RESIDENT_CACHE_ACTIONS
-            or not row.generated_ids
-        ):
+        if session is None:
             return False
-        retained = (*row.prompt_ids, *(int(token) for token in row.generated_ids[:-1]))
-        if int(getattr(session, "position", -1)) != len(retained) - 1:
+        held = self.generator._tokens_to_keep(session, row.request, row.prompt_ids, row.generated_ids)
+        if not held:
             return False
         if self._retained_session is not None:
             self._release_retained_session()
         row.session = None
-        self._retained_session = session
-        self._retained_session_key = str(key)
-        self._retained_token_ids = tuple(retained)
-        self._retained_at = time.monotonic()
+        self._retained_session, self._retained_token_ids = session, held
         return True
 
     def _release_retained_session(self) -> None:
@@ -1371,9 +1331,7 @@ class LagunaGGUFResidentModelRunner:
 
     def _clear_retained_metadata(self) -> None:
         self._retained_session = None
-        self._retained_session_key = None
         self._retained_token_ids = ()
-        self._retained_at = None
 
     def _stream_text(
         self,
@@ -1590,6 +1548,24 @@ def _visible_generated_ids(
     return _filter_output_specials(visible, tokenizer)
 
 
+def _continued_tokens(
+    session: LagunaGGUFResidentSession | None,
+    held: tuple[int, ...],
+    prompt_ids: tuple[int, ...],
+) -> int:
+    """How many tokens of a prompt a session has read already. It can only go on from all that it holds."""
+
+    if (
+        session is None
+        or not held
+        or len(prompt_ids) <= len(held)
+        or prompt_ids[: len(held)] != held
+        or int(getattr(session, "position", -1)) != len(held) - 1
+    ):
+        return 0
+    return len(held)
+
+
 def _laguna_telemetry(
     prompt_ids: Sequence[int],
     generated_ids: Sequence[int],
@@ -1601,6 +1577,7 @@ def _laguna_telemetry(
     session_prepare_seconds: float,
     session_prepare_mode: str,
     prefix_reused_tokens: int = 0,
+    prefix_cache_mode: str = PREFIX_CACHE_DEFAULT,
     execution_path: str = _LAGUNA_EXECUTION_PATH,
 ) -> GenerationTelemetry:
     suppressed = 0 if finish is None else _suppressed_suffix_length(finish)
@@ -1647,6 +1624,12 @@ def _laguna_telemetry(
             "session_prepare_mode": str(session_prepare_mode),
             "resident_kv_reused": bool(prefix_reused_tokens),
             "prefix_reused_tokens": max(0, int(prefix_reused_tokens)),
+            "prefix_cache": prefix_cache_diagnostics(
+                mode=prefix_cache_mode,
+                prompt_tokens=len(prompt_ids),
+                reused_tokens=prefix_reused_tokens,
+                source_kind="live_session",
+            ),
         },
     )
 

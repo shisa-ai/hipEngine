@@ -73,17 +73,18 @@ class _Run:
         session = self.session = Session()
         runner = object.__new__(Qwen35GGUFResidentModelRunner)
         runner._route_counts, runner._fallback_reasons = Counter(), Counter()
-        runner._prefix_cache = object() if cached else None
         runner._resident_batch_owner = None if one_slot else session
+        last = len(prompt) // 256 * 256
         row = self.row = SimpleNamespace(
             slot=None, lease=SimpleNamespace(session=session), native_sampler=native,
             prompt_ids=prompt, prefix_reused_tokens=reused, request_id=7, native_sampled=True,
             incremental_prefill=None, mtp2_candidate_budget=3 if sink else 0,
-            mtp2_prompt_fallback_reason=None, prefill_ms=0, prefill_chunk_count=0)
+            mtp2_prompt_fallback_reason=None, prefill_ms=0, prefill_chunk_count=0,
+            prompt_run=SimpleNamespace(last=last, done=lambda end: end == last and self.captures.append(end))
+            if cached else None)
         for name, value in {
             "_prepare_sampled_prefill": lambda row: (None, None),
             "_begin_mtp2_prompt_streaming": lambda rows: (sink,),
-            "_refresh_prefix_cache": lambda row: self.captures.append(session.position),
             "_finish_mtp2_prompt_streaming":
                 lambda rows, sinks, *, success: self.sinks.append(success),
             "_prefix_phase_add": lambda *a: None,

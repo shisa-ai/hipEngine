@@ -561,3 +561,30 @@ def test_global_pool_truncate_keeps_pinned_and_in_flight_tails() -> None:
     assert pool.truncate_pages(2) == 2
     assert pool.page_capacity == 2
     pool.assert_conserved()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"generation": 99}, "incompatible or stale"),
+        ({"artifact_fingerprint": "another-codec"}, "incompatible or stale"),
+        ({"backend_fingerprint": "another-backend"}, "incompatible or stale"),
+        ({"matched_tokens": (1, 2, 3, 5)}, "do not match request"),
+        ({"matched_tokens": (1, 2, 3)}, "complete page"),
+        ({"page_ids": (0,)}, "do not match token boundary"),
+    ],
+)
+def test_dense_backend_never_reinterprets_the_pages_of_another_prompt(change, message) -> None:
+    backend = _dense_backend("bf16", page_capacity=8, block_size=2, suffix="shared")
+    request = SimpleNamespace(request_id=1, prompt_tokens=(1, 2, 3, 4, 5), max_new_tokens=1)
+    stored = {
+        "backend_fingerprint": backend.spec.fingerprint,
+        "artifact_fingerprint": backend.spec.artifact_fingerprint,
+        "generation": backend.generation,
+        "matched_tokens": (1, 2, 3, 4),
+        "page_ids": (0, 1),
+    }
+    claims = backend.estimate(request, SimpleNamespace(**stored), {"kind": "admission"})
+    assert dict(claims.metadata)["shared_page_ids"] == "0,1"
+    with pytest.raises(ValueError, match=message):
+        backend.estimate(request, SimpleNamespace(**{**stored, **change}), {"kind": "admission"})

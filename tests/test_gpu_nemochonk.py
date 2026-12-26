@@ -1292,7 +1292,7 @@ def _keep_slot(runner, slot: int, tokens):
     from hipengine.runtime.nemochonk_device import NemochonkSlot
 
     state = SessionState(NemochonkSlot(runner, slot, step=len(tokens)))
-    return state.save(len(tokens), len(tokens), lambda stored, size: stored.release())
+    return state.save(0, len(tokens), len(tokens), lambda stored, size: stored.release())
 
 
 def _put_back(runner, slot: int, tokens, stored) -> None:

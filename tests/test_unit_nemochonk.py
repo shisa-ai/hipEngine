@@ -1345,10 +1345,12 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
     ("prompt", "generating", "prefix_cache", "calls"),
     [
         (10_300, False, "off", [4096, 4096, 2108]),
-        # Checkpoints at 8192, 9728 and 10240 stay available to the next prompt.
-        (10_300, False, "radix", [4096, 4096, 1536, 512, 60]),
+        # The state at 10240 stays available to the next prompt.
+        (10_300, False, "radix", [4096, 4096, 2048, 60]),
+        # These end too close behind a step: the next prompt may differ before it.
+        (10_271, False, "radix", [4096, 4096, 1536, 512, 31]),
         (4096, False, "radix", [3584, 512]),
-        (1200, False, "radix", [512, 512, 176]),
+        (1200, False, "radix", [1024, 176]),
         (300, False, "radix", [300]),
         (1200, True, "off", [512, 512, 176]),
     ],
@@ -1371,10 +1373,12 @@ def test_nemochonk_prefill_calls_are_wide_until_a_request_generates(prompt, gene
 @pytest.mark.parametrize(
     ("prompt", "reused", "calls"),
     [
-        (10_300, 0, [4096, 4096, 1536, 512, 60]),
-        (30_063, 16_384, [4096, 4096, 4096, 512, 512, 367]),
-        # The last wide call ends at a checkpoint, less than a step before the end.
-        (8492, 0, [4096, 3584, 512, 300]),
+        (10_300, 0, [4096, 4096, 2048, 60]),
+        (30_063, 16_384, [4096, 4096, 4096, 1024, 367]),
+        # The last wide call ends at the checkpoint.
+        (8492, 0, [4096, 4096, 300]),
+        # Here the prompt ends just behind it, so the step before is stored too.
+        (8200, 0, [4096, 3584, 512, 8]),
         (30_063, 29_696, [367]),
     ],
 )

@@ -24,8 +24,7 @@ def main():
     from hipengine import LLM, SamplingParams
     from hipengine.core.memory import memory_stats
     from hipengine.runtime import qwen35_gguf_runner as runtime
-    from hipengine.runtime.dms_prefill_cache import read_prefix
-    from hipengine.runtime.dms_prefix import _buffers
+    from hipengine.generation.qwen35_gguf_dms_prompts import read, recurrent_buffers
 
     records = {}
     arm, length = "", 0
@@ -43,7 +42,7 @@ def main():
 
     def finalize(collector, *positional, **kwargs):
         shape = (collector.source.config.num_layers, collector.token_count, collector.num_kv_heads)
-        scores = read_prefix(collector._logits, int(np.prod(shape)) * 4)
+        scores = read(collector._logits, 0, int(np.prod(shape)) * 4)
         decisions = original_finalize(collector, *positional, **kwargs)
         records[(arm, length)].update(scores=digest(scores), decisions=digest(decisions))
         return decisions
@@ -52,7 +51,8 @@ def main():
         kwargs["return_logits"] = True
         result = original_prefill(session, *positional, **kwargs)
         if session._dms_source is not None:
-            state = [digest(read_prefix(buffer, buffer.nbytes)) for buffer in _buffers(session, False)]
+            state = [digest(read(buffer, 0, buffer.nbytes))
+                     for buffers in recurrent_buffers(session).values() for buffer in buffers]
             records[(arm, length)].update(logits=digest(result.logits), recurrent=state)
         return result
 

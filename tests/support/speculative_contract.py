@@ -284,6 +284,7 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
                 config=NS(target_layer_ids=(0,)))
     if method == "dflash2":
         provider._config = NS(block_size=BUDGET + 1)
+        monkeypatch.setattr(module, "DFlash2Prompt", lambda *_: NS())  # This session has no state to store.
         monkeypatch.setattr(cycle, "malloc", lambda *a, **k: NS(ptr=1))
         monkeypatch.setattr(cycle, "free", lambda *a, **k: None)
         monkeypatch.setattr(cycle, "_append_verified_taps", lambda *a: None)

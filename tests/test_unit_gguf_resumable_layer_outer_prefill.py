@@ -577,6 +577,7 @@ class _WiringRow:
         self.prefill_ms = 0.0
         self.prefill_chunk_count = 0
         self.resumable_prefill = None
+        self.prompt_run = None
         self.prefix_reused_tokens = 0
         self.lease = SimpleNamespace(session=SimpleNamespace())
         self.kv_allocation = None
@@ -1081,9 +1082,6 @@ def test_resumable_row_release_frees_suspended_buffers(
     state.scratch.release = lambda: released.append(1)  # type: ignore[method-assign]
 
     host = SimpleNamespace(
-        _prefix_cache=None,
-        _promote_prefix_snapshots=lambda row: None,
-        _drop_prefix_snapshots_for_row=lambda request_id: None,
         _close_c1_decode_graph=lambda row: None,
         _graph_handles_for_sessions=lambda sessions: (),
         _observe_graph_handles=lambda handles: None,

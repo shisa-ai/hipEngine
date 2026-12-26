@@ -24,6 +24,7 @@ from hipengine.core.memory import (
     free,
     malloc,
 )
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_BF16,
@@ -61,12 +62,8 @@ class RawArgmaxControl:
 
 
 def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
-                       return_logits: bool = False, start: int = 0, resume=None):
-    """Prefill the target from ``start`` and feed the drafter its tap rows.
-
-    ``resume`` is the prefix save at ``start``; the drafter's context already
-    ends there.
-    """
+                       return_logits: bool = False, start: int = 0):
+    """Prefill the target from ``start``, where it and the drafter stand, and feed the drafter its tap rows."""
     hidden_size = int(session.runner.hidden_size)
     total = len(prompt_ids)
     window = int(native.sliding_window)
@@ -81,7 +78,7 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
             hidden_size=hidden_size, rows=rows, buffers=buffers, start_row=first)
         probe = session.prefill(
             prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=return_logits,
-            **({"resume": resume.target} if resume is not None else {}))
+            **({"resume": start} if start else {}))
         if not start:
             native.reset_context()
         if first > native.ctx_len:
@@ -96,26 +93,17 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
             free(buffer, runtime=runtime)
 
 
-def _prefill_reusing_prefix(session, native, prompt_ids, tap_layers, runtime, prefix, *,
-                            return_logits: bool):
-    """Prefill only what the session does not hold; return the probe and reused count."""
-    min_tail = int(session.runner.weights.config.ssm_conv_kernel)
-    resume, cuts = prefix.begin(session, prompt_ids, min_tail=min_tail)
-    reused = start = 0
-    if resume is not None:
-        reused = start = resume.position
-        native.restore_window(resume.draft)
-    # Until a segment completes, only the rows before it are known to be good.
-    prefix.tokens = prefix.tokens[:start]
-    for end in (*cuts, len(prompt_ids)):
+def _read_prompt(session, native, prompt_ids, tap_layers, runtime, run, *, return_logits: bool):
+    """Prefill what ``run`` has not put back, and stop where it wants to store the state."""
+    at, total = run.start, len(prompt_ids)
+    while at < total:
+        end = at + run.take(at, total - at)
         probe = _prefill_with_taps(
             session, native, prompt_ids[:end], tap_layers, runtime,
-            return_logits=return_logits and end == len(prompt_ids), start=start, resume=resume)
-        prefix.extend(prompt_ids[start:end])
-        if end in cuts:
-            prefix.save()
-            start, resume = end, prefix.saves[-1]
-    return probe, reused
+            return_logits=return_logits and end == total, start=at)
+        run.done(end)
+        at = end
+    return probe
 
 
 def _confident_prefix(scores) -> int:
@@ -188,13 +176,13 @@ def run_dflash2_cycle(*args, **kwargs) -> dict:
 
 
 def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
-                       candidate_budget=None, control=None, prefix=None):
+                       candidate_budget=None, control=None, run=None):
     """Yield ``None`` after prefill, then an update per committed group of tokens.
 
     ``candidate_budget`` caps the verified prefix, which also ends early where
     the selector loses confidence. The drafter always runs its trained block.
-    ``prefix`` is the drafter's ``DFlash2PrefixCache``; without one every prompt is
-    prefilled in full.
+    ``run`` is the ``PromptRun`` of this prompt, which put back what was stored of it.
+    Without one the whole prompt is read.
     """
     tap_layers = [int(layer) for layer in native.config.target_layer_ids]
     trained = int(native.block_size) - 1
@@ -204,8 +192,8 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     if control is None:
         control = RawArgmaxControl(max_new_tokens)
     accepted = proposed = cycles = graph_cycles = logits_rows = 0
-    reused = 0
     elapsed = 0.0
+    run = PromptReuse(0).unread(prompt_ids) if run is None else run
     stage_s = dict.fromkeys(STAGES, 0.0)
 
     def update(finished: bool) -> dict:
@@ -223,22 +211,14 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
                 "proposed_draft_tokens": proposed,
                 "target_logits_rows_read": logits_rows,
                 **{f"{name}_s": value for name, value in stage_s.items()},
-                **({} if prefix is None else {"prefix_cache": {
-                    "enabled": True, "reused_tokens": reused, "saved_states": len(prefix.saves),
-                    "saved_bytes": prefix.nbytes,
-                }}),
+                "prefix_cache": run.diagnostics(),
             },
         }
 
-    session.reset()
-    if prefix is None:
-        probe = _prefill_with_taps(
-            session, native, prompt_ids, tap_layers, runtime,
-            return_logits=control.needs_prefill_logits)
-    else:
-        probe, reused = _prefill_reusing_prefix(
-            session, native, prompt_ids, tap_layers, runtime, prefix,
-            return_logits=control.needs_prefill_logits)
+    if not run.start:
+        session.reset()
+    probe = _read_prompt(
+        session, native, prompt_ids, tap_layers, runtime, run, return_logits=control.needs_prefill_logits)
     yield None  # Let the service handle cancellation after prefill.
     if max_new_tokens < 1:
         yield update(True)
@@ -252,7 +232,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             marks = [time.perf_counter()]
             drafts = _propose(session, native, ids_buf, root, runtime)[:n_verify]
             marks.append(time.perf_counter())
-            start_pos, block_root = int(session.position), root
+            start_pos = int(session.position)
             verified = verify_qwen35_gguf_native_b2_target(
                 session, [root] + drafts, bulk_attention_mode="native",
                 capture_layer_output_hidden=tap_layers,
@@ -278,12 +258,10 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             session._commit_verify_linear_state_row(k, position=start_pos + k + 1)
             marks.append(time.perf_counter())
             # The last block's rows only matter to a later turn that resumes here.
-            if prefix is not None or not control.finished:
+            if run.session is not None or not control.finished:
                 _append_verified_taps(native, verified, tap_layers, k + 1, runtime)
-            if prefix is not None:
-                prefix.extend([block_root, *drafts[:k]])
-                if control.finished:
-                    prefix.save()
+            if control.finished:  # The last token has been selected, but the target has not read it.
+                run.here([*prompt_ids, *control.output_ids][:int(session.position)])
             marks.append(time.perf_counter())
             for name, begin, end in zip(STAGES, marks, marks[1:]):
                 stage_s[name] += end - begin

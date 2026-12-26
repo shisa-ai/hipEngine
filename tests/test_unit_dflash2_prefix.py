@@ -1,35 +1,39 @@
-"""DFlash2 prompt-prefix reuse: a resumed turn must see exactly the state a full prefill leaves."""
+"""DFlash2 prompt reuse: a resumed turn must see exactly the state a full prefill leaves."""
 from types import MethodType, SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
 from hipengine.core.memory import DeviceBuffer
-from hipengine.runtime.qwen35_gguf_state import RecurrentStateCopy, StateMemory
+from hipengine.generation import qwen35_gguf_dflash2 as provider_module
 from hipengine.speculative import dflash2_cycle as cycle
-from hipengine.speculative import dflash2_native as native_module
-from hipengine.speculative import dflash2_prefix as prefix_module
 from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
-from hipengine.speculative.dflash2_prefix import DFlash2PrefixCache, common_prefix
+from tests.support.failures import FAULTS, shortage
 
 WINDOW = 600
 KV_ROWS = 4096
+TAIL = 32
 
 
 class _Memory:
     """Byte-addressed host stand-in for device memory; catches use after free."""
 
-    def __init__(self):
-        self.live, self.next = {}, 1 << 20
+    def __init__(self, free=1 << 30):
+        self.live, self.next, self.room = {}, 1 << 20, free
 
-    def malloc(self, nbytes, *, runtime=None):
-        buffer = DeviceBuffer(self.next, nbytes)
+    def malloc(self, nbytes):
+        if nbytes > self.room:
+            raise shortage()
+        self.room -= nbytes
         self.live[self.next] = np.zeros(nbytes, np.uint8)
         self.next += nbytes + 4096
-        return buffer
+        return self.next - nbytes - 4096
 
-    def free(self, buffer, *, runtime=None):
-        del self.live[buffer.ptr]
+    def free(self, ptr):
+        self.room += self.live.pop(ptr).size
+
+    def mem_get_info(self):
+        return self.room, 1 << 30
 
     def view(self, ptr, nbytes):
         base = max(b for b in self.live if b <= ptr)
@@ -50,154 +54,181 @@ def _hash(tokens):
     return value
 
 
-class _Rig:
-    """Target state is a running hash; K/V and drafter rows are the tokens themselves."""
+class _Session:
+    """Target state is a running hash; K/V rows are the tokens themselves."""
 
-    def __init__(self, monkeypatch):
-        self.memory = memory = _Memory()
-        self.prefills = []
-        for module in (cycle, native_module):
-            monkeypatch.setattr(module, "malloc", memory.malloc)
-            monkeypatch.setattr(module, "free", memory.free)
-        self.state = memory.malloc(8)
-        self.kv = np.full(KV_ROWS, -1, np.int64)
-        self.session = session = NS(
-            runner=NS(hidden_size=4, weights=NS(config=NS(ssm_conv_kernel=4))), position=0,
-            last_native_spec_target_submitted=True)
+    def __init__(self, rig):
+        self.rig, self.runtime, memory = rig, rig.memory, rig.memory
+        self.state, self.key, self.value = (
+            DeviceBuffer(memory.malloc(size), size) for size in (8, KV_ROWS * 8, KV_ROWS * 4))
+        none = (None, None)
+        self.scratch = NS(slot_count=1, max_positions=KV_ROWS, block_size=256,
+                          full_key_caches=(None, self.key), full_value_caches=(self.value, None),
+                          full_bf16_mirror_key_caches=none, full_bf16_mirror_value_caches=none,
+                          full_k_scale_caches=none, full_v_scale_caches=none)
+        self.runner = NS(hidden_size=4, weights=NS(config=NS(ssm_conv_kernel=4)))
+        self.last_native_spec_target_submitted = True
+        self.reset()
 
-        def reset():
-            memory.view(self.state.ptr, 8).view(np.int64)[0] = 7
-            session.position = 0
-
-        def capture():
-            return RecurrentStateCopy.capture(
-                NS(buffers=(self.state,)), position=session.position,
-                memory=StateMemory(memory, memory.malloc, memory.free))
-
-        def restore(copy):
-            copy.require_source(NS(buffers=(self.state,)))
-            copy.storage.restore(copy.states, memory)
-            session.position = copy.position
-
-        def prefill(ids, *, resume=None, dflash2_capture=None, **_):
-            reset()
-            if resume is not None:
-                restore(resume)
-            start = session.position
-            assert len(ids) - start >= 4
-            assert [int(t) for t in self.kv[:start]] == list(ids[:start]), "resumed on stale K/V"
-            self.prefills.append((start, len(ids)))
-            self.advance(ids[start:])
-            # The state of a full prefill is the hash of every prompt token.
-            assert self.hash == _hash(ids)
-            self.captured = list(ids[dflash2_capture.start_row:])
-            return NS(token_id=self.hash % 50, logits=None)
-
-        session.reset, session.prefill = reset, prefill
-        session.capture_recurrent_state = capture
-        self.native = native = NS(
-            block_size=8, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1,
-            runtime=memory, max_context_len=KV_ROWS, _kv_capacity=KV_ROWS,
-            ctx_k=[memory.malloc(KV_ROWS * 4)], ctx_v=[memory.malloc(KV_ROWS * 2)],
-            config=NS(target_layer_ids=(0,), mask_token_id=0))
-        native.reset_context = lambda: native.__dict__.update(ctx_len=0, _kv_start=0)
-        # The drafter's own window copies run for real, over host memory.
-        for name in ("save_window", "restore_window", "release_window"):
-            setattr(native, name, MethodType(getattr(DFlash2NativeDrafter, name), native))
-        native.skip_to = lambda p: native.__dict__.update(ctx_len=p, _kv_start=p)
-
-        def append(ptrs, rows, positions, *, tap_dtype):
-            assert list(positions) == list(range(native.ctx_len, native.ctx_len + rows))
-            held = native.ctx_len - native._kv_start
-            tokens = self.captured if tap_dtype == "bf16" else list(self.kv[positions[0]:positions[-1] + 1])
-            assert len(tokens) == rows
-            memory.view(native.ctx_k[0].ptr + held * 4, rows * 4).view(np.int32)[:] = tokens
-            memory.view(native.ctx_v[0].ptr + held * 2, rows * 2).view(np.int16)[:] = tokens
-            native.ctx_len += rows
-
-        native.append_target_taps_device = append
-        self.cache = DFlash2PrefixCache(native)
-
-        def verify(_session, tokens, **_):
-            # Provisional rows: K/V is written for the whole block, state is not.
-            start = session.position
-            self.kv[start:start + len(tokens)] = tokens
-            self.block = list(tokens)
-            history = [int(t) for t in self.kv[:start]]
-            return NS(token_ids=[_hash(history + tokens[:i + 1]) % 50 for i in range(len(tokens))],
-                      layer_output_hidden_device={0: 1})
-
-        def commit(row, *, position):
-            session.position = position - row - 1
-            self.advance(self.block[:row + 1])
-            assert session.position == position
-
-        session._commit_verify_linear_state_row = commit
-
-        def propose(_session, _native, _ids, root, _runtime):
-            self.check_drafter()
-            history, drafts = [int(t) for t in self.kv[:session.position]] + [root], []
-            for i in range(7):
-                drafts.append(_hash(history) % 50 if i != 4 else 99)
-                history.append(drafts[-1])
-            return drafts
-
-        monkeypatch.setattr(cycle, "_propose", propose)
-        monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", verify)
+    @property
+    def kv(self):
+        return self.runtime.view(self.key.ptr, KV_ROWS * 8).view(np.int64)
 
     @property
     def hash(self):
-        return int(self.memory.view(self.state.ptr, 8).view(np.int64)[0])
+        return int(self.runtime.view(self.state.ptr, 8).view(np.int64)[0])
+
+    def recurrent_buffers(self):
+        return (self.state,)
+
+    def reset(self):
+        self.runtime.view(self.state.ptr, 8).view(np.int64)[0] = 7
+        self.position = 0
+
+    def go_on_from(self, position):
+        self.position = position
+
+    def put(self, start, tokens):
+        self.kv[start:start + len(tokens)] = tokens
+        self.runtime.view(self.value.ptr, KV_ROWS * 4).view(np.int32)[start:start + len(tokens)] = tokens
 
     def advance(self, tokens):
-        value, start = self.hash, self.session.position
+        value = self.hash
         for token in tokens:
             value = (value * 1000003 + int(token) + 1) % (1 << 61)
-        self.memory.view(self.state.ptr, 8).view(np.int64)[0] = value
-        self.kv[start:start + len(tokens)] = tokens
-        self.session.position = start + len(tokens)
+        self.runtime.view(self.state.ptr, 8).view(np.int64)[0] = value
+        self.put(self.position, tokens)
+        self.position += len(tokens)
 
-    def check_drafter(self):
+    def prefill(self, ids, *, resume=0, dflash2_capture=None, **_):
+        if resume:
+            assert self.position == resume
+        else:
+            self.reset()
+        assert len(ids) - resume >= 4
+        assert self.kv[:resume].tolist() == list(ids[:resume]), "resumed on stale K/V"
+        assert self.runtime.view(self.value.ptr, resume * 4).view(np.int32).tolist() == list(ids[:resume])
+        self.rig.prefills.append((resume, len(ids)))
+        self.advance(ids[resume:])
+        # The state of a full prefill is the hash of every prompt token.
+        assert self.hash == _hash(ids)
+        self.captured = list(ids[dflash2_capture.start_row:])
+        return NS(token_id=self.hash % 50, logits=None)
+
+    def _commit_verify_linear_state_row(self, row, *, position):
+        self.position = position - row - 1
+        self.advance(self.block[:row + 1])
+        assert self.position == position
+
+
+def _drafter(session):
+    memory = session.runtime
+    native = NS(block_size=8, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1, runtime=memory,
+                max_context_len=KV_ROWS, config=NS(target_layer_ids=(0,), mask_token_id=0),
+                ctx_k=[DeviceBuffer(memory.malloc(KV_ROWS * 4), KV_ROWS * 4)],
+                ctx_v=[DeviceBuffer(memory.malloc(KV_ROWS * 2), KV_ROWS * 2)])
+    # How the drafter finds and takes back its window is the real code, over host memory.
+    for name in ("window_rows", "stand_at", "reset_context"):
+        setattr(native, name, MethodType(getattr(DFlash2NativeDrafter, name), native))
+    native.skip_to = lambda p: native.__dict__.update(ctx_len=p, _kv_start=p)
+
+    def append(ptrs, rows, positions, *, tap_dtype):
+        assert list(positions) == list(range(native.ctx_len, native.ctx_len + rows))
+        held = native.ctx_len - native._kv_start
+        tokens = session.captured if tap_dtype == "bf16" else session.kv[positions[0]:positions[-1] + 1]
+        assert len(tokens) == rows
+        memory.view(native.ctx_k[0].ptr + held * 4, rows * 4).view(np.int32)[:] = tokens
+        memory.view(native.ctx_v[0].ptr + held * 2, rows * 2).view(np.int16)[:] = tokens
+        native.ctx_len += rows
+
+    def check():
         """The drafter holds its whole window, and each row is that position's token."""
-        native = self.native
-        assert native.ctx_len == self.session.position
+        assert native.ctx_len == session.position
         held = native.ctx_len - native._kv_start
         assert held >= min(native.ctx_len, WINDOW)
-        want = self.kv[native._kv_start:native.ctx_len]
-        assert np.array_equal(self.memory.view(native.ctx_k[0].ptr, held * 4).view(np.int32), want)
-        assert np.array_equal(self.memory.view(native.ctx_v[0].ptr, held * 2).view(np.int16), want)
+        want = session.kv[native._kv_start:native.ctx_len]
+        assert np.array_equal(memory.view(native.ctx_k[0].ptr, held * 4).view(np.int32), want)
+        assert np.array_equal(memory.view(native.ctx_v[0].ptr, held * 2).view(np.int16), want)
 
-    def ask(self, prompt, tokens=20, cached=True):
-        return cycle.run_dflash2_cycle(
-            self.session, self.native, prompt_ids=tuple(prompt), max_new_tokens=tokens,
-            runtime=self.memory, prefix=self.cache if cached else None)
+    native.append_target_taps_device, native.check = append, check
+    return native
+
+
+class _Rig:
+    """One provider, with the target and the drafter that it leases to a request."""
+
+    def __init__(self, monkeypatch, free=1 << 30, mode="radix"):
+        self.memory = memory = _Memory(free)
+        self.prefills = []
+        monkeypatch.setattr(cycle, "malloc", lambda nbytes, *, runtime: DeviceBuffer(memory.malloc(nbytes), nbytes))
+        monkeypatch.setattr(cycle, "free", lambda buffer, *, runtime: memory.free(buffer.ptr))
+        monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", self.verify)
+        monkeypatch.setattr(cycle, "_propose", self.propose)
+        monkeypatch.setattr(provider_module, "TargetControl", self.control)
+        self.provider = provider_module.Qwen35DFlash2TextProvider(
+            NS(tokenizer=None, prefix_cache_mode=mode), NS(provider="dflash2", draft_model="unused", candidate_budget=7))
+        self.session = None
+        self.restart()
+        self.owned = len(self.memory.live)
+
+    @property
+    def stored(self):
+        return self.provider._prompts
+
+    def restart(self):
+        if self.session is not None:
+            session, native = self.session, self.native
+            for buffer in (session.state, session.key, session.value, *native.ctx_k, *native.ctx_v):
+                self.memory.free(buffer.ptr)
+        self.session = _Session(self)
+        self.native = _drafter(self.session)
+
+    @staticmethod
+    def control(request, _prompt_ids, _tokenizer):
+        control = cycle.RawArgmaxControl(request.max_tokens)
+        control.annotate = lambda update: update
+        return control
+
+    @staticmethod
+    def verify(session, tokens, **_):
+        # Provisional rows: K/V is written for the whole block, state is not.
+        start = session.position
+        session.put(start, tokens)
+        session.block = list(tokens)
+        history = session.kv[:start].tolist()
+        return NS(token_ids=[_hash(history + tokens[:i + 1]) % 50 for i in range(len(tokens))],
+                  layer_output_hidden_device={0: 1})
+
+    @staticmethod
+    def propose(session, native, _ids, root, _runtime):
+        native.check()
+        history, drafts = session.kv[:session.position].tolist() + [root], []
+        for i in range(7):
+            drafts.append(_hash(history) % 50 if i != 4 else 99)
+            history.append(drafts[-1])
+        return drafts
+
+    def ask(self, prompt, tokens=20):
+        result = None
+        for update in self.provider._cycle_steps(self.session, self.native, tuple(prompt), NS(max_tokens=tokens)):
+            result = result if update is None else update
+        assert not any(entry.leases for entry in self.stored._store.held())
+        return result
 
     def reused(self, prompt, **kwargs):
         got = self.ask(prompt, **kwargs)
-        want = _Reference.ids(prompt, len(got["output_ids"]))
+        history, want = list(prompt), []
+        for _ in got["output_ids"]:
+            want.append(_hash(history + want) % 50)
         assert got["output_ids"] == want
         return got["diagnostics"]["prefix_cache"]["reused_tokens"], got["output_ids"]
-
-
-class _Reference:
-    @staticmethod
-    def ids(prompt, count):
-        history, out = list(prompt), []
-        for _ in range(count):
-            out.append(_hash(history + out) % 50)
-        return out
 
 
 def _prompt(seed, n):
     return [int(t) for t in np.random.default_rng(seed).integers(0, 1000, n)]
 
 
-def test_common_prefix():
-    assert [common_prefix(a, b) for a, b in (
-        ([], [1]), ([1, 2], [1, 2, 3]), ([1, 2, 3], [1, 5, 3]), ([4], [4]))] == [0, 2, 1, 1]
-
-
-@pytest.mark.parametrize("length", [5, 159, 160, 161, 700, 1500])
+@pytest.mark.parametrize("length", [110, 159, 160, 161, 700, 1500])
 def test_following_turn_resumes_after_the_whole_reply(monkeypatch, length):
     rig = _Rig(monkeypatch)
     first = _prompt(0, length)
@@ -208,53 +239,91 @@ def test_following_turn_resumes_after_the_whole_reply(monkeypatch, length):
     assert rig.reused(second)[0] == length + len(reply) - 1
 
 
+def test_a_short_beginning_is_not_worth_a_state(monkeypatch):
+    rig = _Rig(monkeypatch)
+    rig.reused(_prompt(0, 60))
+    assert not len(rig.stored) and len(rig.memory.live) == rig.owned
+
+
+def test_a_reply_reports_what_is_stored(monkeypatch):
+    rig = _Rig(monkeypatch)
+    report = rig.ask(_prompt(0, 900))["diagnostics"]["prefix_cache"]
+    # Near the end of the prompt, and at the end of the reply. The second one lacks the rows of the first.
+    assert report["cache_resident_entries"] == 2 and report["cache_resident_bytes"] == rig.stored.nbytes
+    assert rig.stored.nbytes == (900 + 19) * 12 + 2 * (8 + WINDOW * 6)
+    assert len(rig.memory.live) == rig.owned + 2 * 3
+
+
 def test_rewritten_reply_resumes_near_the_end_of_the_prompt(monkeypatch):
     rig = _Rig(monkeypatch)
     first = _prompt(0, 900)
     rig.reused(first)
     # A template that drops the reasoning re-renders everything after the header.
-    assert rig.reused(first[:-5] + _prompt(1, 40))[0] == 900 - prefix_module.TAIL_TOKENS
+    assert rig.reused(first[:-5] + _prompt(1, 40))[0] == 900 - TAIL
 
 
 def test_shared_system_prompt_is_reused_after_its_second_use(monkeypatch):
     rig = _Rig(monkeypatch)
     system = _prompt(0, 400)
     assert [rig.reused(system + [2000 + i] + _prompt(i, 300))[0] for i in range(1, 5)] == [0, 0, 400, 400]
+    # The second prompt was read in three calls: the shared part, up to the stop near its end, and the end.
+    assert rig.prefills[2:5] == [(0, 400), (400, 701 - TAIL), (701 - TAIL, 701)]
 
 
 def test_identical_prompt_and_shorter_prompt(monkeypatch):
     rig = _Rig(monkeypatch)
     prompt = _prompt(0, 800)
     rig.reused(prompt)
-    assert rig.reused(prompt)[0] == 800 - prefix_module.TAIL_TOKENS
-    # Nothing saved is short enough for a truncated prompt.
+    assert rig.reused(prompt)[0] == 800 - TAIL
+    # Nothing stored is short enough for a truncated prompt.
     assert rig.reused(prompt[:500])[0] == 0
 
 
-def test_long_random_conversation_never_resumes_wrong_state(monkeypatch):
+def test_conversations_that_take_turns_all_go_on_from_their_last_reply(monkeypatch):
     rig = _Rig(monkeypatch)
+    talks = [_prompt(seed, 300 + 90 * seed) for seed in range(5)]
+    for turn in range(4):
+        for i, talk in enumerate(talks):
+            reused, reply = rig.reused(talk)
+            assert reused == (0 if not turn else len(talk) - 31)
+            talks[i] = talk + reply + _prompt(50 + turn, 30)
+
+
+@pytest.mark.parametrize("room", [1 << 30, 140_000])
+def test_long_random_conversation_never_resumes_wrong_state(monkeypatch, room):
+    rig = _Rig(monkeypatch, free=room)
     rng = np.random.default_rng(3)
     transcript, total = _prompt(9, 300), 0
     for turn in range(40):
         if len(transcript) > 3000 or rng.random() < 0.15:
-            transcript = transcript[:int(rng.integers(1, len(transcript)))] + _prompt(100 + turn, 9)
+            transcript = transcript[:int(rng.integers(130, len(transcript)))] + _prompt(100 + turn, 9)
+        if rng.random() < 0.2:
+            rig.restart()
         reused, reply = rig.reused(transcript, tokens=int(rng.integers(1, 60)))
         total += reused
         transcript = transcript + reply + _prompt(200 + turn, int(rng.integers(4, 200)))
-        assert len(rig.cache.saves) <= prefix_module.MAX_SAVES
+        assert rig.stored.nbytes <= rig.stored.budget
     assert total > 10_000
+    rig.provider.close()
+    assert len(rig.memory.live) == rig.owned
 
 
-def test_another_session_and_clear_release_every_copy(monkeypatch):
+def test_a_new_session_and_drafter_take_over_what_is_stored(monkeypatch):
     rig = _Rig(monkeypatch)
-    owned = len(rig.memory.live)
     prompt = _prompt(0, 600)
     rig.reused(prompt)
-    assert len(rig.memory.live) > owned and rig.cache.nbytes > 0
-    old, rig.cache.session = rig.cache.session, object()
-    assert rig.reused(prompt)[0] == 0 and rig.cache.session is old
-    rig.cache.clear()
-    assert len(rig.memory.live) == owned and rig.cache.nbytes == 0
+    rig.restart()
+    assert rig.reused(prompt)[0] == 600 - TAIL
+
+
+def test_the_cache_can_be_turned_off(monkeypatch):
+    rig = _Rig(monkeypatch, mode="off")
+    prompt = _prompt(0, 600)
+    for _ in range(2):
+        got = rig.ask(prompt)
+        assert got["diagnostics"]["prefix_cache"]["reused_tokens"] == 0
+        assert got["diagnostics"]["prefix_cache"]["mode"] == "off"
+    assert rig.prefills == [(0, 600)] * 2 and len(rig.memory.live) == rig.owned
 
 
 def test_interrupted_prefill_keeps_only_rows_known_to_be_good(monkeypatch):
@@ -264,41 +333,55 @@ def test_interrupted_prefill_keeps_only_rows_known_to_be_good(monkeypatch):
     inner = rig.session.prefill
 
     def fail(ids, **kwargs):
-        rig.kv[690:900] = -5  # partly written before the failure
+        rig.session.kv[690:900] = -5  # partly written before the failure
         raise RuntimeError("cancelled")
 
     rig.session.prefill = fail
     with pytest.raises(RuntimeError, match="cancelled"):
         rig.ask(prompt + _prompt(1, 200))
     rig.session.prefill = inner
-    assert rig.reused(prompt + _prompt(2, 200))[0] == 700 - prefix_module.TAIL_TOKENS
+    assert rig.reused(prompt + _prompt(2, 200))[0] == 700 - TAIL
 
 
-def test_failed_copy_releases_its_partial_buffers(monkeypatch):
+def test_a_request_that_is_given_up_returns_what_it_borrowed(monkeypatch):
     rig = _Rig(monkeypatch)
-    rig.ask(_prompt(0, 40), tokens=1)
-    rig.cache.session, rig.cache.tokens = rig.session, list(range(rig.session.position))
-    before, inner = len(rig.memory.live), rig.memory.malloc
-    calls = []
+    prompt = _prompt(0, 700)
+    rig.reused(prompt)
+    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(prompt), NS(max_tokens=40))
+    next(steps), next(steps), next(steps)
+    steps.close()
+    assert not any(entry.leases for entry in rig.stored._store.held())
+    assert rig.reused(prompt)[0] == 700 - TAIL
 
-    def malloc(nbytes, *, runtime=None):
+
+@pytest.mark.parametrize("name", ["out of memory", *FAULTS])
+def test_a_failed_copy_costs_the_state_and_not_the_request(monkeypatch, name):
+    rig = _Rig(monkeypatch)
+    rig.reused(_prompt(0, 40), tokens=1)
+    inner, calls = rig.memory.malloc, []
+
+    def malloc(nbytes):
         calls.append(nbytes)
-        if len(calls) == 2:
-            raise MemoryError("full")
+        if nbytes == WINDOW * 6:  # The last part of a state. The rows and the recurrence have their memory already.
+            raise shortage() if name == "out of memory" else FAULTS[name]()
         return inner(nbytes)
 
-    monkeypatch.setattr(native_module, "malloc", malloc)
-    with pytest.raises(MemoryError):
-        rig.cache.save()
-    assert len(rig.memory.live) == before and not rig.cache.saves
+    rig.memory.malloc = malloc
+    if name == "out of memory":
+        rig.reused(_prompt(1, 900))
+        assert len(rig.memory.live) == rig.owned and not len(rig.stored)
+    else:
+        with pytest.raises(Exception):
+            rig.ask(_prompt(1, 900))
 
 
-def test_a_copy_is_refused_once_the_session_state_moved(monkeypatch):
+def test_stored_prompts_give_way_to_a_session(monkeypatch):
     rig = _Rig(monkeypatch)
-    copy = rig.session.capture_recurrent_state()
-    with pytest.raises(RuntimeError, match="does not belong"):
-        copy.require_source(NS(buffers=(rig.memory.malloc(8),)))
-    copy.close()
-    copy.close()
-    with pytest.raises(RuntimeError, match="does not belong"):
-        copy.require_source(NS(buffers=(rig.state,)))
+    rig.reused(_prompt(0, 900))
+    rig.memory.room = 1000
+    before = rig.stored.nbytes
+    ptr = rig.provider.with_room(lambda: rig.memory.malloc(5000))
+    assert rig.stored.nbytes < before
+    rig.memory.free(ptr)
+    rig.provider.close()
+    assert len(rig.memory.live) == rig.owned

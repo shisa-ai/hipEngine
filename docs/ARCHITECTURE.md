@@ -134,12 +134,12 @@ An independent provider declares the request sizes it can run as `request_limits
 its capabilities. Server routing reads them: a request that does not fit decodes
 autoregressively, or is refused if it named the provider.
 
-DFlash2 prompt reuse has one owner per part. The pooled target session holds the
-K/V and makes and restores copies of its recurrent states; the drafter does the same
-for its context window; `DFlash2PrefixCache`
-(`hipengine/speculative/dflash2_prefix.py`) only decides which positions to keep,
-match and evict. The cache belongs to one drafter and drops everything when the
-session changes.
+DFlash2 prompt reuse has one owner per part. The target session says where its K/V
+rows and recurrent states are, and the drafter where its context window is.
+`hipengine/generation/qwen35_gguf_dflash2_prompts.py` puts the three together as the
+state of one request. `PromptReuse` decides which positions to keep, match and evict,
+and owns the copies. They belong to the provider, so they outlive the session and the
+drafter that made them.
 
 `SpeculationIntent` is read from the request once and travels unchanged with it
 to the engine call. A plan, a route decision and `SamplingParams` are derived and

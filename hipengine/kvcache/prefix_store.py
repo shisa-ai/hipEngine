@@ -4,16 +4,19 @@ An entry is the state of a model after the first ``tokens`` tokens of some
 prompt. The store never looks inside that state. Each model keeps it in the
 form that suits its architecture:
 
-* Copied KV, in blocks of one prefill chunk. A block only holds what its chunk
-  added, so its ``parent`` holds the chunk before it and cannot leave first.
+* Copied KV. An entry only holds the rows that its ``parent`` lacks, so the parent
+  cannot leave first. If it has more than rows, for instance a recurrent state, it can
+  give that up: then it is ``bare``, no longer matched, and goes with the last entry
+  that continues it.
 * A recurrent state together with references to shared KV pages. One entry is
   complete, so it has no parent.
+
+What leaves the device can stay on the host, if the owner of the store gives it a way there.
 
 ``prompt_parts.py`` has these forms, and ``prompt_reuse.py`` decides what to do with them.
 
 Prefixes are named by a digest of their token ids and image tags, so prompts
 share the entries of their common beginning and different images never match.
-Models whose whole state lives in the shared page pool use ``RadixCache``.
 """
 from __future__ import annotations
 
@@ -25,6 +28,19 @@ from typing import Any
 import numpy as np
 
 from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
+
+
+PREFIX_CACHE_CHOICES = ("off", "radix")
+PREFIX_CACHE_DEFAULT = "radix"  # HIPENGINE_PREFIX_CACHE=off or --prefix-cache off turns it off.
+
+
+def resolve_prefix_cache_mode(value: str | None) -> str:
+    """The mode that ``value`` names, and the default without one."""
+
+    mode = str(value or PREFIX_CACHE_DEFAULT).strip().lower()
+    if mode not in PREFIX_CACHE_CHOICES:
+        raise ValueError(f"prefix cache must be one of {PREFIX_CACHE_CHOICES!r}")
+    return mode
 
 
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
@@ -44,13 +60,17 @@ def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, sc
 
 
 class StoredPrefix:
-    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "turn", "children", "used", "leases")
+    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "turn", "children", "used", "leases",
+                 "hosted", "bare", "ids", "whole")
 
     def __init__(self, key, tokens, state, nbytes, parent, names=None):
         self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
         self.names = names or {}  # Of the prompt's beginnings, by their length.
         self.turn = True  # A prompt ended near here, or went on from here.
         self.children = self.used = self.leases = 0
+        self.hosted, self.bare = 0, False  # Its memory on the host, and whether only what others continue is left.
+        self.ids: Any = None  # The token ids and image tags of its prompt, where somebody has to compare them.
+        self.whole = True  # That prompt ends exactly here.
 
     def continues(self, other: StoredPrefix) -> bool:
         return other.tokens < self.tokens and self.names.get(other.tokens) == other.key
@@ -73,10 +93,15 @@ class PrefixStore:
     The store owns a state from its first allocation until ``release`` has returned,
     also one that never becomes an entry. ``release`` tries every part of a state and
     raises at the end. A second call tries the parts that are left.
+
+    ``parts`` says how to free a part of a state: whether it has a ``private`` one, how to
+    ``strip`` that, and its ``nbytes`` on the device and the host.
     """
 
-    def __init__(self, release: Callable[[Any], None], budget: int):
-        self._release, self.budget = release, int(budget)
+    def __init__(self, release: Callable[[Any], None], budget: int, parts: Any = None):
+        self._release, self.budget, self._parts = release, int(budget), parts
+        self.to_host: Callable[[Any], None] | None = None  # Moves a state there, or raises MemoryError.
+        self.host_budget = self.hosted = self.moves = 0
         self._entries: dict[bytes, StoredPrefix] = {}
         self._leaving: list[StoredPrefix] = []  # No longer matched, and not released yet.
         self._clock = self.nbytes = self.hits = self.misses = self.saves = self.evictions = 0
@@ -100,24 +125,35 @@ class PrefixStore:
             link.used = self._clock
         return entry
 
+    def peek(self, key: bytes | None) -> StoredPrefix | None:
+        return self._entries.get(key)
+
     def get(self, key: bytes) -> StoredPrefix | None:
         entry = self._entries.get(key)
         return None if entry is None else self._touch(entry)
 
+    def names(self, tokens: Sequence[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
+        """The names of all beginnings of a prompt that may be stored, also of the whole."""
+
+        return prefix_keys(tokens, {e.tokens for e in self if e.tokens <= len(tokens)}, tags, scope)
+
+    def hit(self, entry: StoredPrefix) -> StoredPrefix:
+        self.hits += 1
+        entry.turn = True
+        return self._touch(entry)
+
     def find(self, tokens: Sequence[int], tags: Any = None, *, limit: int | None = None,
-             usable: Callable[[Any], bool] | None = None, scope: bytes = b"") -> StoredPrefix | None:
+             usable: Callable[[StoredPrefix], bool] | None = None, scope: bytes = b"",
+             names: dict[int, bytes] | None = None) -> StoredPrefix | None:
         """The longest stored beginning of a prompt, shorter than the prompt.
 
         The last token is always evaluated: its logits choose the first output token.
         """
         limit = len(tokens) - 1 if limit is None else min(limit, len(tokens) - 1)
-        keys = prefix_keys(tokens, {e.tokens for e in self if e.tokens <= limit}, tags, scope)
-        for key in reversed(keys.values()):
+        for end, key in reversed((self.names(tokens, tags, scope) if names is None else names).items()):
             entry = self._entries.get(key)
-            if entry is not None and (usable is None or usable(entry.state)):
-                self.hits += 1
-                entry.turn = True
-                return self._touch(entry)
+            if end <= limit and entry is not None and not entry.bare and (usable is None or usable(entry)):
+                return self.hit(entry)
         self.misses += 1
         return None
 
@@ -125,14 +161,6 @@ class PrefixStore:
         while self.nbytes + nbytes > self.budget:
             if nbytes > self.budget or not self.evict(keep):
                 return False
-        return True
-
-    def extend(self, entry: StoredPrefix, nbytes: int, attach: Callable[[], bool]) -> bool:
-        """Add a missing part without replacing a link that other entries still need."""
-        if self._entries.get(entry.key) is not entry or not self._room(nbytes, entry) or not attach():
-            return False
-        entry.nbytes += nbytes
-        self.nbytes += nbytes
         return True
 
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
@@ -161,6 +189,15 @@ class PrefixStore:
                 parent.children += 1
         return self._touch(entry)
 
+    def extend(self, entry: StoredPrefix, nbytes: int, save: Callable[[], bool]) -> bool:
+        """Store more of the same position with ``entry``. False if there is no room, or ``save()`` says so."""
+        if self._entries.get(entry.key) is not entry or not self._room(nbytes, entry) or not save():
+            return False
+        entry.nbytes += nbytes
+        self.nbytes += nbytes
+        entry.bare = False
+        return True
+
     @contextmanager
     def borrow(self, entry: StoredPrefix | None) -> Iterator[None]:
         """Keep ``entry`` and those it continues alive. What is dropped meanwhile is released at the end."""
@@ -179,17 +216,61 @@ class PrefixStore:
 
         ``eviction_order`` says which. If something is short, only the states that ``helps``
         rates highest are considered. One that it rates 0 stays, because dropping it is for nothing.
+        With room on the host, its memory moves there, and it can still be matched.
         """
-        whole = [e for e in self if not e.children]
-        ends = sorted((e for e in whole if not e.leases and e is not keep), key=lambda e: e.used)
+        entry = self._least(keep, helps, lambda e: e.nbytes or not e.hosted)
+        if entry is None:
+            return False
+        if self._move(entry):
+            self.moves += 1
+        else:
+            self._drop(entry)
+        return True
+
+    def _drop(self, entry: StoredPrefix) -> None:
+        self.evictions += 1
+        if not entry.children:
+            return self.remove(entry)
+        entry.bare, entry.turn = True, False
+        try:
+            self._parts.strip(entry.state)
+        finally:
+            self._count(entry)
+
+    def _count(self, entry: StoredPrefix) -> None:
+        device, hosted = self._parts.nbytes(entry.state)
+        self.nbytes += device - entry.nbytes
+        self.hosted += hosted - entry.hosted
+        entry.nbytes, entry.hosted = device, hosted
+
+    def _move(self, entry: StoredPrefix) -> bool:
+        """Move ``entry`` to the host. What is worth least there makes room. False if there is none."""
+        if self.to_host is None or entry.nbytes + entry.hosted > self.host_budget:
+            return False
+        while True:
+            try:
+                self.to_host(entry.state)
+                return True
+            except Exception as error:
+                if not is_out_of_memory(error):
+                    raise
+            finally:
+                self._count(entry)
+            least = self._least(entry, None, lambda e: e.hosted)
+            if least is None:
+                return False
+            self._drop(least)
+
+    def _least(self, keep: StoredPrefix | None, helps: Callable[[Any], int] | None,
+               among: Callable[[StoredPrefix], Any]) -> StoredPrefix | None:
+        whole = [e for e in self if not e.children or self._parts is not None and self._parts.private(e.state)]
+        ends = sorted((e for e in whole if among(e) and not e.leases and e is not keep), key=lambda e: e.used)
         if helps is not None:
             rated = [helps(e.state) for e in ends]
             ends = [e for e, rating in zip(ends, rated, strict=True) if rating == max(rated) > 0]
         if not ends:
-            return False
-        self.remove(ends[eviction_order(ends, [e for e in whole if e.turn], StoredPrefix.continues)[0]])
-        self.evictions += 1
-        return True
+            return None
+        return ends[eviction_order(ends, [e for e in whole if e.turn], StoredPrefix.continues)[0]]
 
     def trim(self, nbytes: int) -> None:
         """Evict until the entries hold at most ``nbytes``."""
@@ -200,9 +281,12 @@ class PrefixStore:
         if entry.children:
             raise ValueError("another stored prefix continues this one")
         del self._entries[entry.key]
-        if entry.parent is not None:
-            entry.parent.children -= 1
+        parent = entry.parent
+        if parent is not None:
+            parent.children -= 1
         self._leave([entry])
+        if parent is not None and parent.bare and not parent.children and not parent.leases:
+            self.remove(parent)
 
     def clear(self) -> None:
         """Release everything, also what an earlier failure left over. A borrowed entry goes when it is returned."""
@@ -252,6 +336,8 @@ class PrefixStore:
                     self._leaving.append(entry)
             else:
                 self.nbytes -= entry.nbytes
+                self.hosted -= entry.hosted
+                entry.nbytes = entry.hosted = 0
         raise_all(failed)
 
 

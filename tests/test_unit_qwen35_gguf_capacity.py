@@ -20,6 +20,7 @@ from hipengine.generation import qwen35_gguf
 from hipengine.kernels.policy import QWEN35_DENSE_H5120_GEOMETRY
 from hipengine.loading.qwen35_gguf import FULL_ATTENTION, LINEAR_ATTENTION
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
+from tests.support.gguf_prompts import no_prompts
 
 
 def _fake_dense_qwen36_runner() -> SimpleNamespace:
@@ -622,7 +623,7 @@ def _resident_runner_stub(generator, *, capacity: int = 4):
     runner._resident_batch_owner = None
     runner._resident_batch_owner_pool_key = None
     runner._max_sequence_length = None
-    runner._prefix_state_snapshots = {}
+    runner._prompts = no_prompts()
     runner._prefix_retained_state_bytes_limit = 0
     return runner
 
@@ -915,7 +916,6 @@ def test_prepare_retries_when_the_kv_pool_allocation_fails(monkeypatch) -> None:
         runner._available = [object()]
 
     runner._reserve_sessions = _reserve_sessions
-    runner._clear_prefix_snapshots = lambda: None
     runner._release_available_sessions = lambda: None
 
     runner.prepare()
@@ -949,7 +949,6 @@ def test_prepare_degrades_a_pinned_context_with_a_warning(monkeypatch) -> None:
         runner._available = [object()]
 
     runner._reserve_sessions = _reserve_sessions
-    runner._clear_prefix_snapshots = lambda: None
     runner._release_available_sessions = lambda: None
 
     runner.prepare()
@@ -1000,7 +999,6 @@ def test_auto_context_flag_disables_the_fallback_on_both_paths(monkeypatch) -> N
         raise MemoryError("hip out of memory")
 
     runner._reserve_sessions = _reserve_sessions
-    runner._clear_prefix_snapshots = lambda: None
     runner._release_available_sessions = lambda: None
     try:
         runner.prepare()
@@ -1134,7 +1132,6 @@ def test_prepare_stops_at_the_minimum_context(monkeypatch) -> None:
         raise MemoryError("hip out of memory")
 
     runner._reserve_sessions = _reserve_sessions
-    runner._clear_prefix_snapshots = lambda: None
     runner._release_available_sessions = lambda: None
 
     with pytest.raises(MemoryError):

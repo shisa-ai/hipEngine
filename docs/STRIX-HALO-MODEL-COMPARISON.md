@@ -39,7 +39,7 @@ compare it only loosely with the column before it.
 | NemoChonk Nano | 2441.1 | 44.7 | 63.3 (MTP) |
 | NemoChonk Flash | 628.3 | 15.3 | none |
 | Muse Glimmer 1.5 | 616.5 | 14.0 | 36.8 (DFlash2) |
-| Hy4.1 Flash | 427.1 | 19.0 | 37.0 (DFly) |
+| Hy4.1 Flash | 938.8 | 19.0 | 37.0 (DFly) |
 
 These are the rows of the [root README](../README.md); the
 [benchmark report](../benchmarks/README.md) has the runs behind them. In agent

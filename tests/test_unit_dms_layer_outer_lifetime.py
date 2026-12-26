@@ -28,7 +28,6 @@ import numpy as np
 import pytest
 
 from hipengine.core.memory import DeviceBuffer
-from hipengine.runtime import dms_prefill_cache
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
 from hipengine.runtime.qwen35_gguf_runner import _ExternalDMSDevicePrefillCollector
 from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
@@ -130,9 +129,7 @@ def _layer_outer_dms_session(
         _dms_source=_dms_source(tokens=tokens),
         _dms_prefill_oracle_lease=None,
         _dms_layer_outer_pack=None,
-        _dms_cache_layers={},
         _dms_backend=None,
-        _dms_cold_prefill=None,
         _resident_batch_owner=None,
         _resident_slot_views=(),
     )
@@ -186,16 +183,14 @@ def test_success_path_releases_bulk_workspace_after_retaining_last_row(monkeypat
         session._prefill_hidden_a,
     )
 
-    def capture(session_arg, collector_arg, token_ids):  # noqa: ARG001
-        events.append("cold_capture")
-        # The snapshot copies the sidecar scores, so the collector inputs must
-        # still be alive when it runs.
+    def read_scores(collector_arg):
+        events.append("read_scores")
+        # A stored prompt copies the sidecar scores, so the collector inputs
+        # must still be alive when it does.
         assert collector_arg._logits is not None
         assert collector_arg._decisions is not None
-        return "cold-sentinel"
 
-    monkeypatch.setattr(dms_prefill_cache, "capture_cold_prefill", capture)
-    session._dms_cache_capture_tokens = (1, 2)
+    session._dms_prompt = SimpleNamespace(read_scores=read_scores)
 
     result = session._prefill_layer_outer_dms(
         collector,
@@ -210,7 +205,7 @@ def test_success_path_releases_bulk_workspace_after_retaining_last_row(monkeypat
         "pass1",
         "finalize",
         "pass2",
-        "cold_capture",
+        "read_scores",
         "release_inputs",
         "retain",
         "retain_copy",
@@ -227,10 +222,9 @@ def test_success_path_releases_bulk_workspace_after_retaining_last_row(monkeypat
     for buffer in workspace:
         assert freed.count(buffer) == 1, "workspace buffer freed exactly once"
         assert buffer not in session._buffers
-    # Session ownership moved to the compact store; cold capture kept.
+    # Session ownership moved to the compact store.
     assert session._dms_backend is backend
     assert session.runner._dms_decode_owner is session
-    assert session._dms_cold_prefill == "cold-sentinel"
     assert session._dms_layer_outer_pack is None
     assert collector.release_calls == 1
     assert collector._closed is True

@@ -141,9 +141,8 @@ def run_configuration(args, base_url, *, reuse, prefixes, suffix, report):
             ("resident_ar", len(prefixes) - 1, False),
         )
         for name, index, speculative in plan:
-            # A probe must extend the seeded boundary: reusing an exact full
-            # prompt is a distinct outcome (`full_prompt_boundary_requires_suffix`),
-            # not the hit this gate is measuring.
+            # A probe must extend the seeded boundary. The last token of a prompt is
+            # always read, so an exact repeat would resume one boundary earlier.
             prompt = prefixes[index] + suffix
             expect_hit = reuse and name.startswith("resident")
             metadata = request(prompt, speculative, 24)

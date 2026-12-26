@@ -129,12 +129,10 @@ def test_rowsplit_matches_the_column_warp_owner_to_round_off(v_heads, rows):
 
 def test_branch_checkpoint_preserves_rowsplit_window_phase():
     from types import SimpleNamespace
-    from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
+    from hipengine.generation.qwen4_exp_serving_prefix import FlashNextStops
 
-    row = SimpleNamespace(prefill_tokens_seen=0, prefix_last_capture=0,
-                          prefix_targets=[(1, 769, 'divergence')])
     rows, heads, dim = 1295, 32, 128
-    split = Qwen4ExpServingPrefix._prefix_chunk_length(row, rows)
+    split = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048), rows).split(0, 769, rows)
     assert 0 < split <= 769
     rng = np.random.default_rng(412)
     inputs = [rng.normal(0, 0.1, (rows, k)).astype(np.float32)

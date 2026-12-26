@@ -36,6 +36,7 @@ def test_processed_prefill_streams_every_new_hidden_row(monkeypatch, prompt_leng
     row = SimpleNamespace(slot=None, lease=SimpleNamespace(session=session),
         prompt_ids=prompt, prefix_reused_tokens=reused, request_id=7,
         native_sampler=False, incremental_prefill=None,
+        prompt_run=SimpleNamespace(last=prompt_length//256*256, done=lambda end:snapshots.append(end)),
         mtp2_candidate_budget=3, prefill_ms=0, prefill_chunk_count=0)
     sink = object()
     calls, closes, finishes, snapshots = [], [], [], []
@@ -47,12 +48,9 @@ def test_processed_prefill_streams_every_new_hidden_row(monkeypatch, prompt_leng
     monkeypatch.setattr(runner,'_begin_mtp2_prompt_streaming',lambda rows:(sink,))
     monkeypatch.setattr(runner,'_packed_execution_owner',lambda session:SimpleNamespace(prefill_batch_native=prefill))
     monkeypatch.setattr(runner,'_finish_mtp2_prompt_streaming',lambda *args,**kw:closes.append(kw))
-    monkeypatch.setattr(runner,'_refresh_prefix_cache_at_prompt_boundary',lambda *a:None)
-    monkeypatch.setattr(runner,'_refresh_prefix_cache',lambda row:snapshots.append(session.position))
     monkeypatch.setattr(runner,'_finish_sampled_prefill',lambda *a,**kw:finishes.append(kw))
     monkeypatch.setattr(runner,'_prefix_phase_add',lambda *a:None)
     runner._route_counts=Counter()
-    runner._prefix_cache=object()
     runner._prefill_sampled_chunk(row,prompt[reused:],final_chunk=True)
     assert tuple(t for tokens,_ in calls for t in tokens)==prompt[reused:]
     offset=0
@@ -65,3 +63,5 @@ def test_processed_prefill_streams_every_new_hidden_row(monkeypatch, prompt_leng
     assert closes==[{'success':True}]
     assert finishes==[{'native_compact_prefill':True,'native_sample':None}]
     assert session.position==prompt_length
+    # One last token is not read on its own: a single step has no hidden rows for the drafter.
+    assert (prompt_length//256*256 in snapshots) is (prompt_length%256!=1)

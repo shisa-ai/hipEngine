@@ -8,6 +8,7 @@ table transfers; no GPU is touched.
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +16,9 @@ import pytest
 
 from hipengine.core.memory import DeviceBuffer, memory_stats
 from hipengine.core.virtual_memory import VirtualMemoryBuffer
+from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.kvcache.pool import KVStorageFault
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime import qwen35_gguf_kv as gguf_kv
 from hipengine.runtime import qwen35_gguf_runner as runner
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused
@@ -360,6 +363,35 @@ def test_growth_commit_failure_rolls_back_physical_and_state(
         assert _committed_snapshot(pool) == baseline_committed
         assert dict(allocator.uploaded) == baseline_uploads
     finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("held, left", [(1, 1), (6, 3), (0, 0)])
+def test_growth_takes_the_memory_that_a_drafters_stored_prompts_hold(monkeypatch, held: int, left: int) -> None:
+    """They are not in the pool's budget. One gives way at the first failure, then two, and then the pool fits."""
+
+    library = FakeSessionVmmLibrary()
+    session, _allocator = _session(monkeypatch, library=library)
+    stored, reuse = list(range(held)), PromptReuse(0)
+    reuse.give_way = lambda: bool(stored) and stored.pop() >= 0
+    session._kv_pool_pressure_owner = SimpleNamespace(with_drafter_room=partial(
+        Qwen35GGUFResidentModelRunner.with_drafter_room,
+        SimpleNamespace(generator=SimpleNamespace(_speculative_provider=reuse))))
+    pool = session.create_global_device_kv_pool(page_capacity=4, generation=1)
+    real_create = library.hipMemCreate.func
+    library.hipMemCreate.func = lambda *args: 2 if len(stored) > 3 or not held else real_create(*args)
+    try:
+        before = pool.current_pages, _committed_snapshot(pool)
+        if held:
+            pool.grow(1)
+            assert pool.current_pages == before[0] + 1
+        else:
+            with pytest.raises(Exception, match="error 2"):
+                pool.grow(1)
+            assert (pool.current_pages, _committed_snapshot(pool)) == before
+        assert len(stored) == left
+    finally:
+        library.hipMemCreate.func = real_create
         pool.close()
 
 

@@ -245,7 +245,7 @@ def _run_arm(
             # also frees its decode-tail page, which is what lets the
             # continuation's suffix land adjacent to the shared prefix.
             if mode == "radix":
-                runner._release_row_resources(source_row, retain_prefix_snapshots=True)
+                runner._release_row_resources(source_row)
                 runner._rows.pop(source_id)
             else:
                 runner.discard((source_id,))
@@ -314,7 +314,7 @@ def _run_arm(
         remaining = tuple(rid for rid in (source_id, continuation_id) if rid in runner._rows)
         if remaining:
             runner.discard(remaining)
-        runner._clear_prefix_snapshots()
+        runner._prompts.clear()
     return row
 
 

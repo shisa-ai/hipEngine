@@ -201,7 +201,7 @@ def test_grouped_and_serial_prefill_consume_every_selected_scheduler_chunk(promp
         rid: SimpleNamespace(
             request_id=rid, prompt_ids=prompt, request=SimpleNamespace(deadline_at=None),
             lease=SimpleNamespace(session=SimpleNamespace(request_id=rid)), native_greedy=True,
-            slot=None, prefill_tokens_seen=0, prefix_reused_tokens=0,
+            slot=None, prompt_run=None, prefill_tokens_seen=0, prefix_reused_tokens=0,
             mtp2_candidate_budget=0, incremental_prefill=None, prefill_ms=0.0,
             prefill_chunk_count=0,
         ) for rid, prompt in zip(ids, prompts, strict=True)
@@ -225,7 +225,6 @@ def test_grouped_and_serial_prefill_consume_every_selected_scheduler_chunk(promp
     runner._packed_execution_owner = lambda _session: SimpleNamespace(prefill_batch_native=grouped)
     runner._begin_mtp2_prompt_streaming = lambda eligible: [None] * len(eligible)
     runner._finish_mtp2_prompt_streaming = lambda *args, **kwargs: None
-    runner._prefix_cache = None
     runner._finish_native_prefill = lambda row, *args, **kwargs: setattr(row, "slot", object())
     runner._prefill_native_row = lambda row: consumed[row.request_id].extend(row.prompt_ids)
     runner._prefill_native_chunk = lambda row, chunk, **kwargs: consumed[row.request_id].extend(chunk)

@@ -725,7 +725,7 @@ def final_ownership_from_server(
             prefix.get("retained_snapshot_entries", prefix.get("snapshot_entries", 0))
         )
         snapshot_entries = int(prefix.get("snapshot_entries", 0))
-        snapshot_limit = int(prefix.get("snapshot_limit", -1))
+        snapshot_limit = prefix.get("snapshot_limit", -1)
         snapshot_bytes = int(prefix.get("snapshot_bytes", 0))
         cache_pages = int(prefix.get("retained_kv_pages", 0))
         retained_kv_bytes = int(prefix.get("retained_kv_bytes", 0))
@@ -736,7 +736,7 @@ def final_ownership_from_server(
             for value in (
                 cache_entries,
                 snapshot_entries,
-                snapshot_limit,
+                0 if snapshot_limit is None else int(snapshot_limit),
                 snapshot_bytes,
                 cache_pages,
                 retained_kv_bytes,

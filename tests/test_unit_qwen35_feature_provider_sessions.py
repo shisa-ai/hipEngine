@@ -34,8 +34,10 @@ def provider_case(request, monkeypatch):
         _get_shared_runner=lambda: runner, _resident_session_scope=scope,
         tokenizer=SimpleNamespace(eos_token_id=99, stop_token_ids=(),
                                   decode=lambda ids, **kw: "".join(map(str, ids))),
-        tokenize=lambda text: (1, 2),
+        tokenize=lambda text: (1, 2), prefix_cache_mode="off",
     )
+    if method == "dflash2":  # These sessions have no state to describe.
+        monkeypatch.setattr(module, "DFlash2Prompt", lambda *_: SimpleNamespace())
     obj = cls(target, SpeculativeProviderConfig(provider=method, draft_model="unused", candidate_budget=3))
     obj._loaded = True
     obj._config = SimpleNamespace(block_size=8) if method == "dflash2" else {"block_size": 16}

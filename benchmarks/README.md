@@ -102,10 +102,12 @@ code that changed: 1,428.8 tok/s prefill and 44.7 decode on the release workload
 
 ##  Hy4.1 Flash INT4 — Radeon 8060S
 
-[Release workload](results/2026-12-24-gfx1151-hy41-release/rates.json) · [Drafted](results/2026-12-24-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-24-gfx1151-hy41-prefill-lengths.json) · [Chat and long prompts](results/2026-12-24-gfx1151-hy41-flash.json) · [Quality checks](results/2026-12-24-gfx1151-hy41-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
+[Release workload](results/2026-12-24-gfx1151-hy41-release/rates.json) · [Drafted](results/2026-12-24-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-26-gfx1151-hy41-prefill-lengths.json) · [Chat and long prompts](results/2026-12-26-gfx1151-hy41-flash.json) · [Quality checks](results/2026-12-26-gfx1151-hy41-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
 
 FP32 cache, one request at a time, medians of 12 runs over four categories.
-Prefill ran at 469.4, 456.9 and 427.1 tok/s for 512, 1,024 and 4,096 tokens.
+Prefill ran at 705.5, 840.0, 938.8 and 888.0 tok/s for 512, 1,024, 4,096 and
+16,384 tokens on 2026-12-26 (469.4, 456.9 and 427.1 for the first three on
+2026-12-24). Decode is from 2026-12-24.
 At 512 input and 129 output tokens, decode ran at 19.0 tok/s without the
 drafter and 37.0 with it.
 
@@ -117,7 +119,7 @@ drafter and 37.0 with it.
 | Mixed Japanese/English | 19.0 | 40.4 |
 
 The release prompts repeat a short text to reach 512 tokens, which can favour
-drafting. Three prompts of about 520 tokens without repeated text averaged 30.3 tok/s.
+drafting. Three prompts of about 520 tokens without repeated text averaged 31.1 tok/s.
 
 No llama.cpp result exists for this checkpoint. Its Vulkan backend ran the older
 Q4_K_M GGUF at 330 tok/s prefill for 2,048 tokens and 19.3 tok/s decode.
@@ -791,7 +793,7 @@ benchmark report, not adjacent columns.
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
 | Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
-| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **427.1** | **19.0** | **37.0** (DFly) |
+| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **938.8** | **19.0** | **37.0** (DFly) |
 | Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
@@ -1205,8 +1207,8 @@ measures 8.3 s against 8.2 s contiguous; the packed paged route measured
 defaults to 512 but binds only where the gather route is unavailable - the
 `HIPENGINE_GGUF_GAPPED_GATHER` kill-switch, a backend without head-major KV
 (gfx1100 today), or a context beyond the validated 64K head-major allocation
-class. Qwen4's `Qwen4ExpPrefixCache` uses its own 64-entry default and host
-parking; the Qwen3.6-specific `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`
+class. Qwen4 keeps prompts that the device has no room for on the host; the
+Qwen3.6-specific `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`
 tuning candidate and its measurements remain in the
 [2026-09-20 artifacts](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-retained16.json).
 

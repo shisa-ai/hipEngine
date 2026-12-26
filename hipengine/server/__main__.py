@@ -461,7 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("HIPENGINE_PREFIX_CACHE"),
         help=(
             f"Prefix-cache mode (env HIPENGINE_PREFIX_CACHE; default: "
-            f"{PREFIX_CACHE_DEFAULT}; DMS reuses complete prompts, not partial prefixes)"
+            f"{PREFIX_CACHE_DEFAULT}): a prompt that begins like an earlier one reads only the rest"
         ),
     )
     parser.add_argument(

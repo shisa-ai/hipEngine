@@ -9,10 +9,12 @@ from __future__ import annotations
 import contextlib
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.feature_draft import FeatureDraftTextProvider
+from hipengine.generation.qwen35_gguf_dflash2_prompts import DFlash2Prompt, stored_prompts
 from hipengine.generation.qwen35_gguf_selection import (
     gguf_finish_details,
     gguf_finished,
@@ -148,6 +150,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         self._context_capacity = 0
         self.last_load_seconds: float | None = None
         self.last_decode_seconds: float | None = None
+        self._prompts = stored_prompts()
         self._init_request_owner()
 
     def _drafter_config(self):
@@ -243,22 +246,30 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
 
     def _make_native(self, session, max_seq):
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
-        from hipengine.speculative.dflash2_prefix import DFlash2PrefixCache
 
-        native = DFlash2NativeDrafter(
+        return DFlash2NativeDrafter(
             self._config, self._weights, runtime=session.runtime, max_context_len=max_seq)
-        native.prefix_cache = DFlash2PrefixCache(native)
-        return native
+
+    def with_room(self, make):
+        return self._prompts.with_room(make)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._prompts.close()
 
     def _cycle_steps(self, session, native, prompt_ids, request):
         from hipengine.speculative.dflash2_cycle import iter_dflash2_cycle
 
         control = TargetControl(request, prompt_ids, self.target.tokenizer)
+        self._prompts.context = int(native.max_context_len)
+        self._prompts.configure(SimpleNamespace(prefix_cache=self.target.prefix_cache_mode))
+        run = self._prompts.begin(DFlash2Prompt(session, native, len(prompt_ids)), prompt_ids)
         steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
-            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control,
-            prefix=getattr(native, "prefix_cache", None))
-        with contextlib.closing(steps):
+            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run)
+        with contextlib.closing(run), contextlib.closing(steps):
             for update in steps:
                 yield None if update is None else control.annotate(update)
 
