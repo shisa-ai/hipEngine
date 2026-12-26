@@ -1,0 +1,224 @@
+{
+ "date": "2026-12-26",
+ "host": "Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 125 GiB usable memory, ROCm 10.2.0",
+ "models": {
+  "nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview (W8 + MXFP4)",
+  "flash": "TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF (ternary)",
+  "hy41": "tencent/Hy4.1-flash-INT4",
+  "glimmer": "unsloth/Muse-Glimmer-1.5-30B-GGUF UD-Q4_K_XL",
+  "qwen4": "unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL"
+ },
+ "evalplus": {
+  "engine_commit": "9306d2344",
+  "sampling": "temperature 0, one answer per task, 16,384 output tokens at most",
+  "seconds_per_task": "mean request time divided by the requests in flight",
+  "drafter": "Glimmer with DFlash2; the others on server defaults",
+  "results": [
+   {
+    "model": "flash",
+    "set": "humaneval",
+    "reasoning": "high",
+    "tasks": 164,
+    "passed": 154,
+    "passed_base_tests": 161,
+    "output_tokens_per_task": 1213,
+    "requests_at_once": 8,
+    "seconds_per_task": 26.9,
+    "cut_off_at_limit": 0
+   },
+   {
+    "model": "flash",
+    "set": "humaneval",
+    "reasoning": "low",
+    "tasks": 164,
+    "passed": 156,
+    "passed_base_tests": 162,
+    "output_tokens_per_task": 670,
+    "requests_at_once": 8,
+    "seconds_per_task": 14.4,
+    "cut_off_at_limit": 1
+   },
+   {
+    "model": "flash",
+    "set": "mbpp",
+    "reasoning": "low",
+    "tasks": 378,
+    "passed": 305,
+    "passed_base_tests": 365,
+    "output_tokens_per_task": 463,
+    "requests_at_once": 8,
+    "seconds_per_task": 9.7,
+    "cut_off_at_limit": 2
+   },
+   {
+    "model": "glimmer",
+    "set": "humaneval",
+    "reasoning": "high",
+    "tasks": 164,
+    "passed": 154,
+    "passed_base_tests": 159,
+    "output_tokens_per_task": 2007,
+    "requests_at_once": 1,
+    "seconds_per_task": 51.5,
+    "cut_off_at_limit": 3
+   },
+   {
+    "model": "glimmer",
+    "set": "humaneval",
+    "reasoning": "low",
+    "tasks": 164,
+    "passed": 154,
+    "passed_base_tests": 161,
+    "output_tokens_per_task": 444,
+    "requests_at_once": 1,
+    "seconds_per_task": 11.0,
+    "cut_off_at_limit": 0
+   },
+   {
+    "model": "glimmer",
+    "set": "mbpp",
+    "reasoning": "low",
+    "tasks": 378,
+    "passed": 297,
+    "passed_base_tests": 353,
+    "output_tokens_per_task": 454,
+    "requests_at_once": 1,
+    "seconds_per_task": 11.9,
+    "cut_off_at_limit": 2
+   },
+   {
+    "model": "hy41",
+    "set": "humaneval",
+    "reasoning": "high",
+    "tasks": 164,
+    "passed": 156,
+    "passed_base_tests": 161,
+    "output_tokens_per_task": 3068,
+    "requests_at_once": 2,
+    "seconds_per_task": 81.7,
+    "cut_off_at_limit": 1
+   },
+   {
+    "model": "hy41",
+    "set": "humaneval",
+    "reasoning": "none",
+    "tasks": 164,
+    "passed": 148,
+    "passed_base_tests": 154,
+    "output_tokens_per_task": 324,
+    "requests_at_once": 2,
+    "seconds_per_task": 7.9,
+    "cut_off_at_limit": 0
+   },
+   {
+    "model": "hy41",
+    "set": "mbpp",
+    "reasoning": "none",
+    "tasks": 378,
+    "passed": 294,
+    "passed_base_tests": 352,
+    "output_tokens_per_task": 531,
+    "requests_at_once": 2,
+    "seconds_per_task": 14.1,
+    "cut_off_at_limit": 2
+   },
+   {
+    "model": "nano",
+    "set": "humaneval",
+    "reasoning": "high",
+    "tasks": 164,
+    "passed": 155,
+    "passed_base_tests": 161,
+    "output_tokens_per_task": 1407,
+    "requests_at_once": 8,
+    "seconds_per_task": 13.6,
+    "cut_off_at_limit": 2
+   },
+   {
+    "model": "nano",
+    "set": "humaneval",
+    "reasoning": "low",
+    "tasks": 164,
+    "passed": 153,
+    "passed_base_tests": 159,
+    "output_tokens_per_task": 502,
+    "requests_at_once": 8,
+    "seconds_per_task": 4.8,
+    "cut_off_at_limit": 0
+   },
+   {
+    "model": "nano",
+    "set": "mbpp",
+    "reasoning": "low",
+    "tasks": 378,
+    "passed": 289,
+    "passed_base_tests": 362,
+    "output_tokens_per_task": 570,
+    "requests_at_once": 8,
+    "seconds_per_task": 5.4,
+    "cut_off_at_limit": 2
+   }
+  ]
+ },
+ "agent_tasks": {
+  "engine_commits": [
+   "ede4c87d6",
+   "e0922eae2"
+  ],
+  "note": "private set of short agent tasks with time limits, graded by a reviewer model; one run per task, one task each redone for Nano and Flash after a server fix; Flash without the two image tasks; 65,536-token prompts, one request at a time",
+  "results": [
+   {
+    "model": "glimmer",
+    "reasoning": "low",
+    "tasks": 8,
+    "accepted": 6,
+    "turns_per_task": 11,
+    "minutes_per_task": 7.3,
+    "tokens_read_per_task": 268000,
+    "cached_share": 0.86,
+    "tokens_written_per_task": 3500,
+    "median_turn_seconds": 26,
+    "memory_left_gib": 104
+   },
+   {
+    "model": "nano",
+    "reasoning": "low",
+    "tasks": 8,
+    "accepted": 5,
+    "turns_per_task": 19,
+    "minutes_per_task": 6.7,
+    "tokens_read_per_task": 600000,
+    "cached_share": 0.84,
+    "tokens_written_per_task": 8300,
+    "median_turn_seconds": 12,
+    "memory_left_gib": 50
+   },
+   {
+    "model": "hy41",
+    "reasoning": "high",
+    "tasks": 8,
+    "accepted": 4,
+    "turns_per_task": 13,
+    "minutes_per_task": 10.2,
+    "tokens_read_per_task": 346000,
+    "cached_share": 0.86,
+    "tokens_written_per_task": 4200,
+    "median_turn_seconds": 28,
+    "memory_left_gib": 32
+   },
+   {
+    "model": "flash",
+    "reasoning": "low",
+    "tasks": 6,
+    "accepted": 4,
+    "turns_per_task": 17,
+    "minutes_per_task": 9.3,
+    "tokens_read_per_task": 500000,
+    "cached_share": 0.88,
+    "tokens_written_per_task": 5400,
+    "median_turn_seconds": 20,
+    "memory_left_gib": 16
+   }
+  ]
+ }
+}

@@ -68,6 +68,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | [`RDNA3-TUNING-GUIDE.md`](RDNA3-TUNING-GUIDE.md) | current | Externally-referenced RDNA3 tuning guide; the current respin of the kernel-level findings also recorded in LESSONS-LEARNED.md. |
 | [`REFACTOR.md`](REFACTOR.md) | current | Cleanup ledger for dead flags, duplicate dispatch paths, and fallback code to remove after optimal paths are proven. |
 | [`ROOFLINE.md`](ROOFLINE.md) | current | RDNA3 / W7900 performance model: hardware limits, regimes, decision tree, and the what-not-to-chase catalog. |
+| [`STRIX-HALO-MODEL-COMPARISON.md`](STRIX-HALO-MODEL-COMPARISON.md) | current | Which local model is the strongest for coding and agent work on one Strix Halo machine: speed, eval scores, cost per task, and the tests still to run. |
 | [`TESTING.md`](TESTING.md) | **normative** | RED/GREEN workflow, oracles, fixture policy, GPU-test guards, test naming and discovery, and validation tiers. |
 | [`TOKEN-LOGPROBS.md`](TOKEN-LOGPROBS.md) | current | How Flash-Next token logprobs record tokenizer bytes and align them with text. |
 <!-- END GENERATED: top -->
