@@ -109,7 +109,7 @@ Read from the code on 26 December 2026.
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation, 15 minutes |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
-`BackendRadixCache` in `kvcache/backend_prefix.py` already has scopes, leases, limits per tenant and a ledger. Only `DenseKVCacheBackend` uses it, and no generator uses that. P3 either builds on it or removes it. A third coordinator beside these two would be a mistake.
+`BackendRadixCache` in `kvcache/backend_prefix.py` has scopes, leases, limits per tenant and a ledger. Only `DenseKVAdmissionManager` uses it, and no generator uses that. [P3](#one-coordinator) takes over its rules and removes it.
 
 ### Differences with a reason in the architecture
 
@@ -136,6 +136,51 @@ Read from the code on 26 December 2026.
 | Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
 | A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors Qwen 4 starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
+
+## One coordinator
+
+Decided on 26 December 2026, before any code of P3. There is one coordinator, in `hipengine/kvcache/`, and it owns every decision. What exists now becomes a part of it or goes:
+
+| Today | Becomes |
+| --- | --- |
+| `PrefixStore` | The coordinator's index of entries. An entry's state stays opaque, so pages, copied blocks and recurrent copies all fit |
+| `RadixCache` | The page index inside the shared-page strategy. It owns references to pages and decides nothing |
+| `BackendRadixCache` | Removed, once Qwen's paged path has moved. Until then it gets no new user. Its entries can only be pages of one global pool, so it cannot hold the other kinds of state |
+| Lookup, budget, checkpoints, eviction and reports in the generators | The coordinator |
+
+Three rules of `BackendRadixCache` carry over:
+
+- **Scope.** `PrefixCompatibilityKey` becomes the scope of every entry: model and weights, KV representation and how it is executed, position encoding, adapter, drafter, and a namespace. Tokens and the content of images name the entry within its scope. These are properties of the state. They are never a list of models that may use the cache.
+- **Lease.** A match borrows its entries until the last read from them ends. Eviction, clearing and shutdown leave borrowed entries alone, and the end of the lease releases what was cleared meanwhile.
+- **Generation.** An entry from before the pool or the session was rebuilt never matches.
+
+Its page limits per tenant do not carry over: nothing in the server names a tenant. The namespace is where one would go.
+
+Every request goes through the same steps:
+
+1. Resolve the configuration and the scope.
+2. Find the longest stored beginning that the family can use, and borrow it.
+3. Restore it, or start cold.
+4. Read the rest of the prompt.
+5. Save checkpoints.
+6. End the lease.
+7. Keep, evict or release.
+
+A family supplies only what its architecture decides: how large a piece of state is, how to copy it out and back or how to share it, and at which positions that is possible.
+
+The coordinator enforces these results, and its tests are the acceptance criteria of P3:
+
+| Event | Result |
+| --- | --- |
+| Nothing matches | Cold |
+| Not enough memory for something optional | No checkpoint |
+| The state cannot be represented | No checkpoint, or another form that is allowed |
+| A restore fails and the reset is proven | Cold |
+| A restore fails and the state is unknown | The request is contained, or the engine stops |
+| A device fault | Raised |
+| A release fails | The memory stays counted and has an owner |
+
+The order is Hy4 and Muse Glimmer, NemoChonk, Qwen GGUF, Qwen 4 and DMS, then the drafters. The first stage already includes the test of P6 in a small form: a synthetic paged-attention model on an existing backend reuses its prompt without any cache method. If that needs a hook, the contract is wrong, and it is cheaper to learn that before five families use it.
 
 ### What a failure may cost
 
