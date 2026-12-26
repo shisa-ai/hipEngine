@@ -49,10 +49,12 @@ Qwen GGUF kept one finished prompt per request slot. Eight agents that took turn
 | The limit is a quarter of the memory that is free once the weights are loaded, from 1 to 32 GiB. An operator can still set a count or a size | `stored_prefix_budget` |
 | An earlier turn goes before any conversation's latest turn. A beginning that several conversations share counts as a latest turn | `eviction_order` |
 | A pool short of pages grows and keeps stored prompts, while they are within the limit and half of the pool's budget stays for requests. Otherwise one prompt goes, and the pool looks again | `GlobalDeviceKVPool` |
-| All state on the device counts in the pool's budget, less what context sizing set aside. Pages and scratch memory of requests go before it | `_settle_stored_state` |
+| All state on the device counts in the pool's budget, less what context sizing set aside. Sizing records that amount, and nothing that is stored later changes it. Pages and scratch memory of requests go before stored state | `_settle_stored_state` |
 | A long prompt no longer needs its pages in one run | Admission |
 
 The review of this change found that an evicted state stopped counting while its memory waited for the next capture. Now idle memory beyond what sizing set aside goes back to the device first, and memory in quarantine counts until it is free. A scratch allocation that competes for it is the regression test.
+
+A second review found that the amount set aside was worked out from the largest state seen so far. A drafter's checkpoint on the device or the padding of an arena raised it, and memory that sizing had never left out was not charged. It is now the number that sizing used. The live test does not trust that record: it sizes the context once more without the cache and compares.
 
 Four quantities stay apart, in the rules and in the server's report. A strategy may add them up where its hardware allows it, but the shared policy must not:
 

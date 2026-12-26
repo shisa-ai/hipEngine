@@ -1661,6 +1661,7 @@ def test_stored_state_counts_in_the_pool_and_gives_way_to_requests() -> None:
     runner = _pressure_guard_runner(pool)
     pool._on_pressure, pool._keep_cached = runner.evict_prefix_cache_for_pressure, runner.keep_stored_prefixes
     runner._prefix_retained_state_bytes_limit = 1 << 20
+    runner._prefix_state_reserved_bytes = (12 * 4096, 6 * 4096)
     prompts = [tuple(range(1000 * i, 1000 * i + 512)) for i in range(3)]
     for i, tokens in enumerate(prompts):
         allocation = pool.allocate(i, 2)
@@ -1712,6 +1713,7 @@ def test_scratch_memory_waits_until_the_device_has_the_state_back(first, kept) -
     runner = _pressure_guard_runner(pool)
     pool._on_pressure = runner.evict_prefix_cache_for_pressure
     runner._prefix_retained_state_bytes_limit = 1 << 20
+    runner._prefix_state_reserved_bytes = (2 * unit, unit)
     runtime = _CountingRuntime()
     arenas = _GGUFPrefixSnapshotArenaPool(runtime)
 
@@ -1750,6 +1752,62 @@ def test_scratch_memory_waits_until_the_device_has_the_state_back(first, kept) -
     runner._clear_prefix_snapshots()
     arenas.trim_idle(0)
     assert sum(runtime.live.values()) == (unit if first == "quarantine" else 0)
+    pool.close()
+
+
+@pytest.mark.parametrize("case, charged", [
+    ("drafter", 9), ("padding", 2), ("shared", 2), ("captures", 1), ("idle", 0), ("quarantine", 1),
+])
+def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) -> None:
+    """Sizing set aside one page for a retained prompt and two for captures. All else has to be charged."""
+
+    from hipengine.runtime.qwen35_gguf_prefix_state import _GGUFPrefixSnapshotArenaPool
+
+    page = 4096
+    pool, _grown = _guard_pressure_pool()
+    runner = _pressure_guard_runner(pool)
+    runner._prefix_state_reserved_bytes = (2 * page, page)
+    runtime = _CountingRuntime()
+    arenas = _GGUFPrefixSnapshotArenaPool(runtime)
+    snapshot = lambda *owners: SimpleNamespace(
+        arena_pool=arenas, close=lambda: None, device_allocations=tuple((ptr, runtime.live[ptr]) for ptr in owners))
+
+    def store(key, *owners, retained=True):
+        runner._prefix_state_snapshots[key] = SimpleNamespace(
+            snapshot=snapshot(*owners), retained=retained, prompt_boundary=retained, block_ids=(), tokens=key)
+
+    def settle():
+        assert runner._settle_stored_state([k for k, e in runner._prefix_state_snapshots.items() if e.retained])
+        assert sum(runtime.live.values()) <= sum(runner._prefix_state_reserved_bytes) + pool.private_workspace_bytes
+        return pool.private_workspace_bytes // page
+
+    if case == "drafter":  # Its checkpoint is on the device and much larger than the model's.
+        provider = snapshot(runtime.malloc(9 * page))
+        runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
+            device_owner_charges_for=lambda key: tuple(
+                (("device", ptr), size) for ptr, size in provider.device_allocations),
+            token_keys=lambda: ((1,),)))
+        store((1,), runtime.malloc(page))
+    elif case == "padding":
+        store((1,), runtime.malloc(3 * page))
+    elif case == "shared":
+        owner = runtime.malloc(3 * page)
+        store((1,), owner)
+        store((2,), owner)
+        store((3,), owner, retained=False)
+    elif case == "captures":
+        store((1,), runtime.malloc(3 * page), retained=False)
+    else:
+        store((1,), runtime.malloc(page))
+        held = [arenas.acquire(page) for _ in range(3)]
+        for arena in held:
+            getattr(arenas, "release" if case == "idle" else "quarantine")(arena)
+    assert settle() == charged
+    if case == "padding":
+        # A large checkpoint leaves nothing behind once a small one has taken its place.
+        runtime.free(runner._prefix_state_snapshots.pop((1,)).snapshot.device_allocations[0][0])
+        store((2,), runtime.malloc(2 * page))
+        assert settle() == 1
     pool.close()
 
 

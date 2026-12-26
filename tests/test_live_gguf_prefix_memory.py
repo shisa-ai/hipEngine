@@ -66,16 +66,30 @@ def _owned(loop):
     return owned
 
 
+def _set_aside(loop):
+    """What sizing leaves out of the pool because prompts are cached: the same sizing without the cache."""
+
+    generator, runner = loop.generator, loop._shared_runner
+    positions = loop._resident_sessions()[0].scratch.max_positions
+    size = lambda: generator.kv_pool_execution_reserve_bytes(
+        runner, max_positions=int(positions), serving_capacity=loop.capacity)
+    recorded, reserve, mode = loop._prefix_state_reserved_bytes, size(), generator._sizing_prefix_cache_mode
+    generator._sizing_prefix_cache_mode = lambda: "off"
+    try:
+        without = size()
+    finally:
+        generator._sizing_prefix_cache_mode = mode
+    assert sum(recorded) == reserve - without > 0
+    return reserve - without
+
+
 def _check_account(loop):
     """What is allocated is either set aside by sizing or charged to the pool."""
-
-    from hipengine.generation import qwen35_gguf
 
     owned = _owned(loop)
     live = _live()
     assert owned and all(live.get(ptr) == size for ptr, size in owned.items())
-    unit, slots = loop._prefix_state_unit_bytes, loop.capacity
-    set_aside = (slots + 1) * unit + qwen35_gguf._gguf_prefix_reserved_state_bytes(slots, unit)
+    set_aside = _set_aside(loop)
     pool = loop._kv_pool
     charged = sum(item.bytes for item in pool.resident_consumers if item.name == "stored_prompts")
     assert sum(owned.values()) <= set_aside + charged
