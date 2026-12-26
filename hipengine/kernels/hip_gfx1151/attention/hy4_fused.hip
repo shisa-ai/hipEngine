@@ -243,6 +243,137 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void f
     }
 }
 
+// `fused` for a window that fits in one round: nine waves with four tiles of 16 keys each, for 32 queries of one head.
+// A query that a wave takes from local memory serves four products instead of one; those loads and the barriers of
+// three rounds took as long as the products. Local memory is what limits the workgroups at a time: at 40 KiB there are
+// three on a processor, and with 44 KiB, room for only two, this takes 30% longer.
+constexpr int kNear = 32, kFew = 4, kCrew = 9, kReach = kCrew * kFew * 16;
+
+__global__ __launch_bounds__(kCrew * 32) void fused_window(
+    const h16* __restrict__ query, const h16* __restrict__ rows, const h16* __restrict__ cols,
+    const float* __restrict__ sinks, _Float16* __restrict__ out, int tokens, int pitch, int pos0, int base, int window,
+    float scale) {
+  __shared__ _Float16 probs[kNear][kReach + 8];
+  __shared__ float peaks[kCrew][2][16], sums[kCrew][2][16], level[2][16], inverse[2][16];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
+  const int head = blockIdx.y, q0 = blockIdx.x * kNear, first = pos0 + q0, last = pos0 + min(q0 + kNear, tokens) - 1;
+  const int start = (max(base, first - window + 1) - base) / 16, end = (last - base) / 16, kt = start + wave * kFew;
+  const bool busy = kt <= end;
+  const int ahead = wave & 3, part = wave >> 2;
+  auto shared = reinterpret_cast<h8 (*)[kAhead][kNear][2]>(&probs[0][0]);
+  const h16* q = query + ((int64_t)head * kSteps + ahead) * pitch + q0 + lane;
+  const auto fetch = [&](int step) { return reinterpret_cast<const h8*>(q + (int64_t)step * pitch)[part]; };
+  const bool carries = part < 2;
+  if (carries) shared[0][ahead][lane][part] = fetch(0);
+  const h16* k = rows + (int64_t)kt * kSteps * 16 + col;
+  int far[kFew];
+#pragma unroll
+  for (int n = 0; n < kFew; ++n) far[n] = min(n, end - kt) * kSteps * 16;
+  h16 b[kFew];
+  if (busy)
+#pragma unroll
+    for (int n = 0; n < kFew; ++n) b[n] = k[far[n]];
+  f8 s[2][kFew] = {};
+  sync();
+  for (int step = 0; step < kSteps; step += kAhead) {
+    const int slot = step / kAhead & 1;
+    h8 coming;
+    if (carries && step + kAhead < kSteps) coming = fetch(step + kAhead);
+    if (busy) {
+#pragma unroll
+      for (int u = 0; u < kAhead; ++u) {
+        h16 a[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) a[i] = *reinterpret_cast<const h16*>(&shared[slot][u][i * 16 + col]);
+#pragma unroll
+        for (int n = 0; n < kFew; ++n) {
+#pragma unroll
+          for (int i = 0; i < 2; ++i) s[i][n] = dot(a[i], b[n], s[i][n]);
+          if (step + u + 1 < kSteps) b[n] = k[(step + u + 1) * 16 + far[n]];  // Into the registers just used.
+        }
+      }
+    }
+    if (carries && step + kAhead < kSteps) shared[slot ^ 1][ahead][lane][part] = coming;
+    sync();
+  }
+  float peak[16];
+#pragma unroll
+  for (int x = 0; x < 16; ++x) peak[x] = -INFINITY;
+  if (busy) {
+#pragma unroll
+    for (int n = 0; n < kFew; ++n) {
+      const int after = kt + n <= end ? base + (kt + n) * 16 + col - first - half : INT_MAX / 2, until = after + window;
+#pragma unroll
+      for (int x = 0; x < 16; ++x) {
+        const float v = after <= 2 * x && until > 2 * x ? s[x >> 3][n][x & 7] * scale : -INFINITY;
+        s[x >> 3][n][x & 7] = v;
+        peak[x] = fmaxf(peak[x], v);
+      }
+    }
+    spread(peak, col, [](float a, float b) { return fmaxf(a, b); });
+  }
+  peaks[wave][half][col] = peak[0];
+  sync();
+  // The query that this thread owns is its lane.
+  const float sink = sinks[head];
+  float top = sink;
+#pragma unroll
+  for (int w = 0; w < kCrew; ++w) top = fmaxf(top, peaks[w][lane & 1][lane >> 1]);
+  if (!wave) level[lane & 1][lane >> 1] = top;
+  sync();
+  float sum[16] = {};
+  if (busy) {
+    _Float16* line = &probs[half][wave * kFew * 16 + col];
+    const f8 mark[2] = {*reinterpret_cast<const f8*>(&level[half][0]), *reinterpret_cast<const f8*>(&level[half][8])};
+#pragma unroll
+    for (int n = 0; n < kFew; ++n)
+#pragma unroll
+      for (int x = 0; x < 16; ++x) {
+        const float p = expf(s[x >> 3][n][x & 7] - mark[x >> 3][x & 7]);
+        line[2 * x * (kReach + 8) + n * 16] = (_Float16)p;
+        sum[x] += p;
+      }
+    spread(sum, col, [](float a, float b) { return a + b; });
+  }
+  sums[wave][half][col] = sum[0];
+  sync();
+  if (!wave) {
+    float total = expf(sink - top);
+#pragma unroll
+    for (int w = 0; w < kCrew; ++w) total += sums[w][lane & 1][lane >> 1];
+    inverse[lane & 1][lane >> 1] = 1.f / total;
+  }
+  f8 acc[2][4] = {};
+  const h16* v = cols + (int64_t)start * kRank + wave * 64 + col;
+  if (wave < kRank / 64) {
+    h16 value[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) value[c] = v[c * 16];
+    for (int w = 0; w <= end - start; ++w) {
+      h16 p[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) p[i] = *reinterpret_cast<const h16*>(&probs[i * 16 + col][w * 16]);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) acc[i][c] = dot(p[i], value[c], acc[i][c]);
+        if (w < end - start) value[c] = v[(w + 1) * kRank + c * 16];
+      }
+    }
+  }
+  sync();
+  if (wave >= kRank / 64) return;
+#pragma unroll
+  for (int x = 0; x < 16; ++x) {
+    const int row = 2 * x + half;
+    if (q0 + row >= tokens) continue;
+    const float inv = inverse[half][x];
+    _Float16* target = out + ((int64_t)(head * (kRank / 16) + wave * 4) * pitch + q0 + row) * 16 + col;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) target[(int64_t)c * pitch * 16] = (_Float16)(acc[x >> 3][c][x & 7] * inv);
+  }
+}
+
 // ------------------------------------------------ a history of its own per query
 
 constexpr int kHeads = 32, kGroup = 4, kSelected = 2048;
@@ -593,7 +724,10 @@ extern "C" int hipengine_hy4_fused_attention(const void* query, const float* key
   const h16* q = packed ? static_cast<const h16*>(query) : scratch;
   const dim3 grid(query_tiles, heads);
   if (!packed) pitch = query_tiles * kQueries;
-  if (packed)
+  if (packed && window > 0 && window + kNear + 14 <= kReach)  // Whatever the positions are.
+    fused_window<<<dim3((tokens + kNear - 1) / kNear, heads), kCrew * 32, 0, stream>>>(
+        q, rows, cols, sinks, static_cast<_Float16*>(out), tokens, pitch, pos0, base, window, scale);
+  else if (packed)
     fused<true><<<grid, 512, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch / kQueries, heads, pos0, base, window, scale);
   else
     fused<false><<<grid, 512, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch / kQueries, heads, pos0, base, window, scale);

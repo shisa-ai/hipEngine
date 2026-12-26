@@ -61,7 +61,8 @@ def attention(query, keys, sinks, pos0, window, scale):
     (0, 60, 512, 100), (40, 60, 512, 100),
     (0, 1, 0, 0), (4096, 1, 512, 1023), (4096, 9, 512, 1023), (1536, 9, 0, 0)])
 @pytest.mark.parametrize("sharp", [1., 12.])
-def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
+@pytest.mark.parametrize("packed", [False, True])
+def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp, packed):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention, fused_scratch_bytes
 
     rng, heads, end = np.random.default_rng(pos0 + tokens), 4, pos0 + tokens
@@ -72,10 +73,16 @@ def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
     first = max(0, pos0 - window + 1) if window else 0
     held[np.arange(first, end) % len(held)] = keys[first:]
     with closing(Device()) as d:
-        out = d.alloc(tokens * heads * 512 * 4)
+        pitch, source = (tokens + 63) // 64 * 64, query
+        if packed:  # [head][16 values][row]; rows that pad the last tile must not matter.
+            source = np.full((heads, 36, pitch, 16), np.nan, np.float16)
+            source[:, :, :tokens] = query.reshape(tokens, heads, 36, 16).transpose(1, 2, 0, 3)
+        out = d.alloc(pitch * heads * 512 * 4)
         scratch = d.alloc(fused_scratch_bytes(tokens, heads, (window or end) + tokens))
-        fused_attention(d.put(query), d.put(held), d.put(sinks), out, scratch, tokens, heads, pos0, window, ring, scale)
-        got = d.get(out, (tokens, heads, 512))
+        fused_attention(d.put(source), d.put(held), d.put(sinks), out, scratch, tokens, heads, pos0, window, ring, scale,
+                        packed=packed)
+        got = d.get(out, (tokens, heads, 512)) if not packed else unpack(
+            d.get(out, (heads * 32 * pitch * 8,)).view(np.float16), heads, tokens).astype(np.float64)
     want = attention(query, keys, sinks, pos0, window, scale)
     # What FP16 inputs alone cost in float64. Weights below 6e-8 vanish, so a row that is all sink counts absolutely.
     half = attention(query.astype(np.float16), keys.astype(np.float16), sinks, pos0, window, scale)
