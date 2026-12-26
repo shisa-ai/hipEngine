@@ -11,7 +11,7 @@ import time
 import traceback
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 
 from hipengine.generation.concurrency2 import (
     BlockingOutputCollector,
@@ -123,6 +123,17 @@ class _ChildCancellationToken(GenerationCancellationToken):
         unregister = getattr(self._parent, "clear_cancel_dispatch", None)
         if callable(unregister):
             unregister(dispatch)
+
+
+class DriverActivity(NamedTuple):
+    """What the thread that owns the engine is doing."""
+
+    thread: int | None
+    alive: bool
+    busy_s: float  # How long the current step or command has run, 0 between them.
+    steps: int  # Finished so far.
+    requests: int
+    queued: int
 
 
 @dataclass(slots=True)
@@ -364,6 +375,7 @@ class EngineService:
         self._active_command_started_at: float | None = None
         self._active_command_response: _CommandResponse | None = None
         self._tick_started_at: float | None = None
+        self._steps = 0
         self._states_by_service_id: dict[int, _ChildState] = {}
         self._states_by_backend_id: dict[int, _ChildState] = {}
         self._next_service_request_id = 0
@@ -1124,6 +1136,7 @@ class EngineService:
                     events = tuple(self._driver.poll(max_ticks=1))
                 finally:
                     self._tick_started_at = None
+                    self._steps += 1
                 self._route_events(events)
                 self._finish_ready_children()
                 if not events and self._states_by_service_id and self._idle_wait_seconds:
@@ -1305,6 +1318,19 @@ class EngineService:
             self._active_command_method = None
             self._active_command_started_at = None
             self._active_command_response = None
+
+    def driver_activity(self) -> DriverActivity:
+        """Read without the driver, which may be what is stuck."""
+
+        started = [at for at in (self._active_command_started_at, self._tick_started_at) if at is not None]
+        return DriverActivity(
+            thread=self._driver_thread_id,
+            alive=self._thread.is_alive(),
+            busy_s=time.monotonic() - min(started) if started else 0.0,
+            steps=self._steps,
+            requests=len(self._states_by_service_id),
+            queued=self._commands.qsize() + len(self._held),
+        )
 
     def _activity_snapshot(self) -> str:
         """Describe what the driver thread is doing, for wait diagnostics."""

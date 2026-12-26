@@ -30,6 +30,7 @@ from hipengine.server.request_control import (
     _request_outcome,
 )
 from hipengine.server.request_log import _log_stream_failure
+from hipengine.server.request_watch import RequestWatch
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 
 
@@ -39,6 +40,7 @@ class FailureReporter:
     def __init__(self, config: ServerConfig, state: Any) -> None:
         self.config = config
         self.state = state
+        state.hipengine_request_watch = RequestWatch(lambda: getattr(state, "hipengine_llm", None))
 
     def outcome(self, raw_request: Request) -> _RequestOutcome:
         return _request_outcome(raw_request, self.state.hipengine_server_metrics)
@@ -50,6 +52,7 @@ class FailureReporter:
 
         return _RequestLifecycle(
             _request_control(self.config, request, raw_request), self.outcome(raw_request),
+            self.state.hipengine_request_watch,
         )
 
     def route_rejection_extra(

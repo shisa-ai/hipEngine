@@ -2582,6 +2582,23 @@ A blocking request has no first-token timestamp, so it reports `decode_ms` and
 field sets never appear on the same line, so a rate is always labelled with the
 basis it was measured on.
 
+### A request that gets stuck
+
+If nothing finishes for 30 seconds while a generation request runs, the server
+logs `REQUEST_STUCK` with the place where it stopped and the stacks of the
+threads that run hipEngine. It needs no setting. The line names one of these:
+
+| It says | What has stopped |
+| --- | --- |
+| `The GPU` | A thread waits for the GPU. The line says how long, in which function, and whether the compute queues were remapped. |
+| `The engine` | The engine's thread has ended, or runs one step without waiting for the GPU. |
+| `The engine's schedule` | The engine's thread runs, but gets nothing done for its requests. |
+| `The request itself` | The engine has no work for the request: it was not submitted, its result was not picked up, or its client does not read. |
+
+It is repeated after 1, 2, 4, ... minutes, and `REQUEST_STUCK is over` follows if
+something finishes again. A slow request is not reported: each finished wait for
+the GPU counts as progress.
+
 ### Engine command budget
 
 The resident engine runs on a single driver thread, so a command the server issues

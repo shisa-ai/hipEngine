@@ -433,6 +433,9 @@ stopping a stalled server.
 - Two fresh servers stalled on their first request soon after another stall in
   the earlier work. The GPU may stay degraded. Reset or reboot between rounds
   before trusting a comparison.
+- Read the server's own log first. `REQUEST_STUCK` says whether the GPU, the
+  engine's thread or the handling of the request has stopped, and shows the
+  stacks ([API](../API.md#a-request-that-gets-stuck)).
 - Capture the first stall promptly. The stall in this capture later drained on
   its own (or after some unknown event); do not wait hours before sampling.
 - Do not kill the process until after the first two HQD snapshots and the

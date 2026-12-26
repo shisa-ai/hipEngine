@@ -162,6 +162,7 @@ def test_a_failure_gets_the_same_answer_on_every_endpoint(name: str, endpoint: s
         assert ("Retry-After" in headers) == (retryable and status in (429, 503))
     counts = app.state.hipengine_server_metrics
     assert counts.request_total == counts.request_failed_total == 1
+    assert not app.state.hipengine_request_watch._running
     assert counts.request_cancelled_total == int(outcome == "cancelled")
     assert counts.request_rejected_total == int(outcome == "rejected")
     if status == 429:
