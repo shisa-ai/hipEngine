@@ -1206,9 +1206,6 @@ class Hy4DeviceSession:
                 packed, scale, panels = shared_input
                 dense_packed(packed, scale, self._c(i, "ffn_gate_inp.weight"), buf["router"], count, c.experts, hidden,
                              packed=False, weights=FLOATS, runtime=runtime)
-                for ptr, name, width in zip(panels, ("z", "mlp_g", "mlp_u"),
-                                            (w._device[p + "ffn_routed_down.weight"][1][0], *(2 * [c.expert_ff * c.shared])), strict=True):
-                    dense_packed(packed, scale, ptr, buf[name], count, width, hidden, packed=False, runtime=runtime)
             else:
                 for first, rows in self._pieces(count):
                     if rows <= 32:
@@ -1221,8 +1218,11 @@ class Hy4DeviceSession:
             hy4_router_topk(buf["router"], self._c(i, "exp_probs_b.bias"), buf["ids"], buf["route_w"], count,
                             c.experts, c.top_k, c.expert_scale, runtime=runtime)
             if shared_input:
-                # The device computes the shared expert while the host plans the routed ones.
+                # The device computes all that does not need the routes while the host plans the routed experts.
                 uploaded = None if direct else self._queue_routes(count * c.top_k)
+                for ptr, name, width in zip(panels, ("z", "mlp_g", "mlp_u"),
+                                            (w._device[p + "ffn_routed_down.weight"][1][0], *(2 * [c.expert_ff * c.shared])), strict=True):
+                    dense_packed(packed, scale, ptr, buf[name], count, width, hidden, packed=False, runtime=runtime)
                 self._shared_expert(p, count)
             else:
                 self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
