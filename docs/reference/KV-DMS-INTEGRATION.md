@@ -22,7 +22,7 @@ production integration from shared interfaces that are not universal entry point
 | `hipengine/kvcache/dms_device.py` | Device compact payload/position storage and staging | Compact backend/session execution |
 | `hipengine/kvcache/dms_sidecar.py` | Sidecar loading, projection and retention decisions | External-DMS session collector and decode decision path |
 | `hipengine/kvcache/dms.py:DMSAdmissionManager`, `DMSCompactResidentRunnerAdapter` | Generic runner integration through `KVBatchView` | Tested library adapter; not the Qwen public adapter's entry point |
-| `hipengine/runtime/dms_prefix.py`, `hipengine/runtime/dms_prefill_cache.py` | Owned compact prompt snapshots and partial-prefill reuse | Metadata-path Qwen DMS serving; not dense radix-page sharing |
+| `hipengine/generation/qwen35_gguf_dms_prompts.py` | Compact prompt state as parts of the shared `PromptReuse` | Metadata-path Qwen DMS serving. Its rows are copies on the host, not pages of the dense pool |
 | `hipengine/generation/qwen35_gguf.py` | Shared registration, admission, prefill/decode dispatch and request retirement | Ordinary dense KV and both Qwen DMS entry points |
 | `hipengine/generation/qwen35_gguf_dms.py` | Typed API restrictions, request-session acquisition and typed observability | `DMSConfig`; delegates execution/lifecycle rather than duplicating it |
 
@@ -86,11 +86,11 @@ compact row index.
 
 ## Speculative and prefix boundaries
 
-The metadata-path route has its own DMS prompt cache and existing transactional
-MTP integration. Its prefix-cache setting selects owned compact snapshots, not
-the dense radix cache's page leases. Snapshots can outlive the request session;
-the cache owns their release. Provider checkpoints must refer to the same target
-prefix and legal hidden-state boundary.
+The metadata-path route stores its prompts in `PromptReuse`, as every family does,
+and has transactional MTP integration. What it stores are owned compact snapshots
+and not page leases of the dense pool. Snapshots can outlive the request session;
+the coordinator owns their release. Provider checkpoints must refer to the same
+target prefix and legal hidden-state boundary.
 
 Speculative commit spans more than compact KV. The target's recurrent state,
 provider state, positions, output selection and sampling state must agree at the
@@ -109,7 +109,7 @@ admission, zero output, canonical configuration, shared auto-context acquisition
 and equal output-limit selection across the two entry points.
 
 Adjacent contracts live in `tests/test_unit_dms_serving.py`,
-`tests/test_unit_dms_prefix.py`, `tests/test_unit_dms_prefill_cache.py`,
+`tests/test_unit_dms_prompts.py`,
 `tests/test_unit_dms_cycle_transaction_journal.py`,
 `tests/test_unit_qwen35_gguf_dms_output_clamp.py` and
 `tests/test_unit_gguf_admission_context.py`. Fake-runtime tests establish ownership,

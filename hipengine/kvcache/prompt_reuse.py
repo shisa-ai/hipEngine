@@ -207,7 +207,7 @@ class PromptRun:
         finally:
             if window is not None:
                 state.session.captures = None
-                window.forget()
+                self._reuse._discard(window.forget())
 
     def _store_stop(self, end: int, answer: Answer | None = None) -> None:
         entry = self._reuse._save_stop(self, end, self._tail)
@@ -369,14 +369,19 @@ class PromptReuse:
                 many, settled = self.most is not None and len(self.states()) > self.most, self._settled()
                 if settled and not many:
                     return True
-                if self._store.evict(entry):
-                    continue
+                with self._store.hold(*(() if entry is None else (entry,))):
+                    if self._store.evict():
+                        continue
                 if settled and entry is not None and entry.parent is not None and entry.parent.leases:
                     return True  # It takes the place of what it continues, as soon as that is returned.
                 if entry is not None:
                     self._store.remove(entry)
                     self._settled()
                 return False
+
+    def _discard(self, states: list[StoredState]) -> None:
+        with self._lock:
+            self._store.discard(*states)
 
     def trim(self, nbytes: int) -> None:
         with self._lock:
@@ -634,15 +639,16 @@ class PromptReuse:
     def _complete(self, state: SessionState, entry: StoredPrefix, cursor: int) -> bool:
         """Add what an entry lacks: it gave that up, or a request without a drafter stored it."""
 
-        for link in entry.chain():
-            start = link.parent.tokens if link.parent is not None else 0
-            parts = state.missing(link.state, link.tokens, link=link is not entry)
-            if not all(part.reaches(start, link.tokens, cursor) for part in parts):
-                return False
-            if parts and not self._store.extend(link, sum(part.size(start, link.tokens) for part in parts),
-                                                lambda: self._add_parts(link.state, parts, start, link.tokens, cursor)):
-                return False
-        return True
+        with self._store.hold(entry):  # What makes room for one link must not be the entry that needs it.
+            for link in entry.chain():
+                start = link.parent.tokens if link.parent is not None else 0
+                parts = state.missing(link.state, link.tokens, link=link is not entry)
+                if not all(part.reaches(start, link.tokens, cursor) for part in parts):
+                    return False
+                if parts and not self._store.extend(link, sum(part.size(start, link.tokens) for part in parts),
+                                                    lambda: self._add_parts(link.state, parts, start, link.tokens, cursor)):
+                    return False
+            return True
 
     @staticmethod
     def _add_parts(stored: StoredState, parts: list[StatePart], start: int, end: int, cursor: int) -> bool:

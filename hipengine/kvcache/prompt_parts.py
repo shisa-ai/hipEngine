@@ -37,17 +37,21 @@ class Block:
     def to_device(self) -> HipMemcpyKind:
         return HipMemcpyKind.DEVICE_TO_DEVICE if self.extent is None else HipMemcpyKind.HOST_TO_DEVICE
 
-    def move(self, arena: HostParkingArena) -> None:
-        """Move to the host. If that fails, the block is where it was."""
+    def move(self, arena: HostParkingArena) -> Block:
+        """Move to the host, and return the device memory that it had. The owner has to release that.
+
+        If this fails, the block is where it was.
+        """
 
         extent = arena.allocate(self.nbytes)
         try:
             arena.copy_device_to_host(extent, self.ptr, self.nbytes)
-            self.runtime.free(self.ptr)
         except BaseException:
             arena.free(extent)
             raise
+        left = Block(self.runtime, self.ptr, self.nbytes)
         self.ptr, self.extent = extent.ptr, (arena, extent)
+        return left
 
     def free(self) -> None:
         if self.extent is not None:
@@ -81,10 +85,15 @@ class Answer(NamedTuple):
         return 0 if self.logits is None else self.logits.nbytes
 
 
+_LEFT = object()  # The kind of device memory whose content has moved to the host.
+
+
 class StoredState:
     """What is kept of a session at one position, by the ``kind`` of each part.
 
     It owns memory and pages from the moment they are taken, so a failure at any point can be undone.
+    Everything that is taken for a stored prompt belongs to one of these, also before the prompt is stored
+    and while it moves. Only ``release`` gives anything back.
     """
 
     __slots__ = ("kept", "links", "answer", "_saving", "_owned")
@@ -110,6 +119,12 @@ class StoredState:
                 raise
             return None
 
+    def take(self, other: StoredState) -> None:
+        """Own what ``other`` owns, for the part that is being saved."""
+
+        self._owned += [(self._saving, release, thing) for _, release, thing in other._owned]
+        other._owned, other.kept = [], {}
+
     def add(self, parts: Sequence[StatePart], start: int, end: int, cursor: int) -> bool:
         """Keep ``parts`` too. If one cannot be kept, False, and what the others took is theirs until the ``release``."""
 
@@ -133,11 +148,16 @@ class StoredState:
         return sum(block.nbytes for block in blocks) - hosted, hosted
 
     def move(self, arena: HostParkingArena) -> None:
-        """Move its blocks to the host. One that finds no room there raises ``MemoryError``, and a second call goes on."""
+        """Move its blocks to the host. One that finds no room there raises ``MemoryError``, and a second call goes on.
 
-        for _, _, thing in self._owned:
-            if isinstance(thing, Block) and thing.extent is None and thing.nbytes:
-                thing.move(arena)
+        What a block leaves behind on the device is released like everything else.
+        """
+
+        self.release(lambda kind: kind is _LEFT)
+        for _, release, thing in tuple(self._owned):
+            if release is not None and isinstance(thing, Block) and thing.extent is None and thing.nbytes:
+                self._owned.append((_LEFT, Block.free, thing.move(arena)))
+                self.release(lambda kind: kind is _LEFT)
 
     def release(self, kinds: Callable[[Any], bool] = lambda kind: True) -> None:
         """Give everything back, or only some ``kinds``. What fails is kept for a second call.
@@ -158,6 +178,11 @@ class StoredState:
                         release = None
             self._owned.append((kind, release, thing))
         raise_all(failed)
+
+    def unfinished(self) -> bool:
+        """Whether another ``release`` would try anything."""
+
+        return any(release is not None for _, release, _ in self._owned)
 
     def private(self) -> bool:
         """Whether it has more than later stored prompts continue."""
@@ -302,7 +327,8 @@ class WindowRows(CopiedRows):
 
     def __init__(self, runtime: Any, layout: Sequence[KVRows], step: int):
         super().__init__(runtime, layout, step, "window")
-        self._early: dict[int, Block] = {}  # Steps inside the chunk that is being read, by their end.
+        # Steps inside the chunk that is being read, by their end, and the arrays each of them still lacks.
+        self._early: dict[int, tuple[StoredState, set[int]]] = {}
 
     def size(self, start: int, end: int) -> int:
         return self.nbytes
@@ -310,33 +336,42 @@ class WindowRows(CopiedRows):
     def expect(self, ends: Sequence[int]) -> None:
         """Get ready to copy the windows at ``ends``, which the ring will have dropped after the chunk."""
 
-        self.forget()
         for end in ends:
-            block = StoredState().block(self.runtime, self.nbytes)
+            early = StoredState()
+            block = early.block(self.runtime, self.nbytes)
             if block is None:
                 return
-            self._early[end] = block
+            early.kept[self.kind] = block, end - self.step, end
+            self._early[end] = early, {array.ptr for array in self.layout}
 
-    def forget(self) -> None:
-        while self._early:
-            self._early.popitem()[1].free()
+    def forget(self) -> list[StoredState]:
+        """The windows that no stored prompt took. Whoever calls this has to release them."""
+
+        early, self._early = self._early, {}
+        return [state for state, _ in early.values()]
 
     def written(self, ptr: int, end: int) -> None:
         """The session has written the array at ``ptr`` up to ``end``."""
 
-        block = self._early.get(end)
-        if block is not None:
-            for held, saved, size in self._copies(block.ptr, end - self.step, end, end, ptr):
+        if end in self._early:
+            early, lacks = self._early[end]
+            for held, saved, size in self._copies(early.kept[self.kind][0].ptr, end - self.step, end, end, ptr):
                 self.runtime.memcpy(saved, held, size, HipMemcpyKind.DEVICE_TO_DEVICE)
+            lacks.discard(ptr)
+
+    def _copied(self, end: int) -> bool:
+        return end in self._early and not self._early[end][1]
 
     def reaches(self, start: int, end: int, cursor: int) -> bool:
-        return end in self._early or super().reaches(end - self.step, end, cursor)
+        return self._copied(end) or super().reaches(end - self.step, end, cursor)
 
     def save(self, state: StoredState, start: int, end: int, cursor: int) -> tuple[Block, int, int] | None:
-        block = self._early.pop(end, None)
-        if block is None:
+        if not self._copied(end):
             return super().save(state, end - self.step, end, cursor)
-        return state.own(block, Block.free), end - self.step, end
+        early, _ = self._early.pop(end)
+        kept = early.kept[self.kind]
+        state.take(early)
+        return kept
 
     def restore(self, kept: Sequence[tuple[Block, int, int]], done: int, end: int) -> None:
         # Masked slots still enter value products. Never multiply a zero weight by stale NaNs.
@@ -534,21 +569,21 @@ class SessionState:
         common -= common % self.step
         return common if common == len(held) or all(part.rewinds(len(held)) for part in self.parts) else 0
 
-    def save(self, start: int, end: int, cursor: int, discard: Callable[[StoredState, int], None], *,
+    def save(self, start: int, end: int, cursor: int, discard: Callable[[StoredState], None], *,
              window: bool = False) -> StoredState | None:
         """The state at ``end``, after what is stored up to ``start``, of a session that stands at ``cursor``.
         ``discard`` gets one that is not complete."""
 
-        stored, size = StoredState(), self.size(start, end) + (self.window.nbytes if window else 0)
+        stored = StoredState()
         try:
             if stored.add(self._all() if window else self.parts, start, end, cursor):
                 return stored
         except BaseException as error:
-            discard(stored, size)
+            discard(stored)
             if is_out_of_memory(error):
                 return None
             raise
-        discard(stored, size)
+        discard(stored)
         return None
 
     def missing(self, stored: StoredState, end: int, *, link: bool = False) -> list[StatePart]:

@@ -18,7 +18,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
 | **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it. [Two drafters](#what-p3-leaves) still have a store of their own, for P5 | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) | The existing strategies work without their own coordination |
+| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) and Hy4's [sliding windows](#hy4s-sliding-windows). All of them follow [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
 | **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
@@ -399,6 +399,14 @@ Measured with 36 requests on Qwen3.8-27B with the z-lab drafter through the serv
 | The same prompt with another sampler, 5,306 tokens | Resumes at 5,139, 3.4 s | Resumes at 5,283, 2.3 to 2.5 s |
 | Follow-ups of one conversation, and a shared system prompt | | The same reuse and, within the drift of the host, the same times |
 
+### Hy4's sliding windows
+
+Most of Hy4's layers only see the last 512 tokens. Their rows are 70% of a stored step on Hy4.1 Flash, and only the step where a prompt resumes needs them. `WindowRows` is a part that later prompts do not continue. The coordinator keeps it at the first four and the last two steps, and where two prompts part. The other steps have rows that a longer prompt can continue, and nothing can resume from them.
+
+A prefill call can read several steps, and the ring has then dropped the windows between them. `PromptRun.reading` surrounds such a call: it takes memory for the windows that are worth keeping, the session reports each array that it has written up to a step, and the window is copied on the way. A window is stored only when all of its arrays have been reported.
+
+A full cache can hold rows from which nothing resumes any more, up to 0.8 GiB in a simulation with the sizes of Hy4.1 Flash. In its 12 cases, dropping them at once changed no reuse, so there is no rule for them.
+
 ### What P3 leaves
 
 No generator decides any more what its target stores, finds or drops. Two drafters still do:
@@ -437,6 +445,25 @@ Each test fails when its part of the name is left out. The dense backend still r
 - What a session reserves comes from the sizing of its context.
 
 Neither goes into `SessionState` as a field that one family needs. They extend the parts and the store.
+
+### The life of a stored state
+
+Three reviews found the same kind of defect in different places: something was taken, and for a moment nobody owned it. So the rule is now in one place. `StoredState` owns whatever is taken for a stored prompt, `PrefixStore` owns every `StoredState`, and a part has no release code of its own.
+
+| The state is | Guarantee | Where |
+| --- | --- | --- |
+| Acquired | It has an owner before the next call that can fail | `StoredState.own` |
+| Being built, also a window that waits for the end of a call | It can be discarded at any point | `PrefixStore.discard` |
+| Stored | It is found by name, and its memory is what its parts say, not an estimate | `PrefixStore.add` |
+| Read, continued or completed | Nothing that makes room can drop it | `PrefixStore.hold`, the only protection there is |
+| Moving to the host | It is read from the host as soon as the copy is complete. What it leaves on the device is released like everything else | `StoredState.move` |
+| Dropped | Those before it that were only there for it go too, all in one step | `PrefixStore.remove` |
+| Refused by a release that can be tried again | It is counted and has an owner | `PrefixStore.clear` tries again |
+| Part of a release with a device fault | It is counted, and nobody reads or releases it again. The other parts of the same state are still released | `StoredState.release` |
+
+The arena for host memory follows the same rule for its slabs.
+
+`test_unit_prompt_ownership.py` runs a mix of prompts with windows, a recurrence, cancelled reads, evictions and moves to the host. It lets each of the 330 memory calls fail once, in two ways: refused, and done but reported as a device fault. After each one it checks that nothing is released twice, read after a fault, lost or miscounted. Of these 660 cases, 83 broke a rule before this change.
 
 ### What a failure may cost
 
