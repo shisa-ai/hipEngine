@@ -837,6 +837,37 @@ def test_an_account_outside_the_store_limits_it(setup):
     assert not any(pool.refs) and seen[-1] == 0
 
 
+def test_what_others_continue_does_not_go_for_the_limit(setup):
+    """That raised in the middle of a prefill, and the engine stopped."""
+    memory, reuse = setup
+
+    class Free(Extra):
+        """Its prefill can end anywhere. Each prompt is stored at its end: a sum, and the rows since the one before."""
+
+        stops = Stops()
+        stops.call = 64
+
+        def __init__(self):
+            super().__init__(memory, "sum", 2)
+            self.keys[1] = np.full_like(self.keys[0], np.nan)  # No ring.
+
+        def read(self, tokens):
+            return self.step(tokens, [0] * len(tokens))
+
+    reuse.most = 1
+    for ids, start in ((A[:8], 0), (A[:16], 8)):  # The second one continues the first one, of which only the rows stay.
+        assert read_all(reuse, Free(), ids)[:2] == (Free().read(ids), start)
+    assert [(entry.tokens, entry.bare) for entry in reuse._store] == [(8, True), (16, False)]
+    model = Free()
+    with reuse.prompt(model, A) as run:  # Both are read from, so neither can go when the first one is complete again.
+        assert run.start == 16
+        assert read_all(reuse, Free(), A[:8])[:2] == (Free().read(A[:8]), 0) and len(reuse.states()) == 2
+        assert model.read(A[16:]) == Free().read(A)
+    assert reuse.fit() and len(reuse.states()) == 1
+    reuse.clear()
+    assert not reuse.nbytes and not reuse._store.held()
+
+
 def test_a_session_that_got_its_state_from_another_one_stores_what_follows(setup):
     memory, reuse = setup
     pool = Pool(60)

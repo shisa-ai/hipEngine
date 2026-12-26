@@ -412,6 +412,8 @@ class PromptReuse:
                         continue
                 if settled and entry is not None and entry.parent is not None and entry.parent.leases:
                     return True  # It takes the place of what it continues, as soon as that is returned.
+                if entry is not None and entry.children:
+                    return settled  # Not a new one. Another prompt that continues it is read from now.
                 if entry is not None:
                     self._store.remove(entry)
                     self._settled()
