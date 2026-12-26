@@ -21,13 +21,17 @@ from typing import Any, Protocol
 import numpy as np
 
 from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
+from hipengine.kvcache.host_parking import HostParkingArena, HostParkingUnavailable
 from hipengine.kvcache.prefix_store import (
     PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, stored_prefix_budget,
 )
-from hipengine.kvcache.prompt_parts import KVRows, SessionState, StatePart, StoredState
+from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePart, Stops, StoredState
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 
 STORED_PROMPT_BYTES = 32 << 30
+STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.
+SPARSE_STOP_TOKENS = 512  # Two stored states closer than this save a later prompt little.
+LONG_PROMPT_TOKENS = 8192  # From here on, a state at each quarter lets a change deep in the history resume near it.
 
 
 class PromptSession(Protocol):
@@ -49,10 +53,49 @@ class PromptSession(Protocol):
 
     kv_pages: tuple[Any, int]  # The pool and the slot in it.
 
+    stops: Stops  # Only if a prefill does not simply end after each step.
+
     def other_state(self) -> Sequence[StatePart]: ...
 
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
         """Continue after ``tokens``, whose state is in place. No tokens: start over."""
+
+
+class SparseStops:
+    """Where to store one prompt whose session has ``stops``: at its end, at the last stop before that, at the first
+    one, at each quarter if it is long, and where it parts from an earlier or a waiting prompt.
+    """
+
+    def __init__(self, stops: Stops, prompt_tokens: int, start: int, matched: int, shared: int):
+        self.stops, self.prompt_tokens, self.stored = stops, prompt_tokens, start
+        self.shared = shared if start < shared < prompt_tokens else 0
+        self.parted = matched if start + SPARSE_STOP_TOKENS <= matched < prompt_tokens else 0
+
+    def _parts(self, end: int) -> bool:
+        return self.parted - self.stops.call < end <= self.parted
+
+    def take(self, at: int, most: int) -> int:
+        """How much of a call to run, so that it ends where the prompt parts from another one."""
+
+        if at < self.shared < at + most:
+            most = self.shared - at
+        if at < self.parted < at + most:
+            end = self.stops.split(at, self.parted, at + most)
+            if end > at and self._parts(end) and end - self.stored >= SPARSE_STOP_TOKENS:
+                return end - at
+        return most
+
+    def wants(self, end: int) -> bool:
+        if end == self.shared:
+            return True
+        if end <= self.stored or end < self.stops.least:
+            return False
+        if end == self.prompt_tokens or not self.stored:
+            return True
+        quarters = 4 if self.prompt_tokens >= LONG_PROMPT_TOKENS else 1
+        return end - self.stored >= SPARSE_STOP_TOKENS and (
+            self._parts(end) or end >= self.prompt_tokens - self.stops.call
+            or end * quarters // self.prompt_tokens > self.stored * quarters // self.prompt_tokens)
 
 
 class PromptRun:
@@ -65,6 +108,12 @@ class PromptRun:
         self._saved = 0  # What ends before was stored when it was read, or never will be.
         self._tail: StoredPrefix | None = None  # What the next step to be saved continues.
         self._loan: Any = None
+        self._ids: tuple[np.ndarray, Any] | None = None
+        self._sparse: SparseStops | None = None
+        self.answer: Answer | None = None  # Of a repeated prompt that was asked for one. Then ``start`` is its end.
+        self.matched = self.saves = 0  # How far any stored prompt agrees, and how often this one was stored.
+        self.missed: str | None = None  # Why it started cold.
+        self.copied, self.hosted = 0, False  # Bytes that were copied back, and whether from the host.
 
     @property
     def session(self) -> Any:
@@ -88,6 +137,8 @@ class PromptRun:
         """
 
         most = min(most, self.prompt_tokens - at)
+        if self._sparse is not None:
+            return self._sparse.take(at, most)
         if not self._names:
             return most
         step, last = self._state.step, self.last
@@ -102,15 +153,26 @@ class PromptRun:
             end -= step
         return end - at
 
-    def done(self, end: int) -> None:
-        """The prefill has reached ``end``."""
+    def done(self, end: int, answer: Answer | None = None) -> None:
+        """The prefill has reached ``end``. ``answer`` is what the model answered to the whole prompt."""
 
-        if self._names:
+        if self._sparse is not None:
+            if self._sparse.wants(end):
+                self._store_stop(end, answer)
+        elif self._names:
             after = max(self._saved, self.last - self._state.step) if self._state.costly else self._saved
             self._tail = self._reuse._save(self._state, self._names, after, end, self._tail)
             self._saved = end
             if self._state.follows and self._tail is None and end >= self._state.step:
                 self._names = {}  # No room: a later step is useless without this one.
+
+    def _store_stop(self, end: int, answer: Answer | None) -> None:
+        entry = self._reuse._save_stop(self, end, self._tail)
+        if entry is None:
+            return  # Perhaps there is room at the next stop, which then holds these rows too.
+        self._tail, self._sparse.stored = entry, end
+        if end == self.prompt_tokens and answer is not None:
+            self._reuse._answered(entry, answer)
 
     def here(self, tokens: Sequence[int], tags: Any = None) -> None:
         """The session holds ``tokens`` now, perhaps some that it generated. Store that, if a step ends here.
@@ -130,11 +192,22 @@ class PromptRun:
     def close(self) -> None:
         """The prompt has been read, or given up."""
 
-        self._names, self._tail = {}, None
-        loan, self._loan = self._loan, None
-        if loan is not None:
-            with self._reuse._lock:
-                loan.__exit__(None, None, None)
+        self._names, self._tail, self._sparse = {}, None, None
+        self._borrow(None)
+
+    def _borrow(self, entry: StoredPrefix | None) -> None:
+        """Hold ``entry``, and give back the one before."""
+
+        if entry is None and self._loan is None:
+            return
+        with self._reuse._lock:
+            old, self._loan = self._loan, None
+            if entry is not None:
+                self._loan = self._reuse._store.borrow(entry)
+                self._loan.__enter__()
+            if old is not None:
+                old.__exit__(None, None, None)
+                self._reuse._close_host()
 
     def diagnostics(self) -> dict[str, Any]:
         return prefix_cache_diagnostics(
@@ -153,11 +226,12 @@ class PromptReuse:
     """
 
     def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES, lock: Any = None,
-                 available: Callable[[], int] | None = None):
+                 available: Callable[[], int] | None = None, host_limit: int = 0):
         self._available = available
         self.context, self.mode = context, resolve_prefix_cache_mode(None)
         self._limit, self._lock = limit, RLock() if lock is None else lock
-        self._store, self._sized = PrefixStore(StoredState.release, 0), 0
+        self._store, self._sized = PrefixStore(StoredState.release, 0, StoredState), 0
+        self._host_limit, self._host, self._closed = host_limit, None, False  # What memory there is on the host.
         self.most: int | None = None  # How many states may be stored.
         # Called with all stored states when that changes. A storage strategy that shares its memory with something
         # else keeps its account here. False when the states take too much of it.
@@ -171,11 +245,20 @@ class PromptReuse:
         return self._store.nbytes
 
     @property
+    def budget(self) -> int:
+        return self._store.budget
+
+    @property
+    def host_limit(self) -> int:
+        return self._host_limit
+
+    @property
     def counts(self) -> dict[str, int]:
         """What happened since the start, for reports."""
 
         store = self._store
-        return {"hits": store.hits, "misses": store.misses, "saves": store.saves, "evictions": store.evictions}
+        return {"hits": store.hits, "misses": store.misses, "saves": store.saves, "evictions": store.evictions,
+                **({"host_moves": store.moves, "host_bytes": store.hosted} if self._host_limit else {})}
 
     def configure(self, config: Any) -> None:
         """Bind ``--prefix-cache``."""
@@ -199,8 +282,27 @@ class PromptReuse:
 
     def close(self) -> None:
         with self._lock:
-            self.mode = "off"
-            self.clear()
+            self.mode, self._closed = "off", True
+            try:
+                self.clear()
+            finally:
+                self._close_host()
+
+    def _open_host(self, runtime: Any) -> None:
+        """Let stored prompts move to the host when the device has no room, where the runtime can do that."""
+
+        if self._host_limit and self._host is None and not self._closed:
+            try:
+                self._host = HostParkingArena(runtime, capacity_bytes=self._host_limit)
+            except HostParkingUnavailable:
+                self._host_limit = 0
+                return
+            self._store.to_host, self._store.host_budget = (lambda state: state.move(self._host)), self._host_limit
+
+    def _close_host(self) -> None:
+        if self._closed and self._host is not None and not self._store.held():  # Not while a prompt reads from it.
+            self._host.close()
+            self._host = self._store.to_host = None
 
     def _settled(self) -> bool:
         return self.settle([entry.state for entry in self._store.held()])
@@ -231,6 +333,7 @@ class PromptReuse:
             free, one = int(runtime.mem_get_info()[0]) + self._store.nbytes, state.bytes_of(self.context)
             share = stored_prefix_budget(runtime, self._limit)
             self._store.budget, self._sized = max(share, min(one, free // 2, self._limit)), self.context
+        self._open_host(state.session.runtime)
 
     def unread(self, ids: Sequence[int]) -> PromptRun:
         """A prompt that has not looked for a stored beginning."""
@@ -247,17 +350,22 @@ class PromptReuse:
         finally:
             run.close()
 
-    def begin(self, session: Any, ids: Sequence[int], tags: Any = None, *, held: int = 0) -> PromptRun:
+    def begin(self, session: Any, ids: Sequence[int], tags: Any = None, *, held: int = 0, shared: int = 0,
+              repeat: Callable[[Answer], bool] | None = None) -> PromptRun:
         """Prepare ``session`` for ``ids``. The caller runs the prefill from ``start`` on, reports each
         step, and closes the run when the prompt has been read or has ended in any other way.
 
         ``tags`` name the content of images, one per token, 0 for text. A session that got
-        the state after ``held`` tokens from another one goes on from there.
+        the state after ``held`` tokens from another one goes on from there. Prompts that
+        wait share the first ``shared`` tokens. With ``repeat``, a prompt that was answered
+        before, in a way that it accepts, does not need to be read at all.
         """
 
         state = SessionState(session) if self.mode != "off" else None
         if state is None or not state.parts:
-            return self.unread(ids)
+            run = self.unread(ids)
+            run.missed = "cache_off" if state is None else "unsupported_layout"
+            return run
         ids, run = np.asarray(ids, np.int64), PromptRun(self, len(ids), state)
         with self._lock:
             self._size(state)
@@ -269,9 +377,17 @@ class PromptReuse:
             return run
         live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
         with self._lock:
-            entry = self._store.find(ids, tags, scope=state.scope, usable=state.fits)
-            run._loan = self._store.borrow(entry)
-            run._loan.__enter__()
+            names = self._store.names(ids, tags, state.scope)
+            entry = self._repeated(state, names.get(len(ids)), repeat)
+            if entry is not None:
+                run.answer = entry.state.answer
+            else:
+                entry = self._store.find(ids, tags, names=names, usable=lambda stored: (
+                    state.fits(stored.state) and (stored.tokens == shared or state.resumes(stored.tokens, len(ids), stored.whole))))
+            if state.stops is not None:
+                run.matched = self._agrees(state, ids, tags)
+            run.missed = "miss" if entry is None else None
+            run._borrow(entry)
         try:
             held = len(session.held_tokens[0]) // state.step * state.step
             if live < held:
@@ -279,6 +395,12 @@ class PromptReuse:
             run.start, tail = live, None
             if entry is not None and entry.tokens > live:
                 run.start = entry.tokens if self._restore(state, entry, ids, tags, live) else 0
+                if run.start:
+                    links = entry.chain() if state.follows else [entry]
+                    run.copied = sum(link.nbytes + link.hosted for link in links)
+                    run.hosted = any(link.hosted for link in links)
+                else:
+                    run.answer, run.missed = None, "restore_failed"
                 tail = entry if run.start and state.follows else None
         except BaseException:
             run.close()
@@ -286,9 +408,55 @@ class PromptReuse:
         if tail is None:
             run.close()  # Nothing reads from the entry any more.
         if not session.stays:  # One that stays keeps its state. It is copied when another prompt overwrites it.
-            run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
             run._tail, run._saved = tail, run.start
+            if state.stops is None:
+                run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
+            elif run.start < len(ids):
+                run._names, run._ids = names, (ids, tags)
+                run._sparse = SparseStops(state.stops, len(ids), run.start, run.matched, shared)
         return run
+
+    def _repeated(self, state: SessionState, name: bytes | None,
+                  repeat: Callable[[Answer], bool] | None) -> StoredPrefix | None:
+        entry = None if repeat is None else self._store.peek(name)
+        if entry is None or entry.bare or entry.state.answer is None or not state.fits(entry.state) or not repeat(entry.state.answer):
+            return None
+        return self._store.hit(entry)
+
+    def _answered(self, entry: StoredPrefix, answer: Answer) -> None:
+        """Keep the answer to a stored prompt, and those of the latest ones as long as there is room."""
+
+        with self._lock:
+            entry.state.answer = answer
+            left = STORED_ANSWER_BYTES
+            for stored in sorted(self._store, key=lambda entry: entry.used, reverse=True):
+                if stored.state.answer is not None:
+                    left -= stored.state.answer.nbytes
+                    if left < 0:
+                        stored.state.answer = None
+
+    def _agrees(self, state: SessionState, ids: np.ndarray, tags: Any) -> int:
+        """How many tokens of a prompt, at most, some stored prompt begins with."""
+
+        most, tags = 0, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64)
+        for entry in self._store:
+            if entry.ids is not None and entry.tokens > most and entry.ids[2] == state.scope:
+                stored, stored_tags, _scope = entry.ids
+                n = min(entry.tokens, len(ids))
+                same = (stored[:n] == ids[:n]) & (tags[:n] == (0 if stored_tags is None else stored_tags[:n]))
+                most = max(most, n if same.all() else int(np.argmin(same)))
+        return most
+
+    def holds(self, session: Any, ids: Sequence[int], tokens: int) -> bool:
+        """Whether a prompt could go on from a stored beginning of ``tokens`` or more."""
+
+        state = SessionState(session)
+        with self._lock:
+            for end, name in self._store.names(ids, None, state.scope).items():
+                entry = self._store.peek(name)
+                if tokens <= end < len(ids) and entry is not None and not entry.bare and state.fits(entry.state):
+                    return self.mode != "off"
+        return False
 
     def _restore(self, state: SessionState, entry: StoredPrefix, ids: np.ndarray, tags: Any, live: int) -> bool:
         """Put back what comes after ``live``. False when that failed and the session has started over."""
@@ -339,9 +507,65 @@ class PromptReuse:
                 if old.children:
                     return None
                 self._store.remove(old)
-            entry = self._store.add(names[end], end, state.nbytes, lambda: state.save(end, cursor, self._store.discard),
-                                    parent=parent, names=names)
+            entry = self._add(state, names, end - state.step, end, cursor, parent)
             return entry if entry is not None and self.fit(entry) else None
+
+    def _add(self, state: SessionState, names: dict[int, bytes], start: int, end: int, cursor: int,
+             parent: StoredPrefix | None) -> StoredPrefix | None:
+        return self._store.add(names[end], end, state.size(start, end),
+                               lambda: state.save(start, end, cursor, self._store.discard), parent=parent, names=names)
+
+    def _save_stop(self, run: PromptRun, end: int, parent: StoredPrefix | None) -> StoredPrefix | None:
+        """Store the state at ``end``, where the session stands, with the rows that ``parent`` lacks."""
+
+        state, names, (ids, tags) = run._state, run._names, run._ids
+        with self._lock:
+            if self.mode == "off":
+                return None
+            if end not in names:
+                names[end] = prefix_keys(ids, (end,), tags, state.scope)[end]
+            entry = self._store.get(names[end])
+            if entry is None:
+                start = parent.tokens if parent is not None else 0
+                entry = self._add(state, names, start, end, end, parent) if state.reaches(end, end, start) else None
+                if entry is not None:
+                    entry.ids = (ids, None if tags is None else np.asarray(tags, np.uint64), state.scope)
+                    entry.whole = entry.turn = False
+                    run.saves += 1
+            elif not state.fits(entry.state) and not self._complete(state, entry, end):
+                return None
+            if entry is None or not self.fit(entry):
+                return None
+            if end == len(ids):
+                entry.whole = entry.turn = True
+            run._borrow(entry)  # The next one needs it.
+            return entry
+
+    def _complete(self, state: SessionState, entry: StoredPrefix, cursor: int) -> bool:
+        """Add what an entry lacks: it gave that up, or a request without a drafter stored it."""
+
+        for link in entry.chain():
+            start = link.parent.tokens if link.parent is not None else 0
+            parts = state.missing(link.state, link=link is not entry)
+            if not all(part.reaches(start, link.tokens, cursor) for part in parts):
+                return False
+            if parts and not self._store.extend(link, sum(part.size(start, link.tokens) for part in parts),
+                                                lambda: self._add_parts(link.state, parts, start, link.tokens, cursor)):
+                return False
+        return True
+
+    @staticmethod
+    def _add_parts(stored: StoredState, parts: list[StatePart], start: int, end: int, cursor: int) -> bool:
+        kinds, whole = {part.kind for part in parts}, False
+        try:
+            whole = stored.add(parts, start, end, cursor)
+        except Exception as error:
+            if not is_out_of_memory(error):
+                raise
+        finally:
+            if not whole:
+                stored.release(kinds.__contains__)
+        return whole
 
     def _save_passing(self, state: SessionState, tokens: Sequence[int], tags: Any,
                     old: StoredPrefix | None) -> StoredPrefix | None:

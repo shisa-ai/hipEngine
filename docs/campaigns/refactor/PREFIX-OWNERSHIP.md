@@ -17,11 +17,11 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state) and [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages) use it | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state). Open: [shared segments and storage on the host](#what-qwen-needs-from-the-contracts) | The existing strategies work without their own coordination |
+| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages) and [Qwen 4](#qwen-4-on-copied-rows) use it | Generators no longer implement common policy |
+| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). Open: compact snapshots | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
-| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the three families that moved | Correct output, real reuse, safe eviction and true accounting |
+| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
 
 P3 to P5 overlap, and work done in one of them is not repeated in another. What counts is the last column.
 
@@ -104,7 +104,7 @@ Read from the code on 26 December 2026.
 | Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | Where two prompts parted, and 32 tokens before the end | Four copies, one session |
 | Qwen GGUF, DMS from a metadata path | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
-| Qwen 4 | Shared row segments and a private recurrent copy, with host parking | `Qwen4ExpPrefixCache` | First block, even spacing, where two prompts parted, end | Half of the free memory, at most 32 GiB, and 64 entries |
+| Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
 | Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
 | NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last two multiples of 512 tokens | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
@@ -126,17 +126,17 @@ Read from the code on 26 December 2026.
 
 | Decision | Today | Goes to |
 | --- | --- | --- |
-| Is the cache on? | Eight owners read the mode. Qwen 4 refuses a change while requests run, others wait for a lock, and Laguna never reads it: `--prefix-cache off` does not stop its reuse | P3 |
+| Is the cache on? | The coordinator knows for the families that moved. Laguna never reads the mode: `--prefix-cache off` does not stop its reuse | P3 |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
 | What names a prefix? | Token ids in Qwen, Qwen 4, DMS, MTP and Laguna. Token ids and image tags in the shared store. Muse Glimmer's drafter leaves the tags out. No image request reaches a store without tags today: Qwen 4 answers them on a route of its own | P3 |
 | Who may reuse? | Content decides, except in Laguna, which needs a `resident_session_key`. A key may be a hint; it should not be a condition | P3 |
 | Where to save? | Each store has its own rule. The common part is: the end of the prompt, a little before it, and where two prompts parted | P3, with the positions a family allows as input |
-| What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2. Qwen 4 protects what was reused | P3 |
-| How much to keep? | A quarter or half of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
-| What happens when memory runs out? | Qwen's pool asks for pages. The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short. Qwen 4 is not asked | P3 |
-| The same prompt again | Qwen 4 and DMS answer from stored logits. The others compute the last tokens again | P3 |
-| Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
-| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors Qwen 4 starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
+| What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2 | P3 |
+| How much to keep? | A quarter of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
+| What happens when memory runs out? | Qwen's pool asks for pages. The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short | P3 |
+| The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 does. DMS has its own. The others compute the last tokens again | P3 |
+| Store on the host | The store moves what a family allows. DMS and the MTP checkpoints each have their own way | P4 |
+| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
 
 ## One coordinator
@@ -279,7 +279,7 @@ The review of this stage found three errors where eviction meets the pool. All o
 | A failed copy of a page lost the new page for good | It goes back to the pool. After a device fault it stays in use, because the device may still write to it. The slot keeps its old page table either way, and a table that an error kept from the device is sent before the next write |
 | When several stored prompts failed to release, only the first error was raised, and it could hide a device fault | All of them are raised as one group |
 
-Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
+Qwen 4 freed a recurrent copy in its own error handlers, without an owner if that failed. It [has one now](#qwen-4-on-copied-rows).
 
 ### Qwen GGUF on shared pages
 
@@ -303,12 +303,45 @@ Measured on `zbook` (gfx1151) through the server with four slots, the code befor
 
 | Model | Texts | Tokens from the cache | Time for all |
 | --- | --- | --- | --- |
-| Qwen3.8-27B Q4_K_M | Same, 54 of 54 | The same 102,144 | 577 s before, 628 s now |
+| Qwen3.8-27B Q4_K_M | Same, 54 of 54 | The same 102,144 | 577 s before, 628 s now, 722 s for the old code once more |
 | Qwen3.6-35B-A3B Q4_K_M | Same, 54 of 54 | The same 102,144 | 241 s before, 230 s now, 256 s for the old code once more |
 
-The times say little: they move by 6% between two runs of the old code, and the new code ran second on the 27B.
+The times say little: they move by 6% and by 25% between two runs of the old code. Nine requests to the 27B in turns, old, new, new, old, took 58.3, 60.7, 62.3 and 63.4 s. So the machine gets slower as it warms up, and the code does not.
 
 This comparison found an error that is older than the campaign. A follow-up on Qwen3.6-35B-A3B failed when it resumed from a stored beginning and its next step ended past 8,192 tokens. The check that allows a snapshot inside the prefill looked at the step, and the choice of the kernel at the whole context. Both now ask the same function. Releases 0.11.0 to 0.12.1 have the error.
+
+### Qwen 4 on copied rows
+
+`generation/qwen4_exp_serving_prefix.py` states what a request has: K/V rows with the index over them, the recurrent arrays, the n-gram history on the host, and for a drafting request the draft's rows and the hidden state it reads next. It also says where its prefill can stop. Its own store (1,288 lines) is gone.
+
+The shared code got what that store had alone, and it names no model there:
+
+- **Stops.** Some prefills do not end after each fixed step. A session can say where one may go on (`resumes`) and where a call may stop early (`split`). The coordinator then stores a few positions of a prompt, not every step: the first one, the end, the last one before it, the quarters of a long prompt, and where it parts from another prompt.
+- **Rows of any length.** An entry holds the rows since the one before it. If a prompt continues several stored ones, their rows exist once.
+- **An entry can give up part of itself.** When others continue its rows, only the state that belongs to its position goes. Then nothing is matched there until a prompt stops at the same place and adds it again.
+- **What the device has no room for moves to the host**, if the family allows memory for that. It is read from there and does not move back.
+- **The answer to a repeated prompt** is stored with it: the token, and the logits if a sampler needs them. All answers together have 32 MiB.
+
+What changed for users:
+
+| Before | Now |
+| --- | --- |
+| Half of the free device memory, and at most 64 stored positions | A quarter, or one full context if that fits in half. No limit on the number |
+| Whole conversations moved to the host, the least recently used first | One position at a time, earlier turns first, as for every other family |
+| A stored prompt came back to the device when it was used | It stays on the host |
+| `--prefix-cache` could not change while requests run | It can |
+| `draft_state_not_cached`, `prefill_boundary_mismatch` and `exact_payload_unavailable` as reasons for a miss | `no_cached_prefix` |
+
+Measured on `zbook` (gfx1151) with Qwen4-35B-A3B Q4_K_XL through the server, the code before (`c11eace9b`, with the fix for long follow-ups) against this code:
+
+| Check | Result |
+| --- | --- |
+| 54 requests, as for Qwen GGUF, two runs of each code | 274.0 and 273.7 s before, 279.8 and 276.8 s now |
+| The 30 sent one at a time | The same texts and the same reuse in all four runs |
+| The 24 sent four at a time | The runs differ in 2 to 8 texts, and in 5 between the two runs of the old code. How the requests meet in a batch is not the same twice |
+| 12 follow-ups to six conversations that do not fit, 300 MiB on the device | 11 of them continue from the host. The texts are those of a restore from the device, and those of the old code |
+
+All 12 follow-ups differ from the text without the cache, before as now. That is [rounding](#a-cached-prompt-can-round-differently): the rest of a follow-up is short, and its step is narrower than the one that a cold prompt takes there.
 
 ### What Qwen needs from the contracts
 

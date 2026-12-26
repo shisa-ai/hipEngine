@@ -1205,8 +1205,8 @@ measures 8.3 s against 8.2 s contiguous; the packed paged route measured
 defaults to 512 but binds only where the gather route is unavailable - the
 `HIPENGINE_GGUF_GAPPED_GATHER` kill-switch, a backend without head-major KV
 (gfx1100 today), or a context beyond the validated 64K head-major allocation
-class. Qwen4's `Qwen4ExpPrefixCache` uses its own 64-entry default and host
-parking; the Qwen3.6-specific `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`
+class. Qwen4 keeps prompts that the device has no room for on the host; the
+Qwen3.6-specific `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`
 tuning candidate and its measurements remain in the
 [2026-09-20 artifacts](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-retained16.json).
 

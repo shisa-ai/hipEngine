@@ -812,30 +812,28 @@ With the default `--prefix-cache radix`, Flash-Next keeps device checkpoints of
 prompt state and prefills only the part of a new prompt that no checkpoint
 covers. A checkpoint holds the attention K/V and index rows, the recurrent
 GDN, convolution and PLE state, and, for MTP requests, the draft's state. Each
-request checkpoints its prompt end, the last prefill chunk before it, three
-evenly spaced points on prompts of 8,192 tokens or more, and the point where it
-branches from cached history. Checkpoints taken from the same conversation
-share their K/V rows rather than copying them.
+request checkpoints its first prefill boundary behind 256 tokens, its prompt
+end, the last prefill chunk before it, three evenly spaced points on prompts of
+8,192 tokens or more, and the point where it branches from cached history.
+Prompts that begin alike share their K/V rows rather than copying them.
 
-A request reuses the deepest checkpoint that is a strict prefix of its prompt,
-so at least one prompt token is always prefilled. An MTP request needs a
-checkpoint taken by an MTP request, because it must also restore draft state.
-Prompts of 256 tokens or fewer are not cached. A miss is reported, never
-refused. On gfx1151 with a 24,827-token prompt, a follow-up turn took 0.61 s to
+A request reuses the deepest checkpoint that its prompt continues. The same
+prompt again needs no prefill while its answer is kept (32 MiB of logits in
+all). An MTP request needs a checkpoint with draft state; if an ordinary request
+stored the prompt, the first MTP request adds that state. Prompts of 256 tokens
+or fewer are not cached. A miss is reported, never refused. On gfx1151 with a 24,827-token prompt, a follow-up turn took 0.61 s to
 first token instead of 21.1 s without the cache, with identical greedy output.
 
 Checkpoints use device memory up to
-`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` (default: half of free device
-memory when the first checkpoint is taken, at most 32 GiB). When that budget
-is full, the least recently used conversation lineage is parked in a bounded
-page-locked host arena instead of being discarded, together with its K/V and
-index rows, recurrent GDN/convolution state, PLE hash state and MTP draft state.
-Parking is bounded by `HIPENGINE_PREFIX_HOST_PARK_BYTES` (default: at most
-8 GiB and one quarter of host `MemAvailable` at cache construction; `0`
-disables parking). Parked checkpoints are evicted by whole-lineage LRU when the
-host budget is full, and a returning prompt restores them with host-to-device
-copies before prefilling only its new suffix. Nothing is prefetched before the
-next turn. `usage.prompt_tokens_details.cached_tokens` and the `prefix_cache`
+`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` (default: a quarter of the free
+device memory at the first request, or one full context if that fits in half of
+it, and at most 32 GiB). When that budget is full, a checkpoint moves to
+page-locked host memory instead of being discarded: earlier turns of a
+conversation first, then the least recently used. The host keeps up to
+`HIPENGINE_PREFIX_HOST_PARK_BYTES` (default: at most 8 GiB and one quarter of
+host `MemAvailable` when the model is loaded; `0` disables this) and drops
+checkpoints in the same order. A returning prompt copies them from there before
+prefilling only its new suffix. Nothing is prefetched before the next turn. `usage.prompt_tokens_details.cached_tokens` and the `prefix_cache`
 diagnostics report each request's reuse; a host restore reports
 `source="host_parked"`, and `/v1/hipengine/decode` reports resident, parked and
 host-byte counters under `prefix_cache`. Set `--prefix-cache off` to disable

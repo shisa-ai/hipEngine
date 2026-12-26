@@ -54,24 +54,24 @@ class RecurrentState(StatePart):
                      str(getattr(session, "kv_storage_layout", "")))
         self.nbytes = recurrent_bytes(session)
 
-    def reaches(self, end: int, cursor: int) -> bool:
+    def reaches(self, start: int, end: int, cursor: int) -> bool:
         copied = self.slot.captured is not None and self.slot.captured.position == end
         # A session that is full has no room for a longer prompt either.
         return copied or end == cursor and end < self.slot.session.scratch.max_positions
 
-    def save(self, state: StoredState, end: int, cursor: int) -> Any | None:
+    def save(self, state: StoredState, start: int, end: int, cursor: int) -> Any | None:
         slot, snapshot = self.slot, self.slot.captured
         if snapshot is not None and snapshot.position == end:
             slot.captured = None
         else:
-            start = time.perf_counter()
+            began = time.perf_counter()
             try:
                 snapshot = slot.session.capture_prefix_state_snapshot(position=end)
             except Exception as error:
                 if not is_out_of_memory(error):
                     raise
                 return None
-            slot.owner._prefix_phase_add("capture_clone_state", start)
+            slot.owner._prefix_phase_add("capture_clone_state", began)
         state.own(snapshot, lambda held: held.close())
         if int(snapshot.position) != end or tuple(snapshot.block_ids) != slot.pages(end):
             raise RuntimeError("GGUF state snapshot describes another position or other pages")
@@ -107,10 +107,10 @@ class DrafterState(StatePart):
         self.slot.lacking = max(self.slot.lacking, len(name[0]))
         return False
 
-    def reaches(self, end: int, cursor: int) -> bool:
+    def reaches(self, start: int, end: int, cursor: int) -> bool:
         return True
 
-    def save(self, state: StoredState, end: int, cursor: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    def save(self, state: StoredState, start: int, end: int, cursor: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return state.own((self.slot.tokens(end), self.slot.pages(end)), self._discard)
 
     def _discard(self, name: tuple[tuple[int, ...], tuple[int, ...]]) -> None:

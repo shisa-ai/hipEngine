@@ -441,10 +441,10 @@ class Summary(StatePart):
     def __init__(self, model):
         self.model = model
 
-    def reaches(self, end, cursor):
+    def reaches(self, start, end, cursor):
         return end == cursor or end == self.model.inside
 
-    def save(self, state, end, cursor):
+    def save(self, state, start, end, cursor):
         self.model.copies.append(end)
         return state.own(self.model.sums[end], self.model.gone.append)
 
@@ -460,13 +460,13 @@ class Drafts(StatePart):
     def __init__(self, model):
         self.model = model
 
-    def reaches(self, end, cursor):
+    def reaches(self, start, end, cursor):
         return True
 
     def fits(self, stored):
         return not self.model.drafting or stored.kept[self.kind]
 
-    def save(self, state, end, cursor):
+    def save(self, state, start, end, cursor):
         return state.own((self.model.drafting,), lambda _: None)[0] or ()
 
     def restore(self, kept, done, end):

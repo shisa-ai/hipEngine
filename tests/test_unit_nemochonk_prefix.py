@@ -417,9 +417,7 @@ def test_a_part_whose_release_faults_is_not_released_again(model, fault_at):
             raise HipError(719, "launch failure")
         free(model.runtime, ptr)
 
-    for entry in model.reuse._store:
-        entry.state._owned = [(release if owner == model.runtime.free else owner, thing)
-                              for owner, thing in entry.state._owned]
+    model.runtime.free = release
     with pytest.raises(HipError):
         model.reuse.clear()
     model.reuse.clear()

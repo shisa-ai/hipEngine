@@ -121,7 +121,7 @@ def test_a_match_leaves_a_token_to_evaluate_and_obeys_its_limits():
     store_chunks(store, runtime, (1, 2, 3))
     assert store.find((1, 2, 3)).tokens == 2 and store.find((1, 2, 3, 4), limit=1).tokens == 1
     states = [link.state for link in store.find((1, 2, 3, 4)).chain()]
-    assert store.find((1, 2, 3, 4), usable=lambda state: state == states[0]).tokens == 1
+    assert store.find((1, 2, 3, 4), usable=lambda entry: entry.state == states[0]).tokens == 1
     assert store.find((1, 2, 3, 4), tags=(0, 5, 0, 0)).tokens == 1
     assert store.find((1,)) is None
 
