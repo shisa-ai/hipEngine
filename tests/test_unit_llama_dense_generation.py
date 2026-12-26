@@ -177,10 +177,7 @@ def test_context_past_the_old_lds_ceiling_is_served(tmp_path: Path):
     generator = _generator(path, context_length=65536)
     assert generator.context_length == 65536
     assert max_dense_context(generator.spec) == 65536
-    # This fixture's head width is not one the tiled kernel carries, so the
-    # prompt bound still comes from the exact fallback -- the cache capacity does
-    # not. That separation is the point: 16128 was never the path's capability.
-    assert generator.max_prompt_tokens == 15856
+    assert generator.max_prompt_tokens == 65536
 
 
 def _geometry(head_dim: int, *, positions: int = 32768):
@@ -197,16 +194,17 @@ def _geometry(head_dim: int, *, positions: int = 32768):
 @pytest.mark.parametrize(
     ("head_dim", "positions", "expected"),
     [
-        # The tiled kernel serves head_dim 128 at any key count, so the prompt
+        # The tiled kernel serves these widths at any key count, so the prompt
         # bound is the checkpoint's.
+        (32, 32768, 32768),
+        (64, 131072, 131072),
         (128, 32768, 32768),
         (128, 524288, 524288),
         # Any other width falls back to the exact kernel, whose FP32 logit row is
         # ``max(head_dim + keys + threads, keys + 528)`` floats of LDS.
-        (32, 32768, 15856),
-        (64, 32768, 15856),
+        (48, 32768, 15856),
         # A checkpoint with fewer positions than the LDS row binds first.
-        (32, 4096, 4096),
+        (48, 4096, 4096),
     ],
 )
 def test_prefill_bound_follows_the_selected_kernel(head_dim, positions, expected):
@@ -220,9 +218,10 @@ def test_generator_refuses_a_prompt_beyond_the_prefill_bound(tmp_path: Path):
 
     wide = dict(TINY_LLAMA_CONFIG)
     wide["max_position_embeddings"] = 32768
+    wide["head_dim"] = 48
     path, _f32, _bf16 = write_tiny_llama_checkpoint(tmp_path / "wide", config=wide)
     generator = _generator(path)
-    # head_dim 32 is not carried by the tiled kernel, so the exact LDS row binds.
+    # head_dim 48 is not carried by the tiled kernel, so the exact LDS row binds.
     assert generator.max_prompt_tokens < generator.context_length
 
     generator._validate_prompt_length(generator.max_prompt_tokens, 1)

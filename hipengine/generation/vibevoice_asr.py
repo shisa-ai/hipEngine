@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 import json
 import numpy as np
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.generation.registry import register_text_generator
 from hipengine.generation.vibevoice_protocol import (
     AUDIO_TOKEN_ID, IM_END_ID, build_prompt, parse_transcript, preprocess_audio,
@@ -23,19 +24,35 @@ class TranscriptionOutput:
     prompt_tokens: int
     audio_seconds: float
 
+def speech_context(text, path, requested=None, *, caches=1):
+    """Tokens to serve: the request, or the language model's own length where memory holds it.
+
+    ``text`` is the language model's config and ``caches`` the histories a session keeps.
+    """
+    limit = int(text['max_position_embeddings'])
+    if requested:
+        if not 0 < int(requested) <= limit:
+            raise ValueError(f"max_sequence_length must be in [1, {limit}], the checkpoint's length")
+        return int(requested)
+    width = int(text['num_key_value_heads']) * int(text['hidden_size']) // int(text['num_attention_heads'])
+    per_token = caches * int(text['num_hidden_layers']) * 2 * width * 2
+    return default_context_length(limit, per_token, weight_file_bytes(path), at_least=4096)
+
+
 class VibeVoiceASRGenerator:
     supports_audio = True
     max_active_requests = 1
 
-    def __init__(self, model_path, *, max_sequence_length=4096, backend="auto"):
+    def __init__(self, model_path, *, max_sequence_length=None, backend="auto"):
         from tokenizers import Tokenizer
         from hipengine.loading.vibevoice_asr import load_vibevoice_encoder, load_vibevoice_connector, load_vibevoice_qwen2
         from hipengine.runtime.vibevoice_encoder import VibevoiceFrontendRuntime
         from hipengine.runtime.vibevoice_qwen2 import VibevoiceQwen2Runtime
         self._lock = RLock()
         self._closed = False
-        self.max_context = max_sequence_length or 4096
         path = Path(model_path)
+        text = json.loads((path / 'config.json').read_text())['text_config']
+        self.max_context = speech_context(text, path, max_sequence_length)
         self.tokenizer = Tokenizer.from_file(str(path / 'tokenizer.json'))
         config = json.loads((path / 'processor_config.json').read_text())['feature_extractor']
         self.audio_config = {k: config[k] for k in ('normalize_audio','target_dB_FS','eps') if k in config}

@@ -34,14 +34,17 @@ from hipengine.generation.registry import (
 )
 from hipengine.kernels.backends import resolve_backend
 from hipengine.loading.gguf import GGUFModelInfo
+from hipengine.loading.laguna_gguf import FULL_ATTENTION, laguna_gguf_config_from_metadata
 from hipengine.loading.laguna_gguf_materialize import (
     LagunaGGUFResidentWeights,
     materialize_laguna_gguf_weights,
 )
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
 from hipengine.tokenization.gguf import LagunaGGUFTokenizer
 
-_LAGUNA_INITIAL_CONTEXT = 4_096
+# The window without a requested length where memory is short; otherwise it grows to the model's length.
+_LAGUNA_DEFAULT_CONTEXT = 4_096
 _LAGUNA_QUANT = "gguf_q4_k_m"
 _LAGUNA_EXECUTION_PATH = "laguna_eager_c1"
 _LAGUNA_RESIDENT_EXECUTION_PATH = "laguna_resident_scheduler_c1"
@@ -65,7 +68,7 @@ class LagunaGGUFGenerator:
     weight_index: GGUFModelInfo
     model_plugin: Any
     backend: str = "hip_gfx1151"
-    context_length: int = _LAGUNA_INITIAL_CONTEXT
+    context_length: int | None = None
     server_plain_ar_max_active_requests: int = 2
     tokenizer: LagunaGGUFTokenizer = field(init=False)
     chat_reasoning_parser: PoolsideV1ReasoningParser = field(init=False)
@@ -112,11 +115,17 @@ class LagunaGGUFGenerator:
             raise ValueError(
                 "Laguna public generation is currently registered only for hip_gfx1151"
             )
-        self.context_length = int(self.context_length)
-        if self.context_length <= 0 or self.context_length > _LAGUNA_INITIAL_CONTEXT:
-            raise ValueError(
-                f"Laguna public context_length must be within [1, {_LAGUNA_INITIAL_CONTEXT}]"
+        config = laguna_gguf_config_from_metadata(self.weight_index)
+        if self.context_length is None:
+            per_token = (2 * config.head_count_kv * (config.key_length + config.value_length)
+                         * config.layer_types.count(FULL_ATTENTION))
+            self.context_length = default_context_length(
+                config.context_length, per_token, weight_file_bytes(self.model_path),
+                at_least=_LAGUNA_DEFAULT_CONTEXT,
             )
+        self.context_length = int(self.context_length)
+        if not 0 < self.context_length <= config.context_length:
+            raise ValueError(f"Laguna public context_length must be within [1, {config.context_length}]")
         self.tokenizer = LagunaGGUFTokenizer.from_gguf_info(self.weight_index)
         self.chat_reasoning_parser = PoolsideV1ReasoningParser(self.tokenizer)
         self.chat_tool_parser = PoolsideV1ToolParser()
@@ -1666,12 +1675,14 @@ def make_laguna_gguf_generator_gfx1151(
     model_path: str | Path,
     weight_index: GGUFModelInfo,
     model_plugin: Any,
+    max_sequence_length: int | None = None,
 ) -> LagunaGGUFGenerator:
     return LagunaGGUFGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend="hip_gfx1151",
+        context_length=max_sequence_length,
     )
 
 

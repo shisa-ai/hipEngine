@@ -28,6 +28,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace {
 
@@ -53,7 +54,9 @@ __device__ inline uint16_t float_to_bf16_bits(float value) {
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
-constexpr int kKeyTile = 64;
+// Keys staged per slice. Wide heads take half as many to stay inside shared memory.
+template <int HD>
+constexpr int kKeyTileOf = HD > 128 ? 32 : 64;
 
 // RPW query rows per warp; the block owns kWarps * RPW of them.
 template <int HD, int RPW>
@@ -70,6 +73,7 @@ __global__ void dense_flash_prefill_kernel(
     float scale) {
   constexpr int kRows = kWarps * RPW;
   constexpr int kDimsPerLane = HD / 32;
+  constexpr int kKeyTile = kKeyTileOf<HD>;
 
   const int64_t head = blockIdx.x;
   // Longest causal prefix first; per-row work is unchanged.
@@ -228,6 +232,23 @@ __global__ void dense_flash_prefill_kernel(
   }
 }
 
+// Wide prompts get two rows per warp, so a K/V slice serves 16 rows; short
+// ones get one, because a half-empty block would only add LDS pressure.
+template <int HD, int RPW>
+void launch(const uint16_t* query, const uint16_t* key, const uint16_t* value, const uint8_t* keep_mask,
+            uint16_t* out, int64_t tokens, int64_t keys, int64_t num_heads, int64_t num_kv_heads,
+            float scale, hipStream_t stream) {
+  constexpr int kRows = kWarps * RPW, kTile = kKeyTileOf<HD>;
+  constexpr size_t shared_bytes = kRows * HD * sizeof(float) +
+      2 * kTile * (HD + 2) * sizeof(uint16_t) + kRows * kTile * sizeof(float);
+  static_assert(shared_bytes <= 64 * 1024);
+  const dim3 grid(static_cast<unsigned int>(num_heads),
+                  static_cast<unsigned int>((tokens + kRows - 1) / kRows));
+  hipLaunchKernelGGL((dense_flash_prefill_kernel<HD, RPW>), grid, dim3(kThreads),
+                     shared_bytes, stream, query, key, value, keep_mask, out,
+                     tokens, keys, num_heads, num_kv_heads, scale);
+}
+
 }  // namespace
 
 // Return codes: 0 ok, 1 bad shape, 2 GQA ratio not integral, 3 head_dim the
@@ -251,37 +272,28 @@ extern "C" int hipengine_dense_flash_prefill_bf16(
   if (num_heads % num_kv_heads != 0) {
     return 2;
   }
-  if (head_dim != 128) {
-    return 3;
-  }
   if (keys < tokens) {
     // The key frame starts at `keys - tokens`; a shorter key range cannot hold
     // the prompt's own positions.
     return 1;
   }
 
-  // Wide prompts get two rows per warp, so a K/V slice serves 16 rows; short
-  // ones get one, because a half-empty block would only add LDS pressure.
-  if (tokens > 8) {
-    constexpr int kRows = kWarps * 2;
-    const size_t shared_bytes = static_cast<size_t>(kRows * 128) * sizeof(float) +
-        static_cast<size_t>(2 * kKeyTile * (128 + 2)) * sizeof(uint16_t) +
-        static_cast<size_t>(kRows * kKeyTile) * sizeof(float);
-    const dim3 grid(static_cast<unsigned int>(num_heads),
-                    static_cast<unsigned int>((tokens + kRows - 1) / kRows));
-    hipLaunchKernelGGL((dense_flash_prefill_kernel<128, 2>), grid, dim3(kThreads),
-                       shared_bytes, stream, query, key, value, keep_mask, out,
-                       tokens, keys, num_heads, num_kv_heads, scale);
-  } else {
-    constexpr int kRows = kWarps;
-    const size_t shared_bytes = static_cast<size_t>(kRows * 128) * sizeof(float) +
-        static_cast<size_t>(2 * kKeyTile * (128 + 2)) * sizeof(uint16_t) +
-        static_cast<size_t>(kRows * kKeyTile) * sizeof(float);
-    const dim3 grid(static_cast<unsigned int>(num_heads),
-                    static_cast<unsigned int>((tokens + kRows - 1) / kRows));
-    hipLaunchKernelGGL((dense_flash_prefill_kernel<128, 1>), grid, dim3(kThreads),
-                       shared_bytes, stream, query, key, value, keep_mask, out,
-                       tokens, keys, num_heads, num_kv_heads, scale);
+  const auto run = [&](auto width) {
+    constexpr int HD = decltype(width)::value;
+    if (tokens > 8)
+      launch<HD, 2>(query, key, value, keep_mask, out, tokens, keys, num_heads, num_kv_heads, scale, stream);
+    else
+      launch<HD, 1>(query, key, value, keep_mask, out, tokens, keys, num_heads, num_kv_heads, scale, stream);
+  };
+  switch (head_dim) {
+    case 32: run(std::integral_constant<int, 32>{}); break;
+    case 64: run(std::integral_constant<int, 64>{}); break;
+    case 96: run(std::integral_constant<int, 96>{}); break;
+    case 128: run(std::integral_constant<int, 128>{}); break;
+    case 160: run(std::integral_constant<int, 160>{}); break;
+    case 192: run(std::integral_constant<int, 192>{}); break;
+    case 256: run(std::integral_constant<int, 256>{}); break;
+    default: return 3;
   }
   return hipGetLastError() == hipSuccess ? 0 : 4;
 }

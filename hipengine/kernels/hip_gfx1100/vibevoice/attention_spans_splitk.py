@@ -50,8 +50,8 @@ _ARGTYPES_WORKSPACE = (_I, _I, _I, _I)
 # per-KV-head ratio. Anything else takes the strict span kernel.
 SUPPORTED_HEAD_DIM = 128
 SUPPORTED_Q_PER_KV = (1, 2, 4, 8)
-# The kernel stages one split's scores in shared memory and bounds the grid by this,
-# and the runtime sizes its workspace for it, so it is the ceiling for every plan.
+# Splits per KV head while they can still hold the context at MAX_CHUNK tokens each.
+# A longer context takes as many more as it needs (see max_splits).
 MAX_SPLITS = 64
 # A split is worth cutting while it still holds enough tokens to keep the block's
 # eight warps busy; below this the split adds a combine pass and a block launch for
@@ -133,6 +133,12 @@ class SplitPlan:
         return self.splits * self.chunk
 
 
+def max_splits(context: int) -> int:
+    """The most splits a plan for ``context`` uses; the runtime sizes its workspace for it."""
+
+    return max(MAX_SPLITS, -(-int(context) // MAX_CHUNK))
+
+
 def plan_split(
     context: int,
     kv_heads: int,
@@ -152,7 +158,7 @@ def plan_split(
       the same fill. This bound only decides the answer when the context is short
       enough that the chunk target alone would under-fill the device.
 
-    ``MIN_CHUNK`` and ``MAX_SPLITS`` bound the result, so a short context on a wide
+    ``MIN_CHUNK`` and :func:`max_splits` bound the result, so a short context on a wide
     device does not split into blocks that each hold a token or two. ``compute_units``
     is the device's CU count from :func:`hipengine.core.hip.device_compute_units`;
     ``None`` falls back to :data:`DEFAULT_COMPUTE_UNITS`, the smallest target part.
@@ -166,7 +172,7 @@ def plan_split(
 
     by_chunk = -(-context // CHUNK_TARGET)
     by_device = -(-(per_unit * units) // kv_heads)
-    splits = min(MAX_SPLITS, max(by_chunk, by_device))
+    splits = min(max_splits(context), max(by_chunk, by_device))
     splits = max(1, min(splits, -(-context // MIN_CHUNK)))
     chunk = -(-context // splits)
     return SplitPlan(splits=splits, chunk=chunk)
@@ -222,8 +228,8 @@ def vv_attention_spans_splitk(
     live = max(1, int(spans.max_live_count))
     effective = min(max(1, int(context)), live)
     plan = plan or plan_split(effective, kv_heads, compute_units=compute_units)
-    if not 0 < plan.splits <= MAX_SPLITS:
-        raise ValueError(f"splits must be in [1, {MAX_SPLITS}], got {plan.splits}")
+    if not 0 < plan.splits <= max_splits(effective):
+        raise ValueError(f"splits must be in [1, {max_splits(effective)}], got {plan.splits}")
     if not 0 < plan.chunk <= MAX_CHUNK:
         raise ValueError(f"chunk must be in [1, {MAX_CHUNK}], got {plan.chunk}")
     if plan.covers < effective:

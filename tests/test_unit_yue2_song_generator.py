@@ -19,6 +19,7 @@ import pytest
 
 from hipengine.generation.yue2_song import (
     DEFAULT_AR_CONTEXT,
+    MODEL_CONTEXT,
     VAE_ENV,
     VAE_REPO_DIRNAME,
     YuE2SongGenerator,
@@ -434,13 +435,13 @@ def test_the_declared_resident_context_sizes_the_ar_context(tmp_path) -> None:
     assert generator.max_context == 8192
 
 
-def test_a_context_beyond_the_span_attention_bound_is_refused(tmp_path) -> None:
-    from hipengine.runtime.yue2_ar import SPAN_ATTENTION_MAX_CONTEXT
-
+def test_the_context_covers_the_checkpoint_and_no_more(tmp_path) -> None:
     generator, _session = _generator(tmp_path)
     with pytest.raises(ValueError) as excinfo:
-        generator.declare_max_sequence_length(SPAN_ATTENTION_MAX_CONTEXT + 1)
-    assert str(SPAN_ATTENTION_MAX_CONTEXT) in str(excinfo.value)
+        generator.declare_max_sequence_length(MODEL_CONTEXT + 1)
+    assert str(MODEL_CONTEXT) in str(excinfo.value)
+    generator.declare_max_sequence_length(MODEL_CONTEXT)
+    assert generator.max_context == MODEL_CONTEXT
     with pytest.raises(ValueError):
         YuE2SongGenerator(tmp_path, vae_path=tmp_path, max_context=0)
 

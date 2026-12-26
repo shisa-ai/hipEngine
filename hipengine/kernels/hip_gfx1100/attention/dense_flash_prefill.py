@@ -14,7 +14,7 @@ and folds each slice in with an online softmax. Shared memory does not mention
 Geometry this kernel executes, each a return code in the HIP source re-checked
 here so the failure is a named Python error:
 
-* ``head_dim == 128`` -- the register tile is specialized for it.
+* ``head_dim`` in ``SUPPORTED_HEAD_DIMS`` -- the register tile is specialized for each.
 * ``num_heads % num_kv_heads == 0`` -- grouped-query attention, any ratio.
 * ``keys >= tokens`` -- rows occupy the last ``tokens`` positions of the key
   frame, which is the contiguous-prompt case.
@@ -37,13 +37,13 @@ _SOURCE = Path(__file__).with_name("dense_flash_prefill.hip")
 _OUTPUT_NAME = "dense_flash_prefill.so"
 _SYMBOL = "hipengine_dense_flash_prefill_bf16"
 
-SUPPORTED_HEAD_DIM = 128
+SUPPORTED_HEAD_DIMS = (32, 64, 96, 128, 160, 192, 256)
 KEY_TILE = 64
 
 _RETURN_CODES = {
     1: "tokens, keys, heads, and head_dim must be positive with keys >= tokens",
     2: "num_heads must be a multiple of num_kv_heads",
-    3: f"head_dim must be {SUPPORTED_HEAD_DIM} (the register tile is specialized for it)",
+    3: f"head_dim must be one of {SUPPORTED_HEAD_DIMS} (the register tile is specialized for each)",
     4: "kernel launch failed",
 }
 
@@ -105,7 +105,7 @@ def dense_flash_prefill_admits(
         return _RETURN_CODES[1]
     if int(num_heads) % int(num_kv_heads):
         return _RETURN_CODES[2]
-    if int(head_dim) != SUPPORTED_HEAD_DIM:
+    if int(head_dim) not in SUPPORTED_HEAD_DIMS:
         return _RETURN_CODES[3]
     return None
 

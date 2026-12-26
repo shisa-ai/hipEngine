@@ -53,7 +53,7 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Latent MoE | 512 experts, top-10, expert latent 768, expert hidden 4096, 1 shared expert, routed scale 3.16 |
 | Normalization / activation | RMSNorm eps 1e-5; activation clamp scale 16 |
 | Vocabulary / head | 262144, untied BF16 LM head |
-| Context | checkpoint declares 1,048,576; default context is 32768; set `max_sequence_length` or `--max-context-tokens` for more |
+| Context | checkpoint declares 1,048,576; the default is that or [what memory holds](../API.md#context-length), and at least 32768; set `max_sequence_length` or `--max-context-tokens` to choose |
 | KV pool | requests and stored prefixes share pages: 4 GiB, or one full context if that is larger, or every slot (at least four with the prefix cache on) at full context if that is smaller. A request reserves its prompt and output limit and queues until they fit |
 | Stored prefixes | recurrent state at the last two 512-token positions of a prompt, 28 MB each, within a quarter of the free memory and at most 32 GiB; their KV pages are shared with the pool. Earlier turns of a conversation are dropped first. A beginning that several prompts share counts as much as a latest turn |
 | Prompt calls | 4096 tokens until a request generates, then 512; stops at the last two 512-token positions when the prefix cache is on |

@@ -329,7 +329,7 @@ def _span_arguments(spans, rows):
             or spans.token_positions.dtype != DType.INT64 or spans.row_positions.dtype != DType.INT64
             or spans.row_positions.numel != rows or spans.max_live_count != spans.base_offsets.numel
             or spans.token_positions.numel != spans.max_live_count or spans.evict_mask.numel != spans.max_live_count
-            or not 0 < spans.max_live_count <= 16000):
+            or spans.max_live_count <= 0):
         raise ValueError('VibeVoice requires uniform BF16 block-size-one spans with complete position/mask metadata')
     return (spans.base_offsets.ptr,spans.live_counts.ptr,spans.token_positions.ptr,
             spans.evict_mask.ptr,spans.row_positions.ptr)

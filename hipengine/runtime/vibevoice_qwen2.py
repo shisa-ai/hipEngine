@@ -177,8 +177,8 @@ class VibevoiceQwen2Runtime:
         backend: str = "auto",
         prefill_variant: str = "hipblaslt",
     ) -> None:
-        if isinstance(max_context, bool) or not isinstance(max_context, Integral) or not 0 < max_context <= 16000:
-            raise ValueError("max_context must be an integer in [1, 16000]")
+        if isinstance(max_context, bool) or not isinstance(max_context, Integral) or max_context <= 0:
+            raise ValueError("max_context must be a positive integer")
         if prefill_variant not in {'strict','hipblaslt'}:
             raise ValueError('prefill_variant must be strict or hipblaslt')
         self.prefill_variant = prefill_variant

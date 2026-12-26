@@ -435,7 +435,7 @@ def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
 # ---------------------------------------------------- strided attention
 
 @pytest.mark.parametrize('tokens,seq', [(1, 17), (7, 63), (33, 64), (127, 65), (128, 512), (129, 1023),
-                                        (17, 8192), (4096, 33)])
+                                        (17, 8192), (4096, 33), (1, 1 << 20)])
 def test_hy4_half_values(tokens, seq):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, value_scratch_bytes
@@ -745,7 +745,8 @@ def test_sparse_history_score_precision(count):
 
 
 @pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1), (16385, 1), (16390, 7),
-                                       (40001, 3), (131071, 1)])
+                                       (40001, 3), (131071, 1), (131072, 1), (131070, 7), (147457, 1), (262143, 3),
+                                       (600001, 2), ((1 << 20) - 1, 1), (1500001, 3)])
 def test_sparse_history_selection(pos, count):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.cpu_reference.hy4 import selected_positions
@@ -791,6 +792,54 @@ def test_sparse_history_selection(pos, count):
                 assert np.isnan(rows[len(expected):]).all()
     finally:
         _release(rt, *allocations)
+
+
+@pytest.mark.parametrize('tokens', [1, 7, 31, 32, 33, 4096])
+def test_sparse_products(tokens):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.cpu_reference.hy4 import mla_attend
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, sparse_products, wmma_scores
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sink_softmax_rows
+    from hipengine.runtime.hy4_attention import strided_attention
+
+    rt, rng = get_hip_runtime(), _rng()
+    pos = 16387
+    keys = rng.standard_normal((pos + tokens, 576), dtype=np.float32)
+    q = rng.standard_normal((tokens, 32, 576), dtype=np.float32)
+    sinks = rng.standard_normal(32, dtype=np.float32)
+    sinks[0] = 10
+    groups = np.full((tokens, 517), -1, np.int32)
+    for t in range(tokens):
+        groups[t, :511] = rng.choice((pos + t) // 4, 511, replace=False)
+    ptrs = []
+    try:
+        for array in (q, keys, sinks, groups):
+            ptrs.append(_upload(array, rt)[0])
+        query, cache, sink, active = ptrs
+        ptrs.append(rt.malloc(tokens * 32 * 2048 * 4))
+        ptrs.append(rt.malloc(tokens * 32 * 512 * 4))
+        scores, out = ptrs[-2:]
+        if tokens == 1:  # Single-token decode normally uses its own fused kernel.
+            sparse_products(query, cache, scores, active, tokens, pos, groups.shape[1], runtime=rt)
+            hy4_sink_softmax_rows(scores, sink, tokens, 32, 2048, pos, 0, 0, 1 / 16, runtime=rt)
+            sparse_products(scores, cache, out, active, tokens, pos, groups.shape[1], value=True, runtime=rt)
+        else:
+            strided_attention(None, query, cache, scores, out, sink, tokens, 32, 576, 512, pos + tokens,
+                              pos, 0, 0, 1 / 16, runtime=rt, score_product=wmma_scores, value_product=half_values,
+                              active=active, active_stride=groups.shape[1])
+        got = _download(out, (tokens, 32, 512), np.float32, rt)
+        assert np.isfinite(got).all()
+        for t in sorted({0, tokens // 2, *range(max(0, tokens - 4), tokens)}):
+            selected = (groups[t, :511, None] * 4 + np.arange(4)).ravel()
+            ids = np.r_[selected, np.arange((pos + t) // 4 * 4, pos + t + 1)]
+            k = keys[ids].astype(np.float64)
+            ref = mla_attend(q[t].astype(np.float64), k, k[:, :512], sinks.astype(np.float64), 1 / 16)
+            delta = got[t] - ref
+            rel = np.linalg.norm(delta) / np.linalg.norm(ref)
+            print(tokens, t, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
+            assert rel <= 2e-3
+    finally:
+        _release(rt, *ptrs)
 
 
 # ------------------------------------------------------ fused single-token attention

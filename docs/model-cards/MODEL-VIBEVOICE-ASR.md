@@ -17,7 +17,8 @@ and the template follow the HF processor. Duration uses the original sample
 count; the encoder pads the final partial frame. Each result exposes raw text,
 validated segments (or `None`), token IDs and `eos`/`length` finish status.
 Requests on one initialized generator serialize access to scratch and KV.
-The default context capacity is 4096 tokens (configurable up to 16000).
+The context can be as long as the checkpoint's 131,072 tokens. The default is
+that or [what memory holds](../API.md#context-length), and at least 4096.
 The public adapter uses strict GEMM and incremental prefill fallbacks; optimized
 arithmetic remains a low-level qualification candidate. No production profile
 is registered for this model yet. Multi-category quality, full-logit production

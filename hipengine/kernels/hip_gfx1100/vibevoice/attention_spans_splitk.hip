@@ -326,7 +326,7 @@ extern "C" int hipengine_vv_attention_spans_splitk(
     float scale,
     hipStream_t stream) {
   if (rows <= 0 || q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0
-      || num_splits <= 0 || num_splits > 64 || chunk <= 0 || chunk > 256
+      || num_splits <= 0 || chunk <= 0 || chunk > 256
       || workspace == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }

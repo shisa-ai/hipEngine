@@ -71,7 +71,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
         from hipengine.runtime.hy4_dfly import Hy4DflySession
 
         return Hy4DflySession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
-                              drafter=self.model.dfly)
+                              drafter=self.model.dfly, make_room=self._make_room)
 
     # Images: the chat template renders a placeholder for each typed part.
     _vision = _recent_images = None

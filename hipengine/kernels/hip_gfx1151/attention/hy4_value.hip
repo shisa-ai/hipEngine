@@ -109,7 +109,61 @@ __global__ void attention_wmma(const h16* __restrict__ p, const h16* __restrict_
     }
   }
 }
+// Each query selects different groups. A wave shares 16 cache columns
+// between both sets of 16 heads, without materializing a per-query KV copy.
+__device__ int selected_row(const int* groups, int pos, int s) {
+  return 4 * (s < 2044 ? groups[s / 4] : pos / 4) + (s & 3);
+}
+
+template<bool Value>
+__global__ void sparse_wmma(const float* x, const float* keys, float* out, const int* active,
+                            int tokens, int pos0, int stride) {
+  const int t = blockIdx.y, pos = pos0 + t;
+  const int* groups = active + (int64_t)t * stride;
+  const int lane = threadIdx.x & 15, col = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + lane;
+  const int valid = 2045 + (pos & 3);
+  constexpr int reduction = Value ? 2048 : 576;
+  const int src = Value ? 0 : selected_row(groups, pos, min(col, valid - 1));
+  f8 acc[2] = {};
+  for (int k = 0; k < reduction; k += 16) {
+    h16 b = {};
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      if (!Value) b[j] = keys[src * 576 + k + j];
+      else if (k + j < valid) b[j] = keys[selected_row(groups, pos, k + j) * 576 + col];
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int head = i * 16 + lane;
+      const int row = Value ? head * tokens + t : t * 32 + head;
+      h16 a;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) a[j] = x[row * reduction + k + j];
+      acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int head = i * 16 + 2 * j + ((threadIdx.x >> 4) & 1);
+      if (Value) out[(t * 32 + head) * 512 + col] = acc[i][j];
+      else out[(head * tokens + t) * 2048 + col] = col < valid ? acc[i][j] : -INFINITY;
+    }
+  }
+}
 }  // namespace
+
+extern "C" int hipengine_hy4_sparse_wmma(const float* x, const float* keys, float* out, const int* active,
+                                         int tokens, int pos, int stride, int value, hipStream_t stream) {
+  if (tokens < 1 || tokens > 16384 || pos < 2048 || pos > INT_MAX / 576 - tokens || stride < 511)
+    return hipErrorInvalidValue;
+  if (value)
+    sparse_wmma<true><<<dim3(8, tokens), 128, 0, stream>>>(x, keys, out, active, tokens, pos, stride);
+  else
+    sparse_wmma<false><<<dim3(32, tokens), 128, 0, stream>>>(x, keys, out, active, tokens, pos, stride);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_hy4_value_wmma(const float* keys, const float* p, float* out, h16* scratch,
                                          int tokens, int heads, int dim, int rank, int seq, int pos0, int window,

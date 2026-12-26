@@ -168,9 +168,7 @@ def test_context_beyond_trained_positions_runs_with_a_warning(caplog) -> None:
 
     from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
 
-    owner = SimpleNamespace(
-        weight_index=SimpleNamespace(metadata={"muse-glimmer.context_length": 131072})
-    )
+    owner = SimpleNamespace(_declared_context=lambda: 131072)
     with caplog.at_level("WARNING"):
         assert MuseGlimmerGGUFGenerator._validate_context(owner, 131072) == 131072
     assert not caplog.records

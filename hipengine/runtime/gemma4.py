@@ -96,7 +96,6 @@ from hipengine.runtime.gguf_linear import (
 )
 from hipengine.runtime.gemma4_int8_kv import (
     Gemma4Int8KVCache,
-    int8_kv_consumer_shared_bytes,
     int8_kv_resident_bytes,
 )
 
@@ -784,8 +783,7 @@ def gemma4_require_context_capacity(
     BF16 256/512-head attention moves its logits to request-owned global scratch
     when a resident row would exceed the LDS budget, so that geometry is
     servable at any key count. Other BF16 geometries are charged the layer's
-    actual key band. The INT8 consumer has its own context-sized LDS contract
-    and is checked separately.
+    actual key band. The INT8 consumer walks its keys in tiles and has no bound.
 
     ``gemma4_attention_serves_keys`` holds the strict kernel to one logit per
     live key in LDS. Each layer is charged the key count it actually presents,
@@ -816,10 +814,7 @@ def gemma4_require_context_capacity(
     if resolved == "auto":
         resolved = "bf16"
     if resolved == "int8_per_token_head":
-        for attention in config.attention:
-            int8_kv_consumer_shared_bytes(
-                capacity=int(capacity), head_dim=attention.head_dim
-            )
+        # The INT8 kernels walk a longer history in tiles, so every capacity runs.
         return
     for attention in config.attention:
         keys = gemma4_layer_key_count(attention, capacity, rows=int(rows))

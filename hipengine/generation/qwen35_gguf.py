@@ -5357,7 +5357,7 @@ class Qwen35GGUFBringupGenerator:
             weights["token_embd.weight"][1],
         ).astype(np.float32, copy=False)
         rope_cos, rope_sin = _gguf_rope_tables(
-            max_positions=262144,
+            max_positions=int(config.context_length),
             rotary_dim=int(config.rope_dimension_count),
             base=float(config.rope_freq_base),
         )

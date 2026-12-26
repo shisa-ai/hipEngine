@@ -105,6 +105,13 @@ __device__ inline bool gemma4_int8_slot_visible(
   return true;
 }
 
+// Scores a workgroup keeps at once: the 64 KiB of shared memory less the query
+// row and two reduction slots per warp.
+__host__ __device__ inline int64_t gemma4_int8_score_tile(int64_t capacity, int64_t head_dim) {
+  const int64_t most = 64 * 1024 / 4 - head_dim - 2 * (kGemma4Int8AttentionThreads / kGemma4Int8WarpSize);
+  return capacity < most ? capacity : most;
+}
+
 template <typename scale_t>
 __global__ __launch_bounds__(kGemma4Int8AttentionThreads) void
 gemma4_attention_decode_int8_per_token_head_kernel(
@@ -152,8 +159,12 @@ gemma4_attention_decode_int8_per_token_head_kernel(
       row_positions != nullptr ? row_positions[0] : context_len - 1;
 
   extern __shared__ float shared[];
-  float* scores = shared;                    // [capacity]
-  float* q_shared = scores + capacity;       // [head_dim]
+  // One score per slot while the row fits. A longer row is scored again per
+  // tile for the value pass, with the same arithmetic in the same order.
+  const int64_t tile = gemma4_int8_score_tile(capacity, head_dim);
+  const bool whole = context_len <= tile;
+  float* scores = shared;                    // [tile]
+  float* q_shared = scores + tile;           // [head_dim]
   float* warp_buf = q_shared + head_dim;     // [num_warps]
   int* warp_flags = reinterpret_cast<int*>(warp_buf + blockDim.x / warpSize);  // [num_warps]
 
@@ -202,7 +213,7 @@ gemma4_attention_decode_int8_per_token_head_kernel(
       }
     }
     if (lane_id == 0) {
-      scores[slot] = score;
+      if (whole) scores[slot] = score;
       if (visible) {
         if (ok && isfinite(score)) {
           local_max = fmaxf(local_max, score);
@@ -242,12 +253,24 @@ gemma4_attention_decode_int8_per_token_head_kernel(
 
   // Pass 2: denominator. Masked slots stay zero even when the whole row is
   // masked (row_max is -inf), because a non-finite score is never exponentiated.
+  // Pass 1 found every visible slot valid, so a second look needs no checks.
+  const auto weight_of = [&](int64_t slot) {
+    if (!gemma4_int8_slot_visible(token_positions, evict_mask, slot, query_position, sliding_window)) {
+      return 0.0f;
+    }
+    const int64_t scale_offset =
+        (static_cast<int64_t>(base_offsets[slot / block_size]) * block_size + slot % block_size) *
+            num_kv_heads + kv_head;
+    const float score = gemma4_int8_dot(q_shared, key_cache + scale_offset * head_dim,
+                                        gemma4_int8_scale_to_float(k_scale[scale_offset]), head_dim) * scale;
+    return expf(score - row_max);
+  };
   float local_sum = 0.0f;
   for (int64_t slot = warp_id; slot < context_len; slot += num_warps) {
+    const float again = whole ? 0.0f : weight_of(slot);
     if (lane_id == 0) {
-      const float score = scores[slot];
-      const float weight = isfinite(score) ? expf(score - row_max) : 0.0f;
-      scores[slot] = weight;
+      const float weight = !whole ? again : isfinite(scores[slot]) ? expf(scores[slot] - row_max) : 0.0f;
+      if (whole) scores[slot] = weight;
       local_sum += weight;
     }
   }
@@ -271,22 +294,33 @@ gemma4_attention_decode_int8_per_token_head_kernel(
   // Pass 3: weighted value sum. Weights are normalised in `scores`. A masked
   // slot has weight 0 and is skipped, so a poisoned masked V scale never
   // participates; a visible non-finite V propagates as NaN.
-  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
-    float acc = 0.0f;
-    for (int64_t slot = 0; slot < context_len; ++slot) {
-      const float weight = scores[slot] * inv_denom;
-      if (!(weight > 0.0f)) {
-        continue;
+  for (int64_t first = 0; first < context_len; first += tile) {
+    const int64_t end = min(first + tile, context_len);
+    if (!whole) {
+      for (int64_t slot = first + warp_id; slot < end; slot += num_warps) {
+        const float weight = weight_of(slot);
+        if (lane_id == 0) scores[slot - first] = weight;
       }
-      const int64_t logical_block = slot / block_size;
-      const int64_t physical_block = static_cast<int64_t>(base_offsets[logical_block]);
-      const int64_t block_offset = slot - logical_block * block_size;
-      const int64_t physical_slot = physical_block * block_size + block_offset;
-      const int64_t scale_offset = physical_slot * num_kv_heads + kv_head;
-      const float v_s = gemma4_int8_scale_to_float(v_scale[scale_offset]);
-      acc += weight * (static_cast<float>(value_cache[scale_offset * head_dim + dim]) * v_s);
+      __syncthreads();
     }
-    out[q_head * head_dim + dim] = acc;
+    for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+      float acc = first ? out[q_head * head_dim + dim] : 0.0f;
+      for (int64_t slot = first; slot < end; ++slot) {
+        const float weight = scores[slot - first] * inv_denom;
+        if (!(weight > 0.0f)) {
+          continue;
+        }
+        const int64_t logical_block = slot / block_size;
+        const int64_t physical_block = static_cast<int64_t>(base_offsets[logical_block]);
+        const int64_t block_offset = slot - logical_block * block_size;
+        const int64_t physical_slot = physical_block * block_size + block_offset;
+        const int64_t scale_offset = physical_slot * num_kv_heads + kv_head;
+        const float v_s = gemma4_int8_scale_to_float(v_scale[scale_offset]);
+        acc += weight * (static_cast<float>(value_cache[scale_offset * head_dim + dim]) * v_s);
+      }
+      out[q_head * head_dim + dim] = acc;
+    }
+    __syncthreads();
   }
 }
 
@@ -306,7 +340,7 @@ gemma4_attention_decode_int8_per_token_head_kernel(
 //     over-capacity count is a NaN row; a row whose position leaves no visible
 //     slot is all-masked and returns zeros.
 //   * One block per (query row, query head): `blockIdx.x` is the query head and
-//     `blockIdx.y` is the row. Shared scratch is bounded by `capacity`.
+//     `blockIdx.y` is the row. Shared scratch holds one tile of scores.
 //
 // The failure policy is the decode consumer's, scoped per (row, head): a
 // visible out-of-range page id, a visible non-finite logit, or a visible
@@ -359,8 +393,12 @@ gemma4_attention_prefill_int8_per_token_head_kernel(
       row_positions != nullptr ? row_positions[row] : context_len - 1;
 
   extern __shared__ float shared[];
-  float* scores = shared;                    // [capacity]
-  float* q_shared = scores + capacity;       // [head_dim]
+  // One score per slot while the row fits. A longer row is scored again per
+  // tile for the value pass, with the same arithmetic in the same order.
+  const int64_t tile = gemma4_int8_score_tile(capacity, head_dim);
+  const bool whole = context_len <= tile;
+  float* scores = shared;                    // [tile]
+  float* q_shared = scores + tile;           // [head_dim]
   float* warp_buf = q_shared + head_dim;     // [num_warps]
   int* warp_flags = reinterpret_cast<int*>(warp_buf + blockDim.x / warpSize);  // [num_warps]
 
@@ -409,7 +447,7 @@ gemma4_attention_prefill_int8_per_token_head_kernel(
       }
     }
     if (lane_id == 0) {
-      scores[slot] = score;
+      if (whole) scores[slot] = score;
       if (visible) {
         if (ok && isfinite(score)) {
           local_max = fmaxf(local_max, score);
@@ -449,12 +487,24 @@ gemma4_attention_prefill_int8_per_token_head_kernel(
 
   // Pass 2: denominator. Masked slots stay zero even when the whole row is
   // masked (row_max is -inf), because a non-finite score is never exponentiated.
+  // Pass 1 found every visible slot valid, so a second look needs no checks.
+  const auto weight_of = [&](int64_t slot) {
+    if (!gemma4_int8_slot_visible(token_positions, evict_mask, slot, query_position, sliding_window)) {
+      return 0.0f;
+    }
+    const int64_t scale_offset =
+        (static_cast<int64_t>(base_offsets[slot / block_size]) * block_size + slot % block_size) *
+            num_kv_heads + kv_head;
+    const float score = gemma4_int8_dot(q_shared, key_cache + scale_offset * head_dim,
+                                        gemma4_int8_scale_to_float(k_scale[scale_offset]), head_dim) * scale;
+    return expf(score - row_max);
+  };
   float local_sum = 0.0f;
   for (int64_t slot = warp_id; slot < context_len; slot += num_warps) {
+    const float again = whole ? 0.0f : weight_of(slot);
     if (lane_id == 0) {
-      const float score = scores[slot];
-      const float weight = isfinite(score) ? expf(score - row_max) : 0.0f;
-      scores[slot] = weight;
+      const float weight = !whole ? again : isfinite(scores[slot]) ? expf(scores[slot] - row_max) : 0.0f;
+      if (whole) scores[slot] = weight;
       local_sum += weight;
     }
   }
@@ -478,22 +528,33 @@ gemma4_attention_prefill_int8_per_token_head_kernel(
   // Pass 3: weighted value sum. Weights are normalised in `scores`. A masked
   // slot has weight 0 and is skipped, so a poisoned masked V scale never
   // participates; a visible non-finite V propagates as NaN.
-  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
-    float acc = 0.0f;
-    for (int64_t slot = 0; slot < context_len; ++slot) {
-      const float weight = scores[slot] * inv_denom;
-      if (!(weight > 0.0f)) {
-        continue;
+  for (int64_t first = 0; first < context_len; first += tile) {
+    const int64_t end = min(first + tile, context_len);
+    if (!whole) {
+      for (int64_t slot = first + warp_id; slot < end; slot += num_warps) {
+        const float weight = weight_of(slot);
+        if (lane_id == 0) scores[slot - first] = weight;
       }
-      const int64_t logical_block = slot / block_size;
-      const int64_t physical_block = static_cast<int64_t>(base_offsets[logical_block]);
-      const int64_t block_offset = slot - logical_block * block_size;
-      const int64_t physical_slot = physical_block * block_size + block_offset;
-      const int64_t scale_offset = physical_slot * num_kv_heads + kv_head;
-      const float v_s = gemma4_int8_scale_to_float(v_scale[scale_offset]);
-      acc += weight * (static_cast<float>(value_cache[scale_offset * head_dim + dim]) * v_s);
+      __syncthreads();
     }
-    out_row[dim] = acc;
+    for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+      float acc = first ? out_row[dim] : 0.0f;
+      for (int64_t slot = first; slot < end; ++slot) {
+        const float weight = scores[slot - first] * inv_denom;
+        if (!(weight > 0.0f)) {
+          continue;
+        }
+        const int64_t logical_block = slot / block_size;
+        const int64_t physical_block = static_cast<int64_t>(base_offsets[logical_block]);
+        const int64_t block_offset = slot - logical_block * block_size;
+        const int64_t physical_slot = physical_block * block_size + block_offset;
+        const int64_t scale_offset = physical_slot * num_kv_heads + kv_head;
+        const float v_s = gemma4_int8_scale_to_float(v_scale[scale_offset]);
+        acc += weight * (static_cast<float>(value_cache[scale_offset * head_dim + dim]) * v_s);
+      }
+      out_row[dim] = acc;
+    }
+    __syncthreads();
   }
 }
 
@@ -526,12 +587,9 @@ int launch_gemma4_attention_decode_int8_per_token_head(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const size_t shared_bytes =
-      static_cast<size_t>(capacity + head_dim + 2 * (kGemma4Int8AttentionThreads /
-                                                      kGemma4Int8WarpSize)) *
+      static_cast<size_t>(gemma4_int8_score_tile(capacity, head_dim) + head_dim +
+                          2 * (kGemma4Int8AttentionThreads / kGemma4Int8WarpSize)) *
       sizeof(float);
-  if (shared_bytes > 64 * 1024) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
   hipLaunchKernelGGL(
       HIP_KERNEL_NAME(gemma4_attention_decode_int8_per_token_head_kernel<scale_t>),
       dim3(static_cast<unsigned int>(num_q_heads)),
@@ -592,12 +650,9 @@ int launch_gemma4_attention_prefill_int8_per_token_head(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const size_t shared_bytes =
-      static_cast<size_t>(capacity + head_dim + 2 * (kGemma4Int8AttentionThreads /
-                                                      kGemma4Int8WarpSize)) *
+      static_cast<size_t>(gemma4_int8_score_tile(capacity, head_dim) + head_dim +
+                          2 * (kGemma4Int8AttentionThreads / kGemma4Int8WarpSize)) *
       sizeof(float);
-  if (shared_bytes > 64 * 1024) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
   hipLaunchKernelGGL(
       HIP_KERNEL_NAME(gemma4_attention_prefill_int8_per_token_head_kernel<scale_t>),
       dim3(static_cast<unsigned int>(num_q_heads), static_cast<unsigned int>(rows)),

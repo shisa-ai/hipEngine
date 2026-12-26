@@ -288,7 +288,8 @@ def _library():
 @pytest.mark.parametrize(
     "num_q_heads,num_kv_heads,head_dim", _GEOMETRIES, ids=("h8-d256", "h2-d512")
 )
-@pytest.mark.parametrize("context", [1, 137, 256, 257, 1023, 1024, 1025, 4096])
+# 15,856 (h2-d512) and 16,112 (h8-d256) scores fill shared memory; the rest walk tiles.
+@pytest.mark.parametrize("context", [1, 137, 256, 257, 1023, 1024, 1025, 4096, 15856, 15857, 16113, 40001])
 def test_gemma4_int8_decode_matches_oracle_over_context_ladder(
     _library, num_q_heads, num_kv_heads, head_dim, scale_dtype, context
 ) -> None:
@@ -307,8 +308,11 @@ def test_gemma4_int8_decode_matches_oracle_over_context_ladder(
     # signal; the absolute gap grows where a quantized logit shift moves softmax
     # mass between near-tied keys.
     assert np.all(np.isfinite(diagnostic))
-    corr = float(np.corrcoef(expected.ravel(), diagnostic.ravel())[0, 1])
-    assert corr > 0.95, f"quantized/unquantized correlation {corr} too low"
+    # Random keys over longer contexts average to almost nothing, which leaves this
+    # comparison of two CPU references to chance. The kernel was checked above.
+    if context <= 4096:
+        corr = float(np.corrcoef(expected.ravel(), diagnostic.ravel())[0, 1])
+        assert corr > 0.95, f"quantized/unquantized correlation {corr} too low"
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

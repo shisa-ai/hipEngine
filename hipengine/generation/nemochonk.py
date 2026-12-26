@@ -57,6 +57,7 @@ from hipengine.models.nemochonk import (
     NemochonkCapabilityMiss,
     NemochonkSpec,
 )
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.nemochonk_device import (
     NemochonkBatchSegment,
     NemochonkDeviceRunner,
@@ -75,7 +76,8 @@ _SUFFIX_EXTEND_MIN_MATCH = 8
 _MAX_SUFFIX_VERIFY_ROWS = 7
 
 
-# KV storage is allocated up front: about 8 KiB per token and slot for the 422B model. It costs no speed.
+# The window without --max-context-tokens where memory is short; otherwise it grows to the model's length.
+# KV storage is allocated up front: about 8 KiB per token for the 422B model. It costs no speed.
 DEFAULT_CONTEXT_LENGTH = 32768
 # Requests share a KV pool of this size, or of one full context if that is larger. Each reserves room for its
 # prompt and output limit, and waits in the queue until that is free.
@@ -459,7 +461,7 @@ class NemochonkGenerator:
                 f"unsupported NemoChonk execution profile {self.execution_profile!r}"
             )
         self.context_length = (
-            min(self.spec.max_position_embeddings, DEFAULT_CONTEXT_LENGTH)
+            self._default_context()
             if self.context_length is None
             else self._validate_context(self.context_length)
         )
@@ -481,6 +483,15 @@ class NemochonkGenerator:
             target_arch=target_arch,
             use_w8_trunk=use_w8_trunk,
             use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
+        )
+
+    def _default_context(self) -> int:
+        blocks = [block for block in self.spec.blocks if not block.is_gdp]
+        per_token = 2 * (len(blocks) * 2 * self.spec.kv_width
+                         + sum(block.has_indexer for block in blocks) * self.spec.index_head_dim)
+        return default_context_length(
+            self.spec.max_position_embeddings, per_token, weight_file_bytes(self.model_path),
+            at_least=DEFAULT_CONTEXT_LENGTH,
         )
 
     def _validate_context(self, tokens: int) -> int:

@@ -17,6 +17,7 @@ import json
 
 import numpy as np
 
+from hipengine.generation.vibevoice_asr import speech_context
 from hipengine.generation.registry import register_text_generator
 from hipengine.generation.vibevoice_protocol import preprocess_audio
 from hipengine.runtime.vibevoice_tts_session import (
@@ -95,7 +96,7 @@ class VibeVoiceTTSGenerator:
     supports_audio = False
     max_active_requests = 1
 
-    def __init__(self, model_path, *, max_sequence_length=4096, backend="auto",
+    def __init__(self, model_path, *, max_sequence_length=None, backend="auto",
                  tokenizer_model=TOKENIZER_MODEL_ID):
         from hipengine.loading.hf_cache import resolve_model_path
         from hipengine.loading.vibevoice_tts_prompt import load_tts_tokenizer
@@ -104,8 +105,10 @@ class VibeVoiceTTSGenerator:
 
         self._lock = RLock()
         self._closed = False
-        self.max_context = int(max_sequence_length or 4096)
         path = Path(model_path)
+        config = json.loads((path / "config.json").read_text())
+        # A session keeps one history with the script and one without it.
+        self.max_context = speech_context(config["decoder_config"], path, max_sequence_length, caches=2)
         self.tokenizer = load_tts_tokenizer(resolve_model_path(tokenizer_model))
         processor = json.loads((path / "preprocessor_config.json").read_text())
         # The reference-audio contract is the processor's, not a caller's choice:
@@ -118,9 +121,7 @@ class VibeVoiceTTSGenerator:
         }
         self.reference_sample_rate = int(extractor.get("sampling_rate", SAMPLE_RATE))
         self.ddpm_steps = int(
-            json.loads((path / "config.json").read_text())["diffusion_head_config"][
-                "ddpm_num_inference_steps"
-            ]
+            config["diffusion_head_config"]["ddpm_num_inference_steps"]
         )
         weights = load_vibevoice_tts_session(path)
         self.session = VibevoiceTtsSession(weights, max_context=self.max_context)

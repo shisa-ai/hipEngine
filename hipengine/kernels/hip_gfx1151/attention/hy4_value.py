@@ -75,6 +75,19 @@ def _attention_library():
 
 
 @lru_cache(maxsize=1)
+def _sparse_kernel():
+    return signed_kernel_fn(_attention_library(), 'hipengine_hy4_sparse_wmma',
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+def sparse_products(x, keys, out, active, tokens, pos, stride, *, value=False, runtime=None):
+    """32 heads, 576-wide keys, 512 latent values and 511 selected groups plus the causal tail."""
+    status = _sparse_kernel()(x, keys, out, active, tokens, pos, stride, int(value), 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+@lru_cache(maxsize=1)
 def _score_kernel():
     return signed_kernel_fn(_attention_library(), 'hipengine_hy4_score_wmma',
                             (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 7 + (ctypes.c_void_p,), ctypes.c_int)
@@ -103,7 +116,7 @@ def half_values(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, se
                 view=None):
     """Multiply normalized FP16 probabilities and latents, accumulating in FP32."""
     if (not scratch or min(tokens, heads, kv_rank, seq) < 1 or kv_rank % 128 or kv_rank > head_dim
-            or heads > 65535 or seq > 131072 or tokens > 65535
+            or heads > 65535 or tokens > 65535
             or max(tokens * heads * max(kv_rank, seq + 15), head_dim * seq) >= 2**31):
         return False
     status = _value_kernel()(keys, scores, values, scratch, tokens, heads, head_dim, kv_rank, seq, *(view or (seq, 0, 0)), 0)

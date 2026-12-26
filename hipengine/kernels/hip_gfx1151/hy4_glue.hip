@@ -6,6 +6,7 @@
 // summed (the build passes -ffp-contract=off), and the per-stream sums run in
 // stream order. Block reductions necessarily reorder FP32 sums.
 #include <hip/hip_runtime.h>
+#include <climits>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 
@@ -502,17 +503,20 @@ __global__ void hy4_history_scores(const float4* query, const float* weights, co
 }
 
 // Descending score, ascending original position for ties. Padding sorts last.
-// Histories beyond one sort run in two passes: each part of 4,096 groups keeps
-// its best 511 in the row's own output, then a merge sorts those candidates.
-constexpr int kHy4Context = 131072, kHy4Kept = 511, kHy4Part = 4096;
+// Histories beyond one sort run in rounds: each part of 4,096 groups keeps its
+// best 511, then every 8 parts merge into one until a single part is left. A
+// round writes behind the candidates it reads, in the row's own output.
+constexpr int kHy4Kept = 511, kHy4Part = 4096, kHy4Fan = 8;
 template<int N, bool Merge = false>
-__global__ void hy4_history_sort(const float* scores, int* active, int pos, int groups) {
+__global__ void hy4_history_sort(const float* scores, int* active, int pos, int groups, int from, int parts, int to) {
   __shared__ float value[N];
   __shared__ int index[N];
   const int t = blockIdx.x, complete = (pos + t) / 4, part = blockIdx.y;
-  const int candidates = Merge ? (groups + kHy4Part - 1) / kHy4Part * kHy4Kept : 0;
+  int* row = active + (int64_t)t * groups;
+  const int first = from + part * kHy4Fan * kHy4Kept;
+  const int candidates = Merge ? min(parts - part * kHy4Fan, kHy4Fan) * kHy4Kept : 0;
   for (int i = threadIdx.x; i < N; i += blockDim.x) {
-    const int g = !Merge ? part * kHy4Part + i : i < candidates ? active[(int64_t)t * groups + i] : 0x7fffffff;
+    const int g = !Merge ? part * kHy4Part + i : i < candidates ? row[first + i] : 0x7fffffff;
     value[i] = g < complete ? scores[(int64_t)t * groups + g] : -INFINITY;
     index[i] = g;
   }
@@ -530,54 +534,64 @@ __global__ void hy4_history_sort(const float* scores, int* active, int pos, int 
       __syncthreads();
     }
   }
-  int* target = active + (int64_t)t * groups + part * kHy4Kept;
+  int* target = row + to + part * kHy4Kept;
   for (int i = threadIdx.x; i < kHy4Kept; i += blockDim.x) target[i] = index[i];
 }
 
 extern "C" int hipengine_hy4_history(const float4* query, const float* weights, const float4* pools,
                                      float* scores, int* active, int pos, int count, hipStream_t stream) {
-  if (pos < 0 || count < 1 || count > 16384 || pos > kHy4Context - count || pos + count <= 2048)
+  if (pos < 0 || count < 1 || count > 16384 || pos > INT_MAX - count || pos + count <= 2048)
     return hipErrorInvalidValue;
   const int groups = (pos + count - 1) / 4;
   hy4_history_scores<<<dim3((groups + 7) / 8, count), 256, 0, stream>>>(query, weights, pools, scores, pos, groups);
   auto status = hipGetLastError();
   if (status != hipSuccess) return status;
-  if (groups <= 512) hy4_history_sort<512><<<count, 256, 0, stream>>>(scores, active, pos, groups);
-  else if (groups <= 1024) hy4_history_sort<1024><<<count, 256, 0, stream>>>(scores, active, pos, groups);
-  else if (groups <= 2048) hy4_history_sort<2048><<<count, 256, 0, stream>>>(scores, active, pos, groups);
-  else if (groups <= kHy4Part) hy4_history_sort<kHy4Part><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  if (groups <= 512) hy4_history_sort<512><<<count, 256, 0, stream>>>(scores, active, pos, groups, 0, 1, 0);
+  else if (groups <= 1024) hy4_history_sort<1024><<<count, 256, 0, stream>>>(scores, active, pos, groups, 0, 1, 0);
+  else if (groups <= 2048) hy4_history_sort<2048><<<count, 256, 0, stream>>>(scores, active, pos, groups, 0, 1, 0);
   else {
-    const int parts = (groups + kHy4Part - 1) / kHy4Part;
-    hy4_history_sort<kHy4Part><<<dim3(count, parts), 256, 0, stream>>>(scores, active, pos, groups);
-    status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    hy4_history_sort<kHy4Part, true><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+    int parts = (groups + kHy4Part - 1) / kHy4Part, from = 0;
+    hy4_history_sort<kHy4Part><<<dim3(count, parts), 256, 0, stream>>>(scores, active, pos, groups, 0, parts, 0);
+    while (parts > 1) {
+      status = hipGetLastError();
+      if (status != hipSuccess) return status;
+      const int merged = (parts + kHy4Fan - 1) / kHy4Fan, to = merged > 1 ? from + parts * kHy4Kept : 0;
+      hy4_history_sort<kHy4Part, true><<<dim3(count, merged), 256, 0, stream>>>(scores, active, pos, groups, from, parts, to);
+      from = to;
+      parts = merged;
+    }
   }
   return hipGetLastError();
 }
 
+// The bitmap covers 32,768 groups. Longer histories repeat the pass per segment.
+constexpr int kHy4MaskGroups = 32768;
 __global__ void hy4_mask_history(float* scores, const int* active, int pos, int count, int stride) {
-  __shared__ unsigned keep[kHy4Context / 4 / 32];
+  __shared__ unsigned keep[kHy4MaskGroups / 32];
   const int t = blockIdx.x % count, seq = pos + count, complete = (pos + t) / 4;
   const int tid = threadIdx.x;
+  float* row = scores + (int64_t)blockIdx.x * seq;
   if (complete >= 512) {
-    for (int w = tid; w <= complete / 32; w += blockDim.x) keep[w] = 0;
-    __syncthreads();
-    for (int i = tid; i < kHy4Kept; i += blockDim.x) {
-      const int g = active[(int64_t)t * stride + i];
-      atomicOr(keep + g / 32, 1u << (g % 32));
+    for (int first = 0; first < complete; first += kHy4MaskGroups) {
+      const int groups = min(complete - first, kHy4MaskGroups);
+      for (int w = tid; w < (groups + 31) / 32; w += blockDim.x) keep[w] = 0;
+      __syncthreads();
+      for (int i = tid; i < kHy4Kept; i += blockDim.x) {
+        const int g = active[(int64_t)t * stride + i] - first;
+        if (g >= 0 && g < groups) atomicOr(keep + g / 32, 1u << (g % 32));
+      }
+      __syncthreads();
+      for (int s = tid; s < groups * 4; s += blockDim.x)
+        if (!(keep[s / 128] >> (s / 4 % 32) & 1)) row[(int64_t)first * 4 + s] = -INFINITY;
+      __syncthreads();
     }
-    __syncthreads();
   }
-  for (int s = tid; s < seq; s += blockDim.x) {
-    if (s > pos + t || (complete >= 512 && s / 4 < complete && !(keep[s / 128] >> (s / 4 % 32) & 1)))
-      scores[(int64_t)blockIdx.x * seq + s] = -INFINITY;
-  }
+  for (int s = pos + t + 1 + tid; s < seq; s += blockDim.x) row[s] = -INFINITY;
 }
 
 extern "C" int hipengine_hy4_mask_history(float* scores, const int* active, int pos, int count, int heads,
                                           int stride, hipStream_t stream) {
-  if (pos < 0 || count < 1 || count > 16384 || pos > kHy4Context - count || heads <= 0 || heads > 65535 || stride < 0)
+  if (pos < 0 || count < 1 || count > 16384 || pos > INT_MAX - count || heads <= 0 || heads > 65535 || stride < 0)
     return hipErrorInvalidValue;
   hy4_mask_history<<<heads * count, 256, 0, stream>>>(scores, active, pos, count, stride);
   return hipGetLastError();
@@ -592,7 +606,7 @@ __global__ void hy4_gather_history(const float4* keys, const int* active, float4
 
 extern "C" int hipengine_hy4_gather_history(const float4* keys, const int* active, float4* compact, int pos,
                                             hipStream_t stream) {
-  if (pos < 2048 || pos >= kHy4Context) return hipErrorInvalidValue;
+  if (pos < 2048) return hipErrorInvalidValue;
   hy4_gather_history<<<2045 + (pos & 3), 128, 0, stream>>>(keys, active, compact, pos);
   return hipGetLastError();
 }

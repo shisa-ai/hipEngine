@@ -285,7 +285,7 @@ def _library():
 @pytest.mark.parametrize(
     "num_q_heads,num_kv_heads,head_dim", _GEOMETRIES, ids=("h8-d256", "h2-d512")
 )
-@pytest.mark.parametrize("context", [1, 137, 256, 257, 1023, 1024, 1025, 4096])
+@pytest.mark.parametrize("context", [1, 137, 256, 257, 1023, 1024, 1025, 4096, 15857, 33000])
 def test_gemma4_int8_prefill_matches_oracle_over_context_ladder(
     _library, num_q_heads, num_kv_heads, head_dim, scale_dtype, context
 ) -> None:

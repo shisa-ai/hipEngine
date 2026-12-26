@@ -479,15 +479,6 @@ def test_gemma4_int8_prefill_rejects_short_block_table_before_build(monkeypatch)
         _call(spans, max_context_len=8)
 
 
-def test_gemma4_int8_prefill_rejects_oversized_context_before_build(monkeypatch) -> None:
-    _no_build(monkeypatch)
-    spans = _make_spans(
-        base_shape=(4000,), block_size=4, num_kv_heads=2, scale_shape=(4000, 4, 2)
-    )
-    with pytest.raises(ValueError, match="shared memory"):
-        _call(spans, max_context_len=16000, num_kv_heads=2, head_dim=512)
-
-
 def test_gemma4_int8_prefill_rejects_oversized_rows_before_metadata_and_build(
     monkeypatch,
 ) -> None:

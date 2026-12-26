@@ -12,6 +12,22 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.kvcache.prompt_reuse import PromptReuse
 
 
+@pytest.mark.parametrize('pos, compact', [(6143, False), (6144, True), (132096, True)])
+def test_sparse_prefill_crossover(monkeypatch, pos, compact):
+    from hipengine.kernels.hip_gfx1151.attention import hy4_value
+    from hipengine.runtime import hy4_attention
+
+    calls = []
+    monkeypatch.setattr(hy4_value, 'wmma_scores', lambda *a, **kw: calls.append('dense'))
+    monkeypatch.setattr(hy4_value, 'half_values', lambda *a, **kw: True)
+    monkeypatch.setattr(hy4_value, 'sparse_products', lambda *a, **kw: calls.append('compact'))
+    monkeypatch.setattr(hy4_attention, 'hy4_sparse_mask', lambda *a, **kw: calls.append('mask'))
+    monkeypatch.setattr(hy4_attention, 'hy4_sink_softmax_rows', lambda *a, **kw: calls.append(a[4]))
+    hy4_attention.strided_attention(None, 1, 2, 3, 4, 5, 32, 32, 576, 512, pos + 32, pos, 0, 0, 1 / 16,
+                                    active=6, score_product=hy4_value.wmma_scores, value_product=hy4_value.half_values)
+    assert calls == (['compact', 2048, 'compact'] if compact else ['dense', 'mask', pos + 32])
+
+
 def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallback():
     from hipengine.execution_profiles import ExecutionProfile, resolve_default_execution_profile, resolve_runtime_profile
     from hipengine.generation import register_builtin_generators
@@ -49,7 +65,7 @@ class FakeSession:
     closed = 0
     fail_after = None
 
-    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None):
+    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None, make_room=None):
         self.kind = type(self).__name__
         self.needed, self.prompt_length = needed, prompt_length
         self.steps = 0
@@ -119,7 +135,7 @@ def test_sparse_device_capacity_tracks_supported_geometry():
                           kv_rank=512, rope=64, indexed=(True, False), sliding=(False, True), window=512)
     assert sparse_limit(cfg) == 65536
     cfg.context = 1 << 20
-    assert sparse_limit(cfg) == 131072
+    assert sparse_limit(cfg) == 1 << 20
     cfg.context = 8704
     assert sparse_limit(cfg) == 8704
     cfg.pool = 2

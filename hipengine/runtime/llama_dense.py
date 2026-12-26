@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipRuntime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -58,6 +58,7 @@ from hipengine.kernels.hip_gfx1100.rotary.dense_rope import (
 )
 from hipengine.loading.llama_safetensors import LlamaLoadedModel
 from hipengine.quant.bf16_12bit import MAX_ESCAPE_FRACTION
+from hipengine.runtime.context_length import default_context_length
 from hipengine.runtime.llama_prefill import LlamaPrefillRunner
 
 if TYPE_CHECKING:
@@ -97,43 +98,12 @@ def kv_bytes_per_token(spec: "LlamaSpec") -> int:
     return int(spec.num_hidden_layers) * 2 * int(spec.kv_width) * _BF16_NBYTES
 
 
-#: Host- and device-side working set a prefill needs beyond the KV cache and
-#: the resident weights: the attention scratch, logits, and the tokenizer's
-#: buffers. Reserved out of the default context budget so a default that fits
-#: the cache still fits the pass that fills it.
-_PREFILL_SCRATCH_RESERVE = 4 << 30
-
-
 def default_dense_context_length(spec: "LlamaSpec", weight_index: object) -> int:
-    """The context this machine serves by default.
+    """The context this machine serves by default (see :func:`default_context_length`)."""
 
-    The checkpoint's positions, capped by the cache that fits beside the weights
-    this checkpoint will occupy. The cap is memory, not a round number: it is
-    derived from ``hipMemGetInfo`` and the index's own tensor shapes, so the same
-    checkpoint gets a larger default on a larger card and a smaller one where it
-    would not fit.
-
-    Half of the post-weights budget is available to the cache, so a default
-    context never leaves the machine with less free memory than the cache itself
-    holds. Asking for a larger ``context_length`` is honoured; if it does not fit
-    the allocation fails, which is a resource error, not a refusal.
-    """
-
-    checkpoint = max_dense_context(spec)
-    per_token = kv_bytes_per_token(spec)
-    if per_token <= 0:
-        return checkpoint
-    try:
-        free_bytes, total_bytes = get_hip_runtime().mem_get_info()
-    except Exception:
-        # No device to ask. The checkpoint's positions are still the right
-        # answer; sizing happens when the cache is built.
-        return checkpoint
-    budget = min(int(free_bytes), int(total_bytes))
-    budget -= resident_weight_bytes(weight_index) + _PREFILL_SCRATCH_RESERVE
-    if budget <= 0:
-        return 1
-    return int(max(1, min(checkpoint, (budget // 2) // per_token)))
+    return default_context_length(
+        max_dense_context(spec), kv_bytes_per_token(spec), resident_weight_bytes(weight_index)
+    )
 
 
 def resident_weight_bytes(weight_index: object) -> int:
@@ -182,8 +152,8 @@ def max_dense_prefill_tokens(spec: "LlamaSpec", *, strict: bool = False) -> int:
     """The longest prompt the selected prefill kernel serves.
 
     The tiled kernel serves every key count, so the prompt bound is the
-    checkpoint's position count. Only a geometry the tiled kernel does not carry
-    -- anything but ``head_dim`` 128 -- falls back to the exact block kernel,
+    checkpoint's position count. Only a ``head_dim`` outside the tiled kernel's
+    ``SUPPORTED_HEAD_DIMS`` falls back to the exact block kernel,
     whose FP32 logit row is ``max(head_dim + keys + threads, keys + 528)`` floats
     and is therefore bounded by the 64 KiB LDS budget. That bound is a property
     of the head geometry, so it is derived from the launcher's own rule rather

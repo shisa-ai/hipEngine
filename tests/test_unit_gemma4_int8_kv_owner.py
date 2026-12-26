@@ -257,18 +257,10 @@ def test_unsupported_scale_dtype_is_refused(monkeypatch: pytest.MonkeyPatch) -> 
         )
 
 
-def test_oversized_context_is_a_named_capability_miss(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    allocator = _FakeAllocator()
-    _install(monkeypatch, allocator)
-    # capacity + head_dim + 2*num_warps must fit the consumer's 64 KiB shared
-    # memory. A context that cannot is refused at construction, before any
-    # forward pass could fail deep inside the kernel.
-    with pytest.raises(ValueError, match="shared memory"):
-        Gemma4Int8KVCache(
-            capacity=20000, max_block=8, attentions=((16, 2, 512),), block_size=64
-        )
+def test_a_context_beyond_one_shared_memory_row_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _FakeAllocator())
+    cache = Gemma4Int8KVCache(capacity=20000, max_block=8, attentions=((16, 2, 512),), block_size=64)
+    cache.close()
 
 
 def test_begin_block_refuses_over_capacity(monkeypatch: pytest.MonkeyPatch) -> None:

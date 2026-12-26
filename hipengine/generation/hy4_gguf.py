@@ -20,14 +20,22 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import row_sampling_state, select_token
+from hipengine.kvcache.prefix_store import host_available_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.runtime.hy4_weights import Hy4Weights, RoutedDecode
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
+
+# The GPU allocates system memory. When that runs out the kernel ends other programs, because it
+# does not count GPU memory as this one's. Stored prefixes leave the first amount free, and a
+# request that would leave less than the second fails instead.
+_KEEP_FREE = 8 << 30
+_LEAST_FREE = 2 << 30
 
 
 class _Prediction(NamedTuple):
@@ -88,10 +96,10 @@ class Hy4GGUFGenerator:
         self.model, self.tokenizer = self._open_model(Path(model_path), weight_index)
         self.backend = backend
         self.context_length = self.model.config.context
-        self.max_sequence_length = min(self.context_length, 4096) if max_sequence_length is None else max_sequence_length
+        self.max_sequence_length = self._default_context(model_path) if max_sequence_length is None else max_sequence_length
         self._check_capacity(self.max_sequence_length)
         self._lock = RLock()
-        self.reuse = PromptReuse(self.max_sequence_length)
+        self.reuse = PromptReuse(self.max_sequence_length, available=lambda: self._free_bytes() - _KEEP_FREE)
         self.runner = Hy4ForcingRunner(self)
         self._owner = None
         self._closed = False
@@ -199,6 +207,13 @@ class Hy4GGUFGenerator:
     def configure_engine_loop(self, config):
         self.reuse.configure(config)
 
+    def _default_context(self, model_path):
+        c = self.model.config
+        per_token = 4 * ((c.kv_rank + c.rope) * sum(not sliding for sliding in c.sliding)
+                         + sum(c.indexed) * c.index_key // c.pool)
+        # Score scratch and stored prefixes take at least as much again.
+        return default_context_length(c.context, 2 * per_token, weight_file_bytes(model_path), at_least=4096)
+
     def _check_capacity(self, capacity):
         if not 0 < capacity <= self.context_length:
             raise ValueError(f"Hy4 context must be between 1 and {self.context_length}")
@@ -256,7 +271,23 @@ class Hy4GGUFGenerator:
         return Hy4Session(cfg, self.weights, self.engram, needed, prompt_length=prompt_length)
 
     def _device_session(self, needed, prompt_length):
-        return Hy4DeviceSession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length)
+        return Hy4DeviceSession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
+                                make_room=self._make_room)
+
+    def _free_bytes(self):
+        host = host_available_bytes()
+        free = int(self.weights.runtime.mem_get_info()[0])
+        return free if host is None else min(free, host)
+
+    def _make_room(self, nbytes):
+        """Give up stored prefixes so that a session of this size leaves ``_KEEP_FREE``."""
+        store, free = self.reuse, self._free_bytes()
+        if store and free - nbytes < _KEEP_FREE:
+            store.trim(max(0, store.nbytes + free - nbytes - _KEEP_FREE))
+            free = self._free_bytes()
+        if free - nbytes < _LEAST_FREE:
+            raise MemoryError(f"this Hy4 request needs {nbytes / 2**30:.1f} GiB and {free / 2**30:.1f} GiB is free; "
+                              "use a shorter prompt or a lower output limit")
 
     @staticmethod
     def _validate_kv(storage):

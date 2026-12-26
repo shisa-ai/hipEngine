@@ -380,3 +380,39 @@ def test_image_prompts_differ_by_pixels_and_place():
     assert key(0) == key(0)
     # Text after an image still belongs to that image. Text before it matches a prompt without images.
     assert key(0, end=12) != key(1, end=12) and key(0, end=3) == key(1, end=3) == prefix_keys(text, (3,))[3]
+
+
+@pytest.mark.parametrize("free, session_size, kept", [
+    (30, 10, 4),  # 20 stay free: nothing goes
+    (17, 10, 3),  # one short of the 8 that stay free
+    (12, 10, 0),  # all of them give 16, less the session's 10
+])
+def test_hy4_gives_up_stored_prefixes_before_a_session_takes_the_last_memory(monkeypatch, free, session_size, kept):
+    from hipengine.generation import hy4_gguf
+
+    gib, memory = 1 << 30, {"free": free << 30}
+    store = PrefixStore(lambda state: memory.update(free=memory["free"] + gib), 100 * gib)
+    parent = None
+    for n in range(4):
+        parent = store.add(bytes([n]), n + 1, gib, lambda: "state", parent=parent)
+    generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    generator.reuse = store
+    # System memory is what runs out here: the GPU's own limit still looks fine.
+    generator.weights = SimpleNamespace(runtime=SimpleNamespace(mem_get_info=lambda: (90 * gib, 120 * gib)))
+    monkeypatch.setattr(hy4_gguf, "host_available_bytes", lambda: memory["free"])
+    generator._make_room(session_size * gib)
+    assert len(store) == kept and store.nbytes == kept * gib
+    assert [e.tokens for e in store] == list(range(1, kept + 1))  # the end of a chain goes first
+
+
+def test_hy4_refuses_a_session_that_does_not_fit(monkeypatch):
+    from hipengine.generation import hy4_gguf
+
+    gib = 1 << 30
+    generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    generator.reuse = hy4_gguf.PromptReuse(4096)
+    generator.weights = SimpleNamespace(runtime=SimpleNamespace(mem_get_info=lambda: (11 * gib, 120 * gib)))
+    monkeypatch.setattr(hy4_gguf, "host_available_bytes", lambda: None)
+    generator._make_room(9 * gib)
+    with pytest.raises(MemoryError, match="needs 10.0 GiB and 11.0 GiB is free"):
+        generator._make_room(10 * gib)

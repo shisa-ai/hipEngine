@@ -178,6 +178,11 @@ class PrefixStore:
         self.evictions += 1
         return True
 
+    def trim(self, nbytes: int) -> None:
+        """Evict until the entries hold at most ``nbytes``."""
+        while self.nbytes > nbytes and self.evict():
+            pass
+
     def remove(self, entry: StoredPrefix) -> None:
         if entry.children:
             raise ValueError("another stored prefix continues this one")

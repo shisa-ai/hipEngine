@@ -157,7 +157,7 @@ def test_llm_generate_runs_the_dense_llama_path(tmp_path, profile, head_dim):
         inner = getattr(driver, "_inner", driver)
         generator_type = type(inner).__name__
         assert inner.strict_arithmetic == (profile == "strict")
-        assert inner._runner._attention_is_tiled == (head_dim == 128 and profile != "strict")
+        assert inner._runner._attention_is_tiled == (profile != "strict")
         assert (inner._runner._scratch.mask is None) == inner._runner._attention_is_tiled
         resolved_quant = llm.resolved_quant
         resolved_backend = llm.resolved_backend

@@ -51,13 +51,14 @@ from hipengine.loading.muse_glimmer_gguf import (
     config_from_gguf_info,
     materialize_muse_glimmer_weights,
 )
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
 from hipengine.tokenization.gguf import MuseGlimmerGGUFTokenizer
 
 _MUSE_GLIMMER_QUANT = "gguf_q4_k_m"
 _MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_ar"
-#: The production llama.cpp launcher serves this model at 8192 positions; the
-#: artifact declares 131072 and the cache admits any positive bound up to it.
+#: The window without --max-context-tokens where memory is short; otherwise it
+#: grows to the artifact's declared length.
 _DEFAULT_CONTEXT = 8192
 _LOG = logging.getLogger(__name__)
 
@@ -112,7 +113,7 @@ class MuseGlimmerGGUFGenerator:
         self.config = config_from_gguf_info(self.weight_index)
         self.execution_profile = self._validate_execution_profile(self.execution_profile)
         self.context_length = (
-            _DEFAULT_CONTEXT if self.context_length is None
+            self._default_context() if self.context_length is None
             else self._validate_context(self.context_length)
         )
         self.tokenizer = MuseGlimmerGGUFTokenizer.from_gguf_info(self.weight_index)
@@ -191,6 +192,16 @@ class MuseGlimmerGGUFGenerator:
 
         return resolve_requested_execution_profile(value).value
 
+    def _default_context(self) -> int:
+        config = self.config
+        return default_context_length(
+            self._declared_context(), config.n_layers * 2 * config.kv_dim * 2,
+            weight_file_bytes(self.model_path) + _STORED_PREFIX_BYTES, at_least=_DEFAULT_CONTEXT,
+        )
+
+    def _declared_context(self) -> int:
+        return int(self.weight_index.metadata.get("muse-glimmer.context_length", 131072))
+
     def _validate_context(self, tokens: int) -> int:
         context = int(tokens)
         if context <= 0:
@@ -201,9 +212,7 @@ class MuseGlimmerGGUFGenerator:
         # the rope tables are sized to the requested context. Memory is the
         # capability limit and the cache allocation surfaces it. A request
         # beyond the trained length runs; output quality there is unmeasured.
-        declared = int(self.weight_index.metadata.get(
-            "muse-glimmer.context_length", 131072
-        ))
+        declared = self._declared_context()
         if context > declared:
             _LOG.warning(
                 "Muse Glimmer context_length %d exceeds the artifact's trained %d "

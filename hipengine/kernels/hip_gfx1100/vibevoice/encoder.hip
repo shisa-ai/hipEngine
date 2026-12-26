@@ -243,6 +243,8 @@ __global__ void vv_rope_positions_kernel(
 // Causal prefill attention over a dense contiguous KV cache.
 //   q: (rows, num_q_heads, head_dim) fp32; k/v caches: (capacity, kv, hd) bf16;
 //   out: (rows, num_q_heads, head_dim) fp32. Row r attends positions [0, pos[r]].
+// Scores per workgroup: 64 KiB of shared memory less 256 reduction slots.
+constexpr int64_t kVvScoreTile = 16128;
 __global__ void vv_prefill_attention_kernel(
     const float* __restrict__ q,
     const uint16_t* __restrict__ key_cache,
@@ -268,23 +270,29 @@ __global__ void vv_prefill_attention_kernel(
   const int64_t kv_head = q_head / kv_group;
   const float* q_row = q + (row * num_q_heads + q_head) * head_dim;
   extern __shared__ float shared[];
-  float* scores = shared;              // capacity max_ctx
-  float* partial = scores + max_ctx;   // blockDim floats at a fixed offset
-  float local_max = -3.4028234663852886e38f;
-  for (int64_t token = threadIdx.x; token < ctx; token += blockDim.x) {
+  // One score per token while the row fits. A longer row is scored again per
+  // tile for the value pass, with the same arithmetic in the same order.
+  const int64_t tile = min(max_ctx, kVvScoreTile);
+  const bool whole = ctx <= tile;
+  float* scores = shared;           // tile floats
+  float* partial = scores + tile;   // blockDim floats at a fixed offset
+  const auto score_of = [&](int64_t token) {
     const int64_t slot = base_offsets ? base_offsets[token] : token;
     if (base_offsets && (slot < 0 || slot >= max_ctx || evict_mask[slot]
                          || token_positions[slot] < 0 || token_positions[slot] > positions[row])) {
-      scores[token] = -INFINITY;
-      continue;
+      return -INFINITY;
     }
     const int64_t k_off = (slot * num_kv_heads + kv_head) * head_dim;
     float acc = 0.0f;
     for (int64_t d = 0; d < head_dim; ++d) {
       acc = fmaf(q_row[d], bf16_bits_to_float(key_cache[k_off + d]), acc);
     }
-    const float score = acc * scale;
-    scores[token] = score;
+    return acc * scale;
+  };
+  float local_max = -3.4028234663852886e38f;
+  for (int64_t token = threadIdx.x; token < ctx; token += blockDim.x) {
+    const float score = score_of(token);
+    if (whole) scores[token] = score;
     local_max = fmaxf(local_max, score);
   }
   partial[threadIdx.x] = local_max;
@@ -299,7 +307,7 @@ __global__ void vv_prefill_attention_kernel(
   __syncthreads();
   float local_sum = 0.0f;
   for (int64_t token = threadIdx.x; token < ctx; token += blockDim.x) {
-    local_sum += expf(scores[token] - max_score);
+    local_sum += expf((whole ? scores[token] : score_of(token)) - max_score);
   }
   partial[threadIdx.x] = local_sum;
   __syncthreads();
@@ -310,22 +318,30 @@ __global__ void vv_prefill_attention_kernel(
     __syncthreads();
   }
   const float inv_sum = partial[0] > 0.0f ? 1.0f / partial[0] : 0.0f;
-  // normalized attention weights live in shared so the value pass reads
-  // them instead of recomputing expf per (dim, token) pair
-  for (int64_t token = threadIdx.x; token < ctx; token += blockDim.x) {
-    scores[token] = expf(scores[token] - max_score) * inv_sum;
-  }
-  __syncthreads();
   float* out_row = out + (row * num_q_heads + q_head) * head_dim;
-  for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    float acc = 0.0f;
-    for (int64_t token = 0; token < ctx; ++token) {
-      if (base_offsets && scores[token] == 0.0f) continue;
-      const int64_t slot = base_offsets ? base_offsets[token] : token;
-      const int64_t v_off = (slot * num_kv_heads + kv_head) * head_dim + d;
-      acc = fmaf(scores[token], bf16_bits_to_float(value_cache[v_off]), acc);
+  if (ctx <= 0) {
+    for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) out_row[d] = 0.0f;
+  }
+  for (int64_t first = 0; first < ctx; first += tile) {
+    const int64_t end = min(first + tile, ctx);
+    // normalized attention weights live in shared so the value pass reads
+    // them instead of recomputing expf per (dim, token) pair
+    for (int64_t token = first + threadIdx.x; token < end; token += blockDim.x) {
+      scores[token - first] = expf((whole ? scores[token] : score_of(token)) - max_score) * inv_sum;
     }
-    out_row[d] = acc;
+    __syncthreads();
+    for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      float acc = first ? out_row[d] : 0.0f;
+      for (int64_t token = first; token < end; ++token) {
+        const float weight = scores[token - first];
+        if (base_offsets && weight == 0.0f) continue;
+        const int64_t slot = base_offsets ? base_offsets[token] : token;
+        const int64_t v_off = (slot * num_kv_heads + kv_head) * head_dim + d;
+        acc = fmaf(weight, bf16_bits_to_float(value_cache[v_off]), acc);
+      }
+      out_row[d] = acc;
+    }
+    __syncthreads();
   }
 }
 
@@ -640,9 +656,9 @@ extern "C" int hipengine_vv_attention_spans(
     int64_t rows, int64_t q_heads, int64_t kv_heads, int64_t head_dim, int64_t capacity,
     float scale, hipStream_t stream) {
   if (rows <= 0 || q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads || head_dim <= 0
-      || capacity <= 0 || capacity > 16000 || scale <= 0) return int(hipErrorInvalidValue);
+      || capacity <= 0 || scale <= 0) return int(hipErrorInvalidValue);
   hipLaunchKernelGGL(vv_prefill_attention_kernel, dim3(q_heads,rows), dim3(256),
-    (capacity+256)*sizeof(float), stream, query, key_cache, value_cache, row_positions, out,
+    (min(capacity, kVvScoreTile)+256)*sizeof(float), stream, query, key_cache, value_cache, row_positions, out,
     rows, q_heads, kv_heads, head_dim, capacity, scale, base_offsets, live_counts, token_positions, evict_mask);
   return int(hipGetLastError());
 }

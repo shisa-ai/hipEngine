@@ -129,6 +129,19 @@ def test_a_model_reuses_prompts_without_cache_code(setup, ring):
     assert not memory.live
 
 
+def test_prompt_budget_tracks_request_headroom(setup):
+    memory, _ = setup
+    free = [0]
+    reuse = PromptReuse(48, available=lambda: free[0])
+    check(reuse, Model(memory), A, 0)
+    assert not reuse.nbytes
+    free[0] = 1 << 20
+    check(reuse, Model(memory), A, 0)
+    assert reuse.nbytes
+    reuse.trim(0)
+    assert not reuse.nbytes
+
+
 def test_a_session_that_stays_copies_only_what_another_prompt_overwrites(setup):
     memory, reuse = setup
     model = Model(memory, ring=48, stays=True)

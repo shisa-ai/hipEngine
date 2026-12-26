@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from hipengine.runtime.yue2_ar import (
-    SPAN_ATTENTION_MAX_CONTEXT,
     bf16_bits_to_f32,
     bf16_bits_to_fp16_bits,
     f32_to_bf16_bits,
@@ -126,20 +125,15 @@ def test_bf16_bits_to_fp16_bits_is_value_exact_in_range():
     )
 
 
-def test_span_attention_context_limit_is_documented():
-    # The in-tree span attention kernel keeps the whole score row in shared
-    # memory; the runtime must refuse a larger context rather than corrupt it.
-    assert SPAN_ATTENTION_MAX_CONTEXT == 16000
-
-
 def test_runtime_rejects_invalid_arguments_without_a_gpu():
     from hipengine.runtime.yue2_ar import Yue2ArRuntime
 
     class _Config:
-        pass
+        class config:
+            max_position_embeddings = 24576
 
-    with pytest.raises(ValueError):
-        Yue2ArRuntime(_Config(), max_context=SPAN_ATTENTION_MAX_CONTEXT + 1)
+    with pytest.raises(ValueError, match="24576"):
+        Yue2ArRuntime(_Config(), max_context=24577)
     with pytest.raises(ValueError):
         Yue2ArRuntime(_Config(), max_context=0)
     with pytest.raises(ValueError):

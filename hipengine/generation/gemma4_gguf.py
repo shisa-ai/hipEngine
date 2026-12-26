@@ -48,6 +48,8 @@ from hipengine.kernels.backends import (
 from hipengine.kernels.cpu_reference.gemma4 import Gemma4TextConfig
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.safetensors import WeightIndex
+from hipengine.loading.gemma4_gguf import gemma4_gguf_config_from_metadata
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.gemma4 import (
     DEFAULT_PREFILL_BLOCK,
     Gemma4DeviceWeights,
@@ -59,6 +61,7 @@ from hipengine.runtime.gemma4 import (
 from hipengine.tokenization.gguf import Gemma4GGUFTokenizer
 
 _GEMMA4_QUANT = "gguf_q4_k_m"
+# The window without a requested length where memory is short; otherwise it grows to the model's length.
 _GEMMA4_DEFAULT_CONTEXT = 8_192
 
 
@@ -156,7 +159,7 @@ class Gemma4GGUFGenerator:
     weight_index: WeightIndex
     model_plugin: Any
     backend: str = "hip_gfx1100"
-    context_length: int = _GEMMA4_DEFAULT_CONTEXT
+    context_length: int | None = None
     vision_model_path: str | Path | None = None
     _vision_reader: GGUFReader | None = field(default=None, init=False, repr=False)
     _vision_config: Any | None = field(default=None, init=False, repr=False)
@@ -260,6 +263,8 @@ class Gemma4GGUFGenerator:
     def __post_init__(self) -> None:
         self.model_path = Path(self.model_path).expanduser().resolve()
         self.backend = resolve_backend(self.backend)
+        if self.context_length is None:
+            self.context_length = self._default_context()
         self.context_length = int(self.context_length)
         if self.context_length <= 0:
             raise ValueError("context_length must be positive")
@@ -353,6 +358,17 @@ class Gemma4GGUFGenerator:
         if self._reader is None:
             self._reader = GGUFReader(self.model_path)
         return self._reader
+
+    def _default_context(self) -> int:
+        config = gemma4_text_config_from_reader(self.reader)
+        # Sliding layers keep only their window.
+        per_token = sum(2 * 2 * layer.num_kv_heads * layer.head_dim
+                        for layer in config.attention if layer.sliding_window is None)
+        return default_context_length(
+            gemma4_gguf_config_from_metadata(self.reader.info).context_length, per_token,
+            weight_file_bytes(self.model_path),
+            at_least=_GEMMA4_DEFAULT_CONTEXT,
+        )
 
     @property
     def tokenizer(self) -> Gemma4GGUFTokenizer:
@@ -1093,18 +1109,15 @@ def make_gemma4_generator(
 
     ``max_sequence_length`` is the public ``LLM`` context limit and sizes the
     runner's KV cache. Prefill scratch is bounded separately by its block size.
-    An omitted limit uses the generator's 8192-token default.
+    An omitted limit serves the model's own length, or what memory holds.
     """
 
-    context_length = _GEMMA4_DEFAULT_CONTEXT
-    if max_sequence_length is not None:
-        context_length = int(max_sequence_length)
     return Gemma4GGUFGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend=backend,
-        context_length=context_length,
+        context_length=max_sequence_length,
         vision_model_path=vision_model_path,
     )
 

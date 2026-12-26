@@ -101,7 +101,11 @@ other engine has scored this checkpoint.
 
 ## Limits
 
-- **Context:** up to 131,072 tokens. The model is published for 1M.
+- **Context:** up to the published 1,048,576 tokens. Memory is the real limit.
+  The model uses 88 GiB, and a request adds 6 GiB at 131,072 tokens or 10 GiB at
+  262,144. A request that does not fit fails with an out-of-memory error. Without
+  `--max-context-tokens` the server picks a
+  [length that fits](../API.md#context-length).
 - **Longest real prompt tested:** 14,885 tokens on this checkpoint, and
   20,034 on the older GGUF through the same attention code.
 - **Requests:** one at a time. Others wait.

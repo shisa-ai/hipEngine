@@ -144,7 +144,9 @@ class PromptReuse:
     that shares them passes the ``lock`` that this thread holds.
     """
 
-    def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES, lock: Any = None):
+    def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES, lock: Any = None,
+                 available: Callable[[], int] | None = None):
+        self._available = available
         self.context, self.mode = context, resolve_prefix_cache_mode(None)
         self._limit, self._lock = limit, RLock() if lock is None else lock
         self._store, self._sized = PrefixStore(StoredState.release, 0), 0
@@ -201,10 +203,15 @@ class PromptReuse:
                 return False
             return True
 
-    def _size(self, state: SessionState) -> None:
-        """A quarter of the free memory. One full context stays storable while half of it is enough for that."""
+    def trim(self, nbytes: int) -> None:
+        with self._lock:
+            self._store.trim(nbytes)
 
-        if self._sized != self.context:
+    def _size(self, state: SessionState) -> None:
+        """Use request-specific headroom when supplied, otherwise share free memory."""
+        if self._available is not None:
+            self._store.budget = min(self._limit, self.nbytes + max(0, self._available()))
+        elif self._sized != self.context:
             runtime = state.session.runtime
             free, one = int(runtime.mem_get_info()[0]) + self._store.nbytes, state.bytes_of(self.context)
             share = stored_prefix_budget(runtime, self._limit)
