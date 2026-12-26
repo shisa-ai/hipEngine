@@ -75,6 +75,19 @@ def _attention_library():
 
 
 @lru_cache(maxsize=1)
+def _sparse_kernel():
+    return signed_kernel_fn(_attention_library(), 'hipengine_hy4_sparse_wmma',
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+def sparse_products(x, keys, out, active, tokens, pos, stride, *, value=False, runtime=None):
+    """32 heads, 576-wide keys, 512 latent values and 511 selected groups plus the causal tail."""
+    status = _sparse_kernel()(x, keys, out, active, tokens, pos, stride, int(value), 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+@lru_cache(maxsize=1)
 def _score_kernel():
     return signed_kernel_fn(_attention_library(), 'hipengine_hy4_score_wmma',
                             (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 7 + (ctypes.c_void_p,), ctypes.c_int)

@@ -72,6 +72,19 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
     (all ring rows once `ring_rows` has wrapped). values comes back token-major
     [tokens, heads, kv_rank]. scores needs heads * tokens * seq floats.
     """
+    # Short histories still benefit from sharing the same packed keys across queries.
+    if (active is not None and pos0 >= 6144 and not window and not ring_rows
+            and (heads, head_dim, kv_rank) == (32, 576, 512)):
+        from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, sparse_products, wmma_scores
+
+        if score_product is wmma_scores and value_product is half_values and tokens > 1:
+            stride = (seq - 1) // 4 if active_stride is None else active_stride
+            sparse_products(query, keys, scores, active, tokens, pos0, stride, runtime=runtime)
+            # Every compact row already masks its own incomplete final group.
+            hy4_sink_softmax_rows(scores, sinks, tokens, heads, 2048, pos0, 0, 0, scale,
+                                  runtime=runtime, library=library)
+            sparse_products(scores, keys, values, active, tokens, pos0, stride, value=True, runtime=runtime)
+            return
     if tokens == 1:
         blas.sgemv_strided_batched(
             keys, query, scores,

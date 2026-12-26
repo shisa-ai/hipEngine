@@ -12,6 +12,22 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.kvcache.prompt_reuse import PromptReuse
 
 
+@pytest.mark.parametrize('pos, compact', [(6143, False), (6144, True), (132096, True)])
+def test_sparse_prefill_crossover(monkeypatch, pos, compact):
+    from hipengine.kernels.hip_gfx1151.attention import hy4_value
+    from hipengine.runtime import hy4_attention
+
+    calls = []
+    monkeypatch.setattr(hy4_value, 'wmma_scores', lambda *a, **kw: calls.append('dense'))
+    monkeypatch.setattr(hy4_value, 'half_values', lambda *a, **kw: True)
+    monkeypatch.setattr(hy4_value, 'sparse_products', lambda *a, **kw: calls.append('compact'))
+    monkeypatch.setattr(hy4_attention, 'hy4_sparse_mask', lambda *a, **kw: calls.append('mask'))
+    monkeypatch.setattr(hy4_attention, 'hy4_sink_softmax_rows', lambda *a, **kw: calls.append(a[4]))
+    hy4_attention.strided_attention(None, 1, 2, 3, 4, 5, 32, 32, 576, 512, pos + 32, pos, 0, 0, 1 / 16,
+                                    active=6, score_product=hy4_value.wmma_scores, value_product=hy4_value.half_values)
+    assert calls == (['compact', 2048, 'compact'] if compact else ['dense', 'mask', pos + 32])
+
+
 def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallback():
     from hipengine.execution_profiles import ExecutionProfile, resolve_default_execution_profile, resolve_runtime_profile
     from hipengine.generation import register_builtin_generators
