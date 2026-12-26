@@ -253,6 +253,7 @@ Measured on Nano (95B), gfx1151 (`zbook`), 14 prompts of real text from 700 to 9
 | Time to the first token, 9,000 tokens, cold and restored | 8.02 s and 0.49 s; before 8.07 s and 0.49 s |
 | Two running prompts share 1,536 tokens, one is cancelled, a third takes its slot, and three of six stored prompts go for lack of pages | The other two give the same bits as alone, whichever is cancelled |
 | One eviction with 128 and with 512 stored prompts, host time | 0.7 ms and 7 ms |
+| Default server with four slots, eight agents, 32 requests, before and after | Same texts, 32 of 32. The same 75,776 tokens from the cache. Eight at once: 5.23 s to the first token in both |
 
 Where the calls of a prompt end is now one rule of the coordinator. The old code depended on how much of the prompt had arrived. A call that ends at the last full step anyway is split only if the stop before it is more than two steps back:
 
