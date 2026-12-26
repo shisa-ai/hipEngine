@@ -1,7 +1,8 @@
 // Prefill projections on Q8_0 panels with FP16 matrix products for gfx1151.
 //
 // Weights stay 8-bit in memory and become FP16 in local memory, once for 128
-// rows. Panels hold 16 columns: per 32 inputs, codes [half][column][16], and
+// rows. Activations go straight to registers, which leaves room for more
+// workgroups at a time. Panels hold 16 columns: per 32 inputs, codes [half][column][16], and
 // after all codes the FP16 scales [block][column] (hy4_pack_dense_panel).
 //
 // Packed activations are [head][16 values][row], a vector of 16 FP16 values for
@@ -12,8 +13,20 @@
 
 namespace {
 using h16 = _Float16 __attribute__((ext_vector_type(16)));
-using b16 = signed char __attribute__((ext_vector_type(16)));
 using f8 = float __attribute__((ext_vector_type(8)));
+
+
+// 1024 + each byte as FP16: a byte is the low part of the mantissa, and 0x64 the upper half.
+__device__ __forceinline__ h16 widen(uint4 w) {
+  union { uint32_t u[8]; h16 h; } r;
+  const uint32_t in[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r.u[2 * i] = __builtin_amdgcn_perm(0x64646464u, in[i], 0x04010400u);
+    r.u[2 * i + 1] = __builtin_amdgcn_perm(0x64646464u, in[i], 0x04030402u);
+  }
+  return r.h;
+}
 
 constexpr int kRows = 128, kCols = 128, kPad = 40;
 
@@ -50,61 +63,80 @@ __device__ __forceinline__ float sigmoid(float v) {
 
 // Inputs of one head are `steps` blocks of 16 apart. Without `scale` they are plain FP16.
 // Packed output is FP16, times sigmoid(gate) if there is one.
-// Wide: `panels` is an FP32 matrix [heads * n][k] instead.
-template <bool Packed, bool Wide>
+// `Weights` names what `panels` is: those panels, an FP32 matrix [heads * n][k], or the Q8_0 rows of a GGUF file,
+// where each column has blocks of an FP16 scale and 32 codes.
+enum { kPanels, kFloats, kBlocks };
+template <bool Packed, int Weights>
 __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const float* __restrict__ scale,
                                             const _Float16* __restrict__ gate, const uint8_t* __restrict__ panels,
                                             void* __restrict__ out, int rows, int pitch, int heads, int n, int k,
                                             int steps, int out_steps) {
-  __shared__ _Float16 lx[2][kRows][kPad], lw[2][kCols][kPad];
+  __shared__ _Float16 lw[2][kCols][kPad];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
   const int head = blockIdx.z, r0 = blockIdx.x * kRows, c0 = blockIdx.y * kCols, nb = k / 32;
   const int at = tid & 127, half = tid >> 7;
   const int64_t panel_bytes = (int64_t)nb * 544;
   const uint8_t* panel = panels + ((int64_t)(head * n + c0) / 16 + at / 16) * panel_bytes;
-  const h16* row = x + (int64_t)head * steps * pitch + min(r0 + at, rows - 1);
-  const bool in_row = r0 + at < rows, in_col = c0 + at < n;
-  const auto load = [&](int b, h16& a, h16& w) {
-    a = in_row ? row[(int64_t)(b * 2 + half) * pitch] : h16{};
+  const bool in_col = c0 + at < n;
+  const auto load = [&](int b, h16& w) {
     w = h16{};
-    if constexpr (Wide) {
+    if constexpr (Weights == kFloats) {
       if (!in_col) return;
       const float* in = reinterpret_cast<const float*>(panels) + ((int64_t)head * n + c0 + at) * k + b * 32 + half * 16;
 #pragma unroll
       for (int j = 0; j < 16; ++j) w[j] = in[j];
     } else if (in_col) {
-      b16 code;
-      __builtin_memcpy(&code, panel + (int64_t)b * 512 + half * 256 + (at & 15) * 16, 16);
-      const _Float16 d = reinterpret_cast<const _Float16*>(panel + (int64_t)nb * 512 + b * 32)[at & 15];
-      w = __builtin_convertvector(code, h16) * d;
+      uint4 code;
+      _Float16 d;
+      if constexpr (Weights == kBlocks) {
+        const uint8_t* block = panels + (((int64_t)head * n + c0 + at) * nb + b) * 34;
+        __builtin_memcpy(&d, block, 2);
+        __builtin_memcpy(&code, block + 2 + half * 16, 16);
+      } else {
+        d = reinterpret_cast<const _Float16*>(panel + (int64_t)nb * 512 + b * 32)[at & 15];
+        __builtin_memcpy(&code, panel + (int64_t)b * 512 + half * 256 + (at & 15) * 16, 16);
+      }
+      code.x ^= 0x80808080u; code.y ^= 0x80808080u; code.z ^= 0x80808080u; code.w ^= 0x80808080u;
+      w = (widen(code) - (_Float16)1152) * d;
     }
   };
-  const auto put = [&](int slot, h16 a, h16 w) {
-    *reinterpret_cast<h16*>(&lx[slot][at][half * 16]) = a;
+  const auto put = [&](int slot, h16 w) {
     *reinterpret_cast<h16*>(&lw[slot][at][half * 16]) = w;
   };
   const int m = (wave >> 1) * 32 + col, c = (wave & 1) * 64 + col;
+  const h16* rows0 = x + (int64_t)head * steps * pitch + min(r0 + m, rows - 1);
+  const h16* rows1 = x + (int64_t)head * steps * pitch + min(r0 + m + 16, rows - 1);
   f8 acc[2][4] = {};
-  h16 a, w;
-  load(0, a, w);
-  put(0, a, w);
+  h16 w, left[2][2];
+  const auto input = [&](int b) {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      left[0][s] = rows0[(int64_t)(b * 2 + s) * pitch];
+      left[1][s] = rows1[(int64_t)(b * 2 + s) * pitch];
+    }
+  };
+  load(0, w);
+  input(0);
+  put(0, w);
   __syncthreads();
   for (int b = 0; b < nb; ++b) {
     const int slot = b & 1;
-    if (b + 1 < nb) load(b + 1, a, w);
+    const h16 now[2][2] = {{left[0][0], left[0][1]}, {left[1][0], left[1][1]}};
+    if (b + 1 < nb) {
+      load(b + 1, w);
+      input(b + 1);
+    }
 #pragma unroll
-    for (int s = 0; s < 32; s += 16) {
-      h16 left[2], right[4];
+    for (int s = 0; s < 2; ++s) {
+      h16 right[4];
 #pragma unroll
-      for (int i = 0; i < 2; ++i) left[i] = *reinterpret_cast<const h16*>(&lx[slot][m + i * 16][s]);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) right[j] = *reinterpret_cast<const h16*>(&lw[slot][c + j * 16][s]);
+      for (int j = 0; j < 4; ++j) right[j] = *reinterpret_cast<const h16*>(&lw[slot][c + j * 16][s * 16]);
 #pragma unroll
       for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = dot(left[i], right[j], acc[i][j]);
+        for (int j = 0; j < 4; ++j) acc[i][j] = dot(now[i][s], right[j], acc[i][j]);
     }
-    if (b + 1 < nb) put(slot ^ 1, a, w);
+    if (b + 1 < nb) put(slot ^ 1, w);
     __syncthreads();
   }
 #pragma unroll
@@ -143,17 +175,19 @@ extern "C" int hipengine_hy4_dense_fp16_stage(const float* x, h16* out, float* s
 
 extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, const _Float16* gate,
                                              const uint8_t* panels, void* out, int rows, int pitch, int heads, int n,
-                                             int k, int steps, int out_steps, int packed, int wide, hipStream_t stream) {
+                                             int k, int steps, int out_steps, int packed, int weights, hipStream_t stream) {
   if (!x || !panels || !out || rows < 1 || pitch < rows || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32 ||
-      steps < k / 16 || out_steps < n / 16 || (gate && !packed) || (wide && packed))
+      steps < k / 16 || out_steps < n / 16 || (gate && !packed) || weights < kPanels || weights > kBlocks || (weights && packed))
     return hipErrorInvalidValue;
   const dim3 grid((rows + kRows - 1) / kRows, (n + kCols - 1) / kCols, heads);
-  if (wide)
-    gemm<false, true><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  if (weights == kFloats)
+    gemm<false, kFloats><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  else if (weights == kBlocks)
+    gemm<false, kBlocks><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   else if (packed)
-    gemm<true, false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    gemm<true, kPanels><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   else
-    gemm<false, false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    gemm<false, kPanels><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   return hipGetLastError();
 }
 

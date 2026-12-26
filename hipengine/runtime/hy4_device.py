@@ -51,7 +51,7 @@ from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_p
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
 from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, rope_queries, selected_scratch_bytes
-from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
+from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch
 from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
 _ALIGN = 256
@@ -859,6 +859,7 @@ class Hy4DeviceSession:
         names = ("attn_q_a", "attn_gate", "attn_q_b", "attn_output", "attn_k_b", "attn_v_b")
         panels = [(w._head_panels if name.endswith(("k_b", "v_b")) else w._dense_panels).get(
             w._device[f"blk.{i}.{name}.weight"][0]) for name in names] if attend else [None]
+        keys_values, _, layout, _ = w._device[f"blk.{i}.attn_kv_a_mqa.weight"]  # Too narrow for panels.
         window, end = c.window if sliding else 0, pos0 + count
         selects = c.indexed[i] and end > c.index_top_k
         if selects:
@@ -866,16 +867,16 @@ class Hy4DeviceSession:
             needed = selected_scratch_bytes(end)
         else:
             covered, needed = True, fused_scratch_bytes(count, heads, min(pos0, window or pos0) + count)
-        if (not all(panels) or count < _FP16_MIN_ROWS or (self._rank, c.kv_rank) != (KEY_DIM, KV_RANK)
+        if (not all(panels) or layout != Q.Q8_0 or count < _FP16_MIN_ROWS or (self._rank, c.kv_rank) != (KEY_DIM, KV_RANK)
                 or not covered or scratch < packs * (2 * c.hidden + 4)
                 or self._bytes.get('score_scratch', 0) < needed):
             return False
         q_a, gate, q_b, output, k_b, v_b = panels
         y, rank, nope = buf["y"] + first * c.hidden * 4, self._rank, c.qk - c.rope
         packed, scale = buf['head_planes'], buf['head_planes'] + packs * c.hidden * 2
-        self._dense(f"blk.{i}.attn_kv_a_mqa.weight", y, buf["kv"], count)  # Too narrow for panels.
         dense_stage(y, packed, scale, count, c.hidden, **opts)
         dense_packed(packed, scale, q_a, buf["q_a"], count, c.q_rank, c.hidden, packed=False, **opts)
+        dense_packed(packed, scale, keys_values, buf["kv"], count, rank, c.hidden, packed=False, weights=BLOCKS, **opts)
         dense_packed(packed, scale, gate, buf["gate"], count, heads * c.value, c.hidden, **opts)
         hy4_rms_rows(buf["q_a"], c.q_rank, self._c(i, "attn_q_a_norm.weight"), buf["q_a"], c.q_rank, count, c.q_rank,
                      c.eps, **opts)
@@ -1047,7 +1048,7 @@ class Hy4DeviceSession:
             if shared_input:
                 packed, scale, panels = shared_input
                 dense_packed(packed, scale, self._c(i, "ffn_gate_inp.weight"), buf["router"], count, c.experts, hidden,
-                             packed=False, wide=True, runtime=runtime)
+                             packed=False, weights=FLOATS, runtime=runtime)
                 for ptr, name, width in zip(panels, ("z", "mlp_g", "mlp_u"),
                                             (w._device[p + "ffn_routed_down.weight"][1][0], *(2 * [c.expert_ff * c.shared])), strict=True):
                     dense_packed(packed, scale, ptr, buf[name], count, width, hidden, packed=False, runtime=runtime)

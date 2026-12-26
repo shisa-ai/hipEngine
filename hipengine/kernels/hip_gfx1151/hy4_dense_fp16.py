@@ -9,6 +9,8 @@ from hipengine.core.build import build_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 
+PANELS, FLOATS, BLOCKS = range(3)
+
 
 @lru_cache(maxsize=1)
 def _library():
@@ -38,14 +40,15 @@ def dense_stage(x, out, scale, rows, k, *, heads=1, runtime=None):
 
 
 def dense_packed(x, scale, panels, out, rows, n, k, *, heads=1, steps=None, out_steps=None, gate=0, packed=True,
-                 wide=False, runtime=None):
+                 weights=PANELS, runtime=None):
     """``dense_fp16`` for packed input, whose heads are ``steps`` blocks of 16 apart (``out_steps`` in packed output).
 
     The output is packed FP16, times ``sigmoid(gate)`` if there is one, or FP32 rows.
-    ``wide`` takes FP32 weights ``[heads * n, k]`` in place of panels, for FP32 output only.
+    ``weights`` says what ``panels`` holds. The other two layouts, ``[heads * n, k]`` in FP32 or as
+    Q8_0 blocks, are for FP32 output only.
     """
     status = _kernel("_gemm", 5, 9)(x, scale, gate, panels, out, rows, row_pitch(rows), heads, n, k,
-                                    steps or k // 16, out_steps or n // 16, int(packed), int(wide), 0)
+                                    steps or k // 16, out_steps or n // 16, int(packed), weights, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)
 

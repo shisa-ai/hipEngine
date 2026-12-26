@@ -1,8 +1,8 @@
 // Hy4 prefill attention over a shared history: scores, sink softmax and values
 // in one pass on gfx1151. No score matrix leaves the chip.
 //
-// A tile is 64 queries of one head. Its keys come in blocks of 128: each of the
-// eight waves scores 16 keys, the block's largest score joins a running maximum
+// A tile is 64 queries of one head. Its keys come in blocks of 256: each of the
+// eight waves scores two times 16 keys, the block's largest score joins a running maximum
 // that rescales what was summed before, and each wave then sums 64 value columns.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -12,6 +12,8 @@ using h16 = _Float16 __attribute__((ext_vector_type(16)));
 using f8 = float __attribute__((ext_vector_type(8)));
 
 constexpr int kDim = 576, kRank = 512, kSteps = kDim / 16, kQueries = 64, kBlock = 128, kWaves = 8;
+
+template <int N> struct Int { static constexpr int value = N; };
 
 __device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
 
@@ -74,7 +76,7 @@ __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, cons
                                              const h16* __restrict__ cols, const float* __restrict__ sinks,
                                              void* __restrict__ out, int tokens, int heads, int pos0, int base,
                                              int window, float scale) {
-  __shared__ _Float16 probs[kQueries][kBlock + 8];
+  __shared__ _Float16 probs[kQueries][2 * kBlock + 8];
   __shared__ float peaks[kWaves][kQueries], sums[kWaves][kQueries], shrink[kQueries];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
   const int tile = blockIdx.x, head = blockIdx.y, q0 = tile * kQueries;
@@ -87,39 +89,54 @@ __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, cons
   const int mine = tid & (kQueries - 1);
   float top = sinks[head], total = 1.f;
   f8 acc[4][4] = {};
-  for (int start = low / 16; start <= high / 16; start += kWaves) {
-    const int kt = start + wave;
-    const bool live = kt <= high / 16;
-    f8 s[4] = {};
-    if (live) {
+  for (int start = low / 16; start <= high / 16; start += 2 * kWaves) {
+    const int kt = start + wave, tiles_here = kt > high / 16 ? 0 : kt + kWaves > high / 16 ? 1 : 2;
+    f8 s[2][4] = {};
+    const auto score = [&](auto count) {
+      constexpr int T = decltype(count)::value;
       const h16* k = rows + (int64_t)kt * kSteps * 16 + col;
       // The next step's operands load while this one multiplies.
-      h16 b = k[0], a[4];
+      h16 b[T], a[4];
+#pragma unroll
+      for (int n = 0; n < T; ++n) b[n] = k[n * kWaves * kSteps * 16];
 #pragma unroll
       for (int i = 0; i < 4; ++i) a[i] = q[i * 16 + col];
       for (int step = 1; step <= kSteps; ++step) {
-        h16 next_b = b, next_a[4] = {a[0], a[1], a[2], a[3]};
+        h16 next_b[T], next_a[4] = {a[0], a[1], a[2], a[3]};
+#pragma unroll
+        for (int n = 0; n < T; ++n) next_b[n] = b[n];
         if (step < kSteps) {
-          next_b = k[step * 16];
+#pragma unroll
+          for (int n = 0; n < T; ++n) next_b[n] = k[(n * kWaves * kSteps + step) * 16];
 #pragma unroll
           for (int i = 0; i < 4; ++i) next_a[i] = q[step * pitch + i * 16 + col];
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] = dot(a[i], b, s[i]);
-        b = next_b;
+        for (int n = 0; n < T; ++n)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) s[n][i] = dot(a[i], b[n], s[n][i]);
+#pragma unroll
+        for (int n = 0; n < T; ++n) b[n] = next_b[n];
 #pragma unroll
         for (int i = 0; i < 4; ++i) a[i] = next_a[i];
       }
-    }
+    };
+    if (tiles_here == 2) score(Int<2>{});
+    if (tiles_here == 1) score(Int<1>{});
     const int key = base + kt * 16 + col;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int pos = first + i * 16 + 2 * j + half;
-        const bool seen = live && key <= pos && (window <= 0 || key > pos - window);
-        s[i][j] = seen ? s[i][j] * scale : -INFINITY;
-        float peak = s[i][j];
+        float peak = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+          const int at = key + n * kBlock;
+          const bool seen = n < tiles_here && at <= pos && (window <= 0 || at > pos - window);
+          s[n][i][j] = seen ? s[n][i][j] * scale : -INFINITY;
+          peak = fmaxf(peak, s[n][i][j]);
+        }
 #pragma unroll
         for (int d = 8; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
         if (!col) peaks[wave][i * 16 + 2 * j + half] = peak;
@@ -144,17 +161,22 @@ __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, cons
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int row = i * 16 + 2 * j + half;
-        const float p = expf(s[i][j] - sums[0][row]);
         fall[i][j] = shrink[row];
-        probs[row][wave * 16 + col] = (_Float16)p;
-        s[i][j] = p;
+        float sum = 0.f;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+          const float p = expf(s[n][i][j] - sums[0][row]);
+          probs[row][n * kBlock + wave * 16 + col] = (_Float16)p;
+          sum += p;
+        }
+        s[0][i][j] = sum;
       }
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float sum = s[i][j];
+        float sum = s[0][i][j];
 #pragma unroll
         for (int d = 8; d; d >>= 1) sum += __shfl_xor(sum, d, 16);
         if (!col) sums[wave][i * 16 + 2 * j + half] = sum;
@@ -166,8 +188,7 @@ __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, cons
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][c][j] *= fall[i][j];
     h16 p[4];
-#pragma unroll
-    for (int w = 0; w < kWaves; ++w) {
+    for (int w = 0; w < 2 * kWaves; ++w) {
       const int at = start + w;
       if (at > high / 16) break;
 #pragma unroll
@@ -232,7 +253,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
                                                       const float* __restrict__ sinks, _Float16* __restrict__ out,
                                                       int pitch, int pos0, int stride, float scale) {
   __shared__ h16 lq[kSteps][kHeads];
-  __shared__ _Float16 probs[kHeads][kBlock + 8];
+  __shared__ _Float16 probs[kHeads][2 * kBlock + 8];
   __shared__ float peaks[kWaves][kHeads], sums[kWaves][kHeads], shrink[kHeads];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
   const int t = blockIdx.x, pos = pos0 + t, valid = kSelected - 3 + (pos & 3);
@@ -243,23 +264,37 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
   __syncthreads();
   float top = sinks[lane], total = 1.f;
   f8 acc[2][4] = {};
-  for (int start = 0; start < kSelected / 16; start += kWaves) {
-    const int first = (start + wave) * 16, key = first + col;
-    const h16* k = reinterpret_cast<const h16*>(rows + ((int64_t)group_of(key / kGroup) * kGroup + (key & 3)) * kDim);
-    f8 s[2] = {};
-    h16 b = k[0];
-    for (int step = 1; step <= kSteps; ++step) {
-      const h16 next = step < kSteps ? k[step] : b;
+  for (int start = 0; start < kSelected / 16; start += 2 * kWaves) {
+    const int key = (start + wave) * 16 + col;
+    const h16* k[2];
+    h16 b[2];
 #pragma unroll
-      for (int i = 0; i < 2; ++i) s[i] = dot(lq[step - 1][i * 16 + col], b, s[i]);
-      b = next;
+    for (int n = 0; n < 2; ++n) {
+      const int row = group_of((key + n * kBlock) / kGroup) * kGroup + (key & 3);
+      k[n] = reinterpret_cast<const h16*>(rows + (int64_t)row * kDim);
+      b[n] = k[n][0];
+    }
+    f8 s[2][2] = {};
+    for (int step = 1; step <= kSteps; ++step) {
+      h16 next[2];
+#pragma unroll
+      for (int n = 0; n < 2; ++n) next[n] = step < kSteps ? k[n][step] : b[n];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const h16 a = lq[step - 1][i * 16 + col];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) s[n][i] = dot(a, b[n], s[n][i]);
+      }
+      b[0] = next[0];
+      b[1] = next[1];
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        s[i][j] = key < valid ? s[i][j] * scale : -INFINITY;
-        float peak = s[i][j];
+        s[0][i][j] = key < valid ? s[0][i][j] * scale : -INFINITY;
+        s[1][i][j] = key + kBlock < valid ? s[1][i][j] * scale : -INFINITY;
+        float peak = fmaxf(s[0][i][j], s[1][i][j]);
 #pragma unroll
         for (int d = 8; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
         if (!col) peaks[wave][i * 16 + 2 * j + half] = peak;
@@ -282,17 +317,22 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int head = i * 16 + 2 * j + half;
-        const float p = expf(s[i][j] - sums[0][head]);
         fall[i][j] = shrink[head];
-        probs[head][wave * 16 + col] = (_Float16)p;
-        s[i][j] = p;
+        float sum = 0.f;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+          const float p = expf(s[n][i][j] - sums[0][head]);
+          probs[head][n * kBlock + wave * 16 + col] = (_Float16)p;
+          sum += p;
+        }
+        s[0][i][j] = sum;
       }
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float sum = s[i][j];
+        float sum = s[0][i][j];
 #pragma unroll
         for (int d = 8; d; d >>= 1) sum += __shfl_xor(sum, d, 16);
         if (!col) sums[wave][i * 16 + 2 * j + half] = sum;
@@ -300,7 +340,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
         for (int c = 0; c < 4; ++c) acc[i][c][j] *= fall[i][j];
       }
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w) {
+    for (int w = 0; w < 2 * kWaves; ++w) {
       h16 p[2];
 #pragma unroll
       for (int i = 0; i < 2; ++i) p[i] = *reinterpret_cast<const h16*>(&probs[i * 16 + col][w * 16]);

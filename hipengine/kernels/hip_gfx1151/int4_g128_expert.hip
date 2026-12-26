@@ -12,7 +12,6 @@
 #include <stdint.h>
 
 using h16 = _Float16 __attribute__((ext_vector_type(16)));
-using u8v = uint8_t __attribute__((ext_vector_type(16)));
 using f8 = float __attribute__((ext_vector_type(8)));
 
 namespace {
@@ -62,6 +61,19 @@ __global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ 
     parts[(((int64_t)sb * 8 + j) * rows + row) * 32 + slot] = (_Float16)(v[j] * inv);
 }
 
+
+// 1024 + each byte as FP16: a byte is the low part of the mantissa, and 0x64 the upper half.
+__device__ __forceinline__ h16 widen(uint4 w) {
+  union { uint32_t u[8]; h16 h; } r;
+  const uint32_t in[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r.u[2 * i] = __builtin_amdgcn_perm(0x64646464u, in[i], 0x04010400u);
+    r.u[2 * i + 1] = __builtin_amdgcn_perm(0x64646464u, in[i], 0x04030402u);
+  }
+  return r.h;
+}
+
 __device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
 
 // B matrices project one input through B weight tensors over the same 32 columns
@@ -95,11 +107,12 @@ __device__ __forceinline__ void accumulate(const _Float16 *__restrict__ parts, c
       h16 even[B], odd[B];
 #pragma unroll
       for (int b = 0; b < B; ++b) {
-        u8v w;
+        uint4 w;
         __builtin_memcpy(&w, codes[b] + (sb * 8 + j) * 16, 16);
-        const _Float16 r = ratio[b][j / 4] * (_Float16)16, zero = r * (_Float16)-8;
-        even[b] = __builtin_elementwise_fma(__builtin_convertvector(w & (uint8_t)15, h16), (h16)r, (h16)zero);
-        odd[b] = __builtin_elementwise_fma(__builtin_convertvector(w >> (uint8_t)4, h16), (h16)r, (h16)zero);
+        const _Float16 r = ratio[b][j / 4] * (_Float16)16;
+        constexpr uint32_t low = 0x0F0F0F0Fu;
+        even[b] = (widen(make_uint4(w.x & low, w.y & low, w.z & low, w.w & low)) - (_Float16)1032) * r;
+        odd[b] = (widen(make_uint4(w.x >> 4 & low, w.y >> 4 & low, w.z >> 4 & low, w.w >> 4 & low)) - (_Float16)1032) * r;
       }
 #pragma unroll
       for (int g = 0; g < Groups; ++g) {

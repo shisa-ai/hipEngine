@@ -163,15 +163,21 @@ def test_packed_attention_chain_matches_float64(rows, pos0):
     assert np.isfinite(got).all() and np.linalg.norm(got - want) < 3e-3 * np.linalg.norm(want)
 
 
-def test_dense_with_fp32_weights_matches_float64():
-    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
+@pytest.mark.parametrize("floats", [True, False])
+def test_dense_with_other_weight_layouts_matches_float64(floats):
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch
 
     rng, rows, n, k = np.random.default_rng(1), 150, 176, 256
     w, x = (rng.standard_normal(shape, np.float32) for shape in ((n, k), (rows, k)))
+    source = w
+    if not floats:
+        source = np.zeros((n, k // 32), np.dtype([("d", "<f2"), ("q", "i1", 32)]))
+        source["d"], source["q"] = rng.uniform(1e-3, 3e-2, source.shape), rng.integers(-128, 128, (*source.shape, 32))
+        w = (source["d"].astype(np.float64)[..., None] * source["q"]).reshape(n, k)
     with closing(Device()) as d:
         stage, scale, out = d.alloc(dense_scratch_bytes(row_pitch(rows), 1, k)), d.alloc(rows * 4), d.alloc(rows * n * 4)
         dense_stage(d.put(x), stage, scale, rows, k)
-        dense_packed(stage, scale, d.put(w), out, rows, n, k, packed=False, wide=True)
+        dense_packed(stage, scale, d.put(source), out, rows, n, k, packed=False, weights=FLOATS if floats else BLOCKS)
         got = d.get(out, (rows, n))
     want = x.astype(np.float64) @ w.T
     assert np.linalg.norm(got - want) < 1e-3 * np.linalg.norm(want)
