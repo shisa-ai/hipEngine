@@ -61,6 +61,10 @@ about 0.2 ms per pass in route replay. What is left per two-row pass is mainly
 trunk multiplies, copies in layers with several misses (replay: about 1.6 ms)
 and gaps between about 700 launches. Outside the model, the engine loop leaves
 the GPU idle for about 0.4 ms per cycle while it delivers tokens.
+Most of the growing part was re-decoding the whole answer for every token, now
+fixed for NemoChonk, Qwen4 and Gemma 4. A 6,000-token NemoChonk MTP answer went
+from 9.28 to 8.80 ms/token, a 3,000-token plain Qwen4 answer from 16.07 to
+14.05. About 0.25-0.4 ms per NemoChonk cycle remains.
 
 Launch gaps depend on the memory clock: 5.6 us per launch at 456 MHz, 3.4 at
 1124 MHz. Decoding holds 1124 MHz, so load the GPU before timing small kernels.
