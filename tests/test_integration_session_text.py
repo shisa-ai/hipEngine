@@ -19,7 +19,8 @@ from hipengine.generation import GenerationOutput, register_text_generator
 from hipengine.generation.session_text import SessionTextGenerator, TextSession
 from hipengine.server import create_app
 from hipengine.server.config import ServerConfig
-from tests.test_unit_prompt_reuse import Memory, Pool
+from hipengine.kvcache.prompt_parts import KVRows
+from tests.test_unit_prompt_reuse import WIDTH, Memory, Pool
 
 VOCAB, STEP = 128, 8
 
@@ -36,6 +37,14 @@ class Characters:
         return "".join(map(chr, tokens))
 
 
+def scores(rows):
+    """Logits that depend on every row."""
+    seen = np.sin(rows @ np.float32([1, 3, 7])).sum(dtype=np.float64)
+    logits = np.sin(np.arange(VOCAB) * (seen + 1)).astype(np.float32)
+    logits[:32] = -9  # Only characters that can be seen.
+    return logits
+
+
 class Paged(TextSession):
     prefill_rows = STEP
 
@@ -48,18 +57,40 @@ class Paged(TextSession):
             pool.row(0, at)[:] = token, at, 1
         self.position += len(ids)
         self.model.read += len(ids)
-        if logits:  # They depend on every row.
-            rows = np.concatenate([pool.rows[page] for page in pool.tables[0]])[:self.position]
-            seen = np.sin(rows @ np.float32([1, 3, 7])).sum(dtype=np.float64)
-            scores = np.sin(np.arange(VOCAB) * (seen + 1)).astype(np.float32)
-            scores[:32] = -9  # Only characters that can be seen.
-            return scores
+        if logits:
+            return scores(np.concatenate([pool.rows[page] for page in pool.tables[0]])[:self.position])
 
     def step(self, token):
         return self.prefill_chunk([token], logits=True, check=None)
 
     def close(self):
         self.model.pool.restore_prefix(0, ())
+
+
+class Resident(TextSession):
+    """The same with one array for the model's whole life. A request goes on in what the last one left."""
+
+    prefill_rows, stays = STEP, True
+
+    def __init__(self, model):
+        self.runtime, self.model, self.tokens = model.memory, model, []
+        self.rows_, self.held_tokens = np.zeros((512, WIDTH), np.float32), (np.empty(0, np.int64), None)
+
+    def kv_rows(self):
+        return [KVRows(self.rows_.ctypes.data, self.rows_.strides[0], len(self.rows_))]
+
+    def resume(self, tokens, tags):
+        self.position, self.held_tokens = len(tokens), (np.array(tokens, np.int64), None)
+
+    def prefill_chunk(self, ids, *, logits, check):
+        for at, token in enumerate(ids, self.position):
+            self.rows_[at] = token, at, 1
+        self.resume([*self.held_tokens[0], *ids], None)
+        self.model.read += len(ids)
+        return scores(self.rows_[:self.position]) if logits else None
+
+
+Resident.step = Paged.step
 
 
 class PagedModel(SessionTextGenerator):
@@ -73,8 +104,17 @@ class PagedModel(SessionTextGenerator):
         return Paged(self)
 
 
-@pytest.fixture
-def made(monkeypatch):
+class ResidentModel(PagedModel):
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.session = Resident(self)
+
+    def _make_session(self, needed, prompt_length):
+        return self.session
+
+
+@pytest.fixture(params=[PagedModel, ResidentModel])
+def made(monkeypatch, request):
     import hipengine.generation as generation
     import hipengine.loading as loading
     import hipengine.models as models
@@ -86,7 +126,7 @@ def made(monkeypatch):
     made = []
 
     def factory(*, model_path, weight_index, model_plugin, **options):
-        made.append(PagedModel(**options))
+        made.append(request.param(**options))
         return made[-1]
 
     register_text_generator(model="new", backend="fake_backend", quant="fake_quant", factory=factory, replace=True)

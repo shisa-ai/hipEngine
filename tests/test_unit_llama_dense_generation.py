@@ -224,11 +224,11 @@ def test_generator_refuses_a_prompt_beyond_the_prefill_bound(tmp_path: Path):
     # head_dim 48 is not carried by the tiled kernel, so the exact LDS row binds.
     assert generator.max_prompt_tokens < generator.context_length
 
-    generator._validate_prompt_length(generator.max_prompt_tokens, 1)
+    generator.validate_length(generator.max_prompt_tokens, 1)
     with pytest.raises(ValueError, match="shared-memory capacity"):
-        generator._validate_prompt_length(generator.max_prompt_tokens, 2)
+        generator.validate_length(generator.max_prompt_tokens, 2)
     with pytest.raises(ValueError, match="dense causal prefill attention"):
-        generator._validate_prompt_length(generator.max_prompt_tokens + 1, 1)
+        generator.validate_length(generator.max_prompt_tokens + 1, 1)
 
     prompt = " ".join(["hello"] * (generator.max_prompt_tokens + 1))
     with pytest.raises(ValueError, match="dense causal prefill attention"):
@@ -258,15 +258,15 @@ def test_an_unknown_profile_is_refused_by_name(checkpoint):
 
 def test_generator_refuses_a_prompt_that_leaves_no_room_to_generate(checkpoint):
     generator = _generator(checkpoint)
-    with pytest.raises(ValueError, match="exceeds the 512-token context"):
-        generator._validate_prompt_length(510, 4)
+    with pytest.raises(ValueError, match="needs 513 positions but context is 512"):
+        generator.validate_length(510, 4)
 
 
 def test_context_declaration_refreshes_prompt_bound(checkpoint):
     generator = _generator(checkpoint, context_length=32)
     generator.declare_max_sequence_length(128)
     assert generator.max_prompt_tokens == 128
-    generator._validate_prompt_length(65, 1)
+    generator.validate_length(65, 1)
     generator.declare_max_sequence_length(16)
     assert generator.max_prompt_tokens == 16
 
@@ -294,26 +294,26 @@ def _request(**overrides):
 
 def test_generator_accepts_a_plain_autoregressive_request(checkpoint):
     generator = _generator(checkpoint)
-    generator._validate_request(_request())
-    generator._validate_request(_request(temperature=0.7, top_k=40, top_p=0.9))
-    generator._validate_request(_request(stop_token_ids=(TINY_LLAMA_EOS,)))
-    generator._validate_request(_request(kv_storage="bf16"))
+    generator.validate_request(_request())
+    generator.validate_request(_request(temperature=0.7, top_k=40, top_p=0.9))
+    generator.validate_request(_request(stop_token_ids=(TINY_LLAMA_EOS,)))
+    generator.validate_request(_request(kv_storage="bf16"))
+    generator.validate_request(_request(stop_token_sequences=((1, 2),)))
+    generator.validate_request(_request(logprobs=True, top_logprobs=2))
 
 
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
         ({"grammar": {"type": "json_object"}}, "grammar-constrained decoding"),
-        ({"stop_token_sequences": ((1, 2),)}, "multi-token stop sequences"),
-        ({"logprobs": True}, "logprobs"),
         ({"kv_storage": "int8"}, "kv_storage"),
-        ({"forced_tokens_pending": (3,)}, "forced-token queues"),
+        ({"resident_session_key": "a"}, "resident sessions"),
     ],
 )
 def test_generator_refuses_requests_it_cannot_serve(checkpoint, overrides, expected):
     generator = _generator(checkpoint)
     with pytest.raises(NotImplementedError, match=expected):
-        generator._validate_request(_request(**overrides))
+        generator.validate_request(_request(**overrides))
 
 
 def test_generation_key_resolves_for_each_supported_backend():

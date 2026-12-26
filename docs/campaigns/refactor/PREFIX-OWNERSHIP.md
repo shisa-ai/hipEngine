@@ -600,6 +600,8 @@ The acceptance test is `tests/test_integration_session_text.py`. It registers a 
 
 Hy4 is the first real one. Its generator lost 200 lines and kept what is its own: loading, vision, and a prefill schedule that reads ahead from the SSD.
 
+Dense Llama is the second. Its generator read every prompt from the start and refused streaming, stop sequences and log-probabilities. It has all of them now, and needed only two things of its own: a prefill that can start behind rows that the cache holds, and the addresses of its arrays. Its cache stays between requests, so a prompt first goes on from what is still there. It was tested on the GPU with a tiny checkpoint, in both profiles. There are no weights of a real dense Llama here.
+
 ## A cached prompt can round differently
 
 That costs no quality. NemoChonk stops at 512-token positions to save, so a cached prompt and one without the cache can run in different steps. Measured on Nano, gfx1151 (`zbook`), on prompts of real text and the known text after them:

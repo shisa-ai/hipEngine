@@ -40,7 +40,7 @@ class TextSession:
     held_tokens = (np.empty(0, np.int64), None)  # Those whose rows are still there. Only if it ``stays``.
 
     def resume(self, tokens, tags):
-        """The state after ``tokens`` is in place. Go on from there."""
+        """The state after ``tokens`` is in place. Go on from there, also if more has been read."""
         self.position = len(tokens)
 
     def close(self):
@@ -70,6 +70,7 @@ class SessionTextGenerator:
     family = "This model"  # Its name in messages.
     supports_stream_many = False
     supports_stream_logprobs = False
+    supports_grammar = False  # It takes a tokenizer that ``make_tokenizer`` knows.
     supports_json_object_close_forcing = False
     server_plain_ar_max_active_requests = 1
     vocab_size: int
@@ -94,7 +95,20 @@ class SessionTextGenerator:
         return self.max_sequence_length
 
     def validate_request(self, request):
-        """Refuse what this model cannot do."""
+        """Refuse what this loop cannot do. A subclass adds what its model cannot."""
+        if request.tool_call_constraint is not None:
+            raise NotImplementedError(f"{self.family} enforces tool calls with its output grammar, not the XML constraint")
+        if request.grammar is not None and not self.supports_grammar:
+            raise NotImplementedError(f"{self.family} does not implement grammar-constrained decoding")
+        if request.resident_session_key is not None:
+            raise NotImplementedError(f"{self.family} does not implement reusable resident sessions")
+
+    def validate_length(self, prompt_tokens, max_tokens):
+        """Refuse a prompt that does not fit, before anything is loaded or read."""
+        # The last sampled token is not evaluated unless the user requests one more.
+        needed = prompt_tokens + max(0, max_tokens - 1)
+        if needed > self.max_sequence_length:
+            raise ValueError(f"{self.family} needs {needed} positions but context is {self.max_sequence_length}")
 
     def close(self):
         """Release the stored prompts. A subclass that loads something releases that after this."""
@@ -134,7 +148,8 @@ class SessionTextGenerator:
         if request.eos_token_id is None:
             request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
         with self._lock:
-            return [self._row(request, i) for i in range(len(request.prompts))]
+            prompts = [self._prompt_ids(request, i) for i in range(len(request.prompts))]
+            return [self._row(request, i, ids) for i, ids in enumerate(prompts)]
 
     def stream(self, request):
         for chunk in self.stream_detailed(request):
@@ -181,7 +196,10 @@ class SessionTextGenerator:
 
     def _prefill_reusing(self, session, ids, media, *, check):
         """``_prefill`` from the longest stored beginning. Returns the logits and what the cache did."""
-        with self.reuse.prompt(session, ids, None if media is None else media.rows.tags) as run:
+        tags = None if media is None else media.rows.tags
+        with self.reuse.prompt(session, ids, tags) as run:
+            if getattr(session, "stays", False) and len(session.held_tokens[0]) != run.start:  # The rest is of the last request.
+                session.resume(ids[:run.start], None if tags is None else tags[:run.start])
             return self._prefill(session, ids, check=check, start=run.start, run=run), run
 
     def _prefill(self, session, ids, *, check, start=0, run=None):
@@ -200,8 +218,8 @@ class SessionTextGenerator:
             start = end
         return logits
 
-    def _row(self, request, row):
-        steps = self._iterate_row(request, row)
+    def _row(self, request, row, ids):
+        steps = self._iterate_row(request, row, ids)
         while True:
             try:
                 next(steps)
@@ -214,15 +232,17 @@ class SessionTextGenerator:
             raise NotImplementedError(f"this {self.family} checkpoint has no vision tower")
         return None
 
-    def _iterate_row(self, request, row):
-        """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
+    def _prompt_ids(self, request, row):
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.vocab_size for t in ids):
             raise ValueError(f"{self.family} needs a nonempty prompt with valid token IDs")
-        # The last sampled token is not evaluated unless the user requests one more.
+        self.validate_length(len(ids), request.max_tokens)
+        return ids
+
+    def _iterate_row(self, request, row, ids=None):
+        """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
+        ids = self._prompt_ids(request, row) if ids is None else ids
         needed = len(ids) + max(0, request.max_tokens - 1)
-        if needed > self.max_sequence_length:
-            raise ValueError(f"{self.family} needs {needed} positions but context is {self.max_sequence_length}")
         raise_if_generation_deadline_expired(request)
         if not request.max_tokens:
             return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),

@@ -278,10 +278,7 @@ class Hy4GGUFGenerator(SessionTextGenerator):
 
     def validate_request(self, request):
         self._validate_kv(request.kv_storage)
-        if request.tool_call_constraint is not None:
-            raise NotImplementedError("Hy4 enforces tool calls with its output grammar, not the XML constraint")
-        if request.resident_session_key is not None:
-            raise NotImplementedError("Hy4 does not implement reusable resident sessions")
+        super().validate_request(request)
 
     def _prefill(self, session, ids, *, check, start=0, run=None):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)

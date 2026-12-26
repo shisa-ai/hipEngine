@@ -186,6 +186,34 @@ def test_llm_generate_runs_the_dense_llama_path(tmp_path, profile, head_dim):
     assert isinstance(output.text, str)
 
 
+@pytest.mark.parametrize("profile", [None, "strict"])
+def test_prompts_go_on_from_what_the_cache_holds_or_what_was_stored(tiny_checkpoint, profile):
+    """No line of this model is about that. The texts are those of a model that reads every prompt."""
+
+    from hipengine.llm import LLM, SamplingParams
+
+    path, _f32, _bf16 = tiny_checkpoint
+    rng = np.random.default_rng(3)
+    first, other = (tuple(int(t) for t in rng.integers(8, 512, 300)) for _ in range(2))
+    # The same again, one that parts after 256 tokens, another one, and the first again after that one took the cache.
+    prompts = [first, first, first[:280] + other[:120], other, first + (9, 10, 11), other[:40]]
+    params = SamplingParams(max_tokens=6, ignore_eos=True, logprobs=True, top_logprobs=3)
+    found = {}
+    for mode in ("off", "radix"):
+        llm = LLM(str(path), execution_profile=profile, prefix_cache=mode)
+        try:
+            found[mode] = [llm.generate_detailed([prompt], params)[0] for prompt in prompts]
+            streamed = list(llm.stream_detailed(prompts[4], params))[-1]
+            assert streamed.generated_token_ids == found[mode][4].generated_token_ids
+        finally:
+            llm.close()
+    reused = {mode: [o.telemetry.diagnostics["prefix_cache"]["reused_tokens"] for o in outputs] for mode, outputs in found.items()}
+    assert reused == {"off": [0] * 6, "radix": [0, 256, 256, 0, 256, 0]}
+    for cold, warm in zip(found["off"], found["radix"], strict=True):
+        assert warm.generated_token_ids == cold.generated_token_ids and warm.text == cold.text
+        assert [t.logprob for t in warm.token_logprobs] == pytest.approx([t.logprob for t in cold.token_logprobs], abs=0.02)
+
+
 def test_generation_fills_the_declared_context_end_to_end(tiny_checkpoint):
     """A prompt that reaches the last position of the declared context runs.
 
