@@ -531,7 +531,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
 
 // ---------------------------------------------------- which groups a query sees
 
-constexpr int kIndexHeads = 16, kIndexSteps = 8, kIndexDim = kIndexSteps * 16, kTokens = 16, kSpan = 512, kKept = kSelected / kGroup - 1;
+constexpr int kIndexHeads = 16, kIndexSteps = 8, kIndexDim = kIndexSteps * 16, kTokens = 2, kTiles = 4, kSpan = 1024, kKept = kSelected / kGroup - 1;
 
 // Rows of 128 FP32 values as FP16.
 __global__ void pack_index(const float* __restrict__ in, h16* __restrict__ out, int rows) {
@@ -543,68 +543,68 @@ __global__ void pack_index(const float* __restrict__ in, h16* __restrict__ out, 
   out[(int64_t)row * kIndexSteps + step] = v;
 }
 
-// scores[token][group] = sum over heads of weight * max(query . pool, 0). Each of 8 waves keeps the queries of two tokens
-// and all of them read the same 64 groups from local memory, while the next 64 load. A history of any length is
-// divided into spans, since one piece of a prompt has fewer sets of 16 tokens than the device has compute units.
+// scores[token][group] = sum over heads of weight * max(query . pool, 0). The queries of two tokens stay in local memory
+// and each of 8 waves takes them through four tiles of 16 groups at a time, eight products for six loads. More tokens
+// or tiles are slower. A history of any length is divided into spans, which need nothing from each other.
 __global__ __launch_bounds__(256) void index_scores(const h16* __restrict__ query, const h16* __restrict__ pools,
                                                     const float* __restrict__ weights, float* __restrict__ scores,
                                                     int tokens, int groups) {
-  __shared__ h16 lk[2][4 * 16][kIndexSteps];
-  const int tid = threadIdx.x, lane = tid & 31, col = lane & 15, half = lane >> 4;
-  const int t0 = blockIdx.x * kTokens + (tid >> 5) * 2;
-  h16 q[2][kIndexSteps];
-  float weight[2][8];
+  __shared__ h16 lq[kIndexSteps][kTokens * 16];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col = lane & 15, half = lane >> 4, t0 = blockIdx.x * kTokens;
+  static_assert(kTokens * 16 * kIndexSteps == 256);  // Each thread moves one vector of the queries.
+  const int row = tid / kIndexSteps, part = tid % kIndexSteps;
+  lq[part][row] = query[((int64_t)min(t0 + row / 16, tokens - 1) * 16 + row % 16) * kIndexSteps + part];
+  float weight[kTokens][8];
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    const bool live = t0 + i < tokens;
+  for (int i = 0; i < kTokens; ++i)
 #pragma unroll
-    for (int step = 0; step < kIndexSteps; ++step)
-      q[i][step] = live ? query[((int64_t)(t0 + i) * 16 + col) * kIndexSteps + step] : h16{};
-#pragma unroll
-    for (int j = 0; j < 8; ++j) weight[i][j] = live ? weights[(t0 + i) * 16 + 2 * j + half] : 0.f;
-  }
-  const int mine = tid / kIndexSteps, part = tid % kIndexSteps;
+    for (int j = 0; j < 8; ++j) weight[i][j] = weights[min(t0 + i, tokens - 1) * 16 + 2 * j + half];
+  sync();
   const int start = blockIdx.y * kSpan, stop = min(start + kSpan, groups);
-  const auto load = [&](int g) { return pools[(int64_t)min(g + mine, groups - 1) * kIndexSteps + part]; };
-  lk[0][mine][part] = load(start);
-  lk[0][mine + 32][part] = load(start + 32);
-  __syncthreads();
-  for (int g0 = start, slot = 0; g0 < stop; g0 += 64, slot ^= 1) {
-    const bool more = g0 + 64 < stop;
-    h16 next, last;
-    if (more) next = load(g0 + 64), last = load(g0 + 96);
-    const auto tile = [&](int n) {
-      f8 s[2] = {};
+  const auto load = [&](int g, int step) { return pools[(int64_t)min(g + col, groups - 1) * kIndexSteps + step]; };
+  int g0 = start + wave * kTiles * 16;
+  if (g0 >= stop) return;
+  h16 b[kTiles];
 #pragma unroll
-      for (int step = 0; step < kIndexSteps; ++step) {
-        const h16 b = lk[slot][n * 16 + col][step];
+  for (int n = 0; n < kTiles; ++n) b[n] = load(g0 + n * 16, 0);
+  for (; g0 < stop; g0 += kWaves * kTiles * 16) {
+    f8 s[kTokens][kTiles] = {};
 #pragma unroll
-        for (int i = 0; i < 2; ++i) s[i] = dot(q[i][step], b, s[i]);
+    for (int step = 0; step < kIndexSteps; ++step) {
+      h16 a[kTokens];
+#pragma unroll
+      for (int i = 0; i < kTokens; ++i) a[i] = lq[step][i * 16 + col];
+#pragma unroll
+      for (int n = 0; n < kTiles; ++n) {
+#pragma unroll
+        for (int i = 0; i < kTokens; ++i) s[i][n] = dot(a[i], b[n], s[i][n]);
+        // Into the registers just used: the next step, or the first one of the tiles after these.
+        b[n] = step + 1 < kIndexSteps ? load(g0 + n * 16, step + 1) : load(g0 + (kWaves * kTiles + n) * 16, 0);
       }
+    }
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kTokens; ++i)
+#pragma unroll
+      for (int n = 0; n < kTiles; ++n) {
         float sum = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) sum += fmaxf(s[i][j], 0.f) * weight[i][j];
+        for (int j = 0; j < 8; ++j) sum += fmaxf(s[i][n][j], 0.f) * weight[i][j];
         sum += __shfl_xor(sum, 16, 32);
         const int g = g0 + n * 16 + col;
         if (!half && g < groups && t0 + i < tokens) scores[(int64_t)(t0 + i) * groups + g] = sum;
       }
-    };
-    tile(0);
-    tile(1);
-    tile(2);
-    tile(3);
-    if (more) lk[slot ^ 1][mine][part] = next, lk[slot ^ 1][mine + 32][part] = last;
-    __syncthreads();
   }
 }
 
 // The 511 best of the groups complete before each query, by position. Of equal scores the earlier group wins.
-// Four counting passes, a byte each, find the key of the last one that stays.
+// A row of scores at a depth of 128K tokens is 128 KiB, so it is read as few times as possible: once if its keys fit in
+// local memory. Otherwise a sample of it gives a key that somewhat more than 511 groups should reach, and one more pass
+// collects those. If they turn out too few or too many, as with equal scores, the whole row is searched instead.
+constexpr int kRoom = 4096;
+
 __global__ __launch_bounds__(256) void index_select(const float* __restrict__ scores, int* __restrict__ active, int pos0,
                                                     int groups) {
-  __shared__ uint32_t bins[256], better[8], equal[8], prefix, rest;
+  __shared__ uint32_t keys[kRoom], bins[256], better[8], equal[8], prefix, rest;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, t = blockIdx.x, complete = (pos0 + t) / kGroup;
   const float* row = scores + (int64_t)t * groups;
   int* target = active + (int64_t)t * groups;
@@ -612,48 +612,81 @@ __global__ __launch_bounds__(256) void index_select(const float* __restrict__ sc
     const uint32_t u = __float_as_uint(row[g] + 0.f);
     return u >> 31 ? ~u : u | 0x80000000u;
   };
-  uint32_t found = 0, need = kKept;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    bins[tid] = 0;
-    __syncthreads();
-    for (int g = tid; g < complete; g += 256) {
-      const uint32_t key = key_of(g);
-      if (shift == 24 || key >> (shift + 8) == found) atomicAdd(bins + (key >> shift & 255), 1u);
+  const auto held = [&](int i) { return keys[i]; };
+  // Four counting passes, a byte each, find the key of the last of the `need` best. That many of its equals stay.
+  const auto cut = [&](int count, uint32_t& need, auto key_at) {
+    uint32_t found = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      bins[tid] = 0;
+      sync();
+      for (int g = tid; g < count; g += 256) {
+        const uint32_t key = key_at(g);
+        if (shift == 24 || key >> (shift + 8) == found) atomicAdd(bins + (key >> shift & 255), 1u);
+      }
+      sync();
+      uint32_t above = 0;
+      for (int i = 255; i > tid; --i) above += bins[i];
+      if (above < need && above + bins[tid] >= need) {
+        prefix = found << 8 | tid;
+        rest = need - above;
+      }
+      sync();
+      found = prefix;
+      need = rest;
+      sync();
     }
-    __syncthreads();
-    uint32_t above = 0;
-    for (int i = 255; i > tid; --i) above += bins[i];
-    if (above < need && above + bins[tid] >= need) {
-      prefix = found << 8 | tid;
-      rest = need - above;
-    }
-    __syncthreads();
-    found = prefix;
-    need = rest;
-    __syncthreads();
-  }
-  uint32_t written = 0;  // `need` of the groups whose key is `found` stay.
-  for (int base = 0; base < complete; base += 256) {
-    const int g = base + tid;
-    const uint32_t key = g < complete ? key_of(g) : 0;
-    const uint32_t b = __ballot(g < complete && key > found), e = __ballot(g < complete && key == found);
-    if (!lane) better[wave] = b, equal[wave] = e;
-    __syncthreads();
-    uint32_t at = written, ties = 0, all_better = 0, all_equal = 0, mine = 0;
+    return found;
+  };
+  // Hands on the keys above `found` and the first `need` of its equals, in order, and returns how many there are.
+  const auto keep = [&](int count, uint32_t found, uint32_t need, auto key_at, auto take) {
+    uint32_t written = 0;
+    for (int base = 0; base < count; base += 256) {
+      const int g = base + tid;
+      const uint32_t key = g < count ? key_at(g) : 0;
+      const uint32_t b = __ballot(g < count && key > found), e = __ballot(g < count && key == found);
+      if (!lane) better[wave] = b, equal[wave] = e;
+      sync();
+      uint32_t at = written, ties = 0, all_better = 0, all_equal = 0;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-      const uint32_t mask = w < wave ? ~0u : w == wave ? (1u << lane) - 1 : 0u;
-      at += __popcll(better[w] & mask);
-      ties += __popcll(equal[w] & mask);
-      all_better += __popcll(better[w]);
-      all_equal += __popcll(equal[w]);
+      for (int w = 0; w < 8; ++w) {
+        const uint32_t mask = w < wave ? ~0u : w == wave ? (1u << lane) - 1 : 0u;
+        at += __popcll(better[w] & mask);
+        ties += __popcll(equal[w] & mask);
+        all_better += __popcll(better[w]);
+        all_equal += __popcll(equal[w]);
+      }
+      if ((better[wave] >> lane & 1) | ((equal[wave] >> lane & 1) && ties < need)) take(at + min(ties, need), g, key);
+      const uint32_t taken = min(all_equal, need);
+      written += all_better + taken;
+      need -= taken;
+      sync();
     }
-    mine = (better[wave] >> lane & 1) | ((equal[wave] >> lane & 1) && ties < need);
-    if (mine) target[at + min(ties, need)] = g;
-    const uint32_t taken = min(all_equal, need);
-    written += all_better + taken;
-    need -= taken;
-    __syncthreads();
+    return written;
+  };
+  const auto all = [&](int at, int g, uint32_t) { target[at] = g; };
+  const int stride = (complete + kRoom - 1) / kRoom;
+  for (int i = tid; i * stride < complete; i += 256) keys[i] = key_of(i * stride);
+  sync();
+  uint32_t need = kKept;
+  if (stride == 1) {
+    const uint32_t found = cut(complete, need, held);
+    keep(complete, found, need, held, all);
+    return;
+  }
+  const float share = (float)kKept / stride;
+  need = (uint32_t)(share + 4.f * sqrtf(share)) + 4;
+  const uint32_t low = cut((complete + stride - 1) / stride, need, held);
+  constexpr int kHalf = kRoom / 2;  // Keys, then their groups.
+  const uint32_t some = keep(complete, low, ~0u, key_of, [&](uint32_t at, int g, uint32_t key) {
+    if (at < kHalf) keys[at] = key, keys[at + kHalf] = g;
+  });
+  need = kKept;
+  if (some >= kKept && some <= kHalf) {
+    const uint32_t found = cut(some, need, held);
+    keep(some, found, need, held, [&](int at, int i, uint32_t) { target[at] = keys[i + kHalf]; });
+  } else {
+    const uint32_t found = cut(complete, need, key_of);
+    keep(complete, found, need, key_of, all);
   }
 }
 }  // namespace

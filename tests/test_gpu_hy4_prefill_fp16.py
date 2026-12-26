@@ -289,16 +289,16 @@ def test_a_history_that_grows_piece_by_piece_equals_a_new_one(pos0, tokens):
     assert np.array_equal(rows(sparse), rows(want))
 
 
-@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9)])
-@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9), (16380, 9), (70003, 5)])
+@pytest.mark.parametrize("ties", [0, 40, 1])
 def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
 
     rng, groups = np.random.default_rng(pos0), (pos0 + tokens - 1) // 4
     query, pools = rng.standard_normal((tokens, 16, 128), np.float32), rng.standard_normal((groups, 128), np.float32)
     weights = rng.standard_normal((tokens, 16), np.float32)  # Some scores are negative.
-    if ties:
-        pools = pools[rng.integers(0, 40, groups)]
+    if ties:  # Of 40 different scores, or of one: more than a selection can collect before it cuts.
+        pools = pools[rng.integers(0, ties, groups)]
     with closing(Device()) as d:
         scores, active = d.alloc(tokens * groups * 4), d.alloc(tokens * groups * 4)
         index_history(d.put(query), d.put(weights), d.put(pools), scores, active, d.alloc(256 * (16 * tokens + groups)),
