@@ -250,8 +250,12 @@ using h4 = _Float16 __attribute__((ext_vector_type(4)));
 
 // Groups of four positions: [group][position][576] for the scores, [group][512][position] for the values.
 __global__ void pack_groups(const float* __restrict__ keys, _Float16* __restrict__ rows, _Float16* __restrict__ cols,
-                            int first, int count) {
-  const int group = first + blockIdx.x, n = group * kGroup + (threadIdx.x & 3), step = threadIdx.x >> 2;
+                            const int* __restrict__ active, int stride, int first, int count) {
+  // With `active`, only the groups that a token reads: those it selected, and its own.
+  const int own = (count - (int)gridDim.y + (int)blockIdx.y) / kGroup;
+  const int group = !active ? first + blockIdx.x
+                    : blockIdx.x < kSelected / kGroup - 1 ? active[(int64_t)blockIdx.y * stride + blockIdx.x] : own;
+  const int n = group * kGroup + (threadIdx.x & 3), step = threadIdx.x >> 2;
   for (int i = step * 4; i < kDim; i += blockDim.x) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -540,16 +544,18 @@ extern "C" int hipengine_hy4_index_history(const float* query, const float* weig
 
 // Packed query and out for 32 heads. active [tokens][stride] holds the 511 groups of four positions that each token
 // selected. scratch has room for `room` positions, 2176 bytes each, in whole groups. Its first `packed` positions are
-// there already from an earlier call with the same keys and room.
+// there already from an earlier call with the same keys and room. If `packed` is negative, only the groups that these
+// tokens read are packed, and scratch is of no use to a later call.
 extern "C" int hipengine_hy4_fused_selected(const h16* query, const float* keys, const int* active, const float* sinks,
                                             _Float16* out, _Float16* scratch, int tokens, int pitch, int pos0,
                                             int stride, int packed, int room, float scale, hipStream_t stream) {
   if (!query || !keys || !active || !sinks || !out || !scratch || tokens < 1 || pitch < tokens || pos0 < kSelected ||
-      stride < kSelected / kGroup - 1 || packed < 0 || packed > pos0 || room < pos0 + tokens)
+      stride < kSelected / kGroup - 1 || packed > pos0 || room < pos0 + tokens)
     return hipErrorInvalidValue;
-  const int count = pos0 + tokens, first = packed / kGroup, groups = (count + kGroup - 1) / kGroup;
+  const int count = pos0 + tokens, first = max(packed, 0) / kGroup, groups = (count + kGroup - 1) / kGroup;
   _Float16* cols = scratch + ((int64_t)room + kGroup - 1) / kGroup * kGroup * kDim;
-  pack_groups<<<groups - first, 256, 0, stream>>>(keys, scratch, cols, first, count);
+  const dim3 grid = packed < 0 ? dim3(kSelected / kGroup, tokens) : dim3(groups - first);
+  pack_groups<<<grid, 256, 0, stream>>>(keys, scratch, cols, packed < 0 ? active : nullptr, stride, first, count);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
   fused_selected<<<tokens, 256, 0, stream>>>(query, scratch, reinterpret_cast<const h4*>(cols), active, sinks, out,

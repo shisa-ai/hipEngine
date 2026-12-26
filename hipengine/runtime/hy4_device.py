@@ -997,10 +997,12 @@ class Hy4DeviceSession:
             active = (self._indexer(i, rows, pos, cos, sin, y + at * c.hidden * 4, buf["q_a"] + at * c.q_rank * 4,
                                     spare=selected_scratch_bytes(self.capacity)) if c.indexed[i] else None)
             if active:
+                # A few rows select less than there is left to pack.
+                sparse = rows * c.index_top_k < pos + rows - done
                 fused_selected_attention(query, self._keys[i], active, sinks, v, buf["score_scratch"], rows,
-                                         pos, (pos + rows - 1) // c.pool, factor, pitch=packs, packed=done,
-                                         room=self.capacity, **opts)
-                done = pos + rows
+                                         pos, (pos + rows - 1) // c.pool, factor, pitch=packs,
+                                         packed=-1 if sparse else done, room=self.capacity, **opts)
+                done = 0 if sparse else pos + rows
             else:
                 done = 0
                 attend(query, self._keys[i], sinks, v, buf["score_scratch"], rows, heads, pos, window,

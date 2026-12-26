@@ -75,7 +75,8 @@ def fused_selected_attention(query, keys, active, sinks, out, scratch, tokens, p
 
     ``active`` is int32 [tokens, stride]; ``query`` and ``out`` are packed FP16 as in ``fused_attention``.
     ``scratch`` is laid out for ``room`` positions, by default up to the last token. The first ``packed`` of them are
-    there already, from an earlier call with the same keys and room.
+    there already, from an earlier call with the same keys and room. -1 packs only the groups that these tokens read,
+    and leaves nothing for a later call.
     """
     status = _selected()(query, keys, active, sinks, out, scratch, tokens, pitch or row_pitch(tokens), pos0, stride,
                          packed, room or pos0 + tokens, scale, 0)

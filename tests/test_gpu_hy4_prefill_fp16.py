@@ -110,10 +110,10 @@ def test_dense_fp16_matches_float64(rows, heads, n, k):
     assert not got[0, 0].any() and (error < 1e-3).all()
 
 
-@pytest.mark.parametrize("packed", [True, False])
-def test_a_row_gets_the_same_bits_in_any_batch(packed):
+@pytest.mark.parametrize("packed, weights", [(True, 0), (False, 0), (False, 1), (False, 2)])
+def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
     """Batches choose between kernels by their number of tiles, and a prompt can resume with any number of rows."""
-    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import PANELS, _kernel
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import FLOATS, PANELS, _kernel
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
 
     rng, rows, heads, n, k, pitch = np.random.default_rng(7), 700, 4, 256, 512, 704
@@ -123,8 +123,12 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed):
     x = rng.standard_normal((heads, k // 16, pitch, 16), np.float32).astype(np.float16)
     gate = rng.standard_normal((heads, n // 16, pitch, 16), np.float32).astype(np.float16)
     with closing(Device()) as d:
-        panels, inputs, gates = d.alloc(heads * n * (k // 32) * 34), d.put(x), d.put(gate)
-        hy4_pack_dense_panel(d.put(blocks), panels, heads * n, k)
+        panels, inputs, gates = d.put(blocks), d.put(x), d.put(gate)
+        if weights == FLOATS:
+            panels = d.put((blocks["d"].astype(np.float32)[..., None] * blocks["q"]).reshape(heads * n, k))
+        elif weights == PANELS:
+            source, panels = panels, d.alloc(blocks.nbytes)
+            hy4_pack_dense_panel(source, panels, heads * n, k)
 
         def run(first, count):
             size = pitch * heads * n * (2 if packed else 4)
@@ -132,7 +136,7 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed):
             d.runtime.memset(out, 0xFF, size)
             d.runtime.check(_kernel("_gemm", 5, 9)(
                 inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, count, pitch, heads, n, k,
-                k // 16, n // 16, int(packed), PANELS, 0))
+                k // 16, n // 16, int(packed), weights, 0))
             if packed:
                 return d.get(out, (size // 4,)).view(np.uint16).reshape(heads, n // 16, pitch, 16)[:, :, :count]
             return d.get(out, (pitch, heads, n)).view(np.uint32)[:count].transpose(1, 2, 0)[..., None]
@@ -262,8 +266,12 @@ def test_a_history_that_grows_piece_by_piece_equals_a_new_one(pos0, tokens):
         new, grown = d.alloc(32 * 512 * 512 * 2), d.alloc(32 * 512 * 512 * 2)
         run = lambda k, out, tokens, pos0, **part: fused_selected_attention(
             q, k, a, s, out, scratch, tokens, pos0, 511, 1 / 16, pitch=512, **part)
-        run(d.put(keys), new, tokens, pos0)
+        full = d.put(keys)
+        run(full, new, tokens, pos0)
         want = d.get(new, (32 * 256 * 512,)).view(np.uint32)
+        d.runtime.memset(scratch, 0xFF, selected_scratch_bytes(room))
+        run(full, grown, tokens, pos0, packed=-1, room=room)  # Only the groups that are read; the rest stays NaN.
+        sparse = d.get(grown, (32 * 256 * 512,)).view(np.uint32)
         d.runtime.memset(scratch, 0xFF, selected_scratch_bytes(room))
         run(d.put(keys[:pos0]), grown, 200, before, room=room)
         keys[:pos0 // 4 * 4] = np.nan  # Whole groups of the earlier call are not read again.
@@ -271,6 +279,7 @@ def test_a_history_that_grows_piece_by_piece_equals_a_new_one(pos0, tokens):
         got = d.get(grown, (32 * 256 * 512,)).view(np.uint32)
     rows = lambda v: v.view(np.float16).reshape(32, 32, 512, 16)[:, :, :tokens]
     assert np.isfinite(rows(want)).all() and np.array_equal(rows(got), rows(want))
+    assert np.array_equal(rows(sparse), rows(want))
 
 
 @pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9)])
