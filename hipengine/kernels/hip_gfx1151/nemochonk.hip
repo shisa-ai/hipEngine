@@ -351,6 +351,33 @@ __device__ __forceinline__ void mxfp4_warp_dot_two_rows_packed(
   }
 }
 
+// Decode the eight E2M1 weights packed in one word, low nibble first.
+__device__ __forceinline__ void e2m1_decode8(uint32_t p, float (&w)[8]) {
+#if defined(__gfx1100__)
+  // Look up the top two FP32 bytes for four E2M1 magnitudes at once.
+  // The low two bytes are always zero (perm selector 12).
+  const uint32_t even = p & 0x07070707u;
+  const uint32_t odd = (p >> 4) & 0x07070707u;
+  const uint32_t le = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, even);
+  const uint32_t lo = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, odd);
+  const uint32_t he = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, even)
+                      | ((p << 4) & 0x80808080u);
+  const uint32_t ho = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, odd)
+                      | (p & 0x80808080u);
+  w[0] = __uint_as_float(__builtin_amdgcn_perm(he, le, 0x04000c0cu));
+  w[1] = __uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x04000c0cu));
+  w[2] = __uint_as_float(__builtin_amdgcn_perm(he, le, 0x05010c0cu));
+  w[3] = __uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x05010c0cu));
+  w[4] = __uint_as_float(__builtin_amdgcn_perm(he, le, 0x06020c0cu));
+  w[5] = __uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x06020c0cu));
+  w[6] = __uint_as_float(__builtin_amdgcn_perm(he, le, 0x07030c0cu));
+  w[7] = __uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x07030c0cu));
+#else
+#pragma unroll
+  for (int i = 0; i < 8; ++i) w[i] = e2m1_value((p >> (4 * i)) & 0x0Fu);
+#endif
+}
+
 // Eight output rows per warp, four lanes per row.  At a fixed K strip the
 // 32 lanes read 32 consecutive 4-byte words from the strip-major
 // [expert][strip][row][16B] bank, so the weight read is one coalesced 128B
@@ -4188,6 +4215,23 @@ __global__ void nemochonk_mxfp4_grouped_relu2_1row_kernel(
 // tokens routed to that expert, and reuses the decoded weight strip across
 // all of them.  This avoids a separate sort launch and keeps the per-pair
 // accumulation order identical to the grouped single-row path.
+// Larger groups raise the register budget of every wave.
+constexpr int kDedupRows = 4;
+
+template <int Rows>
+struct DedupCount {
+  static constexpr int value = Rows;
+};
+
+template <int Rows, typename Body>
+__device__ __forceinline__ void mxfp4_dedup_dispatch(int rows, Body body) {
+  if (rows == Rows) {
+    body(DedupCount<Rows>{});
+  } else if constexpr (Rows > 1) {
+    mxfp4_dedup_dispatch<Rows - 1>(rows, body);
+  }
+}
+
 template <int Rows>
 __device__ __forceinline__ void mxfp4_dedup_relu2_rows(
     const uint16_t* x, const uint8_t* w, const uint8_t* scale,
@@ -4205,40 +4249,32 @@ __device__ __forceinline__ void mxfp4_dedup_relu2_rows(
   float acc[Rows];
 #pragma unroll
   for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-  constexpr int unroll = Rows == 1 ? 4 : 1;
-  if (active) {
-#pragma clang loop unroll_count(unroll)
+  if (active && Rows == 1) {
+    acc[0] = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(token_local[0]) * k, w, scale, expert, row, k, n, sub);
+  } else if (active) {
+#pragma clang loop unroll(disable)
     for (int strip = 0; strip < strips; ++strip) {
       const int64_t row_base = (expert_strip + strip) * n;
       const uint32_t p = *reinterpret_cast<const uint32_t*>(
           w + (row_base + row) * 16 + (sub << 2));
       const float sc = e8m0_value(scale[row_base + row]);
-      const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
-      const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
-      const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
-      const uint8_t b3 = static_cast<uint8_t>(p >> 24);
-      const float w0 = e2m1_value(b0 & 0x0F);
-      const float w1 = e2m1_value(b0 >> 4);
-      const float w2 = e2m1_value(b1 & 0x0F);
-      const float w3 = e2m1_value(b1 >> 4);
-      const float w4 = e2m1_value(b2 & 0x0F);
-      const float w5 = e2m1_value(b2 >> 4);
-      const float w6 = e2m1_value(b3 & 0x0F);
-      const float w7 = e2m1_value(b3 >> 4);
+      float weight[8];
+      e2m1_decode8(p, weight);
       const int c0 = (strip << 5) + (sub << 3);
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
         const uint4 raw = *reinterpret_cast<const uint4*>(
             x + static_cast<int64_t>(token_local[r]) * k + c0);
         float block = 0.0f;
-        block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
-        block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
-        block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
-        block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
-        block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
-        block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
-        block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
-        block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+        block = fmaf(weight[0], bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+        block = fmaf(weight[1], bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+        block = fmaf(weight[2], bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+        block = fmaf(weight[3], bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+        block = fmaf(weight[4], bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+        block = fmaf(weight[5], bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+        block = fmaf(weight[6], bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+        block = fmaf(weight[7], bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
         acc[r] = fmaf(sc, block, acc[r]);
       }
     }
@@ -4274,40 +4310,32 @@ __device__ __forceinline__ void mxfp4_dedup_accum_rows(
   float acc[Rows];
 #pragma unroll
   for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-  constexpr int unroll = Rows == 1 ? 4 : 1;
-  if (active) {
-#pragma clang loop unroll_count(unroll)
+  if (active && Rows == 1) {
+    acc[0] = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(pair_local[0]) * k, w, scale, expert, row, k, n, sub);
+  } else if (active) {
+#pragma clang loop unroll(disable)
     for (int strip = 0; strip < strips; ++strip) {
       const int64_t row_base = (expert_strip + strip) * n;
       const uint32_t p = *reinterpret_cast<const uint32_t*>(
           w + (row_base + row) * 16 + (sub << 2));
       const float sc = e8m0_value(scale[row_base + row]);
-      const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
-      const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
-      const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
-      const uint8_t b3 = static_cast<uint8_t>(p >> 24);
-      const float w0 = e2m1_value(b0 & 0x0F);
-      const float w1 = e2m1_value(b0 >> 4);
-      const float w2 = e2m1_value(b1 & 0x0F);
-      const float w3 = e2m1_value(b1 >> 4);
-      const float w4 = e2m1_value(b2 & 0x0F);
-      const float w5 = e2m1_value(b2 >> 4);
-      const float w6 = e2m1_value(b3 & 0x0F);
-      const float w7 = e2m1_value(b3 >> 4);
+      float weight[8];
+      e2m1_decode8(p, weight);
       const int c0 = (strip << 5) + (sub << 3);
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
         const uint4 raw = *reinterpret_cast<const uint4*>(
             x + static_cast<int64_t>(pair_local[r]) * k + c0);
         float block = 0.0f;
-        block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
-        block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
-        block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
-        block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
-        block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
-        block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
-        block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
-        block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+        block = fmaf(weight[0], bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+        block = fmaf(weight[1], bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+        block = fmaf(weight[2], bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+        block = fmaf(weight[3], bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+        block = fmaf(weight[4], bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+        block = fmaf(weight[5], bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+        block = fmaf(weight[6], bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+        block = fmaf(weight[7], bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
         acc[r] = fmaf(sc, block, acc[r]);
       }
     }
@@ -4331,30 +4359,24 @@ __global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_relu2_kernel(
   const int c = blockIdx.y;
   if (c >= pairs) return;
   const int expert = selected[c];
-  for (int j = 0; j < c; ++j) {
-    if (selected[j] == expert) return;
-  }
-  int pair_local[8];
+  // Rows sharing an expert run in groups of kDedupRows; the first pair of
+  // each group owns it.
+  int rank = 0;
+  for (int j = 0; j < c; ++j) rank += selected[j] == expert;
+  if (rank % kDedupRows) return;
+  int pair_local[kDedupRows];
   int rows = 0;
-  for (int j = 0; j < pairs; ++j) {
-    if (selected[j] == expert && rows < 8) pair_local[rows++] = j;
+  for (int j = c; j < pairs && rows < kDedupRows; ++j) {
+    if (selected[j] == expert) pair_local[rows++] = j;
   }
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
   const int sub = lane & 3;
   const bool active = row < n;
-  switch (rows) {
-    case 1: mxfp4_dedup_relu2_rows<1>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 2: mxfp4_dedup_relu2_rows<2>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 3: mxfp4_dedup_relu2_rows<3>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 4: mxfp4_dedup_relu2_rows<4>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 5: mxfp4_dedup_relu2_rows<5>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 6: mxfp4_dedup_relu2_rows<6>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 7: mxfp4_dedup_relu2_rows<7>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    case 8: mxfp4_dedup_relu2_rows<8>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
-    default: break;
-  }
+  mxfp4_dedup_dispatch<kDedupRows>(rows, [&](auto count) {
+    mxfp4_dedup_relu2_rows<decltype(count)::value>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale);
+  });
 }
 
 __global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_accum_kernel(
@@ -4364,30 +4386,24 @@ __global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_accum_kernel(
   const int c = blockIdx.y;
   if (c >= pairs) return;
   const int expert = selected[c];
-  for (int j = 0; j < c; ++j) {
-    if (selected[j] == expert) return;
-  }
-  int pair_local[8];
+  // Rows sharing an expert run in groups of kDedupRows; the first pair of
+  // each group owns it.
+  int rank = 0;
+  for (int j = 0; j < c; ++j) rank += selected[j] == expert;
+  if (rank % kDedupRows) return;
+  int pair_local[kDedupRows];
   int rows = 0;
-  for (int j = 0; j < pairs; ++j) {
-    if (selected[j] == expert && rows < 8) pair_local[rows++] = j;
+  for (int j = c; j < pairs && rows < kDedupRows; ++j) {
+    if (selected[j] == expert) pair_local[rows++] = j;
   }
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
   const int sub = lane & 3;
   const bool active = row < n;
-  switch (rows) {
-    case 1: mxfp4_dedup_accum_rows<1>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 2: mxfp4_dedup_accum_rows<2>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 3: mxfp4_dedup_accum_rows<3>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 4: mxfp4_dedup_accum_rows<4>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 5: mxfp4_dedup_accum_rows<5>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 6: mxfp4_dedup_accum_rows<6>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 7: mxfp4_dedup_accum_rows<7>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    case 8: mxfp4_dedup_accum_rows<8>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
-    default: break;
-  }
+  mxfp4_dedup_dispatch<kDedupRows>(rows, [&](auto count) {
+    mxfp4_dedup_accum_rows<decltype(count)::value>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum);
+  });
 }
 
 __global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(
