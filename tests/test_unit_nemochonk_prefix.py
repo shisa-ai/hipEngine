@@ -9,6 +9,7 @@ import pytest
 
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipError
+from hipengine.generation import nemochonk
 from hipengine.generation.nemochonk import NemochonkGenerator, NemochonkResidentModelRunner
 from hipengine.kvcache.prefix_store import PrefixStore
 from hipengine.runtime.nemochonk_device import (
@@ -178,3 +179,21 @@ def test_resident_steps_hold_the_model():
         with pytest.raises(ValueError, match="commit=True"):
             step(None, commit=False)
         assert held[-2:] == [True, False]
+
+
+@pytest.mark.parametrize("cache, slots, contexts", [("radix", 1, 4), ("radix", 8, 8), ("off", 1, 1), ("off", 8, 8)])
+def test_the_page_pool_has_room_for_stored_prefixes(monkeypatch, cache, slots, contexts):
+    """A pool of one context drops a conversation's prefix as soon as another of similar length runs."""
+    built = {}
+
+    def device(spec, weights, **options):
+        built.update(options)
+
+    monkeypatch.setattr(nemochonk, "NemochonkDeviceRunner", device)
+    runner = object.__new__(NemochonkResidentModelRunner)
+    runner.generator = SimpleNamespace(_lock=threading.RLock(), _closed=False, _ensure_weights=lambda: None, spec=None,
+                                       context_length=32, _prefix_cache_mode=cache)
+    runner.capacity, runner._prepared, runner._closed = slots, False, False
+    runner.prepare()
+    assert max(built["state_slots"], built["kv_pool_contexts"] or 0) == contexts
+    assert built["kv_pool_bytes"] == nemochonk._KV_POOL_BYTES

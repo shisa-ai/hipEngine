@@ -4068,6 +4068,44 @@ def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Pa
         gen.close()
 
 
+def test_one_slot_keeps_the_prefixes_of_conversations_that_take_turns(tmp_path: Path):
+    """Two prompts that together need more than one context, as an agent and its sub-agent send them."""
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", index_topk=8)
+    )
+    prompts = [tuple((offset * step) % 200 + 1 for offset in range(900)) for step in (7, 11)]
+
+    def answers(prefix_cache: str):
+        generator = NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=1024,
+        )
+        adapter = SubmitPollTextGenerator(
+            generator, capacity=1, config=EngineLoopConfig(max_active_requests=1, prefix_cache=prefix_cache)
+        )
+        try:
+            outputs = [adapter.generate_detailed(GenerationRequest(
+                prompts=(prompt,), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=True,
+            ))[0] for prompt in prompts * 2]
+            reused = [output.telemetry.diagnostics["prefix_cache"]["reused_tokens"] for output in outputs]
+            return [output.generated_token_ids for output in outputs], reused
+        finally:
+            adapter.close()
+            generator.close()
+
+    expected, _ = answers("off")
+    actual, reused = answers("radix")
+    assert actual == expected
+    assert reused == [0, 0, 512, 512]
+
+
 def test_generator_resident_mtp_radix_prefix_reuses_hidden(
     tmp_path: Path, monkeypatch
 ):

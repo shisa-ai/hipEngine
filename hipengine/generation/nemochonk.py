@@ -81,6 +81,9 @@ DEFAULT_CONTEXT_LENGTH = 32768
 # Requests share a KV pool of this size, or of one full context if that is larger. Each reserves room for its
 # prompt and output limit, and waits in the queue until that is free.
 _KV_POOL_BYTES = 4 << 30
+# Within that size, the pool holds at least this many full contexts while prefixes are stored. A server with one
+# slot would otherwise drop one conversation's prefix as soon as another of similar length runs.
+_KV_PREFIX_CONTEXTS = 4
 # Rejected drafts are written past the last token of a request.
 _KV_DRAFT_TOKENS = 16
 # Prompt tokens per device call while other requests generate, and the spacing of prefix checkpoints.
@@ -2161,6 +2164,7 @@ class NemochonkResidentModelRunner:
                 context_length=self.generator.context_length,
                 state_slots=self.capacity,
                 kv_pool_bytes=_KV_POOL_BYTES,
+                kv_pool_contexts=None if self.generator._prefix_cache_mode == "off" else _KV_PREFIX_CONTEXTS,
             )
             self._prepared = True
 
@@ -2213,7 +2217,8 @@ class NemochonkResidentModelRunner:
         if aligned <= 0 or not self._prefix_checkpoints_wanted(row):
             return take
         # Stop at the last two checkpoint positions: the next prompt often differs shortly before the end.
-        return aligned - step if aligned > step else aligned
+        last = len(row.prompt_ids) // step * step
+        return aligned - step if aligned > step and row.position + aligned == last else aligned
 
     def _prefix_checkpoints_wanted(self, row: _NemochonkResidentRow) -> bool:
         action = row.request.resident_session_cache_action

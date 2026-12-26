@@ -1359,6 +1359,31 @@ def test_nemochonk_prefill_calls_are_wide_until_a_request_generates(prompt, gene
     assert seen == calls
 
 
+@pytest.mark.parametrize(
+    ("prompt", "reused", "calls"),
+    [
+        (10_300, 0, [4096, 4096, 1536, 512, 60]),
+        (30_063, 16_384, [4096, 4096, 4096, 512, 512, 367]),
+        # The last wide call ends at a checkpoint, less than a step before the end.
+        (8492, 0, [4096, 3584, 512, 300]),
+        (30_063, 29_696, [367]),
+    ],
+)
+def test_only_the_last_nemochonk_prefill_call_stops_early_for_its_checkpoints(prompt, reused, calls):
+    """A server with one request slot hands out whole prompts, which take several calls when the device limit is lower."""
+    from types import SimpleNamespace
+
+    resident = _resident_with_rows((prompt, 8), prefix_cache="radix")
+    row, device, seen = resident._rows[0], SimpleNamespace(max_tokens=4096), []
+    row.position = reused
+    while row.position < prompt:
+        row.prefill_tokens_seen = min(prompt, row.prefill_tokens_seen + 16_384)
+        while take := resident._prefill_take(row, device):
+            row.position += take
+            seen.append(take)
+    assert seen == calls
+
+
 def test_nemochonk_admission_waits_for_room_in_the_shared_pool():
     from types import SimpleNamespace
 

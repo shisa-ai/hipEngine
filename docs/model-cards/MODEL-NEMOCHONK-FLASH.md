@@ -37,9 +37,11 @@ The weights take 97.7 GiB. With eight request slots, the GPU uses 104.4 GiB at
 the default context of 32,768 tokens and 106.6 GiB at 131,072. Use a machine
 with 128 GB and let the GPU address 120 GiB of it.
 
-Requests share the KV pool. It holds every slot at full context, up to 4 GiB
+Requests and stored prefixes share the KV pool. It holds every slot at full
+context, and at least four contexts while the prefix cache is on, up to 4 GiB
 (about 540,000 tokens), or one full context if that is larger. A request reserves
 its prompt and output limit, and waits in the queue until that much is free.
+Each stored prefix also keeps 59 MB of recurrent state, up to 2 GiB in total.
 A new request joins the ones already generating. While its prompt runs, each
 512-token step pauses their replies for up to 1.3 s.
 

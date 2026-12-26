@@ -98,9 +98,10 @@ from hipengine.models.nemochonk import (
 if TYPE_CHECKING:
     from hipengine.generation.prompt_images import ImageRows
 
-# Memory for the recurrent state of stored prefixes, 27 MB each for Nano. Their KV pages belong to the pool,
+# Memory for the recurrent state of stored prefixes: 27 MB each for Nano, 59 MB for Flash. With 1 GiB, a long
+# conversation of Flash drops the instructions that every prompt starts with. Their KV pages belong to the pool,
 # which takes them back when requests need them.
-_PREFIX_STATE_BYTES = 1 << 30
+_PREFIX_STATE_BYTES = 2 << 30
 
 
 class NemochonkDeviceError(RuntimeError):
@@ -2052,6 +2053,7 @@ class NemochonkDeviceRunner:
         kv_page_size: int = 16,
         kv_pool_pages: int | None = None,
         kv_pool_bytes: int | None = None,
+        kv_pool_contexts: int | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -2065,6 +2067,8 @@ class NemochonkDeviceRunner:
             raise ValueError("kv_page_size must be a positive power of two")
         self.kv_pool_pages = None if kv_pool_pages is None else int(kv_pool_pages)
         self.kv_pool_bytes = None if kv_pool_bytes is None else int(kv_pool_bytes)
+        # Full contexts the pool holds, one for each slot by default. More leave room for stored prefixes.
+        self.kv_pool_contexts = max(self.state_slots, int(kv_pool_contexts or 0))
         if self.state_slots < 1 or self.state_slots > 8:
             raise ValueError("state_slots must be in 1..8")
         if spec.index_topk > 2048:
@@ -2324,7 +2328,7 @@ class NemochonkDeviceRunner:
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
         pool_pages = (
-            self.state_slots * max_pages
+            self.kv_pool_contexts * max_pages
             if self.kv_pool_pages is None
             else self.kv_pool_pages
         )
