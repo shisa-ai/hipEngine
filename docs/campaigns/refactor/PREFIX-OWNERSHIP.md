@@ -264,7 +264,9 @@ Where the calls of a prompt end is now one rule of the coordinator. The old code
 
 Rereading this change showed that the pool checked only whole pages when a prompt was stored. It now refuses to share rows that the slot does not hold, so a drafter that has fallen behind cannot be stored.
 
-Open: direct drafting calls (`generate_speculative_mtp_detailed`) still read each prompt cold and report `lookup: false`. NemoChonk Flash 422B was not measured. Its state uses the same code, with 59 MB for each stored prompt.
+Direct drafting calls (`generate_speculative_mtp_detailed` on the generator, which the server and `LLM` do not use) reuse prompts too. The draft head used to read the prompt after the target had read all of it, so there was no position at which both states existed. Now it follows one token behind, with the code of the engine loop. On Nano, a prompt of 4,700 tokens with 32 tokens of output takes 1.07 s when it is repeated, and took 4.57 s. Cold it takes 4.80 s and not 4.62 s, for the two stops. Five of five repeated texts equal the cold ones. With the cache off, 12 of 12 texts and the times are those of the old code. The route shares its draft head with the engine loop, and refuses to start while a request there is drafting.
+
+NemoChonk Flash 422B was not measured. Its state uses the same code, with 59 MB for each stored prompt.
 
 Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
 

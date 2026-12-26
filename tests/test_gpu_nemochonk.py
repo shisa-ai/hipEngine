@@ -1202,7 +1202,7 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
                 mtp = generator.generate_speculative_mtp_detailed(request)[0]
                 assert mtp.generated_token_ids == ar.generated_token_ids
                 assert mtp.text == ar.text
-        # A stop token on the first emitted token exits before MTP prefill.
+        # A request for one token ends before the first draft.
         first = generator.generate_detailed(
             GenerationRequest(
                 prompts=[(5, 6, 7, 8)],
@@ -1513,6 +1513,87 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
         assert not any(entry.leases for entry in reuse._store)
     finally:
         adapter.close()
+        generator.close()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.8])  # The verifier on the device, and on the host.
+def test_direct_drafting_calls_reuse_prompts(tmp_path: Path, monkeypatch, temperature: float):
+    from types import SimpleNamespace
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    )
+    first_drafts, forward_impl = [], NemochonkMTPDeviceRunner._forward_impl
+
+    def record(self, token_ids, **kwargs):
+        """The hidden row from which the head drafts first depends on every row that it has read."""
+        result = forward_impl(self, token_ids, **kwargs)
+        if kwargs.get("compute_logits") and kwargs.get("return_hidden") and not first_drafts:
+            row = np.empty(self.spec.hidden_size, np.uint16)
+            self._memcpy_d2h(row, self.ws["final_hidden"] + (len(token_ids) - 1) * row.nbytes)
+            first_drafts.append((self.position, row.tobytes()))
+        return result
+
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "_forward_impl", record)
+
+    def make():
+        return NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=1024,
+        )
+
+    def request(prompt):
+        return GenerationRequest(
+            prompts=(prompt,), max_tokens=8, temperature=temperature, top_p=1.0, ignore_eos=True, seed=5)
+
+    def draft(generator, prompt):
+        first_drafts.clear()
+        output = generator.generate_speculative_mtp_detailed(request(prompt))[0]
+        report = output.telemetry.diagnostics["prefix_cache"]
+        return output.generated_token_ids, first_drafts[0], report["reused_tokens"], report["lookup"]
+
+    text = tuple(offset * 7 % 200 + 1 for offset in range(600))
+    other = text[:540] + tuple(offset * 11 % 200 + 1 for offset in range(60))
+    generator, cold = make(), {}
+    try:
+        for prompt in (text, other, text[:512], text[:513]):  # With the same calls, and nothing stored.
+            fresh = make()
+            cold[prompt] = draft(fresh, prompt)
+            assert cold[prompt][2:] == (0, True) and cold[prompt][1][0] == len(prompt)
+            fresh.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
+            for _ in range(2):
+                assert draft(fresh, prompt)[2:] == (0, False)
+            fresh.close()
+        assert generator.generate_detailed(request(text))[0].generated_token_ids == cold[text][0]
+        # An ordinary call has stored nothing that the draft head could go on from. The first drafting one does.
+        for prompt, reused in ((text, 0), (text, 512), (other, 512), (text[:513], 512)):
+            tokens, first, start, _lookup = draft(generator, prompt)
+            assert start == reused and (tokens, first) == cold[prompt][:2]
+        assert generator.generate_detailed(request(text))[0].telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 512
+        # The last token has to be read, so this one starts cold. The pool has one context, and the stored prompt gives way.
+        assert draft(generator, text[:512])[:3] == (*cold[text[:512]][:2], 0) and not len(generator._reuse)
+
+        # The engine loop's requests use the same draft head.
+        adapter = SubmitPollTextGenerator(generator, capacity=1, config=EngineLoopConfig(max_active_requests=1))
+        submission = adapter.submit_speculative_detailed(request(other))
+        while not any(row.slot is not None for row in adapter._runner._rows.values()):
+            adapter.poll(max_ticks=1)
+        with pytest.raises(RuntimeError, match="draft head is in use"):
+            draft(generator, text)
+        while not adapter.generation_complete(submission):
+            adapter.poll(max_ticks=1)
+        assert adapter.take_result(submission)[0].generated_token_ids == cold[other][0]
+        assert draft(generator, text)[0] == cold[text][0]
+        adapter.close()
+    finally:
         generator.close()
 
 

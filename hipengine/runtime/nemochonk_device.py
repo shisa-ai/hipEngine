@@ -5622,8 +5622,9 @@ class NemochonkMTPDeviceRunner:
     def forward(
         self,
         token_ids: Sequence[int],
-        target_hidden: np.ndarray,
+        target_hidden: np.ndarray | None = None,
         *,
+        target_hidden_ptr: int = 0,
         start_pos: int | None = None,
         update_position: bool = True,
         all_logits: bool = False,
@@ -5634,6 +5635,7 @@ class NemochonkMTPDeviceRunner:
         return self._forward_impl(
             token_ids,
             target_hidden=target_hidden,
+            target_hidden_ptr=int(target_hidden_ptr),
             start_pos=start_pos,
             update_position=update_position,
             all_logits=all_logits,

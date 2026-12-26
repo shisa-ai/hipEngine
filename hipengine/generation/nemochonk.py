@@ -955,34 +955,59 @@ class NemochonkGenerator:
             if last:
                 return result
 
-    def _prefill_with_hidden(
-        self, runner: NemochonkDeviceRunner, prompt_ids: Sequence[int]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        runner.reset()
-        chunk = runner.max_tokens
-        logits: np.ndarray | None = None
-        hidden_chunks: list[np.ndarray] = []
-        for offset in range(0, len(prompt_ids), chunk):
-            part = prompt_ids[offset : offset + chunk]
-            last = offset + len(part) >= len(prompt_ids)
-            result = runner.forward(
-                part,
-                compute_logits=last,
-                return_hidden=True,
+    @staticmethod
+    def _draft_head_reads(
+        mtp_runner: NemochonkMTPDeviceRunner,
+        prompt_ids: Sequence[int],
+        hidden_ptr: int,
+        start: int,
+        end: int,
+        stats: dict[str, Any],
+        *,
+        slot: int = 0,
+    ) -> None:
+        """Take the draft head from ``start`` to ``end``. It reads token n + 1 with the target's hidden row n."""
+
+        row = mtp_runner.spec.hidden_size * 2
+        for at in range(start, end, mtp_runner.max_tokens):
+            stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
+            mtp_runner.forward_device(
+                tuple(int(token) for token in prompt_ids[at + 1 : min(end, at + mtp_runner.max_tokens) + 1]),
+                target_hidden_ptr=hidden_ptr + at * row,
+                start_pos=at,
+                compute_logits=False,
+                return_hidden=False,
+                slot=slot,
             )
-            if last:
-                logits, hidden_part = result
-            else:
-                hidden_part = result
-            hidden_chunks.append(np.asarray(hidden_part, dtype=np.float32))
-        if logits is None:
-            raise RuntimeError("the NemoChonk prompt pass returned no logits")
-        hidden = (
-            hidden_chunks[0]
-            if len(hidden_chunks) == 1
-            else np.concatenate(hidden_chunks, axis=0)
+
+    def _read_prompt_for_drafts(
+        self,
+        runner: NemochonkDeviceRunner,
+        mtp_runner: NemochonkMTPDeviceRunner,
+        prompt_ids: Sequence[int],
+        hidden_ptr: int,
+        stats: dict[str, Any],
+    ) -> tuple[PromptRun, int]:
+        """Read the prompt, with the draft head one token behind the target. Returns the target's logits."""
+
+        row = self.spec.hidden_size * 2
+        slot = NemochonkSlot(
+            runner, step=min(_PREFILL_STEP, runner.max_tokens), draft=mtp_runner, hidden_ptr=hidden_ptr
         )
-        return np.asarray(logits[0], dtype=np.float32), hidden
+
+        def forward(part: Sequence[int], last: bool) -> int:
+            at = runner.position
+            logits_ptr, _ = runner.forward_device(part, compute_logits=last, hidden_dst=hidden_ptr + at * row)
+            # Before the state is stored, which has to have both.
+            self._draft_head_reads(
+                mtp_runner, prompt_ids, hidden_ptr, mtp_runner.position, runner.position - 1, stats
+            )
+            return logits_ptr
+
+        with self._reuse.prompt(slot, prompt_ids) as run:
+            if not run.start:
+                mtp_runner.reset_slot(0)
+            return run, self._read_prompt(runner, prompt_ids, run, forward)
 
     def _generate_row_mtp_gpu(
         self,
@@ -1057,46 +1082,24 @@ class NemochonkGenerator:
                 return True
             return False
 
-        prefill_hidden = runner.runtime.malloc(len(prompt_ids) * hidden * 2)
+        prefill_hidden = self._reuse.with_room(lambda: runner.runtime.malloc(len(prompt_ids) * hidden * 2))
         try:
-            runner.reset()
-            chunk = runner.max_tokens
-            logits_ptr = 0
-            for offset in range(0, len(prompt_ids), chunk):
-                part = prompt_ids[offset : offset + chunk]
-                last = offset + len(part) >= len(prompt_ids)
-                logits_ptr, _ = runner.forward_device(
-                    part,
-                    compute_logits=last,
-                    hidden_dst=prefill_hidden + offset * hidden * 2,
-                )
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, prefill_hidden, stats)
             suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
             root_token = runner.argmax_logits(logits_ptr, 1)[0]
             state.observe(root_token)
             done = emit(root_token)
             if not done:
-                mtp_tokens = list(prompt_ids[1:]) + [root_token]
-                mtp_runner.reset()
+                root = len(prompt_ids) - 1
                 mtp_runner.draft_prior_ptr = int(logits_ptr) if logits_ptr else 0
-                draft_logits_ptr = 0
-                draft_hidden_ptr = 0
-                mtp_chunk = mtp_runner.max_tokens
-                for offset in range(0, len(mtp_tokens), mtp_chunk):
-                    part_tokens = mtp_tokens[offset : offset + mtp_chunk]
-                    last = offset + len(part_tokens) >= len(mtp_tokens)
-                    stats["mtp_forwards"] += 1
-                    logits_ptr, hidden_ptr = mtp_runner.forward_device(
-                        part_tokens,
-                        target_hidden_ptr=prefill_hidden + offset * hidden * 2,
-                        start_pos=offset,
-                        compute_logits=last,
-                        return_hidden=last,
-                    )
-                    if last:
-                        draft_logits_ptr = logits_ptr
-                        draft_hidden_ptr = (
-                            hidden_ptr + (len(part_tokens) - 1) * hidden * 2
-                        )
+                stats["mtp_forwards"] += 1
+                draft_logits_ptr, draft_hidden_ptr = mtp_runner.forward_device(
+                    [root_token],
+                    target_hidden_ptr=prefill_hidden + root * hidden * 2,
+                    start_pos=root,
+                    compute_logits=True,
+                    return_hidden=True,
+                )
                 runner.runtime.free(prefill_hidden)
                 prefill_hidden = 0
                 if draft_logits_ptr == 0:
@@ -1290,7 +1293,7 @@ class NemochonkGenerator:
             prompt_tokens=len(prompt_ids),
             telemetry=self._mtp_telemetry(
                 stats,
-                self._reuse.unread(prompt_ids),
+                run,
                 generated_tokens=len(generated),
                 sampler_mode=sampler_mode,
                 execution_path="nemochonk_mtp_device_resident",
@@ -1338,7 +1341,6 @@ class NemochonkGenerator:
             "suffix_lookup_accepted": 0,
         }
         self.last_mtp_stats = None
-        row_logits, target_hidden = self._prefill_with_hidden(runner, prompt_ids)
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
             seed=row_seed_for_index(request, row_index),
@@ -1394,36 +1396,28 @@ class NemochonkGenerator:
             return False
 
         suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
-        root_token = select(row_logits)
-        done = emit(root_token)
-        if not done:
-            # MTP prefill pairs token x_{t+1} with target hidden h_t at
-            # position t, predicting x_{t+2}. Its last position pairs root
-            # token x_n with h_{n-1} and predicts x_{n+1}.
-            mtp_tokens = list(prompt_ids[1:]) + [root_token]
-            mtp_hidden = target_hidden
-            mtp_runner.reset()
-            draft_logits = None
-            draft_hidden = None
-            mtp_chunk = mtp_runner.max_tokens
-            for offset in range(0, len(mtp_tokens), mtp_chunk):
-                part_tokens = mtp_tokens[offset : offset + mtp_chunk]
-                part_hidden = mtp_hidden[offset : offset + len(part_tokens)]
-                last = offset + len(part_tokens) >= len(mtp_tokens)
+        row_bytes = spec.hidden_size * 2
+        hidden_ptr = self._reuse.with_room(lambda: runner.runtime.malloc(len(prompt_ids) * row_bytes))
+        try:
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, hidden_ptr, stats)
+            root_token = select(runner.copy_logits_row(logits_ptr, 0, 1))
+            done = emit(root_token)
+            if not done:
+                # The head pairs the root token x_n with h_{n-1} and predicts x_{n+1}.
+                root = len(prompt_ids) - 1
                 stats["mtp_forwards"] += 1
-                result = mtp_runner.forward(
-                    part_tokens,
-                    part_hidden,
-                    start_pos=offset,
-                    compute_logits=last,
-                    return_hidden=last,
+                step_logits, step_hidden = mtp_runner.forward(
+                    [root_token],
+                    target_hidden_ptr=hidden_ptr + root * row_bytes,
+                    start_pos=root,
+                    compute_logits=True,
+                    return_hidden=True,
                 )
-                if last:
-                    logits_part, hidden_part = result
-                    draft_logits = np.asarray(logits_part[-1], dtype=np.float32)
-                    draft_hidden = np.asarray(hidden_part[-1], dtype=np.float32)
-            if draft_logits is None or draft_hidden is None:
-                raise RuntimeError("MTP prefill returned no draft logits")
+                draft_logits = np.asarray(step_logits[-1], dtype=np.float32)
+                draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
+        finally:
+            runner.runtime.free(hidden_ptr)
+        if not done:
             depth_controller = _mtp_depth_controller(self, mtp)
             stats["requested_budget"] = depth_controller.max_depth
             stats["candidate_budget"] = depth_controller.max_depth
@@ -1604,7 +1598,7 @@ class NemochonkGenerator:
             prompt_tokens=len(prompt_ids),
             telemetry=self._mtp_telemetry(
                 stats,
-                self._reuse.unread(prompt_ids),
+                run,
                 generated_tokens=len(generated),
                 sampler_mode=sampler_mode,
                 execution_path="nemochonk_mtp_host_sampled",
@@ -1635,6 +1629,11 @@ class NemochonkGenerator:
             )
             for ids in prompt_ids:
                 self._validate_prompt_length(len(ids), request.max_tokens)
+            resident = self._resident_model_runner
+            if resident is not None and any(
+                row.speculative and row.slot is not None for row in resident._rows.values()
+            ):
+                raise RuntimeError("the draft head is in use by requests of the engine loop")
             runner = self._ensure_runner()
             mtp_runner = self._ensure_mtp_runner()
             outputs: list[GenerationOutput] = []
@@ -2562,32 +2561,11 @@ class NemochonkResidentModelRunner:
         if row.mtp_prefill_count >= desired:
             return
         self._ensure_speculative_mtp_initialized(row, mtp_runner)
-        hidden = self.generator.spec.hidden_size
-        slot = int(row.slot)
-        while row.mtp_prefill_count < desired:
-            start_count = int(row.mtp_prefill_count)
-            take = min(mtp_runner.max_tokens, desired - start_count)
-            tokens = tuple(
-                int(token)
-                for token in row.prompt_ids[
-                    start_count + 1 : start_count + 1 + take
-                ]
-            )
-            if len(tokens) != take:
-                raise RuntimeError("NemoChonk MTP prefill token slice drifted")
-            row.mtp_stats["mtp_forwards"] = int(
-                row.mtp_stats.get("mtp_forwards", 0)
-            ) + 1
-            mtp_runner.forward_device(
-                tokens,
-                target_hidden_ptr=row.prompt_hidden_ptr
-                + start_count * hidden * 2,
-                start_pos=start_count,
-                compute_logits=False,
-                return_hidden=False,
-                slot=slot,
-            )
-            row.mtp_prefill_count += take
+        self.generator._draft_head_reads(
+            mtp_runner, row.prompt_ids, row.prompt_hidden_ptr, row.mtp_prefill_count, desired, row.mtp_stats,
+            slot=int(row.slot),
+        )
+        row.mtp_prefill_count = desired
 
     def _prime_speculative_row(
         self,
