@@ -29,7 +29,8 @@ in every mode. A timing pass is not a quality certificate.
    norms, launches/idle.
 2. **Rank by gap, not by ease.** For each stage, write down current ms, the
    comparator's ms (llama.cpp, Gufo, or the hardware ceiling in §3), and the
-   gap. Work on the largest gap.
+   gap. Work on the largest recoverable gap in request time. Re-profile after
+   a win: the next bottleneck may be in a different stage.
 3. **State the bet before editing.** One line: stage, mechanism, expected ms
    saved, and that saving as a share of the remaining gap.
 4. **Change one mechanism.** Prefer replacing an algorithm (scalar → WMMA,
@@ -61,6 +62,31 @@ in every mode. A timing pass is not a quality certificate.
 8. **Confirm the user path selects it.** Check the reported variant and
    fallback reason through `LLM.generate()` or `hipengine serve`. A win the
    default path never selects is not a win.
+
+### Diagnose the gap before choosing a mechanism
+
+Confirm the selected kernel, fallback and actual call shapes in the trace.
+A long prompt may reach a projection in small pieces. A short follow-up may
+attend to a long history. Pick the question that explains the measured gap:
+
+- **Too little parallel work?** Count tiles and estimate how many workgroups
+  can run together given register and local memory use. Check for a nearly
+  empty final round. Before widening calls, compare time per useful row and
+  peak scratch across sizes. Test short tails separately from full batches.
+- **Repeated work?** Follow a buffer from writer to readers. Count conversions,
+  copies and repeated reads of unchanged history. Include other consumers and
+  the cost of keeping a packed copy live. For routed work, compare useful and
+  padded rows using real per-expert counts.
+- **Exposed waits?** Identify which result the next operation actually needs.
+  Replay recorded routes to estimate how much host planning delays the request.
+  Only try overlap if independent work can cover that wait.
+
+Before a costly rewrite, use a cheap diagnostic when it can change the decision.
+For example, time a replay without weight conversion to estimate what eliminating
+it might save. Check that the compiler retained the loads and products. If the
+probe changes other work, it cannot isolate that cost. Label invalid-output
+probes as diagnostics only: never rank them as candidates or report their timing
+as a speedup. Every candidate still goes through the gates above.
 
 ### DUODISCOVER: check the benchmark as well as the code
 
