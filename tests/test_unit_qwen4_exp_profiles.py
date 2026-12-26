@@ -1727,6 +1727,21 @@ def test_qwen4_35b_default_inherits_fast_routes(backend):
 
 
 @pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
+def test_gfx1100_replays_single_slot_decode_from_the_first_step(profile):
+    from hipengine.generation.qwen4_exp_profiles import register_qwen4_exp_gfx1100_profiles
+
+    register_qwen4_exp_gfx1100_profiles()
+    plan = resolve_runtime_profile(
+        model=QWEN4_EXP_MODEL, backend='hip_gfx1100', quant=QWEN4_35B_A3B_QUANT,
+        profile=ExecutionProfile(profile))
+    owner = SimpleNamespace(_resident=object(), backend='hip_gfx1100',
+                            runner=SimpleNamespace(max_sequence_length=4096))
+    plan.binder(owner, plan)
+    # Zero, not None: None leaves every kernel an individual launch.
+    assert owner.ar_step_capture_steps == (None if profile == 'strict' else 0)
+
+
+@pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
 @pytest.mark.parametrize('quant', ['gguf_ud_q4_k_xl', QWEN4_35B_A3B_QUANT])
 def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, quant):
     from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner

@@ -58,6 +58,9 @@ _DIRECT_C1 = 'direct_ar_c1'
 # mode separately; an already resident graph pays no capture cost.
 _STEP_CAPTURE_STEPS = 96
 _STEP_REPLAY = f'{_SEGMENTED}_step_replay_pm4_min{_STEP_CAPTURE_STEPS}'
+# Discrete gfx1100 replays from the first eligible step.
+_STEP_REPLAY_ALWAYS = f'{_SEGMENTED}_step_replay_pm4'
+_STEP_CAPTURE_MINIMUM = {_STEP_REPLAY: _STEP_CAPTURE_STEPS, _STEP_REPLAY_ALWAYS: 0}
 #: Plan key for the Qwen4-35B-A3B geometry. Its plans are the Flash-Next UD
 #: plans re-expressed on its own scopes: the strict plan adds its exact
 #: shape-specific routes, and production takes the UD production lane.
@@ -2157,7 +2160,7 @@ def _bind(
     graph_policy = resolved.manifest.get('graph_policy')
     generator.ar_direct_c1 = production and graph_policy == _DIRECT_C1
     generator.ar_step_capture_steps = (
-        _STEP_CAPTURE_STEPS if production and graph_policy == _STEP_REPLAY else None
+        _STEP_CAPTURE_MINIMUM.get(graph_policy) if production else None
     )
     _publish_flash_prefill(
         generator, production=production, quant=resolved.manifest.get('quant'),
@@ -2395,7 +2398,8 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
         'moe_linear', 'verify_rows_2_4_q5k_gate_up', _Q5K_IU8, _Q5K_IU8, 'gguf_q5_k',
     ),)
     _register_plans(backend, {QWEN4_35B_A3B_QUANT: strict}, None,
-                    discrete=True, production_binder=_discrete_production_binder)
+                    discrete=True, production_binder=_discrete_production_binder,
+                    graph_policies={QWEN4_35B_A3B_QUANT: _STEP_REPLAY_ALWAYS})
     return True
 
 
