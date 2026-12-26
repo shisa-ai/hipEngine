@@ -58,7 +58,7 @@ sampling. Differences of a few problems are noise.
 | Muse Glimmer 1.5 | 154 | 154 | 297 | 444 / 2,007 / 454 |
 | NemoChonk Nano | 153 | 155 | 289 | 502 / 1,407 / 570 |
 | Hy4.1 Flash | 148 (off) | **156** | 294 (off) | 324 / 3,068 / 531 |
-| Qwen4-35B-A3B | running | to run | to run | |
+| Qwen4-35B-A3B | 144 | to run | running | 494 for the first |
 
 Hy4.1 has no low level, so its "low" results are with reasoning off.
 
@@ -115,12 +115,21 @@ the six is an agent test.
 
 - **Tasks:** 14 of the 66. We take tasks without a GPU that need at most 8 GB,
   sort them by the authors' estimate of expert time, and keep the two shortest
-  in each of the seven categories. No model's results were used to choose them.
-- **Same for every model:** Harbor's Terminus 2 agent, reasoning high, prompts
-  up to 65,536 tokens, 16,384 output tokens, one task at a time, the official
-  eight-hour limit, server defaults and each model's recommended sampling.
+  that work here in each of the seven categories. No model's results were used to choose them.
+- **Agent:** [Jouzu](https://github.com/shisa-ai/jouzu) v0.3.1 from npm, the
+  same copy for every run. It runs inside the task's container, calls tools and
+  shortens its own history when the window fills up. Extra skills, extensions
+  and project context files are switched off.
+- **Same for every model:** reasoning high, a 65,536-token window, 16,384 output
+  tokens, one task at a time, the official eight-hour limit, server defaults and
+  each model's recommended sampling.
 - **Recorded per task:** solved or not, minutes, turns, tokens read, share from
-  the cache, tokens written, and the totals per solved task.
+  the cache, tokens written, history shortenings, and the totals per solved task.
+- **Internet:** the tasks allow it, and their solutions are public. A run that
+  looks up the benchmark itself is marked and not counted.
 - **Limits:** a subset with one attempt per task is our own comparison. It is
   not a Terminal-Bench score and cannot be set beside the published ones.
-- **Checked on 2026-12-26:** the reference solutions of three tasks passed here.
+- **Checked on 2026-12-26:** we run each task's reference solution here first.
+  One task (`protein-autointerp-disulfide`) was replaced by the next in its
+  category, `roy-polymorph-cn`, because its reference solution downloads a file
+  that is no longer online.
