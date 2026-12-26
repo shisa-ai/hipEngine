@@ -179,7 +179,7 @@ def test_nothing_is_lost_or_released_twice_whichever_call_fails(kind):
 
 
 def _store(device, budget):
-    return PrefixStore(StoredState.release, budget, StoredState)
+    return PrefixStore(budget)
 
 
 def _state(device, **sizes):

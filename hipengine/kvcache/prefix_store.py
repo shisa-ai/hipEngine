@@ -1,8 +1,8 @@
 """Stored prompt prefixes: lookup by content, eviction within a memory budget, reporting.
 
 An entry is the state of a model after the first ``tokens`` tokens of some
-prompt. The store never looks inside that state. Each model keeps it in the
-form that suits its architecture:
+prompt, a ``StoredState``. The store asks that for its size and never looks
+inside. Each model keeps it in the form that suits its architecture:
 
 * Copied KV. An entry only holds the rows that its ``parent`` lacks, so the parent
   cannot leave first. If it has more than rows, for instance a recurrent state, it can
@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
+from hipengine.core.failure import is_out_of_memory, raise_all
 
 
 PREFIX_CACHE_CHOICES = ("off", "radix")
@@ -63,12 +63,13 @@ class StoredPrefix:
     __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "turn", "children", "used", "leases",
                  "hosted", "bare", "ids", "whole")
 
-    def __init__(self, key, tokens, state, nbytes, parent, names=None):
-        self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
+    def __init__(self, key, tokens, state, parent=None, names=None):
+        self.key, self.tokens, self.state, self.parent = key, tokens, state, parent
         self.names = names or {}  # Of the prompt's beginnings, by their length.
         self.turn = True  # A prompt ended near here, or went on from here.
         self.children = self.used = self.leases = 0
-        self.hosted, self.bare = 0, False  # Its memory on the host, and whether only what others continue is left.
+        self.nbytes = self.hosted = 0  # Its memory on the device and on the host, as the store has counted it.
+        self.bare = False  # Whether only what others continue is left.
         self.ids: Any = None  # The token ids and image tags of its prompt, where somebody has to compare them.
         self.whole = True  # That prompt ends exactly here.
 
@@ -93,14 +94,10 @@ class PrefixStore:
     The store owns a state from its first allocation until ``release`` has returned,
     also one that never becomes an entry. ``release`` tries every part of a state and
     raises at the end. A second call tries the parts that are left.
-
-    ``parts`` knows more about a state: whether it has a ``private`` part, how to ``strip``
-    that, its ``nbytes`` on the device and the host, and whether anything is left to
-    ``release`` (``unfinished``). Without it a state is one piece, and ``add`` is told its size.
     """
 
-    def __init__(self, release: Callable[[Any], None], budget: int, parts: Any = None):
-        self._release, self.budget, self._parts = release, int(budget), parts
+    def __init__(self, budget: int):
+        self.budget = int(budget)
         self.to_host: Callable[[Any], None] | None = None  # Moves a state there, or raises MemoryError.
         self.host_budget = self.hosted = self.moves = 0
         self._entries: dict[bytes, StoredPrefix] = {}
@@ -176,7 +173,7 @@ class PrefixStore:
 
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
             parent: StoredPrefix | None = None, names: dict[int, bytes] | None = None) -> StoredPrefix | None:
-        """Store what ``save()`` returns, or find it already stored.
+        """Store what ``save()`` returns, or find it already stored. ``nbytes`` is the room to make for it.
 
         ``names`` are those of the prompt's beginnings, for ``evict`` to tell what continues what.
 
@@ -192,8 +189,8 @@ class PrefixStore:
                 state = save() if self._room(nbytes) else None
                 if state is None:
                     return None
-                entry = self._entries[key] = StoredPrefix(key, tokens, state, 0, parent, names)
-                self._count(entry, nbytes)
+                entry = self._entries[key] = StoredPrefix(key, tokens, state, parent, names)
+                self._count(entry)
                 self.saves += 1
                 if parent is not None:
                     parent.children += 1
@@ -204,15 +201,13 @@ class PrefixStore:
         if self._entries.get(entry.key) is not entry:
             return False
         with self.hold(entry):
-            more = 0
             try:
                 if not self._room(nbytes) or not save():
                     return False
-                more = nbytes
             finally:
-                self._count(entry, entry.nbytes + more)  # Also what a failed ``save`` could not give back.
+                self._count(entry)  # Also what a failed ``save`` could not give back.
             if entry.bare:
-                entry.bare = not self._parts.private(entry.state)
+                entry.bare = not entry.state.private()
             return True
 
     @contextmanager
@@ -262,13 +257,13 @@ class PrefixStore:
             return self.remove(entry)
         entry.bare, entry.turn = True, False
         try:
-            self._parts.strip(entry.state)
+            entry.state.strip()
         finally:
-            self._count(entry, entry.nbytes)
+            self._count(entry)
 
-    def _count(self, entry: StoredPrefix, nbytes: int) -> None:
-        """Record the memory of ``entry``: what its parts have, or ``nbytes`` if it is one piece."""
-        device, hosted = (nbytes, 0) if self._parts is None else self._parts.nbytes(entry.state)
+    def _count(self, entry: StoredPrefix) -> None:
+        """Record the memory that the parts of ``entry`` have now."""
+        device, hosted = entry.state.nbytes()
         self.nbytes += device - entry.nbytes
         self.hosted += hosted - entry.hosted
         entry.nbytes, entry.hosted = device, hosted
@@ -287,7 +282,7 @@ class PrefixStore:
                         raise
                     moved = False
                 finally:
-                    self._count(entry, entry.nbytes)
+                    self._count(entry)
                 if moved:
                     return not entry.nbytes  # After a fault, some memory may never be free again.
                 least = self._least(None, lambda e: e.hosted)
@@ -296,7 +291,7 @@ class PrefixStore:
                 self._drop(least)
 
     def _least(self, helps: Callable[[Any], int] | None, among: Callable[[StoredPrefix], Any]) -> StoredPrefix | None:
-        whole = [e for e in self if not e.children or self._parts is not None and self._parts.private(e.state)]
+        whole = [e for e in self if not e.children or e.state.private()]
         ends = sorted((e for e in whole if among(e) and not e.leases), key=lambda e: e.used)
         if helps is not None:
             rated = [helps(e.state) for e in ends]
@@ -337,29 +332,11 @@ class PrefixStore:
         entries, self._entries = [*self._leaving, *self._entries.values()], {}
         self._leave(entries)
 
-    def save_copy(self, runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
-        """A new device block filled by ``copy(block)``, for ``add``. ``release`` has to take such a block.
-
-        None without memory: generation needs it more than a later prompt.
-        """
-        try:
-            block = runtime.malloc(nbytes)
-        except Exception as error:
-            if not is_out_of_memory(error):
-                raise
-            return None
-        try:
-            copy(block)
-        except BaseException:
-            self.discard(block, nbytes=nbytes)
-            raise
-        return block
-
-    def discard(self, *states: Any, nbytes: int = 0) -> None:
-        """Release states that did not become entries. ``nbytes`` is the size of each, where ``parts`` cannot tell."""
-        entries = [StoredPrefix(b"", 0, state, 0, None) for state in states]
+    def discard(self, *states: Any) -> None:
+        """Release states that did not become entries."""
+        entries = [StoredPrefix(b"", 0, state) for state in states]
         for entry in entries:
-            self._count(entry, nbytes)
+            self._count(entry)
         self._leave(entries)
 
     def _leave(self, entries: list[StoredPrefix]) -> None:
@@ -376,14 +353,12 @@ class PrefixStore:
                 continue
             self._leaving.remove(entry)
             try:
-                self._release(entry.state)
+                entry.state.release()
             except Exception as error:
                 failed.append(error)
-                if not is_device_fault(error) if self._parts is None else self._parts.unfinished(entry.state):
+                if entry.state.unfinished():
                     self._leaving.append(entry)
-                self._count(entry, entry.nbytes)
-            else:
-                self._count(entry, 0)
+            self._count(entry)
         raise_all(failed)
 
 

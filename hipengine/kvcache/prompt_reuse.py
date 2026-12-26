@@ -318,7 +318,7 @@ class PromptReuse:
         self._available = available
         self.context, self.mode = context, resolve_prefix_cache_mode(None)
         self._limit, self._lock = limit, RLock() if lock is None else lock
-        self._store, self._sized = PrefixStore(StoredState.release, 0, StoredState), 0
+        self._store, self._sized = PrefixStore(0), 0
         self._host_limit, self._host, self._closed = host_limit, None, False  # What memory there is on the host.
         self.most: int | None = None  # How many states may be stored.
         # Called with all stored states when that changes. A storage strategy that shares its memory with something
