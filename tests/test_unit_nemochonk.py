@@ -1066,6 +1066,23 @@ def _assert_grammar_accepts(tokenizer, spec, text):
     assert grammar.select(logits) == tokenizer.eos_id
 
 
+@pytest.mark.parametrize("parallel", (True, False))
+def test_after_a_call_an_auto_reply_can_only_call_again_or_end(tmp_path: Path, parallel):
+    """Text after a call would be refused by the parser, after the call was streamed."""
+
+    from hipengine.generation.grammar import GrammarSession, make_tokenizer
+
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    grammar = GrammarSession(make_tokenizer(tokenizer), _mistral_tool_spec("auto", parallel=parallel))
+    for token_id in tokenizer.encode_special('Looking.[TOOL_CALLS]lookup[ARGS]{"key":"A"}'):
+        logits = np.zeros(tokenizer.vocab_size, dtype=np.float32)
+        logits[token_id] = 10.0
+        assert grammar.select(logits) == token_id
+    masked = grammar.mask_logits(np.zeros(tokenizer.vocab_size, dtype=np.float32))
+    allowed = {9, tokenizer.eos_id} if parallel else {tokenizer.eos_id}
+    assert set(np.flatnonzero(np.isfinite(masked)).tolist()) == allowed
+
+
 def test_mistral_tool_grammar_modes_and_thinking(tmp_path: Path):
     from hipengine.generation.grammar import GrammarSession, make_tokenizer
 

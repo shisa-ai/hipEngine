@@ -591,8 +591,9 @@ For text chat, use `/v1/chat/completions`. The server separates reasoning
 from answer text and parses Mistral v15 tool calls. Streamed replies send
 reasoning, text and tool-call arguments as they are generated; with `logprobs`
 they are sent when complete. For streamed tools,
-wait for the completed call before executing it. Send tool results back
-with the matching `tool_call_id`.
+wait for the completed call before executing it. Text can come before the
+calls, not after them: a call is followed by another call or the end of the
+reply. Send tool results back with the matching `tool_call_id`.
 
 - **Images:** any message can hold them; see
   [Images in a conversation](#images-in-a-conversation). The first image loads

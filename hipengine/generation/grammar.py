@@ -295,7 +295,8 @@ def _mistral_grammar(spec):
     )
     call_body = "\n".join([*call_rules, *value_rules, call_alias])
     if mode == "auto":
-        repetition = "(call text)*" if parallel else "(call text)?"
+        # Calls end the turn: the parser refuses text after one, which by then has been streamed.
+        repetition = "call*" if parallel else "call?"
         tool_root_lark = (
             f"start: {prefix}text {repetition}\n"
             "text: /(.|\\n)*/"
