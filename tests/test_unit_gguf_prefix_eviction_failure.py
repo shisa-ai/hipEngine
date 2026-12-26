@@ -41,9 +41,9 @@ def test_a_failed_release_is_reported_although_the_account_fails_too():
         raise MemoryError("arena release failed")
     runner = _runner({(1,): SimpleNamespace(retained=False, snapshot=None)}, discard)
     runner._settle_stored_state = settle
-    with pytest.raises(RuntimeError, match="prefix release failed") as caught:
+    with pytest.raises(ExceptionGroup, match="prefix release failed; arena release failed") as caught:
         runner._clear_prefix_snapshots()
-    assert "arena release failed" in "".join(caught.value.__notes__)
+    assert [type(error) for error in caught.value.exceptions] == [RuntimeError, MemoryError]
 
 
 def test_provider_discard_failure_does_not_leak_target_prefix():
