@@ -1,6 +1,6 @@
 """Device-resident NemoChonk / Mistral Large 5 text runtime.
 
-All trunk weights and routed-expert MXFP4 banks stay on the device. Activations
+The trunk stays on device; overflow MXFP4 banks use mapped host RAM. Activations
 are BF16 at the same boundaries as the NumPy reference. Projections use dense
 BF16 GEMV/WMMA kernels; exact verification batches use the row-tile GEMV
 reduction order so speculative decoding matches single-token decode bitwise.
@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
+from hipengine.runtime.nemochonk_residency import ExpertResidency
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
@@ -57,18 +58,21 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
 )
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
 from hipengine.kernels.hip_gfx1151.nemochonk_lowp import (
+    build_nemochonk_lowp,
     nemochonk_lowp_draft_argmax,
     nemochonk_lowp_gemv,
     nemochonk_lowp_prefill,
     nemochonk_pack_g32,
 )
 from hipengine.kernels.hip_gfx1151.nemochonk_expand import (
+    build_nemochonk_expand,
     nemochonk_bf16_pack_input,
     nemochonk_bf16_tile_product_packed,
     nemochonk_bf16_tile_product_packed_act,
     nemochonk_lowp_expand,
 )
 from hipengine.kernels.hip_gfx1151.nemochonk_index import (
+    build_nemochonk_index,
     INDEX_PANEL_BYTES,
     INDEX_PANEL_KEYS,
     nemochonk_index_pack_key_panels,
@@ -108,6 +112,30 @@ NEMO_SORTED_MOE_EXACT_CHUNK_ROWS = 16
 NEMO_SORTED_MOE_WMMA_CHUNK_ROWS = 64
 NEMO_SORTED_MOE_PANEL_CHUNK_ROWS = 128
 NEMO_DEDUP_MOE_MAX_TOKENS = 8
+
+
+def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidden, clamp):
+    """Run oversized grouped routes in cache-sized slices on the owning stream."""
+    tier = weights.residency
+    if block not in tier.caches or glue.stream or tokens * top_k <= tier.slots:
+        return False
+    step = tier.slots // top_k
+    if not step:
+        return False
+    for start in range(0, tokens, step):
+        count = min(step, tokens - start)
+        pair = start * top_k
+        ids = ws['router_ids'] + pair * 4
+        mid = ws['grouped_hidden'] + pair * hidden * 2
+        # Promotion rewrites only this slice's IDs. Finish both projections
+        # before the next promotion can evict any of their weights.
+        w1, s1, w2, s2 = tier.banks(weights, block, ids, count * top_k, glue)
+        glue.mxfp4_grouped_relu2(ws['routed_in'] + start * latent * 2, w1, s1, ids,
+                                mid, count, top_k, latent, hidden, clamp)
+        glue.mxfp4_grouped_accum(mid, w2, s2, ids, ws['router_weights'] + pair * 4,
+                                ws['grouped_accum'] + pair * latent * 4,
+                                count, top_k, hidden, latent)
+    return True
 
 
 def _run_mxfp4_dedup_small(
@@ -840,6 +868,7 @@ class NemochonkDeviceWeights:
         self.target_arch = target_arch
         self.runtime = runtime or get_hip_runtime()
         self.allocator = allocator or DeviceAllocator(self.runtime)
+        self.residency = ExpertResidency(self.runtime)
         self.ptrs: dict[str, int] = {}
         self.sizes: dict[str, int] = {}
         self.host_f32: dict[str, np.ndarray] = {}
@@ -861,9 +890,8 @@ class NemochonkDeviceWeights:
         self.load_seconds = 0.0
         try:
             self._load()
-        except Exception:
-            self._shutdown_quant_pool()
-            self._reader.close()
+        except BaseException:
+            self.free()
             raise
 
     def ptr(self, key: str) -> int:
@@ -1093,7 +1121,7 @@ class NemochonkDeviceWeights:
                     upload_bf16(f"{mlp}.routed_expert_up_proj.weight", f"b{b}.routed_up")
                     upload_bf16(f"{mlp}.shared_experts.w1.weight", f"b{b}.shared_w1")
                     upload_bf16(f"{mlp}.shared_experts.w2.weight", f"b{b}.shared_w2")
-                    self._upload_expert_banks(f"b{b}", expert_entries.get(b, {}), f"block {b}")
+
         if spec.mtp is not None:
             mtp = spec.mtp
             if mtp.n_layers != 1:
@@ -1162,6 +1190,23 @@ class NemochonkDeviceWeights:
             else:
                 upload_bf16(f"{mlp}.w1.weight", "mtp.ffn_w1")
                 upload_bf16(f"{mlp}.w2.weight", "mtp.ffn_w2")
+        blocks = [block.index for block in spec.blocks if block.ffn == "moe"]
+        if blocks:
+            # Two 4-bit projections with one byte of scale per 32 elements.
+            bank = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim * 17 // 16
+            free, _ = self.runtime.mem_get_info()
+            # Leave room for repacking, target and draft workspaces, KV and the
+            # optional draft vocabulary projection. Bound prefill when spilling.
+            reserve = max(2 * bank, 11 << 29)
+            self.residency.plan(
+                blocks, bank_bytes=bank, budget=free - reserve,
+                experts=spec.num_experts, top_k=spec.num_experts_per_tok,
+            )
+            for b in blocks:
+                self._upload_expert_banks(
+                    f"b{b}", expert_entries.get(b, {}), f"block {b}", mapped=b in self.residency.cold
+                )
+            self.residency.enable(self)
         self._reader.close()
         self.load_seconds = time.perf_counter() - started
 
@@ -1170,6 +1215,8 @@ class NemochonkDeviceWeights:
         key_prefix: str,
         entries: dict[str, dict[int, dict[str, TensorInfo]]],
         label: str,
+        *,
+        mapped: bool = False,
     ) -> None:
         spec = self.spec
         count = spec.num_experts
@@ -1255,8 +1302,9 @@ class NemochonkDeviceWeights:
             rows, cols, weight_bytes, scale_cols, scale_bytes, weight_ptr, scale_ptr, _ = (
                 layouts[projection]
             )
-            packed_weight = self.allocator.alloc(count * weight_bytes)
-            packed_scale = self.allocator.alloc(count * scale_bytes)
+            allocate = self.residency.mapped if mapped else self.allocator.alloc
+            packed_weight = allocate(count * weight_bytes)
+            packed_scale = allocate(count * scale_bytes)
             glue.repack_mxfp4_weights(
                 weight_ptr,
                 scale_ptr,
@@ -1327,8 +1375,6 @@ class NemochonkDeviceWeights:
         if not self.use_w8_trunk or not _w8_trunk_key(key):
             return
         started = time.perf_counter()
-        qweight_ptr = self._alloc(f"{key}.w8", int(rows) * int(cols))
-        scale_ptr = self._alloc(f"{key}.w8_scale", int(rows) * 4)
         lowp_bits = _lowp_trunk_bits(key) if self.use_lowp_trunk else None
         if lowp_bits is not None and (
             int(rows) < 128
@@ -1341,6 +1387,12 @@ class NemochonkDeviceWeights:
             # fixtures keep the W8/BF16 fallback so their token-parity tests
             # do not mix arithmetic classes across paths.
             lowp_bits = None
+        # Aligned target projections always use G32 for both GEMV and prefill.
+        # The draft runner can still use W8 for batches of 9–16 rows.
+        need_w8 = lowp_bits is None or rows % 128 != 0 or key.startswith("mtp.")
+        if need_w8:
+            qweight_ptr = self._alloc(f"{key}.w8", int(rows) * int(cols))
+            scale_ptr = self._alloc(f"{key}.w8_scale", int(rows) * 4)
         lowp_codes_ptr = 0
         lowp_scales_ptr = 0
         lowp_low_plane = 0
@@ -1402,7 +1454,10 @@ class NemochonkDeviceWeights:
                             cols,
                             bits=lowp_bits,
                             runtime=self.runtime,
+                            library=build_nemochonk_lowp(self.target_arch),
                         )
+                    if not need_w8:
+                        continue
                     qweight, scales = self._quantize_bf16_rows(bits)
                     self.runtime.memcpy(
                         qweight_ptr + dst_row * cols,
@@ -1419,8 +1474,9 @@ class NemochonkDeviceWeights:
         finally:
             if lowp_staging_ptr:
                 self.allocator.free(lowp_staging_ptr)
-        self._w8_by_bf16_ptr[int(self.ptrs[key])] = (qweight_ptr, scale_ptr)
-        self.w8_trunk_seconds += time.perf_counter() - started
+        if need_w8:
+            self._w8_by_bf16_ptr[int(self.ptrs[key])] = (qweight_ptr, scale_ptr)
+            self.w8_trunk_seconds += time.perf_counter() - started
         if lowp_bits is not None:
             self._lowp_by_bf16_ptr[int(self.ptrs[key])] = (
                 lowp_bits,
@@ -1452,7 +1508,7 @@ class NemochonkDeviceWeights:
 
     def reserve(self, max_tokens: int) -> int:
         """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
-        return max_tokens
+        return min(max_tokens, 2048) if self.residency.cold else max_tokens
 
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
@@ -1570,6 +1626,7 @@ class NemochonkDeviceWeights:
                     hidden,
                     bits=int(bits),
                     runtime=self.runtime,
+                    library=build_nemochonk_lowp(self.target_arch),
                 )
         finally:
             reader.close()
@@ -1581,6 +1638,7 @@ class NemochonkDeviceWeights:
     def free(self) -> None:
         self._shutdown_quant_pool()
         self._reader.close()
+        self.residency.close()
         self.allocator.free_all()
         self.ptrs.clear()
         self._w8_by_bf16_ptr.clear()
@@ -2046,6 +2104,20 @@ class NemochonkDeviceRunner:
 
     MAX_LOGIT_ROWS = 32
 
+    @property
+    def verification_rows(self) -> int:
+        # Wider packed-trunk verification changed sampled target tokens on
+        # mixed requests. Keep the exact small MoE route for each group.
+        return NEMO_DEDUP_MOE_MAX_TOKENS if self._packed_router else self.MAX_LOGIT_ROWS
+
+    def prefill_pack_limit(self, rows: int) -> int:
+        """Keep packed requests on their individual projection paths."""
+        if self._packed_router:
+            for limit in (4, 8, 24, 64):  # W8, router Q8, BF16 rowtile, packed GEMV
+                if rows <= limit:
+                    return limit
+        return self.max_tokens
+
     MAX_PREFILL_TOKENS = 16384
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
@@ -2111,6 +2183,10 @@ class NemochonkDeviceRunner:
             )
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
+        self._packed_router = weights.use_lowp_trunk and any(
+            weights.lowp_for(weights.ptr(f"b{block.index}.gate_w")) is not None
+            for block in spec.blocks if block.ffn == "moe"
+        )
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
@@ -2543,9 +2619,11 @@ class NemochonkDeviceRunner:
             inter,
             bits=bits1,
             runtime=self.runtime,
+            library=build_nemochonk_expand(self.weights.target_arch),
         )
         nemochonk_bf16_pack_input(
-            x, pack_ptr, rows, hidden, runtime=self.runtime
+            x, pack_ptr, rows, hidden, runtime=self.runtime,
+            library=build_nemochonk_expand(self.weights.target_arch),
         )
         nemochonk_bf16_tile_product_packed_act(
             pack_ptr,
@@ -2556,6 +2634,7 @@ class NemochonkDeviceRunner:
             hidden,
             inter,
             runtime=self.runtime,
+            library=build_nemochonk_expand(self.weights.target_arch),
         )
         nemochonk_lowp_expand(
             codes2,
@@ -2565,6 +2644,7 @@ class NemochonkDeviceRunner:
             hidden,
             bits=bits2,
             runtime=self.runtime,
+            library=build_nemochonk_expand(self.weights.target_arch),
         )
         nemochonk_bf16_tile_product_packed(
             pack2_ptr,
@@ -2575,6 +2655,7 @@ class NemochonkDeviceRunner:
             hidden,
             rows_tile=128,
             runtime=self.runtime,
+            library=build_nemochonk_expand(self.weights.target_arch),
         )
         return True
 
@@ -2604,6 +2685,7 @@ class NemochonkDeviceRunner:
                     out_features,
                     bits=bits,
                     runtime=self.runtime,
+                    library=build_nemochonk_lowp(self.weights.target_arch),
                 )
             return
         if (
@@ -2628,6 +2710,7 @@ class NemochonkDeviceRunner:
                     out_features,
                     bits=bits,
                     runtime=self.runtime,
+                    library=build_nemochonk_expand(self.weights.target_arch),
                 )
                 nemochonk_bf16_pack_input(
                     x,
@@ -2635,6 +2718,7 @@ class NemochonkDeviceRunner:
                     rows,
                     in_features,
                     runtime=self.runtime,
+                    library=build_nemochonk_expand(self.weights.target_arch),
                 )
                 nemochonk_bf16_tile_product_packed(
                     pack_ptr,
@@ -2645,6 +2729,7 @@ class NemochonkDeviceRunner:
                     out_features,
                     rows_tile=128,
                     runtime=self.runtime,
+                    library=build_nemochonk_expand(self.weights.target_arch),
                 )
                 return
             nemochonk_lowp_prefill(
@@ -2657,6 +2742,7 @@ class NemochonkDeviceRunner:
                 out_features,
                 bits=bits,
                 runtime=self.runtime,
+                library=build_nemochonk_lowp(self.weights.target_arch),
             )
             return
         w8 = self.weights.w8_for(weight)
@@ -2783,7 +2869,9 @@ class NemochonkDeviceRunner:
         if self.weights.packed_logits(x, weight, out, rows):
             return
         lowp = self.weights.lowp_for(weight)
-        if lowp is not None and rows <= 8 and in_features % 128 == 0:
+        # A wide verifier must route with the same Q8 gate as serial decode.
+        # Keep ordinary wide prefill on its existing BF16 path.
+        if lowp is not None and (rows <= 8 or self._exact_arithmetic) and in_features % 128 == 0:
             bits, codes, scales = lowp
             for offset in range(0, rows, 8):
                 part = min(8, rows - offset)
@@ -2798,6 +2886,7 @@ class NemochonkDeviceRunner:
                     bits=bits,
                     out_f32=True,
                     runtime=self.runtime,
+                    library=build_nemochonk_lowp(self.weights.target_arch),
                 )
             return
         if rows == 1:
@@ -3051,6 +3140,7 @@ class NemochonkDeviceRunner:
                             head,
                             weights_scale,
                             spec.dsa_fp8_indexer_q_amax_floor,
+                            library=build_nemochonk_index(self.weights.target_arch),
                         )
                     key_end = min(self.context_length, row_start + rows)
                     for win_start in range(0, key_end, INDEX_PANEL_KEYS):
@@ -3066,6 +3156,7 @@ class NemochonkDeviceRunner:
                             win_end,
                             block_shift,
                             max_pages,
+                            library=build_nemochonk_index(self.weights.target_arch),
                         )
                         for head, query_panels, query_weights in passes:
                             nemochonk_index_panel_scores(
@@ -3080,6 +3171,7 @@ class NemochonkDeviceRunner:
                                 win_start,
                                 win_end,
                                 accumulate=head > 0,
+                                library=build_nemochonk_index(self.weights.target_arch),
                             )
                 else:
                     self.glue.indexer_score_fp8_paged(
@@ -3123,6 +3215,7 @@ class NemochonkDeviceRunner:
                     row_start,
                     self.context_length,
                     spec.index_topk,
+                    library=build_nemochonk_index(self.weights.target_arch),
                 )
             else:
                 self.glue.indexer_topk(
@@ -3806,10 +3899,9 @@ class NemochonkDeviceRunner:
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, tokens, self.glue)
                 if not packed:
-                    bank_w1 = w.ptr(f"b{b}.expert_w1")
-                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                    bank_w2 = w.ptr(f"b{b}.expert_w2")
-                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                    bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
+                        w, b, self.ws["router_ids"], tokens * top_k, self.glue
+                    )
                 if packed:
                     pass
                 elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
@@ -3826,6 +3918,10 @@ class NemochonkDeviceRunner:
                         expert_hidden,
                         spec.activation_clamp_scale,
                     )
+                elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(
+                    w, b, self.ws, self.glue, tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
+                ):
+                    moe_accum_ptr = self.ws["grouped_accum"]
                 elif tokens <= self.GROUPED_MAX_TOKENS:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
@@ -4614,10 +4710,9 @@ class NemochonkDeviceRunner:
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
                 if not packed:
-                    bank_w1 = w.ptr(f"b{b}.expert_w1")
-                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                    bank_w2 = w.ptr(f"b{b}.expert_w2")
-                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                    bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
+                        w, b, self.ws["router_ids"], total_tokens * top_k, self.glue
+                    )
                 if packed:
                     pass
                 elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
@@ -4634,6 +4729,10 @@ class NemochonkDeviceRunner:
                         expert_hidden,
                         spec.activation_clamp_scale,
                     )
+                elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(
+                    w, b, self.ws, self.glue, total_tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
+                ):
+                    moe_accum_ptr = self.ws["grouped_accum"]
                 elif use_grouped_moe:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
@@ -5063,6 +5162,7 @@ class NemochonkMTPDeviceRunner:
                 out_ids_ptr=self.ws["argmax_ids"],
                 out_values_ptr=self._draft_band_values,
                 runtime=self.runtime,
+                library=build_nemochonk_lowp(self.weights.target_arch),
             )
             return
         nemochonk_lowp_gemv(
@@ -5076,6 +5176,7 @@ class NemochonkMTPDeviceRunner:
             bits=bits,
             out_f32=True,
             runtime=self.runtime,
+            library=build_nemochonk_lowp(self.weights.target_arch),
         )
         splits = 16 if vocab >= 4096 else 4
         self.glue.argmax_f32(
@@ -5270,6 +5371,7 @@ class NemochonkMTPDeviceRunner:
                 out_features,
                 bits=bits,
                 runtime=self.runtime,
+                library=build_nemochonk_lowp(self.weights.target_arch),
             )
             return
         w8 = self.weights.w8_for(weight)
@@ -5349,6 +5451,7 @@ class NemochonkMTPDeviceRunner:
                     bits=bits,
                     out_f32=True,
                     runtime=self.runtime,
+                    library=build_nemochonk_lowp(self.weights.target_arch),
                 )
             return
         if rows == 1:

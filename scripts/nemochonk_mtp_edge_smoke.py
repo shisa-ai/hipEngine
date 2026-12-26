@@ -41,13 +41,13 @@ def _default_model_path() -> Path | None:
     return max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
 
 
-def run(model_path: Path) -> dict[str, Any]:
+def run(model_path: Path, *, backend: str = "hip_gfx1151") -> dict[str, Any]:
     index = load_weight_index(model_path)
     generator = NemochonkGenerator(
         model_path=model_path,
         weight_index=index,
         model_plugin=NEMOCHONK,
-        backend="hip_gfx1151",
+        backend=backend,
         context_length=1024,
     )
     adapter = SubmitPollTextGenerator(
@@ -148,11 +148,12 @@ def run(model_path: Path) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="NemoChonk snapshot path (default: HF cache snapshot)")
+    parser.add_argument("--backend", default="hip_gfx1151")
     args = parser.parse_args()
     model_path = Path(args.model).resolve() if args.model else _default_model_path()
     if model_path is None or not model_path.is_dir():
         raise SystemExit("NemoChonk snapshot not found; pass --model")
-    print(json.dumps(run(model_path), indent=2))
+    print(json.dumps(run(model_path, backend=args.backend), indent=2))
 
 
 if __name__ == "__main__":

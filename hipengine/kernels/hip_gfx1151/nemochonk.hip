@@ -377,6 +377,27 @@ __device__ __forceinline__ float mxfp4_lane_row_dot_packed(
     const float x5 = bf16_to_f32(static_cast<uint16_t>(raw.z >> 16));
     const float x6 = bf16_to_f32(static_cast<uint16_t>(raw.w));
     const float x7 = bf16_to_f32(static_cast<uint16_t>(raw.w >> 16));
+#if defined(__gfx1100__)
+    // Look up the top two FP32 bytes for four E2M1 magnitudes at once.
+    // The low two bytes are always zero (perm selector 12).
+    const uint32_t even = p & 0x07070707u;
+    const uint32_t odd = (p >> 4) & 0x07070707u;
+    const uint32_t le = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, even);
+    const uint32_t lo = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, odd);
+    const uint32_t he = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, even)
+                        | ((p << 4) & 0x80808080u);
+    const uint32_t ho = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, odd)
+                        | (p & 0x80808080u);
+    float block = 0.0f;
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x04000c0cu)), x0, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x04000c0cu)), x1, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x05010c0cu)), x2, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x05010c0cu)), x3, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x06020c0cu)), x4, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x06020c0cu)), x5, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x07030c0cu)), x6, block);
+    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x07030c0cu)), x7, block);
+#else
     const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
     const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
     const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
@@ -390,6 +411,7 @@ __device__ __forceinline__ float mxfp4_lane_row_dot_packed(
     block = fmaf(e2m1_value(b2 >> 4), x5, block);
     block = fmaf(e2m1_value(b3 & 0x0F), x6, block);
     block = fmaf(e2m1_value(b3 >> 4), x7, block);
+#endif
     acc = fmaf(sc, block, acc);
   }
   return acc;
@@ -5374,6 +5396,89 @@ extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
   nemochonk_repack_mxfp4_s_kernel<<<grid, 256, 0, stream>>>(
       s_src, s_dst, count, n, strips);
   return static_cast<int>(hipGetLastError());
+}
+
+// Cache metadata and copies are ordered with the expert readers on the same
+// stream. Slots are one-based in the list; zero denotes an empty link. The
+// caller bounds pairs by capacity, so a slot touched in this batch cannot be
+// evicted before the two projections finish. Duplicate routes copy only once.
+__global__ void nemo_route_cache(int* ids, int* state, int experts, int slots, int pairs) {
+  extern __shared__ int data[];
+  int size = 3 + experts + 3 * (slots + 1);
+  for (int i = threadIdx.x; i < size; i += blockDim.x) data[i] = state[i];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int& used = data[0];
+    int& first = data[1];
+    int& last = data[2];
+    int* lookup = data + 3;
+    int* owner = lookup + experts;
+    int* prev = owner + slots + 1;
+    int* next = prev + slots + 1;
+    for (int i = 0; i < pairs; ++i) {
+      int id = ids[i];
+      int slot = lookup[id];
+      state[size + i] = slot ? -1 : id;
+      if (!slot) {
+        if (used < slots) slot = ++used;
+        else {
+          slot = first;
+          lookup[owner[slot]] = 0;
+        }
+        owner[slot] = id;
+        lookup[id] = slot;
+      }
+      if (slot != last) {
+        if (prev[slot]) next[prev[slot]] = next[slot];
+        else if (slot == first) first = next[slot];
+        if (next[slot]) prev[next[slot]] = prev[slot];
+        if (last) next[last] = slot;
+        else first = slot;
+        prev[slot] = last;
+        next[slot] = 0;
+        last = slot;
+      }
+      ids[i] = slot - 1;
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < size; i += blockDim.x) state[i] = data[i];
+}
+
+__global__ void nemo_promote_experts(const int* ids, const int* misses,
+    const uint4* w1, const uint4* s1, const uint4* w2, const uint4* s2,
+    uint4* dest, int slots, int vectors) {
+  const int src = misses[blockIdx.y];
+  if (src < 0) return;
+  const int dst = ids[blockIdx.y];
+  const int scales = vectors / 16;
+  const int64_t plane = static_cast<int64_t>(vectors + scales) * slots;
+  const int64_t weights = static_cast<int64_t>(vectors) * slots;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
+    const int64_t from = static_cast<int64_t>(src) * vectors + i;
+    const int64_t to = static_cast<int64_t>(dst) * vectors + i;
+    dest[to] = w1[from];
+    dest[plane + to] = w2[from];
+    if (i < scales) {
+      dest[weights + dst * scales + i] = s1[src * scales + i];
+      dest[plane + weights + dst * scales + i] = s2[src * scales + i];
+    }
+  }
+}
+
+extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
+    const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
+    int experts, int slots, int pairs, int vectors, hipStream_t stream) {
+  if (!ids || !state || !w1 || !s1 || !w2 || !s2 || !dest || pairs < 1 ||
+      pairs > slots || slots > experts || experts > NEMO_ROUTER_MAX_EXPERTS ||
+      vectors <= 0 || vectors % 16) return hipErrorInvalidValue;
+  int size = 3 + experts + 3 * (slots + 1);
+  nemo_route_cache<<<1, 256, size * sizeof(int), stream>>>(ids, state, experts, slots, pairs);
+  hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  nemo_promote_experts<<<dim3(128, pairs), 256, 0, stream>>>(
+      ids, state + size, w1, s1, w2, s2, dest, slots, vectors);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_relu2(

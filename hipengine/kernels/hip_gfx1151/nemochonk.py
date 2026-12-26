@@ -406,6 +406,13 @@ class NemochonkGlue:
             (table, float(clamp_scale)),
         )
 
+    def promote_experts(self, ids, state, source, dest, experts, slots, pairs, vectors):
+        self._call(
+            "hipengine_nemo_promote",
+            (_V,) * 7 + (_I,) * 4,
+            (ids, state, *source, dest, experts, slots, pairs, vectors),
+        )
+
     def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k):
         self._call(
             "hipengine_nemochonk_repack_mxfp4_weights",
