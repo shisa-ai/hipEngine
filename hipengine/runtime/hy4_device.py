@@ -51,7 +51,8 @@ from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_p
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
 from hipengine.kernels.hip_gfx1151.attention.hy4_fused import (
-    KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, index_history, rope_queries, selected_scratch_bytes,
+    KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, index_history, index_scratch_bytes, rope_queries,
+    selected_scratch_bytes,
 )
 from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import (
     BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch,
@@ -218,6 +219,7 @@ class Hy4DeviceSession:
         self.rows, self._piece = rows, min(rows, HY4_PREFILL_ROWS)
         self._least_rows = _FP16_MIN_ROWS
         self.captures = None
+        self._history_packed = None
         self._blas = get_rocblas()
         self._const = device_constants(weights, cfg)
         self._arena = 0
@@ -296,7 +298,8 @@ class Hy4DeviceSession:
             if getattr(self.w, '_fused_attention', None) is not None:
                 scratch = max(scratch, *(fused_scratch_bytes(rows, h, min(seq, c.index_top_k) + rows) for h, n, seq in shapes))
                 if indexed and self.capacity > c.index_top_k:
-                    scratch = max(scratch, selected_scratch_bytes(self.capacity))
+                    # The packed history stays while the pieces of a chunk rank their groups behind it.
+                    scratch = max(scratch, selected_scratch_bytes(self.capacity) + index_scratch_bytes(rows, self.capacity))
             other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
         self._grouped_experts = {}
@@ -732,6 +735,7 @@ class Hy4DeviceSession:
     def _forward(self, tokens, *, logits, check=None):
         c, buf = self.cfg, self._buf
         count, pos0 = len(tokens), self.position
+        self._history_packed = None
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
         _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
                                        runtime=self.runtime)
@@ -871,6 +875,7 @@ class Hy4DeviceSession:
         nope = c.qk - c.rope
         if self._attention_packed(i, count, pos0, first, cos, sin):
             return
+        self._history_packed = None  # The kernels below write to the same scratch.
         if count > self._piece:
             for at, rows in self._pieces(count):
                 self._attention(i, rows, pos0 + at, first + at)
@@ -956,7 +961,7 @@ class Hy4DeviceSession:
             pos = pos0 + at
             if c.indexed[i] and pos + rows > c.index_top_k:
                 covered &= pos >= c.index_top_k and (heads, c.index_top_k, c.pool) == (32, 2048, 4)
-                needed = max(needed, selected_scratch_bytes(pos + rows))
+                needed = max(needed, selected_scratch_bytes(self.capacity) + index_scratch_bytes(rows, pos + rows))
             else:
                 needed = max(needed, fused_scratch_bytes(rows, heads, min(pos, window or pos) + rows))
         if (not all(panels) or layout != Q.Q8_0 or count < self._least_rows or (self._rank, c.kv_rank) != (KEY_DIM, KV_RANK)
@@ -981,21 +986,27 @@ class Hy4DeviceSession:
                      out_steps=rank // 16, **opts)
         ring_rows = self._key_rows[i] if sliding else 0
         sinks, factor = self._c(i, "attn_sinks.weight"), float(np.float32(1 / np.sqrt(c.qk)))
+        (layer, done), self._history_packed = self._history_packed or (i, 0), None
+        done = done if layer == i else 0  # Positions of this layer's history that earlier pieces left in the scratch.
         for at, rows in pieces:
             pos, kv = pos0 + at, buf["kv"] + at * rank * 4
             q, query, v = (buf[name] + at * 32 for name in ("q", "query", "v"))  # Blocks of 16 FP16 values per row.
             rope_queries(q, query, cos, sin, rows, heads, c.qk, c.rope, pos, pitch=packs, **opts)
             hy4_write_keys(kv, rank, kv + KV_RANK * 4, rank, self._keys[i], rank, ring_rows, KV_RANK, c.rope,
                            pos, cos, sin, rows, **opts)
-            active = (self._indexer(i, rows, pos, cos, sin, y + at * c.hidden * 4, buf["q_a"] + at * c.q_rank * 4)
-                      if c.indexed[i] else None)
+            active = (self._indexer(i, rows, pos, cos, sin, y + at * c.hidden * 4, buf["q_a"] + at * c.q_rank * 4,
+                                    spare=selected_scratch_bytes(self.capacity)) if c.indexed[i] else None)
             if active:
                 fused_selected_attention(query, self._keys[i], active, sinks, v, buf["score_scratch"], rows,
-                                         pos, (pos + rows - 1) // c.pool, factor, pitch=packs, **opts)
+                                         pos, (pos + rows - 1) // c.pool, factor, pitch=packs, packed=done,
+                                         room=self.capacity, **opts)
+                done = pos + rows
             else:
+                done = 0
                 attend(query, self._keys[i], sinks, v, buf["score_scratch"], rows, heads, pos, window,
                        ring_rows, factor, packed=True, pitch=packs, **opts)
             self._keys_written(i, pos + rows)
+        self._history_packed = (i, done)
         dense_packed(buf["v"], 0, v_b, buf["vout"], count, c.value, KV_RANK, heads=heads, gate=buf["gate"], **opts)
         dense_packed(buf["vout"], 0, output, buf["attn_out"] + first * c.hidden * 4, count, c.hidden, heads * c.value,
                      packed=False, **opts)
@@ -1012,7 +1023,8 @@ class Hy4DeviceSession:
                heads, pos0, window, ring_rows, scale, runtime=self.runtime)
         return True
 
-    def _indexer(self, i, count, pos0, cos, sin, y, q_a):
+    def _indexer(self, i, count, pos0, cos, sin, y, q_a, spare=0):
+        """The groups each row attends to. The first ``spare`` bytes of the scratch are in use."""
         c, buf = self.cfg, self._buf
         width = c.index_key
         self._dense(f"blk.{i}.indexer.attn_k.weight", y, buf["idx_k"], count)
@@ -1043,9 +1055,9 @@ class Hy4DeviceSession:
                                          in_features=c.hidden, out_features=c.index_heads)
         if (getattr(self.w, '_fused_attention', None) is not None and count >= self._least_rows and pos0 >= 2048
                 and (c.index_heads, width, c.pool, c.index_top_k) == (16, 128, 4, 2048)
-                and self._bytes.get('score_scratch', 0) >= 256 * (16 * count + (pos0 + count - 1) // 4)):
+                and self._bytes.get('score_scratch', 0) >= spare + index_scratch_bytes(count, pos0 + count)):
             index_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
-                          buf['score_scratch'], count, pos0, runtime=self.runtime)
+                          buf['score_scratch'] + spare, count, pos0, runtime=self.runtime)
             self._selected_history(i, count, pos0)
             return buf['idx_selected']
         hy4_sparse_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],

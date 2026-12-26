@@ -61,7 +61,7 @@ def rope_queries(q, query, cos, sin, rows, heads, qk, rope, pos0, *, pitch=None,
 @lru_cache(maxsize=1)
 def _selected():
     return signed_kernel_fn(_library(), "hipengine_hy4_fused_selected",
-                            (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 4 + (ctypes.c_float, ctypes.c_void_p), ctypes.c_int)
+                            (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 6 + (ctypes.c_float, ctypes.c_void_p), ctypes.c_int)
 
 
 def selected_scratch_bytes(keys):
@@ -70,12 +70,15 @@ def selected_scratch_bytes(keys):
 
 
 def fused_selected_attention(query, keys, active, sinks, out, scratch, tokens, pos0, stride, scale, *, pitch=None,
-                             runtime=None):
+                             packed=0, room=None, runtime=None):
     """32 heads over the 511 groups of four positions that each token selected, and its own group up to itself.
 
     ``active`` is int32 [tokens, stride]; ``query`` and ``out`` are packed FP16 as in ``fused_attention``.
+    ``scratch`` is laid out for ``room`` positions, by default up to the last token. The first ``packed`` of them are
+    there already, from an earlier call with the same keys and room.
     """
-    status = _selected()(query, keys, active, sinks, out, scratch, tokens, pitch or row_pitch(tokens), pos0, stride, scale, 0)
+    status = _selected()(query, keys, active, sinks, out, scratch, tokens, pitch or row_pitch(tokens), pos0, stride,
+                         packed, room or pos0 + tokens, scale, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)
 
@@ -86,10 +89,15 @@ def _index():
                             (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,), ctypes.c_int)
 
 
+def index_scratch_bytes(tokens, end):
+    """FP16 copies of the 16 queries of each token and of the groups before ``end``."""
+    return 256 * (16 * tokens + (end - 1) // 4)
+
+
 def index_history(query, weights, pools, scores, active, scratch, tokens, pos0, *, runtime=None):
     """``hy4_sparse_history`` with FP16 products. Each row lists its 511 groups by position, not by score.
 
-    ``scratch`` takes ``256 * (16 * tokens + (pos0 + tokens - 1) // 4)`` bytes.
+    ``scratch`` takes ``index_scratch_bytes(tokens, pos0 + tokens)``.
     """
     status = _index()(query, weights, pools, scores, active, scratch, pos0, tokens, 0)
     if status:

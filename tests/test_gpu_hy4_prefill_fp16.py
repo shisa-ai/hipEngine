@@ -216,6 +216,30 @@ def test_selected_attention_matches_float64(pos0, tokens):
     assert np.isfinite(got).all() and error.max() < 3e-3 and np.sqrt((error ** 2).mean()) < 1e-3
 
 
+@pytest.mark.parametrize("pos0, tokens", [(2560, 512), (2561, 70), (7003, 33)])
+def test_a_history_that_grows_piece_by_piece_equals_a_new_one(pos0, tokens):
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_selected_attention, selected_scratch_bytes
+
+    rng, before, end, room = np.random.default_rng(pos0), pos0 - 200, pos0 + tokens, pos0 + tokens + 301
+    query = rng.standard_normal((32 * 36 * 512 * 16,), np.float32).astype(np.float16)
+    keys, sinks = rng.standard_normal((end, 576), np.float32), rng.standard_normal(32, np.float32)
+    active = np.sort(np.stack([rng.choice(before // 4, 511, replace=False) for _ in range(512)])).astype(np.int32)
+    with closing(Device()) as d:
+        q, a, s, scratch = d.put(query), d.put(active), d.put(sinks), d.alloc(selected_scratch_bytes(room))
+        new, grown = d.alloc(32 * 512 * 512 * 2), d.alloc(32 * 512 * 512 * 2)
+        run = lambda k, out, tokens, pos0, **part: fused_selected_attention(
+            q, k, a, s, out, scratch, tokens, pos0, 511, 1 / 16, pitch=512, **part)
+        run(d.put(keys), new, tokens, pos0)
+        want = d.get(new, (32 * 256 * 512,)).view(np.uint32)
+        d.runtime.memset(scratch, 0xFF, selected_scratch_bytes(room))
+        run(d.put(keys[:pos0]), grown, 200, before, room=room)
+        keys[:pos0 // 4 * 4] = np.nan  # Whole groups of the earlier call are not read again.
+        run(d.put(keys), grown, tokens, pos0, packed=pos0, room=room)
+        got = d.get(grown, (32 * 256 * 512,)).view(np.uint32)
+    rows = lambda v: v.view(np.float16).reshape(32, 32, 512, 16)[:, :, :tokens]
+    assert np.isfinite(rows(want)).all() and np.array_equal(rows(got), rows(want))
+
+
 @pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9)])
 @pytest.mark.parametrize("ties", [False, True])
 def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
