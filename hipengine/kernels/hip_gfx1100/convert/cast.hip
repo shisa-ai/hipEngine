@@ -109,15 +109,13 @@ __global__ void bf16_to_fp16_scaled_rows_kernel(
     }
     __syncthreads();
   }
-  if (tid == 0) {
-    const float row_max = reduction[0];
-    row_scales[row] =
-        row_max <= 65504.0f
-            ? 1.0f
-            : exp2f(ceilf(log2f(row_max / 65504.0f)));
-  }
-  __syncthreads();
-  const float inverse_scale = 1.0f / row_scales[row];
+  // Every thread computes the scale. One read back from row_scales, which is __restrict__, may be loaded before
+  // thread 0 has written it.
+  const float row_max = reduction[0];
+  const float scale =
+      row_max <= 65504.0f ? 1.0f : exp2f(ceilf(log2f(row_max / 65504.0f)));
+  if (tid == 0) row_scales[row] = scale;
+  const float inverse_scale = 1.0f / scale;
   for (int64_t col = tid; col < cols; col += blockDim.x) {
     out[row * cols + col] =
         static_cast<half_t>(bf16_bits_to_float(x[row * cols + col]) * inverse_scale);
