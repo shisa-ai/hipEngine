@@ -179,4 +179,4 @@ def snapshots(states: Iterable[StoredState]) -> list[Any]:
 def names(states: Iterable[StoredState]) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
     """Tokens and pages of stored states."""
 
-    return [state.kept[DrafterState.kind] for state in states]
+    return [state.kept[DrafterState.kind] for state in states if DrafterState.kind in state.kept]

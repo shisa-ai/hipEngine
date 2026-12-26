@@ -6,6 +6,7 @@ one predictor failure and constrains the cache to one entry; not a benchmark.
 import argparse
 import dataclasses
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,15 +21,9 @@ def main():
     args = parser.parse_args()
     from hipengine import LLM, SamplingParams
     from hipengine.core.memory import memory_stats
-    from hipengine.runtime.dms_prefix import DMSPrefixCache
     from hipengine.runtime import qwen35_gguf_runner as runtime
 
-    original = DMSPrefixCache.__init__
-
-    def one_entry(self, *positional, **kwargs):
-        original(self, *positional, **kwargs)
-        self.max_entries = 1
-
+    os.environ["HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS"] = "1"
     result = {"completed": False, "configuration": vars(args), "rows": []}
     llm = None
     try:
@@ -45,11 +40,10 @@ def main():
             result["rows"].append({"scenario": name, "ids": list(out.generated_token_ids),
                                    "telemetry": telemetry})
             assert telemetry["diagnostics"]["prefix_cache"]["reused_tokens"] == reused
-            assert telemetry["timing"].get("mtp_cycles_count", 0) > 0
+            assert telemetry["timing"].get("specdec2_mtp2_cycles", 0) > 0
             return out.generated_token_ids
 
-        with patch.object(DMSPrefixCache, "__init__", one_entry):
-            first = generate("initial", 127, 0)
+        first = generate("initial", 127, 0)
         message = "injected DMS cache prefill failure"
         with patch.object(runtime._ExternalDMSDevicePrefillCollector, "finalize",
                           side_effect=RuntimeError(message)):

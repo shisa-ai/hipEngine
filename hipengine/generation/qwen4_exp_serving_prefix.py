@@ -20,7 +20,7 @@ import numpy as np
 
 from hipengine.generation.prefix_cohort import MIN_COHORT_PREFIX_TOKENS
 from hipengine.kvcache.prefix_store import host_available_bytes
-from hipengine.kvcache.prompt_parts import Answer, CopiedArrays, CopiedRows, HostValue, KVRows, StatePart
+from hipengine.kvcache.prompt_parts import Answer, CopiedArrays, CopiedRows, HostValue, KVRows, StatePart, Stops
 from hipengine.kvcache.prompt_reuse import STORED_PROMPT_BYTES, PromptReuse, PromptRun
 
 PAGE_TOKENS = 256  # Of a K/V block. A shorter beginning saves nothing.
@@ -63,7 +63,7 @@ def _rows(attention: Any, index: Any) -> list[KVRows]:
     ]
 
 
-class FlashNextStops:
+class FlashNextStops(Stops):
     """A long prompt is read in wide calls of a fixed grid, and goes on only from there. A shorter one is read in one
     call, which may stop early where enough of it is left."""
 

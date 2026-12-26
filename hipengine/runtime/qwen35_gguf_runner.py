@@ -14247,6 +14247,8 @@ class Qwen35GGUFResidentSession:
     _dms_source: object | None = field(default=None, init=False, repr=False)
     _dms_backend: object | None = field(default=None, init=False, repr=False)
     _dms_dense_prefill_pool: DeviceChunkedKVPool | None = field(default=None, init=False, repr=False)
+    # The DMS prompt that is being read, if any of it is stored or will be: see ``qwen35_gguf_dms_prompts``.
+    _dms_prompt: object = field(default=None, init=False, repr=False)
     # An allocation returned by the dense prefill pool but not yet published
     # through ``bind_device_kv_allocation``. Construction rollback owns its
     # release, so a bind failure cannot strand the pages.
@@ -15317,11 +15319,10 @@ class Qwen35GGUFResidentSession:
         source = self._dms_source
         if source is None or self.scratch is None:
             raise RuntimeError("external DMS prefill owner is unavailable")
-        if getattr(self, "_dms_cache_capture_tokens", None) is not None:
-            from hipengine.runtime.dms_prefill_cache import capture_cold_prefill
-            self._dms_cold_prefill = capture_cold_prefill(
-                self, collector, self._dms_cache_capture_tokens
-            )
+        if self._dms_prompt is not None:
+            for compact_layer, physical_layer in enumerate(source.config.physical_layer_ids):
+                self._dms_prompt.read_rows(compact_layer, self.scratch.full_cache(physical_layer))
+            self._dms_prompt.read_scores(collector)
         # The bulk prefill workspace (bulk scratch, prefill hidden/token
         # buffers) is dead once prefill compute has completed. Release it
         # before the compact pack so it does not coexist with the dense
@@ -15527,12 +15528,8 @@ class Qwen35GGUFResidentSession:
         else:
             runtime.device_synchronize()
         backend.stage_device_prefill_layer(compact_layer)
-        if getattr(self, "_dms_cache_capture_tokens", None) is not None:
-            from hipengine.runtime.dms_prefill_cache import read_prefix
-            nbytes = int(tokens) * source.config.num_kv_heads * source.config.head_dim * 2
-            self._dms_cache_layers[int(physical_layer)] = tuple(
-                read_prefix(buffer, nbytes) for buffer in (key_cache, value_cache)
-            )
+        if self._dms_prompt is not None:
+            self._dms_prompt.read_rows(compact_layer, (key_cache, value_cache))
 
     def _prefill_layer_outer_dms(
         self,
@@ -15618,7 +15615,6 @@ class Qwen35GGUFResidentSession:
                 )
                 backend.reserve(claims)
                 self._dms_layer_outer_pack = (backend, dms_capture, tokens)
-                self._dms_cache_layers = {}
                 try:
                     result = self._run_bulk_prefill_and_sample(
                         token_ids,
@@ -15635,10 +15631,8 @@ class Qwen35GGUFResidentSession:
                 self._check_prefill_control()
                 if one_pass:
                     decisions = dms_capture.finalize(stream=0)
-                if getattr(self, "_dms_cache_capture_tokens", None) is not None:
-                    from hipengine.runtime.dms_prefill_cache import capture_cold_prefill
-                    self._dms_cold_prefill = capture_cold_prefill(self, dms_capture, token_ids)
-                self._dms_cache_layers = {}
+                if self._dms_prompt is not None:
+                    self._dms_prompt.read_scores(dms_capture)
                 # Trunk execution, compact packing and cold-prefix capture
                 # are done. Move the published row off bulk storage before
                 # compact restoration. Normal sessions already own this row;
@@ -20003,8 +19997,7 @@ class Qwen35GGUFResidentSession:
                 raise ValueError("target hidden chunk sink request owner does not match")
             if int(target_hidden_chunk_sink.hidden_size) != int(self.runner.hidden_size):
                 raise ValueError("target hidden chunk sink hidden_size does not match the runner")
-            reuse = getattr(self, "_dms_prefill_reuse", None)
-            sink_rows = len(token_ids) - (0 if reuse is None else len(reuse.tokens))
+            sink_rows = len(token_ids) - (0 if self._dms_prompt is None else self._dms_prompt.start)
             if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, len(token_ids)}:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
         self._check_prefill_capacity(len(token_ids))
@@ -20054,11 +20047,9 @@ class Qwen35GGUFResidentSession:
                 diagnostic_injection=diagnostic,
             )
             internal_dms_capture = True
-            reuse = getattr(self, "_dms_prefill_reuse", None)
-            if reuse is not None:
-                from hipengine.runtime.dms_prefill_cache import seed_collector
+            if self._dms_prompt is not None and self._dms_prompt.start:
                 try:
-                    seed_collector(dms_capture, reuse.cold)
+                    self._dms_prompt.seed(dms_capture)
                 except BaseException:
                     dms_capture.close()
                     raise
@@ -20309,8 +20300,7 @@ class Qwen35GGUFResidentSession:
                 raise ValueError("target hidden chunk sink request owner does not match")
             if int(target_hidden_chunk_sink.hidden_size) != int(self.runner.hidden_size):
                 raise ValueError("target hidden chunk sink hidden_size does not match the runner")
-            reuse = getattr(self, "_dms_prefill_reuse", None)
-            sink_rows = rows - (0 if reuse is None else len(reuse.tokens))
+            sink_rows = rows - (0 if self._dms_prompt is None else self._dms_prompt.start)
             if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, rows}:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
         if dflash2_capture is not None:
@@ -20327,7 +20317,7 @@ class Qwen35GGUFResidentSession:
         if bulk_attention_mode not in {"bulk", "native"}:
             raise ValueError("bulk_attention_mode must be 'bulk' or 'native'")
         if resume is not None:
-            if dms_capture is not None or getattr(self, "_dms_prefill_reuse", None) is not None:
+            if dms_capture is not None or self._dms_prompt is not None:
                 raise ValueError("compact DMS prefill has its own prefix reuse")
             tail = rows - int(resume.position)
             if int(resume.position) <= 0 or tail < int(self.runner.weights.config.ssm_conv_kernel):
@@ -20360,7 +20350,7 @@ class Qwen35GGUFResidentSession:
             and dflash2_capture is None
             and dms_capture is None
             and dms_pack_sink is None
-            and getattr(self, "_dms_cache_capture_tokens", None) is None
+            and self._dms_prompt is None
         )
         tokens = np.asarray([int(token) for token in token_ids], dtype=np.int64)
         for token in tokens.tolist():
@@ -20387,20 +20377,16 @@ class Qwen35GGUFResidentSession:
                 stream=stream,
             )
         self.reset(stream=stream)
-        dms_reuse = getattr(self, "_dms_prefill_reuse", None)
-        prefix_start = 0 if dms_reuse is None else len(dms_reuse.tokens)
+        dms_prompt = self._dms_prompt
+        prefix_start = 0 if dms_prompt is None else dms_prompt.start
         if resume is not None:
             prefix_start = int(resume.position)
             self.restore_recurrent_state(resume)
-        if dms_reuse is not None:
-            from hipengine.runtime.dms_prefix import restore_recurrent_prefix
-            from hipengine.runtime.dms_prefill_cache import write_prefix
-            restore_recurrent_prefix(self, dms_reuse)
+        if dms_prompt is not None and dms_prompt.start:
+            dms_prompt.write_state()
             if self.dms_prefill_mode != "layer_outer":
-                for layer, planes in zip(self._dms_source.config.physical_layer_ids,
-                                         dms_reuse.cold.layers, strict=True):
-                    for buffer, data in zip(self.scratch.full_cache(layer), planes, strict=True):
-                        write_prefix(buffer, data)
+                for index, layer in enumerate(self._dms_source.config.physical_layer_ids):
+                    dms_prompt.write_rows(index, self.scratch.full_cache(layer))
         gpu_stage_recorder.mark("prefill_reset")
         if recorder is not None:
             recorder.complete(reset_sequence, stream=stream)
@@ -20446,6 +20432,8 @@ class Qwen35GGUFResidentSession:
                 ranges = tuple((start + prefix_start, end + prefix_start)
                                for start, end in _chunk_ranges(rows - prefix_start, chunk_size,
                                                                min_chunk_size=linear_min_rows))
+                if dms_prompt is not None:
+                    dms_prompt.plan([end for _start, end in ranges])
                 last_src_ptr = 0
                 last_bulk_scratch = None
                 for chunk_start, chunk_end in ranges:
@@ -20580,9 +20568,8 @@ class Qwen35GGUFResidentSession:
                                 )
                         else:
                             raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
-                        if layer_type == LINEAR_ATTENTION and getattr(self, "_dms_cache_capture_tokens", None) is not None:
-                            from hipengine.runtime.dms_prefill_cache import capture_recurrent_boundary
-                            capture_recurrent_boundary(self, layer_id, chunk_end)
+                        if layer_type == LINEAR_ATTENTION and dms_prompt is not None:
+                            dms_prompt.read_state(layer_id, chunk_end)
                         if recorder is not None and recorder.should_complete_layers:
                             recorder.complete(layer_sequence, stream=stream)
                         self._drain_prefill_queue(
@@ -20622,9 +20609,8 @@ class Qwen35GGUFResidentSession:
                         runtime=runtime,
                         stream=stream,
                     )
-                    if getattr(self, "_dms_cache_capture_tokens", None) is not None:
-                        from hipengine.runtime.dms_prefill_cache import capture_hidden_chunk
-                        capture_hidden_chunk(self, src.ptr, chunk_start, chunk_rows, rows)
+                    if dms_prompt is not None:
+                        dms_prompt.read_hidden(src.ptr, chunk_start, chunk_rows)
                     if capture_target_hidden_rows is not None:
                         runtime.memcpy_async(
                             capture_target_hidden_rows.ptr
@@ -20683,6 +20669,11 @@ class Qwen35GGUFResidentSession:
                 dst = self._prefill_hidden_b
                 active_chunk_key: tuple[int, int, int] | None = None
                 active_bulk_scratch = None
+                linear_ranges = tuple((a + prefix_start, b + prefix_start) for a, b in
+                                      _chunk_ranges(rows - prefix_start, self._linear_prefill_layer_chunk_size(rows),
+                                                    min_chunk_size=linear_min_rows))
+                if dms_prompt is not None:
+                    dms_prompt.plan([end for _start, end in linear_ranges])
                 for layer_id, layer_type in enumerate(self.runner.weights.config.layer_types):
                     self._check_prefill_control(stream=stream)
                     expert_sidecar = None
@@ -20695,16 +20686,11 @@ class Qwen35GGUFResidentSession:
                         expert_sidecar = self._load_expert_sidecar_device_layer(layer_id, runtime=runtime)
                     try:
                         if layer_type == LINEAR_ATTENTION:
-                            layer_chunk_size = self._linear_prefill_layer_chunk_size(rows)
-                            layer_ranges = tuple((a + prefix_start, b + prefix_start) for a, b in
-                                                 _chunk_ranges(rows - prefix_start, layer_chunk_size,
-                                                               min_chunk_size=linear_min_rows))
+                            layer_ranges = linear_ranges
                         elif layer_type == FULL_ATTENTION:
-                            if dms_reuse is not None and self.dms_prefill_mode == "layer_outer":
-                                index = self._dms_source.compact_layer_index(layer_id)
-                                for buffer, data in zip(self._dms_layer_outer_oracle_pair(),
-                                                        dms_reuse.cold.layers[index], strict=True):
-                                    write_prefix(buffer, data)
+                            if prefix_start and dms_prompt is not None and self.dms_prefill_mode == "layer_outer":
+                                dms_prompt.write_rows(self._dms_source.compact_layer_index(layer_id),
+                                                      self._dms_layer_outer_oracle_pair())
                             layer_chunk_size = self._full_attention_prefill_layer_chunk_size(rows)
                             layer_ranges = tuple((a + prefix_start, b + prefix_start) for a, b in
                                                  _chunk_ranges(rows - prefix_start, layer_chunk_size,
@@ -20812,9 +20798,8 @@ class Qwen35GGUFResidentSession:
                                     )
                             else:
                                 raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
-                            if layer_type == LINEAR_ATTENTION and getattr(self, "_dms_cache_capture_tokens", None) is not None:
-                                from hipengine.runtime.dms_prefill_cache import capture_recurrent_boundary
-                                capture_recurrent_boundary(self, layer_id, end)
+                            if layer_type == LINEAR_ATTENTION and dms_prompt is not None:
+                                dms_prompt.read_state(layer_id, end)
                             if recorder is not None and recorder.should_complete_layers:
                                 recorder.complete(layer_sequence, stream=stream)
                         self._drain_prefill_queue(
@@ -20866,10 +20851,9 @@ class Qwen35GGUFResidentSession:
                     runtime=runtime,
                     stream=stream,
                 )
-                if getattr(self, "_dms_cache_capture_tokens", None) is not None:
-                    from hipengine.runtime.dms_prefill_cache import capture_hidden_chunk
-                    capture_hidden_chunk(self, src.ptr + prefix_start * target_hidden_row_nbytes,
-                                         prefix_start, rows - prefix_start, rows)
+                if dms_prompt is not None:
+                    dms_prompt.read_hidden(src.ptr + prefix_start * target_hidden_row_nbytes,
+                                           prefix_start, rows - prefix_start)
                 if capture_target_hidden_rows is not None:
                     runtime.memcpy_async(
                         capture_target_hidden_rows.ptr,

@@ -81,6 +81,7 @@ from hipengine.generation.engine_loop import (
     ExecutionFailure,
     GenerationAdmissionRejected,
 )
+from hipengine.generation.qwen35_gguf_dms_prompts import DMSPrompt
 from hipengine.generation.qwen35_gguf_prompts import (
     PAGE_TOKENS,
     PlacementRefused,
@@ -133,7 +134,7 @@ from hipengine.models.kv_capabilities import (
 )
 from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.kvcache.prefix_store import host_available_bytes, stored_prefix_budget
-from hipengine.kvcache.prompt_parts import StoredState
+from hipengine.kvcache.prompt_parts import Answer, StoredState
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.kvcache import (
     FixedPagedKVPolicy,
@@ -472,9 +473,14 @@ _STORED_PREFIX_HOST_BYTES = 8 << 30
 # trunk hidden rows. Give that host working set a separate, bounded budget;
 # allocations remain lazy and the existing explicit byte limit overrides both.
 _DMS_PREFIX_RETAINED_STATE_BYTES_LIMIT = 4 << 30
-_PREFIX_RETAINED_SNAPSHOTS_WIDE = 16
 _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS"
 _GGUF_PREFIX_RETAINED_STATE_BYTES_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES"
+
+
+def _host_bytes(states: Sequence[StoredState]) -> int:
+    """What stored prompts have on the host. Those with pages of the pool have nothing there."""
+
+    return sum(sum(state.nbytes()) for state in states)
 
 
 def _gguf_prefix_retained_snapshot_limit() -> int | None:
@@ -7899,6 +7905,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         pool = self._kv_pool
         if pool is None:
             return
+        self._prompts.clear()  # They hold its pages. Without a pool they outlive the sessions, as with DMS.
         owner = self._resident_batch_owner
         if release_workspace_state and owner is not None:
             release = getattr(owner, "release_idle_packed_workspace", None)
@@ -7921,9 +7928,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         if self._rows:
             raise RuntimeError("cannot configure GGUF device KV pool while requests are active")
-        self._prompts.clear()
         if config != getattr(self, "_engine_loop_config", None):
-            self._dms_prefix_cache = None
+            self._prompts.clear()
         self._engine_loop_config = config
         self._prompts.configure(config)
         if getattr(self.generator, "dms_metadata_path", None) is not None:
@@ -8826,10 +8832,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _prefix_cache_observability(self) -> dict[str, Any]:
         prompts, pool = self._prompts, self._kv_pool
         states = prompts.states()
-        retained_blocks = {page for _tokens, pages in names(states) for page in pages}
+        retained_blocks = set() if pool is None else {page for _tokens, pages in names(states) for page in pages}
         page_bytes = 0 if pool is None else int(pool.page_bytes)
-        sizes = [int(getattr(snapshot, "nbytes", 0)) for snapshot in snapshots(states)]
-        snapshot_bytes = sum(sizes)
+        snapshot_bytes = sum(int(getattr(snapshot, "nbytes", 0)) for snapshot in snapshots(states)) + _host_bytes(states)
         retained_kv_bytes = len(retained_blocks) * page_bytes
         provider_store = getattr(getattr(self, "_mtp2_adapter", None),
                                  "_prefix_checkpoint_store_instance", None)
@@ -8926,15 +8931,12 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             else len(row.kv_allocation.reused_block_ids)
         )
         residency = self._prefix_cache_observability()
-        dms_cache = getattr(self, "_dms_prefix_cache", None)
         is_dms = getattr(self.generator, "dms_metadata_path", None) is not None
         provider_store = getattr(getattr(self, "_mtp2_adapter", None),
                                  "_prefix_checkpoint_store_instance", None)
         provider_bytes = 0 if provider_store is None else provider_store.nbytes
         if is_dms:
-            residency = {**residency, "snapshot_entries": 0 if dms_cache is None else len(dms_cache.entries),
-                         "retained_kv_pages": 0,
-                         "resident_bytes": (0 if dms_cache is None else dms_cache.nbytes) + provider_bytes}
+            residency = {**residency, "resident_bytes": self._prompts.nbytes + provider_bytes}
         mode = self._prefix_cache_mode
         fallback_reason = row.prefix_fallback_reason
         if fallback_reason is None and mode == "off":
@@ -8943,7 +8945,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "mode": mode,
             "block_size_tokens": 1 if is_dms else 256,
             **({"reuse_scope": "prompt_prefix",
-                "cache_host_bytes": 0 if dms_cache is None else dms_cache.nbytes,
+                "cache_host_bytes": self._prompts.nbytes,
                 "cache_provider_device_bytes": provider_bytes} if is_dms else {}),
             "eligible": bool(row.prefix_eligible),
             "lookup": bool(row.prefix_lookup),
@@ -9101,15 +9103,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _trim_drafter_checkpoints(self, states: Sequence[StoredState]) -> None:
         """Bound what the drafter stores, without giving up a target's state for it.
 
-        Its host memory is separate from device memory. DMS prompts already use a part of
-        that. On the device, checkpoints that belong to no stored prompt go first.
+        On the host it has a limit of its own, unless stored DMS prompts share that. Those
+        leave with their checkpoints. On the device, checkpoints that belong to no stored
+        prompt go first.
         """
 
         store = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None)
         if store is None:
             return
-        dms_cache = getattr(self, "_dms_prefix_cache", None)
-        store.trim_host_bytes(max(0, self._prefix_host_bytes_limit - (0 if dms_cache is None else int(dms_cache.nbytes))))
+        if not _host_bytes(states):
+            store.trim_host_bytes(self._prefix_host_bytes_limit)
         paired = {tokens for tokens, _pages in names(states)}
         for key in reversed(store.token_keys()):
             if self._retained_prefix_device_bytes(states, all_provider=True) <= self._prefix_retained_state_bytes_limit:
@@ -9138,7 +9141,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         stored prompt per slot. What is beyond that counts in the pool's budget, whatever
         holds it. The state of a dropped prompt is not free memory yet: its arena waits for
         the next copy, and one whose copies may still run waits in quarantine. False when
-        stored prompts have more than their limit, or the pool is over its budget.
+        stored prompts have more than their limit, or the pool is over its budget. For DMS
+        prompts that includes the drafter's checkpoints, which are on the host as they are.
         """
 
         self._trim_drafter_checkpoints(states)
@@ -9153,6 +9157,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             held += sum(size for _ptr, size in getattr(arenas, "device_allocations", ()))
         charge = getattr(self._kv_pool, "set_cached_bytes", None)
         fits = not callable(charge) or charge("stored_prompts", max(0, held - room))
+        store, host = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None), _host_bytes(states)
+        if host and store is not None:
+            fits = fits and host + store.host_nbytes <= self._prefix_host_bytes_limit
         return fits and state <= limit
 
     def keep_stored_prefixes(self) -> bool:
@@ -9364,13 +9371,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row is None:
             return None
         if getattr(getattr(self, "generator", None), "dms_metadata_path", None) is not None:
-            if row.lease is None:
-                return None
-            session = row.lease.session
-            cached = getattr(session, "_dms_prefill_reuse", None)
-            if cached is not None and len(cached.tokens) == int(prefix_len):
-                return cached.checkpoint_key
-            return (getattr(session, "_dms_cache_identity", id(session)), int(prefix_len))
+            return (int(prefix_len),)  # What ``DMSPrompt.pages`` says.
         allocation = getattr(row, "kv_allocation", None)
         block_ids = getattr(allocation, "block_ids", None)
         if not block_ids:
@@ -9829,7 +9830,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             fallback_active = _gguf_auto_context_enabled()
             attempts = _gguf_auto_context_attempts() if fallback_active else 1
             for attempt in range(attempts):
-                self._prompts.clear()
                 if self._kv_pool is not None:
                     self._teardown_kv_pool(release_workspace_state=True)
                 self._release_available_sessions()
@@ -10728,7 +10728,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 self._outputs.clear()
                 self._completed_metadata.clear()
                 self._prompts.clear()
-                self._dms_prefix_cache = None
                 if self._kv_pool is not None:
                     # The owner's packed workspace holds a private-workspace
                     # reservation in the pool, and `close()` rejects one that
@@ -11139,109 +11138,25 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row.native_sampled:
             self._prepare_sampled_prefill(row)
         start = time.perf_counter()
-        cache_enabled = self._prefix_cache_mode != "off"
-        cache_eligible = cache_enabled
-        row.prefix_eligible = cache_eligible
-        row.prefix_lookup = cache_eligible
-        self._dms_cache_sequence = getattr(self, "_dms_cache_sequence", 0) + 1
-        session._dms_cache_identity = self._dms_cache_sequence
-        cache = getattr(self, "_dms_prefix_cache", None)
-        if cache is None:
-            from hipengine.runtime.dms_prefix import DMSPrefixCache
-            cache = self._dms_prefix_cache = DMSPrefixCache(
-                _gguf_prefix_retained_state_bytes_limit(dms=True), _PREFIX_RETAINED_SNAPSHOTS_WIDE
-            )
-        snapshot = cache.lookup(session, row.prompt_ids, bool(row.native_sampled)) if cache_eligible else None
-        hit = cache_eligible and snapshot is not None and snapshot.matches(
-            session, row.prompt_ids, bool(row.native_sampled)
-        )
-        partial = (cache_eligible and snapshot is not None and not hit
-                   and snapshot.compatible(session) and snapshot.cold is not None
-                   and snapshot.cold.reused_tokens(row.prompt_ids) > 0)
-        session._dms_prefill_reuse = snapshot if hit or partial else None
-        if hit or partial:
-            row.prefix_matched_tokens = row.prefix_reused_tokens = len(snapshot.tokens)
-        prime_from_cached_hidden = False
-        if (hit or partial) and row.mtp2_candidate_budget > 0:
-            adapter = self._resolved_mtp2_adapter()
-            prime_from_cached_hidden = row.request_id not in adapter.restorable_prefix_rows((row,))
-            if prime_from_cached_hidden:
-                # An AR cache source has target state but no NextN checkpoint.
-                # Prime the draft from owned trunk rows, not a second target prefill.
-                row.prefix_reused_tokens = 0
-        sinks = self._begin_mtp2_prompt_streaming((row,))
-        if hit or partial:
-            row.prefix_reused_tokens = len(snapshot.tokens)
-        sink = sinks[0]
-        if sink is not None and cache_eligible:
-            from hipengine.runtime.dms_prefill_cache import cache_boundary_points
-            session._dms_cache_capture_tokens = tuple(row.prompt_ids)
-            session._dms_cache_byte_budget = cache.max_bytes
-            sink.capture_boundaries = (*cache_boundary_points(session), len(row.prompt_ids))
-        if row.mtp2_candidate_budget > 0 and sink is None:
-            raise NotImplementedError("DMS MTP requires the native NextN prompt streaming provider")
-        row.prefix_fallback_reason = (
-            None if hit or partial else "cache_off" if not cache_enabled else
-            "dms_prefix_miss"
-        )
-        captured = None
+        prompt = DMSPrompt(self, row, session)
+        run = prompt.run = self._prompts.begin(
+            prompt, row.prompt_ids, repeat=lambda answer: answer.logits is not None or not row.native_sampled)
+        row.prefix_eligible = row.prefix_lookup = run.session is not None
+        row.prefix_matched_tokens = row.prefix_reused_tokens = run.start
+        if run.start:
+            row.prefix_snapshot_hit, row.prefix_state_clone_bytes = True, run.copied
+            row.prefix_source_kind = "dms_cold_prefill" if run.answer is None else "dms_owned_prompt"
+        row.prefix_fallback_reason = {"miss": "dms_prefix_miss"}.get(run.missed, run.missed)
         try:
-            if prime_from_cached_hidden:
-                from hipengine.runtime.dms_prefill_cache import prime_cached_hidden
-                prime_cached_hidden(session, snapshot, sink, row.request_id)
-            if hit:
-                from hipengine.runtime.dms_prefix import restore_prompt
-                result = restore_prompt(session, snapshot)
-                row.prefix_matched_tokens = row.prefix_reused_tokens = len(row.prompt_ids)
-                row.prefix_snapshot_hit = True
-                row.prefix_source_kind = "dms_owned_prompt"
-                row.prefix_state_clone_bytes = snapshot.nbytes
-            else:
-                session._dms_cache_capture_tokens = tuple(row.prompt_ids) if cache_eligible else None
-                session._dms_cache_byte_budget = cache.max_bytes
-                session._dms_prefill_reuse = snapshot if partial else None
-                if partial:
-                    row.prefix_matched_tokens = row.prefix_reused_tokens = len(snapshot.tokens)
-                    row.prefix_snapshot_hit = True
-                    row.prefix_source_kind = "dms_cold_prefill"
-                    row.prefix_state_clone_bytes = snapshot.nbytes
-                result = session.prefill(
-                    row.prompt_ids, use_bulk=True, bulk_attention_mode="bulk",
-                    return_logits=bool(row.native_sampled),
-                    **({"target_hidden_chunk_sink": sink,
-                        "target_hidden_request_id": row.request_id} if sink is not None else {}),
-                )
-                session._check_prefill_control()
-                if cache_eligible:
-                    from hipengine.runtime.dms_prefix import capture_prompt
-                    captured = capture_prompt(
-                        session, row.prompt_ids, result, sampled=bool(row.native_sampled)
-                    )
-            session._check_prefill_control()
-        except BaseException:
-            self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
-            raise
-        self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
-        if captured is not None:
-            evicted = cache.put(captured)
-            adapter = getattr(self, "_mtp2_adapter", None)
-            if adapter is not None:
-                for old in evicted:
-                    boundaries = (*(() if old.cold is None else old.cold.boundaries), len(old.tokens))
-                    for end in boundaries:
-                        prefix = old.tokens[:end]
-                        still_owned = any(
-                            prefix == kept.tokens[:end] and
-                            (end == len(kept.tokens) or end in kept.cold.boundaries)
-                            for kept in cache.entries.values()
-                        )
-                        if not still_owned:
-                            adapter.discard_prefix_checkpoint(prefix)
+            result = self._read_dms_prompt(row, session, prompt)
+        finally:
+            session._dms_prompt = None
+            run.close()
         row.prefill_ms += _timing_ms_since(start)
         if getattr(getattr(self, "_mtp2_adapter", None),
                    "_prefix_checkpoint_store_instance", None) is not None:
             self._trim_prefix_snapshots()
-        row.prefill_chunk_count += int(not hit)
+        row.prefill_chunk_count += int(run.answer is None)
         if row.native_sampled:
             sample = (
                 session.sample_native_from_last_logits(row.sampling_request, row.sampling_state)
@@ -11251,6 +11166,47 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         else:
             self._finish_native_prefill(row, result, native_compact_prefill=False)
         raise_if_generation_deadline_expired(row.request)
+
+    def _read_dms_prompt(self, row: _GGUFResidentLoopRow, session: Any, prompt: DMSPrompt) -> Any:
+        """Read what is not stored of a prompt, and store it. The drafter follows on the way."""
+
+        run, drafts = prompt.run, row.mtp2_candidate_budget > 0
+        # A target can be stored without a drafter's checkpoint. Then the stored hidden rows
+        # prime the drafter, which begins at 0, and the target is not read again.
+        prime = bool(run.start) and drafts and row.request_id not in self._resolved_mtp2_adapter().restorable_prefix_rows((row,))
+        row.prefix_reused_tokens = 0 if prime else run.start
+        sinks = self._begin_mtp2_prompt_streaming((row,))
+        row.prefix_reused_tokens, sink = run.start, sinks[0]
+        if drafts and sink is None:
+            raise NotImplementedError("DMS MTP requires the native NextN prompt streaming provider")
+        ends: list[int] = []
+        try:
+            if prime:
+                prompt.prime(sink)
+            if run.answer is not None:
+                result = prompt.answered()
+            else:
+                if run.session is not None:
+                    session._dms_prompt, prompt.sink = prompt, sink
+                result = session.prefill(
+                    row.prompt_ids, use_bulk=True, bulk_attention_mode="bulk",
+                    return_logits=bool(row.native_sampled),
+                    **({"target_hidden_chunk_sink": sink,
+                        "target_hidden_request_id": row.request_id} if sink is not None else {}),
+                )
+                session._check_prefill_control()
+                ends = prompt.finish()
+            session._check_prefill_control()
+        except BaseException:
+            self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
+            raise
+        self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
+        for end in ends:
+            run.done(end, Answer(int(result.token_id), result.logits if row.native_sampled else None))
+        store = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None) if drafts else None
+        if store is not None:  # Perhaps not every stop of this prompt was stored, and nothing else would drop these.
+            store.drop_missing(tokens for tokens, _pages in names(self._prompts.states()))
+        return result
 
     def _prefill_native_row(self, row: _GGUFResidentLoopRow) -> None:
         if row.slot is not None:

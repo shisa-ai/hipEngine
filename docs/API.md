@@ -288,8 +288,8 @@ full-retention sizing and no clamp.
 
 DMS defaults to one resident request; wider residency fails because packed
 ownership is not implemented. The default `radix` cache supports complete-prompt
-hits, extensions, and branches that share a cached block boundary, for both
-compact codecs and NextN MTP. Complete hits restore compact KV, INT8 scales,
+hits, extensions, and branches that share a stored position, for both compact
+codecs and NextN MTP. Complete hits restore compact KV, INT8 scales,
 token positions, eviction flags, and Conv/GDN state into a fresh private session;
 they do not reuse generated output. Set `--prefix-cache off` to disable caching.
 
@@ -300,14 +300,15 @@ the new prompt length rather than the previous prompt's eviction mask. These
 host copies preserve dense prompt-attention semantics without keeping a dense
 device decode shadow. They consume more host memory than compact snapshots alone.
 
-The target cache retains up to 16 prompt entries within the existing
-`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` host budget (1 GiB by default).
-It captures complete-prompt boundaries and a memory-bounded selection of
-256-token-aligned recurrent-state boundaries that the prefill's existing chunks
-reach in every recurrent layer. Cache capture does not split target chunks.
-Lookup chooses the longest available
-compatible prefix; eviction or absence of a suitable boundary causes a cache
-miss, not a feature refusal. An extension resumes the cached computation rather
+Stored prompts have a host budget of 4 GiB, or
+`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES`. A prompt is stored at its end, and
+at some of the positions where the prefill's chunks end anyway: the first one,
+the last one before the end, the quarters of a prompt of 1,024 tokens or more,
+and where it parts from an earlier prompt. If all of that does not fit, the last
+position that does is stored. Prompts that begin alike share the rows of that
+beginning. When the budget is full, earlier turns of a conversation go first,
+then the least recently used. Lookup chooses the longest compatible beginning;
+without one there is a cache miss, not a feature refusal. An extension resumes the cached computation rather
 than recomputing its prefix at the longer prompt's chunk widths. Width-dependent
 arithmetic can therefore produce different tokens from a fresh whole-prompt
 prefill; exact cache hits do not have this partition difference.

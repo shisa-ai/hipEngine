@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from hipengine.core.failure import is_device_fault
+from hipengine.generation.qwen35_gguf_prompts import DrafterState
+from hipengine.kvcache.prompt_parts import HostCopy, StoredState
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
 from tests.support.failures import FAULTS
 from tests.support.gguf_prompts import prompt, prompt_runner, store_prompt, stored
@@ -19,13 +21,32 @@ def _with_drafter(limit=1 << 20):
     return prompt_runner(limit=limit, drafter=drafter), store, released
 
 
-def test_dms_target_host_cache_reduces_provider_host_allowance():
-    runner, store, _released = _with_drafter(limit=50)
-    runner._dms_prefix_cache = SimpleNamespace(nbytes=30)
-    store.put((1,), (11,), SimpleNamespace(nbytes=0, host_nbytes=30))
+def test_dms_prompts_leave_with_their_checkpoints_when_the_host_budget_is_full():
+    """Else a full cache would leave the drafter nothing, and every follow-up would have to prime it again."""
+
+    runner, store, _released = _with_drafter(limit=100)
+    reuse = runner._prompts
+    reuse._store.budget = 100
+
+    def add(token):
+        """As a request does: the drafter's checkpoint is there first."""
+
+        tokens, state = prompt(token), StoredState()
+        store.put(tokens, (256,), SimpleNamespace(nbytes=0, host_nbytes=10))
+        state.own(HostCopy(30), HostCopy.free)
+        state.kept[DrafterState.kind] = name = (tokens, (256,))
+        state.own(name, lambda name: store.drop(*name))
+        assert reuse.fit(reuse._store.add(bytes([token]), 256, 30, lambda: state))
+
+    for token in range(1, 6):
+        add(token)
+        assert reuse.nbytes + store.host_nbytes <= 100
+    assert stored(runner) == [*reversed(store.token_keys())] == [prompt(4), prompt(5)]
+    # The drafter's checkpoints alone have a limit too, for prompts whose state is on the device.
+    reuse.clear()
+    store.put((1,), (11,), SimpleNamespace(nbytes=0, host_nbytes=101))
     runner._trim_prefix_snapshots()
     assert store.host_nbytes == 0
-    assert runner._dms_prefix_cache.nbytes == 30
 
 
 def test_retained_union_prices_legacy_provider_payload():

@@ -9,7 +9,6 @@ from hipengine.generation import qwen35_gguf as qwen35_gguf_generation
 from hipengine.generation.engine_loop import EngineLoopConfig
 from hipengine.generation.qwen35_gguf import (
     _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV,
-    _PREFIX_RETAINED_SNAPSHOTS_WIDE,
     Qwen35GGUFResidentModelRunner,
 )
 from hipengine.generation.registry import GenerationRequest
@@ -19,6 +18,8 @@ from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
 from tests.support.gguf_prompts import prompt_runner, store_prompt, stored
+
+_MANY_PROMPTS = 16
 
 
 @pytest.mark.parametrize("free_bytes,expected", [(1024, False), (16 * 1024**3, True)])
@@ -1279,7 +1280,7 @@ def test_retained_prefixes_from_two_conversations_coexist(
     """
 
     monkeypatch.setenv(
-        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_PREFIX_RETAINED_SNAPSHOTS_WIDE)
+        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_MANY_PROMPTS)
     )
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
@@ -1322,7 +1323,7 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     """
 
     monkeypatch.setenv(
-        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_PREFIX_RETAINED_SNAPSHOTS_WIDE)
+        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, str(_MANY_PROMPTS)
     )
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
@@ -1338,20 +1339,20 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     )
     conversations = {
         index: tuple(range(1 + index * 1000, 1 + index * 1000 + 900))
-        for index in range(_PREFIX_RETAINED_SNAPSHOTS_WIDE + 1)
+        for index in range(_MANY_PROMPTS + 1)
     }
     for index, prompt in conversations.items():
         _retain_boundary(runner, 100 + index, prompt, 768)
 
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["retained_snapshot_limit"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE
-    assert cache["retained_snapshot_entries"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE
+    assert cache["retained_snapshot_limit"] == _MANY_PROMPTS
+    assert cache["retained_snapshot_entries"] == _MANY_PROMPTS
     assert cache["retained_snapshot_evictions_by_reason"] == {"trim_retained": 1}
-    assert cache["retained_kv_pages"] == 3 * _PREFIX_RETAINED_SNAPSHOTS_WIDE
+    assert cache["retained_kv_pages"] == 3 * _MANY_PROMPTS
 
     # The oldest conversation was dropped; the rest still resolve.
     assert _longest(runner, conversations[0]) == 0
-    for index in range(1, _PREFIX_RETAINED_SNAPSHOTS_WIDE + 1):
+    for index in range(1, _MANY_PROMPTS + 1):
         assert (
             _longest(runner, conversations[index]) == 768
         ), f"conversation {index} lost its retained boundary under pressure"
@@ -1384,7 +1385,7 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     # A survivor still reuses, and only the suffix is prefilled.  The fake
     # session asserts the reused block ids equal the snapshot's, so a corrupted
     # boundary cannot pass this.
-    survivor = _PREFIX_RETAINED_SNAPSHOTS_WIDE
+    survivor = _MANY_PROMPTS
     resumed = _request(conversations[survivor], max_tokens=2)
     runner.register_batch((201,), resumed, prompt_rows=(conversations[survivor],))
     runner.reserve_admission(SimpleNamespace(request_id=201))
@@ -1415,7 +1416,7 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     assert [runner.evict_prefix_cache_for_pressure(9) for _ in range(3)] == [1, 1, 1]
     assert runner.kv_pool.stats.free_pages == free + 9
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["retained_snapshot_entries"] == _PREFIX_RETAINED_SNAPSHOTS_WIDE - 3
+    assert cache["retained_snapshot_entries"] == _MANY_PROMPTS - 3
     assert cache["retained_snapshot_evictions_by_reason"] == {
         "trim_retained": 1,
         "pool_pressure": 3,

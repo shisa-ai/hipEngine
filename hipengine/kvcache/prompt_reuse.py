@@ -30,7 +30,6 @@ from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePa
 STORED_PROMPT_BYTES = 32 << 30
 STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.
 SPARSE_STOP_TOKENS = 512  # Two stored states closer than this save a later prompt little.
-LONG_PROMPT_TOKENS = 8192  # From here on, a state at each quarter lets a change deep in the history resume near it.
 
 
 class PromptSession(Protocol):
@@ -52,6 +51,8 @@ class PromptSession(Protocol):
 
     kv_pages: tuple[Any, int]  # The pool and the slot in it.
 
+    def kv_state(self) -> StatePart: ...  # Only for a cache that is neither.
+
     stops: Stops  # Only if a prefill does not simply end after each step.
 
     def other_state(self) -> Sequence[StatePart]: ...
@@ -69,6 +70,7 @@ class SparseStops:
         self.stops, self.prompt_tokens, self.stored = stops, prompt_tokens, start
         self.shared = shared if start < shared < prompt_tokens else 0
         self.parted = matched if start + SPARSE_STOP_TOKENS <= matched < prompt_tokens else 0
+        self.planned: list[int] | None = None  # If that was settled before the prefill.
 
     def _parts(self, end: int) -> bool:
         return self.parted - self.stops.call < end <= self.parted
@@ -85,16 +87,35 @@ class SparseStops:
         return most
 
     def wants(self, end: int) -> bool:
+        if self.planned is not None:
+            return end in self.planned
         if end == self.shared:
             return True
         if end <= self.stored or end < self.stops.least:
             return False
         if end == self.prompt_tokens or not self.stored:
             return True
-        quarters = 4 if self.prompt_tokens >= LONG_PROMPT_TOKENS else 1
+        quarters = 4 if self.prompt_tokens >= self.stops.long else 1
         return end - self.stored >= SPARSE_STOP_TOKENS and (
             self._parts(end) or end >= self.prompt_tokens - self.stops.call
             or end * quarters // self.prompt_tokens > self.stored * quarters // self.prompt_tokens)
+
+    def plan(self, ends: Sequence[int], size: Callable[[int, int], int], budget: int) -> list[int]:
+        """Settle which of ``ends`` it wants. If not all of them fit, the last one that does is worth most."""
+
+        start, found = self.stored, []
+        ends = [end for end in ends if size(start, end) <= budget]
+        near = max((end for end in ends if end < self.prompt_tokens), default=0)
+        for end in ends:
+            if self.stored and 0 < near - end < SPARSE_STOP_TOKENS and not self._parts(end):
+                continue  # The last stop before the end is worth more: the next prompt often differs after it.
+            if end == ends[-1] and end >= self.stops.least or self.wants(end):
+                found.append(end)
+                self.stored = end
+        while len(found) > 1 and size(start, found[-1]) + (len(found) - 1) * size(0, 0) > budget:
+            del found[0]
+        self.stored, self.planned = start, found
+        return found
 
 
 class PromptRun:
@@ -152,6 +173,11 @@ class PromptRun:
             end -= step
         return end - at
 
+    def plan(self, ends: Sequence[int]) -> list[int]:
+        """Where to store the prompt, for a prefill that will stop at ``ends`` and can only copy its state on the way."""
+
+        return [] if self._sparse is None else self._sparse.plan(ends, self._state.size, self._reuse.budget)
+
     def done(self, end: int, answer: Answer | None = None) -> None:
         """The prefill has reached ``end``. ``answer`` is what the model answered to the whole prompt."""
 
@@ -207,6 +233,8 @@ class PromptRun:
             if old is not None:
                 old.__exit__(None, None, None)
                 self._reuse._close_host()
+                if entry is None and self._reuse.most is not None:
+                    self._reuse.fit()
 
     def diagnostics(self) -> dict[str, Any]:
         return prefix_cache_diagnostics(
@@ -310,14 +338,18 @@ class PromptReuse:
         """Drop what is too much. False if a new ``entry`` is too much on its own, and then it is gone too."""
 
         with self._lock:
-            while self.most is not None and len(self._store) > self.most or not self._settled():
+            while True:
+                many, settled = self.most is not None and len(self.states()) > self.most, self._settled()
+                if settled and not many:
+                    return True
                 if self._store.evict(entry):
                     continue
+                if settled and entry is not None and entry.parent is not None and entry.parent.leases:
+                    return True  # It takes the place of what it continues, as soon as that is returned.
                 if entry is not None:
                     self._store.remove(entry)
                     self._settled()
                 return False
-            return True
 
     def trim(self, nbytes: int) -> None:
         with self._lock:
@@ -531,7 +563,7 @@ class PromptReuse:
                     entry.ids = (ids, None if tags is None else np.asarray(tags, np.uint64), state.scope)
                     entry.whole = entry.turn = False
                     run.saves += 1
-            elif not state.fits(entry.state) and not self._complete(state, entry, end):
+            elif state.missing(entry.state, end) and not self._complete(state, entry, end):
                 return None
             if entry is None or not self.fit(entry):
                 return None
@@ -545,7 +577,7 @@ class PromptReuse:
 
         for link in entry.chain():
             start = link.parent.tokens if link.parent is not None else 0
-            parts = state.missing(link.state, link=link is not entry)
+            parts = state.missing(link.state, link.tokens, link=link is not entry)
             if not all(part.reaches(start, link.tokens, cursor) for part in parts):
                 return False
             if parts and not self._store.extend(link, sum(part.size(start, link.tokens) for part in parts),
@@ -595,7 +627,7 @@ class PromptReuse:
         """What can be matched now, for reports."""
 
         with self._lock:
-            return [entry.state for entry in self._store]
+            return [entry.state for entry in self._store if not entry.bare]
 
     def give_way(self, helps: Callable[[StoredState], int] | None = None) -> bool:
         """Drop the stored state that is worth least, of those that help most. False if none helps."""

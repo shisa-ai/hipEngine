@@ -14,7 +14,7 @@ and an architecture adds parts only for state of its own:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -53,6 +53,19 @@ class Block:
             arena.free(extent)
         elif self.nbytes:
             self.runtime.free(self.ptr)
+
+
+class HostCopy:
+    """Arrays on the host that a stored state has from the start. They count like a block, and stay where they are."""
+
+    __slots__ = ("nbytes",)
+    extent = None
+
+    def __init__(self, nbytes: int):
+        self.nbytes = nbytes
+
+    def free(self) -> None:
+        """The arrays go with the last reference to them."""
 
 
 class Answer(NamedTuple):
@@ -99,6 +112,8 @@ class StoredState:
         """Keep ``parts`` too. If one cannot be kept, False, and what the others took is theirs until the ``release``."""
 
         for part in parts:
+            if not part.exists(end):
+                continue
             self._saving = part.kind
             kept = part.save(self, start, end, cursor)
             if kept is None:
@@ -109,9 +124,9 @@ class StoredState:
         return True
 
     def nbytes(self) -> tuple[int, int]:
-        """Memory of its blocks, on the device and on the host."""
+        """Memory of its blocks: of those where they were saved, and of those that moved to the host."""
 
-        blocks = [thing for _, _, thing in self._owned if isinstance(thing, Block)]
+        blocks = [thing for _, _, thing in self._owned if isinstance(thing, (Block, HostCopy))]
         hosted = sum(block.nbytes for block in blocks if block.extent is not None)
         return sum(block.nbytes for block in blocks) - hosted, hosted
 
@@ -167,6 +182,11 @@ class StatePart:
         """Whether ``stored`` has what this session needs."""
 
         return self.kind in stored.kept
+
+    def exists(self, end: int) -> bool:
+        """Whether there is such a state at ``end`` at all. Some only have one where the whole prompt has been read."""
+
+        return True
 
     def rewinds(self, held: int) -> bool:
         """Whether the session, which holds ``held`` tokens, can go on from an earlier one."""
@@ -360,18 +380,23 @@ class HostValue(StatePart):
         self.put(kept[-1])
 
 
-class Stops(Protocol):
+class Stops:
     """Where the prefill of a session can end, if that is not the end of each step. Then its state is stored at a few
     of these positions only, each with the rows since the one before."""
 
-    least: int  # A shorter beginning saves less than its restore costs.
+    least = 1  # A shorter beginning saves less than its restore costs.
+    long = 8192  # From this length on, a state at each quarter lets a change deep in the history resume near it.
     call: int  # Most tokens of one call.
 
     def resumes(self, at: int, prompt_tokens: int, whole: bool) -> bool:
         """Whether a prompt can go on from ``at`` and do as well as a cold one. ``whole``: a prompt ended there."""
 
+        return True
+
     def split(self, start: int, limit: int, end: int) -> int:
         """Where a call from ``start`` to ``end`` can stop early, at ``limit`` or before. ``start`` if nowhere."""
+
+        return start
 
 
 class SessionState:
@@ -393,6 +418,8 @@ class SessionState:
     def _kv(self) -> StatePart | None:
         """The K/V cache in the form it has. None if it cannot be stored."""
 
+        if hasattr(self.session, "kv_state"):
+            return self.session.kv_state()
         if hasattr(self.session, "kv_pages"):
             return SharedPages(*self.session.kv_pages)
         layout = self.session.kv_rows() if hasattr(self.session, "kv_rows") else ()
@@ -446,11 +473,13 @@ class SessionState:
         discard(stored, self.size(start, end))
         return None
 
-    def missing(self, stored: StoredState, *, link: bool) -> list[StatePart]:
-        """What ``stored`` lacks of this session. A ``link`` only needs what the stored state after it continues."""
+    def missing(self, stored: StoredState, end: int, *, link: bool = False) -> list[StatePart]:
+        """What ``stored`` lacks of this session at ``end``. A ``link`` only needs what the stored state after it continues."""
 
-        return [part for part in self.parts if not (part.kind in stored.kept or link and not part.follows)]
+        return [part for part in self.parts if part.exists(end)
+                and not (part.kind in stored.kept or link and not part.follows)]
 
     def restore(self, chain: Sequence[StoredState], done: int, end: int) -> None:
         for part in self.parts:
-            part.restore([stored.kept[part.kind] for stored in (chain if part.follows else chain[-1:])], done, end)
+            if part.exists(end):
+                part.restore([stored.kept[part.kind] for stored in (chain if part.follows else chain[-1:])], done, end)

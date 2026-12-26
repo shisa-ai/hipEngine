@@ -17,8 +17,8 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages) and [Qwen 4](#qwen-4-on-copied-rows) use it | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). Open: compact snapshots | The existing strategies work without their own coordination |
+| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows) and [DMS](#dms-on-the-host) use it | Generators no longer implement common policy |
+| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
 | **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
@@ -102,7 +102,7 @@ Read from the code on 26 December 2026.
 | Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens | A quarter of the free memory, from 1 to 32 GiB |
 | Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
 | Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | Where two prompts parted, and 32 tokens before the end | Four copies, one session |
-| Qwen GGUF, DMS from a metadata path | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
+| Qwen GGUF, DMS from a metadata path | Dense rows, recurrent state and compact rows, all on the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | 4 GiB on the host |
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
 | Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
@@ -134,8 +134,8 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 | What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2 | P3 |
 | How much to keep? | A quarter of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
 | What happens when memory runs out? | Qwen's pool asks for pages. The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short | P3 |
-| The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 does. DMS has its own. The others compute the last tokens again | P3 |
-| Store on the host | The store moves what a family allows. DMS and the MTP checkpoints each have their own way | P4 |
+| The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 and DMS do. The others compute the last tokens again | P3 |
+| Store on the host | The store moves what a family allows, and DMS has all of its state there from the start. The MTP checkpoints have their own way | P4 |
 | A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all, so the server shows `cached_tokens` for all | Done |
 
@@ -343,6 +343,35 @@ Measured on `zbook` (gfx1151) with Qwen4-35B-A3B Q4_K_XL through the server, the
 
 All 12 follow-ups differ from the text without the cache, before as now. That is [rounding](#a-cached-prompt-can-round-differently): the rest of a follow-up is short, and its step is narrower than the one that a cold prompt takes there.
 
+### DMS on the host
+
+DMS throws K/V rows away once a prompt has been read, and which ones depends on the whole prompt. A longer prompt therefore needs what was there before: the dense rows, the predictor's scores and the recurrent state. `generation/qwen35_gguf_dms_prompts.py` describes these as parts, with the compact rows as one more that only a whole prompt has. Eight attributes of the session that carried this through the prefill are now one object, `_dms_prompt`. `DMSPrefixCache` and its two modules are gone.
+
+What the shared code got for it:
+
+- **A plan.** A DMS prompt is read in one call, so its state has to be copied on the way. The coordinator says before the prefill which stops it will store. If not all of them fit, it takes the last one that does.
+- **A part can be missing by design.** `exists` says whether there is such a state at a position. A prompt that ends where a longer one only stopped adds its compact rows there.
+- **State that is on the host from the start** counts within the family's own budget.
+- **From which length more stops pay off.** `long` is 1,024 tokens for DMS and 8,192 elsewhere. A plan also prefers the last stop before the end to one just before it.
+
+| Before | Now |
+| --- | --- |
+| At most 16 prompts, each with all its rows | No limit on the number within 4 GiB. Rows of a common beginning exist once |
+| The least recently used went first | Earlier turns go first, as for every other family |
+| A drafter's checkpoint belonged to the request that made it | It belongs to the tokens, so a later request can use it |
+| The report gave `cache_off` or `dms_prefix_miss` | Also `restore_failed`: the prompt then starts cold instead of failing |
+
+Measured with 47 requests on Qwen3.8-27B with the W8192 sidecar through the server (`zbook`, gfx1151): greedy and sampled, with and without drafts, up to 6,177 tokens.
+
+| | Old | New |
+| --- | --- | --- |
+| Same texts | | 46 of 47. The other prompt went on from another stop |
+| A prompt of 4,650 tokens that parts late from a stored one | Resumes at 3,328, 7.7 s | Resumes at 4,096, 4.4 s |
+| One of 1,488 tokens | Resumes at 1,024, 3.9 s | Resumes at 768, 4.3 s |
+| Follow-ups and repeats | | The same reuse and, within the drift of the host, the same times |
+
+The drafter's checkpoints share the 4 GiB with the prompts they belong to, and leave with them. A first version gave the drafter what the prompts left over, which is nothing once the budget is full. A repeated prompt of 6,177 tokens then took 1.9 s and not 0.9.
+
 ### The two old indexes
 
 `BackendRadixCache` and `RadixCache` are gone, with 1,150 lines. Before that, tests had to show that their guarantees hold in the coordinator, for sessions that all store the same prompt in one place:
@@ -353,7 +382,7 @@ All 12 follow-ups differ from the text without the cache, before as now. That is
 | A K/V layout | Row sizes, tokens per row and the prefill step are in the scope | Rows of another type, and steps of another length |
 | A model's state | Each kind of state has a name and its sizes in the scope. Each loaded model has a `PromptReuse` of its own | Recurrences with another name or size |
 | The content of an image | A tag for each token is part of the name | The same tokens with another image, and without one |
-| The owner of the storage | As for the generation. The parts of Qwen also name their runner | The same twenty pools |
+| The owner of the storage | As for the generation. The parts of Qwen and DMS also name their runner | The same twenty pools |
 
 Each test fails when its part of the name is left out. The dense backend still refuses pages of another generation, codec or prompt on its own.
 
