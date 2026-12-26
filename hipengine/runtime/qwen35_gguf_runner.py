@@ -15189,6 +15189,12 @@ class Qwen35GGUFResidentSession:
         self._prefill_hidden_b = None
         self._bulk_prefill_scratch = None
 
+    def hold_prompt_rows(self, rows: int) -> None:
+        """Room for the hidden rows of a prompt that is read in one piece. A drafter's sink takes its size from it."""
+
+        self._ensure_bulk_prefill_workspace()
+        self._ensure_bulk_prefill_hidden_capacity(rows, runtime=self.runtime or get_hip_runtime(), consumer="DMS prompt")
+
     def _ensure_bulk_prefill_workspace(self) -> None:
         """Re-acquire the bulk prefill workspace if it was released."""
 

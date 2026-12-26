@@ -129,7 +129,7 @@ def test_dms_explicit_mtp_cannot_silently_prefill_without_provider():
 
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
     runner._prompts = no_prompts()
-    runner._acquire_lease = lambda: SimpleNamespace(session=SimpleNamespace())
+    runner._acquire_lease = lambda: SimpleNamespace(session=SimpleNamespace(hold_prompt_rows=lambda rows: None))
     runner._begin_mtp2_prompt_streaming = lambda rows: (None,)
     runner._mtp2_adapter, runner._mtp2_adapter_resolved = SimpleNamespace(), True
     row = SimpleNamespace(lease=None, request=SimpleNamespace(max_tokens=10, deadline_at=None),

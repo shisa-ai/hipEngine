@@ -11175,6 +11175,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         # prime the drafter, which begins at 0, and the target is not read again.
         prime = bool(run.start) and drafts and row.request_id not in self._resolved_mtp2_adapter().restorable_prefix_rows((row,))
         row.prefix_reused_tokens = 0 if prime else run.start
+        if drafts and run.answer is None:
+            session.hold_prompt_rows(len(row.prompt_ids))
         sinks = self._begin_mtp2_prompt_streaming((row,))
         row.prefix_reused_tokens, sink = run.start, sinks[0]
         if drafts and sink is None:

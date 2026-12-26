@@ -67,13 +67,17 @@ class _Session:
         self.caches = [(memory.malloc(POSITIONS * HEADS * DIM * 2), memory.malloc(POSITIONS * HEADS * DIM * 2))
                        for _ in range(LAYERS)]
         self._logits_buf = memory.malloc(32)
-        self.read, self.fail, self.skips = [], None, ()
+        self.read, self.fail, self.skips, self.room = [], None, (), CHUNK
+
+    def hold_prompt_rows(self, rows):
+        self.room = max(self.room, rows)
 
     def _check_prefill_control(self):
         self.prefill_control()
 
     def prefill(self, tokens, *, return_logits, target_hidden_chunk_sink=None, **_):
         memory, prompt, n, sink = self.memory, self._dms_prompt, len(tokens), target_hidden_chunk_sink
+        assert sink is None or sink.room >= n, "the storage grew after the sink had taken its size"
         shape = (LAYERS, n, HEADS)
         collector = SimpleNamespace(token_count=n, num_kv_heads=HEADS, _next=np.zeros(LAYERS, int),
                                     _decisions=memory.malloc(LAYERS * n * HEADS), _logits=memory.malloc(4 * LAYERS * n * HEADS))
@@ -188,7 +192,8 @@ def _runner(monkeypatch, *, limit=1 << 24, drafter=None, mode="radix"):
         def consume(*, chunk_start, hidden_ptr, rows, **_):
             taken.append((chunk_start, memory.view(DeviceBuffer(hidden_ptr, rows * 2 * HIDDEN)).tobytes()))
 
-        sink = SimpleNamespace(consume=consume, taken=taken, capture_boundaries=(), row=row, started=row.prefix_reused_tokens)
+        sink = SimpleNamespace(consume=consume, taken=taken, capture_boundaries=(), row=row, started=row.prefix_reused_tokens,
+                               room=row.lease.session.room)
         drafter.sinks.append(sink)
         return (sink,)
 
