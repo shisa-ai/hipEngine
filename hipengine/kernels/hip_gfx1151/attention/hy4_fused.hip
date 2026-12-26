@@ -11,6 +11,7 @@
 namespace {
 using h16 = _Float16 __attribute__((ext_vector_type(16)));
 using f8 = float __attribute__((ext_vector_type(8)));
+using h8 = _Float16 __attribute__((ext_vector_type(8)));
 
 constexpr int kDim = 576, kRank = 512, kSteps = kDim / 16, kQueries = 64, kBlock = 128, kWaves = 8;
 
@@ -72,14 +73,22 @@ __global__ void pack_queries(const float* __restrict__ query, h16* __restrict__ 
   out[((int64_t)h * kSteps + threadIdx.x) * pitch + t] = v;
 }
 
-// Reduces 32 values over the 16 lanes that differ in `col`. Lane `col` ends up with the results 2 * col and 2 * col + 1.
-template <int D = 8, typename Op>
-__device__ __forceinline__ void spread(float (&v)[32], int col, Op op) {
+// Orders local memory only; __syncthreads would also drop the first-level cache.
+__device__ __forceinline__ void sync() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Reduces N values over the 16 lanes that differ in `col`. Lane `col` ends up with N / 16 results, from N / 16 * col on.
+template <int D = 8, int N, typename Op>
+__device__ __forceinline__ void spread(float (&v)[N], int col, Op op) {
+  constexpr int kHalf = N / 16 * D;
   const bool high = col & D;
 #pragma unroll
-  for (int x = 0; x < 2 * D; ++x) {
-    const float send = high ? v[x] : v[x + 2 * D];
-    v[x] = op(high ? v[x + 2 * D] : v[x], __shfl_xor(send, D, 32));
+  for (int x = 0; x < kHalf; ++x) {
+    const float send = high ? v[x] : v[x + kHalf];
+    v[x] = op(high ? v[x + kHalf] : v[x], __shfl_xor(send, D, 32));
   }
   if constexpr (D > 1) spread<D / 2>(v, col, op);
 }
@@ -102,15 +111,8 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void f
   const int low = (window > 0 ? max(base, first - window + 1) : base) - base, high = last - base;
   // Every thread keeps the state of the query it owns, tid % 64.
   const int mine = tid & (kQueries - 1), ahead = (tid >> 6) & 3, part = tid >> 8;
-  // Only local memory needs an order here; __syncthreads would also drop the first-level cache.
-  const auto sync = [] {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-  };
   // All waves score against the same queries, so these go through local memory, where the probabilities of the round
   // before are no longer needed. Each thread moves half a vector, `kAhead` steps ahead of its use.
-  using h8 = _Float16 __attribute__((ext_vector_type(8)));
   auto shared = reinterpret_cast<h8 (*)[kAhead][kQueries][2]>(&probs[0][0]);
   const h16* q = query + ((int64_t)head * kSteps + ahead) * pitch + q0 + mine;
   const auto fetch = [&](int step) { return reinterpret_cast<const h8*>(q + (int64_t)step * pitch)[part]; };
@@ -265,19 +267,22 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
                                                       const h4* __restrict__ cols, const int* __restrict__ active,
                                                       const float* __restrict__ sinks, _Float16* __restrict__ out,
                                                       int pitch, int pos0, int stride, float scale) {
-  __shared__ h16 lq[kSteps][kHeads];
   __shared__ _Float16 probs[kHeads][2 * kBlock + 8];
-  __shared__ float peaks[kWaves][kHeads], sums[kWaves][kHeads], shrink[kHeads];
+  __shared__ float peaks[kWaves][2][kHeads / 2], sums[kWaves][2][kHeads / 2], shrink[2][kHeads / 2], level[2][kHeads / 2];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
   const int t = blockIdx.x, pos = pos0 + t, valid = kSelected - 3 + (pos & 3);
   const int* groups = active + (int64_t)t * stride;
   const auto group_of = [&](int g) { return g < kSelected / kGroup - 1 ? groups[g] : pos / kGroup; };
-  for (int step = wave; step < kSteps; step += kWaves)
-    lq[step][lane] = query[((int64_t)lane * kSteps + step) * pitch + t];
-  __syncthreads();
+  // The queries stream through the memory of the probabilities, as in `fused`. All of them at once would take 36 KiB,
+  // and only two workgroups would fit on a processor.
+  auto shared = reinterpret_cast<h8 (*)[kAhead][kHeads][2]>(&probs[0][0]);
+  const int ahead = (tid >> 5) & 3, part = tid >> 7;
+  const h16* q = query + ((int64_t)lane * kSteps + ahead) * pitch + t;
+  const auto fetch = [&](int step) { return reinterpret_cast<const h8*>(q + (int64_t)step * pitch)[part]; };
   float top = sinks[lane], total = 1.f;
   f8 acc[2][4] = {};
   for (int start = 0; start < kSelected / 16; start += 2 * kWaves) {
+    shared[0][ahead][lane][part] = fetch(0);
     const int key = (start + wave) * 16 + col;
     const h16* k[2];
     h16 b[2];
@@ -288,70 +293,70 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
       b[n] = k[n][0];
     }
     f8 s[2][2] = {};
-    for (int step = 1; step <= kSteps; ++step) {
-      h16 next[2];
+    sync();
+    for (int step = 0; step < kSteps; step += kAhead) {
+      const int slot = step / kAhead & 1;
+      h8 coming;
+      if (step + kAhead < kSteps) coming = fetch(step + kAhead);
 #pragma unroll
-      for (int n = 0; n < 2; ++n) next[n] = step < kSteps ? k[n][step] : b[n];
+      for (int u = 0; u < kAhead; ++u) {
+        h16 next[2] = {b[0], b[1]};
+        if (step + u + 1 < kSteps)
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const h16 a = lq[step - 1][i * 16 + col];
+          for (int n = 0; n < 2; ++n) next[n] = k[n][(step + u + 1) * 1];
 #pragma unroll
-        for (int n = 0; n < 2; ++n) s[n][i] = dot(a, b[n], s[n][i]);
+        for (int i = 0; i < 2; ++i) {
+          const h16 a = *reinterpret_cast<const h16*>(&shared[slot][u][i * 16 + col]);
+#pragma unroll
+          for (int n = 0; n < 2; ++n) s[n][i] = dot(a, b[n], s[n][i]);
+        }
+        b[0] = next[0];
+        b[1] = next[1];
       }
-      b[0] = next[0];
-      b[1] = next[1];
+      if (step + kAhead < kSteps) shared[slot ^ 1][ahead][lane][part] = coming;
+      sync();
     }
+    float peak[16];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         s[0][i][j] = key < valid ? s[0][i][j] * scale : -INFINITY;
         s[1][i][j] = key + kBlock < valid ? s[1][i][j] * scale : -INFINITY;
-        float peak = fmaxf(s[0][i][j], s[1][i][j]);
-#pragma unroll
-        for (int d = 8; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
-        if (!col) peaks[wave][i * 16 + 2 * j + half] = peak;
+        peak[i * 8 + j] = fmaxf(s[0][i][j], s[1][i][j]);
       }
-    __syncthreads();
+    spread(peak, col, [](float a, float b) { return fmaxf(a, b); });
+    peaks[wave][half][col] = peak[0];
+    sync();
     float next = top;
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w) next = fmaxf(next, peaks[w][lane]);
+    for (int w = 0; w < kWaves; ++w) next = fmaxf(next, peaks[w][lane & 1][lane >> 1]);
     const float factor = next == top ? 1.f : expf(top - next);
     total *= factor;
     top = next;
     if (!wave) {
-      shrink[lane] = factor;
-      sums[0][lane] = next;
+      shrink[lane & 1][lane >> 1] = factor;
+      level[lane & 1][lane >> 1] = next;
     }
-    __syncthreads();
-    float fall[2][8];
+    sync();
+    float sum[16];
+    _Float16* line = &probs[half][wave * 16 + col];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int head = i * 16 + 2 * j + half;
-        fall[i][j] = shrink[head];
-        float sum = 0.f;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-          const float p = expf(s[n][i][j] - sums[0][head]);
-          probs[head][n * kBlock + wave * 16 + col] = (_Float16)p;
-          sum += p;
-        }
-        s[0][i][j] = sum;
-      }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
+      const f8 mark = *reinterpret_cast<const f8*>(&level[half][i * 8]), fall = *reinterpret_cast<const f8*>(&shrink[half][i * 8]);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float sum = s[0][i][j];
-#pragma unroll
-        for (int d = 8; d; d >>= 1) sum += __shfl_xor(sum, d, 16);
-        if (!col) sums[wave][i * 16 + 2 * j + half] = sum;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) acc[i][c][j] *= fall[i][j];
+        const float p0 = expf(s[0][i][j] - mark[j]), p1 = expf(s[1][i][j] - mark[j]);
+        line[(i * 16 + 2 * j) * (2 * kBlock + 8)] = (_Float16)p0;
+        line[(i * 16 + 2 * j) * (2 * kBlock + 8) + kBlock] = (_Float16)p1;
+        sum[i * 8 + j] = p0 + p1;
       }
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[i][c] *= fall;
+    }
+    spread(sum, col, [](float a, float b) { return a + b; });
+    sums[wave][half][col] = sum[0];
+    sync();
 #pragma unroll
     for (int w = 0; w < 2 * kWaves; ++w) {
       h16 p[2];
@@ -371,13 +376,13 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
         for (int i = 0; i < 2; ++i) acc[i][c] = dot(p[i], b, acc[i][c]);
       }
     }
-    __syncthreads();
+    sync();
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w) total += sums[w][lane];
-    __syncthreads();
+    for (int w = 0; w < kWaves; ++w) total += sums[w][lane & 1][lane >> 1];
+    sync();
   }
-  if (!wave) shrink[lane] = 1.f / total;
-  __syncthreads();
+  if (!wave) shrink[lane & 1][lane >> 1] = 1.f / total;
+  sync();
 #pragma unroll
   for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -385,7 +390,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
       const int head = i * 16 + 2 * j + half;
 #pragma unroll
       for (int c = 0; c < 4; ++c)
-        out[((int64_t)(head * (kRank / 16) + wave * 4 + c) * pitch + t) * 16 + col] = (_Float16)(acc[i][c][j] * shrink[head]);
+        out[((int64_t)(head * (kRank / 16) + wave * 4 + c) * pitch + t) * 16 + col] = (_Float16)(acc[i][c][j] * shrink[half][i * 8 + j]);
     }
 }
 
