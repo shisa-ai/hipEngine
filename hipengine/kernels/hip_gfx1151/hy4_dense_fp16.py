@@ -40,15 +40,16 @@ def dense_stage(x, out, scale, rows, k, *, heads=1, runtime=None):
 
 
 def dense_packed(x, scale, panels, out, rows, n, k, *, heads=1, steps=None, out_steps=None, gate=0, packed=True,
-                 weights=PANELS, runtime=None):
+                 weights=PANELS, pitch=None, runtime=None):
     """``dense_fp16`` for packed input, whose heads are ``steps`` blocks of 16 apart (``out_steps`` in packed output).
 
     The output is packed FP16, times ``sigmoid(gate)`` if there is one, or FP32 rows.
+    Rows of the input are ``pitch`` apart, by default ``row_pitch(rows)`` as in the output.
     ``weights`` says what ``panels`` holds. The other two layouts, ``[heads * n, k]`` in FP32 or as
     Q8_0 blocks, are for FP32 output only.
     """
-    status = _kernel("_gemm", 5, 9)(x, scale, gate, panels, out, rows, row_pitch(rows), heads, n, k,
-                                    steps or k // 16, out_steps or n // 16, int(packed), weights, 0)
+    status = _kernel("_gemm", 5, 10)(x, scale, gate, panels, out, rows, pitch or row_pitch(rows), row_pitch(rows),
+                                     heads, n, k, steps or k // 16, out_steps or n // 16, int(packed), weights, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)
 

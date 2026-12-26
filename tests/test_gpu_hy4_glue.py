@@ -677,6 +677,47 @@ def test_fused_hc_gate_matches_residual_then_mix(tokens, alias, mode):
         _release(runtime, post_ptr)
 
 
+@pytest.mark.parametrize("tokens", [1, 9, 70])
+def test_hc_gate_adds_two_residuals_and_packs_its_result(tokens):
+    """The same bits as adding them first and staging the FP32 result afterwards."""
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_scratch_bytes, dense_stage, row_pitch
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_add, hy4_hc_gate
+
+    runtime, rng, hidden, hc, pitch = get_hip_runtime(), _rng(), 3072, 4, row_pitch(tokens) + 64
+    draw = lambda *shape: rng.standard_normal(shape, dtype=np.float32)
+    streams, out, more, post = draw(tokens, hc, hidden), draw(tokens, hidden), draw(tokens, hidden), draw(tokens, hc)
+    weights = [_upload(a, runtime)[0] for a in (draw(2 * hc, hc * hidden) * .05, draw(2), draw(2 * hc), draw(hidden) * 900)]
+    norm, first, second, before = (_upload(a, runtime)[0] for a in (draw(hidden), out, more, post))
+    results, pointers = [], [*weights, norm, first, second, before]
+    size = dense_scratch_bytes(row_pitch(tokens), 1, hidden)
+    for fused in (False, True):
+        x, y, after = (_upload(a, runtime)[0] for a in (streams, np.full_like(out, np.nan), np.full_like(post, np.nan)))
+        packed, scale = (_upload(np.full(n, np.nan, t), runtime)[0] for n, t in ((pitch * hidden, np.float16), (tokens, np.float32)))
+        args = (weights[0], weights[1], weights[2], weights[3])
+        if fused:
+            hy4_hc_gate(x, first, before, norm, *args, 0, after, tokens, hidden, hc, 0, 1e-5, 1e-6, 2., more=second,
+                        packed=packed, packed_scale=scale, pitch=pitch, runtime=runtime)
+            apart = pitch
+        else:
+            total = _upload(np.empty_like(out), runtime)[0]
+            pointers.append(total)
+            hy4_add(first, second, total, tokens * hidden, runtime=runtime)
+            hy4_hc_gate(x, total, before, norm, *args, y, after, tokens, hidden, hc, 0, 1e-5, 1e-6, 2., runtime=runtime)
+            assert size <= pitch * hidden * 2
+            dense_stage(y, packed, scale, tokens, hidden, runtime=runtime)
+            apart = row_pitch(tokens)
+        blocks = _download(packed, (pitch * hidden,), np.uint16, runtime)[:apart * hidden].reshape(-1, apart, 16)
+        results.append((blocks[:, :tokens], *(_download(p, a.shape, np.float32, runtime) for p, a in (
+            (x, streams), (after, post))), _download(scale, (tokens,), np.float32, runtime)))
+        if fused:
+            assert np.isnan(_download(y, out.shape, np.float32, runtime)).all()
+        pointers += x, y, after, packed, scale
+    for plain, fused in zip(*results, strict=True):
+        np.testing.assert_array_equal(fused, plain)
+    _release(runtime, *pointers)
+
+
 def test_fused_hc_gate_first_block_has_no_residual():
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
     from hipengine.core.hip import get_hip_runtime

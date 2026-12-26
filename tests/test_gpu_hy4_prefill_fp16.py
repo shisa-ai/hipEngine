@@ -123,11 +123,11 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
     from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import FLOATS, PANELS, _kernel
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
 
-    rng, rows, heads, n, k, pitch = np.random.default_rng(7), 700, 4, 256, 512, 704
+    rng, rows, heads, n, k, inputs_apart, pitch = np.random.default_rng(7), 700, 4, 256, 512, 704, 768
     blocks = np.zeros((heads * n, k // 32), np.dtype([("d", "<f2"), ("q", "i1", 32)]))
     blocks["d"] = rng.uniform(1e-3, 3e-3, blocks.shape)
     blocks["q"] = rng.integers(-128, 128, (*blocks.shape, 32))
-    x = rng.standard_normal((heads, k // 16, pitch, 16), np.float32).astype(np.float16)
+    x = rng.standard_normal((heads, k // 16, inputs_apart, 16), np.float32).astype(np.float16)
     gate = rng.standard_normal((heads, n // 16, pitch, 16), np.float32).astype(np.float16)
     with closing(Device()) as d:
         panels, inputs, gates = d.put(blocks), d.put(x), d.put(gate)
@@ -141,9 +141,9 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
             size = pitch * heads * n * (2 if packed else 4)
             out = d.alloc(size)
             d.runtime.memset(out, 0xFF, size)
-            d.runtime.check(_kernel("_gemm", 5, 9)(
-                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, count, pitch, heads, n, k,
-                k // 16, n // 16, int(packed), weights, 0))
+            d.runtime.check(_kernel("_gemm", 5, 10)(
+                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, count, inputs_apart, pitch, heads, n,
+                k, k // 16, n // 16, int(packed), weights, 0))
             if packed:
                 return d.get(out, (size // 4,)).view(np.uint16).reshape(heads, n // 16, pitch, 16)[:, :, :count]
             return d.get(out, (pitch, heads, n)).view(np.uint32)[:count].transpose(1, 2, 0)[..., None]

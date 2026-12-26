@@ -235,16 +235,24 @@ def hy4_gate_mul(x, gate, out, count, *, stream=0, library=None, runtime=None):
 
 
 def hy4_hc_gate(x, out, post_prev, norm_prev, fn, scale, base, stream_norm, y, post, tokens, hidden, hc, mode, eps,
-                hc_eps, magnitude, *, stream=0, library=None, runtime=None):
+                hc_eps, magnitude, *, more=0, packed=0, packed_scale=0, pitch=0, stream=0, library=None, runtime=None):
     """Fused residual update and hyper-connection gate, one block per token.
 
     With `out` nonzero, x[t, h] += rms(out[t], eps, norm_prev) * post_prev[t, h] first.
     Mode 0 publishes the block's pre weights through `y` and its post weights through
     `post`; mode 1 is the output gate and leaves `post` alone.
+
+    Where `hc_gate_packs` holds, `out` may have a second part `more` to add first, and the result may go to `packed`
+    and `packed_scale` as `dense_stage` would make it, with rows `pitch` apart; `y` may then be zero.
     """
-    _launch(_fn(library, 'hipengine_hy4_hc_gate_f32', (_V,) * 10 + (_I,) * 4 + (_F,) * 3),
-            (x, out, post_prev, norm_prev, fn, scale, base, stream_norm, y, post, tokens, hidden, hc, mode, eps,
-             hc_eps, magnitude), runtime)
+    _launch(_fn(library, 'hipengine_hy4_hc_gate_f32', (_V,) * 13 + (_I,) * 5 + (_F,) * 3),
+            (x, out, post_prev, norm_prev, fn, scale, base, stream_norm, y, post, more, packed, packed_scale, tokens,
+             hidden, hc, mode, pitch, eps, hc_eps, magnitude), runtime)
+
+
+def hc_gate_packs(out, hidden, hc):
+    """Whether a mode 0 gate takes a residual in two parts and packs its result."""
+    return bool(out) and (hidden, hc) == (3072, 4)
 
 
 def hy4_f32_gemv(x, w, out, rows, k, n, *, stream=0, library=None, runtime=None):

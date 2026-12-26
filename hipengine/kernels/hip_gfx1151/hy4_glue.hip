@@ -1127,13 +1127,16 @@ __global__ void hy4_hc_gate_kernel(float* __restrict__ x, const float* __restric
   }
 }
 
+using hy4_half4 = _Float16 __attribute__((ext_vector_type(4)));
+
 // Mode 0 with a residual, for four streams of 3072 values. The streams stay in registers from the update to the sum,
 // so that each value is read once; the kernel above reads all streams again for each of the eight mixes.
 __global__ __launch_bounds__(256) void hy4_hc_block_gate(
-    float4* __restrict__ x, const float4* __restrict__ out, const float* post_prev, const float4* __restrict__ norm_prev,
+    float4* __restrict__ x, const float4* __restrict__ out, const float4* __restrict__ more, const float* post_prev,
+    const float4* __restrict__ norm_prev,
     const float4* __restrict__ fn, const float* __restrict__ scale, const float* __restrict__ base,
-    const float4* __restrict__ stream_norm, float4* __restrict__ y, float* post, float eps, float hc_eps,
-    float magnitude) {
+    const float4* __restrict__ stream_norm, float4* __restrict__ y, float* post, hy4_half4* __restrict__ packed,
+    float* __restrict__ packed_scale, int pitch, float eps, float hc_eps, float magnitude) {
   constexpr int kStreams = 4, kVectors = 3072 / 4, kEach = kVectors / 256, kWarps = 8;
   __shared__ float partial[kWarps];
   __shared__ float4 dots[kWarps][2];
@@ -1158,7 +1161,6 @@ __global__ __launch_bounds__(256) void hy4_hc_block_gate(
   const auto square = [](float4 v) { return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; };
   x += token * kStreams * kVectors + tid;
   out += token * kVectors + tid;
-  y += token * kVectors + tid;
   float4 row[kEach], v[kStreams][kEach];
   float previous[kStreams], sum = 0.f;  // post_prev may be post.
 #pragma unroll
@@ -1170,6 +1172,7 @@ __global__ __launch_bounds__(256) void hy4_hc_block_gate(
 #pragma unroll
   for (int c = 0; c < kEach; ++c) {
     row[c] = out[c * 256];
+    if (more) row[c] = add(more[token * kVectors + tid + c * 256], 1.f, row[c]);
     sum += square(row[c]);
   }
   float inv = 1.f / sqrtf(total(sum) / 3072.f + eps);
@@ -1226,7 +1229,32 @@ __global__ __launch_bounds__(256) void hy4_hc_block_gate(
   __syncthreads();  // The dots are read.
   inv = 1.f / sqrtf(total(sum) / 3072.f + eps);
 #pragma unroll
-  for (int c = 0; c < kEach; ++c) y[c * 256] = normed(mixed[c], stream_norm[tid + c * 256], inv);
+  for (int c = 0; c < kEach; ++c) {
+    mixed[c] = normed(mixed[c], stream_norm[tid + c * 256], inv);
+    if (y) y[token * kVectors + tid + c * 256] = mixed[c];
+  }
+  if (!packed) return;
+  // As `stage` in hy4_dense_fp16.hip: [16 values][row], under a power-of-two scale with the largest value below 512.
+  float peak = 0.f;
+#pragma unroll
+  for (int c = 0; c < kEach; ++c)
+    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(mixed[c].x), fabsf(mixed[c].y)), fmaxf(fabsf(mixed[c].z), fabsf(mixed[c].w))));
+#pragma unroll
+  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+  if (!lane) partial[warp] = peak;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w) peak = fmaxf(peak, partial[w]);
+  const int exponent = max(-118, static_cast<int>(__float_as_uint(peak) >> 23) - 127 - 8);
+  const float down = __uint_as_float(static_cast<uint32_t>(127 - exponent) << 23);
+  if (!tid) packed_scale[token] = __uint_as_float(static_cast<uint32_t>(127 + exponent) << 23);
+#pragma unroll
+  for (int c = 0; c < kEach; ++c) {
+    const int at = tid + c * 256;
+    packed[(static_cast<int64_t>(at / 4) * pitch + token) * 4 + (at & 3)] = {
+        (_Float16)(mixed[c].x * down), (_Float16)(mixed[c].y * down), (_Float16)(mixed[c].z * down),
+        (_Float16)(mixed[c].w * down)};
+  }
 }
 
 // out[t, e] = sum_j w[e, j] * x[t, j] for a small FP32 weight and up to 32 rows.
@@ -1442,8 +1470,9 @@ __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const f
 extern "C" int hipengine_hy4_hc_gate_f32(float* x, const float* out, const float* post_prev,
                                          const float* norm_prev, const float* fn, const float* scale,
                                          const float* base, const float* stream_norm, float* y, float* post,
-                                         int tokens, int hidden, int hc, int mode, float eps, float hc_eps,
-                                         float magnitude, hipStream_t stream) {
+                                         const float* more, void* packed, float* packed_scale, int tokens, int hidden,
+                                         int hc, int mode, int pitch, float eps, float hc_eps, float magnitude,
+                                         hipStream_t stream) {
   const int mix_out = mode == 0 ? 2 * hc : (mode == 1 ? hc : 0);
   const int width = hc * hidden;
   if (tokens <= 0 || hidden <= 0 || hc <= 0 || hc > HY4_MIX_MAX_STREAMS || !mix_out
@@ -1452,11 +1481,14 @@ extern "C" int hipengine_hy4_hc_gate_f32(float* x, const float* out, const float
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int span = width / ((HY4_GATE_BLOCK / HY4_WAVE) / mix_out);
-  if (out && mode == 0 && hidden == 3072 && hc == 4) {
+  const bool block = out && mode == 0 && hidden == 3072 && hc == 4;
+  if (block ? (packed && (!packed_scale || pitch < tokens)) || !(y || packed) : more || packed || !y)
+    return static_cast<int>(hipErrorInvalidValue);
+  if (block) {
     HY4_LAUNCH_1D(hy4_hc_block_gate, tokens, 256, reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(out),
-                  post_prev, reinterpret_cast<const float4*>(norm_prev), reinterpret_cast<const float4*>(fn), scale, base,
-                  reinterpret_cast<const float4*>(stream_norm), reinterpret_cast<float4*>(y), post, eps, hc_eps,
-                  magnitude);
+                  reinterpret_cast<const float4*>(more), post_prev, reinterpret_cast<const float4*>(norm_prev), reinterpret_cast<const float4*>(fn), scale, base,
+                  reinterpret_cast<const float4*>(stream_norm), reinterpret_cast<float4*>(y), post,
+                  static_cast<hy4_half4*>(packed), packed_scale, pitch, eps, hc_eps, magnitude);
   }
   if (span % 128 == 0) {
     HY4_LAUNCH_1D(hy4_hc_gate_kernel<true>, tokens, HY4_GATE_BLOCK, x, out, post_prev, norm_prev, fn, scale,
