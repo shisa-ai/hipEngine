@@ -74,3 +74,19 @@ def fused_selected_attention(query, keys, active, sinks, out, scratch, tokens, p
     status = _selected()(query, keys, active, sinks, out, scratch, tokens, pos0, stride, scale, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)
+
+
+@lru_cache(maxsize=1)
+def _index():
+    return signed_kernel_fn(_library(), "hipengine_hy4_index_history",
+                            (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+def index_history(query, weights, pools, scores, active, scratch, tokens, pos0, *, runtime=None):
+    """``hy4_sparse_history`` with FP16 products. Each row lists its 511 groups by position, not by score.
+
+    ``scratch`` takes ``256 * (16 * tokens + (pos0 + tokens - 1) // 4)`` bytes.
+    """
+    status = _index()(query, weights, pools, scores, active, scratch, pos0, tokens, 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)

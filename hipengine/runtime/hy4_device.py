@@ -50,8 +50,12 @@ from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _LINEAR_KEYS, _exper
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
-from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, rope_queries, selected_scratch_bytes
-from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch
+from hipengine.kernels.hip_gfx1151.attention.hy4_fused import (
+    KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, index_history, rope_queries, selected_scratch_bytes,
+)
+from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import (
+    BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch,
+)
 from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
 _ALIGN = 256
@@ -944,6 +948,13 @@ class Hy4DeviceSession:
         else:
             self._blas.sgemm_rowmajor_nt(y, projection, buf['idx_weights'], rows=count,
                                          in_features=c.hidden, out_features=c.index_heads)
+        if (getattr(self.w, '_fused_attention', None) is not None and count >= _FP16_MIN_ROWS and pos0 >= 2048
+                and (c.index_heads, width, c.pool, c.index_top_k) == (16, 128, 4, 2048)
+                and self._bytes.get('score_scratch', 0) >= 256 * (16 * count + (pos0 + count - 1) // 4)):
+            index_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
+                          buf['score_scratch'], count, pos0, runtime=self.runtime)
+            self._selected_history(i, count, pos0)
+            return buf['idx_selected']
         hy4_sparse_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
                            pos0, count, runtime=self.runtime)
         self._selected_history(i, count, pos0)

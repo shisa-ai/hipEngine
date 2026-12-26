@@ -375,7 +375,130 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
         out[((int64_t)(head * (kRank / 16) + wave * 4 + c) * pitch + t) * 16 + col] = (_Float16)(acc[i][c][j] * shrink[head]);
     }
 }
+
+// ---------------------------------------------------- which groups a query sees
+
+constexpr int kIndexHeads = 16, kIndexSteps = 8, kIndexDim = kIndexSteps * 16, kTokens = 4, kKept = kSelected / kGroup - 1;
+
+// Rows of 128 FP32 values as FP16.
+__global__ void pack_index(const float* __restrict__ in, h16* __restrict__ out, int rows) {
+  const int row = blockIdx.x * 32 + threadIdx.x / kIndexSteps, step = threadIdx.x % kIndexSteps;
+  if (row >= rows) return;
+  h16 v;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) v[j] = in[(int64_t)row * kIndexDim + step * 16 + j];
+  out[(int64_t)row * kIndexSteps + step] = v;
+}
+
+// scores[token][group] = sum over heads of weight * max(query . pool, 0). A wave takes 16 groups for four tokens.
+__global__ __launch_bounds__(256) void index_scores(const h16* __restrict__ query, const h16* __restrict__ pools,
+                                                    const float* __restrict__ weights, float* __restrict__ scores,
+                                                    int tokens, int groups) {
+  __shared__ h16 lq[kIndexSteps][kTokens * 16];
+  const int tid = threadIdx.x, lane = tid & 31, col = lane & 15, half = lane >> 4, t0 = blockIdx.x * kTokens;
+  for (int i = tid; i < kIndexSteps * kTokens * 16; i += 256) {
+    const int row = i % (kTokens * 16), step = i / (kTokens * 16);
+    lq[step][row] = t0 + row / 16 < tokens ? query[((int64_t)t0 * 16 + row) * kIndexSteps + step] : h16{};
+  }
+  float weight[kTokens][8];
+#pragma unroll
+  for (int i = 0; i < kTokens; ++i)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) weight[i][j] = t0 + i < tokens ? weights[(t0 + i) * 16 + 2 * j + half] : 0.f;
+  __syncthreads();
+  for (int tile = tid >> 5; tile * 16 < groups; tile += 8) {
+    const int g = tile * 16 + col;
+    const h16* k = pools + (int64_t)min(g, groups - 1) * kIndexSteps;
+    f8 s[kTokens] = {};
+#pragma unroll
+    for (int step = 0; step < kIndexSteps; ++step) {
+      const h16 b = k[step];
+#pragma unroll
+      for (int i = 0; i < kTokens; ++i) s[i] = dot(lq[step][i * 16 + col], b, s[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < kTokens; ++i) {
+      float sum = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sum += fmaxf(s[i][j], 0.f) * weight[i][j];
+      sum += __shfl_xor(sum, 16, 32);
+      if (!half && g < groups && t0 + i < tokens) scores[(int64_t)(t0 + i) * groups + g] = sum;
+    }
+  }
+}
+
+// The 511 best of the groups complete before each query, by position. Of equal scores the earlier group wins.
+// Four counting passes, a byte each, find the key of the last one that stays.
+__global__ __launch_bounds__(256) void index_select(const float* __restrict__ scores, int* __restrict__ active, int pos0,
+                                                    int groups) {
+  __shared__ uint32_t bins[256], better[8], equal[8], prefix, rest;
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, t = blockIdx.x, complete = (pos0 + t) / kGroup;
+  const float* row = scores + (int64_t)t * groups;
+  int* target = active + (int64_t)t * groups;
+  const auto key_of = [&](int g) {
+    const uint32_t u = __float_as_uint(row[g] + 0.f);
+    return u >> 31 ? ~u : u | 0x80000000u;
+  };
+  uint32_t found = 0, need = kKept;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    bins[tid] = 0;
+    __syncthreads();
+    for (int g = tid; g < complete; g += 256) {
+      const uint32_t key = key_of(g);
+      if (shift == 24 || key >> (shift + 8) == found) atomicAdd(bins + (key >> shift & 255), 1u);
+    }
+    __syncthreads();
+    uint32_t above = 0;
+    for (int i = 255; i > tid; --i) above += bins[i];
+    if (above < need && above + bins[tid] >= need) {
+      prefix = found << 8 | tid;
+      rest = need - above;
+    }
+    __syncthreads();
+    found = prefix;
+    need = rest;
+    __syncthreads();
+  }
+  uint32_t written = 0;  // `need` of the groups whose key is `found` stay.
+  for (int base = 0; base < complete; base += 256) {
+    const int g = base + tid;
+    const uint32_t key = g < complete ? key_of(g) : 0;
+    const uint32_t b = __ballot(g < complete && key > found), e = __ballot(g < complete && key == found);
+    if (!lane) better[wave] = b, equal[wave] = e;
+    __syncthreads();
+    uint32_t at = written, ties = 0, all_better = 0, all_equal = 0, mine = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const uint32_t mask = w < wave ? ~0u : w == wave ? (1u << lane) - 1 : 0u;
+      at += __popcll(better[w] & mask);
+      ties += __popcll(equal[w] & mask);
+      all_better += __popcll(better[w]);
+      all_equal += __popcll(equal[w]);
+    }
+    mine = (better[wave] >> lane & 1) | ((equal[wave] >> lane & 1) && ties < need);
+    if (mine) target[at + min(ties, need)] = g;
+    const uint32_t taken = min(all_equal, need);
+    written += all_better + taken;
+    need -= taken;
+    __syncthreads();
+  }
+}
 }  // namespace
+
+// query [tokens][16][128], weights [tokens][16] and pools [groups][128] in FP32. active and scores [tokens][groups],
+// with the groups complete before the last token. scratch takes 256 bytes for each query head and group.
+extern "C" int hipengine_hy4_index_history(const float* query, const float* weights, const float* pools, float* scores,
+                                           int* active, h16* scratch, int pos0, int tokens, hipStream_t stream) {
+  if (!query || !weights || !pools || !scores || !active || !scratch || tokens < 1 || pos0 < kSelected)
+    return hipErrorInvalidValue;
+  const int groups = (pos0 + tokens - 1) / kGroup, heads = tokens * kIndexHeads;
+  h16* packed = scratch + (int64_t)heads * kIndexSteps;
+  pack_index<<<(heads + 31) / 32, 256, 0, stream>>>(query, scratch, heads);
+  pack_index<<<(groups + 31) / 32, 256, 0, stream>>>(pools, packed, groups);
+  index_scores<<<(tokens + kTokens - 1) / kTokens, 256, 0, stream>>>(scratch, packed, weights, scores, tokens, groups);
+  index_select<<<tokens, 256, 0, stream>>>(scores, active, pos0, groups);
+  return hipGetLastError();
+}
 
 // Packed query and out for 32 heads. active [tokens][stride] holds the 511 groups of four positions that each token
 // selected. scratch takes 2176 bytes for each position of whole groups up to the last token.

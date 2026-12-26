@@ -208,3 +208,26 @@ def test_selected_attention_matches_float64(pos0, tokens):
         want[t] = attention(query[t:t + 1], keys[seen], sinks, len(seen) - 1, 0, 1 / 16)[0]
     error = np.linalg.norm(got - want, axis=-1) / np.linalg.norm(want, axis=-1)
     assert np.isfinite(got).all() and error.max() < 3e-3 and np.sqrt((error ** 2).mean()) < 1e-3
+
+
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70)])
+@pytest.mark.parametrize("ties", [False, True])
+def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
+
+    rng, groups = np.random.default_rng(pos0), (pos0 + tokens - 1) // 4
+    query, pools = rng.standard_normal((tokens, 16, 128), np.float32), rng.standard_normal((groups, 128), np.float32)
+    weights = rng.standard_normal((tokens, 16), np.float32)  # Some scores are negative.
+    if ties:
+        pools = pools[rng.integers(0, 40, groups)]
+    with closing(Device()) as d:
+        scores, active = d.alloc(tokens * groups * 4), d.alloc(tokens * groups * 4)
+        index_history(d.put(query), d.put(weights), d.put(pools), scores, active, d.alloc(256 * (16 * tokens + groups)),
+                      tokens, pos0)
+        got, kept = d.get(scores, (tokens, groups)), d.get(active, (tokens, groups)).view(np.int32)[:, :511]
+    want = (np.maximum(np.einsum("thd,gd->thg", query.astype(np.float64), pools), 0) * weights[..., None]).sum(1)
+    assert np.abs(got - want).max() < 2e-3 * np.abs(want).max()
+    for t in range(tokens):
+        complete = (pos0 + t) // 4
+        best = np.lexsort((np.arange(complete), -got[t, :complete].astype(np.float64)))[:511]
+        assert np.array_equal(kept[t], np.sort(best))
