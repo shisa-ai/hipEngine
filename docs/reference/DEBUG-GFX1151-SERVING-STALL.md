@@ -172,6 +172,18 @@ GPU wait exceeded 2.0 s; remapped 3 compute queue(s) in case of a gfx1151 queue 
 GPU wait finished 287 ms after the queue remap
 ```
 
+**Most of these warnings are slow steps, not stalls.** The guard cannot tell them
+apart when the limit passes. The logs of campaign L (24 to 27 December, `zbook`) have
+about 480 remaps in 24 runs, and every wait ended. They come from work that takes
+longer than 2 s in one piece: the strict profile, a prompt of thousands of tokens that
+is launched at once, or two processes on one GPU. How to read the log afterwards:
+
+- **A slow step** lasts as long each time. One test had three waits of 26.2 s and two
+  of 34.1 s, and each went on through several remaps.
+- **A stall** ended after its first remap in 83 of 83 cases, and the same work is fast
+  when it runs again.
+- **A hang** does not end. The server then logs which calls and requests are stuck.
+
 If no queue could be remapped, the log says `queue remap failed` with the reason,
 and later `GPU wait finished after N s without a successful queue remap`.
 
