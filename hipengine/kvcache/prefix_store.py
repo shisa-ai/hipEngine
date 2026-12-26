@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.failure import is_device_fault, is_out_of_memory
+from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
 
 
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
@@ -207,7 +207,7 @@ class PrefixStore:
         address may belong to somebody else. It counts until the process ends.
         """
         self._leaving += [entry for entry in entries if entry not in self._leaving]
-        failed = None
+        failed = []
         for entry in entries:
             if entry.leases:
                 continue
@@ -215,13 +215,12 @@ class PrefixStore:
             try:
                 self._release(entry.state)
             except Exception as error:
-                failed = failed or error
+                failed.append(error)
                 if not is_device_fault(error):
                     self._leaving.append(entry)
             else:
                 self.nbytes -= entry.nbytes
-        if failed is not None:
-            raise failed
+        raise_all(failed)
 
 
 def stored_prefix_budget(runtime: Any, limit: int) -> int:

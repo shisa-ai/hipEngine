@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from hipengine.core.failure import is_device_fault, is_out_of_memory
+from hipengine.core.failure import is_out_of_memory, raise_all
 from hipengine.core.hip import HipMemcpyKind
 
 
@@ -58,8 +58,7 @@ class StoredState:
             except Exception as error:
                 failed.append(error)
                 self._owned.append((release, thing))
-        if failed:
-            raise next(filter(is_device_fault, failed), failed[0])
+        raise_all(failed)
 
 
 class StatePart:

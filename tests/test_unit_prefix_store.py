@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipError
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
 from hipengine.generation.prompt_images import PromptImage, place_images
@@ -16,6 +17,7 @@ from hipengine.kvcache.prefix_store import (
 from hipengine.kvcache.prompt_parts import SessionState, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.hy4_device import Hy4DeviceSession
+from tests.support.failures import FAULTS
 
 ROWS, POOL, RANK, KEY = 8, 4, 3, 2
 
@@ -281,6 +283,34 @@ def test_a_release_that_faults_is_counted_and_not_repeated():
     assert len(tried) == 3 and len(runtime.live) == 1 and store.nbytes == 16
     store_chunks(store, runtime, (4,))  # The store goes on with the rest of its budget.
     assert matched(store, (4,)) == 1 and store.nbytes == 32
+
+
+@pytest.mark.parametrize("fault_first", [False, True])
+@pytest.mark.parametrize("name", FAULTS)
+def test_no_failed_release_hides_a_device_fault(fault_first, name):
+    """L-R11. Whatever failed before or after it."""
+    runtime, store = make(9)
+    for token in (1, 2, 3):
+        store_chunks(store, runtime, (token,))
+    first, second, third = (store.find((token, 0)).state for token in (1, 2, 3))
+    errors = dict(zip((first, second), (FAULTS[name](), OSError("busy"))[:: 1 if fault_first else -1], strict=True))
+    tried, free = [], store._release
+
+    def release(block):
+        tried.append(block)
+        if block in errors:
+            raise errors[block]
+        free(block)
+
+    store._release = release
+    with pytest.raises(ExceptionGroup) as caught:
+        store.clear()
+    assert is_device_fault(caught.value) and set(caught.value.exceptions) == set(errors.values())
+    assert third not in runtime.live and store.nbytes == 32
+    busy = second if fault_first else first
+    del errors[busy]
+    store.clear()  # Only what is known to have failed is tried again.
+    assert tried == [first, second, third, busy] and store.nbytes == 16
 
 
 def test_an_evicted_prefix_that_is_not_released_uses_the_budget():
