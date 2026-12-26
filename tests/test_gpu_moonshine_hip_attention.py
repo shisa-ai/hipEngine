@@ -99,7 +99,7 @@ def test_moonshine_attention_registry_resolves_hip_and_cpu_fallbacks() -> None:
             variant=variant,
         ) is hip_kernel
         assert resolve(
-            backend="cuda_sm120a",
+            backend="cuda_sm86",
             layer=layer,
             quant="fp16",
             variant=variant,

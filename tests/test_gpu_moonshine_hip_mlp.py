@@ -281,7 +281,7 @@ def test_moonshine_fused_mlp_projection_registry_and_raw_pointer_abis() -> None:
         variant="bias_gated_silu_fp32_accum",
     ) is moonshine_f16_projection_bias_gated_silu
     assert resolve(
-        backend="cuda_sm120a",
+        backend="cuda_sm86",
         layer="moonshine_mlp_fc1",
         quant="fp16",
         variant="bias_gated_silu_fp32_accum",
@@ -293,7 +293,7 @@ def test_moonshine_fused_mlp_projection_registry_and_raw_pointer_abis() -> None:
         variant="bias_rounded_residual_fp32_accum",
     ) is moonshine_f16_projection_bias_residual
     assert resolve(
-        backend="cuda_sm120a",
+        backend="cuda_sm86",
         layer="moonshine_mlp_fc2_residual",
         quant="fp16",
         variant="bias_rounded_residual_fp32_accum",
