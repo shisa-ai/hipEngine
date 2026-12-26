@@ -393,6 +393,43 @@ def test_dflash2_sliding_attention_red(_dflash2_lib, _runtime):
 # Candidate selector
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize('top_k,rank', [(1, 1), (7, 33), (15, 255), (16, 256)])
+def test_selector_scores_and_first_tie(_dflash2_lib, _runtime, top_k, rank):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_selector
+
+    rows, width, vocab = 7, 32, 64
+    rng = np.random.default_rng(17)
+    hidden, proj, a, b = [rng.integers(-2, 3, shape).astype(np.float64)
+                          for shape in ((rows, width), (rank, width), (vocab, rank), (vocab, rank))]
+    ids = np.array([rng.permutation(vocab)[:top_k] for _ in range(rows)], dtype=np.int32)
+    unary = rng.integers(-3, 4, (rows, top_k)).astype(np.float32)
+    unary[0] = 0
+    hidden[0] = 0  # Equal scores: choose candidate zero, not the smallest token ID.
+    pred = 5
+    anchor = np.array([pred], dtype=np.int32)
+    expected, path = [], []
+    for h, candidates, values in zip(hidden @ proj.T, ids, unary):
+        scores = values + b[candidates] @ (a[pred] * h)
+        expected.append(scores)
+        pred = candidates[np.argmax(scores)]
+        path.append(pred)
+    bufs = []
+    try:
+        def upload(x):
+            return _upload(_runtime, bufs, x).ptr
+
+        h, w, ca, cb = [upload(_to_bf16_bits(x.astype(np.float32))) for x in (hidden, proj, a, b)]
+        out = _upload(_runtime, bufs, np.zeros(rows, np.int32))
+        scores = _upload(_runtime, bufs, np.zeros((rows, top_k), np.float32))
+        dflash2_selector(h, w, upload(ids), upload(unary), upload(anchor), ca, cb,
+                         upload(np.zeros((rows, rank), np.float32)), out.ptr, scores.ptr,
+                         rows, width, rank, top_k, vocab, library=_dflash2_lib, runtime=_runtime)
+        np.testing.assert_array_equal(_download(_runtime, out, (rows,), np.int32), path)
+        np.testing.assert_array_equal(_download(_runtime, scores, (rows, top_k), np.float32), expected)
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_selector_red(_dflash2_lib, _runtime):
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
         dflash2_selector,
