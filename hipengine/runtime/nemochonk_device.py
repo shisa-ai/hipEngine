@@ -2489,6 +2489,10 @@ class NemochonkDeviceRunner:
                 conv_snap,
                 state_snap,
             )
+        table = np.array(list(state["gdp"].values()), dtype=np.uint64)
+        if table.size and self.max_snapshot_tokens:
+            state["gdp_table"] = self.allocator.alloc(table.nbytes)
+            self._memcpy_h2d(state["gdp_table"], table)
         return state
 
     def _kv_bytes_per_token(self) -> int:
@@ -2608,16 +2612,21 @@ class NemochonkDeviceRunner:
             * spec.gdp_qk_head_dim
             * 4
         )
-        for conv_history, gdp_state, conv_snap, state_snap in state["gdp"].values():
+        if accepted > self.max_snapshot_tokens:
+            raise ValueError(
+                f"accepted_tokens {accepted} exceeds snapshot capacity "
+                f"{self.max_snapshot_tokens}"
+            )
+        layers = state["gdp"].values()
+        if accepted > 0 and layers and not (conv_bytes % 16 or state_bytes % 16):
+            # One launch for all layers instead of two copies for each.
+            self.glue.gdp_restore(state["gdp_table"], len(layers), accepted - 1, conv_bytes, state_bytes)
+            return
+        for conv_history, gdp_state, conv_snap, state_snap in layers:
             if accepted <= 0:
                 self.runtime.memset(conv_history, 0, conv_bytes)
                 self.runtime.memset(gdp_state, 0, state_bytes)
                 continue
-            if accepted > self.max_snapshot_tokens:
-                raise ValueError(
-                    f"accepted_tokens {accepted} exceeds snapshot capacity "
-                    f"{self.max_snapshot_tokens}"
-                )
             index = accepted - 1
             _memcpy_async_or_sync(
                 self.runtime,

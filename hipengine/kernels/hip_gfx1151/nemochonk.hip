@@ -837,6 +837,20 @@ __global__ void nemochonk_copy_rows_bf16_kernel(const uint16_t* src, int64_t src
 // GDP mixer
 // ---------------------------------------------------------------------------
 
+// Put every layer's state back to how it was after snapshot ``index`` + 1 rows.
+// table: conv history, state, conv snapshots and state snapshots of each layer.
+__global__ void nemochonk_gdp_restore_kernel(uint4* const* table, int index, int conv_vectors,
+                                             int state_vectors) {
+  uint4* const* layer = table + 4 * blockIdx.y;
+  const int conv_groups = (conv_vectors + blockDim.x - 1) / blockDim.x;
+  const bool conv = blockIdx.x < conv_groups;
+  const int vectors = conv ? conv_vectors : state_vectors;
+  const int i = (blockIdx.x - (conv ? 0 : conv_groups)) * blockDim.x + threadIdx.x;
+  if (i >= vectors) return;
+  const uint4* from = layer[conv ? 2 : 3] + static_cast<int64_t>(index) * vectors;
+  layer[conv ? 0 : 1][i] = from[i];
+}
+
 // Four-channel vectorized path for the production kernel_size=4 GDP
 // convolution. Each thread owns four adjacent channels so every token row
 // load/store is an 8-byte vector transaction instead of four 2-byte scalar
@@ -6252,6 +6266,18 @@ extern "C" int hipengine_nemochonk_copy_rows_bf16(const uint16_t* src, int64_t s
   }
   NEMO_LAUNCH_1D(nemochonk_copy_rows_bf16_kernel, tokens, NEMO_BLOCK, src, src_stride, dst, dst_stride, tokens,
                  width, src_offset);
+}
+
+extern "C" int hipengine_nemochonk_gdp_restore(uint4* const* table, int layers, int index,
+                                               int conv_bytes, int state_bytes, hipStream_t stream) {
+  if (table == nullptr || layers <= 0 || index < 0 || conv_bytes <= 0 || state_bytes <= 0 ||
+      conv_bytes % 16 || state_bytes % 16) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int conv = conv_bytes / 16, state = state_bytes / 16;
+  NEMO_LAUNCH_2D(nemochonk_gdp_restore_kernel,
+                 (conv + NEMO_BLOCK - 1) / NEMO_BLOCK + (state + NEMO_BLOCK - 1) / NEMO_BLOCK, layers,
+                 NEMO_BLOCK, table, index, conv, state);
 }
 
 extern "C" int hipengine_nemochonk_gdp_conv_bf16(const uint16_t* mixed, const uint16_t* conv_weight,
