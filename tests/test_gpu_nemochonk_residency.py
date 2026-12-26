@@ -141,7 +141,13 @@ def test_pool_keeps_ids_weights_and_lookup_consistent(slots):
         alloc.free_all()
 
 
-def test_mapped_experts_match_resident(tmp_path, monkeypatch):
+# Only a model wide enough for packed projections runs its routed branch beside
+# the mixer; the narrow one covers the path in line.
+@pytest.mark.parametrize('params, branched', [
+    (dict(pattern='ME', num_experts=32), False),
+    (dict(pattern='ME*E', num_experts=128, dim=256, expert_latent_dim=128, expert_hidden_dim=256), True),
+])
+def test_mapped_experts_match_resident(tmp_path, monkeypatch, params, branched):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError:
@@ -155,12 +161,21 @@ def test_mapped_experts_match_resident(tmp_path, monkeypatch):
     arch = hip_target_arch_for_backend(resolve_backend('auto'))
     if arch not in ('gfx1100', 'gfx1151'):
         pytest.skip('requires a supported Radeon')
-    path, _, _ = write_tiny_nemochonk_checkpoint(tmp_path / 'model', params=tiny_params(pattern='ME', num_experts=32))
+    path, _, _ = write_tiny_nemochonk_checkpoint(tmp_path / 'model', params=tiny_params(**params))
     index = load_weight_index(path)
     spec = load_nemochonk_spec(index)
 
-    def forward(spill, cached=False):
-        weights = NemochonkDeviceWeights(spec, index, target_arch=arch)
+    start_branch = NemochonkDeviceRunner._start_routed_branch
+
+    def forward(spill, cached=False, branch=True):
+        ran = []
+
+        def record(self, block, tokens):
+            ran.append((tokens, branch and start_branch(self, block, tokens)))
+            return ran[-1][1]
+
+        monkeypatch.setattr(NemochonkDeviceRunner, '_start_routed_branch', record)
+        weights = NemochonkDeviceWeights(spec, index, target_arch=arch, use_w8_trunk=branched, use_lowp_trunk=branched)
         try:
             assert bool(weights.residency.cold) == spill
             if cached:
@@ -173,13 +188,16 @@ def test_mapped_experts_match_resident(tmp_path, monkeypatch):
                 for rows, start in ((1, 1), (2, 2), (4, 5), (4, 5), (5, 9), (65, 1), (1, 1), (9, 3), (65, 2)):
                     runner.reset()
                     results.append(runner.forward(list(range(start, start + rows))).copy())
+                assert all(on == (branch and branched and tokens <= 8) for tokens, on in ran)
                 return results
             finally:
                 runner.close()
         finally:
             weights.free()
 
-    expected = forward(False)
+    expected = forward(False, branch=False)
+    for got, reference in zip(forward(False), expected, strict=True):
+        np.testing.assert_array_equal(got, reference)
     plan = ExpertResidency.plan
     def spill_with_cache(self, blocks, *, budget, bank_bytes, **kwargs):
         plan(self, blocks, bank_bytes=bank_bytes, budget=bank_bytes // 2, **kwargs)

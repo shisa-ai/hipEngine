@@ -34,9 +34,6 @@ class ExpertResidency:
         self.limit = 0
         self.state = 0
         self.pool: tuple[int, ...] = ()
-        # Stream for copies that run beside the mixer, and its two events.
-        self._copy: tuple[int, int, int] = (0, 0, 0)
-        self._copying = False
 
     @staticmethod
     def _state_bytes(keys: int, slots: int) -> int:
@@ -84,7 +81,6 @@ class ExpertResidency:
         base = weights.allocator.alloc(2 * (plane + scales))
         self.pool = (base, base + plane, base + plane + scales, base + 2 * plane + scales)
         self.state = weights.allocator.alloc(self._state_bytes(self.keys, slots), zero=True)
-        self._copy = (self.runtime.stream_create(), self.runtime.event_create(), self.runtime.event_create())
         for i, block in enumerate(sorted(self.cold)):
             self.caches[block] = i * experts, self.original(weights, block)
 
@@ -93,35 +89,24 @@ class ExpertResidency:
         prefix = f'b{block}.expert_'
         return tuple(weights.ptr(prefix + key) for key in ('w1', 'w1_scale', 'w2', 'w2_scale'))
 
-    def join(self) -> None:
-        """Make stream zero wait for copies started with ``ahead``."""
-        if self._copying:
-            self.runtime.stream_wait_event(0, self._copy[2])
-            self._copying = False
-
-    def banks(self, weights, block, ids, pairs, glue, ahead=False):
+    def banks(self, weights, block, ids, pairs, glue):
         """Bring this batch's experts into the pool and rewrite ``ids`` to slots.
 
-        A block without a cache, or a batch over ``limit``, keeps its IDs. With
-        ``ahead`` the caller must ``join`` before it reads the pool.
+        A block without a cache, or a batch over ``limit``, keeps its IDs.
         """
         cache = self.caches.get(block)
         if cache is None or pairs > self.limit:
             return self.original(weights, block)
         base, source = cache
-        # Model execution is serialized on stream zero. Never expose remapped
-        # IDs without the matching copy or reuse potentially partial metadata.
-        if glue.stream:
-            return source
-        self.join()
-        copy = self._copy if ahead else (0, 0, 0)
+        # One stream uses the pool at a time: a caller off stream zero orders
+        # itself against it. Never expose remapped IDs without the matching
+        # copy or reuse potentially partial metadata.
         try:
             glue.promote_experts(ids, self.state, source, self.pool[0], self.keys, self.slots,
-                                 pairs, self.vectors, base, copy)
+                                 pairs, self.vectors, base)
         except BaseException:
             self.caches.clear()
             raise
-        self._copying = bool(copy[0])
         return self.pool
 
     def sorted_banks(self, weights, block, ws, max_chunks, glue):
@@ -143,13 +128,6 @@ class ExpertResidency:
         if self._owners:
             self.runtime.stream_synchronize(0)
         self.caches.clear()
-        stream, *events = self._copy
-        self._copy, self._copying = (0, 0, 0), False
-        if stream:
-            self.runtime.stream_synchronize(stream)
-            for event in events:
-                self.runtime.event_destroy(event)
-            self.runtime.stream_destroy(stream)
         while self._owners:
             self.runtime.host_free(self._owners[-1])
             self._owners.pop()

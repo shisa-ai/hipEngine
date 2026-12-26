@@ -2268,6 +2268,8 @@ class NemochonkDeviceRunner:
                 f"{spec.max_position_embeddings}"
             )
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
+        # Stream of the routed branch, and its two events.
+        self._branch: tuple[Any, int, int] | None = None
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self._packed_router = weights.use_lowp_trunk and any(
             weights.lowp_for(weights.ptr(f"b{block.index}.gate_w")) is not None
@@ -2633,6 +2635,12 @@ class NemochonkDeviceRunner:
             )
 
     def close(self) -> None:
+        if self._branch is not None:
+            (glue, *events), self._branch = self._branch, None
+            self.runtime.stream_synchronize(glue.stream)
+            for event in events:
+                self.runtime.event_destroy(event)
+            self.runtime.stream_destroy(glue.stream)
         self.allocator.free_all()
 
     # -- helpers -----------------------------------------------------------
@@ -3317,13 +3325,32 @@ class NemochonkDeviceRunner:
                 )
         return indices_ptr
 
-    def _route_experts(self, block: int, tokens: int, in_order: bool) -> tuple[int, ...] | None:
-        """Pick a block's experts and start loading the missing ones.
+    def _pick_experts(self, glue: Any, block: int, tokens: int) -> None:
+        spec, weights = self.spec, self.weights
+        bias_ptr = (
+            weights.ptr(f"b{block}.router_bias")
+            if spec.use_load_balancing_bias
+            else 0
+        )
+        glue.router_topk(
+            self.ws["router_logits"],
+            bias_ptr,
+            self.ws["router_ids"],
+            self.ws["router_weights"],
+            tokens,
+            spec.num_experts,
+            spec.num_experts_per_tok,
+            1 if spec.scoring_func == "softmax" else 0,
+            1 if spec.use_load_balancing_bias else 0,
+            1 if spec.router_bias_space == "logit" else 0,
+            spec.routed_scale,
+        )
 
-        Routing reads the streams as they were before the block's mixer, so
-        this runs first and copies from host memory overlap the mixer. Returns
-        the pool when the batch reads it in routing order; larger batches sort
-        by original expert ID and find pooled weights themselves.
+    def _route_experts(self, block: int, tokens: int, in_order: bool) -> tuple[int, ...] | None:
+        """Pick a block's experts and load the missing ones.
+
+        Returns the pool when the batch reads it in routing order; larger
+        batches sort by original expert ID and find pooled weights themselves.
         """
         spec, weights = self.spec, self.weights
         self._gemm_bf16(
@@ -3334,30 +3361,68 @@ class NemochonkDeviceRunner:
             self.ws["shortcut_normed"], weights.ptr(f"b{block}.gate_w"),
             self.ws["router_logits"], tokens, spec.hidden_size, spec.num_experts,
         )
-        top_k = spec.num_experts_per_tok
-        bias_ptr = (
-            weights.ptr(f"b{block}.router_bias")
-            if spec.use_load_balancing_bias
-            else 0
-        )
-        self.glue.router_topk(
-            self.ws["router_logits"],
-            bias_ptr,
-            self.ws["router_ids"],
-            self.ws["router_weights"],
-            tokens,
-            spec.num_experts,
-            top_k,
-            1 if spec.scoring_func == "softmax" else 0,
-            1 if spec.use_load_balancing_bias else 0,
-            1 if spec.router_bias_space == "logit" else 0,
-            spec.routed_scale,
-        )
+        self._pick_experts(self.glue, block, tokens)
         if not in_order or block not in weights.residency.caches:
             return None
         return weights.residency.banks(
-            weights, block, self.ws["router_ids"], tokens * top_k, self.glue, ahead=True
+            weights, block, self.ws["router_ids"], tokens * spec.num_experts_per_tok, self.glue
         )
+
+    def _start_routed_branch(self, block: int, tokens: int) -> bool:
+        """Run a small batch's routed experts beside the mixer and shared FFN.
+
+        The branch reads the streams as they were before the mixer and meets
+        the rest of the block only at its final write, so it gets its own
+        stream. ``_join_routed_branch`` must run before ``routed_update`` is
+        read. Returns False when the batch has to run in line.
+        """
+        spec, weights, ws = self.spec, self.weights, self.ws
+        down, gate, up = (
+            weights.lowp_for(weights.ptr(f"b{block}.{name}")) for name in ("routed_down", "gate_w", "routed_up")
+        )
+        if tokens > NEMO_DEDUP_MOE_MAX_TOKENS or not (down and gate and up) or spec.expert_latent_dim > 1024:
+            return False
+        if self._branch is None:
+            stream = self.runtime.stream_create()
+            self._branch = (
+                NemochonkGlue(weights.target_arch, stream=stream, runtime=self.runtime),
+                self.runtime.event_create(), self.runtime.event_create(),
+            )
+        glue, ready, done = self._branch
+        library = build_nemochonk_lowp(weights.target_arch)
+
+        def gemv(x, weight, out, inputs, outputs, f32=False):
+            bits, codes, scales = weight
+            nemochonk_lowp_gemv(x, codes, scales, out, tokens, inputs, outputs, bits=bits, out_f32=f32,
+                                stream=glue.stream, runtime=self.runtime, library=library)
+
+        hidden, latent, inner, top_k = (
+            spec.hidden_size, spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
+        )
+        self.runtime.event_record(ready, 0)
+        self.runtime.stream_wait_event(glue.stream, ready)
+        gemv(ws["shortcut_normed"], down, ws["routed_in"], hidden, latent)
+        gemv(ws["shortcut_normed"], gate, ws["router_logits"], hidden, spec.num_experts, True)
+        self._pick_experts(glue, block, tokens)
+        w1, s1, w2, s2 = weights.residency.banks(weights, block, ws["router_ids"], tokens * top_k, glue)
+        if tokens >= 3:
+            _run_mxfp4_dedup_small(glue, ws, w1, s1, w2, s2, tokens, top_k, latent, inner,
+                                   spec.activation_clamp_scale)
+            accum = ws["pair_accum"]
+        else:
+            accum = ws["grouped_accum"]
+            glue.mxfp4_grouped_relu2(ws["routed_in"], w1, s1, ws["router_ids"], ws["grouped_hidden"],
+                                     tokens, top_k, latent, inner, spec.activation_clamp_scale)
+            glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
+                                     accum, tokens, top_k, inner, latent)
+        _reduce_moe_output(glue, ws, accum, weights.ptr(f"b{block}.routed_norm"), tokens, top_k, latent,
+                           spec.rms_norm_eps)
+        gemv(ws["routed_latent_norm"], up, ws["routed_update"], latent, hidden)
+        self.runtime.event_record(done, glue.stream)
+        return True
+
+    def _join_routed_branch(self) -> None:
+        self.runtime.stream_wait_event(0, self._branch[2])
 
     def _run_mqa_attention(
         self,
@@ -3809,7 +3874,8 @@ class NemochonkDeviceRunner:
         for block_pos, block in enumerate(blocks):
             self._bound_queued_work(block_pos, tokens)
             b = block.index
-            if block.is_moe:
+            branched = block.is_moe and self._start_routed_branch(b, tokens)
+            if block.is_moe and not branched:
                 in_order = tokens <= self.GROUPED_MAX_TOKENS
                 pool = self._route_experts(b, tokens, in_order)
             mixer_next = next_read_target(block_pos, False)
@@ -4003,7 +4069,7 @@ class NemochonkDeviceRunner:
             else:
                 latent = spec.expert_latent_dim
                 top_k = spec.num_experts_per_tok
-                # Runs before the join below, beside any expert copies.
+                # Runs beside the routed branch, before its join.
                 shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
                 if not self._lowp_dense_pair(
                     self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
@@ -4023,73 +4089,75 @@ class NemochonkDeviceRunner:
                         self.ws["ffn_update"], tokens, shared_inter, hidden,
                     )
                 expert_hidden = spec.expert_hidden_dim
-                moe_accum_ptr = self.ws["pair_accum"]
-                packed = w.packed_experts(b, self.ws, tokens, self.glue)
-                if in_order and not packed:
-                    bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
-                    w.residency.join()
-                if packed:
-                    pass
-                elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                    _run_mxfp4_dedup_small(
+                if branched:
+                    self._join_routed_branch()
+                else:
+                    moe_accum_ptr = self.ws["pair_accum"]
+                    packed = w.packed_experts(b, self.ws, tokens, self.glue)
+                    if in_order and not packed:
+                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                    if packed:
+                        pass
+                    elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                        _run_mxfp4_dedup_small(
+                            self.glue,
+                            self.ws,
+                            bank_w1,
+                            bank_s1,
+                            bank_w2,
+                            bank_s2,
+                            tokens,
+                            top_k,
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                    elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(
+                        w, b, self.ws, self.glue, tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
+                    ):
+                        moe_accum_ptr = self.ws["grouped_accum"]
+                    elif tokens <= self.GROUPED_MAX_TOKENS:
+                        self.glue.mxfp4_grouped_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["router_ids"],
+                            self.ws["grouped_hidden"],
+                            tokens,
+                            top_k,
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.mxfp4_grouped_accum(
+                            self.ws["grouped_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["router_ids"],
+                            self.ws["router_weights"],
+                            self.ws["grouped_accum"],
+                            tokens,
+                            top_k,
+                            expert_hidden,
+                            latent,
+                        )
+                        moe_accum_ptr = self.ws["grouped_accum"]
+                    else:
+                        _run_sorted_experts(self, b, tokens, top_k, latent, expert_hidden)
+                    _reduce_moe_output(
                         self.glue,
                         self.ws,
-                        bank_w1,
-                        bank_s1,
-                        bank_w2,
-                        bank_s2,
+                        moe_accum_ptr,
+                        w.ptr(f"b{b}.routed_norm"),
                         tokens,
                         top_k,
                         latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
+                        spec.rms_norm_eps,
                     )
-                elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(
-                    w, b, self.ws, self.glue, tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                ):
-                    moe_accum_ptr = self.ws["grouped_accum"]
-                elif tokens <= self.GROUPED_MAX_TOKENS:
-                    self.glue.mxfp4_grouped_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["router_ids"],
-                        self.ws["grouped_hidden"],
-                        tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
+                    self._gemm_bf16(
+                        self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
+                        self.ws["routed_update"], tokens, latent, hidden,
                     )
-                    self.glue.mxfp4_grouped_accum(
-                        self.ws["grouped_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        self.ws["grouped_accum"],
-                        tokens,
-                        top_k,
-                        expert_hidden,
-                        latent,
-                    )
-                    moe_accum_ptr = self.ws["grouped_accum"]
-                else:
-                    _run_sorted_experts(self, b, tokens, top_k, latent, expert_hidden)
-                _reduce_moe_output(
-                    self.glue,
-                    self.ws,
-                    moe_accum_ptr,
-                    w.ptr(f"b{b}.routed_norm"),
-                    tokens,
-                    top_k,
-                    latent,
-                    spec.rms_norm_eps,
-                )
-                self._gemm_bf16(
-                    self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
-                    self.ws["routed_update"], tokens, latent, hidden,
-                )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
@@ -4495,7 +4563,8 @@ class NemochonkDeviceRunner:
         for block_pos, block in enumerate(blocks):
             self._bound_queued_work(block_pos, total_tokens)
             b = block.index
-            if block.is_moe:
+            branched = block.is_moe and self._start_routed_branch(b, total_tokens)
+            if block.is_moe and not branched:
                 # Larger verification batches reuse expert weights better through
                 # the sorted path; its per-pair accumulation is bitwise equal.
                 use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS and not (
@@ -4700,7 +4769,7 @@ class NemochonkDeviceRunner:
             else:
                 latent = spec.expert_latent_dim
                 top_k = spec.num_experts_per_tok
-                # Runs before the join below, beside any expert copies.
+                # Runs beside the routed branch, before its join.
                 shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
                 if not self._lowp_dense_pair(
                     self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
@@ -4720,73 +4789,75 @@ class NemochonkDeviceRunner:
                         self.ws["ffn_update"], total_tokens, shared_inter, hidden,
                     )
                 expert_hidden = spec.expert_hidden_dim
-                moe_accum_ptr = self.ws["pair_accum"]
-                packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
-                if in_order and not packed:
-                    bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
-                    w.residency.join()
-                if packed:
-                    pass
-                elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                    _run_mxfp4_dedup_small(
+                if branched:
+                    self._join_routed_branch()
+                else:
+                    moe_accum_ptr = self.ws["pair_accum"]
+                    packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
+                    if in_order and not packed:
+                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                    if packed:
+                        pass
+                    elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                        _run_mxfp4_dedup_small(
+                            self.glue,
+                            self.ws,
+                            bank_w1,
+                            bank_s1,
+                            bank_w2,
+                            bank_s2,
+                            total_tokens,
+                            top_k,
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                    elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(
+                        w, b, self.ws, self.glue, total_tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
+                    ):
+                        moe_accum_ptr = self.ws["grouped_accum"]
+                    elif use_grouped_moe:
+                        self.glue.mxfp4_grouped_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["router_ids"],
+                            self.ws["grouped_hidden"],
+                            total_tokens,
+                            top_k,
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.mxfp4_grouped_accum(
+                            self.ws["grouped_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["router_ids"],
+                            self.ws["router_weights"],
+                            self.ws["grouped_accum"],
+                            total_tokens,
+                            top_k,
+                            expert_hidden,
+                            latent,
+                        )
+                        moe_accum_ptr = self.ws["grouped_accum"]
+                    else:
+                        _run_sorted_experts(self, b, total_tokens, top_k, latent, expert_hidden)
+                    _reduce_moe_output(
                         self.glue,
                         self.ws,
-                        bank_w1,
-                        bank_s1,
-                        bank_w2,
-                        bank_s2,
+                        moe_accum_ptr,
+                        w.ptr(f"b{b}.routed_norm"),
                         total_tokens,
                         top_k,
                         latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
+                        spec.rms_norm_eps,
                     )
-                elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(
-                    w, b, self.ws, self.glue, total_tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                ):
-                    moe_accum_ptr = self.ws["grouped_accum"]
-                elif use_grouped_moe:
-                    self.glue.mxfp4_grouped_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["router_ids"],
-                        self.ws["grouped_hidden"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
+                    self._gemm_bf16(
+                        self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
+                        self.ws["routed_update"], total_tokens, latent, hidden,
                     )
-                    self.glue.mxfp4_grouped_accum(
-                        self.ws["grouped_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        self.ws["grouped_accum"],
-                        total_tokens,
-                        top_k,
-                        expert_hidden,
-                        latent,
-                    )
-                    moe_accum_ptr = self.ws["grouped_accum"]
-                else:
-                    _run_sorted_experts(self, b, total_tokens, top_k, latent, expert_hidden)
-                _reduce_moe_output(
-                    self.glue,
-                    self.ws,
-                    moe_accum_ptr,
-                    w.ptr(f"b{b}.routed_norm"),
-                    total_tokens,
-                    top_k,
-                    latent,
-                    spec.rms_norm_eps,
-                )
-                self._gemm_bf16(
-                    self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
-                    self.ws["routed_update"], total_tokens, latent, hidden,
-                )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
