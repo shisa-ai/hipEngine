@@ -152,8 +152,8 @@ class CompactRows(StatePart):
 class PrimedDrafter(DrafterState):
     """The stored hidden rows bring the drafter from where its copy ends to where the target goes on."""
 
-    def resume(self, kept: Any | None, known: int, end: int) -> None:
-        self.drafter.copy, self.drafter.start = kept, known
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        self.drafter.copy, self.drafter.start = kept[-1] if kept else None, known
 
 
 class DMSPrompt(Stops):

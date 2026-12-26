@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 
@@ -32,7 +32,7 @@ from hipengine.generation.registry import (
     GenerationRequest,
     GenerationStreamChunk,
 )
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, stored_prefix_budget
+from hipengine.kvcache.prompt_parts import CopiedRows
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
 from hipengine.generation.speculative_controls import ControlSupport
@@ -43,8 +43,6 @@ from hipengine.speculative.registry import (
 )
 
 MUSE_GLIMMER_DFLASH_EXECUTION_PATH = "muse_glimmer_dflash_block16_greedy"
-# Memory for the drafter rows of other conversations: about 20 KB per token, the last few thousand of each.
-_STORED_DRAFT_BYTES = 1 << 30
 
 
 @dataclass
@@ -70,6 +68,73 @@ def _inject_prompt_taps(
     drafter.inject(taps, begin)
 
 
+class DrafterRows(CopiedRows):
+    """The drafter's K/V rows, which are stored with the target's.
+
+    It only reads its last window, so its first rows may be gone. It can hold another prompt than the target does,
+    because the target also answers requests without drafts.
+    """
+
+    late = True
+
+    def __init__(self, provider: Any, drafter: Any, session: Any):
+        super().__init__(drafter.runtime, drafter.kv_rows(), session.prefill_chunk, "drafter", extra=True)
+        self.provider, self.drafter, self.session = provider, drafter, session
+        self.window = int(drafter.config.sliding_window)  # 0 if it reads everything.
+        self.prompt: np.ndarray | None = None  # Of the drafting request that begins now.
+
+    def size(self, start: int, end: int) -> int:
+        return super().size(max(start, end - self.window - self.step) if self.window else start, end)
+
+    def _shared(self, tokens: np.ndarray) -> int:
+        """How many of ``tokens`` the drafter has read."""
+
+        held = self.provider._drafter_tokens[:self.drafter.context_length][:len(tokens)]
+        mismatch = np.flatnonzero(held != tokens[:held.size])
+        return int(mismatch[0]) if mismatch.size else int(held.size)
+
+    def _live(self, end: int) -> int:
+        """Up to where, at most ``end``, it can follow the prompt with the rows that it has."""
+
+        live = self.session.align_resume(min(self._shared(self.prompt), end))
+        return live if self.drafter.can_resume(live) else 0
+
+    def _stored(self, kept: Sequence[Any], known: int, end: int) -> Sequence[Any]:
+        """The blocks with the last window before ``end``, if ``kept`` has all of it."""
+
+        first = max(0, end - self.window) if self.window else 0
+        blocks = [block for block in kept if block[2] > first]
+        return blocks if known == end and blocks and blocks[0][1] <= first else ()
+
+    def reaches(self, start: int, end: int, cursor: int) -> bool:
+        held, tags = self.session.held_tokens  # The drafter reads no images, and their tokens are all alike.
+        return start >= self.drafter.kv_start and end <= self._shared(held) and not np.any(tags[:end])
+
+    def _copies(self, block: int, start: int, end: int, cursor: int, only: int | None = None) -> Iterator[tuple[int, int, int]]:
+        first = self.drafter.kv_start
+        return super()._copies(block, start - first, end - first, end - first, only)
+
+    def replays(self, kept: Sequence[Any], known: int, end: int) -> int:
+        """The target makes what the drafter reads. So it reads the last window again if that is nowhere else."""
+
+        if self.prompt is None or self._stored(kept, known, end):
+            return end
+        again = self.session.align_resume(max(0, self.prompt.size - self.window)) if self.window else 0
+        return min(end, max(again, self._live(end)))
+
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        if self.prompt is None:
+            return  # The target reads this prompt without the drafter, which keeps what it has.
+        if self._live(end) == end:
+            return self.drafter.truncate(end)
+        blocks = self._stored(kept, known, end)
+        self.drafter.reset()
+        self.drafter.skip_to(blocks[0][1] if blocks else end)
+        if blocks:
+            self.restore(blocks, blocks[0][1], end)
+            self.drafter.extend_to(end)
+
+
 class MuseGlimmerDFlashTextProvider:
     """DFlash owner for one Muse Glimmer target generator."""
 
@@ -92,7 +157,6 @@ class MuseGlimmerDFlashTextProvider:
         # Token ids behind the drafter's KV rows: the drafter keeps a prefix
         # only while the target session still holds the same tokens.
         self._drafter_tokens = np.zeros(0, dtype=np.int64)
-        self._drafts: PrefixStore | None = None
         self._closed = False
         self.counters = _CycleCounters()
         self.last_load_seconds: float | None = None
@@ -166,54 +230,21 @@ class MuseGlimmerDFlashTextProvider:
             reader, dcfg, target_weights=session.loaded,
             backend=self.target.backend, max_context=session.max_context,
         ))
-        self._drafts = PrefixStore(
-            self._drafter.runtime.free, stored_prefix_budget(self._drafter.runtime, _STORED_DRAFT_BYTES))
+        session.drafter_rows = DrafterRows(self, self._drafter, session)
         self.last_load_seconds = time.perf_counter() - started
         return self._drafter
 
     def _resume(self, session: Any, drafter: Any, prompt_ids: tuple[int, ...]) -> int:
         """Leave the drafter ready for ``prompt_ids`` and return where the prefill starts."""
 
-        if self.target.prefix_cache_mode == "off":
+        session.drafter_rows.prompt = np.asarray(prompt_ids, dtype=np.int64)
+        try:
+            start = self.target.prefix_reuse_start(session, prompt_ids)
+        finally:
+            session.drafter_rows.prompt = None
+        if not start:
             drafter.truncate(0)
-            return 0
-        start = self.target.prefix_reuse_start(session, prompt_ids)
-        held = self._drafter_tokens[:drafter.context_length]
-        mismatch = np.flatnonzero(held[:start] != np.asarray(prompt_ids[:start], dtype=np.int64)[:held.size])
-        live = session.align_resume(int(mismatch[0]) if mismatch.size else min(start, held.size))
-        if not drafter.can_resume(live):
-            live = 0
-        rows, window = session.prefill_chunk, int(drafter.config.sliding_window)
-        if live < session.align_resume(held.size):
-            self._store_draft(drafter, held, rows)
-        if live < start and window:
-            # The drafter only reads its last window. Take that from the store,
-            # or let the target read it again to produce the features for it.
-            blocks, first = [], start
-            keys = prefix_keys(prompt_ids[:start], range(rows, start + 1, rows))
-            while first > max(0, start - window):
-                entry = self._drafts.get(keys[first])
-                if entry is None:
-                    break
-                blocks.insert(0, entry.state)
-                first -= rows
-            else:
-                drafter.load_prefix(blocks, first, rows)
-                return start
-            again = min(start, session.align_resume(max(0, len(prompt_ids) - window)))
-            if again > live:
-                drafter.reset()
-                drafter.skip_to(again)
-                return again
-        drafter.truncate(live)
-        return live
-
-    def _store_draft(self, drafter: Any, held: np.ndarray, rows: int) -> None:
-        size = drafter.prefix_block_bytes(rows)
-        for end, key in prefix_keys(held, range(rows, held.size + 1, rows)).items():
-            if end - rows >= drafter.kv_start:
-                self._drafts.add(key, end, size, save=lambda: self._drafts.save_copy(
-                    drafter.runtime, size, lambda block: drafter.save_prefix(block, end - rows, rows)))
+        return start
 
     @property
     def draft_kv_start(self) -> int:
@@ -265,17 +296,8 @@ class MuseGlimmerDFlashTextProvider:
             return
         self._closed = True
         drafter, self._drafter = self._drafter, None
-        try:
-            self.clear_prefixes()
-        finally:
-            if drafter is not None:
-                drafter.close()
-
-    def clear_prefixes(self) -> None:
-        """Release the stored drafter rows. The caller holds the target's lock."""
-
-        if self._drafts is not None:
-            self._drafts.clear()
+        if drafter is not None:
+            drafter.close()
 
     # -- request validation ------------------------------------------------
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:

@@ -510,7 +510,9 @@ class PromptReuse:
                 else:
                     run.answer, run.missed = None, "restore_failed"
                 tail = entry if run.start and state.follows else None
-            self._resume_late(state, names, run.start)
+            run.start = self._resume_late(state, names, run.start, (ids, tags))
+            while tail is not None and tail.tokens > run.start:
+                tail = tail.parent
         except BaseException:
             run.close()
             raise
@@ -615,18 +617,32 @@ class PromptReuse:
             return False
         return True
 
-    def _resume_late(self, state: SessionState, names: dict[int, bytes], start: int) -> None:
-        """Tell the parts that may be behind where the session goes on, with the most that is stored of each."""
+    def _resume_late(self, state: SessionState, names: dict[int, bytes], start: int,
+                     prompt: tuple[np.ndarray, Any] | None = None) -> int:
+        """Tell the parts that may be behind where the session goes on, with the most that is stored of each.
+
+        They can ask it to read some of the ``prompt`` again, if it can go back. Returns where it goes on then.
+        """
 
         with self._lock:
+            stored = []
             for part in state.late:
-                found = next((entry for end, name in sorted(names.items(), reverse=True) if end <= start
-                              and (entry := self._store.peek(name)) is not None and part.kind in entry.state.kept), None)
-                with self._store.borrow(found):
-                    if found is None:
-                        part.resume(None, 0, start)
-                    else:
-                        part.resume(found.state.kept[part.kind], found.tokens, start)
+                last = next((entry for end, name in sorted(names.items(), reverse=True) if end <= start
+                             and (entry := self._store.peek(name)) is not None and part.kind in entry.state.kept), None)
+                links = [] if last is None else last.chain() if part.follows else [last]
+                lacks = [n for n, link in enumerate(links, 1) if part.kind not in link.state.kept]
+                stored.append(links[max(lacks, default=0):])
+            with self._store.hold(*{id(link): link for links in stored for link in links}.values()):
+                late = [(part, [link.state.kept[part.kind] for link in links], links[-1].tokens if links else 0)
+                        for part, links in zip(state.late, stored, strict=True)]
+                again = min((part.replays(kept, known, start) for part, kept, known in late), default=start)
+                if again < start and prompt is not None and state.rewinds(start):
+                    ids, tags = prompt
+                    state.session.resume(ids[:again], None if tags is None else tags[:again])
+                    start = again
+                for part, kept, known in late:
+                    part.resume(kept, known, start)
+        return start
 
     def _add_late(self, state: SessionState, entry: StoredPrefix, start: int, cursor: int) -> None:
         """Store a part that was behind when ``entry`` was stored."""
@@ -699,7 +715,7 @@ class PromptReuse:
 
     def _add(self, state: SessionState, names: dict[int, bytes], start: int, end: int, cursor: int,
              parent: StoredPrefix | None, *, window: bool = False) -> StoredPrefix | None:
-        return self._store.add(names[end], end, state.size(start, end) + (state.window.nbytes if window else 0),
+        return self._store.add(names[end], end, state.size(start, end, cursor) + (state.window.nbytes if window else 0),
                                lambda: state.save(start, end, cursor, self._store.discard, window=window),
                                parent=parent, names=names)
 

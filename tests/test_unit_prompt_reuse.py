@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, Stops, block_bytes
+from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, SessionState, StatePart, Stops, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
@@ -896,7 +896,7 @@ class Behind(StatePart):
         return state.block(self.runtime, self.nbytes) if self.room else None
 
     def resume(self, kept, known, end):
-        assert (kept is None) == (not known) and (kept is None or self.runtime.live.get(kept.ptr) is not None)
+        assert len(kept) == bool(known) and all(block.ptr in self.runtime.live for block in kept)
         self.resumed = known, end
 
 
@@ -969,3 +969,21 @@ def test_without_memory_for_a_late_part_the_rest_is_stored(late_model, setup):
     assert ask(A, drafting(make())) == (last, (0, last))
     setup[1].clear()
     assert not setup[0].live or all(not getattr(entry, "nbytes", 0) for entry in setup[1]._store)
+
+
+def test_a_late_part_can_have_the_session_read_again_only_if_that_can_go_back(late_model, setup):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    ask(A, make())
+    model = drafting(make())
+    model.behind.replays = lambda kept, known, end: end - 2 * STEP
+    start, resumed = ask(A, model)
+    goes_back = SessionState(model).rewinds(last)  # A recurrence cannot, and neither can a ring that has dropped rows.
+    assert start == (last - 2 * STEP if goes_back else last) and resumed == (0, start)
+    # What it read again was stored already, and what comes after that still is.
+    entries = len(setup[1])
+    longer = A + [91] * (2 * STEP)
+    model = drafting(make())
+    model.behind.replays = lambda kept, known, end: end - STEP
+    ask(longer, model)
+    assert ask(longer, make())[0] == (len(longer) - 1) // STEP * STEP and len(setup[1]) > entries

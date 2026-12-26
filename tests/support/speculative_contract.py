@@ -409,6 +409,7 @@ def laguna(monkeypatch, tmp_path):
 
 class _MuseSession:
     max_context = 512
+    drafter_rows = NS(prompt=None)
 
     def __init__(self) -> None:
         self.history = np.zeros(0, dtype=np.int64)

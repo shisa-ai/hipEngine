@@ -113,8 +113,8 @@ class DrafterState(StatePart):
         state.own(HostCopy(copy.nbytes), HostCopy.free)
         return copy
 
-    def resume(self, kept: Any | None, known: int, end: int) -> None:
-        self.drafter.copy, self.drafter.start = kept, end
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        self.drafter.copy, self.drafter.start = kept[-1] if kept else None, end
 
 
 class PromptSlot:

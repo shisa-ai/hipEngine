@@ -17,12 +17,11 @@ import numpy as np
 import pytest
 
 from hipengine.generation.engine_loop import _SubmitPollTextRunner
-from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider
+from hipengine.generation.muse_glimmer_dflash import DrafterRows, MuseGlimmerDFlashTextProvider
 from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator, prefix_cache_telemetry
 from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages, RecentImages
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
 from hipengine.kernels.cpu_reference.muse_glimmer import MuseGlimmerConfig
-from hipengine.kvcache.prefix_store import PrefixStore
 from hipengine.kvcache.prompt_parts import block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
@@ -384,12 +383,12 @@ class _Drafter:
 
     kv_start = MuseGlimmerDFlashDrafter.kv_start
     context_length = MuseGlimmerDFlashDrafter.context_length
-    for _name in ("can_resume", "reset", "skip_to", "truncate", "prefix_block_bytes", "save_prefix", "load_prefix"):
+    for _name in ("can_resume", "reset", "skip_to", "truncate", "kv_rows", "extend_to"):
         locals()[_name] = getattr(MuseGlimmerDFlashDrafter, _name)
 
-    def __init__(self, window: int) -> None:
+    def __init__(self, window: int, runtime: _HostMemory) -> None:
         self.config = SimpleNamespace(sliding_window=window, n_layers=1, n_kv_heads=1, head_dim=2)
-        self.runtime, self.max_context, self._kv_capacity = _HostMemory(), 64, 64
+        self.runtime, self.max_context, self._kv_capacity = runtime, 64, 64
         self._ctx_len = self._kv_start = 0
         self.arrays, self._kv = _kv(1, 64, 2)
 
@@ -406,42 +405,103 @@ def _draft_turns(window: int = 10):
     gen, s, ask = _conversations()
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
     provider.target, provider._drafter_tokens = gen, np.zeros(0, np.int64)
-    drafter = _Drafter(window)
-    provider._drafts = PrefixStore(drafter.runtime.free, 1 << 20)
-    gen._speculative_provider = provider
+    drafter = _Drafter(window, s.runtime)
+    s.drafter_rows, gen._speculative_provider = DrafterRows(provider, drafter, s), provider
 
     def turn(ids):
+        """A drafting request. What its drafter reads next is its last window, and every row there is from this prompt."""
+
         start = provider._resume(s, drafter, tuple(ids))
-        # What the drafter reads next is its last window, and every row there is from this prompt.
-        assert drafter.context_length == start and len(ids) - drafter.kv_start >= min(len(ids), window)
+        assert drafter.context_length == start and len(ids) - drafter.kv_start >= min(len(ids), window or 64)
         assert drafter.rows() == ids[drafter.kv_start:start]
+        assert s.drafter_rows.prompt is None
+        for n, a in enumerate(s.arrays):
+            np.testing.assert_array_equal(a[:start, 0], np.asarray(ids[:start]) + 1000 * n)
         ask(ids)
         drafter.fill(ids)
         provider._drafter_tokens = np.asarray(ids)
         return start
 
-    return provider, drafter, ask, turn
+    return gen, drafter, ask, turn, s
 
 
-def test_draft_rows_return_with_their_conversation() -> None:
-    provider, drafter, _ask, turn = _draft_turns()
+def _stored_rows(gen) -> list[int]:
+    """Where stored prompts have rows of the drafter."""
+
+    return sorted(entry.tokens for entry in gen._reuse._store if any(kind[0] == "drafter" for kind in entry.state.kept))
+
+
+@pytest.mark.parametrize("window", [10, 0])
+def test_draft_rows_return_with_their_conversation(window) -> None:
+    gen, drafter, _ask, turn, _s = _draft_turns(window)
     first, second = list(range(100, 134)), list(range(200, 234))
     assert turn(first) == 0
-    assert turn(first + [1]) == 32 and len(provider._drafts) == 0
+    assert turn(first + [1]) == 32 and not len(gen._reuse)
     assert turn(second) == 0
-    assert turn(first + [1, 2]) == 32 and drafter.kv_start == 16
+    assert _stored_rows(gen) == [8, 16, 24, 32]
+    assert turn(first + [1, 2]) == 32 and drafter.kv_start == (16 if window else 0)
     assert turn(second + [3]) == 32
-    provider.target.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
-    assert not drafter.runtime.live and not len(provider._drafts)
+    assert gen._reuse.nbytes == sum(map(len, drafter.runtime.live.values()))
+    gen.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
+    assert not drafter.runtime.live and turn(second + [3, 4]) == 0
 
 
 def test_missing_draft_rows_cost_one_window_not_the_prompt() -> None:
-    provider, drafter, ask, turn = _draft_turns()
+    gen, drafter, ask, turn, _s = _draft_turns()
     first = list(range(100, 140))
     assert ask(first) == 0  # A sampled request: the target reads it and the drafter does not.
     assert turn(first + [1]) == 24  # 40 tokens are cached; the drafter needs the last ten.
-    provider.target.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
-    assert turn(first + [1, 2]) == 0
+    # The rows that it has read now are stored where the target's are, and bring it back after somebody else.
+    ask(list(range(200, 240)))
+    assert _stored_rows(gen) == [32, 40]
+    assert turn(first + [1, 2]) == 40 and drafter.kv_start == 24
+
+
+def test_a_request_without_drafts_leaves_the_drafter_what_it_has() -> None:
+    gen, drafter, ask, turn, _s = _draft_turns()
+    first, second = list(range(100, 134)), list(range(200, 234))
+    turn(first)
+    assert ask(second) == 0 and drafter.rows() == first
+    assert ask(first + [1]) == 32
+    assert turn(first + [1, 2]) == 32 and drafter.kv_start == 0
+    # Its rows are those of a prompt that the target no longer holds. They are not stored as those of the other one.
+    ask(second + [3])
+    ask(first + [1, 2, 3])
+    rows = {entry.tokens for entry in gen._reuse._store
+            for name in [entry.names.get(8)] if name == gen._reuse._store.names(second, None, gen._reuse._grid[1]).get(8)
+            if any(kind[0] == "drafter" for kind in entry.state.kept)}
+    assert not rows
+
+
+def test_rows_of_a_text_are_not_stored_with_an_image_that_has_the_same_tokens() -> None:
+    gen, _drafter, ask, turn, s = _draft_turns()
+    ids = list(range(100, 134))
+    turn(ids)
+    with s.image_input(_images(34, 2, 8, 12)):
+        assert ask(ids) == 0
+    assert _stored_rows(gen) == [8, 16, 24, 32]  # Those of the text, which the image has overwritten.
+    ask(list(range(200, 234)))
+    assert len(gen._reuse) == 8 and _stored_rows(gen) == [8, 16, 24, 32]
+
+
+def test_a_failed_copy_leaves_the_drafter_without_rows_it_does_not_have() -> None:
+    gen, drafter, _ask, turn, _s = _draft_turns()
+    first = list(range(100, 134))
+    turn(first)
+    turn(list(range(200, 234)))
+    copy, mine = drafter.runtime.memcpy, {a.ctypes.data + n * 4 for a in drafter.arrays for n in range(64)}
+
+    def memcpy(dst, src, size, kind):
+        if dst in mine:
+            raise ValueError("the copy failed")
+        copy(dst, src, size, kind)
+
+    drafter.runtime.memcpy = memcpy
+    with pytest.raises(ValueError, match="the copy failed"):
+        turn(first + [1])
+    drafter.runtime.memcpy = copy
+    assert drafter.rows() == []
+    assert turn(first + [1, 2]) == 32
 
 
 def test_a_streamed_draft_reply_reports_its_reuse() -> None:

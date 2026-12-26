@@ -246,9 +246,16 @@ class StatePart:
 
         ``kept`` is what was saved, and before it what it follows."""
 
-    def resume(self, kept: Any | None, known: int, end: int) -> None:
-        """For a ``late`` part, in place of ``restore``: the session goes on from ``end``, and the longest stored
-        state of this part is ``kept``, which knows ``known`` tokens. The part decides what to do about the rest."""
+    def replays(self, kept: Sequence[Any], known: int, end: int) -> int:
+        """For a ``late`` part of a session that can go on from ``end``: from where it should read again instead, so that
+        this part gets what it lacks. ``kept`` and ``known`` are those of ``resume``."""
+
+        return end
+
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        """For a ``late`` part, in place of ``restore``: the session goes on from ``end``. The longest stored state of
+        this part comes last in ``kept`` and knows ``known`` tokens, and before it is what it follows. There may be
+        none. The part decides what to do about the rest."""
 
         raise NotImplementedError
 
@@ -541,10 +548,11 @@ class SessionState:
                 layout = [row for row in layout if not 0 < row.window <= self.step]
         return CopiedRows(self.session.runtime, layout, self.step)
 
-    def size(self, start: int, end: int) -> int:
-        """Device memory to store what comes after ``start``."""
+    def size(self, start: int, end: int, cursor: int | None = None) -> int:
+        """Device memory to store what comes after ``start``, for a session that stands at ``cursor`` if that is known."""
 
-        return sum(part.size(start, end) for part in (*self.parts, *self.late))
+        late = [part for part in self.late if cursor is None or part.reaches(start, end, cursor)]
+        return sum(part.size(start, end) for part in (*self.parts, *late))
 
     def bytes_of(self, tokens: int) -> int:
         """Memory to store a prompt of this length once."""
@@ -577,7 +585,7 @@ class SessionState:
         same &= tags[:n] == (0 if held_tags is None else np.asarray(held_tags, np.uint64)[:n])
         common = n if same.all() else int(np.argmin(same))
         common -= common % self.step
-        return common if common == len(held) or all(part.rewinds(len(held)) for part in self.parts) else 0
+        return common if common == len(held) or self.rewinds(len(held)) else 0
 
     def save(self, start: int, end: int, cursor: int, discard: Callable[[StoredState], None], *,
              window: bool = False) -> StoredState | None:
@@ -601,6 +609,11 @@ class SessionState:
 
         return [part for part in self.parts if part.exists(end)
                 and not (part.kind in stored.kept or link and not part.follows)]
+
+    def rewinds(self, held: int) -> bool:
+        """Whether the session, which holds ``held`` tokens, can go on from any full step before that."""
+
+        return all(part.rewinds(held) for part in self.parts)
 
     def restore(self, chain: Sequence[StoredState], done: int, end: int) -> None:
         for part in self._all():

@@ -250,10 +250,6 @@ class MuseGlimmerGGUFGenerator:
         """Bind the serving prefix-cache mode (``--prefix-cache``)."""
 
         self._reuse.configure(config)
-        if self._reuse.mode == "off":
-            with self._lock:  # A request may be copying the drafter's rows.
-                if self._speculative_provider is not None:
-                    self._speculative_provider.clear_prefixes()
 
     def with_room(self, make: Any) -> Any:
         """``make()``, for which stored prompts give way when memory is short."""

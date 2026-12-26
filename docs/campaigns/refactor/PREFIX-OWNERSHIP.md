@@ -17,7 +17,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it. [One drafter](#what-p3-leaves) still has a store of its own, for P5 | Generators no longer implement common policy |
+| **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it, and so do [all drafters](#a-drafter-may-be-behind) | Generators no longer implement common policy |
 | **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) and Hy4's [sliding windows](#hy4s-sliding-windows). All of them follow [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
@@ -106,7 +106,7 @@ Read from the code on 26 December 2026.
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
 | Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
-| Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
+| Muse Glimmer | Live session and copied blocks, with DFlash also the drafter's rows | `PromptReuse` | 1,024 tokens | The same |
 | NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last multiple of 512 tokens, the one before if the prompt ends just behind it, and where two prompts parted | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
@@ -128,7 +128,7 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 | --- | --- | --- |
 | Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too | Done |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
-| What names a prefix? | Token ids and image tags in the coordinator. The store of Muse Glimmer's drafter leaves the tags out. No image request reaches it today | Done; the drafters in P5 |
+| What names a prefix? | Token ids and image tags in the coordinator | Done |
 | Who may reuse? | Content decides, now in Laguna too. It needed a `resident_session_key`. That key is no condition for reuse any more, and `append_none` still keeps a session from being used again | Done |
 | Where to save? | The coordinator: the last steps before the end, a few stops, or where two prompts parted. A family states which positions are possible and what one costs | Done |
 | What to drop first? | `eviction_order`: every conversation's latest turn stays longer than its earlier ones | Done |
@@ -202,7 +202,7 @@ What changed for users of these models: turning the cache off no longer waits fo
 
 `test_unit_prompt_reuse.py` has the small form of the P6 test: a model with one full and one sliding attention layer, which states these facts and reuses prompts, with the logits of a cold run. It found one rule that no family needed so far: a ring that has dropped rows cannot go back, so a session that stays must not offer an earlier beginning. The generator still has to call the coordinator around its prefill loop. Moving that call into shared code is the rest of P6.
 
-Muse Glimmer's drafter keeps its own store until the last stage.
+Muse Glimmer's drafter kept its own store until [P5](#a-drafter-may-be-behind).
 
 ### What the next families have to show
 
@@ -420,11 +420,7 @@ A full cache can hold rows from which nothing resumes any more, up to 0.8 GiB in
 
 ### What P3 leaves
 
-No generator decides any more what its target stores, finds or drops. One drafter still does:
-
-| Store | Why it is not in the coordinator yet |
-| --- | --- |
-| Muse Glimmer's DFlash rows, `PrefixStore` | Without them the target reads its last window again, so the drafter answers with a position. That is the contract of [P5](#what-qwen-needs-from-the-contracts). No weights were here to check a change |
+No generator decides any more what it stores, finds or drops. The last store beside the coordinator, that of Muse Glimmer's drafter, went in [P5](#a-drafter-may-be-behind).
 
 Laguna keeps its last conversation in the live session and has no store. A session of its own with several conversations would be a new feature.
 
@@ -473,8 +469,11 @@ What to do about the gap is the drafter's own decision:
 | --- | --- | --- |
 | Qwen GGUF on shared pages | The drafter's K/V has zeros there. It reads the rest of the prompt with the target | The target's hidden rows are gone. To have them, the target would have to read again |
 | DMS | The drafter reads the target's hidden rows for the gap | They are stored with the prompt |
+| Muse Glimmer with DFlash | The target reads the drafter's last window again | The drafter reads nothing but that window, and the target's session can go back |
 
-`PrefixCheckpointStore` is gone, with its lookup, budget, eviction and pairing with the target's prompts. A drafter's copy is on the host and never changes, so it needs no loan and no release of its own. The entry limit `HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES` went with it.
+So a late part may also ask the session to read some of the prompt again. The coordinator allows that only if all other parts can go back, and moves the session itself. Muse Glimmer's drafter keeps its own rows while the target answers somebody else, and they are stored only where the target holds the same prompt. An image has the same tokens as any other image, and the drafter reads none, so its rows are never stored with one.
+
+`PrefixCheckpointStore` is gone, with its lookup, budget, eviction and pairing with the target's prompts. So is the `PrefixStore` of Muse Glimmer's drafter, with its limit of 1 GiB: its rows now count in the budget of stored prompts. There are no weights of Muse Glimmer here, so that change ran only in tests with stand-ins for the model. A drafter's copy is on the host and never changes, so it needs no loan and no release of its own. The entry limit `HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES` went with it.
 
 What a gap costs, on Qwen3.8-27B Q4_K_M through the server (`zbook`, gfx1151), with three prompts of about 1,400 tokens that resume at 1,280, and 64 tokens of output:
 
