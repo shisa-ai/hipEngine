@@ -73,7 +73,7 @@ def test_grouped_projections(live):
     up_raw, up = experts(rng, e, n, k)
     ids = rng.integers(0, e, (live, 1))
     plan = expert_tile_plan(ids)
-    rows, tiles, valid = plan["rows"], plan["tiles"], plan["rowmask"].astype(bool)
+    rows, count, valid = plan["rows"], len(plan["units"]), plan["rowmask"].astype(bool)
     x = rng.standard_normal((live, k), dtype=np.float32)
     x[2::5] *= 1e-20
     x[3::7] = 0
@@ -86,20 +86,50 @@ def test_grouped_projections(live):
     ref_u = np.stack([up[i] @ v.astype("f8") for i, v in zip(ids[:, 0], x)])
     with Device() as d:
         xp, sp, gp, upp = d.up(x), d.up(spiky), d.up(gate_raw), d.up(up_raw)
-        src, mask, te, tr, tc, route = (d.up(plan[f]) for f in (
-            "row_src", "rowmask", "tile_expert", "tile_row0", "tile_cnt", "row_route"))
+        src, mask, te, units, tc, route = (d.up(plan[f]) for f in (
+            "row_src", "rowmask", "tile_expert", "units", "tile_cnt", "row_route"))
         parts, scale = d.alloc((rows, k), np.float16), d.alloc((rows, k // 256), np.float32)
         out = d.output(live, n)
         for source, ref in ((sp, ref_s), (xp, ref_g)):
             int4_g128_stage(source, src, mask, parts, scale, rows, k, **d.opts)
-            int4_g128_gemm(parts, scale, gp, te, tr, tc, route, out + n * 4, rows, n, k, tiles, **d.opts)
+            int4_g128_gemm(parts, scale, gp, te, units, tc, route, out + n * 4, rows, n, k, count, **d.opts)
             assert rel_l2(d.read(out, live, n), ref) <= 2e-3
         fused = d.output(rows, n)
-        int4_g128_gate_up(parts, scale, gp, upp, te, tr, tc, fused + n * 4, rows, n, k, tiles, limit, **d.opts)
+        int4_g128_gate_up(parts, scale, gp, upp, te, units, tc, fused + n * 4, rows, n, k, count, limit, **d.opts)
         y = d.read(fused, rows, n)
         assert (y[~valid] == GUARD).all()
         ref = silu_product(ref_g, ref_u, limit)[plan["row_route"][valid]]
         assert rel_l2(y[valid], ref) <= 2e-3
+
+
+def test_packed_experts_match_float64():
+    """Gate and up into packed FP16, the down projection into FP16, and its weighted sum."""
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
+        int4_g128_gate_up, int4_g128_gemm, int4_g128_stage, int4_g128_weighted_sum,
+    )
+
+    rng, tokens, routes, n, e, limit = np.random.default_rng(5), 70, 4, 512, 6, 10.0
+    (gate_raw, gate), (up_raw, up), (down_raw, down) = (experts(rng, e, n, n) for _ in range(3))
+    ids = np.stack([rng.choice(e, routes, replace=False) for _ in range(tokens)])
+    plan, x = expert_tile_plan(ids), rng.standard_normal((tokens, n), dtype=np.float32)
+    weights, rows, count = rng.random((tokens, routes), dtype=np.float32), plan["rows"], len(plan["units"])
+    want = np.zeros((tokens, n))
+    for t in range(tokens):
+        for r, i in enumerate(ids[t]):
+            v = x[t].astype("f8")
+            want[t] += weights[t, r] * (down[i] @ silu_product(gate[i] @ v, up[i] @ v, limit))
+    with Device() as d:
+        src, mask, te, units, tc, route = (d.up(plan[f]) for f in (
+            "row_src", "rowmask", "tile_expert", "units", "tile_cnt", "row_route"))
+        parts, packed = d.alloc((rows, n), np.float16), d.alloc((rows, n), np.float16)
+        scale, scales = d.alloc((rows, n // 256), np.float32), d.alloc((rows, n // 256), np.float32)
+        half, out = d.alloc((tokens * routes, n), np.float16), d.output(tokens, n)
+        int4_g128_stage(d.up(x), src, mask, parts, scale, rows, n, **d.opts)
+        int4_g128_gate_up(parts, scale, d.up(gate_raw), d.up(up_raw), te, units, tc, packed, rows, n, n, count, limit,
+                          packed_scale=scales, **d.opts)
+        int4_g128_gemm(packed, scales, d.up(down_raw), te, units, tc, route, half, rows, n, n, count, half=True, **d.opts)
+        int4_g128_weighted_sum(half, d.up(weights), out + n * 4, tokens, routes, n, **d.opts)
+        assert rel_l2(d.read(out, tokens, n), want) <= 3e-3
 
 
 @pytest.mark.parametrize("rows,routes", [(1, 1), (1, 16), (7, 7), (16, 16), (33, 33), (5, 80), (31, 496), (4096, 4096)])

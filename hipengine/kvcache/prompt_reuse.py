@@ -109,6 +109,24 @@ class PromptRun:
             if self._state.follows and self._tail is None and end >= self._state.step:
                 self._names = {}  # No room: a later step is useless without this one.
 
+    @contextmanager
+    def reading(self, start: int, end: int) -> Iterator[None]:
+        """Around one prefill call that reads up to ``end``, for a session that can copy its windows on the way."""
+
+        state = self._state
+        window = state.window if self._names else None
+        try:
+            if window is not None:
+                steps = range(start // state.step * state.step + state.step, end, state.step)
+                window.expect([at for at in steps if self._reuse._wants_window(state, self._names, at)])
+                state.session.captures = window.written
+            yield
+            self.done(end)
+        finally:
+            if window is not None:
+                state.session.captures = None
+                window.forget()
+
     def here(self, tokens: Sequence[int], tags: Any = None) -> None:
         """The session holds ``tokens`` now, perhaps some that it generated. Store that, if a step ends here.
 
@@ -319,6 +337,16 @@ class PromptReuse:
                     return None
         return tail
 
+    def _wants_window(self, state: SessionState, names: dict[int, bytes], end: int) -> bool:
+        """Whether to keep the sliding windows at ``end``: early shared instructions, both possible ends
+        of a turn, and a fork that was not seen before."""
+
+        step = state.step
+        if end <= 4 * step or end >= (len(names) - 1) * step:
+            return True
+        with self._lock:
+            return self._store.get(names[end]) is not None and names[end + step] not in self._store
+
     def _save_one(self, state: SessionState, names: dict[int, bytes], end: int, cursor: int,
                   parent: StoredPrefix | None) -> StoredPrefix | None:
         with self._lock:
@@ -330,13 +358,10 @@ class PromptReuse:
                     return None
                 self._store.remove(old)
                 old = None
-            # Keep early shared instructions and both possible ends of a turn. A replay
-            # through a previously unseen fork can now supply its missing window too.
+            # A replay through a previously unseen fork can now supply its missing window too.
             size, snapshot = state.nbytes, False
             if state.window:
-                step = state.step
-                snapshot = (end <= 4 * step or end >= (len(names) - 1) * step
-                            or (old is not None and names[end + step] not in self._store))
+                snapshot = state.window.reaches(end, cursor) and self._wants_window(state, names, end)
                 if snapshot and old is not None:
                     if not state.resumable(old.state):
                         self._store.extend(old, state.window.nbytes,

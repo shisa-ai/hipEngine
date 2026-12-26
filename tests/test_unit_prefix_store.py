@@ -51,7 +51,7 @@ class HostMemory:
 def session(runtime, capacity, ring, position=0):
     """A session whose stored rows spell their own position, as prefill would leave them."""
     s = object.__new__(Hy4DeviceSession)
-    s.runtime, s.capacity, s.rows, s._rank = runtime, capacity, ROWS, RANK
+    s.runtime, s.capacity, s._piece, s._rank = runtime, capacity, ROWS, RANK
     s.cfg = SimpleNamespace(pool=POOL, index_key=KEY, sliding=(False, True), window=ROWS + 1,
                             engram=SimpleNamespace(ngram_size=3))
     s.position, s.history, s.failed, s._closed, s._upload_used = position, (), False, False, 0
@@ -150,7 +150,7 @@ def test_hy41_long_turn_under_the_previous_cache_budget():
 
     def fresh():
         s = object.__new__(Hy4DeviceSession)
-        s.runtime, s.capacity, s.rows, s._rank = runtime, 262144, 512, 576
+        s.runtime, s.capacity, s._piece, s._rank = runtime, 262144, 512, 576
         s.cfg = SimpleNamespace(pool=4, index_key=128, window=512, engram=SimpleNamespace(ngram_size=3),
                                 sliding=[False] * 12 + [True] * 30)
         s._closed = s.failed = False

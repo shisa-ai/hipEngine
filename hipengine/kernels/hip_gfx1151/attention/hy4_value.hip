@@ -23,18 +23,6 @@ __global__ void pack_rows(const float* __restrict__ p, h16* __restrict__ packed,
   packed[(row % heads * tiles + t) * tokens + row / heads] = v;
 }
 
-__global__ void pack_latents(const float* __restrict__ keys, h16* __restrict__ packed,
-                             int dim, int rank, int seq) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= rank) return;
-  const int start = blockIdx.y * 16;
-  h16 v = {};
-#pragma unroll
-  for (int j = 0; j < 16; ++j)
-    if (start + j < seq) v[j] = keys[(start + j) * dim + col];
-  packed[blockIdx.y * rank + col] = v;
-}
-
 // Which keys the softmax keeps: positions up to the query's, inside the window,
 // with cache rows holding the newest ring_rows positions once a ring has wrapped.
 struct View {
@@ -49,7 +37,26 @@ struct View {
     }
     return low < pos0 + stop && (window <= 0 || high > pos0 + first - window);
   }
+  // Whether any query of the chunk sees this cache row.
+  __device__ bool holds(int key) const {
+    const int pos = ring ? last - (last - key + ring) % ring : key;
+    return pos <= last && (window <= 0 || pos > pos0 - window);
+  }
 };
+
+// Keys outside every window become zero. With a zero weight they would still change
+// how the unit rounds the small products next to them, and a restored ring lacks them.
+__global__ void pack_latents(const float* __restrict__ keys, h16* __restrict__ packed,
+                             int dim, int rank, int seq, View view) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= rank) return;
+  const int start = blockIdx.y * 16;
+  h16 v = {};
+#pragma unroll
+  for (int j = 0; j < 16; ++j)
+    if (start + j < seq && view.holds(start + j)) v[j] = keys[(start + j) * dim + col];
+  packed[blockIdx.y * rank + col] = v;
+}
 
 // Eight waves share a 128 by 128 output tile. Scores read head-major Q
 // and write head-major scores. Values write token-major rows.
@@ -174,7 +181,7 @@ extern "C" int hipengine_hy4_value_wmma(const float* keys, const float* p, float
   pack_rows<<<(rows * tiles + 255) / 256, 256, 0, stream>>>(p, scratch, rows, seq, tiles, 1);
   hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
-  pack_latents<<<dim3((rank + 127) / 128, tiles), 128, 0, stream>>>(keys, latent, dim, rank, seq);
+  pack_latents<<<dim3((rank + 127) / 128, tiles), 128, 0, stream>>>(keys, latent, dim, rank, seq, view);
   status = hipGetLastError();
   if (status != hipSuccess) return status;
   if (tokens < 128)

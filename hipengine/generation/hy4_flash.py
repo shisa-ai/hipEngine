@@ -23,6 +23,9 @@ _PREFILL = "grouped_fp16_wmma_prefill_f32"
 _GATE_UP = "grouped_fp16_wmma_swiglu_f32"
 _DECODE = "selected_dot4_decode_f32"
 _SHARED = "selected_dot4_shared_rows_f32"
+# Tokens that share one pass over the experts. A chunk of 512 reads nearly all of
+# their 76.6 GB for about 16 rows each, which memory bandwidth alone holds to 0.7 ms per token.
+_CHUNK = 4096
 
 
 class Hy4FlashGenerator(Hy4GGUFGenerator):
@@ -38,6 +41,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
 
         weights._g128_gemm = resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_PREFILL)
         weights._g128_gate_up = resolve(backend=self.backend, layer="moe_gate_up", quant=INT4_G128.name, variant=_GATE_UP)
+        weights.prefill_rows = _CHUNK
 
     def _bind_expert_decode(self, weights):
         from hipengine.kernels.registry import resolve
@@ -71,7 +75,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
         from hipengine.runtime.hy4_dfly import Hy4DflySession
 
         return Hy4DflySession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
-                              drafter=self.model.dfly, make_room=self._make_room)
+                              rows=self._chunk_rows(prompt_length), drafter=self.model.dfly, make_room=self._make_room)
 
     # Images: the chat template renders a placeholder for each typed part.
     _vision = _recent_images = None

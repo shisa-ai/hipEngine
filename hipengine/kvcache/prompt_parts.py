@@ -132,8 +132,10 @@ class CopiedRows(StatePart):
 
         return all(held <= a.held * a.tokens for a in self.layout)
 
-    def _copies(self, block: int, first: int, end: int) -> Iterator[tuple[int, int, int]]:
+    def _copies(self, block: int, first: int, end: int, only: int | None = None) -> Iterator[tuple[int, int, int]]:
         """(address in the session, address in the block, bytes) for the step at ``first`` in a session that ends at ``end``.
+
+        ``only`` picks the array at one address.
 
         A ring holds only its latest rows, so an early step may have none left there.
         """
@@ -141,7 +143,7 @@ class CopiedRows(StatePart):
         for array in self.layout:
             base, rows = first // array.tokens, self.step // array.tokens
             row = max(base, end // array.tokens - array.held)
-            while row < base + rows:
+            while row < base + rows and only in (None, array.ptr):
                 at = row % array.held
                 count = min(base + rows - row, array.held - at)
                 yield array.ptr + at * array.row_bytes, block + (row - base) * array.row_bytes, count * array.row_bytes
@@ -172,6 +174,39 @@ class WindowRows(CopiedRows):
     def __init__(self, runtime, layout, step):
         super().__init__(runtime, layout, step)
         self.kind = ('window', self.kind)
+        self._early: dict[int, StoredState] = {}  # Steps inside the chunk that is being read, by their end.
+
+    def expect(self, ends: Sequence[int]) -> None:
+        """Get ready to copy the windows at ``ends``, which the ring will have dropped after the chunk."""
+        self.forget()
+        for end in ends:
+            state = StoredState()
+            block = state.block(self.runtime, self.nbytes)
+            if block is None:
+                return
+            state.kept[self.kind] = block
+            self._early[end] = state
+
+    def forget(self) -> None:
+        while self._early:
+            self._early.popitem()[1].release()
+
+    def written(self, ptr: int, end: int) -> None:
+        """The session has written the array at ``ptr`` up to ``end``."""
+        state = self._early.get(end)
+        if state is not None:
+            for held, saved, size in self._copies(state.kept[self.kind], end - self.step, end, ptr):
+                self.runtime.memcpy(saved, held, size, HipMemcpyKind.DEVICE_TO_DEVICE)
+
+    def reaches(self, end: int, cursor: int) -> bool:
+        return end in self._early or super().reaches(end, cursor)
+
+    def save(self, state: StoredState, end: int, cursor: int) -> int | None:
+        early = self._early.pop(end, None)
+        if early is None:
+            return super().save(state, end, cursor)
+        state.own(early, StoredState.release)
+        return early.kept[self.kind]
 
     def restore(self, kept: Sequence[int], done: int, end: int) -> None:
         # Masked slots still enter value products. Never multiply a zero weight by stale NaNs.
@@ -291,8 +326,7 @@ class SessionState:
         return CopiedRows(self.session.runtime, layout, self.step)
 
     def reaches(self, end: int, cursor: int) -> bool:
-        return (not self.window or self.window.reaches(end, cursor)) and all(
-            part.reaches(end, cursor) for part in self.parts)
+        return all(part.reaches(end, cursor) for part in self.parts)
 
     def fits(self, stored: StoredState) -> bool:
         return all(part.fits(stored) for part in self.parts)

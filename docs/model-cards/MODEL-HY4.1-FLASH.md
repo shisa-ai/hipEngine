@@ -43,21 +43,25 @@ Keep the checkpoint on a fast local SSD. The latent KV cache is FP32.
 
 ## Speed
 
-Measured 2026-12-24 on Strix Halo (Radeon 8060S) with
+Measured 2026-12-26 on Strix Halo (Radeon 8060S) with
 [`hy41_bench.py`](../../scripts/hy41_bench.py): 129 greedy tokens, one request,
-one warmup, medians of three runs. Rates average the prompts of each row
-([results](../../benchmarks/results/2026-12-24-gfx1151-hy41-flash.json)).
+one warmup, medians of three runs, no reused prompts. Rates average the prompts
+of each row ([results](../../benchmarks/results/2026-12-26-gfx1151-hy41-flash.json)).
 
 | Prompt | Prefill | Decode, drafter off | Decode, drafter on | Range, drafter on |
 | --- | ---: | ---: | ---: | ---: |
-| 10 chat turns, 48-91 tokens | 153 tok/s | 19.2 tok/s | 33.4 tok/s | 26.7-50.8 |
-| 3 prompts, about 520 tokens | 404 tok/s | 18.7 tok/s | 30.3 tok/s | 26.8-35.4 |
-| 3 prompts, about 2,060 tokens | 420 tok/s | 17.9 tok/s | 29.5 tok/s | 24.2-41.2 |
-| 3 prompts, about 4,100 tokens | 408 tok/s | 17.8 tok/s | 32.8 tok/s | 30.7-35.7 |
+| 10 chat turns, 48-91 tokens | 189 tok/s | 19.2 tok/s | 33.6 tok/s | 25.5-49.4 |
+| 3 prompts, about 520 tokens | 570 tok/s | 18.7 tok/s | 31.1 tok/s | 25.8-36.1 |
+| 3 prompts, about 2,060 tokens | 867 tok/s | 17.9 tok/s | 30.8 tok/s | 24.5-39.7 |
+| 3 prompts, about 4,100 tokens | 916 tok/s | 17.8 tok/s | 32.6 tok/s | 30.6-35.1 |
+
+[Prompts of exact lengths](../../benchmarks/results/2026-12-26-gfx1151-hy41-prefill-lengths.json)
+run at 706 tok/s for 512 tokens, 840 for 1,024, 939 for 4,096 and 888 for 16,384.
+Their text repeats. Text whose Engram rows are not cached yet waits for the SSD:
+913 tok/s instead of 967 at 4,096 tokens in one comparison.
 
 On the [release workload](../../benchmarks/results/2026-12-24-gfx1151-hy41-release/rates.json)
-used for the README table, prefill is 427.1 tok/s at 4,096 tokens. Decode after
-512 tokens is 19.0 tok/s with the drafter off and 37.0 with it on (24.3-50.8).
+of 2026-12-24, before the faster prefill, decode after 512 tokens is 19.0 tok/s with the drafter off and 37.0 with it on (24.3-50.8).
 Those prompts repeat a short text, which can favour drafting.
 
 Plain decode is limited by memory bandwidth: almost all of a pass reads
@@ -86,13 +90,18 @@ prefill bit for bit, including 24 further decoded tokens.
 
 The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
 passes for `production` against `strict`
-([report](../../benchmarks/results/2026-12-24-gfx1151-hy41-flash-quality.json)):
+([report](../../benchmarks/results/2026-12-26-gfx1151-hy41-flash-quality.json)):
 
-- **Likelihood:** 0.0019 nats/token better than `strict` over 3,349 gold
-  tokens. The worst category is code, 0.0024 worse (limit 0.02).
+- **Likelihood:** 0.0023 nats/token better than `strict` over 3,349 gold
+  tokens. The worst category is code, 0.0008 worse (limit 0.02).
 - **Retrieval:** 16 of 16 answers in English and Japanese prompts of 6,552 to
   14,885 tokens, as for `strict`.
 - **Repeats:** three identical runs, all finite.
+
+The gate scores answers. Over every position of 24 prompts of 4,096 tokens, the
+prefill kernels of 2026-12-26 are 0.0026 nats/token worse than those they
+replaced: 0.0011 ± 0.0003 on code and 0.0040 ± 0.0040 on documentation
+([report](../../benchmarks/results/2026-12-26-gfx1151-hy41-prefill-nll.json)).
 
 Real images were checked by hand: an 8-row table transcribed exactly, two
 Japanese sentences copied correctly, and three shapes located correctly. No
@@ -106,8 +115,10 @@ other engine has scored this checkpoint.
   262,144. A request that does not fit fails with an out-of-memory error. Without
   `--max-context-tokens` the server picks a
   [length that fits](../API.md#context-length).
-- **Longest real prompt tested:** 14,885 tokens on this checkpoint, and
-  20,034 on the older GGUF through the same attention code.
+- **Longest real prompt tested:** 193,297 tokens through the server on
+  2026-12-26, with a 262,144-token window. The first token came after 256 s
+  (756 tok/s). A follow-up reused 193,024 tokens and took 1.5 s. Both answers
+  recalled a code word from the prompt.
 - **Requests:** one at a time. Others wait.
 - **Images:** no continuation handles. Video input raises
   `NotImplementedError`.

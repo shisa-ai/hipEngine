@@ -26,7 +26,14 @@ def _check_plan(ids: np.ndarray, plan: dict) -> None:
     # padding rows carry no route and no source row
     assert (plan["row_route"][~valid] == -1).all() and (plan["row_src"][~valid] == 0).all()
     assert (plan["row_src"][valid] == plan["row_route"][valid] // ids.shape[1]).all()
-    for key in ("tile_expert", "tile_row0", "tile_cnt", "row_route", "row_src", "rowmask"):
+    # units cover each used tile once, never mix experts, and know their siblings
+    covered = [(first + at) for first, tiles, _, _ in plan["units"] for at in range(tiles)]
+    assert covered == np.flatnonzero(plan["tile_cnt"]).tolist()
+    owner = plan["tile_expert"][plan["units"][:, 0]]
+    assert (plan["tile_expert"][plan["units"][:, 0] + plan["units"][:, 1] - 1] == owner).all()
+    assert (plan["units"][:, 2] == np.searchsorted(owner, owner)).all()
+    assert (plan["units"][:, 3] == np.bincount(owner)[owner]).all()
+    for key in ("tile_expert", "tile_row0", "tile_cnt", "row_route", "row_src", "rowmask", "units"):
         assert plan[key].dtype == np.int32
 
 
@@ -39,6 +46,7 @@ def test_unit_hy4_expert_plan_covers_every_route_once_in_its_experts_tile():
 
 def test_unit_hy4_expert_plan_pads_an_odd_tile_count_with_an_empty_tile():
     plan = expert_tile_plan(np.array([[3, 3, 7]]))
+    assert plan["units"].tolist() == [[0, 1, 0, 1], [1, 1, 1, 1]]
     assert plan["tiles"] == 2 and plan["tile_cnt"].tolist() == [2, 1]
     _check_plan(np.array([[3, 3, 7]]), plan)
     plan = expert_tile_plan(np.array([[1, 2], [3, 4]]))

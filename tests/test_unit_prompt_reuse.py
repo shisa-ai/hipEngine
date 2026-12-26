@@ -657,3 +657,30 @@ def test_a_step_that_ends_early_does_not_stop_the_storing(setup):
             run.done(at)
     assert [entry.tokens for entry in reuse._store] == [4, 8]
     check(reuse, Model(memory), A, 8)
+
+
+def test_windows_inside_one_large_read_are_copied_on_the_way(setup):
+    """A read of several steps leaves only its last windows in the ring; the session hands over the others."""
+    memory, reuse = setup
+
+    class Large(OneStepWindow):
+        captures = None
+
+    ids, chunk = list(range(45)), 5 * STEP
+    model = Large(memory)
+    ring = model.kv_rows()[1].ptr
+    with reuse.prompt(model, ids) as run:
+        for start in range(0, 44 // STEP * STEP, chunk):
+            end = min(start + chunk, 44 // STEP * STEP)
+            with run.reading(start, end):
+                for at in range(start + STEP, end + 1, STEP):
+                    model.step(ids[at - STEP:at], np.zeros(STEP, np.uint64))
+                    model.captures(ring, at)
+            assert model.captures is None
+    assert reuse.nbytes == sum(map(len, memory.live.values()))
+    for length in (5, 13, 41, 45):
+        warm, cold = OneStepWindow(memory), OneStepWindow(memory).step(ids[:length], np.zeros(length, np.uint64))
+        got, again = generate(reuse, warm, ids[:length])
+        assert again.start == (length - 1) // STEP * STEP and got == cold
+    reuse.clear()
+    assert not memory.live

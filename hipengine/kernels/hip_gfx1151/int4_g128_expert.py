@@ -36,19 +36,31 @@ def int4_g128_stage(x, row_map, rowmask, parts, scale, rows, k, *, stream=0, lib
           (x, row_map or 0, rowmask, parts, scale, rows, k), stream, library, runtime)
 
 
-def int4_g128_gemm(parts, scale, weights, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, *,
-                   stream=0, library=None, runtime=None):
-    """Project staged tiles; ``out_row`` scatters compact rows, negative entries are skipped."""
-    _call('hipengine_int4_g128_gemm', (_P,) * 8 + (_I,) * 4,
-          (parts, scale, weights, tile_expert, tile_row0, tile_cnt, out_row or 0, out, rows, n, k, tiles),
+def int4_g128_gemm(parts, scale, weights, tile_expert, units, tile_cnt, out_row, out, rows, n, k, count, *,
+                   half=False, stream=0, library=None, runtime=None):
+    """Project the ``count`` ``units`` of ``expert_tile_plan``; ``out_row`` scatters compact rows, negative entries are skipped.
+
+    ``half`` writes FP16, which ``int4_g128_weighted_sum`` reads.
+    """
+    _call('hipengine_int4_g128_gemm', (_P,) * 8 + (_I,) * 5,
+          (parts, scale, weights, tile_expert, units, tile_cnt, out_row or 0, out, rows, n, k, count, int(half)),
           stream, library, runtime)
 
 
-def int4_g128_gate_up(parts, scale, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k, tiles, limit, *,
-                      stream=0, library=None, runtime=None):
-    """Both input projections and the clamped SwiGLU, written to live compact rows only."""
-    _call('hipengine_int4_g128_gate_up', (_P,) * 8 + (_I,) * 4 + (ctypes.c_float,),
-          (parts, scale, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k, tiles, limit),
+def int4_g128_gate_up(parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit, *,
+                      packed_scale=0, stream=0, library=None, runtime=None):
+    """Both input projections and the clamped SwiGLU, written to live compact rows only.
+
+    With ``packed_scale``, ``out`` and it get what ``int4_g128_stage`` makes of the rows: FP16 parts and scales.
+    """
+    _call('hipengine_int4_g128_gate_up', (_P,) * 8 + (_I,) * 4 + (ctypes.c_float, _P),
+          (parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit, packed_scale),
+          stream, library, runtime)
+
+
+def int4_g128_weighted_sum(values, weights, out, tokens, routes, n, *, stream=0, library=None, runtime=None):
+    """Sum FP16 ``[tokens, routes, n]`` with FP32 weights ``[tokens, routes]`` into FP32 rows."""
+    _call('hipengine_int4_g128_weighted_sum', (_P,) * 3 + (_I,) * 3, (values, weights, out, tokens, routes, n),
           stream, library, runtime)
 
 

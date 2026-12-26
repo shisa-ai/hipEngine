@@ -152,3 +152,26 @@ def test_streamed_text_matches_the_complete_answer(model):
         next(stream)
         stream.close()
         assert llm.generate_detailed(prompt, params)[0].text == whole.text
+
+
+@pytest.mark.parametrize("tail", [0, 5, 300])
+def test_large_chunks_equal_single_pieces(tmp_path_factory, tail):
+    """Pieces that share one pass over the experts keep every bit of their own results."""
+    from hipengine import LLM
+
+    path = tmp_path_factory.mktemp("hy41-chunks")
+    checkpoint(path, config(sparse=True))
+    tokenizer_files(path)
+    ids = np.random.default_rng(3).integers(0, 58, 5 * 512 + tail).tolist()
+    with closing(LLM(str(path), max_sequence_length=4096)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()
+        seen = []
+        for rows in (512, 1024, 2048):
+            gen.weights.prefill_rows = rows
+            with closing(gen._make_session(4096, len(ids))) as session:
+                assert session.rows == rows and session.prefill_rows == 512
+                logits = gen._prefill(session, ids, check=None)
+                seen.append(np.stack([logits, session.step(7), session.step(9)]))
+        np.testing.assert_array_equal(seen[1], seen[0])
+        np.testing.assert_array_equal(seen[2], seen[0])

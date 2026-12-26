@@ -81,6 +81,7 @@ class Clock:
 
 def run(llm, generator, clock, prompt, outputs, arm):
     generator.drafting = arm == "draft"
+    generator.reuse.clear()  # Every run reads its whole prompt.
     start = time.perf_counter()
     result, = llm.generate_detailed(prompt, SamplingParams(max_tokens=outputs, temperature=0, ignore_eos=True))
     end = time.perf_counter()

@@ -14,6 +14,7 @@ This module maps the published safetensors onto them:
 """
 from __future__ import annotations
 
+import mmap
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping
@@ -227,10 +228,10 @@ class EngramShardReader:
 
     Row IDs address the tables stacked in layer order. The gather is random
     192-byte reads, so throughput comes from queue depth: rows are split over
-    a small thread pool of ``pread`` calls.
+    a small thread pool that copies from a memory map without the GIL.
     """
 
-    def __init__(self, tables: tuple[Slot, ...], layout: EngramLayout, *, workers: int = 16):
+    def __init__(self, tables: tuple[Slot, ...], layout: EngramLayout, *, workers: int = 64):
         per_layer = [int(s.sum()) for s in layout.bucket_sizes]
         if [t.shape for t in tables] != [(rows, layout.width) for rows in per_layer]:
             raise Hy4CheckpointError("Engram tables do not match the declared bucket sizes")
@@ -239,15 +240,14 @@ class EngramShardReader:
         self.layout = layout
         self.row_bytes = layout.width * 2
         self._starts = np.cumsum([0, *per_layer])
-        self._fds: list[int] | None = []
-        self._offsets = np.array([t.offset for t in tables], dtype=np.int64)
+        self._maps: list[np.ndarray] | None = []
         try:
             for t in tables:
-                fd = os.open(t.path, os.O_RDONLY)
-                self._fds.append(fd)
-                if t.offset + t.nbytes > os.fstat(fd).st_size:
+                if t.offset + t.nbytes > os.stat(t.path).st_size:
                     raise Hy4CheckpointError(f"{t.path}: Engram payload is truncated")
-                os.posix_fadvise(fd, t.offset, t.nbytes, os.POSIX_FADV_RANDOM)
+                rows = np.memmap(t.path, dtype=f"V{self.row_bytes}", mode="r", offset=t.offset, shape=(t.shape[0],))
+                rows._mmap.madvise(mmap.MADV_RANDOM)
+                self._maps.append(rows.view(np.ndarray))
         except BaseException:
             self.close()
             raise
@@ -265,18 +265,21 @@ class EngramShardReader:
         valid = np.ones(len(ids), dtype=bool) if valid is None else np.asarray(valid)
         if valid.dtype != np.bool_ or valid.shape != (len(ids),):
             raise ValueError("Engram validity must be a boolean mask of shape [tokens]")
-        fds = self._fds
-        if fds is None:
+        maps = self._maps
+        if maps is None:
             raise RuntimeError("Engram row reader is closed")
         unique, inverse = np.unique(ids[valid], return_inverse=True)
+        unique = unique.astype(np.int64)
         raw = np.empty((len(unique), self.row_bytes), dtype=np.uint8)
-        table = np.searchsorted(self._starts, unique, side="right") - 1
-        where = self._offsets[table] + (unique - self._starts[table]) * self.row_bytes
+        target = raw.view(f"V{self.row_bytes}")[:, 0]
+        table = np.searchsorted(self._starts, unique, side="right") - 1  # Ascending, like the rows.
 
         def gather(lo, hi):
-            for i in range(lo, hi):
-                if os.preadv(fds[table[i]], [raw[i]], int(where[i])) != self.row_bytes:
-                    raise EOFError(f"short read for Engram row {unique[i]}")
+            while lo < hi:
+                n = table[lo]
+                end = lo + int(np.searchsorted(table[lo:hi], n, side="right"))
+                np.take(maps[n], unique[lo:end] - self._starts[n], out=target[lo:end], mode="clip")
+                lo = end
 
         if len(unique) <= 1:
             gather(0, len(unique))
@@ -291,12 +294,10 @@ class EngramShardReader:
         return output
 
     def close(self) -> None:
-        fds, self._fds = self._fds, None
+        self._maps = None
         pool = getattr(self, "_pool", None)
         if pool is not None:
             pool.shutdown(wait=True)
-        for fd in fds or ():
-            os.close(fd)
 
     def __enter__(self):
         return self

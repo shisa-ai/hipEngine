@@ -1,7 +1,7 @@
 """Native Hy4 Flash text generation with file-backed Engram lookups."""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
@@ -28,7 +28,7 @@ from hipengine.runtime.context_length import default_context_length, weight_file
 from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.quant.gguf import GGMLQuantizationType as Q
-from hipengine.runtime.hy4_weights import Hy4Weights, RoutedDecode
+from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, RoutedDecode
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
 
 # The GPU allocates system memory. When that runs out the kernel ends other programs, because it
@@ -249,6 +249,10 @@ class Hy4GGUFGenerator:
                         self.weights._head_panel_planes = 1
                         self.weights._half_scores = resolve(
                             backend=self.backend, layer='attention_score', quant='fp32', variant=_HALF_SCORE)
+                        self.weights._fused_attention = resolve(
+                            backend=self.backend, layer='attention_prefill', quant='fp32', variant=_FUSED)
+                        self.weights._dense_fp16 = resolve(
+                            backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DENSE_FP16)
                         self.weights._pack_values = True
                         self.weights._value_product = resolve(
                             backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
@@ -272,7 +276,12 @@ class Hy4GGUFGenerator:
 
     def _device_session(self, needed, prompt_length):
         return Hy4DeviceSession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
-                                make_room=self._make_room)
+                                rows=self._chunk_rows(prompt_length), make_room=self._make_room)
+
+    def _chunk_rows(self, prompt_length):
+        """The largest prefill chunk of a prompt: whole pieces, so that short prompts need no more memory."""
+        return max(HY4_PREFILL_ROWS, min(getattr(self.weights, 'prefill_rows', 1),
+                                         prompt_length // HY4_PREFILL_ROWS * HY4_PREFILL_ROWS))
 
     def _free_bytes(self):
         host = host_available_bytes()
@@ -357,21 +366,31 @@ class Hy4GGUFGenerator:
     def _prefill_reusing(self, session, ids, media, *, check):
         """``_prefill`` from the longest stored beginning. Returns the logits and what the cache did."""
         with self.reuse.prompt(session, ids, None if media is None else media.rows.tags) as run:
-            return self._prefill(session, ids, check=check, start=run.start, done=run.done), run
+            return self._prefill(session, ids, check=check, start=run.start, run=run), run
 
-    def _prefill(self, session, ids, *, check, start=0, done=None):
+    def _prefill(self, session, ids, *, check, start=0, run=None):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
+        chunk_rows = min(chunk_rows, getattr(session, 'rows', chunk_rows))
+        piece = min(chunk_rows, HY4_PREFILL_ROWS)
         if chunk_rows == 1:
             for i, token in enumerate(ids):
                 if check is not None:
                     check()
                 logits = session.step(token, logits=i == len(ids) - 1)
         else:
-            for start in range(start, len(ids), chunk_rows):
-                chunk = ids[start:start + chunk_rows]
-                logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
-                if done is not None:
-                    done(start + len(chunk))
+            def end_of(start):
+                # The last tokens that fill no piece run alone, as they do after a reused beginning.
+                whole = (len(ids) - start) // piece * piece
+                return start + (min(whole, chunk_rows) or len(ids) - start)
+
+            read_ahead = getattr(session, 'read_ahead', None)
+            while start < len(ids):
+                end = end_of(start)
+                if read_ahead is not None:
+                    read_ahead(ids[end:end_of(end)])
+                with nullcontext() if run is None else run.reading(start, end):
+                    logits = session.prefill_chunk(ids[start:end], logits=end == len(ids), check=check)
+                start = end
         return logits
 
     def _row(self, request, row):
@@ -508,6 +527,9 @@ _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 _HALF_SCORE = 'wmma_score_fp16_acc32'
 _HALF_VALUE = 'wmma_fp16_acc32'
+# Both above serve what these two do not cover: selected histories, few rows and other shapes.
+_FUSED = 'shared_history_fused_fp16_acc32'
+_DENSE_FP16 = 'panel_fp16_wmma_prefill_f32'
 _DECODE_PANEL = 'dense_panel_dot4_group16_decode_f32'
 _RAW_DECODE = 'pack8_gemv_f32_f32_out'
 _ROUTED_DECODE = 'selected_dot4_decode_f32'

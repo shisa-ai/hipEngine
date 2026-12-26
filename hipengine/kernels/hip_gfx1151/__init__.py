@@ -2515,6 +2515,17 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         if replace or not is_registered(value_key):
             register(value_key, product, replace=replace)
 
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_fp16
+
+    for layer, quant, variant, launcher in (
+        ("attention_prefill", "fp32", "shared_history_fused_fp16_acc32", fused_attention),
+        ("linear", "gguf_q8_0", "panel_fp16_wmma_prefill_f32", dense_fp16),
+    ):
+        key = KernelKey(_capability("BACKEND"), layer, quant, variant)
+        if replace or not is_registered(key):
+            register(key, launcher, replace=replace)
+
     # Per-head Q8_0 projections on the same tiling (expert = head).
     grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(grouped_q8_key):
