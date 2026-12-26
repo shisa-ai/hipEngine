@@ -1,8 +1,12 @@
 """Retained prefix budget prices target/provider owner unions, not view sums."""
 from types import SimpleNamespace
 
+import pytest
+
+from hipengine.core.failure import is_device_fault
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
+from tests.support.failures import FAULTS
 
 
 def test_dms_target_host_cache_reduces_provider_host_allowance():
@@ -167,3 +171,30 @@ def test_retained_budget_counts_shared_owners_once_and_arena_padding():
     runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=store)
     assert runner._retained_prefix_device_bytes(((1,), (2,), (3,), (4,))) == 8192 + 64 + 100
     assert runner._retained_prefix_device_bytes(((2,),)) == 8192
+
+
+@pytest.mark.parametrize("at", ["drafter", "pages", "state", "other prompt"])
+@pytest.mark.parametrize("name", FAULTS)
+def test_no_failed_release_hides_a_device_fault(at, name):
+    """L-R11. Each stored prompt has three owners, and all of them are asked to let go."""
+    runner, asked = object.__new__(Qwen35GGUFResidentModelRunner), []
+
+    def let_go(who, prompt):
+        asked.append((who, prompt))
+        if (who, prompt) == (("state", 2) if at == "other prompt" else (at, 1)):
+            raise FAULTS[name]()
+        if prompt == 1:
+            raise OSError(f"{who} busy")
+
+    runner._prefix_state_snapshots = {(prompt,): SimpleNamespace(
+        snapshot=SimpleNamespace(close=lambda prompt=prompt: let_go("state", prompt)), block_ids=(prompt,),
+        retained=True, prompt_boundary=True) for prompt in (1, 2)}
+    runner._mtp2_adapter = SimpleNamespace(discard_prefix_checkpoint=lambda key: let_go("drafter", key[0]))
+    runner._prefix_cache = SimpleNamespace(evict_entry=lambda key: None)
+    runner._kv_pool = SimpleNamespace(release_blocks=lambda ids: let_go("pages", ids[0]))
+    runner._prefix_snapshot_evictions, runner._prefix_retained_evictions_by_reason = 0, {}
+    runner._settle_stored_state = lambda retained: True
+    with pytest.raises(ExceptionGroup) as caught:
+        runner._clear_prefix_snapshots()
+    assert is_device_fault(caught.value) and not runner._prefix_state_snapshots
+    assert asked == [(who, prompt) for prompt in (1, 2) for who in ("drafter", "pages", "state")]

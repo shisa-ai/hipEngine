@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import pytest
 
+from hipengine.core.failure import is_device_fault
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
+from tests.support.failures import FAULTS
 
 
 class _Recorder:
@@ -169,6 +171,21 @@ def test_a_mismatching_entry_is_dropped_because_its_id_is_gone() -> None:
     # and the payload was released exactly once.
     assert recorder.released == [blob]
     assert store.stats().misses == 2
+
+
+@pytest.mark.parametrize("fault_first", [False, True])
+def test_no_failed_release_hides_a_device_fault(fault_first: bool) -> None:
+    errors = [FAULTS["direct"](), OSError("busy")][:: 1 if fault_first else -1]
+
+    def release(payload: BaseException) -> None:
+        raise payload
+
+    store = PrefixCheckpointStore(capacity=4, release=release)
+    for token, error in enumerate(errors):
+        store.put((token,), (token,), error)
+    with pytest.raises(ExceptionGroup) as caught:
+        store.clear()
+    assert is_device_fault(caught.value) and list(caught.value.exceptions) == errors
 
 
 def test_replacing_a_prefix_releases_the_previous_payload_once() -> None:
