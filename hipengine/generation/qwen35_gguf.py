@@ -14,6 +14,7 @@ import time
 import uuid
 import weakref
 from collections import Counter, deque
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -3055,6 +3056,12 @@ class Qwen35GGUFBringupGenerator:
             return pending
         owner = getattr(self, "_resident_model_runner", None)
         return getattr(owner, "_engine_loop_config", None)
+
+    @property
+    def prefix_cache_mode(self) -> str:
+        """What ``--prefix-cache`` says, for a provider that stores prompts of its own."""
+
+        return self._sizing_prefix_cache_mode()
 
     def _sizing_prefix_cache_mode(self) -> str:
         if getattr(self, "_pending_sizing_loop_config", None) is None:
@@ -9178,6 +9185,12 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             + sum(not pool.actively_leased(page) for page in pages) * int(pool.page_bytes)
         )
         return stored <= self._prefix_retained_state_bytes_limit
+
+    def with_drafter_room(self, make: Callable[[], Any]) -> Any:
+        """``make()``. When memory runs out, what an attached drafter stored for itself gives way."""
+
+        with_room = getattr(getattr(self.generator, "_speculative_provider", None), "with_room", None)
+        return with_room(make) if callable(with_room) else make()
 
     def evict_prefix_cache_for_pressure(self, required_pages: int) -> int:
         """The pool is short of pages: drop one stored prompt. It asks again while that is not enough."""

@@ -400,7 +400,7 @@ def test_scalar_execution_first_collects_its_deferred_packed_results(
     session._use_own_state(stream=0)
 
 
-@pytest.mark.parametrize("work", ("slot_reset", "state_clone", "recurrent_copy"))
+@pytest.mark.parametrize("work", ("slot_reset", "state_clone", "recurrent_access"))
 def test_other_rows_results_keep_waiting_while_one_session_works_on_its_own(
     monkeypatch: pytest.MonkeyPatch, work: str,
 ) -> None:
@@ -426,9 +426,9 @@ def test_other_rows_results_keep_waiting_while_one_session_works_on_its_own(
         elif work == "state_clone":
             session._commit_prefix_state_clone(256, stream=3)
         else:
-            monkeypatch.setattr(
-                gguf_runner.RecurrentStateCopy, "capture", lambda *a, **k: "copy")
-            assert session.capture_recurrent_state() == "copy"
+            monkeypatch.setattr(session, "_state_storage", lambda: SimpleNamespace(
+                canonical=SimpleNamespace(linear=lambda: SimpleNamespace(buffers=("live",)))))
+            assert session.recurrent_buffers() == ("live",)
 
     others = (object(), object())
     waiting = object()
@@ -442,6 +442,21 @@ def test_other_rows_results_keep_waiting_while_one_session_works_on_its_own(
         (others[0], session), (5, 256), linear_current=True, deferred_layout=waiting)
     run()
     assert len(flushes) == 1
+
+
+@pytest.mark.parametrize("position", (0, 256))
+def test_a_reset_keeps_the_states_of_a_session_that_goes_on(
+    monkeypatch: pytest.MonkeyPatch, position: int,
+) -> None:
+    _owner, session, _layout, _packed, _kv, _fused = _sync_fixture(monkeypatch)
+    session.runtime, zeroed = SimpleNamespace(), []
+    session._target_scratch_owner = SimpleNamespace(zero_states=lambda runtime, *, stream=0: zeroed.append(stream))
+    session._last_pre_output_norm_hidden = "of the prompt before"
+
+    session.reset(position=position)
+
+    assert session.position == position and zeroed == ([] if position else [0])
+    assert session._last_pre_output_norm_hidden is None
 
 
 @pytest.mark.parametrize("continues", (True, False))

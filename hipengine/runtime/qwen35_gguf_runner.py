@@ -110,7 +110,7 @@ from hipengine.runtime.qwen35_gguf_workspace import (
     StandalonePackedBackingLease,
 )
 from hipengine.runtime.qwen35_gguf_state import (
-    LinearRowCopies, RecurrentStateCopy, ResidentStateStorage, StateMemory, TargetHiddenRow,
+    LinearRowCopies, ResidentStateStorage, StateMemory, TargetHiddenRow,
     resident_state_field,
 )
 from hipengine.runtime.qwen35_gguf_graph_lifetime import (
@@ -17468,7 +17468,14 @@ class Qwen35GGUFResidentSession:
                 new_backing,
             )
 
-        grow_storage = grow_storage_vmm if use_vmm else None
+        def grow_storage_with_room(pages: int, start_block_id: int):
+            """What a drafter stored may be in memory that the pool's budget counted on. A failed growth left nothing."""
+
+            with_room = getattr(getattr(self, "_kv_pool_pressure_owner", None), "with_drafter_room", None)
+            grow = partial(grow_storage_vmm, pages, start_block_id)
+            return with_room(grow) if callable(with_room) else grow()
+
+        grow_storage = grow_storage_with_room if use_vmm else None
 
         def _synchronize_before_release() -> None:
             """Drain the device before storage a captured graph may address is freed.
@@ -18436,8 +18443,10 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF resident session is closed")
         self.runner.select_prefill_quant(quant)
 
-    def reset(self, *, stream: int = 0) -> None:
-        """Reset resident target state without freeing weights or scratch."""
+    def reset(self, *, stream: int = 0, position: int = 0) -> None:
+        """Reset resident target state without freeing weights or scratch.
+
+        A session that stands at ``position`` keeps its K/V rows and recurrent states."""
 
         if self.scratch is None or self._target_scratch_owner is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -18449,12 +18458,14 @@ class Qwen35GGUFResidentSession:
             self._use_own_state("slot reset", stream=stream)
         else:
             self._flush_packed_decode_before("reset", stream=stream)
-        if self._reset_current_slot_only:
+        if position:
+            pass
+        elif self._reset_current_slot_only:
             self.scratch.zero_states(runtime, stream=stream, set_position=False)
             self._set_full_attention_position_device(0, stream=stream)
         else:
             self._target_scratch_owner.zero_states(runtime, stream=stream)
-        self._position = 0
+        self._position = int(position)
         self._target_hidden_row = TargetHiddenRow()
         self._hidden_seed_fp32_populated = False
         self._last_pre_output_norm_hidden = None
@@ -18581,21 +18592,16 @@ class Qwen35GGUFResidentSession:
         )
         self._hidden_seed_fp32_populated = False
 
-    def capture_recurrent_state(self) -> RecurrentStateCopy:
-        """Return an owned copy of the recurrent states at the current position."""
+    def recurrent_buffers(self) -> tuple[DeviceBuffer, ...]:
+        """The live recurrent states of all layers. They describe ``position``."""
 
-        self._use_own_state("recurrent state copy", stream=0)
-        return RecurrentStateCopy.capture(
-            self._state_storage().canonical.linear(),
-            position=self.position,
-            memory=StateMemory(self.runtime or get_hip_runtime(), malloc, free),
-        )
+        self._use_own_state("recurrent state access", stream=0)
+        return self._state_storage().canonical.linear().buffers
 
-    def restore_recurrent_state(self, copy: RecurrentStateCopy) -> None:
-        """Put back a copy's recurrent states and position; K/V rows are the caller's claim."""
+    def go_on_from(self, position: int) -> None:
+        """The K/V rows and recurrent states of the first ``position`` tokens have been put in place."""
 
-        copy.require_source(self._state_storage().canonical.linear())
-        self._restore_linear_state_snapshot(copy.states, position=copy.position)
+        self._restore_linear_state_snapshot([], position=position)
 
     def _free_linear_state_snapshot(self, snapshot: list[tuple[DeviceBuffer, DeviceBuffer]]) -> None:
         # Backing buffers are persistent and freed with the session.
@@ -19962,7 +19968,7 @@ class Qwen35GGUFResidentSession:
         dflash2_capture: DFlash2HiddenCaptureTargets | None = None,
         dms_capture: DMSCaptureSink | None = None,
         record_gpu_stage_timings: bool = False,
-        resume: RecurrentStateCopy | None = None,
+        resume: int = 0,
     ) -> Qwen35GGUFNextTokenProbeResult:
         """Consume prompt tokens once and return the greedy next token.
 
@@ -19982,9 +19988,8 @@ class Qwen35GGUFResidentSession:
         it consumes each completed target chunk before the target buffers are
         reused and carries only one hidden row across chunks.
 
-        ``resume`` continues a prefix this session already holds: K/V rows below
-        ``resume.position`` must still be the ones ``token_ids`` produced; the
-        copy supplies the recurrent states of that position. Only the remaining tokens are prefilled.
+        ``resume`` is how many of ``token_ids`` the session has read already. It
+        has to stand there. Only the remaining tokens are prefilled.
         """
 
         if not token_ids:
@@ -20127,7 +20132,7 @@ class Qwen35GGUFResidentSession:
                     bulk_kwargs["dms_capture"] = dms_capture
                 if record_gpu_stage_timings:
                     bulk_kwargs["record_gpu_stage_timings"] = True
-                if resume is not None:
+                if resume:
                     bulk_kwargs["resume"] = resume
                 if (
                     internal_dms_capture
@@ -20169,7 +20174,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("DMS capture requires the bulk prefill path")
         if record_gpu_stage_timings:
             raise ValueError("GPU stage timing currently requires bulk GGUF prefill")
-        if resume is not None:
+        if resume:
             raise ValueError("resuming a held prefix requires bulk GGUF prefill")
         if dflash2_capture is not None:
             raise ValueError(
@@ -20244,7 +20249,7 @@ class Qwen35GGUFResidentSession:
         dms_capture: DMSCaptureSink | None = None,
         dms_pack_sink: object | None = None,
         record_gpu_stage_timings: bool = False,
-        resume: RecurrentStateCopy | None = None,
+        resume: int = 0,
     ) -> Qwen35GGUFNextTokenProbeResult | None:
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -20322,13 +20327,12 @@ class Qwen35GGUFResidentSession:
                 )
         if bulk_attention_mode not in {"bulk", "native"}:
             raise ValueError("bulk_attention_mode must be 'bulk' or 'native'")
-        if resume is not None:
+        if resume:
             if dms_capture is not None or self._dms_prompt is not None:
                 raise ValueError("compact DMS prefill has its own prefix reuse")
-            tail = rows - int(resume.position)
-            if int(resume.position) <= 0 or tail < int(self.runner.weights.config.ssm_conv_kernel):
+            if resume != self.position or rows - resume < int(self.runner.weights.config.ssm_conv_kernel):
                 raise ValueError(
-                    f"cannot resume a {rows}-token prefill at position {resume.position}")
+                    f"a session at position {self.position} cannot resume a {rows}-token prefill at {resume}")
         runtime = self.runtime or get_hip_runtime()
         gpu_stage_timings: dict[str, float] = {}
         self.last_prefill_gpu_stage_timings_ms = gpu_stage_timings
@@ -20382,12 +20386,9 @@ class Qwen35GGUFResidentSession:
                 layer_type=0,
                 stream=stream,
             )
-        self.reset(stream=stream)
+        self.reset(stream=stream, position=resume)
         dms_prompt = self._dms_prompt
-        prefix_start = 0 if dms_prompt is None else dms_prompt.start
-        if resume is not None:
-            prefix_start = int(resume.position)
-            self.restore_recurrent_state(resume)
+        prefix_start = resume if dms_prompt is None else dms_prompt.start
         if dms_prompt is not None and dms_prompt.start:
             dms_prompt.write_state()
             if self.dms_prefill_mode != "layer_outer":

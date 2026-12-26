@@ -378,51 +378,6 @@ class LinearRollbackStorage:
 
 
 @dataclass
-class RecurrentStateCopy:
-    """An owned copy of one session's recurrent states at one position.
-
-    Its holder decides when to keep and drop it; what it contains, whether it
-    still describes the session, and its device lifetime are decided here.
-    """
-
-    position: int
-    states: list  # (live state, copy) pairs
-    storage: LinearRollbackStorage
-    memory: StateMemory
-
-    @classmethod
-    def capture(cls, source: CanonicalLinearState, *, position: int,
-                memory: StateMemory) -> "RecurrentStateCopy":
-        storage = LinearRollbackStorage()
-        try:
-            states = storage.capture(source, memory)
-        except BaseException:
-            if storage.buffers:
-                memory.runtime.device_synchronize()
-            storage.close(memory)
-            raise
-        return cls(int(position), states, storage, memory)
-
-    @property
-    def nbytes(self) -> int:
-        return sum(int(buffer.nbytes) for buffer in self.storage.buffers)
-
-    def require_source(self, source: CanonicalLinearState) -> None:
-        """Refuse to restore after close, or into states that are not the copied ones."""
-        live = source.buffers
-        if not self.storage.buffers or len(live) != len(self.states) or any(
-            int(state.ptr) != int(copied.ptr)
-            for state, (copied, _copy) in zip(live, self.states, strict=False)
-        ):
-            raise RuntimeError("recurrent state copy does not belong to this session's live state")
-
-    def close(self) -> None:
-        if self.storage.buffers:
-            self.memory.runtime.device_synchronize()  # a queued copy may still use them
-        self.storage.close(self.memory)
-
-
-@dataclass
 class ResidentStateStorage:
     """Slot-local resources; packed workspace ownership is shared separately."""
 

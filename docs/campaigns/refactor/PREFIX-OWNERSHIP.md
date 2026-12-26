@@ -17,7 +17,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows) and [DMS](#dms-on-the-host) use it | Generators no longer implement common policy |
+| **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it. [Two drafters](#what-p3-leaves) still have a store of their own, for P5 | Generators no longer implement common policy |
 | **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
@@ -101,7 +101,7 @@ Read from the code on 26 December 2026.
 | --- | --- | --- | --- | --- |
 | Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens | A quarter of the free memory, from 1 to 32 GiB |
 | Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
-| Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | Where two prompts parted, and 32 tokens before the end | Four copies, one session |
+| Qwen GGUF, DFlash2 | Copied rows, recurrent copy and the drafter's window | `PromptReuse` | Where two prompts parted, 32 tokens before the end, end of the reply | As Qwen 4, on the device only |
 | Qwen GGUF, DMS from a metadata path | Dense rows, recurrent state and compact rows, all on the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | 4 GiB on the host |
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
 | Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
@@ -126,17 +126,17 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 
 | Decision | Today | Goes to |
 | --- | --- | --- |
-| Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too. DFlash2 does not yet | P3 |
+| Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too | Done |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
-| What names a prefix? | Token ids in Qwen, Qwen 4, DMS, MTP and Laguna. Token ids and image tags in the shared store. Muse Glimmer's drafter leaves the tags out. No image request reaches a store without tags today: Qwen 4 answers them on a route of its own | P3 |
+| What names a prefix? | Token ids and image tags in the coordinator. The stores of the two drafters leave the tags out. No image request reaches them today | Done; the drafters in P5 |
 | Who may reuse? | Content decides, now in Laguna too. It needed a `resident_session_key`. That key is no condition for reuse any more, and `append_none` still keeps a session from being used again | Done |
-| Where to save? | Each store has its own rule. The common part is: the end of the prompt, a little before it, and where two prompts parted | P3, with the positions a family allows as input |
-| What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2 | P3 |
-| How much to keep? | A quarter of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
-| What happens when memory runs out? | Qwen's pool asks for pages. The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short | P3 |
-| The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 and DMS do. The others compute the last tokens again | P3 |
+| Where to save? | The coordinator: the last steps before the end, a few stops, or where two prompts parted. A family states which positions are possible and what one costs | Done |
+| What to drop first? | `eviction_order`: every conversation's latest turn stays longer than its earlier ones | Done |
+| How much to keep? | `stored_prefix_budget` or one full context. DMS has 4 GiB on the host, and Laguna one conversation | Done; the drafters in P5 |
+| What happens when memory runs out? | The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short. Qwen's page pool asks it for pages | Done |
+| The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 and DMS do. The others compute the last tokens again | Done |
 | Store on the host | The store moves what a family allows, and DMS has all of its state there from the start. The MTP checkpoints have their own way | P4 |
-| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
+| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, and Qwen GGUF's MTP goes on without drafts | Done |
 | What a request reports | `prefix_cache` in all, so the server shows `cached_tokens` for all | Done |
 
 ## One coordinator
@@ -371,6 +371,38 @@ Measured with 47 requests on Qwen3.8-27B with the W8192 sidecar through the serv
 | Follow-ups and repeats | | The same reuse and, within the drift of the host, the same times |
 
 The drafter's checkpoints share the 4 GiB with the prompts they belong to, and leave with them. A first version gave the drafter what the prompts left over, which is nothing once the budget is full. A repeated prompt of 6,177 tokens then took 1.9 s and not 0.9.
+
+### DFlash2, with the target
+
+A DFlash2 request has three kinds of state: K/V rows of the target, its recurrence, and the drafter's window over the latest 2,048 positions. All three are ordinary parts now, and `DFlash2PrefixCache` is gone. Its K/V rows stayed in the session, so a second conversation overwrote those of the first. It also ignored `--prefix-cache off`.
+
+The coordinator learned three things from it, which the strategy states as facts:
+
+- **A stop has a price.** For DFlash2 it is one more pass, or about 70 tokens. So `apart`, the distance that makes another state worthwhile, is 128 tokens here and 512 elsewhere.
+- **The end can be the wrong place.** A chat template ends a prompt with a header that the next turn may render differently. `early` says how far before the end the state is stored instead.
+- **A reply can be stored too**, with the rows after its prompt. It goes before its prompt when memory runs out, as it already did for shared pages.
+
+This store is beside the target's own, and can hold more than the four copies of before. So it also gives way when the target's page pool cannot grow for an ordinary request (`with_drafter_room`). One common account of both is [P5](#what-qwen-needs-from-the-contracts).
+
+Measured with 36 requests on Qwen3.8-27B with the z-lab drafter through the server (`zbook`, gfx1151), in the order new, old, new:
+
+| | Old | New |
+| --- | --- | --- |
+| Same texts | | 36 of 36, in both runs. 35 of 36 are also those without the cache |
+| Three conversations that take turns, follow-ups at 1,630 to 1,700 tokens | Read again, 9.6 to 10.0 s | Resume at the last reply, 2.0 to 3.0 s |
+| The same prompt with another sampler, 5,306 tokens | Resumes at 5,139, 3.4 s | Resumes at 5,283, 2.3 to 2.5 s |
+| Follow-ups of one conversation, and a shared system prompt | | The same reuse and, within the drift of the host, the same times |
+
+### What P3 leaves
+
+No generator decides any more what its target stores, finds or drops. Two drafters still do:
+
+| Store | Why it is not in the coordinator yet |
+| --- | --- |
+| Qwen GGUF's MTP checkpoints, `PrefixCheckpointStore` | They follow the target's stored prompts already. But the drafter takes them on its way, and has its own rule for what to do without one |
+| Muse Glimmer's DFlash rows, `PrefixStore` | Without them the target reads its last window again, so the drafter answers with a position. That is the contract of [P5](#what-qwen-needs-from-the-contracts). No weights were here to check a change |
+
+Laguna keeps its last conversation in the live session and has no store. A session of its own with several conversations would be a new feature.
 
 ### The two old indexes
 

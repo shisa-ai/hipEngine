@@ -29,7 +29,6 @@ from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePa
 
 STORED_PROMPT_BYTES = 32 << 30
 STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.
-SPARSE_STOP_TOKENS = 512  # Two stored states closer than this save a later prompt little.
 
 
 class PromptSession(Protocol):
@@ -62,28 +61,30 @@ class PromptSession(Protocol):
 
 
 class SparseStops:
-    """Where to store one prompt whose session has ``stops``: at its end, at the last stop before that, at the first
-    one, at each quarter if it is long, and where it parts from an earlier or a waiting prompt.
+    """Where to store one prompt whose session has ``stops``: at its end or a little before, at the last stop before
+    that, at the first one, at each quarter if it is long, and where it parts from an earlier or a waiting prompt.
     """
 
     def __init__(self, stops: Stops, prompt_tokens: int, start: int, matched: int, shared: int):
         self.stops, self.prompt_tokens, self.stored = stops, prompt_tokens, start
         self.shared = shared if start < shared < prompt_tokens else 0
-        self.parted = matched if start + SPARSE_STOP_TOKENS <= matched < prompt_tokens else 0
+        self.parted = matched if start + stops.apart <= matched < prompt_tokens else 0
+        self.near = prompt_tokens - stops.early if stops.early else 0
         self.planned: list[int] | None = None  # If that was settled before the prefill.
 
     def _parts(self, end: int) -> bool:
         return self.parted - self.stops.call < end <= self.parted
 
     def take(self, at: int, most: int) -> int:
-        """How much of a call to run, so that it ends where the prompt parts from another one."""
+        """How much of a call to run, so that it ends where the prompt parts from another one, or a little before its end."""
 
         if at < self.shared < at + most:
             most = self.shared - at
-        if at < self.parted < at + most:
-            end = self.stops.split(at, self.parted, at + most)
-            if end > at and self._parts(end) and end - self.stored >= SPARSE_STOP_TOKENS:
-                return end - at
+        for stop in sorted((self.parted, self.near)):
+            if at < stop < at + most:
+                end = self.stops.split(at, stop, at + most)
+                if end > at and end - self.stored >= self.stops.apart and (end == self.near or self._parts(end)):
+                    return end - at
         return most
 
     def wants(self, end: int) -> bool:
@@ -93,10 +94,12 @@ class SparseStops:
             return True
         if end <= self.stored or end < self.stops.least:
             return False
+        if end == self.prompt_tokens and self.near:
+            return False
         if end == self.prompt_tokens or not self.stored:
             return True
         quarters = 4 if self.prompt_tokens >= self.stops.long else 1
-        return end - self.stored >= SPARSE_STOP_TOKENS and (
+        return end - self.stored >= self.stops.apart and (
             self._parts(end) or end >= self.prompt_tokens - self.stops.call
             or end * quarters // self.prompt_tokens > self.stored * quarters // self.prompt_tokens)
 
@@ -107,7 +110,7 @@ class SparseStops:
         ends = [end for end in ends if size(start, end) <= budget]
         near = max((end for end in ends if end < self.prompt_tokens), default=0)
         for end in ends:
-            if self.stored and 0 < near - end < SPARSE_STOP_TOKENS and not self._parts(end):
+            if self.stored and 0 < near - end < self.stops.apart and not self._parts(end):
                 continue  # The last stop before the end is worth more: the next prompt often differs after it.
             if end == ends[-1] and end >= self.stops.least or self.wants(end):
                 found.append(end)
@@ -191,7 +194,7 @@ class PromptRun:
             if self._state.follows and self._tail is None and end >= self._state.step:
                 self._names = {}  # No room: a later step is useless without this one.
 
-    def _store_stop(self, end: int, answer: Answer | None) -> None:
+    def _store_stop(self, end: int, answer: Answer | None = None) -> None:
         entry = self._reuse._save_stop(self, end, self._tail)
         if entry is None:
             return  # Perhaps there is room at the next stop, which then holds these rows too.
@@ -202,10 +205,18 @@ class PromptRun:
     def here(self, tokens: Sequence[int], tags: Any = None) -> None:
         """The session holds ``tokens`` now, perhaps some that it generated. Store that, if a step ends here.
 
-        It takes the place of the one before, unless another prompt has used that one.
+        It takes the place of the one before, unless another prompt has used that one. A session with ``stops`` calls
+        this once, at the end of its reply, and closes the run after that.
         """
 
         state = self._state
+        if self._sparse is not None:
+            if len(tokens) >= state.stops.least:
+                prompt, saves, self._ids = self._tail, self.saves, (np.asarray(tokens, np.int64), tags)
+                self._store_stop(len(tokens))
+                if self.saves > saves:
+                    self._reuse._goes_first(self._tail, prompt)
+            return
         if state is not None and not state.follows and len(tokens) % state.step == 0 and state.reaches(len(tokens), len(tokens)):
             self._passing = self._reuse._save_passing(state, tokens, tags, self._passing)
 
@@ -568,9 +579,19 @@ class PromptReuse:
             if entry is None or not self.fit(entry):
                 return None
             if end == len(ids):
-                entry.whole = entry.turn = True
+                entry.whole = True
+            if end >= len(ids) - state.stops.early:
+                entry.turn = True
             run._borrow(entry)  # The next one needs it.
             return entry
+
+    def _goes_first(self, reply: StoredPrefix, prompt: StoredPrefix | None) -> None:
+        """What a session holds after its reply goes before its prompt: more clients send that again."""
+
+        with self._lock:
+            reply.turn = False
+            if prompt is not None:
+                self._store.get(prompt.key)
 
     def _complete(self, state: SessionState, entry: StoredPrefix, cursor: int) -> bool:
         """Add what an entry lacks: it gave that up, or a request without a drafter stored it."""
@@ -613,9 +634,8 @@ class PromptReuse:
             with self._store.borrow(own[-1] if own else None):  # It does not make room for this.
                 entry = self._save_one(state, names, end, end, None)
             if entry is not None:
-                entry.turn = False
-                for prompt in own:
-                    self._store.get(prompt.key)
+                for prompt in own or (None,):
+                    self._goes_first(entry, prompt)
             return entry
 
     def _find(self, state: SessionState, ids: Sequence[int], tags: Any) -> StoredState | None:

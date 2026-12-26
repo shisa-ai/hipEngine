@@ -338,12 +338,16 @@ class SharedPages(StatePart):
 
 
 class CopiedArrays(StatePart):
-    """Arrays that describe one position, copied into one block. ``arrays(end)`` gives the address and size of each."""
+    """Arrays that describe one position, copied into one block. ``arrays(end)`` gives the address and size of each.
+
+    A size may depend on ``end``, as that of a window over the latest rows does."""
 
     def __init__(self, runtime: Any, name: str, arrays: Callable[[int], Sequence[tuple[int, int]]], *, extra: bool = False):
         self.runtime, self.arrays, self.extra = runtime, arrays, extra
-        sizes = tuple(size for _ptr, size in arrays(1))
-        self.kind, self.nbytes = (name, sizes), sum(sizes)
+        self.kind = (name, tuple(size for _ptr, size in arrays(1)))
+
+    def size(self, start: int, end: int) -> int:
+        return sum(size for _ptr, size in self.arrays(end))
 
     def _copy(self, end: int, block: Block, *, back: bool) -> None:
         copy = getattr(self.runtime, "memcpy_async", None)  # In the order of the stream, with no wait on the host.
@@ -357,7 +361,7 @@ class CopiedArrays(StatePart):
             at += size
 
     def save(self, state: StoredState, start: int, end: int, cursor: int) -> Block | None:
-        block = state.block(self.runtime, self.nbytes)
+        block = state.block(self.runtime, self.size(start, end))
         if block is not None:
             self._copy(end, block, back=False)
         return block
@@ -385,6 +389,8 @@ class Stops:
     of these positions only, each with the rows since the one before."""
 
     least = 1  # A shorter beginning saves less than its restore costs.
+    apart = 512  # Two stored states closer than this save a later prompt little.
+    early = 0  # How far before its end to store a prompt, where the end itself is not worth a state of its own.
     long = 8192  # From this length on, a state at each quarter lets a change deep in the history resume near it.
     call: int  # Most tokens of one call.
 
