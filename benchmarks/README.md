@@ -102,12 +102,12 @@ code that changed: 1,428.8 tok/s prefill and 44.7 decode on the release workload
 
 ##  Hy4.1 Flash INT4 — Radeon 8060S
 
-[Release workload](results/2026-12-24-gfx1151-hy41-release/rates.json) · [Drafted](results/2026-12-24-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-26-gfx1151-hy41-prefill-lengths.json) · [Chat and long prompts](results/2026-12-26-gfx1151-hy41-flash.json) · [Quality checks](results/2026-12-26-gfx1151-hy41-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
+[Release workload](results/2026-12-24-gfx1151-hy41-release/rates.json) · [Drafted](results/2026-12-24-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-27-gfx1151-hy41-tuned-prefill-lengths.json) · [Chat and long prompts](results/2026-12-27-gfx1151-hy41-tuned-flash.json) · [Quality checks](results/2026-12-27-gfx1151-hy41-tuned-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
 
 FP32 cache, one request at a time, medians of 12 runs over four categories.
-Prefill ran at 705.5, 840.0, 938.8 and 888.0 tok/s for 512, 1,024, 4,096 and
-16,384 tokens on 2026-12-26 (469.4, 456.9 and 427.1 for the first three on
-2026-12-24). Decode is from 2026-12-24.
+Prefill ran at 835.6, 1,028.0, 1,146.2 and 1,132.2 tok/s for 512, 1,024, 4,096
+and 16,384 tokens on 2026-12-27 (705.5, 840.0, 938.8 and 888.0 on
+[2026-12-26](results/2026-12-26-gfx1151-hy41-prefill-lengths.json)). Decode is from 2026-12-24.
 At 512 input and 129 output tokens, decode ran at 19.0 tok/s without the
 drafter and 37.0 with it.
 
@@ -119,7 +119,7 @@ drafter and 37.0 with it.
 | Mixed Japanese/English | 19.0 | 40.4 |
 
 The release prompts repeat a short text to reach 512 tokens, which can favour
-drafting. Three prompts of about 520 tokens without repeated text averaged 31.1 tok/s.
+drafting. Three prompts of about 520 tokens without repeated text averaged 30.8 tok/s.
 
 No llama.cpp result exists for this checkpoint. Its Vulkan backend ran the older
 Q4_K_M GGUF at 330 tok/s prefill for 2,048 tokens and 19.3 tok/s decode.

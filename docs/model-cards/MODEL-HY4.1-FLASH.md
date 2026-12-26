@@ -46,19 +46,20 @@ Keep the checkpoint on a fast local SSD. The latent KV cache is FP32.
 Measured 2026-12-27 on Strix Halo (Radeon 8060S) with
 [`hy41_bench.py`](../../scripts/hy41_bench.py): 129 greedy tokens, one request,
 one warmup, medians of three runs, no reused prompts. Rates average the prompts
-of each row ([results](../../benchmarks/results/2026-12-27-gfx1151-hy41-flash.json)).
+of each row ([results](../../benchmarks/results/2026-12-27-gfx1151-hy41-tuned-flash.json)).
 
 | Prompt | Prefill | Decode, drafter off | Decode, drafter on | Range, drafter on |
 | --- | ---: | ---: | ---: | ---: |
-| 10 chat turns, 48-91 tokens | 189 tok/s | 19.2 tok/s | 33.6 tok/s | 25.5-49.5 |
-| 3 prompts, about 520 tokens | 677 tok/s | 18.7 tok/s | 30.8 tok/s | 25.8-36.1 |
-| 3 prompts, about 2,060 tokens | 919 tok/s | 17.9 tok/s | 30.7 tok/s | 24.6-40.6 |
-| 3 prompts, about 4,100 tokens | 947 tok/s | 17.8 tok/s | 33.4 tok/s | 29.1-37.3 |
+| 10 chat turns, 48-91 tokens | 223 tok/s | 19.3 tok/s | 34.8 tok/s | 27.5-48.0 |
+| 3 prompts, about 520 tokens | 784 tok/s | 18.8 tok/s | 30.8 tok/s | 25.1-35.7 |
+| 3 prompts, about 2,060 tokens | 1,105 tok/s | 17.9 tok/s | 32.8 tok/s | 28.3-40.8 |
+| 3 prompts, about 4,100 tokens | 1,157 tok/s | 17.9 tok/s | 33.5 tok/s | 31.4-35.2 |
 
-[Prompts of exact lengths](../../benchmarks/results/2026-12-27-gfx1151-hy41-prefill-lengths.json)
-run at 714 tok/s for 512 tokens, 842 for 1,024, 941 for 4,096 and 918 for 16,384.
-Their text repeats. Text whose Engram rows are not cached yet waits for the SSD:
-913 tok/s instead of 967 at 4,096 tokens in one comparison.
+[Prompts of exact lengths](../../benchmarks/results/2026-12-27-gfx1151-hy41-tuned-prefill-lengths.json)
+run at 836 tok/s for 512 tokens, 1,028 for 1,024, 1,146 for 4,096 and 1,132 for 16,384.
+Their text repeats. In single comparisons, text whose Engram rows are not cached
+yet and wait for the SSD ran at 1,134-1,144 tok/s instead of 1,160 at 4,096 tokens,
+and a chunk that follows 122,880 tokens at about 1,010.
 
 On the [release workload](../../benchmarks/results/2026-12-24-gfx1151-hy41-release/rates.json)
 of 2026-12-24, before the faster prefill, decode after 512 tokens is 19.0 tok/s with the drafter off and 37.0 with it on (24.3-50.8).
@@ -90,10 +91,10 @@ prefill bit for bit, including 24 further decoded tokens.
 
 The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
 passes for `production` against `strict`
-([report](../../benchmarks/results/2026-12-27-gfx1151-hy41-flash-quality.json)):
+([report](../../benchmarks/results/2026-12-27-gfx1151-hy41-tuned-flash-quality.json)):
 
-- **Likelihood:** 0.0023 nats/token better than `strict` over 3,349 gold
-  tokens. The worst category is code, 0.0008 worse (limit 0.02).
+- **Likelihood:** 0.0034 nats/token better than `strict` over 3,349 gold
+  tokens. The worst category is code, 0.0017 worse (limit 0.02).
 - **Retrieval:** 16 of 16 answers in English and Japanese prompts of 6,552 to
   14,885 tokens, as for `strict`.
 - **Repeats:** three identical runs, all finite.
