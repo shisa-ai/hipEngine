@@ -27,6 +27,7 @@ from hipengine.generation.grammar import GrammarSession
 from hipengine.generation.registry import GenerationOutput, GenerationRequest, TokenLogprob
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.speculative.registry import SpeculativeProviderConfig
+from tests._fake_streaming import StreamsByDecode
 
 EOS = 256
 VOCAB = 261
@@ -42,7 +43,7 @@ def _byte_tokenizer():
     return tokenizer()
 
 
-class Tokenizer:
+class Tokenizer(StreamsByDecode):
     """One token per byte plus ``</s>``, with the names each generator reads."""
 
     eos_token_id = EOS

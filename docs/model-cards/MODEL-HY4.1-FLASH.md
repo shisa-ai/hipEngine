@@ -43,20 +43,20 @@ Keep the checkpoint on a fast local SSD. The latent KV cache is FP32.
 
 ## Speed
 
-Measured 2026-12-26 on Strix Halo (Radeon 8060S) with
+Measured 2026-12-27 on Strix Halo (Radeon 8060S) with
 [`hy41_bench.py`](../../scripts/hy41_bench.py): 129 greedy tokens, one request,
 one warmup, medians of three runs, no reused prompts. Rates average the prompts
-of each row ([results](../../benchmarks/results/2026-12-26-gfx1151-hy41-flash.json)).
+of each row ([results](../../benchmarks/results/2026-12-27-gfx1151-hy41-flash.json)).
 
 | Prompt | Prefill | Decode, drafter off | Decode, drafter on | Range, drafter on |
 | --- | ---: | ---: | ---: | ---: |
-| 10 chat turns, 48-91 tokens | 189 tok/s | 19.2 tok/s | 33.6 tok/s | 25.5-49.4 |
-| 3 prompts, about 520 tokens | 570 tok/s | 18.7 tok/s | 31.1 tok/s | 25.8-36.1 |
-| 3 prompts, about 2,060 tokens | 867 tok/s | 17.9 tok/s | 30.8 tok/s | 24.5-39.7 |
-| 3 prompts, about 4,100 tokens | 916 tok/s | 17.8 tok/s | 32.6 tok/s | 30.6-35.1 |
+| 10 chat turns, 48-91 tokens | 189 tok/s | 19.2 tok/s | 33.6 tok/s | 25.5-49.5 |
+| 3 prompts, about 520 tokens | 677 tok/s | 18.7 tok/s | 30.8 tok/s | 25.8-36.1 |
+| 3 prompts, about 2,060 tokens | 919 tok/s | 17.9 tok/s | 30.7 tok/s | 24.6-40.6 |
+| 3 prompts, about 4,100 tokens | 947 tok/s | 17.8 tok/s | 33.4 tok/s | 29.1-37.3 |
 
-[Prompts of exact lengths](../../benchmarks/results/2026-12-26-gfx1151-hy41-prefill-lengths.json)
-run at 706 tok/s for 512 tokens, 840 for 1,024, 939 for 4,096 and 888 for 16,384.
+[Prompts of exact lengths](../../benchmarks/results/2026-12-27-gfx1151-hy41-prefill-lengths.json)
+run at 714 tok/s for 512 tokens, 842 for 1,024, 941 for 4,096 and 918 for 16,384.
 Their text repeats. Text whose Engram rows are not cached yet waits for the SSD:
 913 tok/s instead of 967 at 4,096 tokens in one comparison.
 
@@ -90,7 +90,7 @@ prefill bit for bit, including 24 further decoded tokens.
 
 The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
 passes for `production` against `strict`
-([report](../../benchmarks/results/2026-12-26-gfx1151-hy41-flash-quality.json)):
+([report](../../benchmarks/results/2026-12-27-gfx1151-hy41-flash-quality.json)):
 
 - **Likelihood:** 0.0023 nats/token better than `strict` over 3,349 gold
   tokens. The worst category is code, 0.0008 worse (limit 0.02).

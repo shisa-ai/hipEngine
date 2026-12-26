@@ -285,7 +285,7 @@ __global__ void dflash2_top16_rows_kernel(
 // over K candidates per position using the low-rank bilinear scores
 //   sc[k] = unary[t,k] + sum_r codebook_a[pred, r] * h[t, r] * codebook_b[cand, r]
 // The walk is sequential over positions (position t's predecessor is the
-// chosen candidate of position t-1), so one thread performs it.
+// chosen candidate of position t-1), but candidates within a row are independent.
 // ---------------------------------------------------------------------------
 __global__ void dflash2_selector_proj_kernel(
     const uint16_t* __restrict__ hidden,
@@ -321,36 +321,29 @@ __global__ void dflash2_selector_walk_kernel(
     int32_t rank,
     int32_t top_k,
     int64_t vocab) {
-  if (threadIdx.x != 0) {
-    return;
-  }
+  // One wave; keep the original accumulation order within each score.
+  const int k = threadIdx.x;
   int32_t predecessor = anchor_ids[0];
   for (int64_t t = 0; t < rows; ++t) {
     const float* hrow = h + t * rank;
     const int32_t* ids = cand_ids + t * top_k;
     const float* vals = cand_vals + t * top_k;
-    // Gather the predecessor codebook row into registers.
-    const uint16_t* arow = codebook_a + static_cast<int64_t>(predecessor) * rank;
-    float best = -3.4028234663852886e+38F;
-    int32_t best_index = 0;
-    int32_t best_id = -1;
-    for (int k = 0; k < top_k; ++k) {
-      const int64_t id = static_cast<int64_t>(ids[k]);
-      const uint16_t* brow = codebook_b + id * rank;
-      float acc = vals[k];
+    float acc = -3.4028234663852886e+38F;
+    int32_t id = -1;
+    if (k < top_k) {
+      id = ids[k];
+      const uint16_t* arow = codebook_a + static_cast<int64_t>(predecessor) * rank;
+      const uint16_t* brow = codebook_b + static_cast<int64_t>(id) * rank;
+      acc = vals[k];
       for (int r = 0; r < rank; ++r) {
         acc += bf16_bits_to_float(arow[r]) * hrow[r] * bf16_bits_to_float(brow[r]);
       }
       scores[t * top_k + k] = acc;
-      if (acc > best) {
-        best = acc;
-        best_index = k;
-        best_id = ids[k];
-      }
     }
-    path[t] = best_id;
-    predecessor = best_id;
-    (void)best_index;
+    // All lanes participate, including when the candidate table is ragged.
+    const int winner = top16_winner(acc);
+    predecessor = __shfl(id, winner, 32);
+    if (k == 0) path[t] = predecessor;
   }
 }
 
@@ -619,7 +612,7 @@ extern "C" int hipengine_dflash2_selector(
                      0, stream,
                      hidden, hidden_projection, h_scratch, rows, hidden_size, rank);
   hipLaunchKernelGGL(dflash2_selector_walk_kernel,
-                     dim3(1), dim3(1), 0, stream,
+                     dim3(1), dim3(32), 0, stream,
                      h_scratch, cand_ids, cand_vals, anchor_ids, codebook_a, codebook_b,
                      path, scores, rows, rank, top_k, vocab);
   return 0;

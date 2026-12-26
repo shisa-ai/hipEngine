@@ -38,6 +38,32 @@ _GGUF_PATTERNS = {
 _GGUF_CONTROL = 3
 
 
+class TekkenStreamDecoder:
+    """Decode one token at a time in constant time.
+
+    The pieces add up to ``decode`` of all tokens so far with
+    ``skip_special=False``. An incomplete UTF-8 tail is withheld until its
+    remaining bytes, a special token or ``finish``.
+    """
+
+    def __init__(self, tokenizer: "TekkenTokenizer") -> None:
+        self._tokenizer = tokenizer
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def push(self, token_id: int) -> str:
+        tokenizer, token = self._tokenizer, int(token_id)
+        if token < 0 or token >= tokenizer.vocab_size:
+            raise ValueError(f"token id {token} is outside the vocabulary of {tokenizer.vocab_size}")
+        if token < tokenizer.num_special_tokens:
+            return self.finish() + tokenizer.special_tokens[token]
+        return self._utf8.decode(tokenizer.token_bytes[token - tokenizer.num_special_tokens])
+
+    def finish(self) -> str:
+        text = self._utf8.decode(b"", final=True)
+        self._utf8.reset()
+        return text
+
+
 @dataclass
 class TekkenTokenizer:
     """Byte-level BPE tokenizer loaded from a checkpoint ``tekken.json``."""
@@ -320,6 +346,10 @@ class TekkenTokenizer:
                 regular.append(token - self.num_special_tokens)
         flush_regular(complete=final)
         return "".join(pieces)
+
+    def stream_decoder(self) -> "TekkenStreamDecoder":
+        """A decoder that returns the text each new token adds."""
+        return TekkenStreamDecoder(self)
 
     def decode_token(self, token_id: int) -> str:
         return self.decode((int(token_id),), skip_special=False)

@@ -70,7 +70,7 @@ from hipengine.runtime.nemochonk_device import (
     resolve_lowp_trunk_enabled,
 )
 from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
-from hipengine.tokenization.nemochonk import TekkenTokenizer
+from hipengine.tokenization.nemochonk import TekkenStreamDecoder, TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
 _SUFFIX_EXTEND_MIN_MATCH = 8
@@ -177,6 +177,12 @@ class _AdaptiveMTPDepth:
 
 def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
     explicit = getattr(generator, "speculative_candidate_budget", None)
+    # LLM publishes a checkpoint default before device placement is known.
+    # With mapped banks, rejected suffixes also cost PCIe transfers.
+    if explicit is None or getattr(generator, "speculative_candidate_budget_is_default", False):
+        weights = getattr(generator, "_weights", None)
+        if weights is not None and weights.residency.cold:
+            return _AdaptiveMTPDepth(1, adaptive=False)
     if explicit is None:
         return _AdaptiveMTPDepth(int(mtp.depth), adaptive=True)
     return _AdaptiveMTPDepth(
@@ -437,9 +443,9 @@ class NemochonkGenerator:
             raise NemochonkCapabilityMiss(
                 f"NemoChonk device runtime requires a HIP backend, got {self.backend!r}"
             )
-        if self.backend != "hip_gfx1151":
+        if self.backend not in ("hip_gfx1151", "hip_gfx1100"):
             raise NemochonkCapabilityMiss(
-                "NemoChonk device runtime supports hip_gfx1151 only, "
+                "NemoChonk device runtime requires hip_gfx1151 or hip_gfx1100, "
                 f"got {self.backend!r}"
             )
         self._reuse = PromptReuse(0, lock=self._lock)  # Its pages are only safe with the thread that runs the model.
@@ -1848,7 +1854,7 @@ class _NemochonkResidentRow:
     generated_ids: list[int] = field(default_factory=list)
     generated_logprobs: list[TokenLogprob] = field(default_factory=list)
     next_token_logprob: TokenLogprob | None = None
-    decoded_text: str = ""
+    text_stream: TekkenStreamDecoder | None = None
     finish_details: FinishDetails | None = None
     sampler_mode: str = "greedy"
     lifetime: GenerationRequest | None = None
@@ -2224,7 +2230,7 @@ class NemochonkResidentModelRunner:
         row.position = 0
         row.next_token = None
         row.generated_ids = []
-        row.decoded_text = ""
+        row.text_stream = self.generator.tokenizer.stream_decoder()
         row.finish_details = None
         row.sampler_mode = "greedy"
         row.pending = deque()
@@ -2558,9 +2564,8 @@ class NemochonkResidentModelRunner:
         prepared: list[tuple[_NemochonkResidentRow, list[int], int]] = [
             (item[0], item[1], int(item[0].position)) for item in draft_items
         ]
-        # Group verifications so the target all-logits workspace stays within
-        # its row capacity; all eight depth-3 requests share one weight pass.
-        max_group_rows = int(getattr(device, "MAX_LOGIT_ROWS", 32))
+        # Keep complete draft chains together within the exact verifier's capacity.
+        max_group_rows = device.verification_rows
         groups: list[list[tuple[_NemochonkResidentRow, list[int], int]]] = []
         current: list[tuple[_NemochonkResidentRow, list[int], int]] = []
         width = 0
@@ -2829,6 +2834,7 @@ class NemochonkResidentModelRunner:
         while True:
             batch_entries: list[tuple[_NemochonkResidentRow, tuple[int, ...], bool, int]] = []
             total_tokens = 0
+            pack_limit = chunk_budget
             for row in active_rows:
                 deadline_request = row.lifetime or row.request
                 raise_if_generation_deadline_expired(deadline_request)
@@ -2836,8 +2842,10 @@ class NemochonkResidentModelRunner:
                 if not take:
                     continue
                 is_last = row.position + take == len(row.prompt_ids)
-                if batch_entries and total_tokens + take > chunk_budget:
+                limit = min(pack_limit, device.prefill_pack_limit(take))
+                if batch_entries and total_tokens + take > limit:
                     continue
+                pack_limit = limit
                 part = row.prompt_ids[row.position : row.position + take]
                 hidden_dst = (
                     row.prompt_hidden_ptr + int(row.position) * hidden * 2
@@ -2995,16 +3003,11 @@ class NemochonkResidentModelRunner:
                 row.next_token_logprob = None
             finish = self._finish_details_for(row)
             # The token that ends the answer is not text. The engine holds back the rest of a stop sequence.
-            decode_ids = row.generated_ids[:-1] if finish is not None and finish.reason != "length" else row.generated_ids
-            full_text = self.generator.tokenizer.decode(
-                decode_ids, skip_special=False, final=finish is not None
-            )
-            if not full_text.startswith(row.decoded_text):
-                raise RuntimeError(
-                    "NemoChonk incremental decode diverged from full decode"
-                )
-            piece = full_text[len(row.decoded_text) :]
-            row.decoded_text = full_text
+            ends = finish is not None and finish.reason != "length"
+            assert row.text_stream is not None
+            piece = "" if ends else row.text_stream.push(token_id)
+            if finish is not None:
+                piece += row.text_stream.finish()
             if finish is not None:
                 row.finish_details = finish
             elif not row.speculative:
@@ -3249,6 +3252,10 @@ def _make_generator(
     return generator
 
 
+def make_nemochonk_generator_gfx1100(**kwargs: Any) -> NemochonkGenerator:
+    return _make_generator(backend="hip_gfx1100", **kwargs)
+
+
 def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
     return _make_generator(backend="hip_gfx1151", **kwargs)
 
@@ -3257,6 +3264,12 @@ def make_nemochonk_ternary_generator_gfx1151(**kwargs: Any) -> NemochonkGenerato
     return _make_generator(backend="hip_gfx1151", generator_type=NemochonkTernaryGenerator, **kwargs)
 
 
+register_text_generator(
+    model=NEMOCHONK.name,
+    backend="hip_gfx1100",
+    quant=NEMOCHONK_DEFAULT_QUANT,
+    factory=make_nemochonk_generator_gfx1100,
+)
 register_text_generator(
     model=NEMOCHONK.name,
     backend="hip_gfx1151",
@@ -3273,6 +3286,7 @@ register_text_generator(
 __all__ = [
     "NemochonkGenerator",
     "NemochonkTernaryGenerator",
+    "make_nemochonk_generator_gfx1100",
     "make_nemochonk_generator_gfx1151",
     "make_nemochonk_ternary_generator_gfx1151",
     "render_nemochonk_chat_prompt",

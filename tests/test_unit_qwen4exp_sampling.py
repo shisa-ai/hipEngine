@@ -8,6 +8,7 @@ import pytest
 from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
 from hipengine.generation.registry import GenerationRequest
+from tests._fake_streaming import StreamsByDecode
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +23,7 @@ def _request_owned_c1_path(monkeypatch):
     select_request_owned_c1(monkeypatch)
 
 
-class Tokenizer:
+class Tokenizer(StreamsByDecode):
     eos_token_id = 9
 
     def encode(self, text):

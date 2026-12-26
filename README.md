@@ -165,8 +165,8 @@ context from available GPU memory.
 
 | KV configuration | Auto context, MTP on | Auto context, MTP off |
 | --- | ---: | ---: |
-| BF16 KV | 61,440 | 83,456 |
-| INT8 KV | 71,680 | 98,304 |
+| BF16 KV | 66,560 | 92,928 |
+| INT8 KV | 86,784 | 123,136 |
 | DMS INT8 | 262,144 | 262,144 |
 
 ### Prefix caching

@@ -16,9 +16,10 @@ from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_BATCH_SLOT_POSITIO
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
 from hipengine.server.config import ServerConfig, _gguf_mtp_batch_route_max_active_requests
+from tests._fake_streaming import StreamsByDecode
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 9
 
     def encode(self, text):

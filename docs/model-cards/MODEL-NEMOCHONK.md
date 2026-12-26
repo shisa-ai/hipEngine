@@ -421,6 +421,10 @@ and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochon
 With one resident slot the scheduler processes up to 16,384 prompt tokens per
 chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
+On a W7900 with 14 of 28 expert banks spilled, `d3ba1ed5b2` decodes at 96
+tok/s plain and 118 tok/s with MTP depth 1, over the
+[18 prompts and settings of the Radeon campaign](../campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview).
+
 Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):
 
 | Workload | Rate |
@@ -589,12 +593,18 @@ elementwise/normalization glue.
   handles and remote image URLs are not supported. Vision weights are loaded
   with the first image. Real-checkpoint vision quality is sanity-qualified with
   a solid-red image; broader visual benchmarks remain open.
-- **Backend coverage.** `gfx1151` is the only registered and validated
-  NemoChonk backend. `hip_gfx1100` has no NemoChonk generator registration or
-  device kernels; direct generator construction fails with
-  `NemochonkCapabilityMiss` naming `hip_gfx1151 only`, and explicit registry
-  resolution fails with a missing-generation-implementation error. The MTP
-  serving declaration admits `gfx1151` only.
+- **Backend coverage.** The original safetensors text decoder and MTP head
+  run on `hip_gfx1151` and `hip_gfx1100`. The ternary GGUF generator is
+  registered only on `hip_gfx1151`. For a W7900, start with
+  `LLM(path, backend="hip_gfx1100", max_sequence_length=8192)`. When the
+  expert banks exceed the device budget, the loader keeps the trunk, shared
+  experts, draft head and early routed layers on the GPU. Later banks use
+  pinned system RAM and share one pool of GPU slots for recently used
+  experts. Prompts read pooled experts from the GPU and the rest from RAM.
+  Offload caps each prefill call at 2048 tokens, not the context length.
+  With a packed router, the scheduler groups short prompts by projection
+  width and verifies up to eight token rows at once. Wider groups changed
+  sampled output in `scripts/nemochonk_mtp_edge_smoke.py` on the W7900.
 - **MTP depth and tree scope.** The checkpoint declares a single-layer MTP
   head with depth 3; resident adaptive depth selects 1-3 with the sticky AR
   fallback at widths 4-7. Depth 4-5 is not supported: probes were slower than

@@ -61,9 +61,9 @@ def rig(monkeypatch):
     return SimpleNamespace(runtime=Runtime(), Runtime=Runtime, live=live, events=events)
 
 
-def launch(rig, owner=None, stream=0, runtime=None):
+def launch(rig, owner=None, stream=0, runtime=None, rows=8):
     q6.gguf_q6_k_t16_qmicro_planar_fullgemm_fp16_in_bf16_out(
-        1, 2, 3, 8, 256, 16, runtime=runtime or rig.runtime,
+        1, 2, 3, rows, 256, 16, runtime=runtime or rig.runtime,
         stream=stream, workspace_owner=owner,
     )
 
@@ -134,6 +134,26 @@ def test_owner_reuses_shape_but_isolates_sessions_streams_and_runtimes(rig):
     assert not rig.live
     with pytest.raises(RuntimeError, match='closed'):
         launch(rig, b)
+
+
+def test_shapes_share_stream_scratch_but_keep_independent_plans(rig, monkeypatch):
+    owner = q6.Q6FullGemmWorkspace()
+    launch(rig, owner)
+    first = set(rig.live)
+    with monkeypatch.context() as patch:
+        patch.setattr(hipblaslt.HipblasLtProblem, 'algorithms', lambda *args: [])
+        with pytest.raises(RuntimeError, match='no executable'):
+            launch(rig, owner, rows=19)
+    assert set(rig.live) == first
+    launch(rig, owner, rows=19)
+    launch(rig, owner, rows=8)
+    assert len(owner.plans) == 2
+    assert len({event[3] for event in rig.events if event[0] == 'launch'}) == 1
+    launch(rig, owner, stream=7)
+    assert len({event[3] for event in rig.events if event[0] == 'launch'}) == 2
+    owner.close()
+    assert not rig.live
+    assert rig.events.count(('handle-close',)) == 2
 
 
 def test_owner_refuses_wrong_device_close_without_freeing(rig):

@@ -685,6 +685,9 @@ class Gemma4GGUFTokenizer(Qwen35GGUFTokenizer):
             ids.insert(0, self.bos_token_id)
         return ids
 
+    def incremental_decoder(self, *, skip_special: bool = False) -> _Gemma4IncrementalDecoder:
+        return _Gemma4IncrementalDecoder(self, skip_special=skip_special)
+
     def decode(self, token_ids: Sequence[int], *, skip_special: bool = False) -> str:
         """Decode with U+2581 replacement, byte fallback, and fusion.
 
@@ -723,6 +726,36 @@ class Gemma4GGUFTokenizer(Qwen35GGUFTokenizer):
             pieces.append(token.replace(_GEMMA4_SPM_SPACE, " "))
         flush()
         return "".join(pieces)
+
+
+class _Gemma4IncrementalDecoder:
+    """Stream ``Gemma4GGUFTokenizer.decode``, holding a run of byte tokens until it ends.
+
+    Whether a run is text or literal ``<0xXX>`` tokens depends on all of it.
+    """
+
+    def __init__(self, tokenizer: Gemma4GGUFTokenizer, *, skip_special: bool) -> None:
+        self.tokenizer = tokenizer
+        self.skip_special = skip_special
+        self._run: list[int] = []
+
+    def feed(self, token_ids: Sequence[int], *, final: bool = False) -> str:
+        tokenizer = self.tokenizer
+        output: list[str] = []
+        for token_id in token_ids:
+            index = int(token_id)
+            self._run.append(index)
+            in_vocabulary = 0 <= index < len(tokenizer.tokens)
+            if in_vocabulary and tokenizer.token_types[index] == _GEMMA4_BYTE_TOKEN_TYPE:
+                continue
+            output.append(self._flush())
+        if final:
+            output.append(self._flush())
+        return "".join(output)
+
+    def _flush(self) -> str:
+        run, self._run = self._run, []
+        return self.tokenizer.decode(run, skip_special=self.skip_special)
 
 
 def _build_hf_encoder(

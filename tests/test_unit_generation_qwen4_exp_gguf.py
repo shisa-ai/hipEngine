@@ -8,6 +8,7 @@ import pytest
 from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
 from hipengine.generation.registry import GenerationRequest, resolve_text_generator
+from tests._fake_streaming import StreamsByDecode
 
 
 @dataclass
@@ -18,7 +19,7 @@ class _Admission:
     mode: str = "auto"
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 9
 
     def encode(self, text):

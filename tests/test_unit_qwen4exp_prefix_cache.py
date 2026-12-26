@@ -30,6 +30,7 @@ from hipengine.kvcache.prompt_parts import Answer
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 from tests.support.failures import FAULTS, shortage
+from tests._fake_streaming import StreamsByDecode
 
 ROW = 8  # K/V bytes per token per layer
 INDEX = 4  # raw index bytes per token
@@ -703,7 +704,7 @@ def test_a_failed_save_costs_a_stored_prompt_unless_the_device_failed(monkeypatc
 # -- resident serving integration --------------------------------------------
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 0
 
     def encode(self, text):

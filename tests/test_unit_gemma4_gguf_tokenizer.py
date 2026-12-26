@@ -13,6 +13,7 @@ HuggingFace tokenizer on real text is covered by
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import pytest
@@ -168,6 +169,21 @@ def test_out_of_vocabulary_characters_fall_back_to_byte_tokens(
 def test_byte_tokens_decode_back_to_their_text(tokenizer: Gemma4GGUFTokenizer) -> None:
     assert tokenizer.decode([IDS["<0x7A>"]]) == "z"
     assert tokenizer.decode([IDS["<0xC3>"], IDS["<0xA9>"]]) == "\u00e9"
+
+
+def test_stream_decoder_never_rewrites_published_text(tokenizer: Gemma4GGUFTokenizer) -> None:
+    stream = tokenizer.incremental_decoder()
+    assert [stream.feed((IDS[t],)) for t in ("<0xC3>", "<0xA9>", "abc")] == ["", "", "\u00e9abc"]
+    rng = random.Random(5)
+    alphabet = [IDS[t] for t in ("<0x7A>", "<0xC3>", "<0xA9>", "<0xFF>", "abc")] + [FIXTURE_EOS_TOKEN_ID]
+    for skip_special in (False, True):
+        for _ in range(200):
+            ids = [rng.choice(alphabet) for _ in range(10)]
+            stream = tokenizer.incremental_decoder(skip_special=skip_special)
+            text = "".join(stream.feed((token,)) for token in ids) + stream.feed((), final=True)
+            assert text == tokenizer.decode(ids, skip_special=skip_special)
+    with pytest.raises(ValueError, match="outside vocabulary"):
+        stream.feed((len(tokenizer.tokens),))
 
 
 def test_an_undecodable_byte_sequence_keeps_its_literal_form(

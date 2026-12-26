@@ -406,6 +406,20 @@ class NemochonkGlue:
             (table, float(clamp_scale)),
         )
 
+    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base):
+        self._call(
+            "hipengine_nemo_promote",
+            (_V,) * 7 + (_I,) * 5,
+            (ids, state, *source, dest, keys, slots, pairs, vectors, base),
+        )
+
+    def split_chunks(self, chunk_expert, chunk_count, lookup, pooled, host, max_chunks):
+        self._call(
+            "hipengine_nemo_split_chunks",
+            (_V,) * 5 + (_I,),
+            (chunk_expert, chunk_count, lookup, pooled, host, max_chunks),
+        )
+
     def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k):
         self._call(
             "hipengine_nemochonk_repack_mxfp4_weights",

@@ -728,7 +728,7 @@ class NemochonkModel:
         SpeculativeMTPServingImplementation(
             name="nemochonk_mtp_bf16_batched_chain",
             kv_storage="bf16",
-            backends=(("hip_gfx1151", "gfx1151"),),
+            backends=(("hip_gfx1151", "gfx1151"), ("hip_gfx1100", "gfx1100")),
             max_candidate_count=3,
             max_group_rows=8,
             group_rejection_reason="nemochonk_mtp_group_above_capacity",

@@ -74,6 +74,16 @@ __device__ __forceinline__ void load_bf16x16(
   out[15] = bf16_to_f32(static_cast<uint16_t>(hi.w >> 16));
 }
 
+// Output rows per wave. Two saturate gfx1100 memory; gfx1151 prefers one for
+// a single input row.
+template <int Rows>
+constexpr int kLowpCols =
+#if defined(__gfx1100__)
+    2;
+#else
+    Rows == 1 ? 1 : 2;
+#endif
+
 template <int Bits, int Rows>
 __global__ void __launch_bounds__(128) nemochonk_lowp_gemv_kernel(
     const uint16_t* __restrict__ x,
@@ -85,7 +95,7 @@ __global__ void __launch_bounds__(128) nemochonk_lowp_gemv_kernel(
     int k,
     int out_f32) {
   constexpr int kWaves = 4;
-  constexpr int cols = Rows == 1 ? 1 : 2;
+  constexpr int cols = kLowpCols<Rows>;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int out_row0 = (static_cast<int>(blockIdx.x) * kWaves + warp) * cols;
@@ -186,7 +196,7 @@ template <int Bits, int R>
 hipError_t launch_lowp_rows(
     const uint16_t* x, const uint8_t* values, const uint16_t* scales,
     void* out, int n, int k, int out_f32, hipStream_t stream) {
-  constexpr int cols = R == 1 ? 1 : 2;
+  constexpr int cols = kLowpCols<R>;
   const int blocks = (n + 4 * cols - 1) / (4 * cols);
   nemochonk_lowp_gemv_kernel<Bits, R>
       <<<blocks, 128, 0, stream>>>(x, values, scales, out, R, n, k, out_f32);

@@ -17,9 +17,10 @@ from hipengine.speculative.registry import (
     register_builtin_speculative_providers,
     resolve_speculative_provider,
 )
+from tests._fake_streaming import StreamsByDecode
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 99_999
 
     def encode(self, text: str):

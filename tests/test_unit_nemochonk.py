@@ -162,6 +162,24 @@ def test_tekken_stream_keeps_only_complete_utf8_prefixes(tmp_path: Path):
     assert tokenizer.decode((*ids[:3], ids[0]), final=False) == "a�a"
 
 
+def test_tekken_stream_decoder_adds_up_to_the_full_decode(tmp_path: Path):
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    offset = tokenizer.num_special_tokens
+    rng = np.random.default_rng(5)
+    # Bytes that start, continue, break or cannot appear in UTF-8 sequences.
+    alphabet = [offset + b for b in (0x41, 0x80, 0xA0, 0xBF, 0xC3, 0xE2, 0xED, 0xF0, 0xF4, 0xFF)]
+    alphabet += [tokenizer.bos_id, tokenizer.eos_id]
+    for _ in range(300):
+        ids = [int(token) for token in rng.choice(alphabet, size=12)]
+        stream, text = tokenizer.stream_decoder(), ""
+        for count, token in enumerate(ids, 1):
+            text += stream.push(token)
+            assert text == tokenizer.decode(ids[:count], final=False)
+        assert text + stream.finish() == tokenizer.decode(ids)
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        stream.push(tokenizer.vocab_size)
+
+
 def test_tekken_tokenizer_roundtrip_and_chat(tmp_path: Path):
     path, params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
     tokenizer = TekkenTokenizer.from_model_path(path)
@@ -305,7 +323,7 @@ def test_reference_noncommitting_forward_preserves_state(tmp_path: Path):
     np.testing.assert_array_equal(mtp_speculative, mtp_committed)
 
 
-def test_only_gfx1151_registered_and_refused_elsewhere(tmp_path: Path):
+def test_original_weights_registered_on_both_radeons(tmp_path: Path):
     from hipengine.generation import register_builtin_generators, registered_text_generators
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.registry import MissingGeneratorError, resolve_text_generator
@@ -314,23 +332,22 @@ def test_only_gfx1151_registered_and_refused_elsewhere(tmp_path: Path):
     register_builtin_generators()
     keys = [key for key in registered_text_generators() if key.model == "nemochonk"]
     assert keys
-    assert {key.backend for key in keys} == {"hip_gfx1151"}
+    assert {key.backend for key in keys if key.quant == NEMOCHONK.default_quant} == {
+        "hip_gfx1151", "hip_gfx1100"
+    }
+    factory = resolve_text_generator(
+        model="nemochonk", backend="hip_gfx1100", quant=NEMOCHONK.default_quant
+    )
     with pytest.raises(MissingGeneratorError, match="hip_gfx1100"):
-        resolve_text_generator(
-            model="nemochonk",
-            backend="hip_gfx1100",
-            quant=NEMOCHONK.default_quant,
-        )
+        resolve_text_generator(model="nemochonk", backend="hip_gfx1100", quant="unsupported")
     params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
-    with pytest.raises(NemochonkCapabilityMiss, match="hip_gfx1151 only"):
-        NemochonkGenerator(
-            model_path=path,
-            weight_index=load_weight_index(path),
-            model_plugin=NEMOCHONK,
-            backend="hip_gfx1100",
-            context_length=128,
-        )
+    generator = factory(model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK)
+    try:
+        assert isinstance(generator, NemochonkGenerator)
+        assert generator.backend == "hip_gfx1100"
+    finally:
+        generator.close()
 
 
 def test_generator_mtp_serving_plan_capability(tmp_path: Path):
@@ -395,10 +412,28 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
             sampling_mode="greedy_fast",
             request_mode="explicit",
         )
-        assert not other_backend.admitted
-        assert other_backend.reason == "mtp_backend_unsupported"
+        assert other_backend.admitted
+        assert other_backend.selected_candidate_count == 3
     finally:
         generator.close()
+
+
+@pytest.mark.parametrize('cold, default, budget, expected', [
+    (True, True, 3, 1), (True, False, 3, 3), (True, False, 2, 2),
+    (False, True, 3, 3), (True, True, None, 1), (False, True, None, 3),
+])
+def test_mtp_depth_respects_explicit_budget_when_spilling(cold, default, budget, expected):
+    from types import SimpleNamespace
+    from hipengine.generation.nemochonk import _mtp_depth_controller
+
+    generator = SimpleNamespace(
+        _weights=SimpleNamespace(residency=SimpleNamespace(cold={7} if cold else set())),
+        speculative_candidate_budget=budget,
+        speculative_candidate_budget_is_default=default,
+    )
+    controller = _mtp_depth_controller(generator, SimpleNamespace(depth=3))
+    assert controller.depth == expected
+    assert controller.adaptive == (budget is None and not cold)
 
 
 def test_adaptive_mtp_depth_policy():

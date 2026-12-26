@@ -1,0 +1,208 @@
+"""Exercise the mapped MXFP4 path without a large checkpoint."""
+
+import ctypes
+
+import numpy as np
+import pytest
+
+from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+
+@pytest.mark.parametrize('n', [31, 32, 33, 128])
+def test_grouped_mxfp4_nibbles_and_tail(n):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    arch = hip_target_arch_for_backend(resolve_backend('auto'))
+    if arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a supported Radeon')
+    runtime = get_hip_runtime()
+    alloc = DeviceAllocator(runtime)
+
+    def upload(a):
+        ptr = alloc.alloc(a.nbytes)
+        runtime.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    try:
+        k = 128
+        codes = (np.arange(n)[:, None] + np.arange(k)) % 16
+        packed = (codes[:, ::2] | (codes[:, 1::2] << 4)).astype(np.uint8)
+        strips = np.ascontiguousarray(packed.reshape(n, -1, 16).transpose(1, 0, 2))
+        x = np.random.default_rng(42).integers(-2, 3, (2, k)).astype(np.float32)
+        bits = (x.view(np.uint32) >> 16).astype(np.uint16)
+        got = np.empty((2, n), np.float32)
+        out = alloc.alloc(got.nbytes)
+        NemochonkGlue(arch).mxfp4_grouped_accum(
+            upload(bits), upload(strips), upload(np.full((k // 32, n), 127, np.uint8)),
+            upload(np.zeros(2, np.int32)), upload(np.ones(2, np.float32)), out, 2, 1, k, n)
+        runtime.memcpy(got.ctypes.data, out, got.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        mag = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.], np.float64)
+        expected = x.astype(np.float64) @ np.concatenate((mag, -mag))[codes].T
+        np.testing.assert_array_equal(got, expected)
+    finally:
+        alloc.free_all()
+
+
+@pytest.mark.parametrize('slots', [20, 256, 300, 1000])
+def test_pool_keeps_ids_weights_and_lookup_consistent(slots):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+    from hipengine.runtime.nemochonk_residency import MAX_POOL_PAIRS, ExpertResidency
+
+    arch = hip_target_arch_for_backend(resolve_backend('auto'))
+    if arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a supported Radeon')
+    runtime, rng = get_hip_runtime(), np.random.default_rng(slots)
+    alloc, glue = DeviceAllocator(runtime), NemochonkGlue(arch)
+    layers, experts, vectors = 5, 300, 16
+
+    def put(ptr, a):
+        runtime.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+
+    def get(ptr, shape, dtype=np.int32):
+        out = np.empty(shape, dtype)
+        runtime.memcpy(out.ctypes.data, ptr, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        return out
+
+    try:
+        # Every byte group names its layer, expert and part.
+        names = np.arange(layers * experts, dtype=np.uint32).reshape(layers, experts)
+        banks = []
+        for layer in range(layers):
+            bank = []
+            for part, size in enumerate((vectors, 1, vectors, 1)):
+                a = np.repeat(names[layer] * 4 + part, size * 4).astype(np.uint32)
+                bank.append(alloc.alloc(a.nbytes))
+                put(bank[-1], a)
+            banks.append(tuple(bank))
+        plane = 16 * vectors * slots
+        dest = alloc.alloc(2 * plane * 17 // 16)
+        keys = layers * experts
+        state = alloc.alloc(ExpertResidency._state_bytes(keys, slots), zero=True)
+        ids_ptr, chunk, count, pooled, host = (alloc.alloc(4 * max(experts, MAX_POOL_PAIRS)) for _ in range(5))
+        used, clock = np.zeros(slots, np.int64), 0
+        for step in range(60):
+            layer = int(rng.integers(layers))
+            pairs = int(rng.choice([1, 2, min(20, slots), min(MAX_POOL_PAIRS, slots)]))
+            # Skewed draws repeat experts within and across batches.
+            ids = (experts * rng.random(pairs) ** 2).astype(np.int32)
+            before = get(state, 1 + keys + 2 * slots)
+            put(ids_ptr, ids)
+            glue.promote_experts(ids_ptr, state, banks[layer], dest, keys, slots, pairs, vectors, layer * experts)
+            got = get(ids_ptr, pairs)
+            after = get(state, 1 + keys + 2 * slots)
+            clock += 1
+            assert after[0] == clock
+            lookup, owner = after[1:1 + keys], after[1 + keys:1 + keys + slots]
+            assert ((0 <= got) & (got < slots)).all()
+            np.testing.assert_array_equal(lookup[layer * experts + ids], got + 1)
+            assert len(set(got)) == len(set(ids))
+            held = np.flatnonzero(lookup)
+            np.testing.assert_array_equal(owner[lookup[held] - 1], held + 1)
+            assert len(held) == (owner > 0).sum() == len(set(lookup[held]))
+            old = before[1:1 + keys]
+            hits = old[layer * experts + ids] > 0
+            np.testing.assert_array_equal(old[layer * experts + ids][hits], got[hits] + 1)
+            # Evicted slots were used no later than most of those kept.
+            new = np.unique(got[~hits])
+            kept = np.setdiff1d(np.arange(slots), got)
+            if len(new) and len(kept) > 4 * len(new):
+                assert np.median(used[new]) <= np.median(used[kept])
+            used[got] = clock
+            data = get(dest, (2, slots * vectors * 17 // 16, 4), np.uint32)
+            for part, block in enumerate(data):
+                np.testing.assert_array_equal(
+                    block[:slots * vectors].reshape(slots, -1)[got],
+                    np.repeat((names[layer][ids] * 4 + 2 * part)[:, None], vectors * 4, 1))
+                np.testing.assert_array_equal(
+                    block[slots * vectors:].reshape(slots, -1)[got],
+                    np.repeat((names[layer][ids] * 4 + 2 * part + 1)[:, None], vectors // 16 * 4, 1))
+            order = rng.permutation(experts).astype(np.int32)
+            put(chunk, order)
+            put(count, np.array([experts - 7], np.int32))
+            glue.split_chunks(chunk, count, state + 4 * (1 + layer * experts), pooled, host, experts)
+            n, slot = experts - 7, lookup[layer * experts + order]
+            np.testing.assert_array_equal(get(pooled, n), slot[:n] - 1)
+            np.testing.assert_array_equal(get(host, n), np.where(slot[:n] > 0, -1, order[:n]))
+    finally:
+        alloc.free_all()
+
+
+# Only a model wide enough for packed projections runs its routed branch beside
+# the mixer; the narrow one covers the path in line.
+@pytest.mark.parametrize('params, branched', [
+    (dict(pattern='ME', num_experts=32), False),
+    (dict(pattern='ME*E', num_experts=128, dim=256, expert_latent_dim=128, expert_hidden_dim=256), True),
+])
+def test_mapped_experts_match_resident(tmp_path, monkeypatch, params, branched):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.loading.nemochonk import load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner, NemochonkDeviceWeights
+    from hipengine.runtime.nemochonk_residency import ExpertResidency
+
+    arch = hip_target_arch_for_backend(resolve_backend('auto'))
+    if arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a supported Radeon')
+    path, _, _ = write_tiny_nemochonk_checkpoint(tmp_path / 'model', params=tiny_params(**params))
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+
+    start_branch = NemochonkDeviceRunner._start_routed_branch
+
+    def forward(spill, cached=False, branch=True):
+        ran = []
+
+        def record(self, block, tokens):
+            ran.append((tokens, branch and start_branch(self, block, tokens)))
+            return ran[-1][1]
+
+        monkeypatch.setattr(NemochonkDeviceRunner, '_start_routed_branch', record)
+        weights = NemochonkDeviceWeights(spec, index, target_arch=arch, use_w8_trunk=branched, use_lowp_trunk=branched)
+        try:
+            assert bool(weights.residency.cold) == spill
+            if cached:
+                assert weights.residency.caches
+            else:
+                weights.residency.caches.clear()
+            runner = NemochonkDeviceRunner(spec, weights, context_length=128)
+            try:
+                results = []
+                for rows, start in ((1, 1), (2, 2), (4, 5), (4, 5), (5, 9), (65, 1), (1, 1), (9, 3), (65, 2)):
+                    runner.reset()
+                    results.append(runner.forward(list(range(start, start + rows))).copy())
+                assert all(on == (branch and branched and tokens <= 8) for tokens, on in ran)
+                return results
+            finally:
+                runner.close()
+        finally:
+            weights.free()
+
+    expected = forward(False, branch=False)
+    for got, reference in zip(forward(False), expected, strict=True):
+        np.testing.assert_array_equal(got, reference)
+    plan = ExpertResidency.plan
+    def spill_with_cache(self, blocks, *, budget, bank_bytes, **kwargs):
+        plan(self, blocks, bank_bytes=bank_bytes, budget=bank_bytes // 2, **kwargs)
+
+    monkeypatch.setattr(ExpertResidency, 'plan', spill_with_cache)
+    for cached in (False, True):
+        for got, reference in zip(forward(True, cached), expected, strict=True):
+            np.testing.assert_array_equal(got, reference)

@@ -35,6 +35,26 @@ def decode_generated_text(tokenizer, token_ids):
     return ''.join(parts)
 
 
+class GeneratedTextStream:
+    """Decode tokens as they arrive; the pieces add up to ``decode_generated_text``."""
+
+    def __init__(self, tokenizer):
+        vocab = getattr(tokenizer, 'token_to_id', {})
+        self._markers = {vocab[tag]: tag for tag in _OUTPUT_DELIMITERS if tag in vocab}
+        self._new_decoder = lambda: tokenizer.incremental_decoder(skip_special=True)
+        self._decoder = self._new_decoder()
+
+    def feed(self, token_ids):
+        parts = []
+        for token in token_ids:
+            if token in self._markers:
+                parts += self._decoder.feed((), final=True), self._markers[token]
+                self._decoder = self._new_decoder()
+            else:
+                parts.append(self._decoder.feed((token,)))
+        return ''.join(parts)
+
+
 def _raise_template_error(message):
     raise ChatRequestError(str(message), param="messages")
 
