@@ -271,10 +271,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run)
         with contextlib.closing(run), contextlib.closing(steps):
             for update in steps:
-                if update is not None:
-                    control.annotate(update)["diagnostics"]["prefix_cache"].update(
-                        cache_resident_entries=len(self._prompts), cache_resident_bytes=self._prompts.nbytes)
-                yield update
+                yield None if update is None else control.annotate(update)
 
 
 def make_qwen35_dflash2_text_provider(*, target_generator: Any, config: SpeculativeProviderConfig):

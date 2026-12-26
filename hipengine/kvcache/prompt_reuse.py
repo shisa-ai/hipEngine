@@ -245,10 +245,11 @@ class PromptRun:
                     self._reuse.fit()
 
     def diagnostics(self) -> dict[str, Any]:
-        return prefix_cache_diagnostics(
+        return {**prefix_cache_diagnostics(
             mode=self._reuse.mode, prompt_tokens=self.prompt_tokens, reused_tokens=self.start,
             source_kind="prefill_chunks" if self._state is None or self._state.follows else "checkpoint",
-            lookup=self._state is not None)
+            lookup=self._state is not None),
+            "cache_resident_entries": len(self._reuse), "cache_resident_bytes": self._reuse.nbytes}
 
 
 class PromptReuse:
