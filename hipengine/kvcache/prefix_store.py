@@ -44,11 +44,12 @@ def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, sc
 
 
 class StoredPrefix:
-    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "children", "used", "leases")
+    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "turn", "children", "used", "leases")
 
     def __init__(self, key, tokens, state, nbytes, parent, names=None):
         self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
         self.names = names or {}  # Of the prompt's beginnings, by their length.
+        self.turn = True  # A prompt ended near here, or went on from here.
         self.children = self.used = self.leases = 0
 
     def continues(self, other: StoredPrefix) -> bool:
@@ -78,13 +79,20 @@ class PrefixStore:
         self._release, self.budget = release, int(budget)
         self._entries: dict[bytes, StoredPrefix] = {}
         self._leaving: list[StoredPrefix] = []  # No longer matched, and not released yet.
-        self._clock = self.nbytes = self.hits = self.misses = 0
+        self._clock = self.nbytes = self.hits = self.misses = self.saves = self.evictions = 0
 
     def __len__(self) -> int:
         return len(self._entries)
 
     def __iter__(self) -> Iterator[StoredPrefix]:
         return iter(self._entries.values())
+
+    def __contains__(self, key: bytes) -> bool:
+        return key in self._entries
+
+    def held(self) -> list[StoredPrefix]:
+        """All entries that still have memory, also those that can no longer be matched."""
+        return [*self._entries.values(), *self._leaving]
 
     def _touch(self, entry: StoredPrefix) -> StoredPrefix:
         self._clock += 1
@@ -108,12 +116,10 @@ class PrefixStore:
             entry = self._entries.get(key)
             if entry is not None and (usable is None or usable(entry.state)):
                 self.hits += 1
+                entry.turn = True
                 return self._touch(entry)
         self.misses += 1
         return None
-
-    def contains(self, key: bytes) -> bool:
-        return key in self._entries
 
     def _room(self, nbytes: int, keep: StoredPrefix | None) -> bool:
         while self.nbytes + nbytes > self.budget:
@@ -150,6 +156,7 @@ class PrefixStore:
                 return None
             entry = self._entries[key] = StoredPrefix(key, tokens, state, nbytes, parent, names)
             self.nbytes += nbytes
+            self.saves += 1
             if parent is not None:
                 parent.children += 1
         return self._touch(entry)
@@ -167,17 +174,21 @@ class PrefixStore:
                 link.leases -= 1
             self._leave([link for link in links if link in self._leaving])
 
-    def evict(self, keep: StoredPrefix | None = None, frees: Callable[[Any], bool] | None = None) -> bool:
+    def evict(self, keep: StoredPrefix | None = None, helps: Callable[[Any], int] | None = None) -> bool:
         """Drop the entry that is worth least, of those that no other needs and nobody borrows.
 
-        ``eviction_order`` says which. The first whose state ``frees`` what is short goes before all others.
+        ``eviction_order`` says which. If something is short, only the states that ``helps``
+        rates highest are considered. One that it rates 0 stays, because dropping it is for nothing.
         """
         whole = [e for e in self if not e.children]
         ends = sorted((e for e in whole if not e.leases and e is not keep), key=lambda e: e.used)
+        if helps is not None:
+            rated = [helps(e.state) for e in ends]
+            ends = [e for e, rating in zip(ends, rated, strict=True) if rating == max(rated) > 0]
         if not ends:
             return False
-        ends = [ends[i] for i in eviction_order(ends, whole, StoredPrefix.continues)]
-        self.remove(next((e for e in ends if frees is not None and frees(e.state)), ends[0]))
+        self.remove(ends[eviction_order(ends, [e for e in whole if e.turn], StoredPrefix.continues)[0]])
+        self.evictions += 1
         return True
 
     def trim(self, nbytes: int) -> None:
