@@ -36,19 +36,19 @@ def int4_g128_stage(x, row_map, rowmask, parts, scale, rows, k, *, stream=0, lib
           (x, row_map or 0, rowmask, parts, scale, rows, k), stream, library, runtime)
 
 
-def int4_g128_gemm(parts, scale, weights, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, *,
+def int4_g128_gemm(parts, scale, weights, tile_expert, units, tile_cnt, out_row, out, rows, n, k, count, *,
                    stream=0, library=None, runtime=None):
-    """Project staged tiles; ``out_row`` scatters compact rows, negative entries are skipped."""
+    """Project the ``count`` ``units`` of ``expert_tile_plan``; ``out_row`` scatters compact rows, negative entries are skipped."""
     _call('hipengine_int4_g128_gemm', (_P,) * 8 + (_I,) * 4,
-          (parts, scale, weights, tile_expert, tile_row0, tile_cnt, out_row or 0, out, rows, n, k, tiles),
+          (parts, scale, weights, tile_expert, units, tile_cnt, out_row or 0, out, rows, n, k, count),
           stream, library, runtime)
 
 
-def int4_g128_gate_up(parts, scale, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k, tiles, limit, *,
+def int4_g128_gate_up(parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit, *,
                       stream=0, library=None, runtime=None):
     """Both input projections and the clamped SwiGLU, written to live compact rows only."""
     _call('hipengine_int4_g128_gate_up', (_P,) * 8 + (_I,) * 4 + (ctypes.c_float,),
-          (parts, scale, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k, tiles, limit),
+          (parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit),
           stream, library, runtime)
 
 

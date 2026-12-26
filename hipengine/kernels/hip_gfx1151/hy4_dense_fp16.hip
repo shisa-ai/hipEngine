@@ -50,7 +50,8 @@ __device__ __forceinline__ float sigmoid(float v) {
 
 // Inputs of one head are `steps` blocks of 16 apart. Without `scale` they are plain FP16.
 // Packed output is FP16, times sigmoid(gate) if there is one.
-template <bool Packed>
+// Wide: `panels` is an FP32 matrix [heads * n][k] instead.
+template <bool Packed, bool Wide>
 __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const float* __restrict__ scale,
                                             const _Float16* __restrict__ gate, const uint8_t* __restrict__ panels,
                                             void* __restrict__ out, int rows, int pitch, int heads, int n, int k,
@@ -66,7 +67,12 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
   const auto load = [&](int b, h16& a, h16& w) {
     a = in_row ? row[(int64_t)(b * 2 + half) * pitch] : h16{};
     w = h16{};
-    if (in_col) {
+    if constexpr (Wide) {
+      if (!in_col) return;
+      const float* in = reinterpret_cast<const float*>(panels) + ((int64_t)head * n + c0 + at) * k + b * 32 + half * 16;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) w[j] = in[j];
+    } else if (in_col) {
       b16 code;
       __builtin_memcpy(&code, panel + (int64_t)b * 512 + half * 256 + (at & 15) * 16, 16);
       const _Float16 d = reinterpret_cast<const _Float16*>(panel + (int64_t)nb * 512 + b * 32)[at & 15];
@@ -137,15 +143,17 @@ extern "C" int hipengine_hy4_dense_fp16_stage(const float* x, h16* out, float* s
 
 extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, const _Float16* gate,
                                              const uint8_t* panels, void* out, int rows, int pitch, int heads, int n,
-                                             int k, int steps, int out_steps, int packed, hipStream_t stream) {
+                                             int k, int steps, int out_steps, int packed, int wide, hipStream_t stream) {
   if (!x || !panels || !out || rows < 1 || pitch < rows || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32 ||
-      steps < k / 16 || out_steps < n / 16 || (gate && !packed))
+      steps < k / 16 || out_steps < n / 16 || (gate && !packed) || (wide && packed))
     return hipErrorInvalidValue;
   const dim3 grid((rows + kRows - 1) / kRows, (n + kCols - 1) / kCols, heads);
-  if (packed)
-    gemm<true><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  if (wide)
+    gemm<false, true><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  else if (packed)
+    gemm<true, false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   else
-    gemm<false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    gemm<false, false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   return hipGetLastError();
 }
 
@@ -158,5 +166,5 @@ extern "C" int hipengine_hy4_dense_fp16(const float* x, const uint8_t* panels, f
   const int status = hipengine_hy4_dense_fp16_stage(x, scratch, scale, rows, rows, heads, k, stream);
   return status ? status
                 : hipengine_hy4_dense_fp16_gemm(scratch, scale, nullptr, panels, out, rows, rows, heads, n, k, k / 16,
-                                                n / 16, 0,                                                stream);
+                                                n / 16, 0, 0,                                                stream);
 }

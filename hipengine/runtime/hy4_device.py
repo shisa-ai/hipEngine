@@ -310,7 +310,7 @@ class Hy4DeviceSession:
             width = max(c.latent, c.expert_ff)
             self._grouped_experts[INT4_G128.name] = self._experts_g128
             float_bytes.update(act_c=rmax * c.expert_ff, exp_da=rmax * (width // 256))
-            other_bytes.update(exp_planes=2 * rmax * width, exp_te=self._expert_tiles_max * 4,
+            other_bytes.update(exp_planes=2 * rmax * width, exp_te=self._expert_tiles_max * 4, exp_units=self._expert_tiles_max * 16,
                                exp_tr=self._expert_tiles_max * 4, exp_tc=self._expert_tiles_max * 4,
                                exp_rr=rmax * 4, exp_rs=rmax * 4, exp_rm=rmax * 4)
         self._dense_plan_ready = False
@@ -997,16 +997,29 @@ class Hy4DeviceSession:
         if plan is None or k % 256 or n % 256:
             return False
         self._stage_expert_plan(plan)
-        rows, tiles = plan["rows"], plan["tiles"]
+        self._stage(plan["units"], buf["exp_units"])
+        rows, count = plan["rows"], len(plan["units"])
         parts, scale, act = buf["exp_planes"], buf["exp_da"], buf["act_c"]
-        te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
+        te, units, tc = buf["exp_te"], buf["exp_units"], buf["exp_tc"]
         opts = dict(runtime=self.runtime, library=self._library(INT4_G128.name))
         int4_g128_stage(buf["z"], buf["exp_rs"], buf["exp_rm"], parts, scale, rows, k, **opts)
-        w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, tr, tc, act, rows, n, k, tiles,
+        w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, units, tc, act, rows, n, k, count,
                         self.cfg.clamps[layer], **opts)
         int4_g128_stage(act, None, buf["exp_rm"], parts, scale, rows, n, **opts)
-        w._g128_gemm(parts, scale, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
+        w._g128_gemm(parts, scale, down_ptr, te, units, tc, buf["exp_rr"], buf["down"], rows, n, n, count, **opts)
         return True
+
+    def _packed_input(self, i, count):
+        """The feed-forward input as packed FP16 for the router and three dense products, if all can use it."""
+        w, buf, pitch, hidden = self.w, self._buf, row_pitch(count), self.cfg.hidden
+        panels = [getattr(w, '_dense_panels', {}).get(w._device[f"blk.{i}.{name}.weight"][0])
+                  for name in ("ffn_routed_down", "ffn_gate_shexp", "ffn_up_shexp")]
+        if (getattr(w, '_dense_fp16', None) is None or not all(panels) or count < _FP16_MIN_ROWS
+                or self._bytes.get('head_planes', 0) < pitch * (2 * hidden + 4)):
+            return None
+        packed, scale = buf['head_planes'], buf['head_planes'] + pitch * hidden * 2
+        dense_stage(buf["y"], packed, scale, count, hidden, runtime=self.runtime)
+        return packed, scale, panels
 
     def _feedforward(self, i, count, decode):
         c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
@@ -1017,8 +1030,16 @@ class Hy4DeviceSession:
             hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.dense_ff, 0., runtime=runtime)
             self._dense(p + "ffn_down.weight", buf["act"], buf["ffn_out"], count)
         else:
+            shared_input = self._packed_input(i, count)
             # rocBLAS picks a GEMM tile for this one-row FP32 product; a streaming GEMV reads the 6 MB weight once.
-            if count <= 32:
+            if shared_input:
+                packed, scale, panels = shared_input
+                dense_packed(packed, scale, self._c(i, "ffn_gate_inp.weight"), buf["router"], count, c.experts, hidden,
+                             packed=False, wide=True, runtime=runtime)
+                for ptr, name, width in zip(panels, ("z", "mlp_g", "mlp_u"),
+                                            (w._device[p + "ffn_routed_down.weight"][1][0], *(2 * [c.expert_ff * c.shared])), strict=True):
+                    dense_packed(packed, scale, ptr, buf[name], count, width, hidden, packed=False, runtime=runtime)
+            elif count <= 32:
                 hy4_f32_gemv(buf["y"], self._c(i, "ffn_gate_inp.weight"), buf["router"], count, hidden, c.experts,
                              runtime=runtime)
             else:
@@ -1028,7 +1049,8 @@ class Hy4DeviceSession:
                                                  out_features=c.experts)
             hy4_router_topk(buf["router"], self._c(i, "exp_probs_b.bias"), buf["ids"], buf["route_w"], count,
                             c.experts, c.top_k, c.expert_scale, runtime=runtime)
-            self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
+            if not shared_input:
+                self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
             gate_ptr, gate_shape, gate_q, _ = w._device[p + "ffn_gate_exps.weight"]
             up_ptr = w._device[p + "ffn_up_exps.weight"][0]
             down_ptr, down_shape, down_q, _ = w._device[p + "ffn_down_exps.weight"]
@@ -1076,8 +1098,9 @@ class Hy4DeviceSession:
             w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
                           library=w._routed_sum_library)
             self._dense(p + "ffn_routed_up.weight", buf["sum"], buf["routed"], count)
-            self._dense_group((p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"), buf["y"],
-                              (buf["mlp_g"], buf["mlp_u"]), count)
+            if not shared_input:
+                self._dense_group((p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"), buf["y"],
+                                  (buf["mlp_g"], buf["mlp_u"]), count)
             hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.expert_ff * c.shared, 0., runtime=runtime)
             self._dense(p + "ffn_down_shexp.weight", buf["act"], buf["shared"], count)
             hy4_add(buf["routed"], buf["shared"], buf["ffn_out"], count * hidden, runtime=runtime)
