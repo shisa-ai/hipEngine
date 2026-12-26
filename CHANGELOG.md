@@ -26,6 +26,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   required package.
 - **Long waits no longer cut a stream.** A stream with nothing to send for 15 seconds
   sends a comment line. Some agents close a reply after 300 silent seconds.
+- **Fixed: one timeout could fail other requests.** When a request with drafts was
+  cancelled or reached its deadline just after a drafting step had finished, the server
+  answered every request in that step with HTTP 500. Now only that request ends.
 - **Fixed: tool-call arguments in another order.** NemoChonk, Hy4, Qwen 4 and Inkling 2
   could only write arguments in the order in which the tool declares them. NemoChonk
   could run on until the token or time limit, and Hy4 left the argument out.

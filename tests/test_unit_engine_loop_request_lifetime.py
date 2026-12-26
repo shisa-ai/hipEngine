@@ -413,6 +413,43 @@ def test_committed_cycle_with_pending_cancellation_still_raises() -> None:
         loop.poll(max_ticks=2)
 
 
+class _LateCancelRunner(_CycleRunner):
+    """The first request is cancelled after the runner has looked for the last time and committed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reasons: dict[int, str] = {}
+
+    def request_cancel_reason(self, request_id):
+        return self.reasons.get(int(request_id))
+
+    def execute_speculative_cycle(self, plan, *, commit):
+        result = super().execute_speculative_cycle(plan, commit=commit)
+        self.reasons.setdefault(plan.request_ids[0], "timeout")
+        return result
+
+
+def test_a_cancellation_after_the_commit_ends_its_request_and_no_other() -> None:
+    runner = _LateCancelRunner()
+    loop = ResidentEngineLoop(runner, capacity=2, prefill_chunk_size=8, prefill_decode_policy="protect_ttft")
+    late, neighbor = (
+        loop.submit_speculative(
+            [token], max_new_tokens=6, desired_candidate_count=1, cancel_requested=lambda token=token: (
+                token == 10 and bool(runner.reasons)),
+        )
+        for token in (10, 20)
+    )
+    events = loop.poll(max_ticks=3)
+    assert runner.cycle_plans[-1].request_ids == (late, neighbor)
+    published = [event.request_id for event in events if event.kind == "token"]
+    assert late in published and neighbor in published
+    runner.reasons = {late: "timeout"}  # Only the first cycle set one.
+    loop.poll(max_ticks=1)
+    assert loop.completed[late].finish_reason == "timeout" and loop.completed.get(neighbor) is None
+    assert list(loop.completed[late].generated_tokens)
+    assert loop.active_count == 1
+
+
 def test_ar_submission_binds_the_original_request_after_register_batch() -> None:
     runner = _ResidentLifetimeRunner()
     driver = SubmitPollTextGenerator(_ResidentInner(runner), capacity=2)
