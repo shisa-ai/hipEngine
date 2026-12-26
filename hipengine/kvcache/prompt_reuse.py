@@ -78,8 +78,8 @@ class PromptRun:
         most = min(most, self.prompt_tokens - at)
         if not self._names:
             return most
-        step, last = self._state.step, max(self._names)
-        end = (at + most) // step * step
+        step = self._state.step
+        last, end = self.prompt_tokens // step * step, (at + most) // step * step
         if self._state.follows:
             return min(most, step - at % step)
         if end <= at or self._state.reaches(max(at, last - step), at + most):
@@ -244,8 +244,8 @@ class PromptReuse:
         continue ``tail``, and None says that no later step can be stored.
         """
 
-        for end in names:
-            if after < end <= cursor and state.reaches(end, cursor):
+        for end in range(after // state.step * state.step + state.step, cursor + 1, state.step):
+            if state.reaches(end, cursor):
                 if state.follows and end - state.step != (tail.tokens if tail else 0):
                     return None
                 tail = self._save_one(state, names, end, cursor, tail if state.follows else None)
