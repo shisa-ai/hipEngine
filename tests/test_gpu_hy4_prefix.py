@@ -58,7 +58,7 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
             gen.reuse.configure(SimpleNamespace(prefix_cache="off"))
             cold, none = run(prompt, forced, capacity)
             gen.reuse = stored
-            assert not none.looked_up
+            assert not none.diagnostics()["lookup"]
             np.testing.assert_array_equal(warm, cold)
 
 
