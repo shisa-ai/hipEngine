@@ -108,7 +108,7 @@ Read from the code on 26 December 2026.
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
 | Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
 | NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last two multiples of 512 tokens | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
-| Laguna | Live session of the last conversation | None | End of the reply | One conversation, 15 minutes |
+| Laguna | Live session of the last conversation | None | End of the reply | One conversation |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
 `BackendRadixCache` in `kvcache/backend_prefix.py` has scopes, leases, limits per tenant and a ledger. Only `DenseKVAdmissionManager` uses it, and no generator uses that. [P3](#one-coordinator) takes over its rules and removes it.
@@ -126,10 +126,10 @@ Read from the code on 26 December 2026.
 
 | Decision | Today | Goes to |
 | --- | --- | --- |
-| Is the cache on? | The coordinator knows for the families that moved. Laguna never reads the mode: `--prefix-cache off` does not stop its reuse | P3 |
+| Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too. DFlash2 does not yet | P3 |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
 | What names a prefix? | Token ids in Qwen, Qwen 4, DMS, MTP and Laguna. Token ids and image tags in the shared store. Muse Glimmer's drafter leaves the tags out. No image request reaches a store without tags today: Qwen 4 answers them on a route of its own | P3 |
-| Who may reuse? | Content decides, except in Laguna, which needs a `resident_session_key`. A key may be a hint; it should not be a condition | P3 |
+| Who may reuse? | Content decides, now in Laguna too. It needed a `resident_session_key`. That key is no condition for reuse any more, and `append_none` still keeps a session from being used again | Done |
 | Where to save? | Each store has its own rule. The common part is: the end of the prompt, a little before it, and where two prompts parted | P3, with the positions a family allows as input |
 | What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2 | P3 |
 | How much to keep? | A quarter of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
@@ -137,7 +137,7 @@ Read from the code on 26 December 2026.
 | The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 does. DMS has its own. The others compute the last tokens again | P3 |
 | Store on the host | The store moves what a family allows. DMS and the MTP checkpoints each have their own way | P4 |
 | A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
-| What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
+| What a request reports | `prefix_cache` in all, so the server shows `cached_tokens` for all | Done |
 
 ## One coordinator
 
