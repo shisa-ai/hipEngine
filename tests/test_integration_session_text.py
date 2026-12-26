@@ -186,6 +186,55 @@ def test_streaming_says_the_same(made):
             assert cached(chunks[-1]) == cached(output)
 
 
+class Halves(Characters):
+    """Two tokens for each character, as bytes of UTF-8 are."""
+
+    def encode(self, text):
+        return [ord(c) for c in text for _ in range(2)]
+
+    def decode(self, tokens, *, skip_special=False):
+        return "".join(map(chr, tokens[::2][:len(tokens) // 2])) + "\ufffd" * (len(tokens) % 2)
+
+
+@pytest.mark.parametrize("tokenizer", [Characters, Halves])
+def test_a_stream_brings_each_log_probability_with_its_text(made, tokenizer):
+    ask = dict(max_tokens=12, temperature=0, logprobs=True, top_logprobs=2)
+    with llm() as one:
+        one.generate_detailed(["Hello there"], SamplingParams(max_tokens=1, temperature=0))
+        made[-1].tokenizer = tokenizer()
+        ids = one.generate_detailed(["Hello there"], SamplingParams(**ask))[0].generated_token_ids
+        for stops, held in (((), 0), ((ids[4:6],), 2), (((ids[4], 1), ids[6:9]), 3), (((ids[2], ids[3], 1),), 0)):
+            params = SamplingParams(**ask, stop_token_sequences=stops)
+            whole = one.generate_detailed(["Hello there"], params)[0]
+            chunks = list(one.stream_detailed("Hello there", params))
+            assert "".join(chunk.text for chunk in chunks) == whole.text
+            assert sum((chunk.token_logprobs for chunk in chunks), ()) == whole.token_logprobs
+            assert len(whole.token_logprobs) == len(whole.generated_token_ids) - held > 0
+            for chunk in chunks[:-1]:
+                assert made[-1].tokenizer.decode([entry.token_id for entry in chunk.token_logprobs]) == chunk.text
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_the_server_streams_log_probabilities(made, chat):
+    body = {"model": "new", "max_tokens": 12, "temperature": 0} | (
+        {"messages": [{"role": "user", "content": "Hello there"}], "logprobs": True, "top_logprobs": 2} if chat
+        else {"prompt": "Hello there", "logprobs": 2})
+
+    def entries(choice):
+        found = choice.get("logprobs") or {}
+        if not chat:
+            return list(zip(found.get("tokens", ()), found.get("token_logprobs", ())))
+        return [(entry["token"], entry["logprob"]) for entry in found.get("content") or ()]
+
+    with server() as client:
+        path = "/v1/chat/completions" if chat else "/v1/completions"
+        whole = client.post(path, json=body).json()["choices"][0]
+        lines = client.post(path, json=body | {"stream": True}).text.splitlines()
+        events = [json.loads(line[6:])["choices"][0] for line in lines if line.startswith("data: {")]
+    assert len(entries(whole)) == 12 and sum(map(entries, events), []) == entries(whole)
+    assert sum(1 for event in events if entries(event)) > 2
+
+
 def test_a_short_pool_gives_up_stored_prompts_and_not_requests(made):
     params = SamplingParams(max_tokens=4, temperature=0)
     with llm() as roomy, llm() as short:

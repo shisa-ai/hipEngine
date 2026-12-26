@@ -69,7 +69,7 @@ class SessionTextGenerator:
 
     family = "This model"  # Its name in messages.
     supports_stream_many = False
-    supports_stream_logprobs = False
+    supports_stream_logprobs = True
     supports_grammar = False  # It takes a tokenizer that ``make_tokenizer`` knows.
     supports_json_object_close_forcing = False
     server_plain_ar_max_active_requests = 1
@@ -170,6 +170,7 @@ class SessionTextGenerator:
         longest = max(map(len, prefixes), default=0)
         # Text that may still turn out to belong to a stop sequence waits.
         waiting, sent = [], []
+        records, told = [], 0  # A log-probability goes with the text that its token completes.
         with closing(self._iterate_row(request, 0)) as steps:
             while True:
                 try:
@@ -177,18 +178,25 @@ class SessionTextGenerator:
                 except StopIteration as done:
                     output = done.value
                     break
-                tokens = tuple(token for token, _ in waiting)
+                tokens = tuple(token for token, _, _ in waiting)
                 hold = next((n for n in range(min(len(tokens), longest), 0, -1) if tokens[-n:] in prefixes), 0)
                 ready = len(waiting) - hold
-                text = "".join(piece for _, piece in waiting[:ready])
+                text = "".join(piece for _, piece, _ in waiting[:ready])
+                complete = 0
+                for _, piece, record in waiting[:ready]:
+                    records += () if record is None else (record,)
+                    complete = len(records) if piece else complete
                 del waiting[:ready]
                 if text:
                     sent.append(text)
-                    yield GenerationStreamChunk(text=text)
+                    yield GenerationStreamChunk(text=text, token_logprobs=tuple(records[:complete]))
+                    told += complete
+                    del records[:complete]
         sent = "".join(sent)
         if not output.text.startswith(sent):
             raise RuntimeError(f"{self.family} streamed text disagrees with the complete decoding")
-        yield GenerationStreamChunk(text=output.text[len(sent):], finish_details=output.finish_details,
+        yield GenerationStreamChunk(text=output.text[len(sent):], token_logprobs=output.token_logprobs[told:],
+                                    finish_details=output.finish_details,
                                     telemetry=output.telemetry, generated_token_ids=output.generated_token_ids)
 
     def _open_session(self, needed, prompt_length):
@@ -240,7 +248,10 @@ class SessionTextGenerator:
         return ids
 
     def _iterate_row(self, request, row, ids=None):
-        """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
+        """Yield (token, new text, log-probability or None) for each token that does not end the row.
+
+        Returns its GenerationOutput.
+        """
         ids = self._prompt_ids(request, row) if ids is None else ids
         needed = len(ids) + max(0, request.max_tokens - 1)
         raise_if_generation_deadline_expired(request)
@@ -283,7 +294,7 @@ class SessionTextGenerator:
                 state.observe_selected_token_text(piece, remaining_tokens=request.max_tokens - i - 1,
                                                   encode_text=self.tokenize)
                 generated = state.generated_tokens
-                if request.logprobs:
+                if request.logprobs or request.top_logprobs:
                     logprobs.append(TokenLogprob(
                         token, decode((token,)), sample.logprob,
                         tuple((t, decode((t,)), p) for t, p in sample.top_logprobs),
@@ -309,7 +320,7 @@ class SessionTextGenerator:
                             break
                     if suppressed:
                         break
-                yield token, piece
+                yield token, piece, logprobs[-1] if logprobs else None
                 if i + 1 < request.max_tokens:
                     logits = session.step(token)
         finally:

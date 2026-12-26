@@ -1124,7 +1124,8 @@ logprobs remain live token/chunk streams. Engines that explicitly advertise
 `supports_stream_logprobs` may instead return live completion/chat stream chunks
 with per-chunk token metadata, advertised as
 `features.logprobs.live_chunk_metadata=true`; the bundled PARO/GGUF c=1
-host-sampled stream paths emit that metadata for logprob requests. If a backend
+host-sampled stream paths emit that metadata for logprob requests, and so does
+the shared loop of Hy4 and dense Llama. If a backend
 response path cannot provide token metadata for a logprobs request, the server
 returns HTTP 501 `unsupported_feature` with `error.param="logprobs"`. The
 capabilities manifest reports this under
