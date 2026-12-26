@@ -376,7 +376,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
 
 // ---------------------------------------------------- which groups a query sees
 
-constexpr int kIndexHeads = 16, kIndexSteps = 8, kIndexDim = kIndexSteps * 16, kTokens = 4, kKept = kSelected / kGroup - 1;
+constexpr int kIndexHeads = 16, kIndexSteps = 8, kIndexDim = kIndexSteps * 16, kTokens = 16, kSpan = 512, kKept = kSelected / kGroup - 1;
 
 // Rows of 128 FP32 values as FP16.
 __global__ void pack_index(const float* __restrict__ in, h16* __restrict__ out, int rows) {
@@ -388,40 +388,60 @@ __global__ void pack_index(const float* __restrict__ in, h16* __restrict__ out, 
   out[(int64_t)row * kIndexSteps + step] = v;
 }
 
-// scores[token][group] = sum over heads of weight * max(query . pool, 0). A wave takes 16 groups for four tokens.
+// scores[token][group] = sum over heads of weight * max(query . pool, 0). Each of 8 waves keeps the queries of two tokens
+// and all of them read the same 64 groups from local memory, while the next 64 load. A history of any length is
+// divided into spans, since one piece of a prompt has fewer sets of 16 tokens than the device has compute units.
 __global__ __launch_bounds__(256) void index_scores(const h16* __restrict__ query, const h16* __restrict__ pools,
                                                     const float* __restrict__ weights, float* __restrict__ scores,
                                                     int tokens, int groups) {
-  __shared__ h16 lq[kIndexSteps][kTokens * 16];
-  const int tid = threadIdx.x, lane = tid & 31, col = lane & 15, half = lane >> 4, t0 = blockIdx.x * kTokens;
-  for (int i = tid; i < kIndexSteps * kTokens * 16; i += 256) {
-    const int row = i % (kTokens * 16), step = i / (kTokens * 16);
-    lq[step][row] = t0 + row / 16 < tokens ? query[((int64_t)t0 * 16 + row) * kIndexSteps + step] : h16{};
+  __shared__ h16 lk[2][4 * 16][kIndexSteps];
+  const int tid = threadIdx.x, lane = tid & 31, col = lane & 15, half = lane >> 4;
+  const int t0 = blockIdx.x * kTokens + (tid >> 5) * 2;
+  h16 q[2][kIndexSteps];
+  float weight[2][8];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const bool live = t0 + i < tokens;
+#pragma unroll
+    for (int step = 0; step < kIndexSteps; ++step)
+      q[i][step] = live ? query[((int64_t)(t0 + i) * 16 + col) * kIndexSteps + step] : h16{};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) weight[i][j] = live ? weights[(t0 + i) * 16 + 2 * j + half] : 0.f;
   }
-  float weight[kTokens][8];
-#pragma unroll
-  for (int i = 0; i < kTokens; ++i)
-#pragma unroll
-    for (int j = 0; j < 8; ++j) weight[i][j] = t0 + i < tokens ? weights[(t0 + i) * 16 + 2 * j + half] : 0.f;
+  const int mine = tid / kIndexSteps, part = tid % kIndexSteps;
+  const int start = blockIdx.y * kSpan, stop = min(start + kSpan, groups);
+  const auto load = [&](int g) { return pools[(int64_t)min(g + mine, groups - 1) * kIndexSteps + part]; };
+  lk[0][mine][part] = load(start);
+  lk[0][mine + 32][part] = load(start + 32);
   __syncthreads();
-  for (int tile = tid >> 5; tile * 16 < groups; tile += 8) {
-    const int g = tile * 16 + col;
-    const h16* k = pools + (int64_t)min(g, groups - 1) * kIndexSteps;
-    f8 s[kTokens] = {};
+  for (int g0 = start, slot = 0; g0 < stop; g0 += 64, slot ^= 1) {
+    const bool more = g0 + 64 < stop;
+    h16 next, last;
+    if (more) next = load(g0 + 64), last = load(g0 + 96);
+    const auto tile = [&](int n) {
+      f8 s[2] = {};
 #pragma unroll
-    for (int step = 0; step < kIndexSteps; ++step) {
-      const h16 b = k[step];
+      for (int step = 0; step < kIndexSteps; ++step) {
+        const h16 b = lk[slot][n * 16 + col][step];
 #pragma unroll
-      for (int i = 0; i < kTokens; ++i) s[i] = dot(lq[step][i * 16 + col], b, s[i]);
-    }
+        for (int i = 0; i < 2; ++i) s[i] = dot(q[i][step], b, s[i]);
+      }
 #pragma unroll
-    for (int i = 0; i < kTokens; ++i) {
-      float sum = 0.f;
+      for (int i = 0; i < 2; ++i) {
+        float sum = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) sum += fmaxf(s[i][j], 0.f) * weight[i][j];
-      sum += __shfl_xor(sum, 16, 32);
-      if (!half && g < groups && t0 + i < tokens) scores[(int64_t)(t0 + i) * groups + g] = sum;
-    }
+        for (int j = 0; j < 8; ++j) sum += fmaxf(s[i][j], 0.f) * weight[i][j];
+        sum += __shfl_xor(sum, 16, 32);
+        const int g = g0 + n * 16 + col;
+        if (!half && g < groups && t0 + i < tokens) scores[(int64_t)(t0 + i) * groups + g] = sum;
+      }
+    };
+    tile(0);
+    tile(1);
+    tile(2);
+    tile(3);
+    if (more) lk[slot ^ 1][mine][part] = next, lk[slot ^ 1][mine + 32][part] = last;
+    __syncthreads();
   }
 }
 
@@ -493,7 +513,7 @@ extern "C" int hipengine_hy4_index_history(const float* query, const float* weig
   h16* packed = scratch + (int64_t)heads * kIndexSteps;
   pack_index<<<(heads + 31) / 32, 256, 0, stream>>>(query, scratch, heads);
   pack_index<<<(groups + 31) / 32, 256, 0, stream>>>(pools, packed, groups);
-  index_scores<<<(tokens + kTokens - 1) / kTokens, 256, 0, stream>>>(scratch, packed, weights, scores, tokens, groups);
+  index_scores<<<dim3((tokens + kTokens - 1) / kTokens, (groups + kSpan - 1) / kSpan), 256, 0, stream>>>(scratch, packed, weights, scores, tokens, groups);
   index_select<<<tokens, 256, 0, stream>>>(scores, active, pos0, groups);
   return hipGetLastError();
 }
