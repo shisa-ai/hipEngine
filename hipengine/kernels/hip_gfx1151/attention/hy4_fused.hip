@@ -74,12 +74,13 @@ __global__ void pack_queries(const float* __restrict__ query, h16* __restrict__ 
 template <bool Packed>
 __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, const h16* __restrict__ rows,
                                              const h16* __restrict__ cols, const float* __restrict__ sinks,
-                                             void* __restrict__ out, int tokens, int pitch, int heads, int pos0,
+                                             void* __restrict__ out, int tokens, int pitch_tiles, int heads, int pos0,
                                              int base, int window, float scale) {
   __shared__ _Float16 probs[kQueries][2 * kBlock + 8];
   __shared__ float peaks[kWaves][kQueries], sums[kWaves][kQueries], shrink[kQueries];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
   const int tile = blockIdx.x, head = blockIdx.y, q0 = tile * kQueries;
+  const int pitch = pitch_tiles * kQueries;  // As a plain argument it costs twice the spilled registers and 10% time.
   const h16* q = query + (int64_t)head * kSteps * pitch + q0;
   const int first = pos0 + q0, last = pos0 + min(q0 + kQueries, tokens) - 1;
   const int low = (window > 0 ? max(base, first - window + 1) : base) - base, high = last - base;
@@ -567,9 +568,9 @@ extern "C" int hipengine_hy4_fused_attention(const void* query, const float* key
   const dim3 grid(query_tiles, heads);
   if (!packed) pitch = query_tiles * kQueries;
   if (packed)
-    fused<true><<<grid, 256, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch, heads, pos0, base, window, scale);
+    fused<true><<<grid, 256, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch / kQueries, heads, pos0, base, window, scale);
   else
-    fused<false><<<grid, 256, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch, heads, pos0, base, window, scale);
+    fused<false><<<grid, 256, 0, stream>>>(q, rows, cols, sinks, out, tokens, pitch / kQueries, heads, pos0, base, window, scale);
   return hipGetLastError();
 }
 
