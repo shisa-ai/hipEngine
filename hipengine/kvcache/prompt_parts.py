@@ -68,6 +68,12 @@ class StatePart:
     nbytes = 0  # Device memory that each stored one takes for itself.
     follows = False  # A stored one holds a single step, and is of no use without those before it.
     extra = False  # Ordinary requests to the same model run without it, as they do without a drafter's state.
+    costly = False  # A copy waits for the device. It is worth that once for each prompt.
+
+    def fits(self, stored: StoredState) -> bool:
+        """Whether ``stored`` has what this session needs."""
+
+        return self.kind in stored.kept
 
     def rewinds(self, held: int) -> bool:
         """Whether the session, which holds ``held`` tokens, can go on from an earlier one."""
@@ -79,8 +85,8 @@ class StatePart:
 
         return end == cursor
 
-    def ask(self, give_way: Callable[[Callable[[StoredState], bool]], bool]) -> None:
-        """Whom to ask for memory: ``give_way(frees)`` drops one stored state, if possible one that ``frees`` some."""
+    def ask(self, give_way: Callable[[Callable[[StoredState], int]], bool]) -> None:
+        """Whom to ask for memory: ``give_way(helps)`` drops the stored state that ``helps`` most, if any does."""
 
     def save(self, state: StoredState, end: int, cursor: int) -> Any | None:
         """Keep the state at ``end``, which ``reaches`` allows. None without memory for it."""
@@ -215,8 +221,9 @@ class SharedPages(StatePart):
 
     The pool counts the references (``refcount``), adds one to each page of a beginning
     (``retain_prefix``), gives them up together or not at all (``release_pages``), puts
-    them into a slot (``restore_prefix``) and calls ``reclaim`` when it has no free page. A
-    writer that needs a copy of a page names that page: it needs none once nobody shares it.
+    them into a slot (``restore_prefix``), knows which a running request holds (``in_use``)
+    and calls ``reclaim`` when it has no free page. A writer that needs a copy of a page
+    names that page: it needs none once nobody shares it.
     ``behind`` is how many tokens fewer the slot holds than the session has read.
     """
 
@@ -230,17 +237,22 @@ class SharedPages(StatePart):
     def reaches(self, end: int, cursor: int) -> bool:
         return True
 
-    def ask(self, give_way: Callable[[Callable[[StoredState], bool]], bool]) -> None:
+    def ask(self, give_way: Callable[[Callable[[StoredState], int]], bool]) -> None:
         self.pool.reclaim = lambda shared=None: give_way(lambda state: self._helps(state, shared))
 
-    def _helps(self, state: StoredState, shared: int | None) -> bool:
-        """Whether dropping ``state`` frees a page, or leaves ``shared`` to its writer alone.
+    def _helps(self, state: StoredState, shared: int | None) -> int:
+        """2 if dropping ``state`` frees a page, or leaves ``shared`` to its writer alone. 1 if it does so once
+        other stored states are gone too, and 0 if a running request keeps the pages in any case.
 
         Who holds the last page of a beginning also holds those before it. So if that one stays in use, all do.
         """
 
-        pages = state.kept.get(self.kind) or ()
-        return bool(pages) and self.pool.refcount(pages[-1]) == 1 or shared in pages and self.pool.refcount(shared) == 2
+        pages = state.kept.get(self.kind)
+        if not pages:
+            return 0
+        if self.pool.refcount(pages[-1]) == 1 or shared in pages and self.pool.refcount(shared) == 2:
+            return 2
+        return 0 if self.pool.in_use(pages[-1]) else 1
 
     def save(self, state: StoredState, end: int, cursor: int) -> Sequence[int]:
         return state.own(self.pool.retain_prefix(self.slot, end - self.behind), self.pool.release_pages)
@@ -295,6 +307,7 @@ class SessionState:
         kinds = [part.kind for part in self.parts if not part.extra]
         if self.window:
             kinds.append(self.window.kind)
+        self.costly = any(part.costly for part in self.parts)
         self.scope = repr((self.step, kinds)).encode()
 
     def _kv(self) -> StatePart | None:
@@ -316,7 +329,7 @@ class SessionState:
         return all(part.reaches(end, cursor) for part in self.parts)
 
     def fits(self, stored: StoredState) -> bool:
-        return all(part.kind in stored.kept for part in self.parts)
+        return all(part.fits(stored) for part in self.parts)
 
     def resumable(self, stored: StoredState) -> bool:
         return self.fits(stored) and (not self.window or self.window.kind in stored.kept)

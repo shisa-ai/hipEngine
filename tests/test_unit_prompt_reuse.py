@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import KVRows, block_bytes
+from hipengine.kvcache.prompt_parts import KVRows, StatePart, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
@@ -368,6 +368,9 @@ class Pool:
     def refcount(self, page):
         return self.refs[page]
 
+    def in_use(self, page):
+        return any(page in table for table in self.tables)
+
     def _new(self):
         while 0 not in self.refs and self.reclaim():
             pass
@@ -461,6 +464,188 @@ def test_a_paged_model_reuses_prompts_without_cache_code_and_without_extra_calls
         pool.restore_prefix(slot, ())
     reuse.close()
     assert not any(pool.refs)
+
+
+def test_a_short_pool_keeps_prompts_whose_pages_a_running_request_holds(setup):
+    memory, reuse = setup
+    pool = Pool(40)
+    running, other = Paged(memory, pool), Paged(memory, pool, 1)
+    read_all(reuse, running, A)
+    read_all(reuse, other, B)
+    pool.restore_prefix(1, ())
+    held = {end for end in (4, 8, 12, 16, 20) if reuse.stored(running, A[:end])}
+    assert held == {4, 8, 12, 16, 20}
+    while pool.reclaim():
+        pass
+    # Dropping the stored beginnings of A would free nothing while its slot has the pages.
+    assert held == {end for end in held if reuse.stored(running, A[:end])}
+    assert not any(reuse.stored(running, B[:end]) for end in (12, 16, 20))
+    pool.restore_prefix(0, ())
+    while pool.reclaim():
+        pass
+    assert not len(reuse) and not any(pool.refs)
+
+
+class Summary(StatePart):
+    """A recurrence whose copy waits for the device. ``inside`` can be taken within a call."""
+
+    kind, nbytes, costly = "summary", 8, True
+
+    def __init__(self, model):
+        self.model = model
+
+    def reaches(self, end, cursor):
+        return end == cursor or end == self.model.inside
+
+    def save(self, state, end, cursor):
+        self.model.copies.append(end)
+        return state.own(self.model.sums[end], self.model.gone.append)
+
+    def restore(self, kept, done, end):
+        self.model.sums = {end: kept[-1]}
+
+
+class Drafts(StatePart):
+    """A drafter's part. Only requests that draft need it."""
+
+    kind, extra = "drafts", True
+
+    def __init__(self, model):
+        self.model = model
+
+    def reaches(self, end, cursor):
+        return True
+
+    def fits(self, stored):
+        return not self.model.drafting or stored.kept[self.kind]
+
+    def save(self, state, end, cursor):
+        return state.own((self.model.drafting,), lambda _: None)[0] or ()
+
+    def restore(self, kept, done, end):
+        pass
+
+
+class Hybrid(Paged):
+    """Paged attention and a recurrence, as Qwen has them."""
+
+    def __init__(self, runtime, pool, slot=0, drafting=False):
+        super().__init__(runtime, pool, slot)
+        self.sums, self.inside, self.copies, self.gone, self.drafting = {0: 0.0}, None, [], [], drafting
+
+    def other_state(self):
+        return Summary(self), Drafts(self)
+
+    def resume(self, tokens, tags):
+        super().resume(tokens, tags)
+        if not self.end:
+            self.sums = {0: 0.0}
+
+    def read(self, tokens):
+        for token in tokens:
+            at = max(self.sums)
+            self.sums[at + 1] = self.sums[at] * .5 + token
+        return super().read(tokens) + self.sums[max(self.sums)]
+
+
+def test_a_costly_state_is_taken_once_at_the_last_full_step(setup):
+    memory, reuse = setup
+    pool = Pool(60)
+    cold = lambda ids: Hybrid(memory, Pool(60)).read(ids)
+    model = Hybrid(memory, pool)
+    assert read_all(reuse, model, A) == (cold(A), 0, [20, 2])
+    assert model.copies == [20] and len(reuse) == 1
+    # One that the kernels copied within the call needs no second call.
+    model = Hybrid(memory, pool)
+    model.inside = 24
+    ids = A + [1, 2, 3, 4]
+    assert read_all(reuse, model, ids) == (cold(ids), 20, [6]) and model.copies == [24]
+    # Nothing is stored in the middle of a prompt.
+    model = Hybrid(memory, pool)
+    assert read_all(reuse, model, [7] * 21, most=4)[2] == [4] * 5 + [1] and model.copies == [20]
+
+
+def test_what_a_session_generates_is_stored_once_and_goes_first(setup):
+    memory, reuse = setup
+    pool = Pool(60)
+    model, ids = Hybrid(memory, pool), A[:21]
+    run = reuse.begin(model, ids)
+    model.read(ids[:20])
+    run.done(20)
+    model.read(ids[20:])
+    run.done(21)
+    for token in range(50, 65):
+        model.read([token])
+        ids = [*ids, token]
+        run.here(ids)
+    assert model.copies == [20, 24, 28, 32, 36]
+    assert [entry.tokens for entry in reuse._store] == [20, 36]
+    # A prompt that goes on from there makes it a stored prompt like others.
+    assert read_all(reuse, Hybrid(memory, pool, 1), ids[:36] + [9, 9])[1] == 36
+    model.read([1, 2, 3, 4])
+    run.here([*ids, 1, 2, 3, 4])
+    run.close()
+    assert [entry.tokens for entry in reuse._store] == [20, 36, 40]
+    assert reuse.give_way() and [entry.tokens for entry in reuse._store] == [36, 40]
+
+
+def test_a_drafting_request_uses_the_longest_beginning_that_has_its_part(setup):
+    memory, reuse = setup
+    pool = Pool(60)
+    read_all(reuse, Hybrid(memory, pool, drafting=True), A[:9])
+    read_all(reuse, Hybrid(memory, pool), A)
+    run = reuse.begin(Hybrid(memory, pool, drafting=True), A)
+    assert run.start == 8 and run.unfit
+    run.close()
+    # It stores the long one again, now with its part. Then both kinds can use it.
+    read_all(reuse, Hybrid(memory, pool, drafting=True), A)
+    for drafting in (True, False):
+        run = reuse.begin(Hybrid(memory, pool, drafting=drafting), A)
+        assert run.start == 20 and not run.unfit
+        run.close()
+    assert [entry.tokens for entry in reuse._store] == [8, 20]
+
+
+def test_an_account_outside_the_store_limits_it(setup):
+    memory, reuse = setup
+    pool, seen = Pool(60), []
+    allowed = [2]
+
+    def settle(states):
+        seen.append(len(states))
+        return len(states) <= allowed[0]
+
+    reuse.settle = settle
+    for first in range(4):
+        read_all(reuse, Hybrid(memory, pool), [first] + A)
+        assert len(reuse) == min(first + 1, 2) == seen[-1]
+    allowed[0] = 1  # Something else took memory.
+    assert reuse.fit() and len(reuse) == 1
+    allowed[0] = 0  # One that is too much on its own does not stay either.
+    assert reuse.fit() and not len(reuse)
+    read_all(reuse, Hybrid(memory, pool), A)
+    assert not len(reuse) and seen[-1] == 0
+    allowed[0], reuse.most = 9, 1
+    for first in range(2):
+        read_all(reuse, Hybrid(memory, pool), [first] + A)
+    assert len(reuse) == 1
+    reuse.clear()
+    for slot in range(2):
+        pool.restore_prefix(slot, ())
+    assert not any(pool.refs) and seen[-1] == 0
+
+
+def test_a_session_that_got_its_state_from_another_one_stores_what_follows(setup):
+    memory, reuse = setup
+    pool = Pool(60)
+    model = Hybrid(memory, pool)
+    model.read(A[:6])
+    run = reuse.begin(model, A, held=6)
+    assert run.start == 6 and run.last == 20
+    model.read(A[6:20])
+    run.done(20)
+    run.close()
+    assert [entry.tokens for entry in reuse._store] == [20]
 
 
 def test_a_step_that_ends_early_does_not_stop_the_storing(setup):
