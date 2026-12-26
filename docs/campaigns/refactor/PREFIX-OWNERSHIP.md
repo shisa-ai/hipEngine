@@ -321,7 +321,15 @@ That costs no quality. NemoChonk stops at 512-token positions to save, so a cach
 
 The limit for the loss is +0.005. So the restore is correct, and the checkpoint steps are not worse than the original ones. They stay, and on this evidence the coordinator needs no list of allowed step sizes. NemoChonk Flash 422B was not measured. `scripts/nemochonk_quality_gate.py` still reads prompts in fixed 512-token steps, which is neither schedule of the server.
 
-**Open for Qwen 4.** On Qwen4-35B-A3B, four agents with two turns each, 2 of 9 texts differ with the cache on. The same two differ before and after this campaign's changes, and two servers without the cache agree on all nine. The second turn takes 7.2 s with the cache and 12.7 s without. Whether the steps after a restore round differently, or the restored state differs, has not been measured. The three-way comparison above is the way to find out, and it has to come before Qwen 4 moves to the coordinator.
+**Qwen 4: the texts differ by rounding.** On Qwen4-35B-A3B, four agents with two turns each, 2 of 9 texts differ with the cache on. The same two differ before and after this campaign's changes, and two servers without the cache agree on all nine. The second turn takes 7.2 s with the cache and 12.7 s without. The same comparison was made on `zbook` (gfx1151), with 32 real next tokens after each prompt from this repository's documents:
+
+| Question | Prompts | Result |
+| --- | --- | --- |
+| Is a restored state the state of a cold run with the same steps? | 40 | Same bits, 40 of 40 |
+| Loss after a restore minus loss of the normal cold run, nats per token | 40 | +0.0041, 95% interval -0.0016 to +0.0095: undecided |
+| The same with 120 other prompts of 600 to 7,000 tokens | 120 | -0.00004, 95% interval -0.0044 to +0.0046 |
+
+The 120 prompts were fixed before the run and evaluated once, at the end. Their interval stays below the limit of +0.005, but only just. Both runs together, weighted by prompts, give about +0.001 (-0.003 to +0.005, estimated from the two intervals). The intervals treat prompts as independent, although they come from eight documents. The difference is between two production schedules, not from production to strict. So there is no sign of a wrong restore, and none that the steps after one are worse. Qwen 4 can move to the coordinator with its present steps.
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 
