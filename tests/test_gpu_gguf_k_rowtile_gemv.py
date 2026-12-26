@@ -1229,3 +1229,28 @@ def test_q5k_q6k_output_coltiles_are_bit_exact(rows: int) -> None:
             expected = expected_bf16 if index % 2 == 0 else expected_f32
             actual = _run(wrapper, xb, weight, np.zeros((rows, out_f), dtype)).copy()
             np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("backend", ("hip_gfx1100", "hip_gfx1151"))
+@pytest.mark.parametrize("quant", ("gguf_q8_0", "gguf_q5_k", "gguf_q6_k"))
+def test_raw_k_coltile_applies_only_where_the_quant_implements_it(backend, quant) -> None:
+    """One session tile covers mixed-quant weights without naming a missing kernel."""
+    from hipengine.kernels.registry import KernelKey, is_registered
+    from hipengine.runtime.gguf_linear import (
+        GGUFLinearDispatch,
+        _raw_k_prefill_rowbatch_dispatch,
+    )
+
+    base = GGUFLinearDispatch(
+        KernelKey(backend, "linear", quant, "prefill_f32_f32_out"), "raw"
+    )
+    for geometry in ("coltile", "coltile8", "coltile8x8", "coltile16", "coltile32"):
+        selected = _raw_k_prefill_rowbatch_dispatch(
+            base, rows=64, in_features=256, out_features=8192,
+            row_batch=32, variant=geometry,
+        )
+        assert is_registered(selected.key), selected.key
+        if (backend, quant, geometry) == ("hip_gfx1151", "gguf_q8_0", "coltile8"):
+            assert selected.key.variant == "coltile8_rowbatch4_f32_f32_out"
+        if quant != "gguf_q8_0" and geometry == "coltile8":
+            assert selected is base

@@ -4353,6 +4353,17 @@ def _raw_k_prefill_rowbatch_dispatch(
                 )
                 if is_registered(role_dispatch_key):
                     selected_variant = role_variant
+        # The session names one tile for every raw weight, but a quant may not
+        # implement it at this output dtype (Q8_0 owns ``coltile8`` F32 output;
+        # Q5_K/Q6_K do not). Keep that weight's own prefill kernel.
+        tile_key = KernelKey(
+            dispatch.key.backend, dispatch.key.layer, dispatch.key.quant,
+            selected_variant,
+        )
+        if not is_registered(tile_key):
+            _ensure_linear_kernel_registered(tile_key)
+            if not is_registered(tile_key):
+                return dispatch
     # Retirement is a row-slab question and this is the only point that knows
     # the final variant. A coltile or role override has replaced the row slab
     # with its own geometry, which this retirement does not cover, so only a
