@@ -956,6 +956,9 @@ class NemochonkDeviceWeights:
                     f"{canonical} expected BF16, checkpoint has {source.dtype}"
                 )
             name = key or canonical
+            if len(shape) == 2 and self._packed_only(name, [(source, 0)], shape[1], shape[0]):
+                self._maybe_quantize_bf16(name, [(source, 0)], shape[1], shape[0])
+                return self.ptrs[name]
             ptr = self._alloc(name, nbytes)
             self._reader.copy_to_device(source, ptr, 0, self.runtime)
             if len(shape) == 2:
@@ -969,7 +972,8 @@ class NemochonkDeviceWeights:
             cols: int,
             rows: int,
         ) -> int:
-            ptr = self._alloc(key, rows * cols * 2)
+            packed_only = self._packed_only(key, sources, cols, rows)
+            ptr = 0 if packed_only else self._alloc(key, rows * cols * 2)
             for source, row_offset in sources:
                 shape = _tensor_shape(source)
                 if len(shape) != 2 or shape[1] != cols:
@@ -980,13 +984,13 @@ class NemochonkDeviceWeights:
                     raise NemochonkDeviceError(
                         f"packed source {source.name} expected BF16, got {source.dtype}"
                     )
-                self._reader.copy_to_device(
-                    source, ptr, row_offset * cols * 2, self.runtime
-                )
+                if not packed_only:
+                    self._reader.copy_to_device(
+                        source, ptr, row_offset * cols * 2, self.runtime
+                    )
             self._maybe_quantize_bf16(key, sources, cols, rows)
-            return ptr
+            return self.ptrs[key]
 
-        upload_bf16("model.embed_tokens.weight", "embed")
         upload_bf16("lm_head.weight", "lm_head")
         upload_f32("model.norm.weight", "final_norm")
         upload_f32("model.wide_residual_readout.read_logit", "final_read")
@@ -1191,6 +1195,9 @@ class NemochonkDeviceWeights:
                 upload_bf16(f"{mlp}.w1.weight", "mtp.ffn_w1")
                 upload_bf16(f"{mlp}.w2.weight", "mtp.ffn_w2")
         blocks = [block.index for block in spec.blocks if block.ffn == "moe"]
+        embed = info["model.embed_tokens.weight"]
+        embed_bytes = int(np.prod(_tensor_shape(embed))) * 2
+        embed_mapped = False
         if blocks:
             # Two 4-bit projections with one byte of scale per 32 elements.
             bank = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim * 17 // 16
@@ -1198,6 +1205,9 @@ class NemochonkDeviceWeights:
             # Leave room for repacking, target and draft workspaces, KV and the
             # optional draft vocabulary projection. Bound prefill when spilling.
             reserve = max(2 * bank, 11 << 29)
+            # A prompt token reads one embedding row, so when the experts and the
+            # table do not both fit, the table is the cheaper one to keep in RAM.
+            embed_mapped = free - reserve < len(blocks) * bank + embed_bytes
             self.residency.plan(
                 blocks, bank_bytes=bank, budget=free - reserve,
                 experts=spec.num_experts, top_k=spec.num_experts_per_tok,
@@ -1207,6 +1217,14 @@ class NemochonkDeviceWeights:
                     f"b{b}", expert_entries.get(b, {}), f"block {b}", mapped=b in self.residency.cold
                 )
             self.residency.enable(self)
+        if embed.dtype != "BF16":
+            raise NemochonkDeviceError(f"{embed.name} expected BF16, checkpoint has {embed.dtype}")
+        if embed_mapped:
+            self.ptrs["embed"] = self.residency.mapped(embed_bytes)
+            self.sizes["embed"] = embed_bytes
+        else:
+            self._alloc("embed", embed_bytes)
+        self._reader.copy_to_device(embed, self.ptrs["embed"], 0, self.runtime)
         self._reader.close()
         self.load_seconds = time.perf_counter() - started
 
@@ -1363,6 +1381,42 @@ class NemochonkDeviceWeights:
             np.concatenate([result[1] for result in results], axis=0),
         )
 
+    def _packed_bits(
+        self, key: str, sources: Sequence[tuple[TensorInfo, int]], cols: int, rows: int
+    ) -> int | None:
+        """G32 width for a matrix, or None if it keeps the W8/BF16 fallback.
+
+        The G32 panel/tile kernels target production trunk matrices; tiny
+        fixtures keep the fallback so their token-parity tests do not mix
+        arithmetic classes across paths.
+        """
+        if not self.use_w8_trunk or not self.use_lowp_trunk or not _w8_trunk_key(key):
+            return None
+        if (
+            int(rows) < 128
+            or int(cols) < 128
+            or int(rows) % 32 != 0
+            or int(cols) % 128 != 0
+            or any(_tensor_shape(source)[0] % 32 != 0 for source, _ in sources)
+        ):
+            return None
+        return _lowp_trunk_bits(key)
+
+    def _packed_only(
+        self, key: str, sources: Sequence[tuple[TensorInfo, int]], cols: int, rows: int
+    ) -> bool:
+        """True if no route reads the BF16 matrix, so only its G32 form is stored.
+
+        ``NemochonkDeviceRunner._gemm_bf16`` uses G32 at every row count for
+        these shapes. Wide router prefill and the draft still read BF16.
+        """
+        return (
+            self._packed_bits(key, sources, cols, rows) is not None
+            and int(rows) % 128 == 0
+            and not key.startswith("mtp.")
+            and key.rsplit(".", 1)[-1] != "gate_w"
+        )
+
     def _maybe_quantize_bf16(
         self,
         key: str,
@@ -1375,18 +1429,7 @@ class NemochonkDeviceWeights:
         if not self.use_w8_trunk or not _w8_trunk_key(key):
             return
         started = time.perf_counter()
-        lowp_bits = _lowp_trunk_bits(key) if self.use_lowp_trunk else None
-        if lowp_bits is not None and (
-            int(rows) < 128
-            or int(cols) < 128
-            or int(rows) % 32 != 0
-            or int(cols) % 128 != 0
-            or any(_tensor_shape(source)[0] % 32 != 0 for source, _ in sources)
-        ):
-            # The G32 panel/tile kernels target production trunk matrices; tiny
-            # fixtures keep the W8/BF16 fallback so their token-parity tests
-            # do not mix arithmetic classes across paths.
-            lowp_bits = None
+        lowp_bits = self._packed_bits(key, sources, cols, rows)
         # Aligned target projections always use G32 for both GEMV and prefill.
         # The draft runner can still use W8 for batches of 9–16 rows.
         need_w8 = lowp_bits is None or rows % 128 != 0 or key.startswith("mtp.")
@@ -1405,6 +1448,8 @@ class NemochonkDeviceWeights:
             lowp_scales_ptr = self._alloc(
                 f"{key}.lowp_scales", int(rows) * (int(cols) // 32) * 2
             )
+            if self._packed_only(key, sources, cols, rows):
+                self.ptrs[key] = lowp_codes_ptr
             lowp_low_plane = int(rows) * int(cols) // 2
             lowp_staging_ptr = self._alloc(
                 f"{key}.lowp_staging",

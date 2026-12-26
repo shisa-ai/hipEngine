@@ -52,7 +52,8 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
     weights = object.__new__(device.NemochonkDeviceWeights)
     weights.use_w8_trunk = weights.use_lowp_trunk = True
     weights.target_arch = 'gfx1100'
-    weights.ptrs, weights.sizes = {key: 1}, {}
+    only = packed and not w8 and not key.endswith('gate_w')
+    weights.ptrs, weights.sizes = ({} if only else {key: 1}), {}
     weights._w8_by_bf16_ptr, weights._lowp_by_bf16_ptr = {}, {}
     weights.w8_trunk_seconds = weights.lowp_trunk_seconds = 0
     weights.allocator = SimpleNamespace(alloc=lambda size, zero=False: size, free=lambda p: None)
@@ -70,8 +71,11 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
     src = SimpleNamespace(shape=(rows, 128), dtype='BF16')
     weights._maybe_quantize_bf16(key, [(src, 0)], 128, rows)
     assert bool(quantized) == w8
-    assert (weights.w8_for(1) is not None) == w8
-    assert (weights.lowp_for(1) is not None) == packed
+    assert weights._packed_only(key, [(src, 0)], 128, rows) == only
+    handle = weights.ptrs[key]
+    assert (handle == weights.ptrs.get(key + '.lowp_codes')) == only
+    assert (weights.w8_for(handle) is not None) == w8
+    assert (weights.lowp_for(handle) is not None) == packed
     assert (key + '.w8' in weights.ptrs) == (key + '.w8_scale' in weights.ptrs) == w8
 
 
