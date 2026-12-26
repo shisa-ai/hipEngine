@@ -83,6 +83,7 @@ class _KeptAlive:
         self._lock = asyncio.Lock()
         self._open = False
         self._sent_at = time.monotonic()
+        self.lost: Exception | None = None
 
     async def send(self, message: Message) -> None:
         async with self._lock:
@@ -90,14 +91,20 @@ class _KeptAlive:
             await self._send(message)
             self._sent_at = time.monotonic()
 
-    async def run(self) -> None:
-        while True:
-            async with self._lock:
-                idle = time.monotonic() - self._sent_at
-                if self._open and idle >= _KEEPALIVE_SECONDS:
-                    await self._send({"type": "http.response.body", "body": _KEEPALIVE, "more_body": True})
-                    self._sent_at, idle = time.monotonic(), 0.0
-            await asyncio.sleep(max(0.0, _KEEPALIVE_SECONDS - idle) or _KEEPALIVE_SECONDS)
+    async def run(self, answer: CancelScope) -> None:
+        """Send the comments. One that cannot be sent cancels ``answer``: its client has left."""
+
+        try:
+            while True:
+                async with self._lock:
+                    idle = time.monotonic() - self._sent_at
+                    if self._open and idle >= _KEEPALIVE_SECONDS:
+                        await self._send({"type": "http.response.body", "body": _KEEPALIVE, "more_body": True})
+                        self._sent_at, idle = time.monotonic(), 0.0
+                await asyncio.sleep(max(0.0, _KEEPALIVE_SECONDS - idle) or _KEEPALIVE_SECONDS)
+        except Exception as error:
+            self.lost = error
+            answer.cancel()
 
 
 class _OwnedStreamingResponse(StreamingResponse):
@@ -111,15 +118,26 @@ class _OwnedStreamingResponse(StreamingResponse):
         self._events = events
         self._lifecycle = lifecycle
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def stream_response(self, send: Send) -> None:
+        """Send the events and the comments. The failure of either ends both, and is raised as that of an event."""
+
         channel = _KeptAlive(send)
-        keepalive = asyncio.create_task(channel.run())
+        with CancelScope() as answer:
+            keepalive = asyncio.create_task(channel.run(answer))
+            try:
+                await super().stream_response(channel.send)
+            finally:
+                keepalive.cancel()
+                with CancelScope(shield=True):
+                    await asyncio.gather(keepalive, return_exceptions=True)
+        if channel.lost is not None:
+            raise channel.lost
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
-            await super().__call__(scope, receive, channel.send)
+            await super().__call__(scope, receive, send)
         finally:
-            keepalive.cancel()
             with CancelScope(shield=True):
-                await asyncio.gather(keepalive, return_exceptions=True)
                 await self._events.aclose()
                 await self._lifecycle.cancel()
 

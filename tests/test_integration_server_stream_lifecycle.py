@@ -11,10 +11,12 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from hipengine.generation import (
     FinishDetails,
@@ -85,9 +87,14 @@ async def _asgi_stream(
     *,
     on_body: Callable[[str], None] | None = None,
     should_disconnect: Callable[[str], bool] | None = None,
+    refuse: Callable[[str], bool] | None = None,
+    spec_version: str = "2.0",
     timeout: float = 5.0,
 ) -> tuple[int, str]:
-    """Run one streaming request directly through ASGI with a controllable receive."""
+    """Run one streaming request directly through ASGI with a controllable receive.
+
+    A client that leaves shows in the receive channel, or in a write that fails: that of a frame to ``refuse``.
+    """
 
     raw = json.dumps(body).encode()
     request_sent = False
@@ -114,6 +121,8 @@ async def _asgi_stream(
             if not body_bytes:
                 return
             frame = body_bytes.decode()
+            if refuse is not None and refuse(frame):
+                raise OSError("the client has left")
             frames.append(frame)
             if on_body is not None:
                 on_body(frame)
@@ -122,7 +131,7 @@ async def _asgi_stream(
 
     scope = {
         "type": "http",
-        "asgi": {"version": "3.0"},
+        "asgi": {"version": "3.0", "spec_version": spec_version},
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
@@ -215,6 +224,86 @@ def test_a_client_that_leaves_during_the_silence_ends_the_request(monkeypatch) -
     asyncio.run(_asgi_stream(app, _endpoint(True), _body(True, stream=True), should_disconnect=lambda f: f[0] == ":"))
     assert fake.cancel_seen.wait(2.0) and fake.closed.wait(2.0)
     assert app.state.hipengine_generation_batcher.queue_depth() == 0
+
+
+@pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize("chunks", [(), ("alpha",)], ids=["before the first token", "between tokens"])
+def test_a_comment_that_cannot_be_sent_ends_the_request(monkeypatch, chat, spec_version, chunks) -> None:
+    """MERGE-R1. The receive channel stays silent, so the failed write is the only sign that the client has left."""
+    from hipengine.server import generation_stream
+
+    monkeypatch.setattr(generation_stream, "_KEEPALIVE_SECONDS", 0.05)
+    ended, sent, begin = [], [], generation_stream._OwnedStreamingResponse.__init__
+
+    async def cleanup() -> None:
+        ended.append(1)
+
+    def init(self, events, lifecycle) -> None:
+        begin(self, events, lifecycle)
+        lifecycle.on_end(cleanup)
+
+    monkeypatch.setattr(generation_stream._OwnedStreamingResponse, "__init__", init)
+    fake = _DisconnectableLLM(chunks)
+    app = create_app(ServerConfig(model="fake", served_model_name="fake-model", eager_load=False), llm=fake)
+    refused = []
+
+    def refuse(frame: str) -> bool:
+        refused.append(frame) if refused or frame[0] == ":" else sent.append(frame)
+        return bool(refused)
+
+    with pytest.raises((ClientDisconnect, OSError)):
+        asyncio.run(_asgi_stream(
+            app, _endpoint(chat), _body(chat, stream=True), refuse=refuse, spec_version=spec_version))
+    assert fake.cancel_seen.wait(2.0) and fake.closed.wait(2.0)
+    assert refused == [": keepalive\n\n"] and any("alpha" in frame for frame in sent) == bool(chunks)
+    metrics = app.state.hipengine_server_metrics
+    assert ended == [1] and metrics.request_cancelled_total == metrics.request_failed_total == 1
+    assert app.state.hipengine_generation_batcher.queue_depth() == 0
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize("ending", ["done", "error"])
+def test_a_stream_ends_while_a_comment_is_being_sent(monkeypatch, spec_version, ending) -> None:
+    from hipengine.server import generation_stream
+
+    monkeypatch.setattr(generation_stream, "_KEEPALIVE_SECONDS", 0.05)
+    sent, ended = [], []
+
+    async def run() -> None:
+        comment = asyncio.Event()
+
+        async def events():
+            await comment.wait()  # The comment is on its way now, and takes a while.
+            if ending == "error":
+                raise ValueError("no answer")
+            yield "data: [DONE]\n\n"
+
+        async def cancel() -> None:
+            ended.append(1)
+
+        async def send(message) -> None:
+            if message.get("body", b"").startswith(b":"):
+                comment.set()
+                await asyncio.sleep(0.03)
+            sent.append((message["type"], message.get("body"), message.get("more_body")))
+
+        response = generation_stream._OwnedStreamingResponse(events(), SimpleNamespace(cancel=cancel))
+        call = response({"type": "http", "asgi": {"spec_version": spec_version}}, asyncio.Event().wait, send)
+        if ending == "error":
+            with pytest.raises(ValueError, match="no answer"):
+                await asyncio.wait_for(call, 5)
+        else:
+            await asyncio.wait_for(call, 5)
+        at_the_end = len(sent)
+        await asyncio.sleep(0.15)
+        assert len(sent) == at_the_end and ended == [1]  # Nothing follows the end, and it comes once.
+
+    asyncio.run(run())
+    assert sent[0][0] == "http.response.start"
+    if ending == "done":
+        assert [body for _type, body, _more in sent[1:]] == [b": keepalive\n\n", b"data: [DONE]\n\n", b""]
+        assert sent[-1][2] is False
 
 
 class _FailingAfterChunksLLM(FakeLLM):
