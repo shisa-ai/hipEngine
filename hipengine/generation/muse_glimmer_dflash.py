@@ -162,10 +162,10 @@ class MuseGlimmerDFlashTextProvider:
                     + ", ".join(missing)
                 )
         self._dcfg = dcfg
-        self._drafter = MuseGlimmerDFlashDrafter(
+        self._drafter = self.target.with_room(lambda: MuseGlimmerDFlashDrafter(
             reader, dcfg, target_weights=session.loaded,
             backend=self.target.backend, max_context=session.max_context,
-        )
+        ))
         self._drafts = PrefixStore(
             self._drafter.runtime.free, stored_prefix_budget(self._drafter.runtime, _STORED_DRAFT_BYTES))
         self.last_load_seconds = time.perf_counter() - started

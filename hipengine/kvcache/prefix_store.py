@@ -16,6 +16,7 @@ Models whose whole state lives in the shared page pool use ``RadixCache``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from hashlib import blake2b
 from typing import Any
 
@@ -24,13 +25,16 @@ import numpy as np
 from hipengine.core.failure import is_out_of_memory
 
 
-def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None) -> dict[int, bytes]:
-    """The name of each beginning ``tokens[:end]``. ``tags`` holds one content tag per token, 0 for text."""
+def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
+    """The name of each beginning ``tokens[:end]``. ``tags`` holds one content tag per token, 0 for text.
+
+    States that cannot stand in for each other need a different ``scope``.
+    """
     rows = np.zeros((len(tokens), 2), "<u8")
     rows[:, 0] = np.asarray(tokens, np.int64)
     if tags is not None:
         rows[:, 1] = np.asarray(tags, np.uint64)[:len(tokens)]
-    keys, digest, at = {}, blake2b(digest_size=16), 0
+    keys, digest, at = {}, blake2b(scope, digest_size=16), 0
     for end in sorted(set(ends)):
         digest.update(rows[at:end].tobytes())
         keys[end], at = digest.digest(), end
@@ -38,11 +42,11 @@ def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None) ->
 
 
 class StoredPrefix:
-    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "children", "used")
+    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "children", "used", "leases")
 
     def __init__(self, key, tokens, state, nbytes, parent):
         self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
-        self.children = self.used = 0
+        self.children = self.used = self.leases = 0
 
     def chain(self) -> list[StoredPrefix]:
         """This entry and those it continues, first chunk first."""
@@ -56,8 +60,8 @@ class StoredPrefix:
 class PrefixStore:
     """Entries of one model within ``budget`` bytes.
 
-    The caller serializes access, and that includes the time between a match and
-    the end of the copy from it: nothing else keeps a matched entry alive.
+    The caller serializes the calls. Between them, only ``borrow`` keeps a matched
+    entry alive: whoever reads from one has to hold it until the read has ended.
     """
 
     def __init__(self, release: Callable[[Any], None], budget: int):
@@ -83,13 +87,13 @@ class PrefixStore:
         return None if entry is None else self._touch(entry)
 
     def find(self, tokens: Sequence[int], tags: Any = None, *, limit: int | None = None,
-             usable: Callable[[Any], bool] | None = None) -> StoredPrefix | None:
+             usable: Callable[[Any], bool] | None = None, scope: bytes = b"") -> StoredPrefix | None:
         """The longest stored beginning of a prompt, shorter than the prompt.
 
         The last token is always evaluated: its logits choose the first output token.
         """
         limit = len(tokens) - 1 if limit is None else min(limit, len(tokens) - 1)
-        keys = prefix_keys(tokens, {e.tokens for e in self if e.tokens <= limit}, tags)
+        keys = prefix_keys(tokens, {e.tokens for e in self if e.tokens <= limit}, tags, scope)
         for key in reversed(keys.values()):
             entry = self._entries.get(key)
             if entry is not None and (usable is None or usable(entry.state)):
@@ -99,16 +103,19 @@ class PrefixStore:
         return None
 
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
-            parent: StoredPrefix | None = None, keep: StoredPrefix | None = None) -> StoredPrefix | None:
+            parent: StoredPrefix | None = None) -> StoredPrefix | None:
         """Store what ``save()`` returns, or find it already stored.
 
-        Returns None when there is no room: ``save`` returned None, or only
-        ``parent``, ``keep`` and entries that others continue are left to evict.
+        Returns None when there is no room: ``save`` returned None, or only ``parent``,
+        borrowed entries and those that others continue are left to evict. Also when
+        ``parent`` was dropped meanwhile, because nothing can be restored without it.
         """
         entry = self._entries.get(key)
         if entry is None:
+            if parent is not None and self._entries.get(parent.key) is not parent:
+                return None
             while self.nbytes + nbytes > self.budget:
-                if nbytes > self.budget or not self.evict(parent, keep):
+                if nbytes > self.budget or not self.evict(parent):
                     return None
             state = save()
             if state is None:
@@ -119,9 +126,22 @@ class PrefixStore:
                 parent.children += 1
         return self._touch(entry)
 
-    def evict(self, *keep: StoredPrefix | None) -> bool:
-        """Drop the least recently used entry that no other entry continues."""
-        ends = [e for e in self if not e.children and e not in keep]
+    @contextmanager
+    def borrow(self, entry: StoredPrefix | None) -> Iterator[None]:
+        """Keep ``entry`` and those it continues alive. What is dropped meanwhile is released at the end."""
+        links = [] if entry is None else entry.chain()
+        for link in links:
+            link.leases += 1
+        try:
+            yield
+        finally:
+            for link in links:
+                link.leases -= 1
+            self._leave([link for link in links if link in self._leaving])
+
+    def evict(self, keep: StoredPrefix | None = None) -> bool:
+        """Drop the least recently used entry that no other entry continues and nobody borrows."""
+        ends = [e for e in self if not e.children and not e.leases and e is not keep]
         if not ends:
             return False
         self.remove(min(ends, key=lambda e: e.used))
@@ -136,9 +156,8 @@ class PrefixStore:
         self._leave([entry])
 
     def clear(self) -> None:
-        """Release everything, also what an earlier failure left over."""
-        left, self._leaving = self._leaving, []
-        entries, self._entries = [*left, *self._entries.values()], {}
+        """Release everything, also what an earlier failure left over. A borrowed entry goes when it is returned."""
+        entries, self._entries = [*self._leaving, *self._entries.values()], {}
         self._leave(entries)
 
     def discard(self, state: Any, nbytes: int) -> None:
@@ -147,10 +166,12 @@ class PrefixStore:
         self._leave([StoredPrefix(b"", 0, state, nbytes, None)])
 
     def _leave(self, entries: list[StoredPrefix]) -> None:
-        """Release each entry. One that fails still counts in ``nbytes`` and is tried again by ``clear``."""
-        self._leaving += entries
+        """Release each entry nobody borrows. One that fails still counts in ``nbytes`` and is tried again by ``clear``."""
+        self._leaving += [entry for entry in entries if entry not in self._leaving]
         failed = None
         for entry in entries:
+            if entry.leases:
+                continue
             try:
                 self._release(entry.state)
             except Exception as error:

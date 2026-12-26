@@ -456,7 +456,7 @@ def _muse(module: str, generator_name: str, provider_module: str, provider_name:
 
     generator = _bare(module, generator_name, tokenizer=Tokenizer(), backend="hip_gfx1151",
                       _lock=threading.RLock(), _closed=False, max_prompt_tokens=512, context_length=512,
-                      _prefix_cache_mode="off",
+                      _reuse=NS(mode="off"),
                       _ensure_session=lambda: session, prefix_reuse_start=lambda *_: 0)
     provider_class = getattr(import_module(f"hipengine.generation.{provider_module}"), provider_name)
     provider = provider_class(generator, SpeculativeProviderConfig(

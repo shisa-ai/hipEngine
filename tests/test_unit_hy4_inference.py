@@ -10,6 +10,7 @@ import pytest
 from hipengine.kernels.cpu_reference.hy4 import engram_delta, mla_attend, pool_key, rope, select_experts, selected_positions
 from hipengine.loading.gguf import GGUFModelInfo
 from hipengine.loading.hy4_gguf import hy4_shards
+from hipengine.kvcache.prompt_reuse import PromptReuse
 
 
 def test_hy4_sliding_and_sparse_reference_maths():
@@ -716,6 +717,7 @@ def test_hy4_forcing_uses_request_capacity_and_releases_sessions():
             events.append('close')
 
     g = object.__new__(Hy4GGUFGenerator)
+    g.reuse = PromptReuse(64)
     g._lock = RLock()
     g._owner = None
     g.model = SimpleNamespace(config=SimpleNamespace(vocab=8))
@@ -766,6 +768,7 @@ def test_hy4_generator_keeps_prompt_history_and_stops_without_advancing(monkeypa
 
     monkeypatch.setattr(hy4_gguf, "Hy4Session", Session)
     g = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    g.reuse = PromptReuse(64)
     g.model = SimpleNamespace(config=SimpleNamespace(vocab=4))
     g.weights = g.engram = None
     g._lock = RLock()

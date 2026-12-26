@@ -1,0 +1,269 @@
+"""The coordinator of stored prompts, on a model that has no cache code of its own."""
+from __future__ import annotations
+
+import ctypes
+import threading
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from hipengine.core.hip import HipError
+from hipengine.kvcache.prompt_reuse import KVRows, PromptReuse, block_bytes
+from tests.support.failures import FAULTS, shortage
+
+STEP, WIDTH = 4, 3
+
+
+class Memory:
+    """Device calls over host memory, with ``room`` bytes for stored prompts."""
+
+    def __init__(self, room=1 << 20, free=1 << 20):
+        self.live, self.room, self.available, self.copies = {}, room, free, 0
+        self.fail = None  # Raised by the copy with this number, counted down.
+
+    def mem_get_info(self):
+        return self.available, self.available
+
+    def malloc(self, size):
+        if sum(map(len, self.live.values())) + size > self.room:
+            raise HipError(2, "out of memory")
+        owner = ctypes.create_string_buffer(b"\xff" * size, size)
+        self.live[ctypes.addressof(owner)] = owner
+        return ctypes.addressof(owner)
+
+    def free(self, ptr):
+        del self.live[ptr]
+
+    def memcpy(self, dst, src, size, kind):
+        self.copies += 1
+        if self.fail is not None:
+            left, error = self.fail
+            self.fail = (left - 1, error) if left else None
+            if not left:
+                raise error
+        ctypes.memmove(dst, src, size)
+
+
+class Model:
+    """Two attention layers, the second with a sliding window. What it states about itself is what it runs on."""
+
+    prefill_rows = STEP
+
+    def __init__(self, runtime, *, context=48, ring=7, stays=False):
+        self.runtime, self.stays, self.window = runtime, stays, min(ring, 5)
+        self.keys = [np.full((n, WIDTH), np.nan, np.float32) for n in (context, ring)]
+        self.tokens, self.tags, self.computed = np.empty(0, np.int64), np.empty(0, np.uint64), 0
+
+    @property
+    def held_tokens(self):
+        return self.tokens, self.tags
+
+    def kv_rows(self):
+        return [KVRows(k.ctypes.data, WIDTH * 4, len(k)) for k in self.keys]
+
+    def resume(self, tokens, tags):
+        self.tokens = np.array(tokens, np.int64)
+        self.tags = np.zeros(len(tokens), np.uint64) if tags is None else np.array(tags, np.uint64)
+
+    def step(self, tokens, tags):
+        """Logits of the last token: they depend on every row a real model would read."""
+        for token, tag in zip(tokens, tags, strict=True):
+            at = len(self.tokens)
+            row = np.float32([token, int(tag), at])
+            for keys in self.keys:
+                keys[at % len(keys)] = row
+            self.tokens, self.tags = np.append(self.tokens, token), np.append(self.tags, np.uint64(tag))
+            window = [self.keys[1][n % len(self.keys[1])] for n in range(max(0, at + 1 - self.window), at + 1)]
+            logits = np.sin(self.keys[0][:at + 1] @ np.float32([1, 3, 7])).sum() + np.cos(window).sum()
+            self.computed += 1
+        return logits
+
+
+def generate(reuse, model, ids, tags=None):
+    """A prefill loop as every generator has one."""
+    row_tags = np.zeros(len(ids), np.uint64) if tags is None else tags
+    with reuse.prompt(model, ids, tags) as run:
+        if run.start < len(model.tokens):
+            model.resume(ids[:run.start], None if tags is None else tags[:run.start])
+        for at in range(run.start, len(ids), STEP):
+            logits = model.step(ids[at:at + STEP], row_tags[at:at + STEP])
+            run.done(min(at + STEP, len(ids)))
+    return logits, run
+
+
+def check(reuse, model, ids, reused, tags=None):
+    cold = Model(model.runtime).step(ids, np.zeros(len(ids), np.uint64) if tags is None else tags)
+    before = model.computed
+    logits, run = generate(reuse, model, ids, tags)
+    assert run.start == reused and logits == cold
+    assert model.computed - before == len(ids) - reused
+    assert run.diagnostics()["reused_tokens"] == reused
+    return run
+
+
+A, B = list(range(100, 122)), list(range(100, 109)) + list(range(300, 313))
+
+
+@pytest.fixture
+def setup():
+    memory = Memory()
+    return memory, PromptReuse(48)
+
+
+@pytest.mark.parametrize("ring", [5, 7, 16, 48])
+def test_a_model_reuses_prompts_without_cache_code(setup, ring):
+    memory, reuse = setup
+    model = lambda: Model(memory, ring=ring)  # A new session for each request.
+    check(reuse, model(), A, 0)
+    check(reuse, model(), A, 20)
+    check(reuse, model(), A + [1, 2, 3, 4], 20)
+    check(reuse, model(), B, 8)
+    check(reuse, model(), A[:9], 8)
+    check(reuse, model(), [5] + A, 0)
+    reuse.close()
+    assert not memory.live
+
+
+def test_a_session_that_stays_copies_only_what_another_prompt_overwrites(setup):
+    memory, reuse = setup
+    model = Model(memory, ring=48, stays=True)
+    check(reuse, model, A, 0)
+    check(reuse, model, A + [1, 2], 20)
+    assert not memory.copies and not len(reuse)
+    check(reuse, model, B, 8)
+    check(reuse, model, A + [1, 2, 3], 24)
+    check(reuse, model, B + [4], 20)
+    assert len(reuse) == 6 + 3  # The shared steps once.
+
+
+def test_a_ring_that_has_dropped_rows_neither_goes_back_nor_is_stored(setup):
+    memory, reuse = setup
+    model = Model(memory, ring=7, stays=True)
+    check(reuse, model, A[:20], 0)
+    check(reuse, model, A, 20)  # On from where it stands.
+    check(reuse, model, B, 0)
+    assert not len(reuse)
+
+
+def test_images_name_a_prompt(setup):
+    memory, reuse = setup
+    tags = lambda value: np.array([0] * 5 + [value] * 6 + [0] * 11, np.uint64)
+    check(reuse, Model(memory), A, 0, tags(7))
+    check(reuse, Model(memory), A, 20, tags(7))
+    check(reuse, Model(memory), A, 4, tags(8))
+    check(reuse, Model(memory), A, 4)
+
+
+def test_off_stores_nothing_and_says_so(setup):
+    memory, reuse = setup
+    check(reuse, Model(memory), A, 0)
+    reuse.configure(NS(prefix_cache="off"))
+    assert not memory.live
+    run = check(reuse, Model(memory), A, 0)
+    assert run.diagnostics()["mode"] == "off" and not run.diagnostics()["lookup"] and not memory.live
+    reuse.configure(NS(prefix_cache="radix"))
+    check(reuse, Model(memory), A, 0)
+    check(reuse, Model(memory), A, 20)
+
+
+def test_a_layout_that_cannot_be_stored_runs_cold(setup):
+    _memory, reuse = setup
+    assert not block_bytes([KVRows(0, 8, 3)], STEP)  # A ring shorter than a step.
+    assert not block_bytes([KVRows(0, 8, 48, tokens=3)], STEP)  # A pooled row across two steps.
+    assert block_bytes([KVRows(0, 8, 48), KVRows(0, 2, 12, tokens=4)], STEP) == 34
+    with reuse.prompt(object(), A) as run:
+        assert run.start == 0 and not run.looked_up
+
+
+def test_without_memory_a_prompt_runs_and_stores_what_fits():
+    memory = Memory(room=2 * 2 * STEP * WIDTH * 4)
+    reuse = PromptReuse(48)
+    check(reuse, Model(memory), A, 0)
+    check(reuse, Model(memory), A, 8)
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "host", "reset"])
+def test_a_failed_restore_is_a_cold_prompt_only_if_the_state_is_known(setup, name):
+    memory, reuse = setup
+    check(reuse, Model(memory), A, 0)
+    model, error = Model(memory), FAULTS[name]() if name in FAULTS else ValueError("layout")
+    memory.fail = (3, error)
+    if name == "host":
+        check(reuse, model, A, 0)
+    else:
+        resume = model.resume
+
+        def reset(tokens, tags):
+            if name == "reset" and memory.fail is None:
+                raise OSError("state is unknown")
+            resume(tokens, tags)
+
+        model.resume = reset
+        with pytest.raises(OSError if name == "reset" else type(error)):
+            generate(reuse, model, A)
+    assert not any(e.leases for e in reuse._store)  # Whatever happened, nothing stays borrowed.
+    check(reuse, Model(memory), A, 20)
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "memory"])
+def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(setup, name):
+    memory, reuse = setup
+    memory.malloc, malloc = (lambda size: (_ for _ in ()).throw({**FAULTS, "memory": shortage}[name]())), memory.malloc
+    if name == "memory":
+        check(reuse, Model(memory), A, 0)
+    else:
+        with pytest.raises(Exception) as caught:
+            generate(reuse, Model(memory), A)
+        assert not isinstance(caught.value, AssertionError)
+    memory.malloc = malloc
+    assert not len(reuse) and not memory.live
+
+
+@pytest.mark.parametrize("ending", ["off", "close"])
+def test_the_cache_can_end_while_a_prompt_is_restored(setup, ending):
+    memory, reuse = setup
+    check(reuse, Model(memory), A, 0)
+    copy = memory.memcpy
+
+    def memcpy(*args):
+        memory.memcpy = copy
+        end = threading.Thread(target=reuse.close if ending == "close" else lambda: reuse.configure(NS(prefix_cache="off")))
+        end.start()
+        end.join(5)
+        assert not end.is_alive() and memory.live  # It does not wait, and what is being read stays.
+        copy(*args)
+
+    memory.memcpy = memcpy
+    check(reuse, Model(memory), A, 20)
+    assert not memory.live and not reuse.nbytes
+
+
+def test_stored_prompts_give_way_a_few_at_a_time(setup):
+    memory, reuse = setup
+    for first in range(8):
+        check(reuse, Model(memory), [first] + A[:3] + [1], 0)
+    tries = []
+
+    def make(enough, error=shortage):
+        tries.append(len(reuse))
+        if len(reuse) > enough:
+            raise error()
+        return "session"
+
+    assert reuse.with_room(lambda: make(4)) == "session" and tries == [8, 7, 5, 1]
+    with pytest.raises(HipError, match="719"):
+        reuse.with_room(lambda: make(0, FAULTS["direct"]))
+    assert len(reuse) == 1
+    with pytest.raises(HipError, match="memory"):
+        reuse.with_room(lambda: make(-1))
+    assert not len(reuse)
+
+
+def test_what_a_request_reads_does_not_give_way(setup):
+    memory, reuse = setup
+    check(reuse, Model(memory), A, 0)
+    with reuse.prompt(Model(memory), A) as run:
+        with pytest.raises(HipError, match="memory"):
+            reuse.with_room(lambda: (_ for _ in ()).throw(shortage()))
+        assert run.start == 20 and len(reuse) == 5

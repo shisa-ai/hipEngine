@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests._hy41_checkpoint import checkpoint, config, tokenizer_files
 from tests._rocm_guard import hip_runtime_available
 
@@ -39,24 +41,24 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
         def run(ids, forced, capacity):
             session = gen._make_session(capacity, len(ids))
             try:
-                logits, skipped = gen._prefill_reusing(session, ids, None, check=None)
-                return np.stack([logits, *(session.step(t) for t in forced)]), skipped
+                logits, run = gen._prefill_reusing(session, ids, None, check=None)
+                return np.stack([logits, *(session.step(t) for t in forced)]), run
             finally:
                 session.close()
 
         shared, forced = tokens(0, 3000), tokens(1, 24)
         # Dense and sparse histories, a chunk boundary, and a prompt that leaves the shared part.
         for prompt, expected in ((shared[:1500], 0), (shared[:2600], 1024), (shared[:2560], 2048),
-                                 (shared[:2561], 2560), (shared[:700] + tokens(2, 1900), 512), (shared, 2048)):
-            # The store holds 4,096 tokens: the fifth prompt's four new blocks displace one of the first five.
+                                 (shared[:2561], 2560), (shared[:700] + tokens(2, 1900), 512), (shared, 2560)):
             # The same request shape cold and warm: capacity picks the attention row groups.
             capacity = len(prompt) + 40
             warm, skipped = run(prompt, forced, capacity)
-            assert skipped == expected
-            stored, gen._prefixes = gen._prefixes, None
+            assert skipped.start == expected
+            stored, gen.reuse = gen.reuse, PromptReuse(4096)
+            gen.reuse.configure(SimpleNamespace(prefix_cache="off"))
             cold, none = run(prompt, forced, capacity)
-            gen._prefixes = stored
-            assert none is None
+            gen.reuse = stored
+            assert not none.looked_up
             np.testing.assert_array_equal(warm, cold)
 
 
@@ -72,7 +74,7 @@ def test_public_requests_reuse_and_off_does_not(model):
                 rows = [llm.generate_detailed([ids], params)[0] for ids in (first, longer)]
                 outputs[mode, name] = [r.generated_token_ids for r in rows], [reused(r) for r in rows]
             gen = llm._get_text_generator()
-            assert len(gen._prefixes) == (4 if mode == "radix" else 0)
+            assert len(gen.reuse) == (4 if mode == "radix" else 0)
     for name, counts in (("greedy", [0, 1024]), ("sampled", [1024, 2048])):
         assert outputs["radix", name] == (outputs["off", name][0], counts)
         assert outputs["off", name][1] == [0, 0]

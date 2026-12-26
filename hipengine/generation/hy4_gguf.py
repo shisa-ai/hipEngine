@@ -20,9 +20,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import row_sampling_state, select_token
-from hipengine.core.failure import is_out_of_memory
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
-from hipengine.kvcache.radix import resolve_prefix_cache_mode
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
@@ -85,8 +83,6 @@ class Hy4GGUFGenerator:
     supports_stream_many = False
     supports_stream_logprobs = False
     server_plain_ar_max_active_requests = 1
-    prefix_cache_mode = resolve_prefix_cache_mode(None)
-    _prefixes = None
 
     def __init__(self, *, model_path, weight_index, backend, max_sequence_length=None):
         self.model, self.tokenizer = self._open_model(Path(model_path), weight_index)
@@ -95,6 +91,7 @@ class Hy4GGUFGenerator:
         self.max_sequence_length = min(self.context_length, 4096) if max_sequence_length is None else max_sequence_length
         self._check_capacity(self.max_sequence_length)
         self._lock = RLock()
+        self.reuse = PromptReuse(self.max_sequence_length)
         self.runner = Hy4ForcingRunner(self)
         self._owner = None
         self._closed = False
@@ -200,10 +197,7 @@ class Hy4GGUFGenerator:
         )
 
     def configure_engine_loop(self, config):
-        with self._lock:
-            self.prefix_cache_mode = resolve_prefix_cache_mode(getattr(config, "prefix_cache", None))
-            if self.prefix_cache_mode == "off" and self._prefixes is not None:
-                self._prefixes.clear()
+        self.reuse.configure(config)
 
     def _check_capacity(self, capacity):
         if not 0 < capacity <= self.context_length:
@@ -243,11 +237,9 @@ class Hy4GGUFGenerator:
                         self.weights._pack_values = True
                         self.weights._value_product = resolve(
                             backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
-                    # The budget is one full context, known once a session gives its block size.
-                    self._prefixes = PrefixStore(self.weights.runtime.free, 0)
-                    owner.callback(self._prefixes.clear)
+                    owner.callback(self.reuse.close)
                     self._owner = owner.pop_all()
-            self.max_sequence_length = capacity
+            self.max_sequence_length = self.reuse.context = capacity
             return capacity
 
     def _make_session(self, needed, prompt_length):
@@ -329,46 +321,12 @@ class Hy4GGUFGenerator:
                                     telemetry=output.telemetry, generated_token_ids=output.generated_token_ids)
 
     def _open_session(self, needed, prompt_length):
-        try:
-            return self._make_session(needed, prompt_length)
-        except Exception as error:
-            if not self._prefixes or not is_out_of_memory(error):
-                raise
-        # Stored prefixes are the only memory that can be given back.
-        self._prefixes.clear()
-        return self._make_session(needed, prompt_length)
+        return self.reuse.with_room(lambda: self._make_session(needed, prompt_length))
 
     def _prefill_reusing(self, session, ids, media, *, check):
-        """``_prefill`` from the longest stored prefix. Returns the logits and the tokens it skipped."""
-        store, rows = self._prefixes, getattr(self.weights, "prefill_rows", 1)
-        size = getattr(session, "prefix_block_bytes", 0)
-        if store is None or self.prefix_cache_mode == "off" or not size:
-            return self._prefill(session, ids, check=check), None
-        store.budget = -(-self.max_sequence_length // rows) * size
-        tags = None if media is None else media.rows.tags
-        keys = prefix_keys(ids, range(rows, len(ids) + 1, rows), tags)
-        tail, storing = store.find(ids, tags), True
-        start = 0 if tail is None else tail.tokens
-        if start:
-            session.load_prefix([entry.state for entry in tail.chain()], ids[:start])
-
-        def done(end):
-            nonlocal tail, storing
-            if storing and end in keys:
-                tail = store.add(keys[end], end, size, parent=tail,
-                                 save=lambda: save_copy(session.runtime, size, session.save_prefix))
-                storing = tail is not None
-
-        return self._prefill(session, ids, check=check, start=start, done=done), start
-
-    def _prefix_telemetry(self, prompt_tokens, generated_tokens, reused):
-        return GenerationTelemetry(
-            decode_state=DecodeState(prompt_tokens=prompt_tokens, generated_tokens=generated_tokens,
-                                     step_index=generated_tokens),
-            event="generation_complete",
-            diagnostics={"prefix_cache": prefix_cache_diagnostics(
-                mode=self.prefix_cache_mode, prompt_tokens=prompt_tokens, reused_tokens=reused or 0,
-                source_kind="prefill_chunks", lookup=reused is not None)})
+        """``_prefill`` from the longest stored beginning. Returns the logits and what the cache did."""
+        with self.reuse.prompt(session, ids, None if media is None else media.rows.tags) as run:
+            return self._prefill(session, ids, check=check, start=run.start, done=run.done), run
 
     def _prefill(self, session, ids, *, check, start=0, done=None):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
@@ -428,7 +386,7 @@ class Hy4GGUFGenerator:
                 if not hasattr(session, "set_media"):
                     raise NotImplementedError("Hy4 images need the device session; this request uses the host session")
                 session.set_media(media)
-            logits, reused = self._prefill_reusing(session, ids, media, check=check)
+            logits, run = self._prefill_reusing(session, ids, media, check=check)
             state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)
             logprobs = []
@@ -489,7 +447,10 @@ class Hy4GGUFGenerator:
         return GenerationOutput(
             text=decode(state.generated_tokens[:visible]), token_logprobs=tuple(logprobs[:visible]),
             finish_details=details, generated_token_ids=tuple(state.generated_tokens), prompt_tokens=len(ids),
-            telemetry=self._prefix_telemetry(len(ids), len(state.generated_tokens), reused),
+            telemetry=GenerationTelemetry(
+                decode_state=DecodeState(prompt_tokens=len(ids), generated_tokens=len(state.generated_tokens),
+                                         step_index=len(state.generated_tokens)),
+                event="generation_complete", diagnostics={"prefix_cache": run.diagnostics()}),
         )
 
     def close(self):

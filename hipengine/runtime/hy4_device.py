@@ -40,6 +40,7 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     hy4_write_keys,
     rope_tables,
 )
+from hipengine.kvcache.prompt_reuse import KVRows
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.quant.int4_g128 import INT4_G128
 from hipengine.loading.hy4_engram import engram_prefetch_tasks
@@ -367,53 +368,28 @@ class Hy4DeviceSession:
 
     # ------------------------------------------------------------- prefixes
 
+    # What prompt reuse needs to know. See ``PromptSession`` in ``kvcache/prompt_reuse.py``.
+    stays = False  # Each request has a session of its own.
+
     @property
-    def prefix_block_bytes(self) -> int:
-        """Size of one full chunk's keys and pooled groups, or 0 when chunks cannot be restored."""
-        c, rows = self.cfg, self.rows
-        if rows % c.pool or min(self._key_rows) < rows:
-            return 0
-        return (len(self._keys) * rows * self._rank + len(self._indexed) * (rows // c.pool) * c.index_key) * 4
+    def prefill_rows(self):
+        return self.rows
 
-    def _prefix_copies(self, block, first, end):
-        """(session address, block address, bytes) of the chunk at ``first`` that a session at ``end`` holds."""
-        c, rows, width = self.cfg, self.rows, self._rank * 4
-        for keys, held in zip(self._keys, self._key_rows, strict=True):
-            row = max(first, end - held)
-            while row < first + rows:
-                at = row % held
-                count = min(first + rows - row, held - at)
-                yield keys + at * width, block + (row - first) * width, count * width
-                row += count
-            block += rows * width
-        width, groups = c.index_key * 4, rows // c.pool
-        for n in range(len(self._indexed)):
-            pools = self._buf["pools"] + n * (self.capacity // c.pool) * width
-            yield pools + first // c.pool * width, block, groups * width
-            block += groups * width
+    @property
+    def held_tokens(self):
+        return np.empty(0, np.int64), None
 
-    def save_prefix(self, block):
-        """Copy the full chunk that ends at the cursor into ``block``."""
-        first = self.position - self.rows
-        if self._closed or self.failed or first < 0 or first % self.rows:
-            raise RuntimeError("Hy4 prefixes are saved after a full prefill chunk")
-        for live, saved, size in self._prefix_copies(block, first, self.position):
-            self.runtime.memcpy_async(saved, live, size, MemcpyKind.DEVICE_TO_DEVICE, 0)
-        self._synchronize()
+    def kv_rows(self):
+        c, groups, width = self.cfg, self.capacity // self.cfg.pool, self.cfg.index_key * 4
+        return [*(KVRows(keys, self._rank * 4, held) for keys, held in zip(self._keys, self._key_rows, strict=True)),
+                *(KVRows(self._buf["pools"] + n * groups * width, width, groups, c.pool)
+                  for n in range(len(self._indexed)))]
 
-    def load_prefix(self, blocks, tokens):
-        """Start a fresh session after ``tokens``, whose chunks were saved in ``blocks``."""
-        end = len(tokens)
-        if self._closed or self.failed or self.position or end != len(blocks) * self.rows or end >= self.capacity:
-            raise RuntimeError("Hy4 prefixes load whole chunks into a fresh session")
-        self.failed = True
-        for n, block in enumerate(blocks):
-            for live, saved, size in self._prefix_copies(block, n * self.rows, end):
-                self.runtime.memcpy_async(live, saved, size, MemcpyKind.DEVICE_TO_DEVICE, 0)
-        self._synchronize()
-        self.position = end
-        self.history = tuple(tokens)[-(self.cfg.engram.ngram_size - 1):]
-        self.failed = False
+    def resume(self, tokens, tags=None):
+        if self._closed or self.failed or len(tokens) >= self.capacity:
+            raise RuntimeError("a Hy4 session cannot continue after these tokens")
+        self.position = len(tokens)
+        self.history = tuple(int(token) for token in tokens[-(self.cfg.engram.ngram_size - 1):])
 
     def close(self):
         self._closed = True

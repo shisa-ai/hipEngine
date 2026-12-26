@@ -9,6 +9,7 @@ import pytest
 
 from hipengine.generation import hy4_gguf
 from hipengine.generation.registry import GenerationRequest
+from hipengine.kvcache.prompt_reuse import PromptReuse
 
 
 def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallback():
@@ -83,6 +84,7 @@ def generator(monkeypatch, *, limit=8):
     monkeypatch.setattr(hy4_gguf, 'sparse_limit', lambda cfg: limit)
     monkeypatch.setattr(hy4_gguf, 'missing_capability', lambda weights, cfg: None)
     g = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    g.reuse = PromptReuse(64)
     g.model = SimpleNamespace(config=SimpleNamespace(vocab=4))
     g.weights = FakeWeights()
     g.engram = None
