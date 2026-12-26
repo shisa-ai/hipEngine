@@ -360,6 +360,14 @@ Measured on `zbook` (gfx1151) with Qwen4-35B-A3B Q4_K_XL through the server, the
 
 All 12 follow-ups differ from the text without the cache, before as now. That is [rounding](#a-cached-prompt-can-round-differently): the rest of a follow-up is short, and its step is narrower than the one that a cold prompt takes there.
 
+**A drafting prompt is stored where it parts from another one too.** Until now only an ordinary prompt was cut there, so requests that all draft never shared a common beginning that is not a whole prompt: a group of agents with one system prompt, for example. The route test of P7 found it, because the third and fourth chat reused 1,008 tokens without drafts and none with them. Measured on `zbook` (gfx1151), Qwen4-35B-A3B, through the server with drafts:
+
+| | Before | Now |
+| --- | --- | --- |
+| Six requests behind one system prompt of about 1,900 tokens | 18.6 s | 13.5 s |
+| Each of them from the third on | 3.1 s | 1.8 s |
+| Three conversations of six turns | 65.8 to 68.6 s, over both versions | Accepted drafts 55.8% in both |
+
 ### DMS on the host
 
 DMS throws K/V rows away once a prompt has been read, and which ones depends on the whole prompt. A longer prompt therefore needs what was there before: the dense rows, the predictor's scores and the recurrent state. `generation/qwen35_gguf_dms_prompts.py` describes these as parts, with the compact rows as one more that only a whole prompt has. Eight attributes of the session that carried this through the prefill are now one object, `_dms_prompt`. `DMSPrefixCache` and its two modules are gone.

@@ -1742,10 +1742,9 @@ class Qwen4ExpResidentServingRunner(
         resume = getattr(row.runner, "prefill_append_resumable", None)
         # A suspended append owns its exact token tuple. Otherwise checkpoint
         # the shared prefix before consuming the rest of this scheduler slice.
-        # MTP primes the draft over the original chunk's hidden-seed buffer.
         if pending is not None:
             pending_tokens = pending[2]
-        elif row.mtp_budget or row.prompt_run is None:
+        elif row.prompt_run is None:
             pending_tokens = chunk
         else:
             pending_tokens = chunk[:row.prompt_run.take(start, len(chunk))]

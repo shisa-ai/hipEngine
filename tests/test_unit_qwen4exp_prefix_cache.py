@@ -974,6 +974,38 @@ def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused)
             for o in results['radix']] == reused
 
 
+@pytest.mark.parametrize("drafts", [False, True])
+def test_a_drafting_prompt_stops_where_it_parts_from_another_one_too(monkeypatch, drafts) -> None:
+    """The first two part after 1,000 tokens. The third goes on from a little before that."""
+    driver, generator = _serving(monkeypatch, prefix_cache="radix", chunk=2048)
+    native = generator._resident_model_runner
+    draft, starts, calls = _DraftRunner(generator.runner.runtime), [], []
+
+    def draft_reads(row, chunk, result):
+        row.draft.write_tokens(chunk, start=row.prefill_tokens_seen)
+        row.previous_hidden = np.ones(3, np.float32)
+        calls.append((row.prefill_tokens_seen, len(chunk)))
+
+    monkeypatch.setattr(native, "_prefill_mtp", draft_reads)
+    shared = _tokens(1000, seed=30)
+    request = GenerationRequest(prompts=("unused",), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True)
+    try:
+        for number in range(3):
+            ids = (*shared, *_tokens(600, seed=31 + number))
+            native.register_batch((number,), request, prompt_rows=(ids,))
+            row = native._row(number)
+            if drafts:
+                row.mtp_budget, native._available_drafts = 3, [draft]
+            moved = native.reserve_admission(RequestState.from_tokens(number, ids, max_new_tokens=1))
+            starts.append(0 if moved is None else moved.next_prompt_index)
+            assert native._prefill_row(row, ids[starts[-1]:]) is True
+            native._release_runner(row)
+        assert starts[:2] == [0, 0] and 900 < starts[2] <= 1000
+        assert not drafts or calls == [(0, 1600), (0, starts[2]), (starts[2], 1600 - starts[2]), (starts[2], 1600 - starts[2])]
+    finally:
+        driver.close()
+
+
 def test_reserve_admission_moves_the_prompt_cursor_past_reused_tokens(monkeypatch) -> None:
     driver, generator = _serving(monkeypatch, prefix_cache="radix")
     native = generator._resident_model_runner
