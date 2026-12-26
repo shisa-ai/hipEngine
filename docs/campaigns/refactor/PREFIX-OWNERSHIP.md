@@ -684,13 +684,15 @@ Real weights on `zbook` (gfx1151) through one `LLM` and the server around it: Ne
 | Completions: ordinary, streaming, direct, direct streaming, drafting, drafting streaming, drafts after ordinary, ordinary after drafts | All eight report the same `cached_tokens` for each prompt |
 | Chat: ordinary and drafting, each with and without streaming | The same |
 | Texts | The same within ordinary and within drafting routes. In the strict profile, which I ran for both Qwen models, the same on all eight |
-| A stop sequence, a stop token, the end token | The same end, text and log-probabilities from a direct and a streaming call |
+| A stop sequence, a stop token, the end token | The same end and text from a direct and a streaming call, and equal records: the log-probability of each token, the two likeliest tokens and their bytes |
+
+If the first of two equal prompts asks for no log-probabilities and the second one does, Qwen 4 reads it again. It stores only the token that comes next, unless a request needs more.
 
 On Qwen 4 the second of two chat prompts with one beginning reuses nothing, and the third one does. The template closes the first prompt, so the second does not continue it. A shared beginning is stored only where 512 tokens are left to read, and only once a second prompt has it.
 
 ### Clients that leave while memory is short
 
-`tests/test_live_prompt_pressure.py` sends 48 streaming requests from six clients, half with drafts. A third of them leave in their prompt and a third in their answer. Each allocation that may take room from stored prompts fails once first, and there is room for two prompts. Afterwards no prompt is borrowed or counted as being read, the bytes add up, and the same prompts give the same texts and reuse as before.
+`tests/test_live_prompt_pressure.py` sends 48 streaming requests from six clients, half with drafts. About a third of them mean to leave in their prompt and a third in their answer. The test records what each one did: an answer that is complete has to say so, and a timeout that was not planned fails the test. Each allocation that may take room from stored prompts fails once first, and there is room for two prompts. Afterwards no prompt is borrowed or counted as being read, the bytes add up, and the same prompts give the same texts and reuse as before.
 
 This found two defects of the limit on the number of prompts. Plain Qwen has that limit, and the test set it for the others too:
 

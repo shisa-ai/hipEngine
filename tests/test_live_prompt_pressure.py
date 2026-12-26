@@ -90,23 +90,31 @@ def test_clients_that_leave_while_memory_is_short(name, monkeypatch):
         return answers
 
     def visit(client, number):
+        """What a client meant to do, and what it did. Only one that means to leave in its prompt may run out of time."""
         pick = random.Random(number)
         ask = body(pick.choice(prompts), pick.random() < 0.5, 24) | {"stream": True}
-        leaves = pick.choice(("stays", "in its prompt", "in its answer"))
+        meant, enough = pick.choice(("stays", "in its prompt", "in its answer")), pick.randrange(1, 7)
+        texts, reasons = 0, []
         try:
             with client.stream("POST", "/v1/completions", json=ask,
-                               timeout=httpx.Timeout(300, read=pick.uniform(0.1, 1) if leaves == "in its prompt" else 300)) as answer:
+                               timeout=httpx.Timeout(300, read=pick.uniform(0.1, 1) if meant == "in its prompt" else 300)) as answer:
                 assert answer.status_code == 200, answer.read()
-                chunks = 0
                 for line in answer.iter_lines():
-                    if line.startswith("data: {"):
-                        assert "error" not in json.loads(line[6:]), line
-                        chunks += 1
-                    if leaves == "in its answer" and chunks > pick.randrange(6):
-                        return leaves
+                    if line == "data: [DONE]":
+                        assert reasons == ["length"] and texts, (number, meant, texts, reasons)
+                        return meant, "stays"
+                    if line.startswith("data: "):
+                        event = json.loads(line[6:])
+                        assert "error" not in event, line
+                        texts += any(choice.get("text") for choice in event["choices"])
+                        reasons += [choice["finish_reason"] for choice in event["choices"] if choice.get("finish_reason")]
+                    if meant == "in its answer" and texts >= enough:
+                        return meant, meant
         except httpx.ReadTimeout:
-            return leaves
-        return "stays"
+            if meant != "in its prompt":
+                raise
+            return meant, "in its answer" if texts else "in its prompt"
+        raise AssertionError(f"client {number}, which {meant}, got an answer without an end: {texts} texts, {reasons}")
 
     llm = LLM(model, max_sequence_length=8192)
     config = ServerConfig(model=model, served_model_name="m", max_context_tokens=8192)
@@ -126,7 +134,8 @@ def test_clients_that_leave_while_memory_is_short(name, monkeypatch):
             store._limit, store._sized, store.most = 2 * largest or limit, 0, 2  # Rows in a pool of pages have no bytes here.
         with ThreadPoolExecutor(6) as clients:
             ended = list(clients.map(lambda number: visit(client, number), range(48)))
-        assert {"stays", "in its prompt", "in its answer"} == set(ended), ended
+        assert {"stays", "in its prompt", "in its answer"} == {did for _, did in ended}, ended
+        assert all(did == "stays" for meant, did in ended if meant == "stays"), ended
         client.post("/v1/completions", json=body("One more.", False, 2)).raise_for_status()  # After those that left.
         assert gone() > gave_way and all(len(store.states()) <= 2 for store in used), [len(store.states()) for store in used]
         short.clear()

@@ -124,12 +124,17 @@ def test_all_routes_reuse_the_same(name, profile, monkeypatch):
             "drafting": (served(chat=True, drafts=True),), "drafting, streaming": (served(chat=True, stream=True, drafts=True),),
         }, ("ordinary", "streaming"), ("drafting", "drafting, streaming"), closed=True)
 
-        # A call that streams gives the same end, and each log-probability once, with the text its token completes.
-        ids = llm.generate_detailed([first], greedy)[0].generated_token_ids
+        # A call that streams gives the same end, and the record of each token once, with the text its token completes.
+        # Both go on from the same stored prompt, so not even the probabilities differ. The first call asks for them too:
+        # Qwen 4 answers a repeated prompt from what it stored, and reads it again if that has no probabilities.
+        records_too = replace(greedy, logprobs=True, top_logprobs=2)
+        ids = llm.generate_detailed([first], records_too)[0].generated_token_ids
         for how in ({}, {"stop_token_sequences": (ids[4:6],)}, {"stop_token_ids": (ids[5],)}, {"eos_token_id": ids[5], "ignore_eos": False}):
-            params = replace(greedy, logprobs=True, top_logprobs=2, **how)
+            params = replace(records_too, **how)
             (whole,), chunks = llm.generate_detailed([first], params), list(llm.stream_detailed(first, params))
             ends = [(end.reason, end.eos_token_id, tuple(end.stop_sequence)) for end in (whole.finish_details, chunks[-1].finish_details)]
             assert ends[0] == ends[1] and "".join(chunk.text for chunk in chunks) == whole.text, (how, ends)
-            records = [entry.token_id for chunk in chunks for entry in chunk.token_logprobs]
-            assert records == [entry.token_id for entry in whole.token_logprobs] and records, (how, records)
+            starts = {end.telemetry.diagnostics["prefix_cache"]["reused_tokens"] for end in (whole, chunks[-1])}
+            records = [entry for chunk in chunks for entry in chunk.token_logprobs]
+            assert len(starts) == 1 and records == list(whole.token_logprobs), (how, starts, records, whole.token_logprobs)
+            assert records and all(entry.logprob is not None and len(entry.top_logprobs) == 2 for entry in records), (how, records)
