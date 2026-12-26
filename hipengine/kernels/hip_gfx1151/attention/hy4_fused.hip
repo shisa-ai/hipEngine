@@ -438,7 +438,7 @@ __global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ qu
         h16 next[2] = {b[0], b[1]};
         if (step + u + 1 < kSteps)
 #pragma unroll
-          for (int n = 0; n < 2; ++n) next[n] = k[n][(step + u + 1) * 1];
+          for (int n = 0; n < 2; ++n) next[n] = k[n][step + u + 1];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
           const h16 a = *reinterpret_cast<const h16*>(&shared[slot][u][i * 16 + col]);
