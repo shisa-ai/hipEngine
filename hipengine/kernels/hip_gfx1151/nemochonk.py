@@ -406,11 +406,13 @@ class NemochonkGlue:
             (table, float(clamp_scale)),
         )
 
-    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base):
+    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base,
+                        copy=(0, 0, 0)):
+        """``copy`` is (stream, routed event, copied event) to copy alongside other work."""
         self._call(
             "hipengine_nemo_promote",
-            (_V,) * 7 + (_I,) * 5,
-            (ids, state, *source, dest, keys, slots, pairs, vectors, base),
+            (_V,) * 7 + (_I,) * 5 + (_V,) * 3,
+            (ids, state, *source, dest, keys, slots, pairs, vectors, base, *copy),
         )
 
     def split_chunks(self, chunk_expert, chunk_count, lookup, pooled, host, max_chunks):

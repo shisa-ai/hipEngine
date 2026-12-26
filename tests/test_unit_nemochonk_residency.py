@@ -189,6 +189,27 @@ def test_failed_promotion_disables_the_shared_pool():
     assert tier.banks(weights, 4, 11, 2, glue) == (42,) * 4
 
 
+def test_copies_started_ahead_are_joined_once():
+    calls = []
+    tier = ExpertResidency(SimpleNamespace(stream_wait_event=lambda *a: calls.append(('wait', *a))))
+    tier.slots = tier.limit = 20
+    tier.keys, tier.vectors, tier.state, tier.pool = 16, 64, 9, (5, 6, 7, 8)
+    tier.caches, tier._copy = {3: (0, (1, 2, 3, 4))}, (77, 78, 79)
+    glue = SimpleNamespace(stream=0, promote_experts=lambda *a: calls.append(('copy', a[-1])))
+    tier.join()
+    assert tier.banks(None, 3, 11, 2, glue, ahead=True) == tier.pool
+    tier.join()
+    tier.join()
+    assert calls == [('copy', (77, 78, 79)), ('wait', 0, 79)]
+    # A pass that failed between the two must not leave a copy running
+    # underneath the next one.
+    calls.clear()
+    tier.banks(None, 3, 11, 2, glue, ahead=True)
+    tier.banks(None, 3, 11, 2, glue)
+    tier.join()
+    assert calls == [('copy', (77, 78, 79)), ('wait', 0, 79), ('copy', (0, 0, 0))]
+
+
 def test_sorted_batches_cover_pooled_and_host_experts():
     tier, ws = ExpertResidency(Runtime()), dict(chunk_expert=10, chunk_count=11, chunk_pooled=12, chunk_host=13)
     weights = SimpleNamespace(ptr=lambda key: 42)

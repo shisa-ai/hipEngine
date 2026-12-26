@@ -5507,30 +5507,37 @@ __global__ void nemo_split_chunks_kernel(const int* chunk_expert, const int* chu
   }
 }
 
+// Four groups keep a PCIe 4.0 x8 link full. More only park waves on host reads
+// and take their slots from work running beside the copy.
+constexpr int kNemoCopyGroups = 4;
+
 __global__ void nemo_promote_experts(const int* ids, const int* misses,
     const uint4* w1, const uint4* s1, const uint4* w2, const uint4* s2,
-    uint4* dest, int slots, int vectors) {
-  const int src = misses[blockIdx.y];
-  if (src < 0) return;
-  const int dst = ids[blockIdx.y];
+    uint4* dest, int slots, int vectors, int pairs) {
   const int scales = vectors / 16;
   const int64_t plane = static_cast<int64_t>(vectors + scales) * slots;
   const int64_t weights = static_cast<int64_t>(vectors) * slots;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
-    const int64_t from = static_cast<int64_t>(src) * vectors + i;
-    const int64_t to = static_cast<int64_t>(dst) * vectors + i;
-    dest[to] = w1[from];
-    dest[plane + to] = w2[from];
-    if (i < scales) {
-      dest[weights + dst * scales + i] = s1[src * scales + i];
-      dest[plane + weights + dst * scales + i] = s2[src * scales + i];
+  for (int pair = 0; pair < pairs; ++pair) {
+    const int src = misses[pair];
+    if (src < 0) continue;
+    const int dst = ids[pair];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
+      const int64_t from = static_cast<int64_t>(src) * vectors + i;
+      const int64_t to = static_cast<int64_t>(dst) * vectors + i;
+      dest[to] = w1[from];
+      dest[plane + to] = w2[from];
+      if (i < scales) {
+        dest[weights + dst * scales + i] = s1[src * scales + i];
+        dest[plane + weights + dst * scales + i] = s2[src * scales + i];
+      }
     }
   }
 }
 
 extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
     const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
-    int keys, int slots, int pairs, int vectors, int base, hipStream_t stream) {
+    int keys, int slots, int pairs, int vectors, int base,
+    hipStream_t copy_stream, hipEvent_t routed, hipEvent_t copied, hipStream_t stream) {
   const int words = (slots + 31) / 32;
   if (!ids || !state || !w1 || !s1 || !w2 || !s2 || !dest || pairs < 1 ||
       pairs > slots || pairs > NEMO_POOL_PAIRS || base < 0 || base >= keys ||
@@ -5539,9 +5546,17 @@ extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
       ids, state, keys, slots, pairs, base);
   hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
-  nemo_promote_experts<<<dim3(128, pairs), 256, 0, stream>>>(
-      ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors);
-  return hipGetLastError();
+  // With a copy stream the caller goes on computing and waits for `copied`
+  // before it reads the pool.
+  if (copy_stream) {
+    if ((status = hipEventRecord(routed, stream)) != hipSuccess) return status;
+    if ((status = hipStreamWaitEvent(copy_stream, routed, 0)) != hipSuccess) return status;
+  }
+  nemo_promote_experts<<<kNemoCopyGroups, 256, 0, copy_stream ? copy_stream : stream>>>(
+      ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors, pairs);
+  status = hipGetLastError();
+  if (status != hipSuccess || !copy_stream) return status;
+  return hipEventRecord(copied, copy_stream);
 }
 
 extern "C" int hipengine_nemo_split_chunks(const int* chunk_expert, const int* chunk_count,

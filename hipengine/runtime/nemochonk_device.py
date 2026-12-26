@@ -3317,6 +3317,48 @@ class NemochonkDeviceRunner:
                 )
         return indices_ptr
 
+    def _route_experts(self, block: int, tokens: int, in_order: bool) -> tuple[int, ...] | None:
+        """Pick a block's experts and start loading the missing ones.
+
+        Routing reads the streams as they were before the block's mixer, so
+        this runs first and copies from host memory overlap the mixer. Returns
+        the pool when the batch reads it in routing order; larger batches sort
+        by original expert ID and find pooled weights themselves.
+        """
+        spec, weights = self.spec, self.weights
+        self._gemm_bf16(
+            self.ws["shortcut_normed"], weights.ptr(f"b{block}.routed_down"),
+            self.ws["routed_in"], tokens, spec.hidden_size, spec.expert_latent_dim,
+        )
+        self._gemm_f32(
+            self.ws["shortcut_normed"], weights.ptr(f"b{block}.gate_w"),
+            self.ws["router_logits"], tokens, spec.hidden_size, spec.num_experts,
+        )
+        top_k = spec.num_experts_per_tok
+        bias_ptr = (
+            weights.ptr(f"b{block}.router_bias")
+            if spec.use_load_balancing_bias
+            else 0
+        )
+        self.glue.router_topk(
+            self.ws["router_logits"],
+            bias_ptr,
+            self.ws["router_ids"],
+            self.ws["router_weights"],
+            tokens,
+            spec.num_experts,
+            top_k,
+            1 if spec.scoring_func == "softmax" else 0,
+            1 if spec.use_load_balancing_bias else 0,
+            1 if spec.router_bias_space == "logit" else 0,
+            spec.routed_scale,
+        )
+        if not in_order or block not in weights.residency.caches:
+            return None
+        return weights.residency.banks(
+            weights, block, self.ws["router_ids"], tokens * top_k, self.glue, ahead=True
+        )
+
     def _run_mqa_attention(
         self,
         block: int,
@@ -3767,6 +3809,9 @@ class NemochonkDeviceRunner:
         for block_pos, block in enumerate(blocks):
             self._bound_queued_work(block_pos, tokens)
             b = block.index
+            if block.is_moe:
+                in_order = tokens <= self.GROUPED_MAX_TOKENS
+                pool = self._route_experts(b, tokens, in_order)
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
                 in_rows = spec.gdp_conv_dim + spec.gdp_output_dim
@@ -3957,42 +4002,32 @@ class NemochonkDeviceRunner:
                 )
             else:
                 latent = spec.expert_latent_dim
-                self._gemm_bf16(
-                    self.ws["shortcut_normed"], w.ptr(f"b{b}.routed_down"),
-                    self.ws["routed_in"], tokens, hidden, latent,
-                )
-                self._gemm_f32(
-                    self.ws["shortcut_normed"], w.ptr(f"b{b}.gate_w"),
-                    self.ws["router_logits"], tokens, hidden, spec.num_experts,
-                )
                 top_k = spec.num_experts_per_tok
+                # Runs before the join below, beside any expert copies.
+                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
+                if not self._lowp_dense_pair(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
+                    tokens, hidden, shared_inter,
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                        self.ws["ffn_hidden"], tokens, hidden, shared_inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        tokens * shared_inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
+                        self.ws["ffn_update"], tokens, shared_inter, hidden,
+                    )
                 expert_hidden = spec.expert_hidden_dim
-                bias_ptr = (
-                    w.ptr(f"b{b}.router_bias")
-                    if spec.use_load_balancing_bias
-                    else 0
-                )
-                self.glue.router_topk(
-                    self.ws["router_logits"],
-                    bias_ptr,
-                    self.ws["router_ids"],
-                    self.ws["router_weights"],
-                    tokens,
-                    spec.num_experts,
-                    top_k,
-                    1 if spec.scoring_func == "softmax" else 0,
-                    1 if spec.use_load_balancing_bias else 0,
-                    1 if spec.router_bias_space == "logit" else 0,
-                    spec.routed_scale,
-                )
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, tokens, self.glue)
-                # Sorting needs the original expert IDs, so it finds pooled weights itself.
-                in_order = tokens <= self.GROUPED_MAX_TOKENS
                 if in_order and not packed:
-                    bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
-                        w, b, self.ws["router_ids"], tokens * top_k, self.glue
-                    )
+                    bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                    w.residency.join()
                 if packed:
                     pass
                 elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
@@ -4055,24 +4090,6 @@ class NemochonkDeviceRunner:
                     self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
                     self.ws["routed_update"], tokens, latent, hidden,
                 )
-                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
-                if not self._lowp_dense_pair(
-                    self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
-                    tokens, hidden, shared_inter,
-                ):
-                    self._gemm_bf16(
-                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                        self.ws["ffn_hidden"], tokens, hidden, shared_inter,
-                    )
-                    self.glue.clamped_relu2(
-                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                        tokens * shared_inter, spec.activation_clamp_scale,
-                    )
-                    self._gemm_bf16(
-                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
-                        self.ws["ffn_update"], tokens, shared_inter, hidden,
-                    )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
@@ -4478,6 +4495,14 @@ class NemochonkDeviceRunner:
         for block_pos, block in enumerate(blocks):
             self._bound_queued_work(block_pos, total_tokens)
             b = block.index
+            if block.is_moe:
+                # Larger verification batches reuse expert weights better through
+                # the sorted path; its per-pair accumulation is bitwise equal.
+                use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS and not (
+                    self._exact_arithmetic and total_tokens >= 8
+                )
+                in_order = use_grouped_moe or 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS
+                pool = self._route_experts(b, total_tokens, in_order)
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
                 in_rows = spec.gdp_conv_dim + spec.gdp_output_dim
@@ -4674,48 +4699,32 @@ class NemochonkDeviceRunner:
                 )
             else:
                 latent = spec.expert_latent_dim
-                self._gemm_bf16(
-                    self.ws["shortcut_normed"], w.ptr(f"b{b}.routed_down"),
-                    self.ws["routed_in"], total_tokens, hidden, latent,
-                )
-                self._gemm_f32(
-                    self.ws["shortcut_normed"], w.ptr(f"b{b}.gate_w"),
-                    self.ws["router_logits"], total_tokens, hidden, spec.num_experts,
-                )
                 top_k = spec.num_experts_per_tok
+                # Runs before the join below, beside any expert copies.
+                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
+                if not self._lowp_dense_pair(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
+                    total_tokens, hidden, shared_inter,
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                        self.ws["ffn_hidden"], total_tokens, hidden, shared_inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        total_tokens * shared_inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
+                        self.ws["ffn_update"], total_tokens, shared_inter, hidden,
+                    )
                 expert_hidden = spec.expert_hidden_dim
-                bias_ptr = (
-                    w.ptr(f"b{b}.router_bias")
-                    if spec.use_load_balancing_bias
-                    else 0
-                )
-                self.glue.router_topk(
-                    self.ws["router_logits"],
-                    bias_ptr,
-                    self.ws["router_ids"],
-                    self.ws["router_weights"],
-                    total_tokens,
-                    spec.num_experts,
-                    top_k,
-                    1 if spec.scoring_func == "softmax" else 0,
-                    1 if spec.use_load_balancing_bias else 0,
-                    1 if spec.router_bias_space == "logit" else 0,
-                    spec.routed_scale,
-                )
-                use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS
-                if self._exact_arithmetic and total_tokens >= 8:
-                    # Verification batches reuse expert weights better through
-                    # the sorted path; its per-pair accumulation is bitwise
-                    # equal to grouped MoE.
-                    use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
-                # Sorting needs the original expert IDs, so it finds pooled weights itself.
-                in_order = use_grouped_moe or 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS
                 if in_order and not packed:
-                    bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
-                        w, b, self.ws["router_ids"], total_tokens * top_k, self.glue
-                    )
+                    bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                    w.residency.join()
                 if packed:
                     pass
                 elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
@@ -4778,24 +4787,6 @@ class NemochonkDeviceRunner:
                     self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
                     self.ws["routed_update"], total_tokens, latent, hidden,
                 )
-                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
-                if not self._lowp_dense_pair(
-                    self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
-                    total_tokens, hidden, shared_inter,
-                ):
-                    self._gemm_bf16(
-                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                        self.ws["ffn_hidden"], total_tokens, hidden, shared_inter,
-                    )
-                    self.glue.clamped_relu2(
-                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                        total_tokens * shared_inter, spec.activation_clamp_scale,
-                    )
-                    self._gemm_bf16(
-                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
-                        self.ws["ffn_update"], total_tokens, shared_inter, hidden,
-                    )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
