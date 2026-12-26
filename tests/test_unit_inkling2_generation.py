@@ -129,3 +129,12 @@ def test_prepare_request_scratch_opens_one_session_per_slot_and_releases_them():
         with pytest.raises(ValueError, match="sequence capacity"):
             generator.prepare_request_scratch(max_prompt_tokens=prompt, max_new_tokens=new, max_batch_size=batch)
     assert opened == [4095, 4095, 108]
+
+
+def test_the_chat_template_can_be_a_file_beside_the_weights(tmp_path):
+    generator = object.__new__(Inkling2ReferenceGenerator)
+    generator.model_path, generator._gguf_chat_template = tmp_path, ""
+    assert generator._chat_template() == ""
+    (tmp_path / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    generator._cached_chat_template = None
+    assert generator._chat_template() == "{{ messages }}"

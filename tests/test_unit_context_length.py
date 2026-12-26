@@ -53,3 +53,18 @@ def test_weight_files_of_directories_shards_and_single_files(tmp_path):
     (shards / "other.gguf").write_bytes(bytes(50))
     assert module.weight_file_bytes(shards / "m-00001-of-00002.gguf") == 11
     assert module.weight_file_bytes(shards / "other.gguf") == 50
+
+
+def test_muse_glimmer_chooses_a_context_by_itself(monkeypatch):
+    """What nobody names has to be found, also after another model's constant moved."""
+
+    from hipengine.generation import muse_glimmer_gguf as muse
+
+    generator = object.__new__(muse.MuseGlimmerGGUFGenerator)
+    generator.config = SimpleNamespace(n_layers=2, kv_dim=1000)
+    generator.model_path = "model.gguf"
+    generator.weight_index = SimpleNamespace(metadata={"muse-glimmer.context_length": 1 << 20})
+    monkeypatch.setattr(muse, "weight_file_bytes", lambda path: 20 * GIB)
+    for free, expected in ((44 * GIB, 10 * GIB // 8000), (0, muse._DEFAULT_CONTEXT)):
+        _memory(monkeypatch, free)
+        assert generator._default_context() == min(1 << 20, expected)
