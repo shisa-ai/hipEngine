@@ -718,6 +718,36 @@ def test_hc_gate_adds_two_residuals_and_packs_its_result(tokens):
     _release(runtime, *pointers)
 
 
+@pytest.mark.parametrize("halves", [1, 2, 3])
+def test_hc_gate_with_fp16_streams_matches_float64(halves):
+    from hipengine.kernels.cpu_reference.hy4 import rms, sigmoid
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
+
+    runtime, rng, tokens, hidden, hc = get_hip_runtime(), _rng(), 40, 3072, 4
+    draw = lambda *shape: rng.standard_normal(shape, dtype=np.float32)
+    streams, out, post, norm = draw(tokens, hc, hidden) * 9, draw(tokens, hidden), draw(tokens, hc), draw(hidden)
+    fn, scale, base, stream_norm = draw(2 * hc, hc * hidden) * .05, draw(2), draw(2 * hc), draw(hidden)
+    held = streams.copy()
+    if halves & 1:  # In the first half of each token's place; the rest must not matter.
+        held[:] = np.nan
+        held.reshape(tokens, -1).view(np.float16)[:, :hc * hidden] = streams.reshape(tokens, -1)
+    x, *inputs = (_upload(a, runtime)[0] for a in (held, out, post, norm, fn, scale, base, stream_norm))
+    y, after = (_upload(np.empty_like(a), runtime)[0] for a in (out, post))
+    hy4_hc_gate(x, *inputs, y, after, tokens, hidden, hc, 0, 1e-5, 1e-6, 2., halves=halves, runtime=runtime)
+    updated = streams + rms(out.astype(np.float64), 1e-5, norm)[:, None] * post[..., None]
+    mixes = np.einsum("ij,tj->ti", fn, rms(updated.reshape(tokens, -1), 1e-5)).reshape(tokens, 2, hc)
+    gates = sigmoid(mixes * scale[:, None] + base.reshape(2, hc)) * [[1.], [2.]] + 1e-6
+    want = rms(np.sum(updated * gates[:, 0, :, None], 1), 1e-5, stream_norm)
+    got = _download(x, streams.shape, np.float32, runtime)
+    if halves & 2:
+        got = got.reshape(tokens, -1).view(np.float16)[:, :hc * hidden].reshape(streams.shape).astype(np.float64)
+    for value, expected in ((got, updated), (_download(y, out.shape, np.float32, runtime), want),
+                            (_download(after, post.shape, np.float32, runtime), gates[:, 1])):
+        assert np.linalg.norm(value - expected) < 5e-4 * np.linalg.norm(expected)
+    _release(runtime, x, *inputs, y, after)
+
+
 def test_fused_hc_gate_first_block_has_no_residual():
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
     from hipengine.core.hip import get_hip_runtime

@@ -340,6 +340,7 @@ class Hy4DeviceSession:
                                exp_rr=rmax * 4, exp_rs=rmax * 4, exp_rm=rmax * 4)
         self._dense_plan_ready = False
         self._head_plans = {}
+        self._half_streams = False  # Whether the streams in ``x`` are FP16.
         self._packed_y = None  # Blocks, scales and row pitch of the last gate's result, if it is packed.
         self._route_plan = None  # Rows of the plan in the expert buffers, if each route has a tile of its own.
         self._head_plan_uploaded = None
@@ -742,7 +743,7 @@ class Hy4DeviceSession:
     def _forward(self, tokens, *, logits, check=None):
         c, buf = self.cfg, self._buf
         count, pos0 = len(tokens), self.position
-        self._history_packed = None
+        self._history_packed, self._half_streams = None, False
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
         _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
                                        runtime=self.runtime)
@@ -836,8 +837,12 @@ class Hy4DeviceSession:
         c, buf = self.cfg, self._buf
         out, norm, more = pending or (0, 0, 0)
         self._packed_y, y, packs = None, buf["y"], {}
+        halves, self._half_streams = int(self._half_streams), False
         if hc_gate_packs(out, c.hidden, c.hc):
-            packs["more"] = more
+            # Rows that go through FP16 products keep FP16 streams too, up to the next kernel that reads FP32.
+            self._half_streams = (count >= self._least_rows and getattr(self.w, '_dense_fp16', None) is not None
+                                  and (site == "attn" or not (i + 1 == c.layers or i + 1 in c.engram.layers)))
+            packs.update(more=more, halves=halves + 2 * self._half_streams)
             if self._feed_panels(i, count) if site == "ffn" else all(
                     self._attention_panels(i, rows, pos0 + first) for first, rows in self._attention_parts(count)):
                 pitch = row_pitch(count)
