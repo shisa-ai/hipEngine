@@ -27,7 +27,7 @@ These are development checkpoints from the commit messages (`git show -s <id>`),
 not independent ablations. Read down a column only with the chunk size and
 input conditions in mind. A dash means no figure quoted here.
 
-| Commit | Change and conditions | 4,096 tokens/s¹ | 16,384 tokens/s¹ |
+| Commit | Change and conditions | 4,096-token prompt | 16,384-token prompt |
 | --- | --- | ---: | ---: |
 | `46f6b3669` | 2,048-row chunks, one-pass window attention, Q8_0 conversion in local memory; before attention operand prefetch | 585.5 (408 in this comparison) | — |
 | `5720af7f8` | Packed attention handoffs, same 2,048-row chunks | 599.7 → 715.5 | — |
@@ -38,7 +38,7 @@ input conditions in mind. A dash means no figure quoted here.
 | `63f93a3b1` | Read Engram ahead and overlap expert planning; unseen / repeated text | 877 / 924 | 880 / 889 |
 | `2a8f93cb9` | Packed routed experts; unseen / repeated text | 913 / 967 | 910 / 924 |
 
-¹ Columns give throughput in tokens/s at the indicated prompt length. Repeated
+Columns give throughput in tokens/s at the indicated prompt length. Repeated
 text can warm backing storage even when the engine processes the entire prompt.
 Do not substitute the best repeated run for the final length benchmark.
 
@@ -174,6 +174,106 @@ profile, context, prompt IDs, batch and cache policy across boards where feasibl
 If a model does not fit or a format lacks an implementation, record that constraint;
 a shape replay is not an end-to-end port. Share correctness fixtures and layout
 contracts; tune dispatch by supported geometry and resources, never model identity.
+
+## Second pass: what other models change about the plan
+
+**Check dispatch and real shapes before writing a kernel.** Add a resumed
+Qwen3.8 request to the first traces. Capture the rows each call actually sees,
+how much history it attends to, and the distribution of work within those rows.
+The following examples are gfx1151 results unless marked W7900.
+
+### A faster existing route can beat a new kernel
+
+On Qwen3.8-27B Q4_K_M, [removing a projection override](../../benchmarks/experiments/2026-12-22-source-f16-prefill-removal-tH2uwYlh0h69.md)
+let the registered T16 kernel handle the state-space output. Served prefill
+with log probabilities at 2,020 tokens fell from 20,259 to 7,516 ms. Plain
+requests already used 256-row chunks and never hit the slow route. This was
+one run per case, useful for finding a dispatch problem, not a speed guarantee.
+Compare plain, sampled, log-probability and constrained requests with the same
+prompt. Trace each selected implementation before changing the shared kernel.
+
+The [resumed prefill experiment](../../benchmarks/experiments/2026-12-23-prefill-short-chunk-attention-Oie49o0unDoO.md)
+on the same model changed attention eligibility from new rows to attended
+length. With 5,500 held tokens and 128 new ones, native versus AOTriton was
+5,052 versus 408 ms including the output head (best of two or three). The
+packed path already handled this case. Compare equal new lengths at different
+prefixes and equal total lengths at different splits. For windowed or sparse
+attention, count visible keys too. Do not transplant the 512-token cutoff to
+Qwen4: mask storage and query parallelism have their own constraints.
+
+### A batch can be too small, too large or badly split
+
+- [Gemma 4](../../worklog/entries/20261219T225240.494998Z-lhl-gemma4-gfx1151-prefill-165eea.md):
+  raising the eligible text block to 2,048 changed 2,048+1 from 1,067.44 to
+  1,009.78 ms, but 1,191+1 from 888.92 to 587.08 ms by avoiding a short
+  second call. Estimated non-weight memory at 4,096 context rose from 1.533
+  to 2.775 GiB. Check the memory estimate before loading and actual use after.
+- [Qwen3.8](../../benchmarks/experiments/2026-12-22-whole-prompt-row-cap-i5b5RVbvw7h3.md):
+  after the dispatch fix, **capping** the dense call at 1,024 rows took the
+  2,020-token case from 7,516 to 6,419 ms. An earlier cut hurt Qwen3.6 MoE.
+  These were one or two runs per case, not W7900 evidence. Compare uncut,
+  capped and balanced final calls before changing a shared batch policy.
+- NemoChonk Flash (`6141da776`): wider prompt calls and pooled KV pages took
+  a 4,096-token prompt with eight slots from 419 to 596–609 tokens/s in the
+  resident loop. Calls narrowed once generation began. Test an empty server
+  separately from one with active decoders; measure their inter-token latency.
+- NemoChonk Nano (`5567d92f2`): saving the second prompt state only near a
+  boundary cut a 552-request server run with room for five states from 72 to
+  55 s without slowing follow-ups. Measure checkpoint calls, bytes, evictions
+  and useful hits for one-shot and branching chats. Do not copy the 32-token
+  policy without checking where continuations diverge.
+
+### Optimize the distribution, not the mean
+
+The 80-row mean for Flash is a particularly bad synthetic fixture. In the
+[split-kernel test](../../benchmarks/experiments/2026-12-24-ternary-expert-split-kernels-2hHxhpbW0lr4.md),
+uniform 80-row up projections improved from 21.6 to 32.2 TFLOP/s. But 69% of
+real routes landed in 97–128-row tiles. Across 36 layers of a 4,096-token
+prompt, up plus down **regressed** from 1,853 to 1,919 ms. Keep the [adaptive
+128-row baseline](../../benchmarks/experiments/2026-12-24-ternary-expert-tile128-IPpyCGlrj0ne.md);
+[256-row tiles](../../benchmarks/experiments/2026-12-24-ternary-expert-tile256-K0rNeA99YWkw.md)
+also lost. Replay actual layer routes and weight formats, including padding.
+Count useful rows and issued rows separately. Even [24% repeated expert uses](../../benchmarks/experiments/2026-12-24-ternary-shared-experts-gBz39c4t6aGc.md)
+at eight concurrent requests did not make shared decode jobs faster. Do not
+extend a prefill grouping win to decode by default.
+
+### Sometimes expanding weights wins
+
+Packed handoffs save activation traffic, but [Flash dense U27_1](../../benchmarks/experiments/2026-12-24-ternary-bf16-expand-PEsaIrPXrkI9.md)
+benefited from expanding weights once per launch. On random weights at
+30,720 × 5,632, INT8 versus BF16 took 5.2 versus 5.8 ms at 512 rows, but
+41.4 versus 30.8 ms at 4,096. Include expansion and scratch in the comparison.
+Also inspect generated code: [constant store indices](../../benchmarks/experiments/2026-12-24-ternary-panel-scratch-9Q8W88e8EXgh.md)
+kept accumulators in registers, reducing scratch from 272 bytes to zero and
+raising synthetic throughput from 17.0 to 35.6 TFLOP/s. Check spills on each
+GPU and compiler build before attributing a slowdown to memory bandwidth.
+
+### Find the dimension that still has parallel work
+
+[Nano prefill](../model-cards/MODEL-NEMOCHONK.md#L124) used matrix units for
+dense and sparse multi-query attention. At 4,096 tokens the profiled attention
+stage fell from 720.54 to 134.99 ms, but whole-request wall time only from
+5,210.56 to 4,612.78 ms. Re-rank the remaining stages after a win. Reuse the
+parity cases: shuffled pages, nonzero prefixes, padded selections and fully
+masked rows.
+
+Flash decode had only one query. Splitting index keys into groups of 1,024,
+resolving each cache row once and vectorizing loads raised decode after 4,096
+tokens from 12.40 to 15.42 tokens/s (`ac02dbee5`). Test key partitioning only
+when queries leave compute units idle. Include partial-result reduction and
+short-context overhead. Qwen4 on gfx1100 already partitions narrow attention.
+
+### Account for drafts separately on gfx1100
+
+The [W7900 Qwen4 comparison](../../worklog/entries/20261217T125006.234054Z-lhl-qwen4-w7900-5fd09d.md)
+reported a ten-prompt median of 125.75 tokens/s with automatic-depth multi-token
+prediction and a Q8_0 sidecar versus 73.24 autoregressively. That is a decode
+comparison, not faster prefill. Fix the provider and depth when isolating a
+kernel, then retest automatic mode. Record accepted tokens per step, draft and
+verification time, first-token latency and output rate. Match weights and KV
+format before attributing cross-engine differences to hardware. The later
+[wide prefill gate](../../worklog/entries/20261217T192415.715028Z-lhl-qwen4-prefill-d72f8d.md)
+ran on the 8060S; shared plan selection did not validate W7900 numerics.
 
 ## How to decide a transfer
 
