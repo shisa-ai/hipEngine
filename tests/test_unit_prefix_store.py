@@ -87,6 +87,91 @@ def test_restored_rows_equal_a_cold_prefill(source_ring, ring):
         session(runtime, ROWS, 8).resume(range(ROWS))
 
 
+class Trouble(HostMemory):
+    """Device calls that fail from the ``at``-th call of ``name`` on, ``times`` times. A fault frees the memory first."""
+
+    def __init__(self, name=None, at=0, times=1, error=OSError("busy")):
+        super().__init__()
+        self.name, self.at, self.times, self.error, self.freed = name, at, times, error, []
+
+    def _due(self, name):
+        if name != self.name:
+            return False
+        self.at -= 1
+        if self.at >= 0 or not self.times:
+            return False
+        self.times -= 1
+        return True
+
+    def malloc(self, size):
+        if self._due("malloc"):
+            raise self.error
+        return super().malloc(size)
+
+    def memcpy(self, dst, src, size, kind):
+        if self._due("memcpy"):
+            raise self.error
+        super().memcpy(dst, src, size, kind)
+
+    def free(self, ptr):
+        due = self._due("free")
+        self.freed.append(ptr)
+        if not due or isinstance(self.error, HipError):
+            super().free(ptr)
+        if due:
+            raise self.error
+
+
+@pytest.mark.parametrize("trouble, raises, counted, stored", [
+    ({}, None, 0, 6),
+    ({"name": "cancel", "error": KeyboardInterrupt()}, KeyboardInterrupt, 0, 0),
+    ({"name": "malloc", "at": 2, "error": HipError(2, "out of memory")}, None, 0, 6),
+    ({"name": "malloc", "at": 2}, OSError, 0, 0),
+    ({"name": "memcpy", "at": 1}, OSError, 0, 0),
+    ({"name": "cancel", "then": "free", "error": OSError("busy")}, OSError, 1, 0),
+    ({"name": "cancel", "then": "free", "error": HipError(719, "free")}, HipError, 1, 0),
+])
+def test_windows_inside_a_chunk_always_have_an_owner(trouble, raises, counted, stored):
+    """One call reads six steps. The windows at the first four and at the last two ends are wanted."""
+    then = trouble.pop("then", None)
+    runtime, reuse, ids = Trouble(**trouble), PromptReuse(64), range(6 * ROWS + 1)
+    window = ROWS * RANK * 4
+    model = session(runtime, 64, 2 * ROWS - 1)
+    model.cfg.window = ROWS
+    caught = None
+    try:
+        with reuse.prompt(model, ids) as run, run.reading(0, len(ids)):
+            for row in range(len(ids)):
+                for layer, keys in enumerate(model.arrays):
+                    keys[row % len(keys)] = 1000 * layer + row
+                if row % ROWS == ROWS - 1:
+                    model.captures(model._keys[1], row + 1)
+                    if trouble.get("name") == "cancel" and row > 3 * ROWS:
+                        runtime.name, runtime.at = then, 1
+                        raise KeyboardInterrupt
+            model.pools[:len(ids) // POOL] = np.arange(len(ids) // POOL)[:, None]
+    except BaseException as error:
+        caught = error
+    assert caught is None if raises is None else isinstance(caught, raises)
+    assert model.captures is None and len(reuse) == stored
+    faulted = isinstance(caught, HipError)
+    held = sum(map(len, runtime.live.values()))
+    assert reuse.nbytes == held + (window if faulted else 0)
+    if not stored:
+        assert reuse.nbytes == counted * window
+    for steps in range(1, stored + 1):
+        warm = session(runtime, 64, 2 * ROWS - 1)
+        warm.cfg.window = ROWS
+        with reuse.prompt(warm, range(steps * ROWS + 1)) as run:
+            if run.start:
+                at = np.arange(run.start - ROWS, run.start)
+                np.testing.assert_array_equal(warm.arrays[1][at % (2 * ROWS - 1)], (1000 + at)[:, None].repeat(RANK, 1))
+    reuse.clear()  # Tries again what failed, but never what may be free already.
+    assert not runtime.live and reuse.nbytes == (window if faulted else 0)
+    if faulted:
+        assert len(runtime.freed) == len(set(runtime.freed))
+
+
 def test_window_snapshots_fit_and_restore_only_at_saved_points():
     runtime = HostMemory()
     history = (ROWS * RANK + ROWS // POOL * KEY) * 4

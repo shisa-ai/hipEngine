@@ -207,7 +207,7 @@ class PromptRun:
         finally:
             if window is not None:
                 state.session.captures = None
-                window.forget()
+                self._reuse._discard(window.unused(), window.nbytes)
 
     def _store_stop(self, end: int, answer: Answer | None = None) -> None:
         entry = self._reuse._save_stop(self, end, self._tail)
@@ -588,6 +588,18 @@ class PromptReuse:
                 return old if self._store.peek(old.key) is old else None
             entry = self._add(state, names, start, end, cursor, parent, window=keep)
             return entry if entry is not None and self.fit(entry) else None
+
+    def _discard(self, states: Sequence[StoredState], nbytes: int) -> None:
+        """Release states of this size that were not stored. The store keeps account of those that fail."""
+
+        failed = []
+        with self._lock:
+            for state in states:
+                try:
+                    self._store.discard(state, nbytes)
+                except Exception as error:
+                    failed.append(error)
+        raise_all(failed)
 
     def _add(self, state: SessionState, names: dict[int, bytes], start: int, end: int, cursor: int,
              parent: StoredPrefix | None, *, window: bool = False) -> StoredPrefix | None:

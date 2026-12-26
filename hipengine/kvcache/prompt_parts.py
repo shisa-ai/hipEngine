@@ -302,7 +302,8 @@ class WindowRows(CopiedRows):
 
     def __init__(self, runtime: Any, layout: Sequence[KVRows], step: int):
         super().__init__(runtime, layout, step, "window")
-        self._early: dict[int, Block] = {}  # Steps inside the chunk that is being read, by their end.
+        # Steps inside the chunk that is being read, by their end. Each has a state that owns its block until it is saved.
+        self._early: dict[int, tuple[StoredState, Block]] = {}
 
     def size(self, start: int, end: int) -> int:
         return self.nbytes
@@ -310,33 +311,35 @@ class WindowRows(CopiedRows):
     def expect(self, ends: Sequence[int]) -> None:
         """Get ready to copy the windows at ``ends``, which the ring will have dropped after the chunk."""
 
-        self.forget()
         for end in ends:
-            block = StoredState().block(self.runtime, self.nbytes)
+            owner = StoredState()
+            block = owner.block(self.runtime, self.nbytes)
             if block is None:
                 return
-            self._early[end] = block
+            self._early[end] = owner, block
 
-    def forget(self) -> None:
-        while self._early:
-            self._early.popitem()[1].free()
+    def unused(self) -> list[StoredState]:
+        """Hand over the windows that nobody saved, once the chunk is read or given up."""
+
+        early, self._early = self._early, {}
+        return [owner for owner, _block in early.values()]
 
     def written(self, ptr: int, end: int) -> None:
         """The session has written the array at ``ptr`` up to ``end``."""
 
-        block = self._early.get(end)
-        if block is not None:
-            for held, saved, size in self._copies(block.ptr, end - self.step, end, end, ptr):
+        if end in self._early:
+            for held, saved, size in self._copies(self._early[end][1].ptr, end - self.step, end, end, ptr):
                 self.runtime.memcpy(saved, held, size, HipMemcpyKind.DEVICE_TO_DEVICE)
 
     def reaches(self, start: int, end: int, cursor: int) -> bool:
         return end in self._early or super().reaches(end - self.step, end, cursor)
 
     def save(self, state: StoredState, start: int, end: int, cursor: int) -> tuple[Block, int, int] | None:
-        block = self._early.pop(end, None)
-        if block is None:
+        if end not in self._early:
             return super().save(state, end - self.step, end, cursor)
-        return state.own(block, Block.free), end - self.step, end
+        block = state.own(self._early[end][1], Block.free)
+        del self._early[end]
+        return block, end - self.step, end
 
     def restore(self, kept: Sequence[tuple[Block, int, int]], done: int, end: int) -> None:
         # Masked slots still enter value products. Never multiply a zero weight by stale NaNs.
