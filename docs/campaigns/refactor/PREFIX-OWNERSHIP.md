@@ -21,7 +21,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P4. Storage strategies** | [Complete](#what-closes-p4). [Shared pages and copied blocks](#nemochonk-and-the-parts-of-a-state), [shared segments and storage on the host](#qwen-4-on-copied-rows), [compact snapshots](#dms-on-the-host) and [sliding windows](#hy4s-sliding-windows) behind one contract, with [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | [Complete](#a-drafter-may-be-behind). A drafter may know less of a prompt than its target, and says what it needs to go on. Every drafter that shares its target's session does this: those of Qwen GGUF, DMS, Muse Glimmer, NemoChonk and Qwen 4 | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | [Complete](#a-model-without-a-line-about-prefixes). A model states where its K/V cache is and how to read tokens. A shared loop does the rest | An ordinary new model reuses prompts with no prefix code |
-| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
+| **P7. Qualification** | [Complete](#what-p7-checked) for four models with real weights. Direct, resident, streaming and server routes, under concurrency and memory pressure | Correct output, real reuse, safe eviction and true accounting |
 
 P3 to P5 overlap, and work done in one of them is not repeated in another. What counts is the last column.
 
@@ -390,10 +390,19 @@ Measured with 47 requests on Qwen3.8-27B with the W8192 sidecar through the serv
 
 | | Old | New |
 | --- | --- | --- |
-| Same texts | | 46 of 47. The other prompt went on from another stop |
+| Same texts | | 46 of 47. The other prompt went on from another stop, see below |
 | A prompt of 4,650 tokens that parts late from a stored one | Resumes at 3,328, 7.7 s | Resumes at 4,096, 4.4 s |
 | One of 1,488 tokens | Resumes at 1,024, 3.9 s | Resumes at 768, 4.3 s |
 | Follow-ups and repeats | | The same reuse and, within the drift of the host, the same times |
+
+The 47th text is a tie, not a wrong state. Where the texts part, `,` and `:` are nearly as likely in the cold run, and where the prompt goes on from decides which one leads:
+
+| Goes on from | Log-probability of `,` | Of `:` |
+| --- | --- | --- |
+| Cold | -0.6843 | -0.7029 |
+| 512 | -0.7076 | -0.6798 |
+| 768 | -0.6993 | -0.6879 |
+| 1,024 | -0.6735 | -0.7141 |
 
 The drafter's checkpoints share the 4 GiB with the prompts they belong to, and leave with them. A first version gave the drafter what the prompts left over, which is nothing once the budget is full. A repeated prompt of 6,177 tokens then took 1.9 s and not 0.9.
 
@@ -662,6 +671,36 @@ The limit is +0.005, and +0.02 for one category. The old rule would have gone on
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 
+## What P7 checked
+
+Real weights on `zbook` (gfx1151) through one `LLM` and the server around it: NemoChonk Nano 95B, Qwen3.6-35B-A3B and Qwen3.8-27B (Q4_K_M), and Qwen4-35B-A3B (UD-Q4_K_XL). Not checked for lack of weights or hardware: NemoChonk Flash 422B, Hy4.1 Flash, Laguna, Muse Glimmer, Gemma 4, DFlash2 on Qwen 4, and gfx1100.
+
+### All routes
+
+`tests/test_live_prompt_routes.py` sends four prompts with a common beginning down each route, and starts each route with an empty store: a prompt, two that continue it, and one that leaves it in the middle.
+
+| | Result |
+| --- | --- |
+| Completions: ordinary, streaming, direct, direct streaming, drafting, drafting streaming, drafts after ordinary, ordinary after drafts | All eight report the same `cached_tokens` for each prompt |
+| Chat: ordinary and drafting, each with and without streaming | The same |
+| Texts | The same within ordinary and within drafting routes. In the strict profile, which I ran for both Qwen models, the same on all eight |
+| A stop sequence, a stop token, the end token | The same end, text and log-probabilities from a direct and a streaming call |
+
+On Qwen 4 the second of two chat prompts with one beginning reuses nothing, and the third one does. The template closes the first prompt, so the second does not continue it. A shared beginning is stored only where 512 tokens are left to read, and only once a second prompt has it.
+
+### Clients that leave while memory is short
+
+`tests/test_live_prompt_pressure.py` sends 48 streaming requests from six clients, half with drafts. A third of them leave in their prompt and a third in their answer. Each allocation that may take room from stored prompts fails once first, and there is room for two prompts. Afterwards no prompt is borrowed or counted as being read, the bytes add up, and the same prompts give the same texts and reuse as before.
+
+This found two defects of the limit on the number of prompts. Plain Qwen has that limit, and the test set it for the others too:
+
+- The store could try to drop a prompt that another one continues, and the engine stopped (`0cf0af00e`).
+- A model that moves prompts to the host kept more than the limit, because a move counted as making room.
+
+Once, with two servers side by side, both stopped until one was ended. That is a [hang of the GPU](../../reference/DEBUG-GFX1151-SERVING-STALL.md#a-hang-that-a-remap-did-not-free-27-december-2026) and still open. Each model passed on its own.
+
+A conversation of five turns to 12,203 tokens on Qwen3.6, with and without drafts, and DMS with drafts on 5,596 tokens answer normally. Both ended with HTTP 500 in v0.12.1.
+
 ## Tests that close it
 
 | Test | State |
@@ -681,6 +720,7 @@ Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-sto
 | Shutdown while a snapshot is being built, or the cache is cleared or turned off then | Coordinator, with copied rows and with pages: it waits for that snapshot, and nothing is stored after it |
 | An ordinary and a drafting request share a prefix | Qwen GGUF, live |
 | A slot is used again while a prefix outlives it | NemoChonk |
-| Streaming and non-streaming report the same reused tokens | Open for all families |
-| The same prompt twice: direct, resident, streaming, completion, chat, drafting | Open |
+| Streaming and non-streaming report the same reused tokens | [Live](#all-routes): NemoChonk, Qwen3.6, Qwen3.8, Qwen 4 |
+| The same prompts on all routes: direct, streaming, completion, chat, drafting | The same four. Hy4, dense Llama and Muse Glimmer by unit and GPU tests with small checkpoints |
+| Clients leave in their prompt or answer while memory is short | [Live](#clients-that-leave-while-memory-is-short): the same four |
 | **A synthetic paged-attention model with no prefix methods reuses its prompt** | `test_integration_session_text.py`, through `LLM` and the server; small forms in the coordinator's tests |
