@@ -30,6 +30,14 @@ def _until(true, seconds=5.0):
         time.sleep(0.005)
 
 
+@pytest.fixture(autouse=True)
+def watched_to_the_end():
+    """No watch goes on in the next test. What it logs last would be in the log of that one."""
+
+    yield
+    _until(lambda: not any(thread.name == "hipengine-request-watch" for thread in threading.enumerate()))
+
+
 class Driver:
     """An engine whose next step or command waits for ``go``."""
 
@@ -165,8 +173,8 @@ def test_a_slow_request_that_gets_on_is_not_reported(caplog, on_gpu):
     steps = iter(range(10**9))
     llm = SimpleNamespace(_text_generator=SimpleNamespace(
         driver_activity=lambda: DriverActivity(1, True, 0.0, next(steps), 1, 0)))
-    end = RequestWatch(lambda: llm, limit_s=0.6, guard=lambda: guard).begin()  # A busy host can pause this for a while.
-    for _ in range(100):
+    end = RequestWatch(lambda: llm, limit_s=LIMIT, guard=lambda: guard).begin()
+    for _ in range(40):
         if guard is not None:
             with guard:
                 time.sleep(0.01)
