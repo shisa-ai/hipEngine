@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from hipengine.core.device import Device
@@ -977,7 +978,8 @@ def test_streaming_prompt_sink_supports_warm_offset_and_fails_closed_on_owner_mi
                     )
                 )
 
-    initial = Tensor.from_handle(0x9000, (1, 4), DType.BF16, Device("hip", 0))
+    initial, uploads = np.arange(4, dtype=np.uint16), []
+    monkeypatch.setattr(mtp_module, "copy_host_array_to_device", lambda buffer, data, nbytes, **_: uploads.append((buffer.ptr, data, nbytes)))
     sink = mtp_module._StreamingNextNPromptSink(
         request_id=11,
         prompt_tokens=(50, 51),
@@ -988,7 +990,7 @@ def test_streaming_prompt_sink_supports_warm_offset_and_fails_closed_on_owner_mi
         start_position=100,
         initial_hidden=initial,
     )
-    assert copies[0] == (0x1000, 0x9000, 8, int(HipMemcpyKind.DEVICE_TO_DEVICE))
+    assert uploads == [(0x1000, initial, 8)] and not copies
     with pytest.raises(RuntimeError, match="owner"):
         sink.consume(
             request_id=12,
@@ -1196,15 +1198,14 @@ def test_bounded_streaming_transform_reuses_buffer_in_stream_order(monkeypatch, 
     # Device reads execute later, not at enqueue time: overwriting the shared
     # normalization buffer early would corrupt the values this test observes.
     memory = {0x5000 + i * 8: i for i in range(7)}
-    memory[0x2000] = 999
     queue, consumed, captures, transformed, freed = [], [], [], [], []
     monkeypatch.setattr(mtp_module, "malloc", lambda nbytes, **kw: DeviceBuffer(0x1000, nbytes))
     monkeypatch.setattr(mtp_module, "free", lambda buffer, **kw: freed.append(buffer.ptr))
 
-    class Runtime:
-        def memcpy(self, dst, src, nbytes, kind):
-            memory[dst] = memory[src]
+    monkeypatch.setattr(mtp_module, "copy_host_array_to_device",
+                        lambda buffer, row, nbytes, **kw: memory.__setitem__(buffer.ptr, int(row[0])))
 
+    class Runtime:
         def memcpy_async(self, dst, src, nbytes, kind, stream):
             assert stream == 3
             queue.append(lambda: memory.__setitem__(dst, memory[src]))
@@ -1242,10 +1243,9 @@ def test_bounded_streaming_transform_reuses_buffer_in_stream_order(monkeypatch, 
         request_id=7, prompt_tokens=tuple(range(11, 18)), hidden_size=4,
         executor=Executor(), runtime=Runtime(), checkpoint=checkpoint,
         start_position=10,
-        initial_hidden=Tensor.from_handle(0x2000, (1, 4), DType.BF16, Device("hip", 0)),
-        transform_hidden_rows=transform, prefix_capture=capture, max_chunk_rows=4,
+        initial_hidden=np.full(4, 999, np.uint16), transform_hidden_rows=transform, prefix_capture=capture, max_chunk_rows=4,
     )
-    sink.capture_boundaries = (12, 14, 17)
+    sink.capture_ends = lambda: (12, 14, 17)
     if cancel:
         with pytest.raises(RuntimeError, match="cancelled between chunks"):
             sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=7, stream=3)
@@ -1388,9 +1388,9 @@ def test_streaming_prompt_sink_splits_multiple_cache_boundaries(monkeypatch):
     sink = mtp_module._StreamingNextNPromptSink(
         request_id=7, prompt_tokens=(10, 20, 30, 40, 50), hidden_size=4,
         executor=executor, runtime=runtime, checkpoint=None,
-        prefix_capture=lambda boundary, ptr: captured.append((boundary, ptr)), capture_boundary=5,
+        prefix_capture=lambda boundary, ptr: captured.append((boundary, ptr)), capture_ends=lambda: (5,),
     )
-    sink.capture_boundaries = (2, 4, 5)
+    sink.capture_ends = lambda: (2, 4, 5)
     sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=5, stream=0)
     sink.finish(request_id=7, total_rows=5, stream=0)
     assert captured == [(2, 0x5008), (4, 0x5018), (5, 0x5020)]
@@ -1657,7 +1657,7 @@ def test_sink_captures_once_at_the_boundary_it_was_configured_for(monkeypatch) -
         runtime=Runtime(),
         checkpoint=None,
         prefix_capture=lambda boundary, ptr: captures.append((int(boundary), int(ptr))),
-        capture_boundary=8,
+        capture_ends=lambda: (8,),
     )
     source_base = 0x4000
     for start in range(0, len(prompt), 4):
@@ -1705,14 +1705,13 @@ def test_sink_capture_is_optional_and_contained(monkeypatch) -> None:
         runtime=Runtime(),
         checkpoint=None,
         prefix_capture=boom,
-        capture_boundary=4,
+        capture_ends=lambda: (4,),
     )
     # A refused capture must not fail the request's prefill.
     sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x4000, rows=4, stream=3)
     sink.finish(request_id=7, total_rows=4, stream=3)
 
     assert sink.consumed_rows == 4
-    assert sink._capture_failed is True
 
 
 @pytest.mark.parametrize("start,boundary", [(0, 6), (0, 1), (0, 7), (4, 10)])
@@ -1741,10 +1740,8 @@ def test_sink_captures_a_boundary_inside_one_chunk(monkeypatch, start, boundary)
         runtime=runtime,
         checkpoint=None,
         start_position=start,
-        initial_hidden=(Tensor.from_handle(0x2000, (1, 4), DType.BF16, Device("hip", 0))
-                        if start else None),
         prefix_capture=lambda at, ptr: captures.append((int(at), int(ptr), list(fed))),
-        capture_boundary=boundary,
+        capture_ends=lambda: (boundary,),
     )
     sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x4000, rows=8, stream=3)
     sink.finish(request_id=7, total_rows=8, stream=3)

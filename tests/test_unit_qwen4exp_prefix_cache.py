@@ -9,7 +9,7 @@ byte mismatch against a cold prefill.
 
 from __future__ import annotations
 
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType, MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,6 +18,7 @@ from hipengine.core.memory import DeviceBuffer
 from hipengine.dispatch import RequestState
 from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
+from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft
 from hipengine.generation.qwen4_exp_gguf import (
     Qwen4ExpGGUFTextGenerator,
     Qwen4ExpResidentServingRunner,
@@ -27,6 +28,7 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.qwen4_exp_serving_prefix import FlashNextPrompt, FlashNextStops
 from hipengine.kvcache.prompt_parts import Answer
 from hipengine.kvcache.prompt_reuse import PromptReuse
+from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 from tests.support.failures import FAULTS, shortage
 from tests._fake_streaming import StreamsByDecode
 
@@ -247,6 +249,8 @@ class _ArenaRunner:
 class _DraftRunner:
     """Minimal MTP draft state owner with one attention/index plane pair."""
 
+    config = SimpleNamespace(residual_width=3)
+
     def __init__(self, arena, positions=2048):
         self.arena = arena
         self.attention = _Attention(arena, positions)
@@ -282,6 +286,27 @@ class _DraftRunner:
             self.arena.read(self.index.raw_keys, 0, self.position * INDEX),
             self.arena.read(self.index.pooled_keys, 0, self.position // RATIO * INDEX),
         ))
+
+
+class _WindowDraft(Qwen4DFlash2Draft):
+    """DFlash2 with a window of 100 rows. A row says which tokens it has seen."""
+
+    def __init__(self, arena):
+        buffer, values = (DeviceBuffer(arena.malloc(size), size) for size in (800, 400))
+        self.arena, self.buffer, self.captured = arena, buffer, {}
+        self.model = SimpleNamespace(ctx_len=0, sliding_window=100, max_context_len=2048, kv_features=1, num_layers=1,
+                                     ctx_k=[buffer], ctx_v=[values], _kv_start=0)
+        for name in ("window_rows", "stand_at", "reset_context"):
+            setattr(self.model, name, MethodType(getattr(DFlash2NativeDrafter, name), self.model))
+
+    def write_tokens(self, tokens, start=0):
+        end = start + len(tokens)
+        self.model.stand_at(end)
+        for ptr, size in self.window_rows(end):
+            self.arena.memset(ptr, sum(tokens) % 251 + 1, size)
+
+    def dump(self):
+        return [bytes(self.arena.read(SimpleNamespace(ptr=ptr), 0, size)) for ptr, size in self.window_rows(self.position)]
 
 
 def _tokens(count, seed):
@@ -383,7 +408,8 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     second = [*first, *_tokens(300, seed=7)]
     _read(reuse, runner, first)
     plain = reuse.nbytes
-    # It cannot use the ordinary prompt, but what is stored of that stays and gets the draft's rows.
+    # A drafting request reads the end of its prompt itself, and there is no earlier place to go on here.
+    # What is stored of the ordinary prompt stays and gets the draft's rows.
     assert _read(reuse, runner, first, draft=draft).start == 0
     rows = 700 * (2 * ROW + INDEX) + 700 // RATIO * INDEX
     assert reuse.nbytes == plain + rows and len(reuse) == 2
@@ -393,6 +419,38 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     assert runner.dump() == _cold(_HostArena(), second, draft=other) and draft.dump() == other.dump()
     assert _read(reuse, runner, [*second, 5, 6]).start == 1000  # An ordinary request can use it as well.
     _released(arena, reuse, before)
+
+
+def test_a_drafting_request_goes_on_from_an_ordinary_one_with_zeros_for_its_draft():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _DraftRunner(arena)
+    before = set(arena.live)
+    first = _tokens(700, seed=16)
+    second = [*first, *_tokens(300, seed=17)]
+    draft.write_tokens(_tokens(1200, seed=18))  # What another prompt left there.
+    _read(reuse, runner, first)
+    row = SimpleNamespace(draft=draft, previous_hidden=None)
+    with reuse.prompt(FlashNextPrompt(runner, 1000, row), second) as run:
+        assert run.start == draft.position == 700 and row.previous_hidden.tolist() == [0] * 3
+        assert not any(draft.dump())
+    assert _read(reuse, runner, second, draft=draft).start == 700
+    assert runner.dump() == _cold(_HostArena(), second)
+    _released(arena, reuse, before)
+
+
+def test_dflash2_goes_on_with_its_window_or_without_one():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _WindowDraft(arena)
+    first, second = _tokens(700, seed=26), _tokens(700, seed=27)
+    _read(reuse, runner, first)
+    _read(reuse, runner, second, draft=draft)
+    window = draft.dump()
+    assert all(any(rows) for rows in window)
+    for prompt, want in ((second, window), (first, [bytes(len(rows)) for rows in window])):
+        draft.reset()
+        draft.arena.memset(draft.buffer.ptr, 9, 800)  # What another prompt left there.
+        with reuse.prompt(FlashNextPrompt(runner, 701, SimpleNamespace(draft=draft, previous_hidden=None)), [*prompt, 9]) as run:
+            assert run.start == draft.position == 700 and draft.dump() == want
 
 
 def test_the_draft_goes_on_with_the_hidden_state_of_the_stored_prompt():
@@ -482,6 +540,24 @@ def test_the_host_keeps_what_is_worth_most_and_nothing_without_a_limit():
         assert not arena.host_live
 
 
+def test_a_limit_on_the_number_counts_those_on_the_host():
+    """A move there made room for bytes, and the number stayed the same."""
+    arena = _HostArena()
+    reuse, runner = _reuse(arena, _size(900) + 4 * STATE, host_limit=1 << 20), _ArenaRunner(arena)
+    prompts = [_tokens(900, seed=seed) for seed in range(40, 44)]
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+    assert reuse.counts["host_moves"] and len(reuse.states()) >= 4
+    reuse.most = 2
+    assert reuse.fit() and len(reuse.states()) == 2
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+        assert len(reuse.states()) <= 2
+    assert _probe(reuse, runner, [*prompts[-1], 1]) == 900
+    reuse.close()
+    assert not arena.host_live
+
+
 def _probe(reuse, runner, tokens):
     runner.reset()
     with reuse.prompt(FlashNextPrompt(runner, len(tokens)), tokens) as run:
@@ -516,27 +592,23 @@ def test_an_unusual_layout_is_not_stored():
     assert run.missed == "unsupported_layout" and not len(reuse)
 
 
-def _wide(prompt_tokens, *, grid=None, chunk=2048):
-    return FlashNextStops(SimpleNamespace(prefill_chunk_size=chunk, prefill_chunk_grid=lambda length: grid), prompt_tokens)
+STOPS = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048))
 
 
-def test_a_long_prompt_goes_on_only_where_a_cold_one_stops():
-    stops = _wide(6300, grid=(2048, 5632))
-    assert [at for at in (256, 2048, 4096, 5120, 5632, 6144) if stops.resumes(at, 6300, True)] == [2048, 4096, 5632]
-    assert stops.split(4096, 5000, 6144) == 4096
+def test_a_long_prompt_follows_the_same_rule_as_a_short_one():
+    assert [at for at in (256, 2048, 5120, 5788, 5789) if STOPS.resumes(at, 6300, False)] == [256, 2048, 5120, 5788]
+    assert STOPS.resumes(6299, 6300, True) and STOPS.split(4096, 5000, 6144) == 4996
 
 
 @pytest.mark.parametrize("length, split", [(1027, 0), (1028, 516), (1080, 564), (1537, 768)])
 def test_a_call_that_stops_where_two_prompts_part_leaves_a_wide_rest(length, split):
-    stops = _wide(length)
-    at = stops.split(0, 769, length)
+    at = STOPS.split(0, 769, length)
     assert at == {1027: 504}.get(length, split)
     assert length - at >= 512 and at % 12 == 0
 
 
 def test_a_narrow_rest_goes_on_only_from_the_end_of_a_prompt():
-    stops = _wide(1500)
-    assert stops.resumes(988, 1500, False) and not stops.resumes(989, 1500, False) and stops.resumes(1400, 1500, True)
+    assert STOPS.resumes(988, 1500, False) and not STOPS.resumes(989, 1500, False) and STOPS.resumes(1400, 1500, True)
 
 
 @pytest.mark.parametrize("name", [*FAULTS, "memory", "layout", "failed-reset"])
@@ -915,6 +987,38 @@ def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused)
         o.generated_token_ids for o in results['off']]
     assert [o.telemetry.diagnostics['prefix_cache']['reused_tokens']
             for o in results['radix']] == reused
+
+
+@pytest.mark.parametrize("drafts", [False, True])
+def test_a_drafting_prompt_stops_where_it_parts_from_another_one_too(monkeypatch, drafts) -> None:
+    """The first two part after 1,000 tokens. The third goes on from a little before that."""
+    driver, generator = _serving(monkeypatch, prefix_cache="radix", chunk=2048)
+    native = generator._resident_model_runner
+    draft, starts, calls = _DraftRunner(generator.runner.runtime), [], []
+
+    def draft_reads(row, chunk, result):
+        row.draft.write_tokens(chunk, start=row.prefill_tokens_seen)
+        row.previous_hidden = np.ones(3, np.float32)
+        calls.append((row.prefill_tokens_seen, len(chunk)))
+
+    monkeypatch.setattr(native, "_prefill_mtp", draft_reads)
+    shared = _tokens(1000, seed=30)
+    request = GenerationRequest(prompts=("unused",), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True)
+    try:
+        for number in range(3):
+            ids = (*shared, *_tokens(600, seed=31 + number))
+            native.register_batch((number,), request, prompt_rows=(ids,))
+            row = native._row(number)
+            if drafts:
+                row.mtp_budget, native._available_drafts = 3, [draft]
+            moved = native.reserve_admission(RequestState.from_tokens(number, ids, max_new_tokens=1))
+            starts.append(0 if moved is None else moved.next_prompt_index)
+            assert native._prefill_row(row, ids[starts[-1]:]) is True
+            native._release_runner(row)
+        assert starts[:2] == [0, 0] and 900 < starts[2] <= 1000
+        assert not drafts or calls == [(0, 1600), (0, starts[2]), (starts[2], 1600 - starts[2]), (starts[2], 1600 - starts[2])]
+    finally:
+        driver.close()
 
 
 def test_reserve_admission_moves_the_prompt_cursor_past_reused_tokens(monkeypatch) -> None:

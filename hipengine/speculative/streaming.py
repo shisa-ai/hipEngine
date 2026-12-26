@@ -102,25 +102,21 @@ def chain_finish_index(
     finishing, which is the case that publishes the whole chain.
     """
 
-    eos = None if ignore_eos or eos_token_id is None else int(eos_token_id)
-    stops = tuple(int(stop) for stop in stop_token_ids)
-    sequences = tuple(tuple(int(token) for token in row) for row in stop_token_sequences)
-    prefix = tuple(int(token) for token in published_tokens)
-    # Imported here because `hipengine.generation.constraints` reaches this module
-    # through the generation package, so a module-scope import is circular.
-    from hipengine.generation.constraints import token_sequence_state_for_tokens
+    # Imported here because the generation package reaches this module.
+    from hipengine.generation.finish import stop_reason
+
+    before = max(map(len, stop_token_sequences), default=1) - 1  # Published tokens that a sequence can start in.
+    tokens = [int(token) for token in published_tokens[max(0, len(published_tokens) - before):]]
+    least = min_tokens - generated_tokens + len(tokens)
     for index, token in enumerate(visible):
-        token = int(token)
-        if eos is not None and token == eos and generated_tokens + index + 1 >= min_tokens:
-            return index, ChainFinish(reason="eos", stop_token_id=eos)
-        if token in stops:
-            return index, ChainFinish(reason="stop", stop_token_id=token)
-        if sequences:
-            matched = token_sequence_state_for_tokens(
-                (*prefix, *(int(item) for item in visible[: index + 1])), sequences
-            ).matched_sequence
-            if matched:
-                return index, ChainFinish(reason="stop", stop_sequence=tuple(matched))
+        tokens.append(int(token))
+        found = stop_reason(tokens, end_ids=(eos_token_id,), stop_token_ids=stop_token_ids,
+                            stop_token_sequences=stop_token_sequences, min_tokens=least, ignore_eos=ignore_eos)
+        if found is not None:
+            reason, hidden = found
+            named = reason == "eos" or tokens[-1] in stop_token_ids
+            return index, ChainFinish(reason=reason, stop_token_id=hidden[0] if named else None,
+                                      stop_sequence=() if named else hidden)
     return None
 
 
@@ -253,34 +249,20 @@ def trim_speculative_output(
     minimum = int(min_tokens)
     if maximum < 0 or minimum < 0 or minimum > maximum:
         raise ValueError("min/max token bounds are invalid")
-    stops = {int(token) for token in stop_token_ids}
-    sequences = tuple(tuple(int(token) for token in sequence) for sequence in stop_token_sequences)
-    if any(not sequence for sequence in sequences):
+    if any(not len(sequence) for sequence in stop_token_sequences):
         raise ValueError("stop sequences must be non-empty")
+    from hipengine.generation.finish import stop_reason
+
     visible: list[int] = []
-    reason: str | None = None
-    matched: tuple[int, ...] = ()
     for token in tokens[:maximum]:
         visible.append(token)
-        if len(visible) < minimum:
-            continue
-        if not ignore_eos and eos_token_id is not None and token == int(eos_token_id):
-            reason = "eos"
-            break
-        if token in stops:
-            reason = "stop"
-            matched = (token,)
-            break
-        for sequence in sequences:
-            if len(visible) >= len(sequence) and tuple(visible[-len(sequence):]) == sequence:
-                reason = "stop"
-                matched = sequence
-                break
-        if reason is not None:
-            break
-    if reason is None and len(visible) >= maximum and maximum > 0:
-        reason = "length"
-    return SpeculativeOutputTail(tuple(visible), reason, matched)
+        found = stop_reason(visible, end_ids=(eos_token_id,), stop_token_ids=stop_token_ids,
+                            stop_token_sequences=stop_token_sequences, min_tokens=minimum, ignore_eos=ignore_eos)
+        if found is not None:
+            reason, matched = found
+            return SpeculativeOutputTail(tuple(visible), reason, matched if reason == "stop" else ())
+    reason = "length" if len(visible) >= maximum and maximum > 0 else None
+    return SpeculativeOutputTail(tuple(visible), reason, ())
 
 
 def stochastic_acceptance_accounting(

@@ -28,6 +28,26 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   request slot, so eight agents on a default server reused nothing. Now the limit is a
   quarter of the free memory. In that test on `gfx1151`, the second turn of about 2,600
   tokens starts after 2.1 s instead of 11.6 s on Qwen 3.8 27B.
+- **Requests with the same system prompt share it.** Before, a prompt was reused only by
+  its own continuation. On `gfx1151`, the third request behind a system prompt of about
+  2,600 tokens starts after 0.6 to 1.1 s instead of 3 s on Qwen3.6-35B-A3B.
+- **Long Qwen 4 conversations start faster.** Past 4,096 tokens each turn read up to
+  4,096 tokens again. In a conversation of six turns with drafts on `gfx1151`, the long
+  turns now take 2.1 s instead of 5.2 to 5.7 s.
+- **Dense Llama catches up.** The model reuses prompts, streams, and honors stop
+  sequences and `logprobs`.
+- **What ends an answer is no longer in its text.** `LLM.generate()` left the end token
+  (`<|im_end|>`) or your stop in the text for Qwen, NemoChonk, Maple and Inkling 2;
+  streams did not. `generated_token_ids` still has every token.
+- **One rule for the end of an answer.** `min_tokens` holds back only the model's end
+  token, and a stop that you name always ends the answer. The model's end token is reported
+  as `eos` by all but Gemma 4 and Muse Glimmer. `matched_stop` names your stop string in
+  streams too. NemoChonk servers accept `min_tokens`.
+- **Fixed: HTTP 500 on long follow-ups.** From v0.11.0 on, a later turn of a conversation
+  past 8,192 tokens could fail on Qwen3.6-35B-A3B. From v0.9.0 on, prompts of more than
+  4,096 tokens failed with DMS and drafts.
+- **A stuck server says why.** If nothing finishes for 30 seconds while a request runs, the
+  log shows `REQUEST_STUCK` with the request and what it waits for.
 - **Fixed: refused prompts with the prompt cache on.** When KV memory was short, a Qwen
   GGUF server could answer a long prompt with HTTP 429 because its free memory was not in
   one piece. It now uses the pieces.

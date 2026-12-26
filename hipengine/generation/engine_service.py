@@ -11,7 +11,7 @@ import time
 import traceback
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 
 from hipengine.generation.concurrency2 import (
     BlockingOutputCollector,
@@ -28,7 +28,9 @@ from hipengine.generation.engine_loop import (
     EngineLoopEvent,
     GenerationAdmissionRejected,
     GenerationSubmission,
+    stop_safe_chunks,
 )
+from hipengine.generation.finish import visible_tokens
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -123,6 +125,17 @@ class _ChildCancellationToken(GenerationCancellationToken):
         unregister = getattr(self._parent, "clear_cancel_dispatch", None)
         if callable(unregister):
             unregister(dispatch)
+
+
+class DriverActivity(NamedTuple):
+    """What the thread that owns the engine is doing."""
+
+    thread: int | None
+    alive: bool
+    busy_s: float  # How long the current step or command has run, 0 between them.
+    steps: int  # Finished so far.
+    requests: int
+    queued: int
 
 
 @dataclass(slots=True)
@@ -364,6 +377,7 @@ class EngineService:
         self._active_command_started_at: float | None = None
         self._active_command_response: _CommandResponse | None = None
         self._tick_started_at: float | None = None
+        self._steps = 0
         self._states_by_service_id: dict[int, _ChildState] = {}
         self._states_by_backend_id: dict[int, _ChildState] = {}
         self._next_service_request_id = 0
@@ -1124,6 +1138,7 @@ class EngineService:
                     events = tuple(self._driver.poll(max_ticks=1))
                 finally:
                     self._tick_started_at = None
+                    self._steps += 1
                 self._route_events(events)
                 self._finish_ready_children()
                 if not events and self._states_by_service_id and self._idle_wait_seconds:
@@ -1305,6 +1320,19 @@ class EngineService:
             self._active_command_method = None
             self._active_command_started_at = None
             self._active_command_response = None
+
+    def driver_activity(self) -> DriverActivity:
+        """Read without the driver, which may be what is stuck."""
+
+        started = [at for at in (self._active_command_started_at, self._tick_started_at) if at is not None]
+        return DriverActivity(
+            thread=self._driver_thread_id,
+            alive=self._thread.is_alive(),
+            busy_s=time.monotonic() - min(started) if started else 0.0,
+            steps=self._steps,
+            requests=len(self._states_by_service_id),
+            queued=self._commands.qsize() + len(self._held),
+        )
 
     def _activity_snapshot(self) -> str:
         """Describe what the driver thread is doing, for wait diagnostics."""
@@ -1523,7 +1551,7 @@ class EngineService:
             # Generic children own stop suppression and incremental UTF-8 state.
             # Applying token-based suppression again could discard a final byte flush.
             chunks = ((event.stream_chunk,) if event.kind == "speculative_token" else
-                      _stop_safe_chunks(state, token_id=token_id, chunk=event.stream_chunk))
+                      stop_safe_chunks(state.pending_stop_chunks, token_id, event.stream_chunk, state.request))
             for chunk in chunks:
                 if state.execution_mode in {"verify_chain", "verify_tree"} and (
                     chunk.finish_details is not None
@@ -1668,11 +1696,6 @@ class EngineService:
                 and details.eos_token_id is not None
             ):
                 return output
-        text = output.text
-        if tail.token_ids != tuple(token_ids):
-            detokenize = getattr(self._driver, "detokenize", None)
-            if callable(detokenize):
-                text = str(detokenize(tail.token_ids))
         if tail.finish_reason is not None and (
             details is None or details.reason != tail.finish_reason
         ):
@@ -1683,9 +1706,14 @@ class EngineService:
                 length_limit=state.request.max_tokens if tail.finish_reason == "length" else None,
                 stop_sequence=tail.matched_stop_sequence,
             )
+        text, shown = output.text, visible_tokens(tail.token_ids, details, state.request)
+        if shown != tuple(visible_tokens(token_ids, output.finish_details, state.request)):
+            detokenize = getattr(self._driver, "detokenize", None)
+            if callable(detokenize):
+                text = str(detokenize(shown))
         return GenerationOutput(
             text=text,
-            token_logprobs=output.token_logprobs[: len(tail.token_ids)],
+            token_logprobs=output.token_logprobs[: len(shown)],
             finish_details=details,
             telemetry=output.telemetry,
             generated_token_ids=tail.token_ids,
@@ -1805,74 +1833,6 @@ def _ended_details(request: GenerationRequest) -> FinishDetails | None:
     if FinishDetails.from_value(getattr(token, "finish_details", None)).deadline_exceeded:
         return FinishDetails(reason="deadline_exceeded", deadline_exceeded=True)
     return FinishDetails(reason="cancelled", cancelled=True)
-
-
-def _stop_safe_chunks(
-    state: _ChildState,
-    *,
-    token_id: int,
-    chunk: GenerationStreamChunk,
-) -> tuple[GenerationStreamChunk, ...]:
-    """Hold only child chunks whose token can still complete a configured stop."""
-
-    pending = state.pending_stop_chunks
-    pending.append((int(token_id), chunk))
-    finish = chunk.finish_details
-    if finish is not None:
-        suppressed = _suppressed_stop_suffix(pending, finish, state.request)
-        if suppressed <= 0:
-            output = tuple(item[1] for item in pending)
-        else:
-            output = (
-                *(item[1] for item in pending[:-suppressed]),
-                replace(chunk, text="", token_logprobs=()),
-            )
-        pending.clear()
-        return output
-
-    prefixes = frozenset(
-        tuple(int(token) for token in sequence[:width])
-        for sequence in state.request.stop_token_sequences
-        for width in range(1, len(sequence))
-    )
-    token_ids = tuple(item[0] for item in pending)
-    retained = max(
-        (
-            len(prefix)
-            for prefix in prefixes
-            if len(prefix) <= len(token_ids)
-            and token_ids[-len(prefix) :] == prefix
-        ),
-        default=0,
-    )
-    emit_count = len(pending) - retained
-    output = tuple(item[1] for item in pending[:emit_count])
-    del pending[:emit_count]
-    return output
-
-
-def _suppressed_stop_suffix(
-    pending: Sequence[tuple[int, GenerationStreamChunk]],
-    finish: FinishDetails,
-    request: GenerationRequest,
-) -> int:
-    if finish.stop_sequence:
-        return min(len(pending), len(finish.stop_sequence))
-    token_ids = tuple(item[0] for item in pending)
-    if finish.reason == "stop":
-        for sequence in request.stop_token_sequences:
-            normalized = tuple(int(token) for token in sequence)
-            if (
-                normalized
-                and len(normalized) <= len(token_ids)
-                and token_ids[-len(normalized) :] == normalized
-            ):
-                return len(normalized)
-        if token_ids and token_ids[-1] in set(request.stop_token_ids):
-            return 1
-    if finish.reason == "eos" and finish.eos_token_id is not None:
-        return 1
-    return 0
 
 
 def _split_generation_request(request: GenerationRequest) -> tuple[GenerationRequest, ...]:

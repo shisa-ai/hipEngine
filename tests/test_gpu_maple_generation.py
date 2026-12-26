@@ -115,9 +115,9 @@ def test_maple_generator_runs_greedy_prompt_and_stops_on_eos() -> None:
     runner = generator._runner
     assert isinstance(runner, FakeRunner)
     assert outputs[0].generated_token_ids == (10, 11, 2)
-    assert outputs[0].text == "10,11,2"
+    assert outputs[0].text == "10,11"
     assert outputs[0].finish_details is not None
-    assert outputs[0].finish_details.reason == "stop"
+    assert outputs[0].finish_details.reason == "eos"
     assert outputs[0].finish_details.eos_token_id == 2
     assert runner.reset_calls == 1
     assert runner.native_prefill_rows == [(4, 5, 6)]
@@ -278,7 +278,7 @@ def test_maple_resident_runner_admits_prefill_decodes_and_reclaims_slots() -> No
         (15, 16),
         (18, 19, 20),
     ]
-    assert [output.text for output in outputs] == ["15,16", "18,19,20"]
+    assert [output.text for output in outputs] == ["15", "18,19,20"]
     resident.finalize_batch(generation, (40, 41), outputs)
     assert generator.last_batch_generation["path"] == (
         "maple_scheduler_native_prefill_batch_decode"

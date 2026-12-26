@@ -23,6 +23,7 @@ from hipengine.chat.poolside_v1 import (
 from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
+from hipengine.generation.finish import answer_end, held_tokens, hidden_tokens
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
     FinishDetails,
@@ -413,7 +414,6 @@ class LagunaGGUFGenerator:
         pending: list[int] = []
         visible_parts: list[str] = []
         decoder = _IncrementalLagunaDecoder(self.tokenizer)
-        stop_prefixes = _proper_stop_prefixes(request.stop_token_sequences)
         terminal_output: GenerationOutput | None = None
         for step in self._token_steps(
             request,
@@ -423,7 +423,7 @@ class LagunaGGUFGenerator:
             pending.append(step.token_id)
             finish = step.finish_details
             if finish is None:
-                safe_count = _safe_pending_emit_count(pending, stop_prefixes)
+                safe_count = len(pending) - held_tokens(pending, request.stop_token_sequences)
                 safe_ids = pending[:safe_count]
                 del pending[:safe_count]
                 text = decoder.feed(_filter_output_specials(safe_ids, self.tokenizer))
@@ -432,7 +432,7 @@ class LagunaGGUFGenerator:
                     yield GenerationStreamChunk(text=text, telemetry=step.telemetry)
                 continue
 
-            suppressed = _suppressed_suffix_length(finish)
+            suppressed = hidden_tokens(finish)
             safe_ids = pending[:-suppressed] if suppressed else pending
             text = decoder.feed(
                 _filter_output_specials(safe_ids, self.tokenizer),
@@ -1343,46 +1343,17 @@ class LagunaGGUFResidentModelRunner:
         if decoder is None:
             return ""
         if finish is not None:
-            suppressed = _suppressed_suffix_length(finish)
+            suppressed = hidden_tokens(finish)
             count = max(0, len(row.pending_ids) - suppressed)
             emit_ids = tuple(row.pending_ids[:count])
             row.pending_ids.clear()
             return decoder.feed(emit_ids, final=True)
-        count = _safe_pending_emit_count(
-            row.pending_ids,
-            _proper_stop_prefixes(row.request.stop_token_sequences),
-        )
+        count = len(row.pending_ids) - held_tokens(row.pending_ids, row.request.stop_token_sequences)
         if count <= 0:
             return ""
         emit_ids = tuple(row.pending_ids[:count])
         del row.pending_ids[:count]
         return decoder.feed(emit_ids)
-
-
-def _proper_stop_prefixes(
-    stop_sequences: Sequence[Sequence[int]],
-) -> frozenset[tuple[int, ...]]:
-    return frozenset(
-        tuple(int(token) for token in sequence[:width])
-        for sequence in stop_sequences
-        for width in range(1, len(sequence))
-    )
-
-
-def _safe_pending_emit_count(
-    pending: Sequence[int],
-    stop_prefixes: frozenset[tuple[int, ...]],
-) -> int:
-    retained = max(
-        (
-            len(prefix)
-            for prefix in stop_prefixes
-            if len(prefix) <= len(pending)
-            and tuple(pending[-len(prefix) :]) == prefix
-        ),
-        default=0,
-    )
-    return len(pending) - retained
 
 
 class _IncrementalLagunaDecoder:
@@ -1475,54 +1446,9 @@ def _laguna_finish_details(
     tokenizer: LagunaGGUFTokenizer,
     request: GenerationRequest,
 ) -> FinishDetails | None:
-    token_id = int(generated_ids[-1])
-    can_stop = len(generated_ids) >= int(request.min_tokens)
-    if can_stop and not request.ignore_eos:
-        eos_id = (
-            tokenizer.eos_token_id if request.eos_token_id is None else int(request.eos_token_id)
-        )
-        if eos_id is not None and token_id == int(eos_id):
-            return FinishDetails(
-                reason="eos",
-                eos_token_id=token_id,
-                sampler_mode="greedy_fast",
-            )
-        if tokenizer.eot_token_id is not None and token_id == int(tokenizer.eot_token_id):
-            return FinishDetails(
-                reason="stop",
-                stop_sequence=(token_id,),
-                sampler_mode="greedy_fast",
-            )
-    if can_stop and token_id in set(request.stop_token_ids):
-        return FinishDetails(
-            reason="stop",
-            stop_sequence=(token_id,),
-            sampler_mode="greedy_fast",
-        )
-    if can_stop:
-        for sequence in request.stop_token_sequences:
-            width = len(sequence)
-            if width and tuple(generated_ids[-width:]) == tuple(sequence):
-                return FinishDetails(
-                    reason="stop",
-                    stop_sequence=tuple(sequence),
-                    sampler_mode="greedy_fast",
-                )
-    if len(generated_ids) >= int(request.max_tokens):
-        return FinishDetails(
-            reason="length",
-            length_limit=int(request.max_tokens),
-            sampler_mode="greedy_fast",
-        )
-    return None
+    return answer_end(request, generated_ids, tokenizer.eos_token_id, also=(tokenizer.eot_token_id,),
+                      sampler_mode="greedy_fast")
 
-
-def _suppressed_suffix_length(finish: FinishDetails) -> int:
-    if finish.stop_sequence:
-        return len(finish.stop_sequence)
-    if finish.reason == "eos" and finish.eos_token_id is not None:
-        return 1
-    return 0
 
 
 def _filter_output_specials(
@@ -1543,7 +1469,7 @@ def _visible_generated_ids(
     *,
     tokenizer: LagunaGGUFTokenizer,
 ) -> tuple[int, ...]:
-    suppressed = _suppressed_suffix_length(finish)
+    suppressed = hidden_tokens(finish)
     visible = generated_ids[:-suppressed] if suppressed else generated_ids
     return _filter_output_specials(visible, tokenizer)
 
@@ -1580,7 +1506,7 @@ def _laguna_telemetry(
     prefix_cache_mode: str = PREFIX_CACHE_DEFAULT,
     execution_path: str = _LAGUNA_EXECUTION_PATH,
 ) -> GenerationTelemetry:
-    suppressed = 0 if finish is None else _suppressed_suffix_length(finish)
+    suppressed = 0 if finish is None else hidden_tokens(finish)
     answer_tokens = max(0, len(generated_ids) - suppressed)
     return GenerationTelemetry.from_decode_counts(
         prompt_tokens=len(prompt_ids),

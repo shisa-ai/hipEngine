@@ -6533,7 +6533,8 @@ def test_gguf_tool_constraint_masks_disabled_thinking_and_undeclared_tool(monkey
         )
     )
 
-    assert outputs[0].text == '<tool_call>{"name":"read","arguments":{"path":"README.md"}}</tool_call>'
+    # The caller named the last token as a stop. The server, which does so by itself, puts it back.
+    assert outputs[0].text == '<tool_call>{"name":"read","arguments":{"path":"README.md"}'
     assert outputs[0].generated_token_ids == (1, 2, 3, 4)
     decode_state = _decode_state(outputs[0])
     assert decode_state["sampler_mode"] == "processed_argmax"
@@ -7259,7 +7260,7 @@ def test_gguf_native_scheduler_reclaims_compacts_and_readmits(monkeypatch) -> No
         )
     )
 
-    assert [output.text for output in outputs] == ["B<eos>", "BCD}", "B<eos>", "BCD}"]
+    assert [output.text for output in outputs] == ["B", "BCD}", "B", "BCD}"]
     assert calls == [
         ("init", {"max_sequence_length": 256, "max_batch_size": 2,
                   "backend": "hip_gfx1100",
@@ -7783,7 +7784,7 @@ def test_gguf_host_sampler_stops_on_stop_token_id(monkeypatch) -> None:
     generator = _generator()
     out = generator.generate(_request(temperature=0.7, top_k=1, stop_token_ids=(1,)))
 
-    assert out == ["B"]
+    assert out == [""]
     assert generator.last_generation_outputs[0].finish_details is not None
     assert generator.last_generation_outputs[0].finish_details.to_json_dict() == {
         "reason": "stop",
@@ -7827,7 +7828,7 @@ def test_gguf_host_sampler_stops_on_request_eos_token_id(monkeypatch) -> None:
         _request(temperature=0.7, top_k=1, eos_token_id=1)
     )
 
-    assert out == ["B"]
+    assert out == [""]
     assert generator.last_generation_outputs[0].finish_details is not None
     assert generator.last_generation_outputs[0].finish_details.to_json_dict() == {
         "reason": "eos",
@@ -7872,7 +7873,7 @@ def test_gguf_host_sampler_stops_on_multi_token_stop_sequence(monkeypatch) -> No
         _request(temperature=0.7, top_k=1, max_tokens=3, stop_token_sequences=((1, 2),))
     )
 
-    assert out == ["BC"]
+    assert out == [""]
     assert generator.last_generation_outputs[0].finish_details is not None
     assert generator.last_generation_outputs[0].finish_details.to_json_dict() == {
         "reason": "stop",

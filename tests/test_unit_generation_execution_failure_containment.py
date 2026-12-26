@@ -10,6 +10,7 @@ instead of blaming the client's memory budget.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,7 +21,9 @@ from hipengine.dispatch import WorkItem, WorkKind
 from hipengine.generation import (
     EngineService,
     ExecutionFailure,
+    GenerationCancellationToken,
     GenerationCancelled,
+    GenerationDeadlineExceeded,
     GenerationExecutionFailed,
     GenerationOutput,
     GenerationRequest,
@@ -29,6 +32,7 @@ from hipengine.generation import (
     GenerationStreamChunk,
     SubmitPollTextGenerator,
 )
+from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.engine_loop import EngineLoopEvent, ResidentEngineLoop
 
 
@@ -1337,3 +1341,67 @@ def test_real_runner_claims_partial_for_a_failed_grouped_prefill() -> None:
     assert failure.mutation == "partial"
     assert failure.request_ids == (request_id, second)
     assert owner.runtime.synchronize_calls >= 1
+
+
+class _BlockingGenerator:
+    """A generator without an adapter for the loop. It answers a whole request in one call."""
+
+    def __init__(self):
+        self.during, self.calls = {}, []
+
+    def generate_detailed(self, request):
+        self.calls.append(request.prompts[0])
+        self.during.get(request.prompts[0], lambda: None)()
+        raise_if_generation_deadline_expired(request.deadline_at)
+        if request.cancellation_token is not None:
+            request.cancellation_token.raise_if_cancelled()
+        return [GenerationOutput(text=str(prompt)) for prompt in request.prompts]
+
+
+def _blocking_request(prompt, **fields):
+    return GenerationRequest(prompts=(prompt,), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=True, **fields)
+
+
+@pytest.mark.parametrize("ending", [GenerationCancelled, GenerationDeadlineExceeded])
+def test_a_blocking_request_that_ends_early_says_why(ending):
+    generator = _BlockingGenerator()
+    adapter, token = SubmitPollTextGenerator(generator), GenerationCancellationToken()
+    if ending is GenerationCancelled:
+        generator.during["a"], fields = token.cancel, {"cancellation_token": token}
+    else:
+        deadline = time.monotonic() + 0.05
+        generator.during["a"], fields = (lambda: time.sleep(0.1)), {"deadline_at": deadline}
+    with pytest.raises(ending):
+        adapter.generate_detailed(_blocking_request("a", **fields))
+    assert not adapter._blocking and not adapter._runner.active_request_ids
+    assert adapter.generate_detailed(_blocking_request("b"))[0].text == "b"
+
+
+def test_a_cancelled_blocking_request_costs_no_other_one():
+    """Three callers share one step. Whoever drives the loop, each gets its own result, and nothing runs twice."""
+    generator = _BlockingGenerator()
+    adapter, token = SubmitPollTextGenerator(generator), GenerationCancellationToken()
+    generator.during["b"] = token.cancel
+    a, b, c = (adapter.submit_detailed(_blocking_request(name, **({"cancellation_token": token} if name == "b" else {})))
+               for name in "abc")
+    ended = {}
+    adapter._blocking[b.request_ids[0]] = ended
+    for _ in range(8):
+        adapter.poll()
+    assert isinstance(ended[b.request_ids[0]], GenerationCancelled)
+    assert [adapter.take_result(row)[0].text for row in (a, c)] == ["a", "c"] and generator.calls == ["a", "b", "c"]
+
+
+def test_any_other_failure_of_a_blocking_request_stays_fatal():
+    generator = _BlockingGenerator()
+
+    def broken():
+        try:
+            raise HipError(719, "launch failure")
+        except HipError:
+            raise GenerationCancelled()  # Behind it is a device fault.
+
+    for failure in (broken, lambda: (_ for _ in ()).throw(ValueError("layout"))):
+        generator.during["a"] = failure
+        with pytest.raises(GenerationExecutionFailed, match="state_mutation=unknown"):
+            SubmitPollTextGenerator(generator).generate_detailed(_blocking_request("a"))

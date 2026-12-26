@@ -88,6 +88,15 @@ class Qwen4DFlash2Draft:
             self.model.ctx_len = 0
         self.captured.clear()
 
+    def window_rows(self, end):
+        """The context that a stored prompt keeps of this draft."""
+        return self.model.window_rows(end)
+
+    def adopt_prefix_position(self, position):
+        """The rows of ``window_rows(position)`` are in place."""
+        self.model.stand_at(position)
+        self.captured.clear()
+
     def snapshot(self):
         return SimpleNamespace(position=self.position)
 

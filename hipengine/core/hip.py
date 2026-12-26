@@ -680,6 +680,12 @@ def get_hip_runtime(path: str = DEFAULT_HIP_LIBRARY) -> HipRuntime:
     return _DEFAULT_RUNTIME
 
 
+def loaded_hip_runtime() -> HipRuntime | None:
+    """The runtime of this process if anything has used the GPU. Never loads it."""
+
+    return _DEFAULT_RUNTIME
+
+
 def _finish_before_exit(runtime: HipRuntime) -> None:
     """Wait for the GPU while the stall guard still runs.
 

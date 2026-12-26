@@ -12,10 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.memory import DeviceBuffer
-from hipengine.core.tensor import Tensor
 from hipengine.speculative.prompt_prime import (
     PromptPrimeChunk,
     PromptPrimeLedger,
@@ -318,11 +316,11 @@ def test_dense_sink_split_order_matches_the_row_limit_and_boundaries(monkeypatch
         monkeypatch,
         prompt_tokens=tuple(range(11, 18)),
         start_position=10,
-        initial_hidden=Tensor.from_handle(0x2000, (1, 4), DType.BF16, Device("hip", 0)),
         transform_hidden_rows=lambda src, count, stream: src,
         max_chunk_rows=4,
     )
-    sink.capture_boundaries = (12, 14, 17)
+    sink.capture_ends = lambda: (12, 14, 17)
+    sink.prefix_capture = lambda end, ptr: None
 
     sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=7, stream=3)
 
@@ -343,7 +341,8 @@ def test_dense_sink_slices_keep_the_borrowed_row_pointer_offsets(monkeypatch) ->
         prompt_tokens=(10, 20, 30, 40, 50),
         transform_hidden_rows=lambda src, count, stream: src,
     )
-    sink.capture_boundaries = (2, 4, 5)
+    sink.capture_ends = lambda: (2, 4, 5)
+    sink.prefix_capture = lambda end, ptr: None
 
     sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=5, stream=3)
 
@@ -401,7 +400,8 @@ def test_dense_sink_publishes_rows_only_after_the_enqueues_land(monkeypatch) -> 
         prompt_tokens=(10, 20, 30, 40),
         transform_hidden_rows=refuse_second_slice,
     )
-    sink.capture_boundaries = (2,)
+    sink.capture_ends = lambda: (2,)
+    sink.prefix_capture = lambda end, ptr: None
 
     with pytest.raises(RuntimeError, match="transform refused"):
         sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=4, stream=3)

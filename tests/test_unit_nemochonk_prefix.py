@@ -198,14 +198,45 @@ def test_a_restored_prompt_ends_like_a_cold_one(model, drafts):
     assert not model.reuse.nbytes and not model.target.kv_store.used_pages and not model.draft.kv_store.used_pages
 
 
-def test_a_drafting_prompt_needs_more_than_an_ordinary_one_and_leaves_more(model):
+def test_a_drafting_prompt_goes_on_from_an_ordinary_one_and_leaves_more(model):
     plain = lambda ids: serve(model.reuse, model.target, ids)[1]
     drafting = lambda ids: serve(model.reuse, model.target, ids, draft=model.draft)[1]
     assert plain(A) == 0
     one = model.reuse.nbytes // 2
-    assert drafting(A) == 0  # An ordinary prompt left nothing for the draft head. Its entries are replaced.
-    assert drafting(A) == 24 and plain(A) == 24 and len(model.reuse) == 2
-    assert model.reuse.nbytes == 2 * (one + ROW)  # One hidden row, however long the prompt is.
+    assert drafting(A) == 24  # An ordinary prompt left nothing for the draft head, which has zeros there.
+    assert model.reuse.nbytes == 2 * one and not draft_pages(model)
+    longer = A + tuple(range(500, 500 + STEP))
+    assert drafting(longer) == 24 and plain(longer) == 32
+    assert model.reuse.nbytes == 3 * one + ROW  # One hidden row, however long the prompt is.
+    assert draft_pages(model) == {32} and drafting(longer + (1,)) == 32
+
+
+def draft_pages(model):
+    """Where stored prompts have pages of the draft head."""
+
+    return {entry.tokens for entry in model.reuse._store if ("pages", id(model.draft.kv_store)) in entry.state.kept}
+
+
+@pytest.mark.parametrize("known", [0, 16, 24])
+def test_what_a_draft_head_has_not_read_is_zero(model, known):
+    """And not what a page held before, or what another request reads."""
+
+    serve(model.reuse, model.target, range(600, 660), draft=model.draft)
+    if known:
+        serve(model.reuse, model.target, A[:known + 1], draft=model.draft)
+    serve(model.reuse, model.target, A)
+    request = Request(model.reuse, model.target, 1, A, draft=model.draft)
+    assert request.run.start == 24
+    rows = [tuple(int(v) for v in row) for row in model.draft.rows(1, 0, 23)]
+    held = max(0, known - 1)
+    assert [at for _value, at in rows[:held]] == list(range(held)) and rows[held:] == [(0, 0)] * (23 - held)
+    assert bool(request.hidden[23]) == (known == 24)
+    while request.at < len(A):
+        request.step()
+    request.end()
+    serve(model.reuse, model.target, A[:17], draft=model.draft)
+    model.reuse.clear()
+    assert not model.draft.kv_store.used_pages
 
 
 @pytest.mark.parametrize(("prompt", "widest", "calls"), [
@@ -228,9 +259,9 @@ def test_where_the_calls_of_a_prompt_end(model, prompt, widest, calls):
 def test_a_pool_that_was_built_again_shares_nothing(model):
     assert [serve(model.reuse, model.target, A, draft=model.draft)[1] for _ in range(2)] == [0, 24]
     again = Head(model.runtime, 64, 64)
-    assert serve(model.reuse, model.target, A, draft=again) == (cold(A, drafts=True), 0)
-    assert serve(model.reuse, model.target, A, draft=again) == (cold(A, drafts=True), 24)
-    assert not model.draft.kv_store.used_pages  # The entries for the old one are gone.
+    request = Request(model.reuse, model.target, 0, A, draft=again)
+    assert request.run.start == 24 and not any(row.any() for row in again.rows(0, 0, 23))
+    request.end()
     other = Target(model.runtime)
     assert serve(model.reuse, other, A) == (cold(A), 0)
     assert serve(model.reuse, other, A) == (cold(A), 24)
@@ -388,6 +419,9 @@ def test_without_memory_the_prompt_is_not_stored(model, step):
     before = model.held()
     STEPS[step](model, HipError(2, "out of memory"))
     assert attempt(model).logits == cold(P, drafts=True)
+    # Without the hidden row, only the draft head lacks something.
+    assert [entry.tokens for entry in model.reuse._store] == ([] if step == "recurrent state" else [8])
+    model.reuse.clear()
     assert model.held() == before
 
 

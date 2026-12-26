@@ -98,6 +98,12 @@ class TekkenTokenizer:
         self._regex = regex.compile(self.pattern)
         self._encode_piece_cached = lru_cache(maxsize=65536)(self._encode_piece_uncached)
 
+    @property
+    def eos_token_id(self) -> int:
+        """``eos_id``, under the name that the server asks a tokenizer for."""
+
+        return self.eos_id
+
     # -- construction ------------------------------------------------------
     @classmethod
     def from_file(cls, path: str | Path) -> "TekkenTokenizer":

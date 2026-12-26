@@ -52,3 +52,19 @@ def test_a_requested_provider_still_fails_by_name(resolve) -> None:
     with pytest.raises(KeyError, match="unregistered speculative provider.*qwen4_exp_mtp"):
         resolve(provider="qwen4_exp_mtp", **{k: v for k, v in _TARGET.items() if k != "provider"},
                 quant="unregistered_layout")
+
+
+@pytest.mark.parametrize("tiled, variant, drafts", [
+    (True, "qwen4exp_gdn_rowsplit_prefill", True),
+    (True, None, False),  # The default tiled kernel keeps only the last state.
+    (False, "qwen4exp_gdn_rowsplit_prefill", False),
+    (False, None, False),  # The strict plan.
+])
+def test_a_profile_that_cannot_take_a_draft_back_says_so(tiled, variant, drafts) -> None:
+    from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
+
+    generator = Qwen4ExpGGUFTextGenerator.__new__(Qwen4ExpGGUFTextGenerator)
+    generator.backend = "hip_gfx1151"
+    generator.gdn_colwarps_prefill, generator.gdn_tile16_variant = tiled, variant
+    reason = generator.speculative_decline_reason
+    assert reason is None if drafts else "cannot be taken back" in reason

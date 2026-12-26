@@ -1,10 +1,9 @@
 """Public generation for dense Llama-family safetensors checkpoints.
 
 The path is prefill-then-decode on resident BF16 weights: one prompt pass fills
-the KV cache, then each step appends a token and reads the context back. Token
-selection is the shared :func:`hipengine.generation.sampling.select_token`, so
-temperature, top-k/top-p/min-p, logit bias and the history penalties mean here
-what they mean for every other generator.
+the KV cache, then each step appends a token and reads the context back. The
+cache stays from one request to the next, and a prompt goes on where it agrees.
+:class:`~hipengine.generation.session_text.SessionTextGenerator` does the rest.
 
 Requests this path cannot serve are refused with a named reason rather than
 quietly ignored, and the refusal names the capability instead of the model.
@@ -12,31 +11,25 @@ quietly ignored, and the refusal names the capability instead of the model.
 
 from __future__ import annotations
 
-import threading
 import time
+from contextlib import ExitStack
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.registry import (
-    FinishDetails,
-    GenerationOutput,
-    GenerationRequest,
-    register_text_generator,
-)
-from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
+from hipengine.generation.registry import GenerationRequest, register_text_generator
+from hipengine.generation.session_text import SessionTextGenerator, TextSession
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kvcache.prompt_parts import KVRows
 from hipengine.loading.llama_safetensors import (
     LlamaLoadedModel,
     load_llama_spec,
     materialize_llama_weights,
 )
 from hipengine.loading.safetensors import WeightIndex
-from hipengine.models.llama import LlamaCapabilityMiss, LlamaSpec
+from hipengine.models.llama import LlamaCapabilityMiss
 from hipengine.runtime.llama_dense import (
     LlamaDenseRunner,
     default_dense_context_length,
@@ -48,59 +41,91 @@ _LLAMA_DENSE_QUANT = "bf16"
 _LLAMA_DENSE_RESIDENT_PATH = "llama_dense_prefill_then_decode"
 
 
-@dataclass
-class LlamaDenseGenerator:
-    """Dense Llama decoder with a resident weight set and a per-request KV cache."""
+class LlamaSession(TextSession):
+    """The cache of the runner, with the tokens that it holds."""
 
-    model_path: str | Path
-    weight_index: WeightIndex
-    model_plugin: Any
-    backend: str = "hip_gfx1151"
-    context_length: int | None = None
-    #: An explicitly requested arithmetic profile. ``strict`` selects the exact
-    #: block attention; anything else -- including the default -- takes the tiled
-    #: kernel with the exact one as its fallback.
-    execution_profile: str | None = None
-    spec: LlamaSpec = field(init=False)
-    tokenizer: LlamaDenseTokenizer = field(init=False)
-    max_prompt_tokens: int = field(init=False)
-    _loaded: LlamaLoadedModel | None = field(default=None, init=False, repr=False)
-    _runner: LlamaDenseRunner | None = field(default=None, init=False, repr=False)
-    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
-    _closed: bool = field(default=False, init=False, repr=False)
-    _load_seconds: float | None = field(default=None, init=False, repr=False)
-    last_generation_seconds: float | None = field(default=None, init=False, repr=False)
+    stays = True
+    prefill_rows = 256
 
+    def __init__(self, runner: LlamaDenseRunner):
+        self.runner, self.runtime = runner, runner.runtime
+        self._tokens: list[int] = []
+
+    @property
+    def position(self) -> int:
+        return len(self._tokens)
+
+    @property
+    def held_tokens(self) -> tuple[np.ndarray, None]:
+        return np.asarray(self._tokens, np.int64), None
+
+    def kv_rows(self) -> list[KVRows]:
+        return self.runner.cache.rows()
+
+    def resume(self, tokens: Sequence[int], tags: Any = None) -> None:
+        self._tokens = [int(token) for token in tokens]
+        self.runner.cache.set_context_len(len(self._tokens))
+
+    def prefill_chunk(self, ids: Sequence[int], *, logits: bool, check: Any = None) -> np.ndarray | None:
+        found = self.runner.prefill(ids, start=self.position, logits="last" if logits else "none")
+        self._tokens += ids
+        return None if found is None else np.asarray(found[0], dtype=np.float32)
+
+    def step(self, token: int) -> np.ndarray:
+        logits = self.runner.decode_step(token, position=self.position)
+        self._tokens.append(token)
+        return logits
+
+
+class LlamaDenseGenerator(SessionTextGenerator):
+    """Dense Llama decoder with a resident weight set and a resident KV cache.
+
+    ``execution_profile`` is an explicitly requested arithmetic profile. ``strict`` selects
+    the exact block attention; anything else, including the default, takes the tiled kernel
+    with the exact one as its fallback.
+    """
+
+    family = "The dense Llama path"
     supports_speculative_mtp = False
-    supports_stream_many = False
     supports_resident_session_kv = False
-    supports_stream_logprobs = False
     supports_thinking_budget = False
-    server_plain_ar_max_active_requests = 1
     chat_template_family = "chatml"
-    # No text-level JSON-object closer: JSON answers are validated after
-    # generation, the same with reasoning on or off.
-    supports_json_object_close_forcing = False
     execution_path = _LLAMA_DENSE_RESIDENT_PATH
 
-    def __post_init__(self) -> None:
-        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
-        self.backend = resolve_backend(self.backend)
-        self.spec = load_llama_spec(self.weight_index)
-        self.execution_profile = self._validate_execution_profile(self.execution_profile)
-        self.context_length = (
+    def __init__(self, model_path: str | Path, weight_index: WeightIndex, model_plugin: Any,
+                 backend: str = "hip_gfx1151", context_length: int | None = None,
+                 execution_profile: str | None = None) -> None:
+        self.weight_index, self.model_plugin = weight_index, model_plugin
+        self.model_path = Path(weight_index.model_path).expanduser().resolve()
+        self.backend = resolve_backend(backend)
+        self.spec = load_llama_spec(weight_index)
+        self.execution_profile = self._validate_execution_profile(execution_profile)
+        super().__init__(
+            self._build_tokenizer(),
             # The default is what this machine can serve: the checkpoint's
             # positions, capped by the cache that fits beside the resident
             # weights. Both attention passes tile keys, so no kernel bound is
             # tighter than that -- only memory is.
-            default_dense_context_length(self.spec, self.weight_index)
-            if self.context_length is None
-            else self._validate_context(self.context_length)
+            default_dense_context_length(self.spec, weight_index)
+            if context_length is None
+            else self._validate_context(context_length),
         )
-        self.tokenizer = self._build_tokenizer()
-        self.max_prompt_tokens = min(
-            max_dense_prefill_tokens(self.spec, strict=self.strict_arithmetic), self.context_length
-        )
+        self._loaded: LlamaLoadedModel | None = None
+        self._runner: LlamaDenseRunner | None = None
+        self._session: LlamaSession | None = None
+        self._load_seconds: float | None = None
+
+    @property
+    def vocab_size(self) -> int:
+        return self.spec.vocab_size
+
+    @property
+    def context_length(self) -> int:
+        return self.max_sequence_length
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        return min(max_dense_prefill_tokens(self.spec, strict=self.strict_arithmetic), self.context_length)
 
     # -- construction ------------------------------------------------------
     @staticmethod
@@ -156,10 +181,7 @@ class LlamaDenseGenerator:
                     "the dense Llama context cannot change after the resident cache exists"
                 )
             return
-        self.context_length = requested
-        self.max_prompt_tokens = min(
-            max_dense_prefill_tokens(self.spec, strict=self.strict_arithmetic), requested
-        )
+        self.max_sequence_length = self.reuse.context = requested
 
     def declare_serving_capacity(self, capacity: int | None) -> None:
         """This path serves one request at a time; a wider width is refused."""
@@ -171,9 +193,6 @@ class LlamaDenseGenerator:
             )
 
     # -- text --------------------------------------------------------------
-    def tokenize(self, text: str) -> tuple[int, ...]:
-        return self.tokenizer.encode(str(text))
-
     def tokenize_chat(
         self,
         user: str,
@@ -188,8 +207,7 @@ class LlamaDenseGenerator:
     def count_tokens(self, text: str) -> int:
         return len(self.tokenize(text))
 
-    def decode(self, token_ids, *, skip_special: bool = False) -> str:
-        return self.tokenizer.decode(token_ids, skip_special=skip_special)
+    decode = SessionTextGenerator.detokenize
 
     # -- lifecycle ---------------------------------------------------------
     def _ensure_runner(self) -> LlamaDenseRunner:
@@ -205,59 +223,33 @@ class LlamaDenseGenerator:
             loaded.free()
             raise
         self._loaded = loaded
-        self._runner = runner
+        self._runner, self._session = runner, LlamaSession(runner)
         self._load_seconds = time.perf_counter() - started
         return runner
 
-    def close(self) -> None:
+    def prepare(self, *, max_sequence_length: int | None = None, sampling_params: Any = None) -> int:
         with self._lock:
             if self._closed:
-                return
-            self._closed = True
-            if self._runner is not None:
-                self._runner.close()
-                self._runner = None
+                raise RuntimeError("dense Llama generator is closed")
+            if max_sequence_length is not None:
+                self.declare_max_sequence_length(max_sequence_length)
+            self._ensure_runner()
+            return self.max_sequence_length
+
+    def _make_session(self, needed: int, prompt_length: int) -> LlamaSession:
+        return self._session
+
+    def close(self) -> None:
+        with self._lock, ExitStack() as steps:  # Last to first, and one that fails does not keep the others from running.
             if self._loaded is not None:
-                self._loaded.free()
-                self._loaded = None
+                steps.callback(self._loaded.free)
+            if self._runner is not None:
+                steps.callback(self._runner.close)
+            steps.callback(super().close)
+            self._loaded = self._runner = self._session = None
 
-    def _require_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("dense Llama generator is closed")
-
-    # -- generation --------------------------------------------------------
-    def generate(self, request: GenerationRequest) -> list[str]:
-        return [output.text for output in self.generate_detailed(request)]
-
-    def generate_detailed(self, request: GenerationRequest) -> tuple[GenerationOutput, ...]:
-        self._validate_request(request)
-        with self._lock:
-            self._require_open()
-            # Tokenize and bound-check every row before the resident weights
-            # load: an over-long prompt is cheaper to refuse than to load 66 GB
-            # for.
-            prompt_ids = tuple(
-                self._prompt_ids(request, row_index)
-                for row_index in range(len(request.prompts))
-            )
-            for ids in prompt_ids:
-                self._validate_prompt_length(len(ids), request.max_tokens)
-            runner = self._ensure_runner()
-            outputs: list[GenerationOutput] = []
-            for row_index in range(len(request.prompts)):
-                raise_if_generation_deadline_expired(request)
-                outputs.append(
-                    self._generate_row(runner, request, row_index, prompt_ids[row_index])
-                )
-            return tuple(outputs)
-
-    def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
-        prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
-        if not prompt_ids:
-            raise ValueError("the prompt produced no token ids")
-        return prompt_ids
-
-    def _validate_prompt_length(self, prompt_tokens: int, max_tokens: int) -> None:
+    # -- refusals ----------------------------------------------------------
+    def validate_length(self, prompt_tokens: int, max_tokens: int) -> None:
         if prompt_tokens > self.max_prompt_tokens:
             raise ValueError(
                 f"prompt of {prompt_tokens} tokens exceeds the {self.max_prompt_tokens}-token "
@@ -269,116 +261,14 @@ class LlamaDenseGenerator:
                 f"request needs more than {attention_limit} cached positions; "
                 "the selected exact attention kernel exceeds its shared-memory capacity"
             )
-        if prompt_tokens + max_tokens > self.context_length:
-            raise ValueError(
-                f"prompt of {prompt_tokens} tokens plus {max_tokens} generated "
-                f"tokens exceeds the {self.context_length}-token context"
-            )
+        super().validate_length(prompt_tokens, max_tokens)
 
-    def _generate_row(
-        self,
-        runner: LlamaDenseRunner,
-        request: GenerationRequest,
-        row_index: int,
-        prompt_ids: Sequence[int],
-    ) -> GenerationOutput:
-        started = time.perf_counter()
-
-        runner.reset()
-        logits = runner.prefill(prompt_ids)
-        if logits is None:
-            raise RuntimeError("the dense Llama prompt pass returned no logits")
-        row_logits = np.asarray(logits[0], dtype=np.float32)
-
-        state = self._sampling_state(request, prompt_ids, row_index)
-        generated: list[int] = []
-        finish_reason = "length"
-        eos_token_id: int | None = None
-        stop_ids = set(request.stop_token_ids)
-        configured_eos = (
-            self.tokenizer.eos_token_id if request.eos_token_id is None else int(request.eos_token_id)
-        )
-        sampler_mode = "greedy"
-
-        for step in range(request.max_tokens):
-            raise_if_generation_deadline_expired(request)
-            selection = select_token(
-                row_logits,
-                request,
-                state,
-                token_text_for_id=self.tokenizer.decode_token,
-            )
-            sampler_mode = "greedy" if request.temperature <= 0.0 else str(selection.mode.value)
-            token_id = int(selection.token_id)
-            generated.append(token_id)
-            if token_id in stop_ids:
-                finish_reason = "stop"
-                eos_token_id = token_id
-                break
-            if not request.ignore_eos and token_id == configured_eos:
-                finish_reason = "stop"
-                eos_token_id = token_id
-                break
-            if step + 1 >= request.max_tokens:
-                break
-            row_logits = runner.decode_step(token_id)
-
-        text = self.tokenizer.decode(generated, skip_special=False)
-        self.last_generation_seconds = time.perf_counter() - started
-        return GenerationOutput(
-            text=text,
-            generated_token_ids=tuple(generated),
-            prompt_tokens=len(prompt_ids),
-            finish_details=FinishDetails(
-                reason=finish_reason,
-                eos_token_id=eos_token_id,
-                length_limit=request.max_tokens if finish_reason == "length" else None,
-                sampler_mode=sampler_mode,
-                phase="decode",
-            ),
-        )
-
-    def _sampling_state(
-        self,
-        request: GenerationRequest,
-        prompt_ids: Sequence[int],
-        row_index: int,
-    ) -> RowSamplingState:
-        return RowSamplingState(
-            prompt_tokens=prompt_ids,
-            seed=row_seed_for_index(request, row_index),
-            row_index=row_index,
-        )
-
-    # -- refusals ----------------------------------------------------------
-    def _validate_request(self, request: GenerationRequest) -> None:
-        blockers: list[str] = []
-        if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
-        if request.tool_call_constraint is not None:
-            blockers.append("tool-call constraints")
-        if request.json_object_close_forcing:
-            blockers.append("json_object close forcing")
-        if request.thinking_hard_token_cap is not None or request.thinking_close_token_ids:
-            blockers.append("thinking budgets")
-        if request.forced_tokens_pending or request.post_thinking_forced_tokens_pending:
-            blockers.append("forced-token queues")
-        if request.stop_token_sequences:
-            blockers.append("multi-token stop sequences")
-        if request.force_sequence_completion_token_sequences:
-            blockers.append("forced sequence completion")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
-        if request.resident_session_key is not None:
-            blockers.append("resident session KV")
+    def validate_request(self, request: GenerationRequest) -> None:
+        super().validate_request(request)
         if request.speculative_mtp_static_eligibility is not None or request.speculative_mtp_automatic:
-            blockers.append("speculative MTP")
+            raise NotImplementedError(f"{self.family} does not implement speculative MTP")
         if request.kv_storage not in {"auto", "bf16"}:
-            blockers.append(f"kv_storage={request.kv_storage!r} (this path stores BF16)")
-        if blockers:
-            raise NotImplementedError(
-                "the dense Llama path does not implement: " + ", ".join(blockers)
-            )
+            raise NotImplementedError(f"{self.family} stores BF16 K/V, not kv_storage={request.kv_storage!r}")
 
 
 def _make_generator(

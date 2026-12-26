@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 import os
 import sys
 import time
+from functools import partial
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -37,6 +38,7 @@ from hipengine.kernels.hip_gfx1100.speculative.dflash_accept import (
 from hipengine.runtime.gguf_target_graph_alias import native_target_graph_alias
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.loading.materialize import float_array_to_bf16_bits
+from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.mtp_sampled_accept import (
     chain_edge_rows,
@@ -106,7 +108,6 @@ from hipengine.speculative.interfaces import (
     TargetVerifyBuffers,
 )
 from hipengine.speculative.mtp import MtpProposalContext
-from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
 from hipengine.speculative.provider import (
     SpeculativeRequestSemantics,
     validate_staged_target_adapter,
@@ -300,24 +301,6 @@ class _MTP2ProviderGroup:
     provider: Any
     provider_pool_key: Any | None
     request_ids: set[int]
-
-
-def _trace_prefix_checkpoint(message: str) -> None:
-    """Echo prefix-checkpoint capture activity under the opt-in trace flag.
-
-    The capture is silent by design -- a checkpoint is an optimization and a
-    request must not fail because one could not be taken -- which leaves a
-    swallowed failure indistinguishable from capture being switched off. This is
-    the operator's way to tell those apart.
-    """
-
-    try:
-        if os.environ.get("HIPENGINE_MTP2_TRACE_DECLINE", "").strip() not in {"", "0"}:
-            print(f"[mtp2-prefix-checkpoint] {message}", file=sys.stderr, flush=True)
-    except Exception:
-        # Diagnostics never fail a request: an operator-visible line is not
-        # worth a partially-mutated prefill.
-        pass
 
 
 @dataclass(slots=True)
@@ -945,15 +928,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             int, SpeculativeMTPStaticEligibility
         ] = {}
         self._prompt_hidden_rows: dict[int, np.ndarray] = {}
-        # Prefix-checkpoint capture. The store is built lazily on the first
-        # capture, and both halves of the key come from the runner: the block
-        # size decides which boundary is worth taking, and the block ids are
-        # what a later lookup validates. With no capacity or no key provider the
-        # capture is off, which is the default until the runner wires them.
-        self.prefix_checkpoint_capacity: int | None = 0
-        self.prefix_checkpoint_block_size: int = 0
-        self.prefix_checkpoint_key: Any = None
-        self._prefix_checkpoint_store_instance: PrefixCheckpointStore | None = None
         self._prompt_streaming_sinks: dict[int, _StreamingNextNPromptSink] = {}
         self._prompt_streaming_group_keys: dict[int, tuple[int, ...]] = {}
         self._prompt_streaming_norm_buffers: dict[int, DeviceBuffer] = {}
@@ -1513,7 +1487,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         """Open exact shifted NextN sinks before target prompt prefill."""
 
         ids = tuple(int(value) for value in request_ids)
-        _trace_prefix_checkpoint(f"begin_prompt_streaming ids={ids}")
         if not ids or len(set(ids)) != len(ids):
             raise ValueError("streaming prompt request IDs must be non-empty and unique")
         if any(request_id not in self._intents for request_id in ids):
@@ -1566,24 +1539,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             for row in rows:
                 row.mtp2_prompt_fallback_reason = "physical_streaming_category_rejected"
             return None
-        # A reused prefix has no prompt rows to prime from, so such a row is
-        # refused unless a checkpoint captured at that boundary can be restored
-        # and its suffix streamed -- see _restore_prefix_checkpoint_for_streaming.
-        restorable = set(self.restorable_prefix_rows(rows))
-        if any(
-            row.lease is None
-            or (
-                int(row.prefix_reused_tokens) > 0
-                and int(row.request_id) not in restorable
-            )
-            for row in rows
-        ):
-            for row in rows:
-                if (
-                    int(getattr(row, "prefix_reused_tokens", 0)) > 0
-                    and int(row.request_id) not in restorable
-                ):
-                    row.mtp2_prompt_fallback_reason = "prefix_reuse_k0"
+        if any(row.lease is None for row in rows):
             return None
         targets = tuple(row.lease.session for row in rows)
         if any(not self._target_profile_supported(target) for target in targets):
@@ -1737,85 +1693,33 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                     )
                     return int(norm_buffer.ptr)
 
-                # The sink is the route the served engine primes a provider
-                # through, so this is the hook a first-turn prefix-cache hit
-                # depends on; the catch-up walks only run on the attach paths.
-                # The callback is bound to this request rather than read from
-                # adapter state, so two sinks in flight cannot swap rows.
-                def capture_streamed_prefix(
-                    boundary: int,
-                    boundary_hidden_ptr: int,
-                    *,
-                    request_id: int = int(request_id),
-                    prompt_ids: tuple[int, ...] = tuple(row.prompt_ids),
-                    provider: Any = group.provider,
-                    target: Any = target,
-                    hidden_nbytes: int = int(hidden_nbytes),
-                ) -> None:
-                    self._capture_prefix_checkpoint(
-                        provider,
-                        request_id,
-                        prompt_ids,
-                        None,
-                        int(boundary),
-                        DeviceBuffer(int(boundary_hidden_ptr), hidden_nbytes),
-                        target,
-                    )
-
-                # A prefix-cache hit is prefilled only after the reused prefix,
-                # so its provider state comes from the checkpoint a previous turn
-                # captured at that boundary: restore it, then stream the suffix
-                # the target is about to run. The sink feeds tokens[0] against
-                # the row it carries, so the suffix sink starts at the boundary
-                # with the checkpoint's boundary row as the carried row.
-                sink_tokens = row.prompt_ids
-                sink_start_position = 0
-                sink_initial_hidden = None
-                reused = int(getattr(row, "prefix_reused_tokens", 0) or 0)
-                if reused > 0:
-                    restored = self._restore_prefix_checkpoint_for_streaming(
-                        row,
-                        int(request_id),
-                        reused,
-                        provider=group.provider,
-                        hidden_size=int(hidden_size),
-                    )
-                    if restored is None:
-                        # The checkpoint is absent, stale, or cannot be put back
-                        # into a provider slot. The row's reason is already
-                        # recorded; it decodes autoregressively like every hit
-                        # row does today instead of failing its request.
-                        self._free_prompt_streaming_norm_buffer(
-                            int(request_id),
-                            target=target,
-                        )
-                        group.provider.release_request(request_id)
-                        group.request_ids.discard(request_id)
-                        self._prompt_streaming_group_keys.pop(request_id, None)
-                        created.remove(request_id)
-                        self._retire_prompt_claims((request_id,))
-                        continue
-                    sink_tokens, sink_start_position, sink_initial_hidden = restored
+                # After a stored beginning, the target reads only the rest. The drafter begins
+                # there too, with what is stored of it.
+                drafter = row.drafter
+                if drafter.start and not self._resume_drafter(row, request_id, group.provider.executor):
+                    self._free_prompt_streaming_norm_buffer(request_id, target=target)
+                    group.provider.release_request(request_id)
+                    group.request_ids.discard(request_id)
+                    self._prompt_streaming_group_keys.pop(request_id, None)
+                    created.remove(request_id)
+                    self._retire_prompt_claims((request_id,))
+                    continue
+                known = 0 if drafter.copy is None else drafter.copy.prefix_len
                 sink = _StreamingNextNPromptSink(
                     request_id=request_id,
-                    prompt_tokens=sink_tokens,
+                    prompt_tokens=row.prompt_ids[drafter.start:],
                     hidden_size=hidden_size,
                     executor=group.provider.executor,
                     runtime=target.runtime,
                     checkpoint=checkpoint,
-                    start_position=int(sink_start_position),
-                    initial_hidden=sink_initial_hidden,
+                    start_position=drafter.start,
+                    initial_hidden=drafter.copy.hidden if known and known == drafter.start else None,
                     transform_hidden_rows=transform_hidden_rows,
                     max_chunk_rows=capacity,
-                    prefix_capture=(
-                        capture_streamed_prefix
-                        if self.prefix_checkpoint_capacity is None or self.prefix_checkpoint_capacity > 0
-                        else None
-                    ),
-                    capture_boundary=self._prefix_checkpoint_boundary(
-                        len(tuple(row.prompt_ids))
-                    ),
+                    prefix_capture=partial(self._copy_drafter, group.provider.executor, request_id, drafter),
+                    capture_ends=partial(self._drafter_ends, drafter),
                 )
+                drafter.copy = None  # The provider has it now.
                 self._prompt_streaming_sinks[request_id] = sink
         except Exception:
             self._abort_prompt_streaming(tuple(created), stream=0)
@@ -1854,11 +1758,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         stream: int = 0,
     ) -> None:
         """Commit carried prompt rows or roll back every provider/sink owner."""
-
-        _trace_prefix_checkpoint(
-            f"finish_prompt_streaming ids={tuple(int(v) for v in request_ids)} "
-            f"success={bool(success)}"
-        )
 
         ids = tuple(int(value) for value in request_ids)
         if not success:
@@ -2172,16 +2071,10 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             # The prompt finish returned no hidden rows and this row owns no
             # provider state: record why, because a row in this state is refused
             # by every later capability call and would otherwise publish no
-            # reason at all. A reused prefix is the common cause -- the reused
-            # tokens are never prefilled, so the full-prompt rows a provider
-            # needs cannot exist.
+            # reason at all.
             row = self.owner._row(rid)
             if row is not None and getattr(row, "mtp2_prompt_fallback_reason", None) is None:
-                row.mtp2_prompt_fallback_reason = (
-                    "prefix_reuse_k0"
-                    if int(getattr(row, "prefix_reused_tokens", 0) or 0) > 0
-                    else "prompt_hidden_rows_unavailable"
-                )
+                row.mtp2_prompt_fallback_reason = "prompt_hidden_rows_unavailable"
             return
         rows = np.ascontiguousarray(hidden, dtype=np.float32)
         expected_rows = len(tuple(prompt_ids))
@@ -2474,10 +2367,10 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         row = self.owner._row(rid)
         reused = int(getattr(row, "prefix_reused_tokens", 0) or 0)
         if reused > 0:
-            # A prefix-cache hit is prefilled only after the reused prefix, so
-            # its provider state cannot come from prompt rows at all: it comes
-            # from the checkpoint a previous turn captured at this boundary.
-            return self._restored_priming_source(row, rid, reused)
+            # The target reads only the rest of this prompt, and the drafter can
+            # follow only while it does. After that there are no rows to begin with.
+            answered = getattr(getattr(row, "slot", None), "generated_ids", None)
+            return PRIMING_SOURCE_RESTORED, "provider_state_absent" if answered else None
         buffered = self._prompt_hidden_rows.get(rid)
         if buffered is None:
             return PRIMING_SOURCE_ABSENT, "provider_state_absent"
@@ -2499,138 +2392,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         if generated > 1:
             return PRIMING_SOURCE_BUFFERED, "prompt_buffer_stale_k0"
         return PRIMING_SOURCE_BUFFERED, None
-
-    def _restored_priming_source(
-        self,
-        row: Any,
-        request_id: int,
-        reused: int,
-    ) -> tuple[str, str | None]:
-        """Classify a prefix-cache hit row's restored-checkpoint source.
-
-        The checkpoint is content, not ownership: it is keyed by the token
-        prefix and validated against the row's current block ids, so a hit whose
-        ids have moved is a miss rather than a restore into the wrong blocks.
-        The currency rule is the same one the buffered source carries -- a
-        restore lands the provider at the boundary, which is the row's current
-        position only while the row has generated at most that first token.
-        """
-
-        checkpoint = self._lookup_prefix_checkpoint(row, request_id, reused)
-        if checkpoint is None:
-            return PRIMING_SOURCE_RESTORED, "restored_checkpoint_absent_k0"
-        slot = getattr(row, "slot", None)
-        generated = (
-            len(tuple(getattr(slot, "generated_ids", ()) or ()))
-            if slot is not None
-            else 0
-        )
-        if generated > 1:
-            return PRIMING_SOURCE_RESTORED, "restored_checkpoint_stale_k0"
-        if checkpoint.boundary_hidden is None:
-            # A restore without the boundary row cannot hand the first draft
-            # step the row it consumes, so the row is served autoregressively.
-            return PRIMING_SOURCE_RESTORED, "restored_checkpoint_hidden_absent_k0"
-        # The checkpoint is complete and current, and the sink that streams the
-        # row's suffix is built from it at activation (see
-        # _restore_prefix_checkpoint_for_streaming), so the row can prime.
-        return PRIMING_SOURCE_RESTORED, None
-
-    def restorable_prefix_rows(self, rows: Any) -> tuple[int, ...]:
-        """Request ids whose reused prefix has a checkpoint that can be restored.
-
-        A pure query: it validates the checkpoint the same way priming does
-        without restoring or consuming anything, so the runner can decide
-        whether a hit row may claim a provider before it opens a sink.
-        """
-
-        restorable: list[int] = []
-        for row in rows:
-            reused = int(getattr(row, "prefix_reused_tokens", 0) or 0)
-            if reused <= 0:
-                continue
-            request_id = int(row.request_id)
-            checkpoint = self._lookup_prefix_checkpoint(row, request_id, reused)
-            if checkpoint is None or checkpoint.boundary_hidden is None:
-                continue
-            restorable.append(request_id)
-        return tuple(restorable)
-
-    def _restore_prefix_checkpoint_for_streaming(
-        self,
-        row: Any,
-        request_id: int,
-        reused: int,
-        *,
-        provider: Any,
-        hidden_size: int,
-    ) -> tuple[tuple[int, ...], int, Any] | None:
-        """Restore a hit row's checkpoint and return its warm sink inputs.
-
-        Returns ``(suffix_tokens, start_position, initial_hidden)`` for the sink
-        that will stream the suffix the target is about to prefill, or ``None``
-        after recording why the row cannot be primed. The caller then releases
-        the provider slot, and the request goes on without drafts. A device
-        fault is raised: the target runs on the same device.
-        """
-
-        checkpoint = self._lookup_prefix_checkpoint(row, request_id, reused)
-        if checkpoint is None:
-            row.mtp2_prompt_fallback_reason = "restored_checkpoint_absent_k0"
-            return None
-        if checkpoint.boundary_hidden is None:
-            # Without the boundary row there is nothing for the first draft step
-            # to consume, so the restored provider would draft from a position
-            # the walk never reached.
-            row.mtp2_prompt_fallback_reason = "restored_checkpoint_hidden_absent_k0"
-            return None
-        restore = getattr(provider.executor, "restore_prefix_state", None)
-        if not callable(restore):
-            row.mtp2_prompt_fallback_reason = "restored_checkpoint_unrestorable_k0"
-            return None
-        try:
-            restore(checkpoint, int(request_id))
-        except Exception as exc:
-            if is_device_fault(exc):
-                raise
-            row.mtp2_prompt_fallback_reason = "restored_checkpoint_restore_failed_k0"
-            return None
-        prompt_ids = tuple(int(token) for token in row.prompt_ids)
-        prefix_len = int(checkpoint.prefix_len)
-        initial_hidden = Tensor.from_handle(
-            int(checkpoint.boundary_hidden.ptr),
-            (1, int(hidden_size)),
-            DType.BF16,
-            Device("hip", 0),
-        )
-        return prompt_ids[prefix_len:], prefix_len, initial_hidden
-
-    def _lookup_prefix_checkpoint(
-        self,
-        row: Any,
-        request_id: int,
-        reused: int,
-    ) -> Any | None:
-        """Return the validated checkpoint for this row's reused prefix, if any."""
-
-        store = getattr(self, "_prefix_checkpoint_store_instance", None)
-        if store is None:
-            return None
-        key_provider = getattr(self, "prefix_checkpoint_key", None)
-        if not callable(key_provider):
-            return None
-        prompt_ids = tuple(getattr(row, "prompt_ids", ()) or ())
-        if len(prompt_ids) < int(reused):
-            return None
-        try:
-            block_ids = key_provider(int(request_id), int(reused))
-        except Exception as exc:
-            if is_device_fault(exc):
-                raise
-            return None
-        if not block_ids:
-            return None
-        return store.get(prompt_ids[: int(reused)], tuple(block_ids))
 
     def _note_capability_readiness(
         self,
@@ -6654,22 +6415,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         self._prompt_hidden_rows.pop(rid, None)
         self._disabled_requests.discard(rid)
 
-    def discard_prefix_checkpoint(self, tokens: Sequence[int], block_ids: Sequence[int] | None = None) -> None:
-        store = getattr(self, "_prefix_checkpoint_store_instance", None)
-        if store is not None:
-            store.drop(tokens, block_ids)
-
-    def has_prefix_checkpoint(
-        self, tokens: Sequence[int], block_ids: Sequence[int],
-    ) -> bool:
-        store = getattr(self, "_prefix_checkpoint_store_instance", None)
-        checkpoint = None if store is None else store.peek(tokens, block_ids)
-        return checkpoint is not None and getattr(checkpoint, "boundary_hidden", None) is not None
-
     def close(self) -> None:
-        store = getattr(self, "_prefix_checkpoint_store_instance", None)
-        if store is not None:
-            store.clear()
         if self._prompt_streaming_sinks:
             self._abort_prompt_streaming(
                 tuple(self._prompt_streaming_sinks),
@@ -6835,13 +6581,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         targets: Sequence[Any],
     ) -> dict[int, DeviceBuffer]:
         prompt_lengths = tuple(len(row.prompt_ids) for row in rows)
-        boundaries = tuple(
-            self._prefix_checkpoint_boundary(length) for length in prompt_lengths
-        )
-        _trace_prefix_checkpoint(
-            f"walk batch rows={len(rows)} lengths={prompt_lengths} "
-            f"boundaries={boundaries}"
-        )
         hidden_size = int(provider.executor.hidden_size)
         count = len(rows)
         hidden_batch = malloc(
@@ -6908,27 +6647,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                         active_tokens,
                         (position,) * len(active),
                         hidden,
-                    )
-                for offset, index in enumerate(active):
-                    boundary = boundaries[index]
-                    if not boundary or position + 1 != boundary:
-                        continue
-                    # The rows are packed into the batch buffer in active order,
-                    # not at their own index, so the slice is the row's offset
-                    # within this iteration's active set.
-                    request_id = request_ids[index]
-                    self._capture_prefix_checkpoint(
-                        provider,
-                        request_id,
-                        tuple(rows[index].prompt_ids),
-                        self._prompt_hidden_rows[request_id],
-                        boundary,
-                        DeviceBuffer(
-                            hidden_batch.ptr
-                            + offset * hidden_size * DType.BF16.itemsize,
-                            hidden_size * DType.BF16.itemsize,
-                        ),
-                        targets[index],
                     )
             for request_id, row, target in zip(request_ids, rows, targets, strict=True):
                 bits = np.ascontiguousarray(
@@ -7033,11 +6751,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         hidden_size = int(provider.executor.hidden_size)
         if rows.shape != (len(tuple(prompt_ids)), hidden_size):
             raise ValueError("GGUF MTP2 prompt hidden rows do not align")
-        boundary = self._prefix_checkpoint_boundary(len(tuple(prompt_ids)))
-        _trace_prefix_checkpoint(
-            f"walk single request={request_id} length={len(tuple(prompt_ids))} "
-            f"boundary={boundary}"
-        )
         hidden_buffer = malloc(hidden_size * DType.BF16.itemsize, runtime=target.runtime)
         try:
             zero_bits = np.zeros((hidden_size,), dtype=np.uint16)
@@ -7068,18 +6781,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                     ),
                     return_logits=False,
                 )
-                if boundary and position + 1 == boundary:
-                    # The cursor is at the boundary now, so this is the one
-                    # iteration that can snapshot it.
-                    self._capture_prefix_checkpoint(
-                        provider,
-                        request_id,
-                        prompt_ids,
-                        rows,
-                        boundary,
-                        hidden_buffer,
-                        target,
-                    )
             final_hidden_bits = np.ascontiguousarray(
                 float_array_to_bf16_bits(rows[-1]),
                 dtype=np.uint16,
@@ -7095,135 +6796,31 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             free(hidden_buffer, runtime=target.runtime)
             raise
 
-    def _prefix_checkpoint_boundary(self, prompt_length: int) -> int:
-        """Return the block-aligned prefix length to checkpoint, or 0 for none.
+    @staticmethod
+    def _drafter_ends(drafter: DrafterPrompt) -> Sequence[int]:
+        """Where to copy the drafter's state. A prompt can settle that after its stream was opened."""
 
-        The prefix cache only matches whole blocks, so a checkpoint taken at the
-        prompt's end would never be looked up: the reusable prefix stops at the
-        last full block. The block size belongs to the runner (it is the radix
-        cache's), so this returns 0 -- capture disabled -- until the runner
-        publishes it, which keeps the default behavior unchanged.
-        """
+        return drafter.ends()
 
-        block = int(getattr(self, "prefix_checkpoint_block_size", 0) or 0)
-        if block <= 0:
-            return 0
-        return (int(prompt_length) // block) * block
+    @staticmethod
+    def _copy_drafter(executor: Any, request_id: int, drafter: DrafterPrompt, end: int, hidden: int) -> None:
+        """Copy the drafter's state after ``end`` tokens. ``hidden`` is the target's row before that."""
 
-    def _prefix_checkpoint_store(self, provider: Any) -> PrefixCheckpointStore | None:
-        """Return the capture store, or None when capture is not configured.
+        row = DeviceBuffer(hidden, int(executor.hidden_size) * DType.BF16.itemsize)
+        drafter.copies[end] = executor.snapshot_prefix_state(request_id, prefix_len=end, boundary_hidden=row)
 
-        Built on first use because the release callback belongs to the
-        provider's executor, which owns the buffers the store holds. A
-        provider whose executor cannot release a checkpoint does not get a
-        store at all rather than one that would leak.
-        """
+    @staticmethod
+    def _resume_drafter(row: Any, request_id: int, executor: Any) -> bool:
+        """Put the stored state of the drafter back. If that fails, the request goes on without drafts."""
 
-        capacity = getattr(self, "prefix_checkpoint_capacity", 0)
-        if capacity is not None:
-            capacity = int(capacity)
-        if capacity is not None and capacity <= 0:
-            return None
-        store = getattr(self, "_prefix_checkpoint_store_instance", None)
-        if store is not None:
-            return store
-        release = getattr(provider.executor, "release_prefix_state", None)
-        if not callable(release):
-            return None
-        store = PrefixCheckpointStore(capacity=capacity, release=release)
-        self._prefix_checkpoint_store_instance = store
-        return store
-
-    def _capture_prefix_checkpoint(
-        self,
-        provider: Any,
-        request_id: int,
-        prompt_ids: Sequence[int],
-        rows: np.ndarray | None,
-        boundary: int,
-        hidden_buffer: DeviceBuffer,
-        target: Any,
-    ) -> None:
-        """Store provider state at a block-aligned prefix boundary.
-
-        Two routes reach this with the provider cursor at the boundary. The
-        catch-up walk passes ``rows`` and the row that produces the token *after*
-        the prefix is ``rows[boundary - 1]``, which is staged into
-        ``hidden_buffer`` here. The streaming prompt sink passes ``rows=None``
-        and a ``hidden_buffer`` that already points at the chunk's boundary row
-        in device memory, because that row is what the sink would feed next. The
-        snapshot takes its own copy in both cases.
-
-        A capture that cannot be taken is skipped: the checkpoint is an
-        optimization, and a later turn then misses and decodes without drafts.
-        A device fault is raised, because the request runs on the same device.
-        """
-
-        store = self._prefix_checkpoint_store(provider)
-        if store is None:
-            _trace_prefix_checkpoint(
-                f"skipped prefix={boundary}: capture disabled or unreleasable"
-            )
-            return
-        key_provider = getattr(self, "prefix_checkpoint_key", None)
-        if not callable(key_provider):
-            _trace_prefix_checkpoint(f"skipped prefix={boundary}: no key provider")
-            return
         try:
-            block_ids = key_provider(int(request_id), int(boundary))
-        except Exception as exc:
-            if is_device_fault(exc):
+            executor.restore_prefix_state(row.drafter.copy, request_id, row.drafter.start)
+        except Exception as error:
+            if is_device_fault(error):  # The target runs on the same device.
                 raise
-            _trace_prefix_checkpoint(f"skipped prefix={boundary}: key provider raised")
-            return
-        if not block_ids:
-            _trace_prefix_checkpoint(f"skipped prefix={boundary}: no block ids")
-            return
-        hidden_size = int(provider.executor.hidden_size)
-        if rows is not None:
-            boundary_bits = np.ascontiguousarray(
-                float_array_to_bf16_bits(rows[boundary - 1]),
-                dtype=np.uint16,
-            )
-            copy_host_array_to_device(
-                DeviceBuffer(hidden_buffer.ptr, boundary_bits.nbytes),
-                boundary_bits,
-                boundary_bits.nbytes,
-                runtime=target.runtime,
-            )
-        snapshot = getattr(provider.executor, "snapshot_prefix_state", None)
-        if not callable(snapshot):
-            _trace_prefix_checkpoint(
-                f"skipped prefix={boundary}: executor cannot snapshot"
-            )
-            return
-        try:
-            checkpoint = snapshot(
-                int(request_id),
-                prefix_len=int(boundary),
-                boundary_hidden=DeviceBuffer(
-                    hidden_buffer.ptr, hidden_size * DType.BF16.itemsize
-                ),
-            )
-        except Exception as exc:
-            # Silent to the request, visible to an operator: a swallowed capture
-            # failure is otherwise indistinguishable from capture being off.
-            if is_device_fault(exc):
-                raise
-            _trace_prefix_checkpoint(
-                f"capture failed at prefix={boundary}: {type(exc).__name__}:{exc}"
-            )
-            return
-        store.put(tuple(prompt_ids[:boundary]), tuple(block_ids), checkpoint)
-        # A provider capture can add device residency after the target boundary
-        # was retained. Re-evaluate the shared owner budget on this transition.
-        trim = getattr(getattr(self, "owner", None), "_trim_prefix_snapshots", None)
-        if callable(trim):
-            trim()
-        _trace_prefix_checkpoint(
-            f"captured prefix={boundary} blocks={len(tuple(block_ids))} "
-            f"held={len(store)}"
-        )
+            row.mtp2_prompt_fallback_reason = "restored_checkpoint_restore_failed_k0"
+            return False
+        return True
 
     def _drop_request(self, request_id: int, *, disable: bool) -> None:
         rid = int(request_id)

@@ -228,7 +228,8 @@ The gfx1100 defaults-only direct and HTTP checks are complete. Both exercised th
 planar Q6 root at eight requests and a non-divisible packed width; outputs matched
 the registered four-row composition and allocations returned to baseline. The
 same width-eight Japanese translation case disagreed with autoregressive decode
-under both chunk policies; investigate that separately under R0509. See the
+under both chunk policies. That came from the packed planar-Q6 prefill projection and is
+[repaired](../worklog/entries/20261121T032539.131734Z-lhl-r0509-packed-q6-prefill-2ccb11.md). See the
 [gfx1100 validation record](../worklog/entries/20261120T192048.812558Z-lhl-gfx1100-planar-q6-chunks-d4b9e8.md).
 
 Done when: exercise `LLM.generate()` and `hipengine serve` on gfx1151 with default
@@ -1410,40 +1411,6 @@ policy is chosen; no arbitrary default ceiling is added by this cleanup. Validat
 policy on both sides of its limit and an unrelated size through `LLM.generate()`. Live Surya
 validation also needs a locally available checkpoint; the current local cache lacks
 `datalab-to/surya-ocr-2`.
-
-### R0509 — Choose shared target/provider checkpoint memory accounting
-
-Owner: `scripts/int8_mtp_prefix_gate.py`.
-
-Scope: `_evict_prefix_snapshot`, `discard_prefix_checkpoint`;
-`HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES`.
-
-**Current implementation:** trimming counts target and all provider device owners,
-including unpaired provider records and target arena padding. Idle arena pools consume
-remaining allowance; quarantine is charged but never reclaimed before retirement.
-Provider host KV has a separate allowance of the same configured size; DMS target cache
-snapshots consume that host allowance too. Default provider capture now uses owner
-byte budgets instead of an independent entry cap. Explicit positive caps and zero-disable
-remain rollback controls until same-route server parity is repaired. Implementation:
-`worklog/entries/20261106T022713.106769Z-lhl-r0509-owner-cap-ae5d66.md`.
-Capture/overwrite and public pressure evidence:
-`worklog/entries/20261106T021942.247074Z-lhl-r0509-dms-pressure-1825e3.md`.
-
-Public dense and DMS pressure checks exercise real 512-token reuse, speculative cycles
-and zero tracked allocations after close. Fresh/resumed INT8 token differences disappear
-when both paths select direct-INT8 prefill; default fresh prefill uses a transient BF16
-oracle instead. This diagnostic does not change the arithmetic default or establish its
-numerical quality. On gfx1100, the separate eight-request Japanese translation
-mismatch traced to the grouped planar-Q6 hipBLASLt prefill projection, not to
-checkpoint restore. The [scoped repair](../worklog/entries/20261121T032539.131734Z-lhl-r0509-packed-q6-prefill-2ccb11.md)
-restores parity across the canonical seven- and eight-request HTTP suite. The
-post-fix compact-INT8 radix gate also passed all four categories with 512-token
-prefix hits, speculative cycles and matching prefix-reusing AR outputs.
-
-Done when: decide whether to retain the explicit entry-cap and zero-disable
-controls across supported backends. Before removing either control, run the
-same-route server parity gate on each affected backend and preserve shared
-budget pressure, overwrite, target eviction and shutdown-release coverage.
 
 ### R0515 — Decide retirement of the Gemma 4 gate/up MMQ rollback
 

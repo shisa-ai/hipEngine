@@ -56,6 +56,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
 from hipengine.kernels.hip_gfx1100.rotary.dense_rope import (
     dense_rope_positions_bf16_inplace,
 )
+from hipengine.kvcache.prompt_parts import KVRows
 from hipengine.loading.llama_safetensors import LlamaLoadedModel
 from hipengine.quant.bf16_12bit import MAX_ESCAPE_FRACTION
 from hipengine.runtime.context_length import default_context_length
@@ -222,6 +223,11 @@ class LlamaKVCache:
         self.set_context_len(0)
 
     # -- geometry ----------------------------------------------------------
+    def rows(self) -> list[KVRows]:
+        """Each buffer, as stored prompts copy it."""
+
+        return [KVRows(int(buffer.ptr), self._row_bytes, self.max_context) for buffer in (*self._key, *self._value)]
+
     @property
     def nbytes(self) -> int:
         return 2 * self.spec.num_hidden_layers * self._layer_bytes
@@ -430,19 +436,22 @@ class LlamaDenseRunner(LlamaPrefillRunner):
         *,
         capture: "DMSCaptureSink | None" = None,
         logits: str | Sequence[int] = "last",
+        start: int = 0,
     ) -> np.ndarray | None:
-        """Run one prompt from position 0 and populate the cache."""
+        """Run the tokens of one prompt from ``start`` on and populate the cache, which has the rows before."""
 
         tokens = np.ascontiguousarray(token_ids, dtype=np.int64).reshape(-1)
         rows = int(tokens.size)
         if rows <= 0:
             raise ValueError("a prefill needs at least one token")
-        if rows > self.max_context:
+        if start + rows > self.max_context:
             raise ValueError(
-                f"prompt of {rows} tokens exceeds the cache capacity of {self.max_context}"
+                f"prompt of {start + rows} tokens exceeds the cache capacity of {self.max_context}"
             )
-        result = super().prefill(tokens, capture=capture, kv_cache=self.cache, logits=logits)
-        self.cache.set_context_len(rows)
+        if start > self.cache.context_len:
+            raise ValueError(f"the cache has {self.cache.context_len} rows, not the {start} before this prompt part")
+        result = super().prefill(tokens, capture=capture, kv_cache=self.cache, logits=logits, start=start)
+        self.cache.set_context_len(start + rows)
         return result
 
     def decode_step(self, token_id: int, *, position: int | None = None) -> np.ndarray:

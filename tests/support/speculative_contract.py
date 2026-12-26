@@ -146,7 +146,7 @@ def observed(output) -> tuple:
         for item in output.token_logprobs or ()))
 
 
-def reference(request: GenerationRequest, tokenizer: Tokenizer) -> GenerationOutput:
+def reference(request: GenerationRequest, tokenizer: Tokenizer, *, end_is_text: bool = False) -> GenerationOutput:
     """Decode ``request`` one token at a time with the shared selection rules."""
 
     if request.eos_token_id is None:
@@ -154,7 +154,7 @@ def reference(request: GenerationRequest, tokenizer: Tokenizer) -> GenerationOut
     prompt = list(request.prompts[0])
     state = row_sampling_state(request, prompt)
     grammar = None if request.grammar is None else GrammarSession(tokenizer.grammar, request.grammar)
-    out, logprobs = [], []
+    out, logprobs, hidden = [], [], 0
     while len(out) < request.max_tokens:
         scores = target_scores(prompt + out)
         if grammar is not None:
@@ -172,12 +172,15 @@ def reference(request: GenerationRequest, tokenizer: Tokenizer) -> GenerationOut
             state.observe_selected_token_text(
                 tokenizer.decode([token]), remaining_tokens=request.max_tokens - len(out),
                 encode_text=tokenizer.encode)
-        if ((token == request.eos_token_id and not request.ignore_eos)
-                or token in request.stop_token_ids
-                or any(tuple(out[-len(s):]) == tuple(s) for s in request.stop_token_sequences)):
+        hidden = max((len(s) for s in request.stop_token_sequences if tuple(out[-len(s):]) == tuple(s)), default=0)
+        if (token == request.eos_token_id and not request.ignore_eos) or token in request.stop_token_ids:
+            hidden = int(token != request.eos_token_id or not end_is_text)
             break
+        if hidden:
+            break
+    shown = len(out) - hidden  # What ended the answer is not part of its text.
     return GenerationOutput(
-        text=tokenizer.decode(out), generated_token_ids=tuple(out), token_logprobs=tuple(logprobs))
+        text=tokenizer.decode(out[:shown]), generated_token_ids=tuple(out), token_logprobs=tuple(logprobs[:shown]))
 
 
 def asks_for(name: str, tokenizer: Tokenizer) -> GenerationRequest:
@@ -205,9 +208,13 @@ class Case:
     # Gemma 4 keeps the target's distribution by accept/reject, so its draws differ.
     same_draws: bool = True
     streams: bool = True
+    end_is_text: bool = False  # Gemma 4 leaves its end token in the text and in the log-probabilities.
 
     def generate(self, request):
         return list(getattr(self.generator, f"generate_{self.route}_detailed")(request))[0]
+
+    def reference(self, request):
+        return reference(request, self.generator.tokenizer, end_is_text=self.end_is_text)
 
 
 def _bare(module: str, name: str, **attributes):
@@ -410,6 +417,7 @@ def laguna(monkeypatch, tmp_path):
 
 class _MuseSession:
     max_context = 512
+    drafter_rows = NS(prompt=None)
 
     def __init__(self) -> None:
         self.history = np.zeros(0, dtype=np.int64)
@@ -530,7 +538,8 @@ def gemma4(monkeypatch, tmp_path):
     drafter = provider._drafter
     monkeypatch.setattr(provider, "_ensure_drafter", lambda: drafter)
     generator._speculative_provider = provider
-    return Case("gemma4", provider, generator, drafts, route="speculative_mtp", same_draws=False)
+    return Case("gemma4", provider, generator, drafts, route="speculative_mtp", same_draws=False,
+                end_is_text=True)
 
 
 # -- Inkling 2 -----------------------------------------------------------------

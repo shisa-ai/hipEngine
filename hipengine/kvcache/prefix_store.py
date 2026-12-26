@@ -1,8 +1,8 @@
 """Stored prompt prefixes: lookup by content, eviction within a memory budget, reporting.
 
 An entry is the state of a model after the first ``tokens`` tokens of some
-prompt. The store never looks inside that state. Each model keeps it in the
-form that suits its architecture:
+prompt, a ``StoredState``. The store asks that for its size and never looks
+inside. Each model keeps it in the form that suits its architecture:
 
 * Copied KV. An entry only holds the rows that its ``parent`` lacks, so the parent
   cannot leave first. If it has more than rows, for instance a recurrent state, it can
@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
+from hipengine.core.failure import is_out_of_memory, raise_all
 
 
 PREFIX_CACHE_CHOICES = ("off", "radix")
@@ -63,12 +63,13 @@ class StoredPrefix:
     __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "turn", "children", "used", "leases",
                  "hosted", "bare", "ids", "whole")
 
-    def __init__(self, key, tokens, state, nbytes, parent, names=None):
-        self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
+    def __init__(self, key, tokens, state, parent=None, names=None):
+        self.key, self.tokens, self.state, self.parent = key, tokens, state, parent
         self.names = names or {}  # Of the prompt's beginnings, by their length.
         self.turn = True  # A prompt ended near here, or went on from here.
         self.children = self.used = self.leases = 0
-        self.hosted, self.bare = 0, False  # Its memory on the host, and whether only what others continue is left.
+        self.nbytes = self.hosted = 0  # Its memory on the device and on the host, as the store has counted it.
+        self.bare = False  # Whether only what others continue is left.
         self.ids: Any = None  # The token ids and image tags of its prompt, where somebody has to compare them.
         self.whole = True  # That prompt ends exactly here.
 
@@ -93,13 +94,10 @@ class PrefixStore:
     The store owns a state from its first allocation until ``release`` has returned,
     also one that never becomes an entry. ``release`` tries every part of a state and
     raises at the end. A second call tries the parts that are left.
-
-    ``parts`` says how to free a part of a state: whether it has a ``private`` one, how to
-    ``strip`` that, and its ``nbytes`` on the device and the host.
     """
 
-    def __init__(self, release: Callable[[Any], None], budget: int, parts: Any = None):
-        self._release, self.budget, self._parts = release, int(budget), parts
+    def __init__(self, budget: int):
+        self.budget = int(budget)
         self.to_host: Callable[[Any], None] | None = None  # Moves a state there, or raises MemoryError.
         self.host_budget = self.hosted = self.moves = 0
         self._entries: dict[bytes, StoredPrefix] = {}
@@ -149,23 +147,33 @@ class PrefixStore:
 
         The last token is always evaluated: its logits choose the first output token.
         """
+        entry = self.longest(tokens, tags, scope, limit=limit, usable=usable, names=names)
+        if entry is not None:
+            return self.hit(entry)
+        self.misses += 1
+        return None
+
+    def longest(self, tokens: Sequence[int], tags: Any = None, scope: bytes = b"", *, limit: int | None = None,
+                usable: Callable[[StoredPrefix], bool] | None = None,
+                names: dict[int, bytes] | None = None) -> StoredPrefix | None:
+        """What ``find`` would find, without using it."""
+
         limit = len(tokens) - 1 if limit is None else min(limit, len(tokens) - 1)
         for end, key in reversed((self.names(tokens, tags, scope) if names is None else names).items()):
             entry = self._entries.get(key)
             if end <= limit and entry is not None and not entry.bare and (usable is None or usable(entry)):
-                return self.hit(entry)
-        self.misses += 1
+                return entry
         return None
 
-    def _room(self, nbytes: int, keep: StoredPrefix | None) -> bool:
+    def _room(self, nbytes: int) -> bool:
         while self.nbytes + nbytes > self.budget:
-            if nbytes > self.budget or not self.evict(keep):
+            if nbytes > self.budget or not self.evict():
                 return False
         return True
 
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
             parent: StoredPrefix | None = None, names: dict[int, bytes] | None = None) -> StoredPrefix | None:
-        """Store what ``save()`` returns, or find it already stored.
+        """Store what ``save()`` returns, or find it already stored. ``nbytes`` is the room to make for it.
 
         ``names`` are those of the prompt's beginnings, for ``evict`` to tell what continues what.
 
@@ -177,51 +185,68 @@ class PrefixStore:
         if entry is None:
             if parent is not None and self._entries.get(parent.key) is not parent:
                 return None
-            if not self._room(nbytes, parent):
-                return None
-            state = save()
-            if state is None:
-                return None
-            entry = self._entries[key] = StoredPrefix(key, tokens, state, nbytes, parent, names)
-            self.nbytes += nbytes
-            self.saves += 1
-            if parent is not None:
-                parent.children += 1
+            with self.hold(*(() if parent is None else (parent,))):
+                state = save() if self._room(nbytes) else None
+                if state is None:
+                    return None
+                entry = self._entries[key] = StoredPrefix(key, tokens, state, parent, names)
+                self._count(entry)
+                self.saves += 1
+                if parent is not None:
+                    parent.children += 1
         return self._touch(entry)
 
     def extend(self, entry: StoredPrefix, nbytes: int, save: Callable[[], bool]) -> bool:
         """Store more of the same position with ``entry``. False if there is no room, or ``save()`` says so."""
-        if self._entries.get(entry.key) is not entry or not self._room(nbytes, entry) or not save():
+        if self._entries.get(entry.key) is not entry:
             return False
-        entry.nbytes += nbytes
-        self.nbytes += nbytes
-        entry.bare = False
-        return True
+        with self.hold(entry):
+            try:
+                if not self._room(nbytes) or not save():
+                    return False
+            finally:
+                self._count(entry)  # Also what a failed ``save`` could not give back.
+            if entry.bare:
+                entry.bare = not entry.state.private()
+            return True
 
     @contextmanager
-    def borrow(self, entry: StoredPrefix | None) -> Iterator[None]:
-        """Keep ``entry`` and those it continues alive. What is dropped meanwhile is released at the end."""
-        links = [] if entry is None else entry.chain()
-        for link in links:
-            link.leases += 1
+    def hold(self, *entries: StoredPrefix) -> Iterator[None]:
+        """Keep ``entries`` as they are, whatever makes room meanwhile.
+
+        This is the only thing that does. At the end goes what was dropped in the meantime, and
+        what was only there for others that have left.
+        """
+        for entry in entries:
+            entry.leases += 1
         try:
             yield
         finally:
-            for link in links:
-                link.leases -= 1
-            self._leave([link for link in links if link in self._leaving])
+            for entry in entries:
+                entry.leases -= 1
+            gone = [entry for entry in entries if entry in self._leaving]
+            for entry in reversed(entries):
+                if self._entries.get(entry.key) is entry and self._unneeded(entry):
+                    gone += self._detach(entry)
+            self._leave(gone)
 
-    def evict(self, keep: StoredPrefix | None = None, helps: Callable[[Any], int] | None = None) -> bool:
+    def borrow(self, entry: StoredPrefix | None) -> Any:
+        """``hold`` an entry and all that it continues, to read from them."""
+
+        return self.hold(*(() if entry is None else entry.chain()))
+
+    def evict(self, helps: Callable[[Any], int] | None = None, *, move: bool = True) -> bool:
         """Drop the entry that is worth least, of those that no other needs and nobody borrows.
 
         ``eviction_order`` says which. If something is short, only the states that ``helps``
         rates highest are considered. One that it rates 0 stays, because dropping it is for nothing.
-        With room on the host, its memory moves there, and it can still be matched.
+        With room on the host, its memory moves there, and it can still be matched. Not without ``move``:
+        then there are too many, wherever they are.
         """
-        entry = self._least(keep, helps, lambda e: e.nbytes or not e.hosted)
+        entry = self._least(helps, lambda e: not move or e.nbytes or not e.hosted)
         if entry is None:
             return False
-        if self._move(entry):
+        if move and self._move(entry):
             self.moves += 1
         else:
             self._drop(entry)
@@ -233,38 +258,42 @@ class PrefixStore:
             return self.remove(entry)
         entry.bare, entry.turn = True, False
         try:
-            self._parts.strip(entry.state)
+            entry.state.strip()
         finally:
             self._count(entry)
 
     def _count(self, entry: StoredPrefix) -> None:
-        device, hosted = self._parts.nbytes(entry.state)
+        """Record the memory that the parts of ``entry`` have now."""
+        device, hosted = entry.state.nbytes()
         self.nbytes += device - entry.nbytes
         self.hosted += hosted - entry.hosted
         entry.nbytes, entry.hosted = device, hosted
 
     def _move(self, entry: StoredPrefix) -> bool:
-        """Move ``entry`` to the host. What is worth least there makes room. False if there is none."""
-        if self.to_host is None or entry.nbytes + entry.hosted > self.host_budget:
+        """Move ``entry`` to the host. What is worth least there makes room. False if that did not empty the device."""
+        if self.to_host is None or not entry.nbytes or entry.nbytes + entry.hosted > self.host_budget:
             return False
-        while True:
-            try:
-                self.to_host(entry.state)
-                return True
-            except Exception as error:
-                if not is_out_of_memory(error):
-                    raise
-            finally:
-                self._count(entry)
-            least = self._least(entry, None, lambda e: e.hosted)
-            if least is None:
-                return False
-            self._drop(least)
+        with self.hold(entry):
+            while True:
+                try:
+                    self.to_host(entry.state)
+                    moved = True
+                except Exception as error:
+                    if not is_out_of_memory(error):
+                        raise
+                    moved = False
+                finally:
+                    self._count(entry)
+                if moved:
+                    return not entry.nbytes  # After a fault, some memory may never be free again.
+                least = self._least(None, lambda e: e.hosted)
+                if least is None:
+                    return False
+                self._drop(least)
 
-    def _least(self, keep: StoredPrefix | None, helps: Callable[[Any], int] | None,
-               among: Callable[[StoredPrefix], Any]) -> StoredPrefix | None:
-        whole = [e for e in self if not e.children or self._parts is not None and self._parts.private(e.state)]
-        ends = sorted((e for e in whole if among(e) and not e.leases and e is not keep), key=lambda e: e.used)
+    def _least(self, helps: Callable[[Any], int] | None, among: Callable[[StoredPrefix], Any]) -> StoredPrefix | None:
+        whole = [e for e in self if not e.children or e.state.private()]
+        ends = sorted((e for e in whole if among(e) and not e.leases), key=lambda e: e.used)
         if helps is not None:
             rated = [helps(e.state) for e in ends]
             ends = [e for e, rating in zip(ends, rated, strict=True) if rating == max(rated) > 0]
@@ -280,47 +309,43 @@ class PrefixStore:
     def remove(self, entry: StoredPrefix) -> None:
         if entry.children:
             raise ValueError("another stored prefix continues this one")
-        del self._entries[entry.key]
-        parent = entry.parent
-        if parent is not None:
-            parent.children -= 1
-        self._leave([entry])
-        if parent is not None and parent.bare and not parent.children and not parent.leases:
-            self.remove(parent)
+        self._leave(self._detach(entry))
+
+    @staticmethod
+    def _unneeded(entry: StoredPrefix) -> bool:
+        return entry.bare and not entry.children and not entry.leases
+
+    def _detach(self, entry: StoredPrefix) -> list[StoredPrefix]:
+        """Take ``entry`` out, and those before it that were only there for it."""
+        gone = []
+        while True:
+            del self._entries[entry.key]
+            gone.append(entry)
+            entry = entry.parent
+            if entry is None:
+                return gone
+            entry.children -= 1
+            if self._entries.get(entry.key) is not entry or not self._unneeded(entry):
+                return gone
 
     def clear(self) -> None:
         """Release everything, also what an earlier failure left over. A borrowed entry goes when it is returned."""
         entries, self._entries = [*self._leaving, *self._entries.values()], {}
         self._leave(entries)
 
-    def save_copy(self, runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
-        """A new device block filled by ``copy(block)``, for ``add``. ``release`` has to take such a block.
-
-        None without memory: generation needs it more than a later prompt.
-        """
-        try:
-            block = runtime.malloc(nbytes)
-        except Exception as error:
-            if not is_out_of_memory(error):
-                raise
-            return None
-        try:
-            copy(block)
-        except BaseException:
-            self.discard(block, nbytes)
-            raise
-        return block
-
-    def discard(self, state: Any, nbytes: int) -> None:
-        """Release a state that did not become an entry."""
-        self.nbytes += nbytes
-        self._leave([StoredPrefix(b"", 0, state, nbytes, None)])
+    def discard(self, *states: Any) -> None:
+        """Release states that did not become entries."""
+        entries = [StoredPrefix(b"", 0, state) for state in states]
+        for entry in entries:
+            self._count(entry)
+        self._leave(entries)
 
     def _leave(self, entries: list[StoredPrefix]) -> None:
         """Release each entry nobody borrows. One that fails still counts in ``nbytes`` and is tried again by ``clear``.
 
         Not after a device fault, though. Whether the memory is free is unknown then, and by the next try its
-        address may belong to somebody else. It counts until the process ends.
+        address may belong to somebody else. It counts until the process ends. The other parts of the same state
+        are still tried again.
         """
         self._leaving += [entry for entry in entries if entry not in self._leaving]
         failed = []
@@ -329,15 +354,12 @@ class PrefixStore:
                 continue
             self._leaving.remove(entry)
             try:
-                self._release(entry.state)
+                entry.state.release()
             except Exception as error:
                 failed.append(error)
-                if not is_device_fault(error):
+                if entry.state.unfinished():
                     self._leaving.append(entry)
-            else:
-                self.nbytes -= entry.nbytes
-                self.hosted -= entry.hosted
-                entry.nbytes = entry.hosted = 0
+            self._count(entry)
         raise_all(failed)
 
 

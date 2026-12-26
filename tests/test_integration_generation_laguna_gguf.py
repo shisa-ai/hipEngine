@@ -518,8 +518,8 @@ def test_laguna_blocking_generation_suppresses_eot_and_retains_weights(generator
     assert output.generated_token_ids == (10, 11, 24)
     assert output.finish_details is not None
     assert output.finish_details.to_json_dict() == {
-        "reason": "stop",
-        "stop_sequence": [24],
+        "reason": "eos",
+        "eos_token_id": 24,
         "sampler_mode": "greedy_fast",
     }
     assert output.telemetry is not None
@@ -778,7 +778,7 @@ def test_laguna_stream_matches_blocking_and_finishes_with_cumulative_ids(generat
     assert chunks[-1].text == ""
     assert chunks[-1].generated_token_ids == (10, 11, 24)
     assert chunks[-1].finish_details is not None
-    assert chunks[-1].finish_details.stop_sequence == (24,)
+    assert chunks[-1].finish_details.eos_token_id == 24
     assert chunks[-1].telemetry is not None
     assert chunks[-1].telemetry.timing is not None
     assert chunks[-1].telemetry.timing["tokenize_ms"] == 0.0
@@ -844,10 +844,10 @@ def test_laguna_stream_preserves_overlapping_stop_suffixes_and_blocking_text(gen
     ("sequence", "stops", "min_tokens", "expected_text", "expected_stop"),
     [
         ((10, 11, 12), ((10, 11, 12), (10, 11, 13)), 0, "", (10, 11, 12)),
-        ((13, 14), ((14,), (13, 14)), 0, "D", (14,)),
+        ((13, 14), ((14,), (13, 14)), 0, "", (13, 14)),  # The longest one, in any order.
         ((13, 14), ((13, 14), (14,)), 0, "", (13, 14)),
         ((13, 14), ((13, 14, 15),), 0, "DT14", ()),
-        ((10, 11, 12), ((10, 11),), 3, "ABC", ()),
+        ((10, 11), ((10, 11),), 3, "", (10, 11)),  # The minimum holds back the end token only.
     ],
 )
 def test_laguna_stream_stop_edges_match_blocking(

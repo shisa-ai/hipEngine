@@ -865,7 +865,7 @@ def qwen35_gguf_mtp_attention_sublayer_f32(
                 gguf_q5_k_gemv_f32_f32_out as _hip_q5_k,
             )
             _hip_q5_k(x_dev.ptr, weight_dev.ptr, out_dev.ptr, rows, in_features,
-                      out_features, library=_k_gemv_lib, runtime=runtime)
+                      out_features, library=_attn_k_gemv_lib, runtime=runtime)
         elif qtype == GGMLQuantizationType.Q6_K:
             from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_pack8_gemv import (
                 gguf_q6_k_pack8_gemv_decode_fp16_f32_out as _hip_q6_k_attn,

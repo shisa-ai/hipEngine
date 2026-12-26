@@ -74,7 +74,8 @@ class _KVCacheSink(Protocol):
     The runner owns when the rows exist; the cache owns where they land. Keeping
     that split means this module stays free of cache layout, block tables, and
     context-length bookkeeping, and a decode cache and a capture cache can share
-    the same pass.
+    the same pass. A pass that starts after cached rows reads them from ``key``
+    and ``value``, one contiguous buffer per layer.
     """
 
     def write(
@@ -85,6 +86,10 @@ class _KVCacheSink(Protocol):
         rows: int,
         positions: np.ndarray,
     ) -> None: ...
+
+    def key(self, layer_id: int) -> DeviceBuffer: ...
+
+    def value(self, layer_id: int) -> DeviceBuffer: ...
 
 
 @dataclass
@@ -420,16 +425,19 @@ class LlamaPrefillRunner:
             runtime=self.runtime,
         )
 
-    def _upload_mask(self, rows: int, scratch: _PrefillScratch) -> None:
+    def _upload_mask(self, rows: int, keys: int, scratch: _PrefillScratch) -> None:
         """Upload the explicit causal mask.
 
         Only the exact fallback reads it. The tiled route is told ``0`` instead
         -- its walk is already bounded by causality -- which is what keeps a long
-        prompt from allocating and copying a ``rows x rows`` byte array.
+        prompt from allocating and copying a ``rows x keys`` byte array.
         """
 
-        mask = causal_keep_mask(rows)
-        copy_host_to_device(scratch.mask, host_array_ptr(mask), rows * rows, runtime=self.runtime)
+        mask = causal_keep_mask(rows, keys=keys)
+        if scratch.mask.nbytes < mask.nbytes:  # It was made for a prompt that starts at 0.
+            old, scratch.mask = scratch.mask, malloc(mask.nbytes, runtime=self.runtime)
+            free(old, runtime=self.runtime)
+        copy_host_to_device(scratch.mask, host_array_ptr(mask), mask.nbytes, runtime=self.runtime)
 
     def _copy_bf16_rows(self, buffer: DeviceBuffer, rows: int, width: int) -> np.ndarray:
         host = np.empty((rows, width), dtype=np.uint16)
@@ -475,8 +483,12 @@ class LlamaPrefillRunner:
         kv_cache: "_KVCacheSink | None" = None,
         positions: Sequence[int] | None = None,
         logits: str | Sequence[int] = "last",
+        start: int = 0,
     ) -> np.ndarray | None:
         """Run one prompt and return logits for the requested rows.
+
+        With ``start``, these are the tokens of a prompt from there on, and ``kv_cache``
+        has the rows of those before. They attend to them too.
 
         ``logits`` is ``"last"`` for the final row (the next-token distribution a
         DMS capture records), ``"all"`` for every row, an explicit sequence of row
@@ -493,7 +505,7 @@ class LlamaPrefillRunner:
         if rows <= 0:
             raise ValueError("a prefill needs at least one token")
         position_values = (
-            np.arange(rows, dtype=np.int64)
+            np.arange(start, start + rows, dtype=np.int64)
             if positions is None
             else np.ascontiguousarray(positions, dtype=np.int64).reshape(-1)
         )
@@ -501,6 +513,9 @@ class LlamaPrefillRunner:
             raise ValueError(
                 f"positions must describe every prompt row: {position_values.size} != {rows}"
             )
+        keys = int(start) + rows
+        if start and (kv_cache is None or start < 0 or positions is not None):
+            raise ValueError("a prefill that goes on after other tokens needs their cache and no positions")
         if capture is not None:
             if int(capture.hidden_size) != self.spec.hidden_size:
                 raise ValueError(
@@ -519,13 +534,13 @@ class LlamaPrefillRunner:
             # publishing any KV writes.
             from hipengine.kernels.hip_gfx1100.gemma4.gemma4_attention import gemma4_attention_shared_bytes
 
-            gemma4_attention_shared_bytes(head_dim=self.spec.head_dim, keys=rows)
+            gemma4_attention_shared_bytes(head_dim=self.spec.head_dim, keys=keys)
         spec = self.spec
         scratch = self._scratch_for(rows)
         self._gather_embeddings(tokens, scratch)
         self._upload_rope_tables(position_values, rows, scratch)
         if not self._attention_is_tiled:
-            self._upload_mask(rows, scratch)
+            self._upload_mask(rows, keys, scratch)
 
         for layer_id in range(spec.num_hidden_layers):
             weights = self.loaded.layers[layer_id]
@@ -584,14 +599,15 @@ class LlamaPrefillRunner:
                 )
             dense_causal_prefill_bf16(
                 scratch.query.ptr,
-                scratch.key.ptr,
-                scratch.value.ptr,
+                kv_cache.key(layer_id).ptr if start else scratch.key.ptr,
+                kv_cache.value(layer_id).ptr if start else scratch.value.ptr,
                 # 0 = the causal mask; the tiled kernel's walk already enforces
                 # it and the exact fallback re-uploads the real mask when it is
                 # the selected route.
                 0 if self._attention_is_tiled else scratch.mask.ptr,
                 scratch.attention.ptr,
                 tokens=rows,
+                keys=keys,
                 num_heads=spec.num_attention_heads,
                 num_kv_heads=spec.num_key_value_heads,
                 head_dim=spec.head_dim,

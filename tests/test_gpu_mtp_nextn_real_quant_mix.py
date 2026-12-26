@@ -44,8 +44,9 @@ def _f32(v):
     return np.ascontiguousarray(v, dtype=np.float32)
 
 
-def test_mtp_nextn_layer_real_quant_mix_runs():
-    """Run the composite layer with the exact real-model quant mix."""
+@pytest.mark.parametrize("attention", [GGMLQuantizationType.Q8_0, GGMLQuantizationType.Q5_K])
+def test_mtp_nextn_layer_real_quant_mix_runs(attention):
+    """Run the composite layer with the exact real-model quant mix, and with attention that a smaller file has."""
     from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import (
         qwen35_gguf_mtp_nextn_layer_logits_f32,
     )
@@ -75,11 +76,12 @@ def test_mtp_nextn_layer_real_quant_mix_runs():
     # Q8_0 eh_proj [hidden, 2*hidden]
     eh_proj_w = make_q8_0_weight(out_features=hidden, in_features=hidden * 2)
 
-    # Q8_0 attention weights
-    wq = make_q8_0_weight(out_features=heads * 2 * qk_head_dim, in_features=hidden)
-    wk = make_q8_0_weight(out_features=kv_heads * qk_head_dim, in_features=hidden)
-    wv = make_q8_0_weight(out_features=kv_heads * qk_head_dim, in_features=hidden)
-    wo = make_q8_0_weight(out_features=hidden, in_features=heads * qk_head_dim)
+    # Attention weights
+    make_attention_weight = {GGMLQuantizationType.Q8_0: make_q8_0_weight, GGMLQuantizationType.Q5_K: make_q5_k_weight}[attention]
+    wq = make_attention_weight(out_features=heads * 2 * qk_head_dim, in_features=hidden)
+    wk = make_attention_weight(out_features=kv_heads * qk_head_dim, in_features=hidden)
+    wv = make_attention_weight(out_features=kv_heads * qk_head_dim, in_features=hidden)
+    wo = make_attention_weight(out_features=hidden, in_features=heads * qk_head_dim)
 
     # BF16 router [experts, hidden] - use F32 (moe_routing handles BF16 dequant)
     router_w = _f32(np.random.randn(experts, hidden) * 0.01)
@@ -114,8 +116,8 @@ def test_mtp_nextn_layer_real_quant_mix_runs():
         shared_head_norm, shared_head_w,
         num_heads=heads, num_kv_heads=kv_heads, experts_used=top_k,
         eh_proj_qtype=GGMLQuantizationType.Q8_0,
-        wq_qtype=GGMLQuantizationType.Q8_0, wk_qtype=GGMLQuantizationType.Q8_0,
-        wv_qtype=GGMLQuantizationType.Q8_0, wo_qtype=GGMLQuantizationType.Q8_0,
+        wq_qtype=attention, wk_qtype=attention,
+        wv_qtype=attention, wo_qtype=attention,
         eps=1e-6,
     )
     logits = np.asarray(logits, dtype=np.float32)

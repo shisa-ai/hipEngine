@@ -343,7 +343,7 @@ async def live_chat_events(
     text_deltas = _LiveText(request, splitter, stream, accounting)
     yield stream.event(chat_role)
 
-    stops = _LiteralStopStream(request.stop)
+    stops = _LiteralStopStream(request.stop, live.admitted.stop_texts)
     pending_logprobs: list[TokenLogprob] = []
     last_chunk: GenerationStreamChunk | None = None
     async for token in _iterate_with_literal_stops(live.submit(), control, stops):

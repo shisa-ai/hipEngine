@@ -13,9 +13,11 @@ import pytest
 
 from hipengine.core.memory import DeviceBuffer
 from hipengine.generation import qwen35_gguf_dms_prompts as dms_prompts
+from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.kvcache.dms import DMSCompactBackend, DMSRetrofitConfig, build_dms_exact_budget_eviction
 from tests.support.failures import FAULTS, shortage
+from tests.support.gguf_prompts import drafter_copy
 
 LAYERS, HEADS, DIM, HIDDEN, STATE, CHUNK, POSITIONS = 2, 2, 16, 8, 24, 100, 4096
 CONFIG = DMSRetrofitConfig(
@@ -118,7 +120,7 @@ class _Session:
                         prompt.read_state(layer, end)
                 prompt.read_hidden(hidden.ptr + first * 2 * HIDDEN, first, end - first)
             if sink is not None:
-                sink.consume(request_id=0, chunk_start=first, hidden_ptr=hidden.ptr + first * 2 * HIDDEN, rows=end - first, stream=0)
+                sink.consume(request_id=0, chunk_start=first - (n - sink.total_rows), hidden_ptr=hidden.ptr + first * 2 * HIDDEN, rows=end - first, stream=0)
             first = end
         if prompt is not None:
             for layer in range(LAYERS):
@@ -150,19 +152,10 @@ class _Session:
 
 
 class _Drafter:
-    """Stores checkpoints by their tokens, as the real one does."""
+    """Reads what its streams get. ``known`` says how far the copies go that it takes."""
 
     def __init__(self):
-        self.stored, self.sinks, self.owner = {}, [], None
-
-    def restorable_prefix_rows(self, rows):
-        return [row.request_id for row in rows if self._key(row, row.prefix_reused_tokens) in self.stored]
-
-    def _key(self, row, end):
-        return tuple(row.prompt_ids[:end]), self.owner._prefix_checkpoint_block_ids(row.request_id, end)
-
-    def discard_prefix_checkpoint(self, tokens, pages):
-        self.stored.pop((tokens, pages), None)
+        self.sinks = []
 
 
 def _runner(monkeypatch, *, limit=1 << 24, drafter=None, mode="radix"):
@@ -188,21 +181,24 @@ def _runner(monkeypatch, *, limit=1 << 24, drafter=None, mode="radix"):
         if drafter is None:
             return (None,)
         row, taken = rows[0], []
+        start, copy = row.drafter.start, row.drafter.copy
+        assert start == (0 if copy is None else copy.prefix_len)
 
         def consume(*, chunk_start, hidden_ptr, rows, **_):
-            taken.append((chunk_start, memory.view(DeviceBuffer(hidden_ptr, rows * 2 * HIDDEN)).tobytes()))
+            at = start + chunk_start
+            assert at == (taken[-1][0] + len(taken[-1][1]) // (2 * HIDDEN) if taken else start)
+            taken.append((at, memory.view(DeviceBuffer(hidden_ptr, rows * 2 * HIDDEN)).tobytes()))
+            if at + rows in row.drafter.ends():
+                row.drafter.copies[at + rows] = drafter_copy(at + rows)
 
-        sink = SimpleNamespace(consume=consume, taken=taken, capture_boundaries=(), row=row, started=row.prefix_reused_tokens,
-                               room=row.lease.session.room)
+        sink = SimpleNamespace(consume=consume, taken=taken, start_position=start, total_rows=len(row.prompt_ids) - start,
+                               row=row, room=row.lease.session.room)
         drafter.sinks.append(sink)
         return (sink,)
 
     def finish(rows, sinks, *, success):
-        if success and sinks[0] is not None:
-            drafter.stored.update((drafter._key(rows[0], end), end) for end in sinks[0].capture_boundaries)
+        pass
 
-    if drafter is not None:
-        drafter.owner = runner
     runner._acquire_lease, runner._begin_mtp2_prompt_streaming, runner._finish_mtp2_prompt_streaming = lease, begin, finish
     runner.results = []
     runner._prepare_sampled_prefill = lambda row: None
@@ -215,7 +211,7 @@ def _ask(runner, tokens, *, sampled=False, drafts=False):
     row = SimpleNamespace(
         lease=None, request=SimpleNamespace(max_tokens=4, deadline_at=None), prompt_ids=tuple(tokens), request_id=len(runner.sessions),
         mtp2_candidate_budget=2 * drafts, native_sampled=sampled, native_sampler=False, prefill_ms=0, prefill_chunk_count=0,
-        prefix_reused_tokens=0)
+        prefix_reused_tokens=0, drafter=DrafterPrompt())
     runner._rows[row.request_id] = row
     try:
         runner._prefill_dms_row(row)
@@ -351,26 +347,32 @@ def test_a_stop_that_a_layer_passed_is_not_stored(monkeypatch):
     _same_as_cold(monkeypatch, runner, longer)
 
 
-def test_a_drafter_that_missed_the_beginning_gets_its_hidden_rows(monkeypatch):
+def _copies(runner):
+    """Where stored prompts have a copy of the drafter's state."""
+
+    return sorted(entry.tokens for entry in runner._prompts._store if "drafter" in entry.state.kept)
+
+
+@pytest.mark.parametrize("known", [330, 100, 0])
+def test_a_drafter_that_missed_the_beginning_gets_its_hidden_rows(monkeypatch, known):
     drafter = _Drafter()
     runner, prompt = _runner(monkeypatch, drafter=drafter), _tokens(330, 15)
     longer = [*prompt, *_tokens(150, 16)]
     _ask(runner, prompt, drafts=True)
     cold = b"".join(rows for _at, rows in drafter.sinks[-1].taken)
-    assert {tokens for tokens, _key in drafter.stored} == {tuple(prompt[:100]), tuple(prompt)}
-    row = _ask(runner, longer, drafts=True)
-    assert row.prefix_reused_tokens == drafter.sinks[-1].started == 330
-    assert [at for at, _rows in drafter.sinks[-1].taken] == [330, 430]
-    # The same without the drafter's checkpoints.
-    for again in (longer, [*prompt, *_tokens(20, 17)]):
-        drafter.stored.clear()
-        row = _ask(runner, again, drafts=True)
-        assert row.prefix_reused_tokens >= 330 and drafter.sinks[-1].started == 0
-        taken = drafter.sinks[-1].taken
-        assert taken[0][0] == 0 and b"".join(rows for _at, rows in taken)[:len(cold)] == cold
-        assert sum(len(rows) for _at, rows in taken) == len(again) * 2 * HIDDEN
-    runner._prompts.clear()
-    assert not drafter.stored
+    assert _copies(runner) == [100, 330]
+    for entry in runner._prompts._store:  # As if somebody without drafts had stored the rest.
+        if entry.tokens > known:
+            entry.state.release(lambda kind: kind == "drafter")
+    for again, stops in ((longer, [430, 480]), ([*longer, *_tokens(20, 17)], [500])):
+        row, sink = _ask(runner, again, drafts=True), drafter.sinks[-1]
+        assert row.prefix_reused_tokens >= 330 and sink.start_position == known
+        read = b"".join(rows for _at, rows in sink.taken)
+        assert read[:len(cold) - known * 2 * HIDDEN] == cold[known * 2 * HIDDEN:]
+        assert len(read) == (len(again) - known) * 2 * HIDDEN
+        # What it has read now is stored, so the next one need not replay it.
+        assert _copies(runner)[-1] == len(again)
+        known = len(again)
 
 
 @pytest.mark.parametrize("name", [*FAULTS, "memory"])

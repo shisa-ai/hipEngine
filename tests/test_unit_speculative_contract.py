@@ -10,7 +10,6 @@ from tests.support.speculative_contract import (
     SAMPLED,
     asks_for,
     observed,
-    reference,
     request_for,
     target_scores,
 )
@@ -48,10 +47,9 @@ def test_the_target_publishes_its_provider_declaration(case):
 
 
 def test_drafting_changes_nothing_when_no_control_is_asked_for(case):
-    tokenizer = case.generator.tokenizer
     for first in range(20, 30):
         request = request_for((first, 2, 3, 4, 5))
-        assert observed(case.generate(request)) == observed(reference(request, tokenizer))
+        assert observed(case.generate(request)) == observed(case.reference(request))
     assert case.drafts.calls > 10
 
 
@@ -69,7 +67,7 @@ def test_a_declared_control_is_applied_and_an_undeclared_one_refused(case, contr
     if request.temperature > 0 and not case.same_draws:
         _check_sampled_law(case, request, control, output)
         return
-    assert observed(output) == observed(reference(request, tokenizer))
+    assert observed(output) == observed(case.reference(request))
     if case.streams:
         assert _streamed(case, request) == (output.generated_token_ids, output.text)
 

@@ -90,8 +90,8 @@ def test_native_c1_all_rejections_horizons_and_eos(runtime, depth, padding):
                     tail = EngineService._normalize_speculative_output(service, state, output)
                     assert tail.generated_token_ids == visible[:eos_index + 1]
                     assert tail.finish_details.reason == 'eos'
-                    assert tail.token_logprobs == output.token_logprobs[:eos_index + 1]
-                    assert tail.text == str(visible[:eos_index + 1])
+                    assert tail.token_logprobs == output.token_logprobs[:eos_index]
+                    assert tail.text == str(visible[:eos_index])
     finally:
         for buf in reversed(buffers):
             free(buf, runtime=runtime)
