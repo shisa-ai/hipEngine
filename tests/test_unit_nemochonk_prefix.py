@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipError
+from hipengine.core.hip import HipError, HipMemcpyKind
 from hipengine.generation import nemochonk
 from hipengine.generation.nemochonk import NemochonkGenerator, NemochonkResidentModelRunner
 from hipengine.kvcache.prefix_store import prefix_keys
@@ -53,6 +53,8 @@ class HostMemory:
         ctypes.memset(ptr, value, size)
 
     def memcpy(self, dst, src, size, kind):
+        if kind == HipMemcpyKind.HOST_TO_DEVICE:
+            self._call("upload")
         ctypes.memmove(dst, src, size)
 
     def memcpy_async(self, dst, src, size, kind, stream):
@@ -290,6 +292,25 @@ def test_overlapping_prompts_run_together_while_one_ends_and_pages_run_short(mod
     assert not target.kv_store.used_pages and (draft is None or not draft.kv_store.used_pages)
 
 
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_writer_may_keep_a_page_that_no_stored_prompt_shares_any_more(model, first):
+    """L-R9. The drafter is one token behind, so a stored prompt shares its half full last page with the request."""
+    draft = Head(model.runtime, 16, 4)
+    prompts = [tuple(range(100 * n, 100 * n + 9)) for n in (1, 2)]
+    running = [Request(model.reuse, model.target, slot, ids, draft=draft) for slot, ids in enumerate(prompts)]
+    for request in running:
+        request.step()  # Up to 8, where it is stored. The four pages are in use, and each has two owners.
+    assert not draft.kv_store.free_page_count and [draft.kv_store.refcount(page) for page in range(4)] == [2] * 4
+    assert running[first].step() and running[first].logits == cold(prompts[first], drafts=True)
+    # Dropping its own stored prompt makes the page writable, although it frees none. The other prompt stays.
+    assert [lengths(model.reuse, model.target, ids) for ids in prompts] == [[8 * (n != first)][: n != first] for n in (0, 1)]
+    assert running[1 - first].step() and running[1 - first].logits == cold(prompts[1 - first], drafts=True)
+    for request in running:
+        request.end()
+    model.reuse.clear()
+    assert not draft.kv_store.used_pages
+
+
 def lengths(reuse, target, ids):
     """Where the stored beginnings of a prompt end."""
     names = prefix_keys(ids, range(STEP, len(ids) + 1, STEP), None, SessionState(NemochonkSlot(target, step=STEP)).scope)
@@ -405,6 +426,55 @@ def test_a_part_whose_release_faults_is_not_released_again(model, fault_at):
     # The other parts are released, the pages too. The entry still counts, because its memory may still be in use.
     assert len(calls) == len(set(calls)) == 2 and len(model.runtime.live) == before[0] + 1
     assert model.held()[2:] == before[2:] and model.reuse.nbytes
+
+
+def device_table(pool, slot):
+    address = ctypes.cast(pool._block_table_ptrs[slot], ctypes.POINTER(ctypes.c_int32))
+    return tuple(np.ctypeslib.as_array(address, (pool.max_pages_per_slot,)))
+
+
+@pytest.mark.parametrize("call", [("copy", 0), ("copy", 1), ("upload", 0)])
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_failed_copy_of_a_page_leaves_the_writer_with_the_old_one(call, fault):
+    """L-R10."""
+    runtime = HostMemory()
+    head = Head(runtime, 16, 4)
+    pool = head.kv_store
+    head.read(0, range(6), 0)
+    stored, before = pool.retain_prefix(0, 6), pool.block_table(0)
+    rows = [tuple(row) for row in head.rows(0, 0, 6)]
+    runtime.fail[call[0]] = (call[1], HipError(719, "launch failure") if fault else RuntimeError("copy failed"))
+    with pytest.raises((HipError, RuntimeError)):
+        pool.prepare_write(0, 6, 2)
+    runtime.fail.clear()
+    # After a fault nobody knows whether the device still writes to the new page. It stays in use.
+    assert pool.block_table(0) == before and pool.used_pages == (3 if fault else 2)
+    assert [pool.refcount(page) for page in stored] == [2, 2]
+    if not fault:
+        head.read(0, (6, 7), 6)
+        assert device_table(pool, 0) == pool.block_table(0) != before
+        assert [tuple(row) for row in head.rows(0, 0, 6)] == rows and pool.used_pages == 3
+    pool.reset_slot(0)
+    pool.release_pages(stored)
+    assert pool.used_pages == fault and pool._refcounts.count(1) == fault
+
+
+def test_the_device_gets_a_page_table_that_an_error_kept_from_it():
+    runtime = HostMemory()
+    pool = Head(runtime, 16, 4).kv_store
+    pool.prepare_write(1, 0, 8)
+    with pytest.raises(MemoryError):
+        pool.prepare_write(0, 0, 12)  # Two pages are left, and it needs three.
+    pool.prepare_write(0, 0, 8)
+    assert device_table(pool, 0) == pool.block_table(0) and -1 not in pool.block_table(0)[:2]
+    runtime.fail["upload"] = (0, RuntimeError("busy"))
+    with pytest.raises(RuntimeError):
+        pool.reset_slot(0)
+    runtime.fail.clear()
+    assert pool.used_pages == 2 and not pool._live_counts[0]
+    pool.prepare_write(2, 0, 4)
+    pool.prepare_write(0, 0, 4)
+    assert device_table(pool, 0) == pool.block_table(0) and pool.block_table(0)[0] != pool.block_table(2)[0]
 
 
 def test_pages_are_given_up_together_or_not_at_all(model):

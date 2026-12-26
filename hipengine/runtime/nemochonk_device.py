@@ -24,6 +24,7 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
@@ -1700,6 +1701,7 @@ class _NemochonkPagedKVStore:
         self._block_table_ptrs: list[int] = []
         self._live_count_ptrs: list[int] = []
         self._live_counts = [0] * self.num_slots
+        self._stale = set(range(self.num_slots))  # Slots whose page table the device does not have yet.
         for _slot in range(self.num_slots):
             self._block_table_ptrs.append(
                 self.allocator.alloc(self.max_pages_per_slot * 4)
@@ -1727,8 +1729,9 @@ class _NemochonkPagedKVStore:
             )
         for slot in range(self.num_slots):
             self._upload_block_table(slot)
-        # Called when no page is free. Returns whether it gave something up. Stored prompts set it: see ``SharedPages``.
-        self.reclaim: Callable[[], bool] = lambda: False
+        # Called when no page is free, with the page that a writer needs for itself, if it is about one.
+        # Returns whether it gave something up. Stored prompts set it: see ``SharedPages``.
+        self.reclaim: Callable[[int | None], bool] = lambda shared: False
 
     @property
     def used_pages(self) -> int:
@@ -1801,7 +1804,15 @@ class _NemochonkPagedKVStore:
         self._live_counts[int(slot)] = int(value)
         self.glue.set_live_count(self._spans[int(slot)], int(value))
 
+    def _set_block_table(self, slot: int, table: list[int]) -> None:
+        self._stale.add(slot)
+        self._block_tables[slot] = table
+
     def _upload_block_table(self, slot: int) -> None:
+        """Give the device the page table, if it has another one. After an error the next write tries again."""
+
+        if slot not in self._stale:
+            return
         host = np.asarray(self._block_tables[slot], dtype=np.int32)
         self.runtime.memcpy(
             self._block_table_ptrs[slot],
@@ -1809,16 +1820,20 @@ class _NemochonkPagedKVStore:
             host.nbytes,
             HipMemcpyKind.HOST_TO_DEVICE,
         )
+        self._stale.discard(slot)
 
-    def _new_page(self) -> int:
-        while not self._free_pages and self.reclaim():
-            pass
-        if not self._free_pages:
-            raise MemoryError(
-                f"NemoChonk paged KV pool exhausted ({self.pool_pages} pages)"
-            )
+    def _new_page(self, shared: int | None = None) -> int | None:
+        """A page for the caller. None once the caller is the only one left that refers to ``shared``."""
+
+        while not self._free_pages:
+            if not self.reclaim(shared):
+                raise MemoryError(
+                    f"NemoChonk paged KV pool exhausted ({self.pool_pages} pages)"
+                )
+            if shared is not None and self._refcounts[shared] == 1:
+                return None
         page = self._free_pages.pop()
-        self._refcounts[page] = 0
+        self._refcounts[page] = 1
         return page
 
     def _copy_page(self, old_page: int, new_page: int) -> None:
@@ -1889,16 +1904,38 @@ class _NemochonkPagedKVStore:
             )
         needed = (upto + self.page_size - 1) // self.page_size
         table = self._block_tables[slot]
-        changed = False
         for logical in range(needed):
-            if table[logical] >= 0:
-                continue
-            page = self._new_page()
-            self._refcounts[page] = 1
-            table[logical] = page
-            changed = True
-        if changed:
-            self._upload_block_table(slot)
+            if table[logical] < 0:
+                page = self._new_page()
+                self._stale.add(slot)
+                table[logical] = page
+        self._upload_block_table(slot)
+
+    def _own_pages(self, slot: int, first: int, last: int) -> None:
+        """Give the slot a copy of each of these pages that others refer to as well, or leave it as it is.
+
+        A page whose copy failed can be used again: a copy that was queued runs before what is queued later.
+        After a device fault that is not certain, and the page stays in use.
+        """
+
+        table, copies = self._block_tables[slot], {}
+        try:
+            for logical in range(first, last + 1):
+                shared = table[logical]
+                page = self._new_page(shared) if self._refcounts[shared] > 1 else None
+                if page is not None:
+                    copies[logical] = page
+                    self._copy_page(shared, page)
+            if copies:
+                self._set_block_table(slot, [copies.get(logical, page) for logical, page in enumerate(table)])
+                self._upload_block_table(slot)
+        except BaseException as error:
+            if copies:
+                self._set_block_table(slot, table)
+            if not is_device_fault(error):
+                self.release_pages(tuple(copies.values()))
+            raise
+        self.release_pages([table[logical] for logical in copies])
 
     def prepare_write(self, slot: int, start_pos: int, tokens: int) -> None:
         slot = int(slot)
@@ -1907,44 +1944,21 @@ class _NemochonkPagedKVStore:
         if count <= 0:
             return
         self.ensure_pages(slot, start + count)
-        table = self._block_tables[slot]
-        first_page = start // self.page_size
-        last_page = (start + count - 1) // self.page_size
-        changed = False
-        for logical in range(first_page, last_page + 1):
-            page = table[logical]
-            if self._refcounts[page] <= 1:
-                continue
-            new_page = self._new_page()
-            if self._refcounts[page] <= 1:  # Its other owner was just reclaimed.
-                self._free_pages.append(new_page)
-                continue
-            self._copy_page(page, new_page)
-            self._refcounts[page] -= 1
-            self._refcounts[new_page] = 1
-            table[logical] = new_page
-            changed = True
-        if changed:
-            self._upload_block_table(slot)
+        self._own_pages(slot, start // self.page_size, (start + count - 1) // self.page_size)
 
     def clear_slot(self, slot: int) -> None:
         slot = int(slot)
-        table = self._block_tables[slot]
-        changed = False
-        for logical, page in enumerate(table):
-            if page < 0:
-                continue
-            self._refcounts[page] -= 1
-            if self._refcounts[page] == 0:
-                self._free_pages.append(page)
-            table[logical] = -1
-            changed = True
-        if changed:
-            self._upload_block_table(slot)
+        pages = [page for page in self._block_tables[slot] if page >= 0]
+        if pages:
+            self._set_block_table(slot, [-1] * self.max_pages_per_slot)
+            self.release_pages(pages)
+        self._upload_block_table(slot)
 
     def reset_slot(self, slot: int) -> None:
-        self.clear_slot(slot)
-        self.set_live_count(slot, 0)
+        try:
+            self.clear_slot(slot)
+        finally:
+            self.set_live_count(slot, 0)
 
     def retain_prefix(self, slot: int, position: int) -> tuple[int, ...]:
         """One more reference to each page of the first ``position`` tokens, which the slot has to hold."""
@@ -1983,10 +1997,9 @@ class _NemochonkPagedKVStore:
         if any(page < 0 or page >= self.pool_pages or self._refcounts[page] <= 0 for page in page_tuple):
             return False
         self.clear_slot(slot)
-        table = self._block_tables[slot]
-        for logical, page in enumerate(page_tuple):
+        for page in page_tuple:
             self._refcounts[page] += 1
-            table[logical] = page
+        self._set_block_table(slot, [*page_tuple, *[-1] * (self.max_pages_per_slot - len(page_tuple))])
         self._upload_block_table(slot)
         return True
 

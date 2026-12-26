@@ -49,7 +49,7 @@ class StoredState:
             return None
 
     def release(self) -> None:
-        """Give everything back. What fails is kept for a second call, and a device fault is raised first."""
+        """Give everything back. What fails is kept for a second call."""
 
         owned, self._owned, failed = self._owned, [], []
         for release, thing in owned:
@@ -164,7 +164,8 @@ class SharedPages(StatePart):
 
     The pool counts the references (``refcount``), adds one to each page of a beginning
     (``retain_prefix``), gives them up together or not at all (``release_pages``), puts
-    them into a slot (``restore_prefix``) and calls ``reclaim`` when it has no free page.
+    them into a slot (``restore_prefix``) and calls ``reclaim`` when it has no free page. A
+    writer that needs a copy of a page names that page: it needs none once nobody shares it.
     ``behind`` is how many tokens fewer the slot holds than the session has read.
     """
 
@@ -179,13 +180,16 @@ class SharedPages(StatePart):
         return True
 
     def ask(self, give_way: Callable[[Callable[[StoredState], bool]], bool]) -> None:
-        self.pool.reclaim = lambda: give_way(self._frees)
+        self.pool.reclaim = lambda shared=None: give_way(lambda state: self._helps(state, shared))
 
-    def _frees(self, state: StoredState) -> bool:
-        """Who holds the last page of a beginning also holds those before it. So if it is shared, all are."""
+    def _helps(self, state: StoredState, shared: int | None) -> bool:
+        """Whether dropping ``state`` frees a page, or leaves ``shared`` to its writer alone.
 
-        pages = state.kept.get(self.kind)
-        return bool(pages) and self.pool.refcount(pages[-1]) == 1
+        Who holds the last page of a beginning also holds those before it. So if that one stays in use, all do.
+        """
+
+        pages = state.kept.get(self.kind) or ()
+        return bool(pages) and self.pool.refcount(pages[-1]) == 1 or shared in pages and self.pool.refcount(shared) == 2
 
     def save(self, state: StoredState, end: int, cursor: int) -> Sequence[int]:
         return state.own(self.pool.retain_prefix(self.slot, end - self.behind), self.pool.release_pages)
