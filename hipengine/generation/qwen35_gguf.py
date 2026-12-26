@@ -7425,6 +7425,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._prompts.mode = "off"
         self._prompts.most = _gguf_prefix_retained_snapshot_limit()
         self._prompts.settle = self._settle_stored_state
+        self._prompts.waiting = lambda: [(row.prompt_ids, None) for row in self._rows.values() if row.lease is None]
         self._cohort_prefix_sources = 0
         self._cohort_prefix_reuses = 0
         self._cohort_prefix_reused_tokens = 0
@@ -8325,16 +8326,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         return tuple(selected)
 
     def prefill_quantum(self, request: RequestState, cap: int) -> int:
-        """Stop a cohort representative exactly on its shared-prefix target."""
+        """Stop where the prompt is stored, and a cohort representative exactly on its shared-prefix target."""
 
         row = self._rows.get(int(request.request_id))
         if row is None:
             return int(cap)
-        target = int(getattr(row, "cohort_prefix_target", 0))
-        if target > 0 and not row.prefix_reused_tokens:
-            seen = int(row.prefill_tokens_seen)
-            if seen < target:
-                return min(int(cap), target - seen)
+        seen, target = int(row.prefill_tokens_seen), int(getattr(row, "cohort_prefix_target", 0))
+        if row.prompt_run is not None:
+            cap = row.prompt_run.take(seen, int(cap))
+        if seen < target and not row.prefix_reused_tokens:
+            cap = min(int(cap), target - seen)
         return int(cap)
 
     @staticmethod

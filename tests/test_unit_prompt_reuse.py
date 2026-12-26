@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, block_bytes
+from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, Stops, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
@@ -626,6 +626,119 @@ def test_a_costly_state_is_taken_once_at_the_last_full_step(setup):
     # Nothing is stored in the middle of a prompt.
     model = Hybrid(memory, pool)
     assert read_all(reuse, model, [7] * 21, most=4)[2] == [4] * 5 + [1] and model.copies == [20]
+
+
+@pytest.fixture
+def close_stops(monkeypatch):
+    monkeypatch.setattr(Stops, "apart", STEP)
+
+
+SYSTEM = list(range(100, 113))  # Three full steps and one token.
+
+
+@pytest.mark.parametrize("costly", [True, False])
+@pytest.mark.parametrize("most", [STEP, 64])
+def test_a_shared_beginning_is_stored_when_the_second_prompt_with_it_comes(setup, monkeypatch, close_stops, costly, most):
+    monkeypatch.setattr(Summary, "costly", costly)
+    memory, reuse = setup
+    pool, starts = Pool(200), []
+    for i in range(4):
+        ids, model = SYSTEM + [i] * 40, Hybrid(memory, pool)
+        logits, start, calls = read_all(reuse, model, ids, most)
+        assert logits == Hybrid(memory, Pool(60)).read(ids)
+        starts.append(start)
+        if most == 64:  # Only the second one needs a call more, once.
+            assert calls == ([52, 1] if costly else [48, 4, 1]) if i == 0 else calls[0] == (12 if i == 1 else 40 - (not costly) * 4)
+        elif costly:
+            assert model.copies == [[52], [12, 52], [52], [52]][i]
+    assert starts == ([0, 0, 12, 12] if costly or most == 64 else [0, 12, 12, 12])  # Or each call is stored anyway.
+
+
+def test_waiting_prompts_share_what_the_first_one_reads(setup, close_stops):
+    memory, reuse = setup
+    pool, prompts = Pool(200), [SYSTEM + [i] * 40 for i in range(3)] + [SYSTEM[:9] + [9] * 40]
+    waiting = list(prompts)
+    reuse.waiting = lambda: [(ids, None) for ids in waiting]
+    starts = []
+    for ids in prompts:
+        waiting.remove(ids)
+        logits, start, _ = read_all(reuse, Hybrid(memory, pool), ids)
+        assert logits == Hybrid(memory, Pool(60)).read(ids)
+        starts.append(start)
+    assert starts == [0, 12, 12, 8]
+
+
+def test_a_prompt_waits_only_while_another_one_is_about_to_store_more_of_it(setup, close_stops):
+    memory, reuse = setup
+    pool, ids = Pool(200), [tuple(SYSTEM + [i] * 40) for i in range(3)] + [tuple(range(50)), tuple(range(100, 104)) * 9]
+    waiting = list(ids)
+    reuse.waiting = lambda: [(prompt, None) for prompt in waiting]
+    ready = lambda: [prompt[-1] for prompt in waiting if not reuse.later(prompt)]
+    assert ready() == [0, 49]  # The last one shares only one full step with the others.
+    del waiting[0]
+    model = Hybrid(memory, pool)
+    with reuse.prompt(model, ids[0]) as run:
+        assert ready() == [49]
+        model.read(ids[0][:8])
+        run.done(8)
+        assert ready() == [49]
+        model.read(ids[0][8:12])
+        run.done(12)
+        assert ready() == [1, 2, 49, 103]
+        reuse.clear()
+        assert ready() == [1, 49]  # Too late for the first one. But now the second one will store it.
+    reuse.mode = "off"
+    assert len(ready()) == 4
+
+
+def test_a_prompt_does_not_wait_for_one_that_ended_or_for_what_it_has(setup, close_stops):
+    memory, reuse = setup
+    pool, own = Pool(200), tuple(SYSTEM + [1] * 40)
+    waiting = [(own + (3,), None)]
+    reuse.waiting = lambda: waiting
+    read_all(reuse, Hybrid(memory, pool), own)
+    run = reuse.begin(Hybrid(memory, pool), SYSTEM + [2] * 40)
+    assert not reuse.later(*waiting[0])  # All of its own beginning is stored.
+    run.close()
+    reuse.clear()
+    run = reuse.begin(Hybrid(memory, pool), SYSTEM + [2] * 40)
+    assert reuse.later(*waiting[0])
+    run.close()
+    assert not reuse.later(*waiting[0]) and not reuse._reading
+
+
+def test_a_prompt_that_starts_to_wait_later_is_seen_too(setup, close_stops):
+    memory, reuse = setup
+    waiting = []
+    reuse.waiting = lambda: waiting
+    model, ids = Hybrid(memory, Pool(200)), SYSTEM + [1] * 40
+    with reuse.prompt(model, ids) as run:
+        model.read(ids[:run.take(0, 4)])
+        run.done(4)
+        waiting += [(SYSTEM + [2] * 40, None), (ids, None), (ids[:4] + [3] * 40, None)]
+        assert run.take(4, 64) == 8  # Not where the last one parts: that is behind.
+        model.read(ids[4:12])
+        run.done(12)
+        waiting.clear()
+        assert run.take(12, 64) == 40
+
+
+def test_a_waiting_prompt_with_another_image_parts_there(setup, close_stops):
+    memory, reuse = setup
+    ids = SYSTEM + [1] * 40
+    tags = [0] * 6 + [5] * 6 + [0] * 41
+    other = np.asarray([0] * 6 + [6] * 6 + [0] * 41, np.uint64)
+    for waits, end in ((tags, 52), (other, 4), (None, 4)):
+        reuse.waiting = lambda: [(ids + [3] * 20, None if waits is None else list(waits) + [0] * 20)]
+        with reuse.prompt(Hybrid(memory, Pool(200)), ids, tags) as run:
+            assert run.take(0, 64) == end
+
+
+def test_a_beginning_that_saves_little_is_not_worth_a_stop(setup):
+    memory, reuse = setup
+    pool = Pool(200)
+    for i in range(3):
+        assert read_all(reuse, Hybrid(memory, pool), SYSTEM + [i] * 40)[1:] == (0, [52, 1])
 
 
 def test_what_a_session_generates_is_stored_once_and_goes_first(setup):

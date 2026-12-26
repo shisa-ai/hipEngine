@@ -150,12 +150,22 @@ class PrefixStore:
 
         The last token is always evaluated: its logits choose the first output token.
         """
+        entry = self.longest(tokens, tags, scope, limit=limit, usable=usable, names=names)
+        if entry is not None:
+            return self.hit(entry)
+        self.misses += 1
+        return None
+
+    def longest(self, tokens: Sequence[int], tags: Any = None, scope: bytes = b"", *, limit: int | None = None,
+                usable: Callable[[StoredPrefix], bool] | None = None,
+                names: dict[int, bytes] | None = None) -> StoredPrefix | None:
+        """What ``find`` would find, without using it."""
+
         limit = len(tokens) - 1 if limit is None else min(limit, len(tokens) - 1)
         for end, key in reversed((self.names(tokens, tags, scope) if names is None else names).items()):
             entry = self._entries.get(key)
             if end <= limit and entry is not None and not entry.bare and (usable is None or usable(entry)):
-                return self.hit(entry)
-        self.misses += 1
+                return entry
         return None
 
     def _room(self, nbytes: int) -> bool:

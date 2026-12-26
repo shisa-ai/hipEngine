@@ -99,7 +99,7 @@ Read from the code on 26 December 2026.
 
 | Family | State | Store | Checkpoints | Limit |
 | --- | --- | --- | --- | --- |
-| Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens | A quarter of the free memory, from 1 to 32 GiB |
+| Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens, and where two prompts parted | A quarter of the free memory, from 1 to 32 GiB |
 | Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
 | Qwen GGUF, DFlash2 | Copied rows, recurrent copy and the drafter's window | `PromptReuse` | Where two prompts parted, 32 tokens before the end, end of the reply | As Qwen 4, on the device only |
 | Qwen GGUF, DMS from a metadata path | Dense rows, recurrent state and compact rows, all on the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | 4 GiB on the host |
@@ -107,7 +107,7 @@ Read from the code on 26 December 2026.
 | Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
 | Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
-| NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last multiple of 512 tokens, and the one before if the prompt ends just behind it | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
+| NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last multiple of 512 tokens, the one before if the prompt ends just behind it, and where two prompts parted | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
@@ -270,6 +270,17 @@ Where the calls of a prompt end is now one rule of the coordinator. The old code
 | Ten conversations with room for five states, 30 requests | 55 s, 11,794 tokens read again | 72 s, 25,106 tokens | 55 s, 11,794 tokens |
 
 The texts are the same with each rule. The last row is why more states are not simply better: they take the place of other conversations.
+
+**A shared beginning.** Prompts with the same system text and different questions reused nothing when the question was longer than a step, because the only stored state lay behind the shared part. A prompt is now also stored where it parts from a stored prompt or from one that waits, if that is at least 512 tokens (`Stops.apart`) behind its start. The generator says which prompts wait (`PromptReuse.waiting`), and `PromptReuse.later` says that a prompt should wait while another one is about to store more of it. Both rules are in the coordinator, so Qwen's paged path has the first one too.
+
+Measured on `zbook` (gfx1151), 16 tokens of output, prompts one after another with the same beginning:
+
+| Model and prompts | Before | Now |
+| --- | --- | --- |
+| NemoChonk Nano, 3,914 tokens, 3,470 of them shared, the first four | 3.50, 3.41, 3.44, 3.41 s | 3.51, 3.64, 1.47, 1.47 s |
+| Qwen3.6-35B-A3B, 2,700 to 3,100 tokens, about 2,600 of them shared, from the third on | No tokens from the cache | 2,560 tokens from the cache, 0.6 to 1.1 s and not 3.0 to 3.5 s |
+
+The second prompt pays for the stop. On Nano all 13 texts of the workload, in turn and at once, equal those with the cache off.
 
 Rereading this change showed that the pool checked only whole pages when a prompt was stored. It now refuses to share rows that the slot does not hold, so a drafter that has fallen behind cannot be stored.
 

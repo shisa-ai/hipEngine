@@ -2051,6 +2051,10 @@ class NemochonkResidentModelRunner:
         self._free_slots: list[int] = list(range(self.capacity))
         self._prepared = False
         self._closed = False
+        generator._reuse.waiting = lambda: [  # They are read one after another, in order of arrival.
+            (row.prompt_ids, None if row.images is None else row.images.tags)
+            for row in self._rows.values() if not row.prefill_tokens_seen and int(row.request.max_tokens) > 0
+        ]
 
     @property
     def active_request_ids(self) -> tuple[int, ...]:
@@ -2132,7 +2136,8 @@ class NemochonkResidentModelRunner:
         """The next requests, in order, whose prompt and output limit fit the free part of the KV pool.
 
         Stops at the first that does not fit, so that small requests cannot starve a large one. Pages held only
-        by prefix checkpoints count as free: writing evicts those.
+        by prefix checkpoints count as free: writing evicts those. A prompt that can soon go on from what another
+        one stores waits for that.
         """
 
         device = self._require_device_runner()
@@ -2140,9 +2145,13 @@ class NemochonkResidentModelRunner:
             self._kv_pages_needed(row, device) for row in self._rows.values() if row.slot is not None
         )
         selected: list[int] = []
-        for request in tuple(pending)[: max(0, int(max_items))]:
+        for request in tuple(pending):
+            if len(selected) >= int(max_items):
+                break
             row = self._rows.get(int(request.request_id))
             if row is not None and int(row.request.max_tokens) > 0:
+                if self.generator._reuse.later(row.prompt_ids, None if row.images is None else row.images.tags):
+                    continue
                 free -= self._kv_pages_needed(row, device)
                 if free < 0:
                     break

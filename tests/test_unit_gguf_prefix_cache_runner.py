@@ -2759,7 +2759,7 @@ def test_shared_prefix_cohort_short_prefix_clones_current_state_into_private_pee
     runner.reserve_admission(SimpleNamespace(request_id=1))
     representative.prefill_tokens_seen = 64
     representative.lease.session.position = 64
-    assert runner.prefill_quantum(pending[0], 256) == 256
+    assert runner.prefill_quantum(pending[0], 256) == len(representative.prompt_ids) - 64
 
     selected = runner.plan_admission(pending[1:], max_items=2)
     assert selected == (2, 3)

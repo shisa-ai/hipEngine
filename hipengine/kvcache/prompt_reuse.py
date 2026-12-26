@@ -13,7 +13,7 @@ prompts may be under way at once.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from threading import RLock
 from typing import Any, Protocol
@@ -122,6 +122,17 @@ class SparseStops:
         return found
 
 
+def _common(ids: np.ndarray, tags: Any, other: np.ndarray, other_tags: Any) -> int:
+    """How many tokens two prompts share at their beginning."""
+
+    n = min(len(ids), len(other))
+    same = ids[:n] == other[:n]
+    if tags is not None or other_tags is not None:
+        same &= np.asarray(np.zeros(n) if tags is None else tags[:n], np.uint64) == np.asarray(
+            np.zeros(n) if other_tags is None else other_tags[:n], np.uint64)
+    return n if same.all() else int(np.argmin(same))
+
+
 class PromptRun:
     """One prompt: where its prefill starts, where it stops, and what is saved while it runs."""
 
@@ -134,6 +145,7 @@ class PromptRun:
         self._loan: Any = None
         self._ids: tuple[np.ndarray, Any] | None = None
         self._sparse: SparseStops | None = None
+        self._compared: dict[int, tuple[Any, int]] = {}  # Waiting prompts, and how many tokens they share with this one.
         self.answer: Answer | None = None  # Of a repeated prompt that was asked for one. Then ``start`` is its end.
         self.matched = self.saves = 0  # How far any stored prompt agrees, and how often this one was stored.
         self.missed: str | None = None  # Why it started cold.
@@ -153,10 +165,7 @@ class PromptRun:
         """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.
 
         A state that cannot be had later has to be taken where a call ends, and each more
-        call costs time. So this is the state at the last full step. A prompt that ends
-        shortly after it also needs the one before: the next prompt often differs in its
-        last few tokens. Not where a copy is costly. A generator that reads single steps
-        does not have to ask.
+        call costs time. A generator that reads single steps does not have to ask.
         """
 
         most = min(most, self.prompt_tokens - at)
@@ -164,14 +173,36 @@ class PromptRun:
             return self._sparse.take(at, most)
         if not self._names:
             return most
-        step, last = self._state.step, self.last
         if self._state.follows:
-            return min(most, step - at % step)
-        close = self.prompt_tokens - last < REWRITTEN_TOKENS and not self._state.costly
-        for stop in (last - step, last) if close else (last,):
+            return min(most, self._state.step - at % self._state.step)
+        for stop in self._ends():
             if at < stop < at + most and not self._state.reaches(stop, at + most):
                 return stop - at
         return most
+
+    def _ends(self) -> list[int]:
+        """Where a state is worth a call of its own.
+
+        This is the last full step. A prompt that ends shortly after it also needs the one
+        before: the next prompt often differs in its last few tokens. Not where a copy is
+        costly. And where a stored or a waiting prompt parts from this one, because the next
+        prompts with the same beginning go on from there.
+        """
+
+        step, last = self._state.step, self.last
+        ends = {last}
+        if self.prompt_tokens - last < REWRITTEN_TOKENS and not self._state.costly:
+            ends.add(last - step)
+        shared = [self.matched, *(self._shares(ids, tags) for ids, tags in self._reuse.waiting())]
+        ends.update(end for end in shared if self.start + Stops.apart <= end < last)
+        return sorted(ends)
+
+    def _shares(self, ids: Sequence[int], tags: Any) -> int:
+        """In full steps, how much of a waiting prompt this one stores."""
+
+        if id(ids) not in self._compared:
+            self._compared[id(ids)] = ids, min(_common(*self._ids, np.asarray(ids, np.int64), tags), len(ids) - 1)
+        return min(self._compared[id(ids)][1] // self._state.step * self._state.step, self.last)
 
     def plan(self, ends: Sequence[int]) -> list[int]:
         """Where to store the prompt, for a prefill that will stop at ``ends`` and can only copy its state on the way."""
@@ -185,8 +216,8 @@ class PromptRun:
             if self._sparse.wants(end):
                 self._store_stop(end, answer)
         elif self._names:
-            after = max(self._saved, self.last - self._state.step) if self._state.costly else self._saved
-            self._tail = self._reuse._save(self._state, self._names, after, end, self._tail)
+            only = self._ends() if self._state.costly and not self._state.follows else None
+            self._tail = self._reuse._save(self._state, self._names, self._saved, end, self._tail, only)
             self._saved = end
             if self._state.follows and self._tail is None and end >= self._state.step:
                 self._names = {}  # No room: a later step is useless without this one.
@@ -244,6 +275,7 @@ class PromptRun:
         """The prompt has been read, or given up."""
 
         self._names, self._tail, self._sparse = {}, None, None
+        self._reuse._reading.pop(id(self), None)
         self._borrow(None)
 
     def _borrow(self, entry: StoredPrefix | None) -> None:
@@ -290,6 +322,10 @@ class PromptReuse:
         # Called with all stored states when that changes. A storage strategy that shares its memory with something
         # else keeps its account here. False when the states take too much of it.
         self.settle: Callable[[list[StoredState]], bool] = lambda states: True
+        # The prompts that will be read later, each with its ``tags``, in this order.
+        self.waiting: Callable[[], Iterable[tuple[Sequence[int], Any]]] = lambda: ()
+        self._reading: dict[int, PromptRun] = {}  # Those that are read now, if what they store can be told before.
+        self._grid = 1, b""  # The step and scope of the latest session.
 
     def __len__(self) -> int:
         return len(self._store)
@@ -434,21 +470,25 @@ class PromptReuse:
             self._size(state)
         for part in state.parts:
             part.ask(self.give_way)
+        names = {} if state.stops is not None else prefix_keys(
+            ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
+        self._grid = state.step, state.scope
         if held:
             run.start = run._saved = held
-            run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
+            run._names, run._ids = names, (ids, tags)
+            self._reading[id(run)] = run
             return run
         live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
         with self._lock:
-            names = self._store.names(ids, tags, state.scope)
+            if state.stops is not None:
+                names = self._store.names(ids, tags, state.scope)
             entry = self._repeated(state, names.get(len(ids)), repeat)
             if entry is not None:
                 run.answer = entry.state.answer
             else:
                 entry = self._store.find(ids, tags, names=names, usable=lambda stored: (
                     state.fits(stored.state) and (stored.tokens == shared or state.resumes(stored.tokens, len(ids), stored.whole))))
-            if state.stops is not None:
-                run.matched = self._agrees(state, ids, tags)
+            run.matched = self._agrees(state, ids, tags, names)
             run.missed = "miss" if entry is None else None
             run._borrow(entry)
         try:
@@ -474,12 +514,44 @@ class PromptReuse:
             run.close()  # Nothing reads from the entry any more.
         if not session.stays:  # One that stays keeps its state. It is copied when another prompt overwrites it.
             run._tail, run._saved = tail, run.start
-            if state.stops is None:
-                run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
-            elif run.start < len(ids):
+            if state.stops is None or run.start < len(ids):
                 run._names, run._ids = names, (ids, tags)
+            if state.stops is None:
+                self._reading[id(run)] = run
+            elif run.start < len(ids):
                 run._sparse = SparseStops(state.stops, len(ids), run.start, run.matched, shared)
         return run
+
+    def later(self, ids: Sequence[int], tags: Any = None) -> bool:
+        """Whether one of the ``waiting`` prompts should wait longer.
+
+        That is so while another one, which is read now or before it, is about to store more of it than there is.
+        """
+
+        if self.mode == "off":
+            return False
+        with self._lock:
+            step, scope = self._grid
+            for run in self._reading.values():
+                if run._names and (end := run._shares(ids, tags)) > run._saved and self._lacks(ids, tags, end, scope):
+                    return True
+            for other, other_tags in self.waiting():
+                if other is ids:
+                    break
+                if ids[:Stops.apart] == other[:Stops.apart]:
+                    end = min(_common(np.asarray(ids, np.int64), tags, np.asarray(other, np.int64), other_tags), len(ids) - 1)
+                    end = end // step * step
+                    if self._lacks(ids, tags, end, scope) and self._lacks(other, other_tags, end, scope):
+                        return True
+        return False
+
+    def _lacks(self, ids: Sequence[int], tags: Any, end: int, scope: bytes) -> bool:
+        """Whether ``end`` tokens of a prompt are clearly more than what is stored of it. Then it is stored there."""
+
+        if end < Stops.apart:
+            return False
+        entry = self._store.longest(ids, tags, scope)
+        return end - (0 if entry is None else entry.tokens) >= Stops.apart
 
     def _repeated(self, state: SessionState, name: bytes | None,
                   repeat: Callable[[Answer], bool] | None) -> StoredPrefix | None:
@@ -500,16 +572,17 @@ class PromptReuse:
                     if left < 0:
                         stored.state.answer = None
 
-    def _agrees(self, state: SessionState, ids: np.ndarray, tags: Any) -> int:
-        """How many tokens of a prompt, at most, some stored prompt begins with."""
+    def _agrees(self, state: SessionState, ids: np.ndarray, tags: Any, names: dict[int, bytes]) -> int:
+        """How many tokens of a prompt, at most, some stored prompt begins with. Without ``stops``, in full steps."""
 
-        most, tags = 0, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64)
+        most = 0
         for entry in self._store:
-            if entry.ids is not None and entry.tokens > most and entry.ids[2] == state.scope:
+            if state.stops is None:
+                while entry.names.get(most + state.step, b"") == names.get(most + state.step):
+                    most += state.step
+            elif entry.ids is not None and entry.tokens > most and entry.ids[2] == state.scope:
                 stored, stored_tags, _scope = entry.ids
-                n = min(entry.tokens, len(ids))
-                same = (stored[:n] == ids[:n]) & (tags[:n] == (0 if stored_tags is None else stored_tags[:n]))
-                most = max(most, n if same.all() else int(np.argmin(same)))
+                most = max(most, _common(stored[:entry.tokens], stored_tags, ids, tags))
         return most
 
     def holds(self, session: Any, ids: Sequence[int], tokens: int) -> bool:
@@ -546,15 +619,16 @@ class PromptReuse:
         self._save(state, names, 0, len(tokens), None)
 
     def _save(self, state: SessionState, names: dict[int, bytes], after: int, cursor: int,
-              tail: StoredPrefix | None) -> StoredPrefix | None:
+              tail: StoredPrefix | None, only: Sequence[int] | None = None) -> StoredPrefix | None:
         """Store the beginnings that end behind ``after``, of a session that stands at ``cursor``. Returns the last one.
+        ``only`` picks some of them.
 
         ``tail`` is stored already. Where a step needs the one before it, all have to
         continue ``tail``, and None says that no later step can be stored.
         """
 
         for end in range(after // state.step * state.step + state.step, cursor + 1, state.step):
-            if state.reaches(end, cursor):
+            if (only is None or end in only) and state.reaches(end, cursor):
                 if state.follows and end - state.step != (tail.tokens if tail else 0):
                     return None
                 tail = self._save_one(state, names, end, cursor, tail if state.follows else None)

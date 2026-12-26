@@ -863,7 +863,10 @@ puts a dropped window back. Set `--prefix-cache off` to disable reuse.
 With the default `--prefix-cache radix`, NemoChonk saves its recurrent state at
 512-token positions of a prompt, always including the last one, and shares the KV
 pages before them. A prompt that ends less than 32 tokens behind that position also
-has the one before saved, because the next turn may render its end differently. A
+has the one before saved, because the next turn may render its end differently. Prompts
+that share a system text of 512 tokens or more also have the end of the shared part
+saved, when the second of them comes or while it waits. Requests that arrive at once
+are then read one after another, so that the later ones can go on from there. A
 prompt continues from the longest stored position it starts with. The states use up
 to a quarter of the free device memory, at most 32 GiB, with 28 MB each on Nano and
 59 MB on Flash. Earlier turns of a conversation go first, then the least recently
