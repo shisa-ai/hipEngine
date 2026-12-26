@@ -9,7 +9,7 @@ byte mismatch against a cold prefill.
 
 from __future__ import annotations
 
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType, MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,6 +18,7 @@ from hipengine.core.memory import DeviceBuffer
 from hipengine.dispatch import RequestState
 from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
+from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft
 from hipengine.generation.qwen4_exp_gguf import (
     Qwen4ExpGGUFTextGenerator,
     Qwen4ExpResidentServingRunner,
@@ -27,6 +28,7 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.qwen4_exp_serving_prefix import FlashNextPrompt, FlashNextStops
 from hipengine.kvcache.prompt_parts import Answer
 from hipengine.kvcache.prompt_reuse import PromptReuse
+from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 from tests.support.failures import FAULTS, shortage
 
 ROW = 8  # K/V bytes per token per layer
@@ -285,6 +287,27 @@ class _DraftRunner:
         ))
 
 
+class _WindowDraft(Qwen4DFlash2Draft):
+    """DFlash2 with a window of 100 rows. A row says which tokens it has seen."""
+
+    def __init__(self, arena):
+        buffer, values = (DeviceBuffer(arena.malloc(size), size) for size in (800, 400))
+        self.arena, self.buffer, self.captured = arena, buffer, {}
+        self.model = SimpleNamespace(ctx_len=0, sliding_window=100, max_context_len=2048, kv_features=1, num_layers=1,
+                                     ctx_k=[buffer], ctx_v=[values], _kv_start=0)
+        for name in ("window_rows", "stand_at", "reset_context"):
+            setattr(self.model, name, MethodType(getattr(DFlash2NativeDrafter, name), self.model))
+
+    def write_tokens(self, tokens, start=0):
+        end = start + len(tokens)
+        self.model.stand_at(end)
+        for ptr, size in self.window_rows(end):
+            self.arena.memset(ptr, sum(tokens) % 251 + 1, size)
+
+    def dump(self):
+        return [bytes(self.arena.read(SimpleNamespace(ptr=ptr), 0, size)) for ptr, size in self.window_rows(self.position)]
+
+
 def _tokens(count, seed):
     rng = np.random.default_rng(seed)
     return [int(value) for value in rng.integers(1, 200, size=count)]
@@ -412,6 +435,21 @@ def test_a_drafting_request_goes_on_from_an_ordinary_one_with_zeros_for_its_draf
     assert _read(reuse, runner, second, draft=draft).start == 700
     assert runner.dump() == _cold(_HostArena(), second)
     _released(arena, reuse, before)
+
+
+def test_dflash2_goes_on_with_its_window_or_without_one():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _WindowDraft(arena)
+    first, second = _tokens(700, seed=26), _tokens(700, seed=27)
+    _read(reuse, runner, first)
+    _read(reuse, runner, second, draft=draft)
+    window = draft.dump()
+    assert all(any(rows) for rows in window)
+    for prompt, want in ((second, window), (first, [bytes(len(rows)) for rows in window])):
+        draft.reset()
+        draft.arena.memset(draft.buffer.ptr, 9, 800)  # What another prompt left there.
+        with reuse.prompt(FlashNextPrompt(runner, 701, SimpleNamespace(draft=draft, previous_hidden=None)), [*prompt, 9]) as run:
+            assert run.start == draft.position == 700 and draft.dump() == want
 
 
 def test_the_draft_goes_on_with_the_hidden_state_of_the_stored_prompt():

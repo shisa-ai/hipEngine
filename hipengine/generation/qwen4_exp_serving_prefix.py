@@ -4,7 +4,7 @@
 row can be copied until the prompt has been read. Beside K/V rows, raw index keys and pooled
 index blocks there is state of one position: the recurrent matrices, the convolution
 histories, the residual, and the n-gram history of the PLE on the host. A drafting request
-adds the rows of its draft and the hidden state that the draft reads next.
+adds the rows of its draft and the hidden state that the draft reads next, or the window of DFlash2.
 """
 
 from __future__ import annotations
@@ -110,7 +110,10 @@ class FlashNextPrompt:
         buffers = self.runner.state.owned_buffers
         parts = [CopiedArrays(self.runtime, "recurrent", lambda end: [(b.ptr, b.nbytes) for b in buffers.values()]),
                  HostValue("ngrams", lambda: dict(self.runner.ple_hash_states), self._put_ngrams)]
-        if self.draft is not None:
+        window = getattr(self.draft, "window_rows", None)
+        if window is not None:  # DFlash2 reads the target's layers, and nothing on the host.
+            parts.append(CopiedArrays(self.runtime, "draft window", window, late=True))
+        elif self.draft is not None:
             parts += [CopiedRows(self.runtime, _rows(self.draft.attention, self.draft.index), self.prefill_rows,
                                  "draft rows", late=True),
                       HostValue("draft hidden", self._hidden, self._put_hidden, late=True)]

@@ -528,7 +528,9 @@ On Qwen 4 two of the three conversations part at turn 2, and from there on their
 
 The strategies in `prompt_parts.py` know what to do about a gap by themselves: rows that are not stored are zero, and so is what describes one position if it is that of another one. So NemoChonk's and Qwen 4's drafter parts say `late=True`, and no more. Before, their drafter's part was `extra`: a drafting request used the longest beginning that had it, and replaced a prompt that an ordinary request had stored. Both rules are gone from the coordinator.
 
-DFlash2 is the exception, for a reason in its design. It has a session, a target cache and a coordinator of its own, which only drafting requests use. So every stored state has a drafter's part, and there is no gap.
+Qwen GGUF's DFlash2 is the exception, for a reason in its design. It has a session, a target cache and a coordinator of its own, which only drafting requests use. So every stored state has a drafter's part, and there is no gap.
+
+Qwen 4 can draft with DFlash2 too, on the target's ordinary session. When Qwen 4 moved to the coordinator, its description of a draft knew only MTP, so with the cache on every such request failed with an `AttributeError`. v0.12.1 read those prompts cold, and no release has the defect. The drafter's window is a part of its own now, with `late=True`. That is tested on a stand-in for the device with the drafter's own window code; the sidecar is not on `zbook`.
 
 ### What closes P4
 
