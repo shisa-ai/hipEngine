@@ -958,6 +958,16 @@ class Qwen4ExpGGUFTextGenerator:
     def supports_speculative_grammar(self) -> bool:
         return bool(getattr(self._speculative_provider, "supports_grammar", False))
 
+    @property
+    def speculative_decline_reason(self) -> str | None:
+        """Why this execution profile cannot draft, or None."""
+        from hipengine.runtime.qwen4_exp_runner import keeps_gdn_row_states
+
+        if keeps_gdn_row_states(self, self.backend):
+            return None
+        return ("the recurrent kernel of this execution profile does not keep the state after each row, "
+                "so a rejected draft token cannot be taken back")
+
     def attach_speculative_provider(self, provider: Any) -> None:
         self._require_open()
         if self._speculative_provider is not None:

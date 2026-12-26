@@ -1753,17 +1753,22 @@ class LLM:
             speculative_mtp_serving=self.speculative_mtp_serving,
         )
         if effective_provider is not None:
+            requested = (
+                self.speculative_provider is not None
+                or self.draft_model is not None
+                or self.speculative_candidate_budget_requested is not None
+            )
             declined = _automatic_provider_decline_reason(
-                requested=(
-                    self.speculative_provider is not None
-                    or self.draft_model is not None
-                    or self.speculative_candidate_budget_requested is not None
-                ),
+                requested=requested,
                 provider=effective_provider,
                 target_model=model_plugin.name,
                 backend=backend,
                 quant=quant,
             )
+            if declined is None:
+                declined = getattr(generator, "speculative_decline_reason", None)
+                if declined is not None and requested:
+                    raise ResidentPreparationError(f"cannot draft with {effective_provider}: {declined}")
             if declined is not None:
                 self.speculative_auto_attach = {
                     "provider": effective_provider,
