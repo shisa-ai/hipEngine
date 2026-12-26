@@ -140,12 +140,16 @@ def test_plan_rejects_rows_it_never_planned(plan, counts):
         plan.with_candidate_counts(counts)
 
 
-@pytest.mark.parametrize(("default", "budget", "extra"), [(True, 3, 2), (False, 3, 0), (True, 6, 0)])
-def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra):
+@pytest.mark.parametrize(("default", "budget", "extra", "dms"), [
+    (True, 3, 2, False), (False, 3, 0, False), (True, 6, 0, False),
+    (True, 3, 0, True), (False, 5, 0, True),
+])
+def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra, dms):
     monkeypatch.setattr(mtp2, "validate_staged_target_adapter", lambda adapter: None)
     generator = SimpleNamespace(
         backend="hip_gfx1151", execution_profile="production", physical_target_plan=None,
-        physical_target_width_depths=((1, budget),), speculative_candidate_budget_is_default=default)
+        physical_target_width_depths=((1, budget),), speculative_candidate_budget_is_default=default,
+        dms_metadata_path="sidecar.json" if dms else None)
     adapter = mtp2.Qwen35GGUFMTP2Adapter(
         SimpleNamespace(generator=generator, capacity=1), enabled=True,
         target_verify_mode="native", candidate_budget=budget)

@@ -325,6 +325,21 @@ def test_bf16_mtp_prices_verify_rows_and_scales_with_width(monkeypatch) -> None:
     assert c4["speculative_bytes_resolver"](32_768) > wide
 
 
+@pytest.mark.parametrize("capacity,extra_rows", [(1, 2), (2, 0), (8, 0)])
+def test_default_mtp_prices_adaptive_rows_only_beyond_packed_width(monkeypatch, capacity, extra_rows):
+    generator = _route_generator(monkeypatch)
+    runner = _dense_27b_runner()
+    def price(default):
+        generator.speculative_candidate_budget_is_default = default
+        terms = generator._capacity_route_terms(
+            runner, storage="bf16", qualified=True, serving_capacity=capacity,
+            server_pool=True, mtp_sized=True,
+        )
+        return terms["speculative_bytes_resolver"](32768)
+    per_row = gguf_runner._gguf_packed_state_linear_bytes(runner, slot_count=1)
+    assert price(True) - price(False) == extra_rows * per_row
+
+
 def test_prefill_workspace_counts_bulk_and_packed_scratch(monkeypatch) -> None:
     server = _route_terms(monkeypatch, storage="bf16", capacity=4, mtp=False)
     direct = _route_terms(monkeypatch, storage="bf16", capacity=4, mtp=False, server_pool=False)
@@ -424,6 +439,24 @@ def test_automatic_capacity_trades_slots_for_a_usable_context(monkeypatch) -> No
     assert narrow.allocatable_context_tokens > wide.allocatable_context_tokens
     # Sizing state does not leak into later estimates.
     assert getattr(generator, "_pending_sizing_loop_config", None) is None
+
+
+@pytest.mark.parametrize("relative_page_size,context,expected", [
+    (1, 32768, 4), (1, 32512, 1), (0.5, 65280, 1), (0.5, 65536, 4),
+    (0.5, 98304, 4), (0.75, 45056, 4), (0.75, 40960, 1),
+])
+def test_automatic_capacity_preserves_compact_kv_context(monkeypatch, relative_page_size, context, expected):
+    generator = _capacity_generator(monkeypatch, free_gib=8.0)
+    runner = generator._get_shared_runner()
+    layers = runner.weights.config.layer_types.count(FULL_ATTENTION)
+    page_bytes = int(256 * 4 * layers * runner.kv_width * relative_page_size)
+    def estimate(*args, max_batch_size, **kwargs):
+        return SimpleNamespace(page_bytes=page_bytes, block_size=256,
+                               allocatable_context_tokens=context if max_batch_size > 1 else 100000)
+    monkeypatch.setattr(generator, "_resident_capacity_estimate", estimate)
+    config = SimpleNamespace(speculative_mtp_serving="auto")
+    assert generator.automatic_serving_capacity(config) == expected
+    assert generator.automatic_serving_capacity(config, max_sequence_length=context) == 4
 
 
 def test_automatic_capacity_honours_a_pinned_context(monkeypatch) -> None:
@@ -581,6 +614,9 @@ def test_dms_compact_sizing_prices_codec_and_bounded_normalization(
     assert costs["int8_per_token_head"] - without_mtp["prefill_workspace_bytes_resolver"](positions) == (
         2 * min(positions, 4096) * runner.hidden_size
         + 2 * active_layers * cfg.head_count_kv * (2 * cfg.key_length + 13)
+        # Only the restored store overlaps the serial verifier's rollback row.
+        + (gguf_runner._gguf_packed_state_linear_bytes(runner, slot_count=1)
+           if active_layers > 1 else 0)
     )
 
 

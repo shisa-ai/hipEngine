@@ -46,6 +46,7 @@ def test_fullgemm_two_owners_preserve_outputs_and_release_scratch():
         base = memory_stats()['current_allocated_bytes']
 
         def run(index, values):
+            rows = len(values)
             copy_host_array_to_device(buffers[0], values, runtime=runtime)
             q6.gguf_q6_k_t16_qmicro_planar_fullgemm_fp16_in_bf16_out(
                 buffers[0].ptr, buffers[1].ptr, buffers[2+index].ptr,
@@ -62,6 +63,11 @@ def test_fullgemm_two_owners_preserve_outputs_and_release_scratch():
         reference = gguf_q6_k_gemv(x.astype(np.float32), raw)
         actual = (first.astype(np.uint32) << 16).view(np.float32)
         np.testing.assert_allclose(actual, reference, atol=0.05, rtol=0.03)
+        tail = run(0, x[:9])
+        np.testing.assert_allclose((tail.astype(np.uint32) << 16).view(np.float32),
+                                   reference[:9], atol=0.05, rtol=0.03)
+        assert len(owners[0].plans) == 2 and len(owners[0].stream_scratch) == 1
+        np.testing.assert_array_equal(run(0, x), first)
         assert memory_stats()['current_allocated_bytes'] > base
         owners[0].close()
         np.testing.assert_array_equal(run(1, -x), second)

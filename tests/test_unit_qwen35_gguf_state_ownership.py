@@ -446,6 +446,22 @@ def test_linear_state_row_growth_failure_leaks_no_partial_allocation(
     )
 
 
+def test_verify_rows_keep_addresses_across_serving_widths(monkeypatch):
+    allocator = _FakeDeviceAllocator()
+    allocator.install(monkeypatch)
+    session = _minimal_session(scratch=_fake_linear_scratch(layers=3))
+    session._planned_verify_rows = 8
+    session._ensure_verify_linear_state_row_buffers(4, runtime=session.runtime)
+    conv = session._verify_linear_conv_state_rows
+    recurrent = session._verify_linear_recurrent_state_rows
+    for rows in (6, 8, 2):
+        session._ensure_verify_linear_state_row_buffers(rows, runtime=session.runtime)
+        _assert_same_rows(session, conv, recurrent, context="planned verifier width")
+    assert session._verify_linear_state_rows_capacity == 8
+    session._free_verify_linear_state_row_buffers(runtime=session.runtime)
+    assert not allocator.live
+
+
 def test_linear_state_row_growth_success_releases_previous_once_and_reuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

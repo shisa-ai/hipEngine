@@ -27186,8 +27186,11 @@ class Qwen35GGUFResidentSession:
         if self.runner is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
         state = self._state_storage()
+        # Allocate the priced serving width on first use. Replacing a smaller
+        # table would overlap both allocations and invalidate captured pointers.
+        planned = getattr(self, "_planned_verify_rows", 0)
         state.linear_rows.ensure(
-            state.canonical.linear(), rows=rows,
+            state.canonical.linear(), rows=max(rows, planned),
             memory=StateMemory(runtime, malloc, free),
         )
 
