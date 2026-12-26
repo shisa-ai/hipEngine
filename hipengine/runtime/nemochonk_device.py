@@ -24,7 +24,7 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
-from hipengine.core.failure import is_out_of_memory
+from hipengine.core.failure import is_device_fault, is_out_of_memory
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
@@ -2379,23 +2379,31 @@ class NemochonkDeviceRunner:
         return entries
 
     def _release_prefix_entry(self, entry: _NemochonkPrefixEntry) -> None:
-        """Release what the entry holds. After a failure, a second call goes on with the rest."""
+        """Release every part of the entry. It keeps those that failed, for a second call. A device fault goes first."""
 
         entry.position = 0
-        while entry.pages:
-            self.kv_store.release_pages(entry.pages[-1:])
-            entry.pages.pop()
-        while entry.mtp_pages:
-            entry.mtp_runner.release_prefix_pages(entry.mtp_pages[-1:])
-            entry.mtp_pages.pop()
-        entry.mtp_runner = None
-        while entry.gdp_entries:
-            if entry.gdp_entries[-1][0]:
-                self.allocator.free(entry.gdp_entries[-1][0])
-            entry.gdp_entries.pop()
-        if entry.hidden_ptr:
-            self.allocator.free(entry.hidden_ptr)
+        failed: list[Exception] = []
+
+        def left(parts: list, release: Callable[[Any], None]) -> list:
+            kept = []
+            for part in parts:
+                try:
+                    release(part)
+                except Exception as error:
+                    failed.append(error)
+                    kept.append(part)
+            return kept
+
+        entry.pages = left(entry.pages, lambda page: self.kv_store.release_pages([page]))
+        if entry.mtp_pages:
+            entry.mtp_pages = left(entry.mtp_pages, lambda page: entry.mtp_runner.release_prefix_pages([page]))
+        if not entry.mtp_pages:
+            entry.mtp_runner = None
+        entry.gdp_entries = left(entry.gdp_entries, lambda copy: copy[0] and self.allocator.free(copy[0]))
+        if entry.hidden_ptr and not left([entry.hidden_ptr], self.allocator.free):
             entry.hidden_ptr = 0
+        if failed:
+            raise next(filter(is_device_fault, failed), failed[0])
 
     def _fill_prefix_entry(
         self, entry: _NemochonkPrefixEntry, slot: int, *, hidden_prefix_ptr: int, mtp_runner: Any, mtp_position: int,

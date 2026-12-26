@@ -11,7 +11,7 @@ from hipengine.core.hip import HipError
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
 from hipengine.generation.prompt_images import PromptImage, place_images
 from hipengine.kvcache.prefix_store import (
-    PrefixStore, eviction_order, prefix_keys, save_copy, stored_prefix_budget,
+    PrefixStore, eviction_order, prefix_keys, stored_prefix_budget,
 )
 from hipengine.kvcache.prompt_reuse import PromptReuse, block_bytes
 from hipengine.runtime.hy4_device import Hy4DeviceSession
@@ -84,7 +84,7 @@ def store_chunks(store, runtime, prompt, size=16):
     """Store ``prompt`` one token at a time, each continuing the one before."""
     parent = None
     for end, key in prefix_keys(prompt, range(1, len(prompt) + 1)).items():
-        parent = store.add(key, end, size, lambda: save_copy(runtime, size, lambda block: None), parent=parent)
+        parent = store.add(key, end, size, lambda: store.save_copy(runtime, size, lambda block: None), parent=parent)
         if parent is None:
             break
 
@@ -162,7 +162,7 @@ def test_a_borrowed_prefix_outlives_a_clear():
 
 def test_a_borrowed_prefix_that_cannot_be_released_stays_counted():
     runtime, store, tried, broken = failing_release()
-    with pytest.raises(HipError, match="719"):
+    with pytest.raises(OSError, match="busy"):
         with store.borrow(store.find((1, 0))):
             store.clear()
             assert len(tried) == 2  # Not the borrowed one.
@@ -182,7 +182,7 @@ def test_an_entry_larger_than_the_store_evicts_nothing():
 def test_complete_entries_leave_in_any_order():
     runtime, store = make(2)
     for end, key in prefix_keys(range(3), (1, 2, 3)).items():
-        store.add(key, end, 16, lambda: save_copy(runtime, 16, lambda block: None))
+        store.add(key, end, 16, lambda: store.save_copy(runtime, 16, lambda block: None))
     assert sorted(entry.tokens for entry in store) == [2, 3]
 
 
@@ -192,7 +192,7 @@ def test_failures_store_nothing_and_leak_nothing():
     assert len(store) == 1 and matched(store, (1, 2)) == 1
     runtime.room = 9
     with pytest.raises(TimeoutError):
-        store.add(b"x", 2, 16, lambda: save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
+        store.add(b"x", 2, 16, lambda: store.save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
     assert len(store) == len(runtime.live) == 1 and store.nbytes == 16
 
 
@@ -208,7 +208,38 @@ def test_a_device_fault_is_not_a_shortage_of_memory():
     assert not len(store) and not store.nbytes
 
 
-def failing_release(blocks=9):
+@pytest.mark.parametrize("copy_error", [ValueError("layout"), HipError(719, "launch failure"), KeyboardInterrupt()])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_failed_copy_that_is_not_released_still_has_an_owner(copy_error, known):
+    """L-R8. Nobody but the store knows of the block: it never became an entry."""
+    runtime, store = make(9)
+    store_chunks(store, runtime, (1,))
+    tried, free = [], store._release
+
+    def release(block):
+        tried.append(block)
+        if len(tried) == 1:
+            raise OSError("busy") if known else HipError(709, "context is destroyed")
+        free(block)
+
+    def fail(block):
+        raise copy_error
+
+    store._release = release
+    with pytest.raises((OSError, HipError)) as caught:
+        store.add(b"x", 2, 16, lambda: store.save_copy(runtime, 16, fail))
+    assert caught.value.__context__ is copy_error
+    assert len(store) == 1 and len(runtime.live) == 2 and store.nbytes == 32
+    store.clear()
+    known = known and not isinstance(copy_error, HipError)
+    # A release that may have happened is not repeated: the address may belong to somebody else by now.
+    assert len(runtime.live) == (0 if known else 1) and store.nbytes == (0 if known else 16)
+    assert tried.count(tried[0]) == (2 if known else 1)
+    store.clear()
+    assert len(tried) == (3 if known else 2)
+
+
+def failing_release(blocks=9, error=OSError("busy")):
     """A store of three one-token prompts whose first block cannot be released until ``broken`` is empty."""
     runtime, store = make(blocks)
     for token in (1, 2, 3):
@@ -218,7 +249,7 @@ def failing_release(blocks=9):
     def release(block):
         tried.append(block)
         if block in broken:
-            raise HipError(719, "launch failure")
+            raise error
         free(block)
 
     store._release = release
@@ -227,11 +258,11 @@ def failing_release(blocks=9):
 
 def test_a_failed_release_keeps_neither_the_others_nor_the_record_of_it():
     runtime, store, tried, broken = failing_release()
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store.clear()
     assert len(tried) == 3 and not len(store) and matched(store, (1,)) == 0
     assert set(runtime.live) == broken and store.nbytes == 16  # Still held, and still counted.
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store.clear()
     broken.clear()
     store.clear()
@@ -240,11 +271,22 @@ def test_a_failed_release_keeps_neither_the_others_nor_the_record_of_it():
     assert len(tried) == 5
 
 
+def test_a_release_that_faults_is_counted_and_not_repeated():
+    runtime, store, tried, broken = failing_release(error=HipError(719, "launch failure"))
+    with pytest.raises(HipError):
+        store.clear()
+    broken.clear()
+    store.clear()
+    assert len(tried) == 3 and len(runtime.live) == 1 and store.nbytes == 16
+    store_chunks(store, runtime, (4,))  # The store goes on with the rest of its budget.
+    assert matched(store, (4,)) == 1 and store.nbytes == 32
+
+
 def test_an_evicted_prefix_that_is_not_released_uses_the_budget():
     runtime, store, tried, broken = failing_release(3)
     for token in (2, 3):  # The first is the oldest.
         store.find((token, 0))
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store_chunks(store, runtime, (4,))
     assert len(store) == 2 and store.nbytes == 48 and matched(store, (1,)) == 0
     store_chunks(store, runtime, (4,))

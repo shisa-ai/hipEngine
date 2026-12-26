@@ -21,7 +21,7 @@ import numpy as np
 from hipengine.core.failure import is_device_fault, is_out_of_memory
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.kvcache.prefix_store import (
-    PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, save_copy, stored_prefix_budget,
+    PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, stored_prefix_budget,
 )
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 
@@ -246,7 +246,8 @@ class PromptReuse:
         with self._lock:
             if self.mode == "off":
                 return None
-            return self._store.add(key, end, size, parent=parent, save=lambda: save_copy(session.runtime, size, copy))
+            save = lambda: self._store.save_copy(session.runtime, size, copy)
+            return self._store.add(key, end, size, save, parent=parent)
 
     def with_room(self, make: Callable[[], Any]) -> Any:
         """``make()``. Each time memory runs out, stored prompts give way, twice as many as before."""

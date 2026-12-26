@@ -129,11 +129,11 @@ def test_without_memory_the_prompt_is_not_stored(model, step):
     assert model.held() == before
 
 
-def test_an_interrupted_release_continues_where_it_stopped(model):
+def test_a_release_continues_with_the_parts_that_are_left(model):
     before = model.held()
     entry = model.save()
-    model.runtime.fail["free"] = (1, HipError(719, "launch failure"))
-    with pytest.raises(HipError):
+    model.runtime.fail["free"] = (1, OSError("busy"))
+    with pytest.raises(OSError):
         model.runner.clear_prefixes()
     # The pages and one copy are gone. The other copies are still held and counted, and no prompt can use them.
     assert model.held()[3:] == before[3:] and model.held()[0] == before[0] + 2 and model.held()[2] > 0
@@ -141,6 +141,28 @@ def test_an_interrupted_release_continues_where_it_stopped(model):
     model.runtime.fail.clear()
     model.runner.clear_prefixes()
     assert model.held() == before
+
+
+@pytest.mark.parametrize("fault_at", [0, 1, 2])
+def test_a_part_whose_release_faults_is_not_released_again(model, fault_at):
+    before, calls, free = model.held(), [], model.runtime.free
+    model.save()
+    copies = before[0]
+
+    def release(ptr):
+        calls.append(ptr)
+        if len(calls) != fault_at + 1:
+            free(ptr)
+        else:
+            raise HipError(719, "launch failure")
+
+    model.runtime.free = release
+    with pytest.raises(HipError):
+        model.runner.clear_prefixes()
+    model.runner.clear_prefixes()
+    # Every other part is released, the pages too. The entry still counts, because its memory may still be in use.
+    assert len(calls) == len(set(calls)) == 3 and len(model.runtime.live) == copies + 1
+    assert model.held()[3:] == before[3:] and model.held()[2] > 0
 
 
 @pytest.mark.parametrize("resident", [False, True])

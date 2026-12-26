@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.failure import is_out_of_memory
+from hipengine.core.failure import is_device_fault, is_out_of_memory
 
 
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
@@ -62,6 +62,10 @@ class PrefixStore:
 
     The caller serializes the calls. Between them, only ``borrow`` keeps a matched
     entry alive: whoever reads from one has to hold it until the read has ended.
+
+    The store owns a state from its first allocation until ``release`` has returned,
+    also one that never becomes an entry. ``release`` tries every part of a state and
+    raises at the end. A second call tries the parts that are left.
     """
 
     def __init__(self, release: Callable[[Any], None], budget: int):
@@ -160,24 +164,48 @@ class PrefixStore:
         entries, self._entries = [*self._leaving, *self._entries.values()], {}
         self._leave(entries)
 
+    def save_copy(self, runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
+        """A new device block filled by ``copy(block)``, for ``add``. ``release`` has to take such a block.
+
+        None without memory: generation needs it more than a later prompt.
+        """
+        try:
+            block = runtime.malloc(nbytes)
+        except Exception as error:
+            if not is_out_of_memory(error):
+                raise
+            return None
+        try:
+            copy(block)
+        except BaseException:
+            self.discard(block, nbytes)
+            raise
+        return block
+
     def discard(self, state: Any, nbytes: int) -> None:
         """Release a state that did not become an entry."""
         self.nbytes += nbytes
         self._leave([StoredPrefix(b"", 0, state, nbytes, None)])
 
     def _leave(self, entries: list[StoredPrefix]) -> None:
-        """Release each entry nobody borrows. One that fails still counts in ``nbytes`` and is tried again by ``clear``."""
+        """Release each entry nobody borrows. One that fails still counts in ``nbytes`` and is tried again by ``clear``.
+
+        Not after a device fault, though. Whether the memory is free is unknown then, and by the next try its
+        address may belong to somebody else. It counts until the process ends.
+        """
         self._leaving += [entry for entry in entries if entry not in self._leaving]
         failed = None
         for entry in entries:
             if entry.leases:
                 continue
+            self._leaving.remove(entry)
             try:
                 self._release(entry.state)
             except Exception as error:
                 failed = failed or error
+                if not is_device_fault(error):
+                    self._leaving.append(entry)
             else:
-                self._leaving.remove(entry)
                 self.nbytes -= entry.nbytes
         if failed is not None:
             raise failed
@@ -216,22 +244,6 @@ def eviction_order(prefixes: Sequence[Sequence[int]], turns: Sequence[Sequence[i
 
     latest = [turn for turn in turns if not any(continues(other, turn) for other in turns)]
     return sorted(range(len(prefixes)), key=lambda i: sum(continues(turn, prefixes[i]) for turn in latest) != 1)
-
-
-def save_copy(runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
-    """A new device block filled by ``copy(block)``. None without memory: generation needs it more than a later prompt."""
-    try:
-        block = runtime.malloc(nbytes)
-    except Exception as error:
-        if not is_out_of_memory(error):
-            raise
-        return None
-    try:
-        copy(block)
-    except BaseException:
-        runtime.free(block)
-        raise
-    return block
 
 
 def prefix_cache_diagnostics(*, mode: str, prompt_tokens: int, reused_tokens: int, source_kind: str,

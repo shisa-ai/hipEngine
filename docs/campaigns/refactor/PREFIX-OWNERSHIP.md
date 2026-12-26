@@ -178,7 +178,9 @@ The coordinator enforces these results, and its tests are the acceptance criteri
 | A restore fails and the reset is proven | Cold |
 | A restore fails and the state is unknown | The request is contained, or the engine stops |
 | A device fault | Raised |
-| A release fails | The memory stays counted and has an owner |
+| A copy fails before its entry exists, and releasing the block fails too | As the next two rows. The store owns the block from its allocation on |
+| A release fails on the host | The memory stays counted and has an owner, which tries again |
+| A release reports a device fault | The memory stays counted, and nobody releases it again. It may be free already, and its address may belong to somebody else |
 
 The order is Hy4 and Muse Glimmer, NemoChonk, Qwen GGUF, Qwen 4 and DMS, then the drafters. The first stage already includes the test of P6 in a small form: a synthetic paged-attention model on an existing backend reuses its prompt without any cache method. If that needs a hook, the contract is wrong, and it is cheaper to learn that before five families use it.
 
@@ -199,6 +201,27 @@ What changed for users of these models: turning the cache off no longer waits fo
 `test_unit_prompt_reuse.py` has the small form of the P6 test: a model with one full and one sliding attention layer, which states these facts and reuses prompts, with the logits of a cold run. It found one rule that no family needed so far: a ring that has dropped rows cannot go back, so a session that stays must not offer an earlier beginning. The generator still has to call the coordinator around its prefill loop. Moving that call into shared code is the rest of P6.
 
 Muse Glimmer's drafter keeps its own store until the last stage.
+
+### What the next families have to show
+
+`PromptReuse` is generic for copied rows. It does not follow that it is generic for reuse. Before NemoChonk moves, the copying becomes one storage strategy, and the life of a stored prompt stays above it:
+
+| The coordinator | The strategy |
+| --- | --- |
+| Whether the cache is on, and what a prompt matches | Which stored states fit the session |
+| Which checkpoint to take | Where one is possible |
+| Borrowing, retiring, and what gives way when memory runs out | How to copy or share a state, how to release it, and how much memory that frees |
+| What a request reports | What really ran |
+
+A recurrent snapshot or a drafter's state is a part that the architecture adds to an entry. If the coordinator has to ask whether a session has recurrent state, shares pages or uses DMS, the split is wrong.
+
+| Before | Required |
+| --- | --- |
+| NemoChonk is done | Two running requests borrow prefixes that overlap. One is cancelled, memory runs short, and its slot is used again. The other one's logits are those of a cold run. One thread drives the model in Hy4 and Muse Glimmer, so their tests do not show this |
+| `BackendRadixCache` goes | State never crosses an execution generation, a K/V layout, a model's state, the content of an image or the owner of the storage. Today `_scope` names only the layout, and the rest follows from one `PromptReuse` for each loaded model |
+| P6 is done | A model on a supported attention backend does not create a `PromptReuse`, wrap its prefill loop, pass on the configuration or publish the report |
+
+Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
 
 ### What a failure may cost
 
@@ -238,6 +261,9 @@ Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-sto
 | Target pages are kept, and keeping the draft pages fails | NemoChonk |
 | A device copy fails halfway through a save | NemoChonk |
 | One entry fails to release during a full clear | Store |
+| A copy fails, and so does the release of its block | Store, coordinator |
+| One part of an entry fails to release, on the host or with a device fault | NemoChonk |
+| Two running requests borrow overlapping prefixes; one is cancelled, memory runs short and its slot is used again | Open, due with NemoChonk |
 | An allocation fails for lack of memory; an allocation reports a device fault | Coordinator, NemoChonk |
 | Equal token ids, different images | Muse Glimmer |
 | Two requests match one prefix and one is cancelled | Qwen GGUF, live |

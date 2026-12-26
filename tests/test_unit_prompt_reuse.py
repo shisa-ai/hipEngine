@@ -220,6 +220,22 @@ def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(setup, name):
     assert not len(reuse) and not memory.live
 
 
+def test_a_step_that_can_neither_be_copied_nor_released_is_released_later(setup):
+    """L-R8."""
+    memory, reuse = setup
+    check(reuse, Model(memory), A, 0)
+    memory.fail, free, stored = (1, ValueError("layout")), memory.free, len(memory.live)
+    memory.free = lambda ptr: (_ for _ in ()).throw(OSError("busy"))
+    with pytest.raises(OSError, match="busy"):
+        generate(reuse, Model(memory), [5] + A)
+    memory.free = free
+    assert len(memory.live) == stored + 1 and reuse.nbytes == sum(map(len, memory.live.values()))
+    check(reuse, Model(memory), [5] + A, 0)
+    check(reuse, Model(memory), A, 20)
+    reuse.close()
+    assert not memory.live and not reuse.nbytes
+
+
 @pytest.mark.parametrize("ending", ["off", "close"])
 def test_the_cache_can_end_while_a_prompt_is_restored(setup, ending):
     memory, reuse = setup

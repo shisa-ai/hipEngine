@@ -32,7 +32,7 @@ from hipengine.generation.registry import (
     GenerationRequest,
     GenerationStreamChunk,
 )
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy, stored_prefix_budget
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, stored_prefix_budget
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
 from hipengine.generation.speculative_controls import ControlSupport
@@ -212,7 +212,7 @@ class MuseGlimmerDFlashTextProvider:
         size = drafter.prefix_block_bytes(rows)
         for end, key in prefix_keys(held, range(rows, held.size + 1, rows)).items():
             if end - rows >= drafter.kv_start:
-                self._drafts.add(key, end, size, save=lambda: save_copy(
+                self._drafts.add(key, end, size, save=lambda: self._drafts.save_copy(
                     drafter.runtime, size, lambda block: drafter.save_prefix(block, end - rows, rows)))
 
     @property
