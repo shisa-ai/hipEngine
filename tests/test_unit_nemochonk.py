@@ -1320,7 +1320,7 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
 
     def reading(prompt):
         run = PromptRun(PromptReuse(prompt), prompt, SimpleNamespace(
-            step=512, follows=False, reaches=lambda end, cursor: end == cursor))
+            step=512, follows=False, costly=False, reaches=lambda end, cursor: end == cursor))
         run._names = dict.fromkeys(range(512, prompt + 1, 512), b"") if prefix_cache != "off" else {}
         return run
 

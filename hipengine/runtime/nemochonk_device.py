@@ -1695,6 +1695,7 @@ class _NemochonkPagedKVStore:
         self.layers: dict[int, _PagedKVLayer] = {}
         self._free_pages: list[int] = list(reversed(range(self.pool_pages)))
         self._refcounts: list[int] = [0] * self.pool_pages
+        self._stored = [0] * self.pool_pages  # How many of these belong to stored prompts.
         self._block_tables: list[list[int]] = [
             [-1] * self.max_pages_per_slot for _ in range(self.num_slots)
         ]
@@ -1933,9 +1934,9 @@ class _NemochonkPagedKVStore:
             if copies:
                 self._set_block_table(slot, table)
             if not is_device_fault(error):
-                self.release_pages(tuple(copies.values()))
+                self._unref(tuple(copies.values()))
             raise
-        self.release_pages([table[logical] for logical in copies])
+        self._unref([table[logical] for logical in copies])
 
     def prepare_write(self, slot: int, start_pos: int, tokens: int) -> None:
         slot = int(slot)
@@ -1951,7 +1952,7 @@ class _NemochonkPagedKVStore:
         pages = [page for page in self._block_tables[slot] if page >= 0]
         if pages:
             self._set_block_table(slot, [-1] * self.max_pages_per_slot)
-            self.release_pages(pages)
+            self._unref(pages)
         self._upload_block_table(slot)
 
     def reset_slot(self, slot: int) -> None:
@@ -1977,17 +1978,28 @@ class _NemochonkPagedKVStore:
             raise RuntimeError("prefix pages are not resident in the slot")
         for page in pages:
             self._refcounts[page] += 1
+            self._stored[page] += 1
         return pages
 
     def release_pages(self, pages: Sequence[int]) -> None:
-        """Give up one reference to each page, or to none of them."""
+        """Give up what ``retain_prefix`` returned: one reference to each page, or to none of them."""
 
-        if any(self._refcounts[page] <= 0 for page in pages):
+        if any(self._stored[page] <= 0 for page in pages):
             raise RuntimeError("releasing an unreferenced KV page")
+        for page in pages:
+            self._stored[page] -= 1
+        self._unref(pages)
+
+    def _unref(self, pages: Sequence[int]) -> None:
         for page in pages:
             self._refcounts[page] -= 1
             if self._refcounts[page] == 0:
                 self._free_pages.append(page)
+
+    def in_use(self, page: int) -> bool:
+        """Whether a slot holds the page."""
+
+        return self._refcounts[page] > self._stored[page]
 
     def restore_prefix(self, slot: int, pages: Sequence[int]) -> bool:
         slot = int(slot)
