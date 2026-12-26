@@ -1,0 +1,305 @@
+{
+  "commit": "031ca96e1b34d3e9eba74ce09a20e269cecc0d30",
+  "measured_at": "2026-12-27",
+  "model": "Qwen3.8-27B Dense",
+  "quant": "GGUF Q4_K_M",
+  "host": {
+    "hostname": "epyc",
+    "gpu": "AMD Radeon RX 7900 XTX",
+    "rocm_platform": "TheRock 10.2.0",
+    "hipcc": "7.17.26434-0000000"
+  },
+  "dirty": "Clean engine; generated benchmark documentation changed during collection.",
+  "model_sha256": "7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169",
+  "dms_metadata_sha256": "4c16f9e94d8c870194d37cc46f9e2ec5f6c05b8e97721f799b78d9d2b240ba0b",
+  "dms_note": "The local W8192 metadata targets a different GGUF build and lists this model as original_artifact_fingerprint. The server warned about this mismatch. Capacity only, not a quality result.",
+  "environment": {
+    "ROCR_VISIBLE_DEVICES": "GPU-cc4d02090dc9c3ff",
+    "HIP_VISIBLE_DEVICES": "0",
+    "HIPENGINE_HIP_ARCH": "gfx1100"
+  },
+  "workload": {
+    "capacity": 1,
+    "context": "auto",
+    "warmups": 0,
+    "starts_per_case": 2,
+    "metric": "GET /v1/models data[0].hipengine.context.effective_max_context_tokens",
+    "unit": "tokens"
+  },
+  "method": "Both fresh starts reported the same context. Commands and execution profiles are from the second start. On that start POST /v1/chat/completions twice with one user message (What is 2 + 2?), temperature 0 and max_tokens 8. Require identical generated token IDs, messages and finish reasons, nonempty completion and /ready. No throughput or logit measurements.",
+  "cases": [
+    {
+      "kv": "dms",
+      "mtp": "off",
+      "automatic_context": 262144,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        false,
+        false
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 7
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        248069,
+        271,
+        19,
+        248046
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "35103",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "int8_per_token_head",
+        "--dms-metadata-path",
+        "/models/dms/qwen38-27b-q4km-dms-w8192-local/dms_metadata.json",
+        "--speculative-mtp-serving",
+        "off"
+      ]
+    },
+    {
+      "kv": "dms",
+      "mtp": "on",
+      "automatic_context": 262144,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        true,
+        true
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 8
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        4145,
+        33633,
+        13,
+        4844,
+        1534
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "39161",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "int8_per_token_head",
+        "--dms-metadata-path",
+        "/models/dms/qwen38-27b-q4km-dms-w8192-local/dms_metadata.json"
+      ]
+    },
+    {
+      "kv": "bf16",
+      "mtp": "off",
+      "automatic_context": 92928,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        false,
+        false
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 7
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        248069,
+        271,
+        19,
+        248046
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "53153",
+        "--max-active-requests",
+        "1",
+        "--speculative-mtp-serving",
+        "off"
+      ]
+    },
+    {
+      "kv": "bf16",
+      "mtp": "on",
+      "automatic_context": 66560,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        true,
+        true
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 8
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        4145,
+        33633,
+        13,
+        4844,
+        1534
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "34871",
+        "--max-active-requests",
+        "1"
+      ]
+    },
+    {
+      "kv": "int8",
+      "mtp": "off",
+      "automatic_context": 123136,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        false,
+        false
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 7
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        248069,
+        271,
+        19,
+        248046
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "44135",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "int8_per_token_head",
+        "--speculative-mtp-serving",
+        "off"
+      ]
+    },
+    {
+      "kv": "int8",
+      "mtp": "on",
+      "automatic_context": 86784,
+      "execution_profile": {
+        "requested": null,
+        "resolved": "production",
+        "manifest_sha256": "2adc137a32d65bc63619947577f5233548d5835a474713abe270d666122a1960",
+        "strict_manifest_sha256": "52a3d5b8b02c4dc8230c8c9dc8e43b01135db7ae1b44b027fc8915d66bedcdbb",
+        "fell_back_to_strict": false,
+        "migration_default_preserved": false
+      },
+      "mtp_used": [
+        true,
+        true
+      ],
+      "usage": {
+        "prompt_tokens": 60,
+        "completion_tokens": 8
+      },
+      "greedy_token_ids": [
+        1596,
+        1144,
+        4087,
+        4145,
+        33633,
+        13,
+        4844,
+        1534
+      ],
+      "command": [
+        "python",
+        "-m",
+        "hipengine.cli",
+        "serve",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--port",
+        "43557",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "int8_per_token_head"
+      ]
+    }
+  ]
+}

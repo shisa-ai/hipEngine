@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-27-xtx-24gb-context",
+  "commit": "031ca96e1b34d3e9eba74ce09a20e269cecc0d30",
+  "measured_at": "2026-12-27",
+  "model": "Qwen3.8-27B Dense",
+  "quant": "GGUF Q4_K_M",
+  "family": "qwen38",
+  "benchmark": "serving-context",
+  "host": "gfx1100",
+  "machine": "epyc",
+  "release": "unreleased",
+  "artifact": "benchmarks/results/2026-12-27-xtx-24gb-context.json",
+  "workload": {
+    "capacity": 1,
+    "context": "auto",
+    "warmups": 0,
+    "starts_per_case": 2,
+    "metric": "GET /v1/models data[0].hipengine.context.effective_max_context_tokens",
+    "unit": "tokens"
+  },
+  "results": {
+    "automatic_context_tokens_by_mtp": {
+      "bf16": {
+        "off": 92928,
+        "on": 66560
+      },
+      "int8": {
+        "off": 123136,
+        "on": 86784
+      },
+      "dms": {
+        "off": 262144,
+        "on": 262144
+      }
+    }
+  },
+  "refresh_paths": [
+    "hipengine/generation/qwen35_gguf*",
+    "hipengine/runtime/qwen35_gguf*",
+    "hipengine/server/**",
+    "hipengine/kvcache/**",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "notes": "Capacity only. Kept separate from release-rate records, which require median decode throughput."
+}
