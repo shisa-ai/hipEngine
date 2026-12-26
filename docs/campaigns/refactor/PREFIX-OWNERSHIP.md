@@ -18,8 +18,8 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
 | **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it, and so do [all drafters](#a-drafter-may-be-behind) | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) and Hy4's [sliding windows](#hy4s-sliding-windows). All of them follow [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
-| **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
+| **P4. Storage strategies** | [Complete](#what-closes-p4). [Shared pages and copied blocks](#nemochonk-and-the-parts-of-a-state), [shared segments and storage on the host](#qwen-4-on-copied-rows), [compact snapshots](#dms-on-the-host) and [sliding windows](#hy4s-sliding-windows) behind one contract, with [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
+| **P5. Drafting providers** | [Complete](#a-drafter-may-be-behind). A drafter may know less of a prompt than its target, and says what it needs to go on. Every drafter that shares its target's session does this: those of Qwen GGUF, DMS, Muse Glimmer, NemoChonk and Qwen 4 | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
 | **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
 
@@ -530,6 +530,26 @@ The strategies in `prompt_parts.py` know what to do about a gap by themselves: r
 
 DFlash2 is the exception, for a reason in its design. It has a session, a target cache and a coordinator of its own, which only drafting requests use. So every stored state has a drafter's part, and there is no gap.
 
+### What closes P4
+
+P4 asked for storage strategies behind one contract. It is closed after a check of each criterion against the code, not after another rewrite:
+
+| Criterion | What was checked | Result |
+| --- | --- | --- |
+| Every strategy has the same ownership | Each part that keeps something, in `prompt_parts.py` and in the families: rows, windows, pages, arrays, host values, Qwen's recurrent snapshots, its drafter's copy, the three parts of DMS and Muse Glimmer's drafter rows | All take memory only through `StoredState.own` or `StoredState.block`. None releases anything itself |
+| Every strategy has the same guarantees after a failure | `test_unit_prompt_ownership.py` lets every single device call of a workload fail once: refused, for lack of memory or for another reason, or done and then reported as a device fault. Then it counts blocks and pages | The shared strategies all pass: rows, windows, arrays, moves to the host, shared pages, and pages with a drafter that may be behind. Each check was seen to fail with a mistake put in on purpose. The parts of Qwen, DMS and Muse Glimmer use the same two calls for ownership and have their own, smaller tests |
+| No strategy has cache policy | A search for eviction, budgets and lookups outside `kvcache/` | None in any family. A pool of pages asks the coordinator to make room and never chooses |
+| Memory is counted where it is | `StoredState.nbytes` | It counts blocks on the device and on the host. Pages count in their pool, which has a fixed size, so nothing counts twice. A `HostValue` is not counted: it is one hidden row, or a few hash states |
+
+What is still kept in another way, and why:
+
+| Mechanism | Reason |
+| --- | --- |
+| Qwen's arenas for recurrent snapshots | Kernels write them in the middle of a call, and a failed one stays apart until the device has finished. The coordinator owns each snapshot, and asks the arena through `settle` how much it really holds |
+| DMS on the host | Its K/V has a size that depends on the text. The parts are its own, everything else is the coordinator's |
+| DFlash2's own coordinator | It has a session and a target cache that only drafting requests use |
+| Laguna's live conversation | It keeps one session and stores nothing. More than one conversation would be a new feature |
+
 ### The life of a stored state
 
 Three reviews found the same kind of defect in different places: something was taken, and for a moment nobody owned it. So the rule is now in one place. `StoredState` owns whatever is taken for a stored prompt, `PrefixStore` owns every `StoredState`, and a part has no release code of its own.
@@ -614,7 +634,7 @@ Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-sto
 | Equal token ids, different images | Muse Glimmer, NemoChonk |
 | Two requests match one prefix and one is cancelled | Qwen GGUF, live |
 | An eviction during another request's restore | Coordinator; open for the families that do not use it |
-| Shutdown while a snapshot is being built | Open |
+| Shutdown while a snapshot is being built, or the cache is cleared or turned off then | Coordinator, with copied rows and with pages: it waits for that snapshot, and nothing is stored after it |
 | An ordinary and a drafting request share a prefix | Qwen GGUF, live |
 | A slot is used again while a prefix outlives it | NemoChonk |
 | Streaming and non-streaming report the same reused tokens | Open for all families |

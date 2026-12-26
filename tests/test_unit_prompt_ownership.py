@@ -10,10 +10,10 @@ from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipError
 from hipengine.kvcache.host_parking import HostParkingArena
 from hipengine.kvcache.prefix_store import PrefixStore
-from hipengine.kvcache.prompt_parts import CopiedArrays, StoredState
+from hipengine.kvcache.prompt_parts import CopiedArrays, SharedPages, StoredState
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import fault, shortage
-from tests.test_unit_prompt_reuse import STEP, OneStepWindow
+from tests.test_unit_prompt_reuse import STEP, OneStepWindow, Paged, Pool
 
 
 class Device:
@@ -176,6 +176,120 @@ def test_nothing_is_lost_or_released_twice_whichever_call_fails(kind):
         assert not device.live and not device.hosted, (at, name)
         assert reuse.nbytes == sum(device.unsure.values()), (at, name)  # What may not be free still counts.
         assert not reuse._store.held() and not any(entry.leases for entry in reuse._store), (at, name)
+
+
+class Pages(Pool):
+    """A pool whose calls count like those of the device. A release that faults has been done."""
+
+    def __init__(self, device, pages):
+        super().__init__(pages, slots=1)
+        self.device = device
+
+    def retain_prefix(self, slot, end):
+        return self.device._call("retain", lambda: Pool.retain_prefix(self, slot, end))
+
+    def release_pages(self, pages):
+        self.device._call("free_pages", lambda: Pool.release_pages(self, pages), object())
+
+    def restore_prefix(self, slot, pages):
+        return self.device._call("restore", lambda: Pool.restore_prefix(self, slot, pages))
+
+    def blank(self, slot, start, end):
+        self.device._call("blank", lambda: Pool.blank(self, slot, start, end))
+
+    def check(self, reuse):
+        """Each reference belongs to a stored state or to the slot."""
+        refs = [0] * len(self.refs)
+        for pages in [self.tables[0], *(thing for entry in reuse._store.held() for _, release, thing in entry.state._owned
+                                        if release == self.release_pages)]:
+            for page in pages:
+                refs[page] += 1
+        assert self.refs == refs
+
+
+class Drafted(Paged):
+    """Shared pages and a running sum, and for some requests a drafter with pages of its own."""
+
+    def __init__(self, device, pool, drafter):
+        super().__init__(device, pool)
+        self.sum, self.drafter = np.zeros(2, np.float32), drafter
+
+    def other_state(self):
+        found = [CopiedArrays(self.runtime, "sum", lambda end: [(self.sum.ctypes.data, self.sum.nbytes)])]
+        return found if self.drafter is None else [*found, SharedPages(self.drafter, 0, late=True)]
+
+    def resume(self, tokens, tags):
+        super().resume(tokens, tags)
+        if not self.end:
+            self.sum[:] = 0
+
+    def read(self, tokens):
+        for at, token in enumerate(tokens, self.end):
+            self.sum[:] = self.sum * .5 + token
+            if self.drafter is not None:
+                self.drafter.row(0, at)[:] = token, at, 1
+        return super().read(tokens) + self.sum.sum()
+
+
+# Whether it drafts, the prompt, and where it is cancelled.
+PAGED_WORK = [(False, A, None), (True, A, None), (True, B, 30), (True, A + A[:8], None), (False, B, None), (True, B, None),
+              (False, [9] + A, 20), (True, [9] + A, None), (True, A, None)]
+
+
+def paged_work(device, limit=64):
+    """The same for shared pages. Yields the store after each prompt, when nobody but it holds any page."""
+    target, drafts = device.pools = Pages(device, 44), Pages(device, 36)
+    device.reuse = reuse = PromptReuse(48, limit=limit, available=lambda: limit)
+    for drafting, ids, stop in PAGED_WORK:
+        cold = Drafted(Quiet(), Pool(30), None).read(ids)
+        try:
+            for pool in device.pools:
+                Pool.restore_prefix(pool, 0, ())  # The engine empties a slot before the next request, whatever happened.
+            model = Drafted(device, target, drafts if drafting else None)
+            with reuse.prompt(model, ids) as run:
+                at = run.start
+                while at < len(ids) and at != stop:
+                    end = at + run.take(at, min(len(ids), stop or len(ids)) - at)
+                    logits, at = model.read(ids[at:end]), end
+                    run.done(at)
+            assert stop or logits == cold
+            if drafting:
+                rows = np.concatenate([drafts.rows[page] for page in drafts.tables[0]])[:at]
+                assert all(not row.any() or tuple(row) == (ids[n], n, 1) for n, row in enumerate(rows))
+        except AssertionError:
+            raise
+        except Exception as error:
+            if is_device_fault(error):
+                return
+        for pool in device.pools:
+            Pool.restore_prefix(pool, 0, ())
+        yield reuse
+
+
+@pytest.mark.parametrize("kind", ["refused", "faulted"])
+def test_the_same_for_shared_pages_with_a_drafter_that_may_be_behind(kind):
+    device = Device()
+    for reuse in paged_work(device):
+        assert reuse.nbytes == device.used() <= reuse.budget
+        for pool in device.pools:
+            pool.check(reuse)
+    counts, calls = reuse.counts, device.calls
+    assert counts["evictions"] and counts["hits"] and len(calls) < 2000
+    assert {"malloc", "free", "memcpy", "retain", "free_pages", "restore", "blank"} == set(calls)
+    for at, name in enumerate(calls):
+        device = Device()
+        device.at, device.kind = at, kind
+        for reuse in paged_work(device):
+            assert reuse.nbytes == device.used(), (at, name)
+            for pool in device.pools:
+                pool.check(reuse)
+        reuse = device.reuse
+        for pool in device.pools:
+            pool.check(reuse)
+            Pool.restore_prefix(pool, 0, ())
+        _settle(device, reuse)
+        assert not device.live and not any(ref for pool in device.pools for ref in pool.refs), (at, name)
+        assert reuse.nbytes == sum(device.unsure.values()) and not reuse._store.held(), (at, name)
 
 
 def _store(device, budget):

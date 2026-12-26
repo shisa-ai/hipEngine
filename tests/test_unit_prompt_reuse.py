@@ -376,6 +376,42 @@ def test_the_cache_can_end_while_a_prompt_is_restored(setup, ending):
     assert not memory.live and not reuse.nbytes
 
 
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("ending", ["close", "clear", "off"])
+def test_the_cache_can_end_while_a_prompt_is_stored(setup, ending, paged):
+    """A server that shuts down while a snapshot is built. It waits for that one, and nothing is stored after it."""
+
+    memory, reuse = setup
+    pool = Pool(32)
+    device, name = (pool, "retain_prefix") if paged else (memory, "memcpy")
+    end = {"close": reuse.close, "clear": reuse.clear, "off": lambda: reuse.configure(NS(prefix_cache="off"))}[ending]
+    keep, enders, early = getattr(device, name), [], []
+
+    def slow(*args):
+        if not enders:
+            enders.append(threading.Thread(target=end))
+            enders[0].start()
+            enders[0].join(0.05)
+            early.append(not enders[0].is_alive())
+        return keep(*args)
+
+    setattr(device, name, slow)
+    if paged:
+        read_all(reuse, Paged(memory, pool), A)
+        pool.restore_prefix(0, ())  # The request ends.
+    else:
+        generate(reuse, Model(memory), A)
+    enders[0].join(5)
+    assert early == [False] and not enders[0].is_alive()
+    setattr(device, name, keep)
+    if ending == "clear":
+        reuse.clear()  # What was read after it could be stored again.
+    assert not len(reuse) and not memory.live and not any(pool.refs)
+    if ending != "clear":  # Nothing is stored any more.
+        generate(reuse, Model(memory), A)
+        assert not len(reuse) and not memory.live
+
+
 def test_stored_prompts_give_way_a_few_at_a_time(setup):
     memory, reuse = setup
     for first in range(8):
@@ -438,7 +474,7 @@ class Pool:
         elif self.refs[table[-1]] > 1:
             page = self._new()
             self.rows[page] = self.rows[table[-1]]
-            self.release_pages(table[-1:])
+            self._drop(table[-1:])
             table[-1] = page
         return self.rows[table[-1]][at % self.page]
 
@@ -448,12 +484,19 @@ class Pool:
             self.refs[page] += 1
         return pages
 
-    def release_pages(self, pages):
+    def _drop(self, pages):
         for page in pages:
             self.refs[page] -= 1
 
+    def release_pages(self, pages):
+        self._drop(pages)
+
+    def blank(self, slot, start, end):
+        for at in range(start, end):
+            self.row(slot, at)[:] = 0
+
     def restore_prefix(self, slot, pages):
-        self.release_pages(self.tables[slot])
+        self._drop(self.tables[slot])
         self.tables[slot] = list(pages)
         for page in pages:
             self.refs[page] += 1
