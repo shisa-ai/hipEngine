@@ -25,7 +25,7 @@ from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.context_length import default_context_length, weight_file_bytes
-from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
+from hipengine.runtime.hy4_device import Hy4DeviceSession, joins_tail, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, RoutedDecode
@@ -279,9 +279,11 @@ class Hy4GGUFGenerator:
                                 rows=self._chunk_rows(prompt_length), make_room=self._make_room)
 
     def _chunk_rows(self, prompt_length):
-        """The largest prefill chunk of a prompt: whole pieces, so that short prompts need no more memory."""
-        return max(HY4_PREFILL_ROWS, min(getattr(self.weights, 'prefill_rows', 1),
-                                         prompt_length // HY4_PREFILL_ROWS * HY4_PREFILL_ROWS))
+        """The largest prefill chunk of a prompt, so that short prompts need no more memory: whole pieces, and
+        the last tokens where they can join them."""
+        most, piece = getattr(self.weights, 'prefill_rows', 1), HY4_PREFILL_ROWS
+        tail = prompt_length % piece if joins_tail(self.weights) else 0
+        return max(piece, min(most, prompt_length // piece * piece) + tail)
 
     def _free_bytes(self):
         host = host_available_bytes()
@@ -372,6 +374,7 @@ class Hy4GGUFGenerator:
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
         chunk_rows = min(chunk_rows, getattr(session, 'rows', chunk_rows))
         piece = min(chunk_rows, HY4_PREFILL_ROWS)
+        joins = getattr(session, 'joins_tail', False)
         if chunk_rows == 1:
             for i, token in enumerate(ids):
                 if check is not None:
@@ -379,9 +382,11 @@ class Hy4GGUFGenerator:
                 logits = session.step(token, logits=i == len(ids) - 1)
         else:
             def end_of(start):
-                # The last tokens that fill no piece run alone, as they do after a reused beginning.
-                whole = (len(ids) - start) // piece * piece
-                return start + (min(whole, chunk_rows) or len(ids) - start)
+                # The last tokens that fill no piece join the chunk before them, or run alone where that would
+                # give other results than after a reused beginning.
+                left = len(ids) - start
+                whole = min(left // piece, chunk_rows // piece) * piece
+                return start + (left if not whole or joins and left - whole < piece else whole)
 
             read_ahead = getattr(session, 'read_ahead', None)
             while start < len(ids):

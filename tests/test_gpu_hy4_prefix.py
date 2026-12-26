@@ -62,8 +62,9 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
             np.testing.assert_array_equal(warm, cold)
 
 
+@pytest.mark.parametrize("tail", [1, 9, 40])
 @pytest.mark.parametrize("rows", [512, 2048])
-def test_long_window_fork_matches_cold_logits(model, rows):
+def test_long_window_fork_matches_cold_logits(model, rows, tail):
     from hipengine import LLM
 
     common = tokens(5, 5 * 512 + 8)
@@ -72,15 +73,38 @@ def test_long_window_fork_matches_cold_logits(model, rows):
         gen = llm._get_text_generator()._prefill_reusing.__self__
         gen.weights.prefill_rows = rows
         for seed, expected in [(1, 0), (2, 4 * 512), (3, 5 * 512), (1, 7 * 512)]:
-            prompt = common + tokens(seed, 2 * 512 + 1)
+            prompt = common + tokens(seed, 2 * 512 - 8 + tail)
             with closing(gen._make_session(4096, len(prompt))) as warm:
                 logits, run = gen._prefill_reusing(warm, prompt, None, check=None)
                 assert run.start == expected
                 got = np.stack([logits, warm.step(7)])
             with closing(gen._make_session(4096, len(prompt))) as cold:
-                assert cold.rows == rows
+                assert cold.rows == rows + tail
                 logits = gen._prefill(cold, prompt, check=None)
                 np.testing.assert_array_equal(got, np.stack([logits, cold.step(7)]))
+
+
+@pytest.mark.parametrize("tail", [0, 1, 300])
+def test_last_tokens_that_join_a_chunk_leave_the_same_restore_points(model, tail, monkeypatch):
+    from hipengine import LLM
+    from hipengine.generation import hy4_gguf
+    from hipengine.runtime import hy4_device
+
+    prompt, seen = tokens(6, 7 * 512 + tail), []
+    with closing(LLM(str(model), max_sequence_length=4096)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()._prefill_reusing.__self__
+        gen.weights.prefill_rows = 2048
+        for joins in (True, False):
+            if not joins:
+                for module in (hy4_gguf, hy4_device):
+                    monkeypatch.setattr(module, "joins_tail", lambda weights: False)
+            gen.reuse.clear()
+            with closing(gen._make_session(4096, len(prompt))) as session:
+                gen._prefill_reusing(session, prompt, None, check=None)
+            entries = sorted(gen.reuse._store, key=lambda entry: entry.tokens)
+            seen.append([(e.tokens, e.nbytes, sorted(map(str, e.state.kept))) for e in entries])
+    assert seen[0] == seen[1] and seen[0][-1][0] == 7 * 512
 
 
 def test_public_requests_reuse_and_off_does_not(model):

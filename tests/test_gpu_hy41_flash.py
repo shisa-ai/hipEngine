@@ -154,9 +154,9 @@ def test_streamed_text_matches_the_complete_answer(model):
         assert llm.generate_detailed(prompt, params)[0].text == whole.text
 
 
-@pytest.mark.parametrize("tail", [0, 5, 300])
+@pytest.mark.parametrize("tail", [0, 1, 5, 31, 40, 300])
 def test_large_chunks_equal_single_pieces(tmp_path_factory, tail):
-    """Pieces that share one pass over the experts keep every bit of their own results."""
+    """Pieces that share one pass over the experts keep every bit of their own results, and so do the last tokens."""
     from hipengine import LLM
 
     path = tmp_path_factory.mktemp("hy41-chunks")
@@ -166,12 +166,16 @@ def test_large_chunks_equal_single_pieces(tmp_path_factory, tail):
     with closing(LLM(str(path), max_sequence_length=4096)) as llm:
         llm.prepare()
         gen = llm._get_text_generator()
-        seen = []
+        with closing(gen._make_session(4096, len(ids))) as session:
+            for at in range(0, len(ids), 512):
+                logits = session.prefill_chunk(ids[at:at + 512])
+            alone = np.stack([logits, session.step(7), session.step(9)])
         for rows in (512, 1024, 2048):
             gen.weights.prefill_rows = rows
             with closing(gen._make_session(4096, len(ids))) as session:
-                assert session.rows == rows and session.prefill_rows == 512
+                assert session.joins_tail and session.rows == rows + tail and session.prefill_rows == 512
+                calls, read = [], session.prefill_chunk
+                session.prefill_chunk = lambda tokens, **kwargs: calls.append(len(tokens)) or read(tokens, **kwargs)
                 logits = gen._prefill(session, ids, check=None)
-                seen.append(np.stack([logits, session.step(7), session.step(9)]))
-        np.testing.assert_array_equal(seen[1], seen[0])
-        np.testing.assert_array_equal(seen[2], seen[0])
+                assert sum(calls) == len(ids) and calls[-1] == 512 + tail
+                np.testing.assert_array_equal(np.stack([logits, session.step(7), session.step(9)]), alone)
