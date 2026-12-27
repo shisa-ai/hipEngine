@@ -845,7 +845,7 @@ extern "C" int hipengine_qwen4_exp_gr_write_norm_decode(
     const uint16_t* residual, const void* block, const float* logits,
     uint16_t* next, const float* weight, float* normalized, float eps,
     int rows, int block_bf16, hipStream_t stream) {
-  if (!residual || !block || !logits || !next || !weight || !normalized || rows < 1 || rows > 4)
+  if (!residual || !block || !logits || !next || !weight || !normalized || rows < 1 || rows > 8)
     return static_cast<int>(hipErrorInvalidValue);
   if (block_bf16) {
     gr_write_norm_decode_kernel<<<4 * rows, 256, 0, stream>>>(

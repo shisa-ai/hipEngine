@@ -509,9 +509,9 @@ def qwen4_exp_gr_write_norm_decode(
     block_bf16: bool = False, stream: int = 0,
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """Write 1–4 four-branch BF16 residuals and their FP32 norms, hidden 2048."""
-    if not 1 <= rows <= 4:
-        raise ValueError('GR write + norm requires 1..4 rows')
+    """Write 1–8 four-branch BF16 residuals and their FP32 norms, hidden 2048."""
+    if not 1 <= rows <= 8:
+        raise ValueError('GR write + norm requires 1..8 rows')
     library = library or build_qwen4_exp_gr(load=True)
     fn = signed_kernel_fn(
         library, 'hipengine_qwen4_exp_gr_write_norm_decode',

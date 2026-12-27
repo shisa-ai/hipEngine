@@ -42,7 +42,7 @@ def _bf16(values):
 
 
 @pytest.mark.parametrize("scale", [0.01, 1.0, 15.0])
-@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+@pytest.mark.parametrize('rows', range(1, 9))
 @pytest.mark.parametrize('block_bf16', [False, True])
 def test_decode_write_norm_matches_rounded_residual_and_fp64(scale, rows, block_bf16):
     rt = get_hip_runtime()

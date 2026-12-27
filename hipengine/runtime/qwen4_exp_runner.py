@@ -4349,7 +4349,7 @@ def run_qwen4_exp_gr_read(
     ):
         write_norm = None
         if (pending_write is not None and (branches, hidden) == (4, 2048)
-                and 1 <= rows <= 4):
+                and 1 <= rows <= 8):
             key = KernelKey(str(down_weight.backend), 'gr_write+gr_grouped_rmsnorm',
                             'bf16_f32', GR_WRITE_NORM_DECODE)
             if is_registered(key):
