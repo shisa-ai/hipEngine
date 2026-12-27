@@ -17,9 +17,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   with less work on the CPU. Answers of 256 tokens came out 9 to 22 % faster on
   Qwen4-35B-A3B, with prompts of about 440 and 2,700 tokens. How much depends on the power
   the machine allows. Past about 2,000 tokens of context, a text can differ from before.
-- **Qwen4-35B-A3B reads short prompts faster.** On a Radeon 8060S, prompts of about 260 to
-  510 tokens are read 15 to 18 % faster, for example 1,850 instead of 1,570 tokens/s at 500.
-  Longer prompts are unchanged. Text can differ from before within rounding.
+- **Qwen4-35B-A3B reads short prompts faster.** On a Radeon 8060S, prompts of 384 and 500
+  tokens are read 15 and 18 % faster, at 1,689 and 1,849 tokens/s. Prompts of 512 tokens
+  and more are unchanged. Text can differ from before within rounding.
 - **Hy4.1 Flash reads prompts faster.** On a Radeon 8060S, prompts of 4,096 tokens are
   read at 1,146 instead of 939 tokens/s, and those of 16,384 at 1,132 instead of 888.
 - **Long answers stay fast.** For each new token, a stream decoded the whole answer again
