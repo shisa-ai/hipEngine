@@ -42,7 +42,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | `gfx1100`, `gfx1151`, `sm_120a` |
 | [Mistral 5 Flash 422B-A24B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md) | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | `gfx1151` |
-| [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | [BF16 + MXFP4 safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `gfx1151` |
+| [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | [BF16 + MXFP4 safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF [`Q4_K_M`](https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF?show_file_info=Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf) | `gfx1151` |
 | Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | `gfx1100`, `gfx1151` |
