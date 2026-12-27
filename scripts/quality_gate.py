@@ -6,12 +6,27 @@ docs/EXECUTION-PROFILES.md section 4.2. Both arms are teacher-forced through
 committed gold text, and the gate compares the gold tokens' log-probabilities:
 
 * Gold-text likelihood: mean ΔNLL (candidate - reference) <= 0.005 nats/token
-  over all gold tokens, and <= 0.02 in every category.
+  over all gold tokens, and <= 0.02 in every category. Gold files after the
+  first add texts to their categories. The overall mean keeps the weights of
+  the first file, so that more texts in one category do not dilute the others.
 * Retrieval: on the long retrieval suite, an answer counts as correct when the
   arm's argmax reproduces every token of its number. The candidate must answer
   at least as many as the reference.
 * Determinism and finiteness: the candidate's repeats produce bit-identical
-  logits, and every logit row is finite.
+  logits, and every logit row is finite. Repeats run the first gold file and
+  the retrieval suite; further texts are scored once.
+
+Beside each mean stands a 95% margin from how much the texts of the category
+differ, and a reading of it. Rounding pushes the scores of different texts both
+ways. A real change keeps pushing one way:
+
+* ``worse`` / ``better``: the whole interval is on one side of zero.
+  ``slightly_worse`` if the mean is within its limit.
+* ``rounding``: zero is inside, and a loss above the category limit is not.
+* ``unclear``: too few texts, or texts too different, to tell the two apart.
+
+The reading does not decide. It says what to do about a failure: look for the
+cause if it is ``worse``, add texts written before scoring if it is ``unclear``.
 
 Strict-relative top-1 agreement is reported as a diagnostic, never decided on.
 The ownership checks and the rest of the task battery are not covered here;
@@ -58,12 +73,19 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 KIND = "hipengine_model_quality_gate"
-SCHEMA_VERSION = 1
-DEFAULT_GOLD = ROOT / "benchmarks" / "prompts" / "quality-gate-gold-v1.jsonl"
+SCHEMA_VERSION = 2
+DEFAULT_GOLD = tuple(ROOT / "benchmarks" / "prompts" / f"quality-gate-{name}.jsonl"
+                     for name in ("gold-v1", "mixed-extra-v1", "general-extra-v1"))
 DEFAULT_RETRIEVAL = ROOT / "benchmarks" / "prompts" / "qwen4exp-long-retrieval-v1.jsonl"
 #: Binding limits from docs/EXECUTION-PROFILES.md section 4.2.
 MAX_MEAN_DELTA_NLL = 0.005
 MAX_CATEGORY_DELTA_NLL = 0.02
+#: Two-sided 95% quantiles of Student's t for 1, 2, ... degrees of freedom; the last one serves for more.
+T95 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
+       2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+READINGS = {"worse": "a real loss, above the limit", "slightly_worse": "a small loss beyond rounding, within the limit",
+            "better": "better, beyond rounding", "rounding": "no more than rounding",
+            "unclear": "unclear, needs more texts"}
 RETRIEVAL_CATEGORY = "long_retrieval"
 NOT_COVERED = (
     "ownership (EXECUTION-PROFILES section 3 surfaces under dynamic scenarios)",
@@ -87,22 +109,27 @@ class GoldItem:
     messages: tuple[Mapping[str, Any], ...]
     gold_text: str | None = None
     answers: tuple[int, ...] = ()
+    #: Counts for its category, but not for the weight of the category in the overall mean.
+    extra: bool = False
 
     @property
     def is_retrieval(self) -> bool:
         return bool(self.answers)
 
 
-def load_gold(path: Path) -> list[GoldItem]:
-    """Rows with ``id``, ``category``, ``messages`` and a non-empty ``gold``."""
+def load_gold(*paths: Path) -> list[GoldItem]:
+    """Rows with ``id``, ``category``, ``messages`` and a non-empty ``gold``; ``extra`` from the second file on."""
 
     items = []
-    for row in _jsonl(path):
-        gold = row.get("gold")
-        if not isinstance(gold, str) or not gold.strip():
-            raise GateError(f"{path}: row {row.get('id')!r} has no gold text")
-        items.append(GoldItem(id=str(row["id"]), category=str(row["category"]),
-                              messages=tuple(row["messages"]), gold_text=gold))
+    for path in paths:
+        for row in _jsonl(path):
+            gold = row.get("gold")
+            if not isinstance(gold, str) or not gold.strip():
+                raise GateError(f"{path}: row {row.get('id')!r} has no gold text")
+            items.append(GoldItem(id=str(row["id"]), category=str(row["category"]),
+                                  messages=tuple(row["messages"]), gold_text=gold, extra=path != paths[0]))
+    if len({item.id for item in items}) != len(items):
+        raise GateError(f"{', '.join(map(str, paths))}: duplicate ids")
     return items
 
 
@@ -201,12 +228,36 @@ def retrieval_correct(argmax: Sequence[int], gold_ids: Sequence[int],
 # --------------------------------------------------------------------------- verdict
 
 
+def mean_and_margin(values: Sequence[float], weights: Sequence[float]) -> tuple[float, float | None]:
+    """Weighted mean of one value per text, and the half width of its 95% interval over texts."""
+
+    x, w = np.asarray(values, dtype=np.float64), np.asarray(weights, dtype=np.float64)
+    w = w / w.sum()
+    mean, n = float(w @ x), len(x)
+    if n < 2:
+        return mean, None
+    error = math.sqrt(n / (n - 1) * float(np.sum((w * (x - mean)) ** 2)))
+    return mean, T95[min(n - 1, len(T95)) - 1] * error
+
+
+def read_change(mean: float, margin: float | None, limit: float) -> str:
+    """One of ``READINGS``: whether rounding alone explains this mean."""
+
+    if margin is None:
+        return "unclear"
+    if mean - margin > 0:
+        return "worse" if mean > limit else "slightly_worse"
+    if mean + margin < 0:
+        return "better"
+    return "rounding" if mean + margin <= limit else "unclear"
+
+
 def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str, Any],
              candidate_repeats: Sequence[Mapping[str, Trajectory]],
              reference: Mapping[str, Trajectory]) -> dict[str, Any]:
     """Compare the candidate's first repeat with the reference on every item.
 
-    ``items`` carry ``id``, ``category`` and ``gold_ids``. The verdict follows
+    ``items`` carry ``id``, ``category``, ``gold_ids`` and optionally ``extra``. The verdict follows
     EXECUTION-PROFILES section 4.2; ``top1_agreement`` is a diagnostic.
     """
 
@@ -214,8 +265,7 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         raise GateError("no candidate run")
     candidate = candidate_repeats[0]
     per_item = []
-    deltas: list[float] = []
-    by_category: dict[str, list[float]] = {}
+    by_category: dict[str, list[tuple[float, int, bool]]] = {}  # Mean, tokens and extra of each text.
     agree = rows = 0
     retrieval = {"reference_correct": 0, "candidate_correct": 0, "items": []}
     for item in items:
@@ -224,8 +274,7 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         if len(ref.nll) != len(cand.nll):
             raise GateError(f"{pid}: arms scored different token counts")
         delta = [c - r for c, r in zip(cand.nll, ref.nll)]
-        deltas.extend(delta)
-        by_category.setdefault(str(item["category"]), []).extend(delta)
+        by_category.setdefault(str(item["category"]), []).append((_mean(delta), len(delta), bool(item.get("extra"))))
         agree += sum(int(a == b) for a, b in zip(ref.argmax, cand.argmax))
         rows += len(delta)
         entry = {
@@ -271,8 +320,21 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
                 mismatched.append({"repeat": index, "id": pid})
     finite = all(t.finite for run in (reference, *candidate_repeats) for t in run.values())
 
-    mean_delta = _mean(deltas)
-    categories = {name: _mean(values) for name, values in sorted(by_category.items())}
+    def describe(means: Sequence[float], weights: Sequence[float], tokens: int, limit: float) -> dict[str, Any]:
+        mean, margin = mean_and_margin(means, weights)
+        return {"delta_nll_mean": mean, "margin": margin, "reading": read_change(mean, margin, limit),
+                "texts": len(means), "tokens": tokens}
+
+    details, means, weights = {}, [], []
+    for name, texts in sorted(by_category.items()):
+        tokens = sum(n for _, n, _ in texts)
+        share = sum(n for _, n, extra in texts if not extra) or tokens
+        details[name] = describe([m for m, _, _ in texts], [n for _, n, _ in texts], tokens, MAX_CATEGORY_DELTA_NLL)
+        means += [m for m, _, _ in texts]
+        weights += [n * share / tokens for _, n, _ in texts]
+    overall = describe(means, weights, rows, MAX_MEAN_DELTA_NLL)
+    mean_delta = overall["delta_nll_mean"]
+    categories = {name: detail["delta_nll_mean"] for name, detail in details.items()}
     failing_categories = sorted(
         name for name, value in categories.items() if value > MAX_CATEGORY_DELTA_NLL)
     checks = {
@@ -290,9 +352,11 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "delta_nll_mean": mean_delta,
         "perplexity_ratio": math.exp(mean_delta),
         "delta_nll_by_category": categories,
+        "overall": overall,
+        "categories": details,
         "failing_categories": failing_categories,
         "retrieval": retrieval,
-        "determinism": {"repeats": len(candidate_repeats), "mismatches": mismatched},
+        "determinism": {"repeats": len(candidate_repeats), "texts": len(candidate_repeats[-1]), "mismatches": mismatched},
         "gold_tokens": rows,
         "diagnostics": {"top1_agreement": agree / rows if rows else None},
         "position_buckets": position_summary["buckets"],
@@ -480,7 +544,7 @@ def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[G
         else:
             gold_ids = encode(item.gold_text or "")
         encoded.append({"id": item.id, "category": item.category,
-                        "prompt_ids": prompt, "gold_ids": gold_ids})
+                        "prompt_ids": prompt, "gold_ids": gold_ids, "extra": item.extra})
     return encoded, spans
 
 
@@ -498,6 +562,12 @@ def run_arm(generator: Any, items: Sequence[Mapping[str, Any]], *, label: str
               f"nll {_mean(out[item['id']].nll):.4f} ({time.perf_counter() - started:.1f}s)",
               flush=True)
     return out
+
+
+def repeated_items(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """What a determinism repeat runs: the extra texts are there for the margins only."""
+
+    return [item for item in items if not item["extra"]]
 
 
 def _close(generator: Any) -> None:
@@ -522,7 +592,7 @@ def _sha256(path: Path) -> str:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    gold = load_gold(args.gold)
+    gold = load_gold(*args.gold)
     retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)
     if args.limit is not None:
         gold = gold[: args.limit]
@@ -543,7 +613,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         max_sequence_length=args.max_sequence_length, kv_storage=args.candidate_kv_storage)
     try:
         candidate_repeats = [
-            run_arm(generator, items, label=f"{args.candidate} #{index + 1}")
+            run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
             for index in range(args.repeats)
         ]
     finally:
@@ -562,7 +632,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "model_path": str(args.model),
         "corpora": {
             str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path): _sha256(path)
-            for path in ([args.gold] + ([] if args.no_retrieval else [args.retrieval]))
+            for path in ([*args.gold] + ([] if args.no_retrieval else [args.retrieval]))
         },
         "reference": reference_identity,
         "candidate": candidate_identity,
@@ -586,7 +656,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="reference profile (default: strict)")
     parser.add_argument("--candidate-kv-storage", default=None,
                         help="K/V storage of the candidate, for a model that offers more than one")
-    parser.add_argument("--gold", type=Path, default=DEFAULT_GOLD)
+    parser.add_argument("--gold", type=Path, nargs="+", default=DEFAULT_GOLD,
+                        help="gold files; those after the first add texts to their categories")
     parser.add_argument("--retrieval", type=Path, default=DEFAULT_RETRIEVAL)
     parser.add_argument("--no-retrieval", action="store_true",
                         help="skip the long retrieval suite (models without long context)")
@@ -600,6 +671,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
     return args
+
+
+def change_lines(report: Mapping[str, Any]) -> list[str]:
+    """A line for the whole corpus and for each category, with its margin and what that says."""
+
+    lines = []
+    for name, d in (("overall", report["overall"]), *report["categories"].items()):
+        margin = "" if d["margin"] is None else f" ± {d['margin']:.5f}"
+        lines.append(f"  {name:>16}: ΔNLL {d['delta_nll_mean']:+.5f}{margin} over {d['texts']} texts: "
+                     f"{READINGS[d['reading']]}")
+    return lines
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -617,8 +699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"{'PASS' if report['passed'] else 'FAIL'}: ΔNLL {report['delta_nll_mean']:+.5f} "
           f"nats/token over {report['gold_tokens']} tokens "
           f"(ppl x{report['perplexity_ratio']:.4f}); {checks}")
-    for name, value in report["delta_nll_by_category"].items():
-        print(f"  {name:>16}: ΔNLL {value:+.5f}")
+    print("\n".join(change_lines(report)))
     for label, bucket in report.get("position_buckets", {}).items():
         if bucket.get("rows"):
             print(

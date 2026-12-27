@@ -84,7 +84,8 @@ def _assert_qwen4_layout_inherits_the_ud_production_plan():
     assert set(selected(fast)) == set(selected(strict))
     for dtype in ("bf16", "f32"):
         key = ("dense_gemv", f"prefill_rows_ge64_n_ge16_k_multiple32_dense_projection_{dtype}")
-        assert selected(production)[key] == selected(strict)[key] == "f32_hidden_f32_out"
+        assert selected(production)[key] == "f16_wmma_f32_hidden_f32_out"
+        assert selected(strict)[key] == "f32_hidden_f32_out"
 
     # The UD lane's routed F16 experts and WMMA attention run on top of the
     # Qwen4 exact plan, with the same choices as Flash-Next's UD production.

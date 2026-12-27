@@ -440,6 +440,15 @@ times the whole request after load, not just decode, with prompt
 MTP arms matched AR token IDs. The [production quality gate](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
 passed with ΔNLL +0.00393 nats/token and 16/16 retrieval.
 
+On 2026-12-27 the gate ran again on its extended corpus of 52 texts
+([report](../../benchmarks/results/2026-12-27-gfx1151-nemochonk-quality-52-texts.json)):
+0.0009 ± 0.0045 nats/token worse than `strict` overall, 16/16 retrieval.
+Japanese is 0.0111 ± 0.0067 worse, a small loss beyond rounding, within the
+limit of 0.02. The residual reads and writes now move eight values per thread,
+which gives [0.8% more prompt speed and 1.0% more decode](../../benchmarks/results/2026-12-27-gfx1151-nemochonk-residual-vectors.json)
+on the 8060S: 1,453 and 52.6 tok/s at 512 tokens. The Japanese loss
+[was there before](../../benchmarks/results/2026-12-27-gfx1151-nemochonk-quality-52-texts-before.json).
+
 Historical 2026-12-19 [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
 for comparison:
 

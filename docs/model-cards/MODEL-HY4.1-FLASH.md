@@ -94,10 +94,11 @@ prefill bit for bit, including 24 further decoded tokens.
 
 The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
 passes for `production` against `strict`
-([report](../../benchmarks/results/2026-12-27-gfx1151-hy41-tuned-flash-quality.json)):
+([report](../../benchmarks/results/2026-12-27-gfx1151-hy41-flash-quality-52-texts.json)):
 
-- **Likelihood:** 0.0034 nats/token better than `strict` over 3,349 gold
-  tokens. The worst category is code, 0.0017 worse (limit 0.02).
+- **Likelihood:** 0.0005 ± 0.0020 nats/token better than `strict` over 52
+  texts, no more than rounding. The worst category is code, 0.0017 ± 0.0017
+  worse (limit 0.02).
 - **Retrieval:** 16 of 16 answers in English and Japanese prompts of 6,552 to
   14,885 tokens, as for `strict`.
 - **Repeats:** three identical runs, all finite.

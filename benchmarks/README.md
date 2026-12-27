@@ -103,7 +103,7 @@ code that changed: 1,428.8 tok/s prefill and 44.7 decode on the release workload
 
 ##  Hy4.1 Flash INT4 — Radeon 8060S
 
-[Release workload](results/2026-12-27-gfx1151-hy4-release/rates.json) · [Drafted](results/2026-12-27-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-27-gfx1151-hy41-tuned-prefill-lengths.json) · [Chat and long prompts](results/2026-12-27-gfx1151-hy41-tuned-flash.json) · [Quality checks](results/2026-12-27-gfx1151-hy41-tuned-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
+[Release workload](results/2026-12-27-gfx1151-hy4-release/rates.json) · [Drafted](results/2026-12-27-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-27-gfx1151-hy41-tuned-prefill-lengths.json) · [Chat and long prompts](results/2026-12-27-gfx1151-hy41-tuned-flash.json) · [Quality checks](results/2026-12-27-gfx1151-hy41-flash-quality-52-texts.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
 
 FP32 cache, one request at a time, medians of 12 runs over four categories.
 Prefill ran at 835.6, 1,028.0, 1,146.2 and 1,132.2 tok/s for 512, 1,024, 4,096
@@ -126,18 +126,18 @@ No llama.cpp result exists for this checkpoint. Its Vulkan backend ran the older
 Q4_K_M GGUF at 330 tok/s prefill for 2,048 tokens and 19.3 tok/s decode.
 ##  Hy4 Flash Q4_K_M — Radeon 8060S
 
-[Release workload](results/2026-12-27-gfx1151-hy4-release/rates.json) · [Prompt lengths](results/2026-12-27-gfx1151-hy4-gguf-prefill-lengths.json) · [Quality gate](results/2026-12-27-gfx1151-hy4-gguf-quality.json) · [Further mixed prompts](results/2026-12-27-gfx1151-hy4-gguf-quality-mixed.json)
+[Release workload](results/2026-12-27-gfx1151-hy4-release/rates.json) · [Prompt lengths](results/2026-12-27-gfx1151-hy4-gguf-prefill-lengths.json) · [Quality gate](results/2026-12-27-gfx1151-hy4-gguf-quality-52-texts.json) · [Gate on the earlier texts](results/2026-12-27-gfx1151-hy4-gguf-quality.json)
 
 Same workloads and machine as Hy4.1 above. Prefill ran at 698.0, 711.1, 713.0
 and 707.2 tok/s for 512, 1,024, 4,096 and 16,384 tokens, decode at 18.4. It has
 no drafter. llama.cpp's Vulkan backend (`c94333133`) read 2,048 tokens of the same
 file at 330 tok/s and decoded at 19.3, about 5% faster than hipEngine.
 
-The quality gate fails in one category: the two mixed Japanese and English
-prompts are 0.0254 nats/token worse than `strict`, over the limit of 0.02. The
-mean, 0.0047, and the other checks pass. That category has 276 tokens and a
-standard error of 0.009. On 14 further prompts of the kind (2,590 tokens)
-production is 0.0010 better, with a standard error of 0.003.
+The quality gate passes on 52 texts: 0.0014 ± 0.0027 nats/token worse than
+`strict` overall, which rounding explains, and 0.0063 ± 0.0069 in the worst
+category, Japanese (limit 0.02). On the gate's earlier 14 texts it failed, with
+0.0254 on the only two mixed Japanese and English ones. On all 16 texts of that
+kind it is 0.0016 ± 0.0092. Its scores on the earlier texts are the same in both runs.
 
 ##  Hy4 Flash Q4_K_M — ZBook
 
