@@ -39,7 +39,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
 | [Hy4 / Hy4.1 Flash](docs/model-cards/MODEL-HY4.1-FLASH.md) (requires SSD) | [Native INT4 (4.1)](https://huggingface.co/tencent/Hy4.1-flash-INT4), GGUF [`Q4_K_M` (4.0)](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | `gfx1151` |
 | [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) with NVFP4 experts | `gfx1100`, `gfx1151` |
-| [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
+| [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | `gfx1100`, `gfx1151`, `sm_120a` |
 | [Mistral 5 Flash 422B-A24B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md) | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | `gfx1151` |
 | [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | [BF16 + MXFP4 safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `gfx1151` |
@@ -137,7 +137,7 @@ benchmark report, not adjacent columns.
 | Hy4 Flash | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | **713.0** | **18.4** | — |
 | Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **1146.2** | **19.0** | **37.7** (DFly) |
 | Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
-| Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
+| Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **616.5** | **14.0** | 36.8 (DFlash2) |
 | NemoChonk Flash 422B-A24B | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | **628.3** | **15.3** | — |

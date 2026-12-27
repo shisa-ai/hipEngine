@@ -33,7 +33,7 @@ Poolside readiness reference; sequential reads are the named follow-up rather
 than a support blocker.
 
 This document defines the correctness-first plan for running
-[`poolside/Laguna-S-2.1-GGUF`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF),
+[`poolside/Laguna-S-2.1-GGUF` at `e08e1fe855`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855),
 specifically `laguna-s-2.1-Q4_K_M.gguf`, through hipEngine on the local
 Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`) host. It records the model contract,
 what hipEngine can reuse, the remaining architecture work, the unified-memory
