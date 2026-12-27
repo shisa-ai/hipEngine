@@ -14,6 +14,7 @@ This module maps the published safetensors onto them:
 """
 from __future__ import annotations
 
+import ctypes
 import mmap
 import os
 import re
@@ -40,6 +41,9 @@ from hipengine.quant.mxfp import E4M3_MAX, E4M3_VALUES
 ARCHITECTURE = "HYV4FlashForConditionalGeneration"
 _BLOCK = 128
 _WORKERS = min(8, os.cpu_count() or 1)
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.syscall.restype = ctypes.c_long
+_PIDFD_OPEN, _PROCESS_MADVISE, _IOV_MAX = 434, 440, 1024  # The same numbers on every architecture; spans in one call.
 
 
 class Hy4CheckpointError(ValueError):
@@ -223,12 +227,38 @@ def engram_layout(config: Mapping[str, Any], token_map: np.ndarray) -> EngramLay
     )
 
 
+def _system_call(number, *arguments):
+    """Not every Python and C library here wraps these two."""
+    return _LIBC.syscall(*map(ctypes.c_long, (number, *arguments)))
+
+
+def _read_ahead(addresses, size):
+    """Start reading the pages of ``size`` mapped bytes at each ascending address. A hint: failure changes nothing."""
+    page = mmap.PAGESIZE
+    first, last = addresses // page, (addresses + size - 1) // page
+    pages = np.unique(np.concatenate((first, last)))
+    spans = np.empty((len(pages), 2), dtype=np.int64)  # struct iovec
+    spans[:, 0], spans[:, 1] = pages * page, page
+    process = _system_call(_PIDFD_OPEN, os.getpid(), 0)
+    if process < 0:
+        return
+    try:
+        for at in range(0, len(spans), _IOV_MAX):
+            part = spans[at:at + _IOV_MAX]
+            if _system_call(_PROCESS_MADVISE, process, part.ctypes.data, len(part), mmap.MADV_WILLNEED, 0) < 0:
+                return
+    finally:
+        os.close(process)
+
+
 class EngramShardReader:
     """Selected rows of the per-layer BF16 tables, read concurrently from disk.
 
     Row IDs address the tables stacked in layer order. The gather is random
-    192-byte reads, so throughput comes from queue depth: rows are split over
-    a small thread pool that copies from a memory map without the GIL.
+    192-byte reads, so throughput comes from queue depth: the kernel is asked
+    for all pages at once, then a small thread pool copies the rows from a
+    memory map without the GIL. Waiting for one page fault per thread instead
+    takes three times as long, with any number of threads.
     """
 
     def __init__(self, tables: tuple[Slot, ...], layout: EngramLayout, *, workers: int = 64):
@@ -248,6 +278,7 @@ class EngramShardReader:
                 rows = np.memmap(t.path, dtype=f"V{self.row_bytes}", mode="r", offset=t.offset, shape=(t.shape[0],))
                 rows._mmap.madvise(mmap.MADV_RANDOM)
                 self._maps.append(rows.view(np.ndarray))
+            self._addresses = np.array([rows.ctypes.data for rows in self._maps], dtype=np.int64)
         except BaseException:
             self.close()
             raise
@@ -273,6 +304,7 @@ class EngramShardReader:
         raw = np.empty((len(unique), self.row_bytes), dtype=np.uint8)
         target = raw.view(f"V{self.row_bytes}")[:, 0]
         table = np.searchsorted(self._starts, unique, side="right") - 1  # Ascending, like the rows.
+        _read_ahead(self._addresses[table] + (unique - self._starts[table]) * self.row_bytes, self.row_bytes)
 
         def gather(lo, hi):
             while lo < hi:

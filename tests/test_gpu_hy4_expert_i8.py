@@ -593,6 +593,8 @@ def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers
     try:
         llm.prepare()
         generator = llm._get_text_generator()
+        # Production takes FP16 products first; these kernels are what it falls back to without them.
+        generator.weights._dense_fp16 = generator.weights._fused_attention = None
         cfg = generator.model.config
         prompt = tuple(generator.tokenize(PROMPT * 3))[:tokens]
         assert len(prompt) == tokens
