@@ -178,7 +178,7 @@ template <int Q, int ROWS>
 int launch_dense(const float*& x, const uint8_t* weight, float*& out, int K, int N,
                  hipStream_t stream) {
   // Wider tiles than these run out of registers.
-  constexpr int COLS = ROWS > 6 ? 2 : ROWS > 2 ? 4 : 8;
+  constexpr int COLS = ROWS > 6 ? 2 : ROWS > 2 ? 4 : ROWS == 1 ? 2 : 8;
   hipLaunchKernelGGL((dense_gemv_kernel<Q, COLS, ROWS>), dim3(N / COLS), dim3(32), 0, stream,
                      x, weight, out, K, N);
   x += static_cast<int64_t>(ROWS) * K;
@@ -207,9 +207,14 @@ template <int Q>
 int launch_gate_up(
     const uint16_t* x, const int64_t* selected, const uint8_t* gate, const uint8_t* up,
     uint16_t* out, int per_row, int rows, int experts, int K, int N, hipStream_t stream) {
-  constexpr int COLS = 4;
-  hipLaunchKernelGGL((expert_gate_up_silu_kernel<Q, COLS>), dim3(N / COLS, rows), dim3(32), 0,
-                     stream, x, selected, gate, up, out, per_row, experts, K, N);
+  // One token's experts are too few to fill the GPU with wide tiles.
+  if (rows <= 8) {
+    hipLaunchKernelGGL((expert_gate_up_silu_kernel<Q, 2>), dim3(N / 2, rows), dim3(32), 0,
+                       stream, x, selected, gate, up, out, per_row, experts, K, N);
+  } else {
+    hipLaunchKernelGGL((expert_gate_up_silu_kernel<Q, 4>), dim3(N / 4, rows), dim3(32), 0,
+                       stream, x, selected, gate, up, out, per_row, experts, K, N);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
@@ -217,9 +222,13 @@ template <int Q>
 int launch_gemv(
     const uint16_t* x, const int64_t* selected, const uint8_t* weight, uint16_t* out,
     int per_row, int rows, int experts, int K, int N, hipStream_t stream) {
-  constexpr int COLS = 8;
-  hipLaunchKernelGGL((expert_gemv_kernel<Q, COLS>), dim3(N / COLS, rows), dim3(32), 0,
-                     stream, x, selected, weight, out, per_row, experts, K, N);
+  if (rows <= 8) {
+    hipLaunchKernelGGL((expert_gemv_kernel<Q, 2>), dim3(N / 2, rows), dim3(32), 0,
+                       stream, x, selected, weight, out, per_row, experts, K, N);
+  } else {
+    hipLaunchKernelGGL((expert_gemv_kernel<Q, 8>), dim3(N / 8, rows), dim3(32), 0,
+                       stream, x, selected, weight, out, per_row, experts, K, N);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
