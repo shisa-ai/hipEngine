@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """NemoChonk production quality gate and structured/tool refusal coverage.
 
-Runs the committed ``quality-gate-gold-v1`` and long-retrieval corpora through
+Runs the gold and long-retrieval corpora of ``scripts/quality_gate.py`` through
 the default W8 trunk + checkpoint FP8 path and the BF16 ``strict`` reference,
 using the same teacher-forcing scoring as ``scripts/quality_gate.py``.  It
 also probes the supported structured-output/tool-schema request surfaces and
@@ -31,6 +31,7 @@ from scripts.quality_gate import (  # noqa: E402
     _git,
     _mean,
     _sha256,
+    change_lines,
     encode_items,
     evaluate,
     load_gold,
@@ -39,7 +40,7 @@ from scripts.quality_gate import (  # noqa: E402
 )
 
 KIND = "hipengine_nemochonk_quality_gate"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class _LogitsResult:
@@ -325,7 +326,7 @@ def _structured_tool_probes(generator: Any) -> list[dict[str, Any]]:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    gold = load_gold(args.gold)
+    gold = load_gold(*args.gold)
     retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)
     if args.limit is not None:
         gold = gold[: args.limit]
@@ -398,7 +399,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path): _sha256(
                 path
             )
-            for path in ([args.gold] + ([] if args.no_retrieval else [args.retrieval]))
+            for path in ([*args.gold] + ([] if args.no_retrieval else [args.retrieval]))
         },
         "reference": reference_identity,
         "candidate": candidate_identity,
@@ -415,7 +416,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", required=True, help="NemoChonk model directory")
     parser.add_argument("--backend", default="auto")
     parser.add_argument("--quant", default="auto")
-    parser.add_argument("--gold", type=Path, default=DEFAULT_GOLD)
+    parser.add_argument("--gold", type=Path, nargs="+", default=DEFAULT_GOLD)
     parser.add_argument("--retrieval", type=Path, default=DEFAULT_RETRIEVAL)
     parser.add_argument("--no-retrieval", action="store_true")
     parser.add_argument("--repeats", type=int, default=1)
@@ -449,8 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{report['gold_tokens']} tokens "
         f"(ppl x{report['perplexity_ratio']:.4f}); {checks}"
     )
-    for name, value in report["delta_nll_by_category"].items():
-        print(f"  {name:>16}: ΔNLL {value:+.5f}")
+    print("\n".join(change_lines(report)))
     print(
         f"  retrieval correct: reference {report['retrieval']['reference_correct']}, "
         f"candidate {report['retrieval']['candidate_correct']}; "

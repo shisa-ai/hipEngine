@@ -68,12 +68,12 @@ def _trajectory(nll, argmax=None, salt="") -> gate.Trajectory:
 
 
 def _evaluate(deltas_by_item, *, categories=None, repeats=1, retrieval=None,
-              reference_argmax=None, candidate_argmax=None, salts=None):
+              reference_argmax=None, candidate_argmax=None, salts=None, extra=()):
     items, reference, candidate = [], {}, {}
     for index, (pid, deltas) in enumerate(deltas_by_item.items()):
         base = [1.0] * len(deltas)
         items.append({"id": pid, "category": (categories or {}).get(pid, "general"),
-                      "gold_ids": [0] * len(deltas)})
+                      "gold_ids": [0] * len(deltas), "extra": pid in extra})
         reference[pid] = _trajectory(base, (reference_argmax or {}).get(pid))
         candidate[pid] = _trajectory([b + d for b, d in zip(base, deltas)],
                                      (candidate_argmax or {}).get(pid))
@@ -113,6 +113,55 @@ def test_category_just_under_its_limit_passes() -> None:
     assert verdict["checks"]["gold_nll_categories"] is True
 
 
+def test_extra_texts_sharpen_their_category_without_diluting_the_others() -> None:
+    texts = {"code": [0.015] * 40, "mixed": [0.0] * 20}
+    categories = {"code": "code", "mixed": "mixed", "more": "mixed"}
+    alone = _evaluate(texts, categories=categories)
+    both = _evaluate({**texts, "more": [0.012] * 60}, categories=categories, extra=("more",))
+    assert both["delta_nll_by_category"]["mixed"] == pytest.approx(0.009)  # All 80 tokens count here.
+    assert alone["delta_nll_mean"] == pytest.approx(0.01)
+    assert both["delta_nll_mean"] == pytest.approx((40 * 0.015 + 20 * 0.009) / 60)
+    assert both["gold_tokens"] == 120
+
+
+@pytest.mark.parametrize(
+    ("texts", "reading"),
+    [
+        ([0.030, 0.032, 0.031, 0.033], "worse"),
+        ([0.010, 0.012, 0.011, 0.013], "slightly_worse"),
+        ([-0.010, -0.012, -0.011, -0.013], "better"),
+        ([0.004, -0.004, 0.003, -0.002], "rounding"),
+        ([0.0, 0.0, 0.0], "rounding"),
+        ([0.05, -0.03, 0.04, -0.01], "unclear"),  # Could still hide more than the limit.
+        ([0.017, 0.031], "unclear"),  # Two texts never settle it,
+        ([0.03], "unclear"),  # and one says nothing about the next.
+    ],
+)
+def test_reading_separates_a_shift_from_rounding(texts, reading) -> None:
+    verdict = _evaluate({f"t{i}": [d] * 10 for i, d in enumerate(texts)})
+    category = verdict["categories"]["general"]
+    assert category["reading"] == reading
+    assert category["texts"] == len(texts) and category["tokens"] == 10 * len(texts)
+    assert category["delta_nll_mean"] == pytest.approx(np.mean(texts))
+
+
+def test_margin_is_the_t_interval_of_the_text_means_and_never_decides() -> None:
+    texts = [0.05, -0.03, 0.06, 0.02]
+    verdict = _evaluate({f"t{i}": [d] * 10 for i, d in enumerate(texts)})
+    category = verdict["categories"]["general"]
+    assert category["margin"] == pytest.approx(3.182 * np.std(texts, ddof=1) / 2, rel=1e-3)
+    assert category["reading"] == "unclear"
+    assert verdict["checks"]["gold_nll_categories"] is False  # 0.025 is above the limit all the same.
+    assert verdict["overall"]["texts"] == 4
+
+
+def test_a_longer_text_counts_for_more_in_the_margin() -> None:
+    mean, margin = gate.mean_and_margin([0.0, 0.1], [3.0, 1.0])
+    assert mean == pytest.approx(0.025)
+    assert margin == pytest.approx(12.706 * math.sqrt(2 * ((0.75 * 0.025) ** 2 + (0.25 * 0.075) ** 2)))
+    assert gate.mean_and_margin([0.1], [1.0]) == (pytest.approx(0.1), None)
+
+
 def test_retrieval_needs_at_least_the_reference_count() -> None:
     spans = {"r": [[0], [1]]}
     fewer = _evaluate({"r": [0.0, 0.0]}, retrieval=spans,
@@ -146,11 +195,16 @@ def test_retrieval_gold_tokens_mark_each_answer_span() -> None:
 
 
 def test_committed_gold_corpus_covers_the_category_suite() -> None:
-    items = gate.load_gold(gate.DEFAULT_GOLD)
+    base, mixed = gate.DEFAULT_GOLD
+    items = gate.load_gold(base)
     suite = [json.loads(line) for line in
              (ROOT / "benchmarks/prompts/mtpbench-code-general-ja.jsonl").read_text().splitlines()]
     assert [(i.id, i.category) for i in items] == [(r["id"], r["category"]) for r in suite]
     assert all(len(i.gold_text) > 200 for i in items)
+    assert not any(i.extra for i in items)
+    both = gate.load_gold(*gate.DEFAULT_GOLD)
+    assert both[:len(items)] == items and all(i.extra and len(i.gold_text) > 200 for i in both[len(items):])
+    assert [i.category for i in both[len(items):]] == ["mixed_ja_en"] * 14
     retrieval = gate.load_retrieval(gate.DEFAULT_RETRIEVAL)
     assert retrieval and all(i.is_retrieval and i.category == gate.RETRIEVAL_CATEGORY
                              for i in retrieval)
@@ -161,6 +215,13 @@ def test_gold_rows_without_gold_text_are_refused(tmp_path) -> None:
     path.write_text(json.dumps({"id": "x", "category": "c", "messages": []}) + "\n")
     with pytest.raises(gate.GateError, match="no gold text"):
         gate.load_gold(path)
+
+
+def test_the_same_id_in_two_gold_files_is_refused(tmp_path) -> None:
+    path = tmp_path / "gold.jsonl"
+    path.write_text(json.dumps({"id": "x", "category": "c", "messages": [], "gold": "text"}) + "\n")
+    with pytest.raises(gate.GateError, match="duplicate ids"):
+        gate.load_gold(path, path)
 
 
 def test_inkling_gate_uses_public_tokenizer_and_single_user_template():
