@@ -184,6 +184,17 @@ under `not_covered`.
 uv run python scripts/quality_gate.py --model <gguf path> --output <report.json>
 ```
 
+**Changes to prompt processing.** Most gate texts have prompts of 40 to 160
+tokens, and answers are scored one token at a time. Kernels that start at longer
+prompts run only in the retrieval suite, whose answers are too easy to show a
+small loss. For those, also run the same texts behind earlier turns of
+conversation, which gives prompts of about 800 to 1,260 tokens:
+
+```bash
+uv run python scripts/quality_gate.py --model <path> --no-retrieval \
+  --gold benchmarks/prompts/quality-gate-long-history-v1.jsonl --output <report.json>
+```
+
 **Cross-quant normalization.** Before setting a target against an external
 quant file or a publisher's headline, re-score every candidate file on one
 fixed teacher-logit fixture with one engine build using

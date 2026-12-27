@@ -9,7 +9,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 ## Unreleased
 
 - **The Loom compiler installs by default.** Qwen4-35B-A3B needs it for its fastest kernels
-  and ran slower without saying so. This applies to x86-64 Linux with Python 3.12 or newer.
+  and ran slower without saying so. On a Radeon 8060S it now reads prompts of 4,096 tokens
+  5 % faster, and text can differ from before within rounding. This applies to x86-64 Linux
+  with Python 3.12 or newer.
   On systems older than glibc 2.39, install from source with Python 3.11
   ([details](docs/LOOM.md)).
 - **Drafting is faster again with Qwen3.8-27B `UD-Q4_K_M` and `UD-Q4_K_S`.** Since 0.12.0,
@@ -114,7 +116,7 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   tokens", which agents recognize to shorten a conversation.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
-  628 tok/s and then generates about 15 tok/s. See the
+  628 tok/s and then generates about 16 tok/s. See the
   [model page](docs/model-cards/MODEL-NEMOCHONK-FLASH.md).
 - **NemoChonk shares its memory between requests.** They use one KV pool, so a long
   request can use room that others do not need. Requests that do not fit yet wait in the
