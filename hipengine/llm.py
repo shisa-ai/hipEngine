@@ -2110,7 +2110,8 @@ def _resolve_speculative_owner(
     plugin's declared MTP provider, and a plugin that declares none refuses it
     by name. With neither, a plugin that declares a provider may discover the
     head shipped beside the target artifact, unless MTP serving is ``off``. A
-    plugin with a block drafter for this backend may name that one first.
+    plugin with a block drafter for this backend may name that one when there is
+    no head.
     """
 
     declared_provider = getattr(model_plugin, "speculative_mtp_provider", None)
@@ -2129,18 +2130,15 @@ def _resolve_speculative_owner(
         return provider, draft_model
     if speculative_mtp_serving == "off" or not declared_provider:
         return None, None
-    discover_block = getattr(model_plugin, "resolve_block_draft", None)
-    if callable(discover_block):
-        block_draft = discover_block(model, backend=str(backend))
-        if block_draft is not None:
-            return str(model_plugin.speculative_provider_for(str(block_draft))), str(block_draft)
     discover_head = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
-    if not callable(discover_head):
-        return None, None
-    discovered_head = discover_head(model)
-    if discovered_head is None:
-        return None, None
-    return str(declared_provider), str(discovered_head)
+    discovered_head = discover_head(model) if callable(discover_head) else None
+    if discovered_head is not None:
+        return str(declared_provider), str(discovered_head)
+    discover_block = getattr(model_plugin, "resolve_block_draft", None)
+    block_draft = discover_block(model, backend=str(backend)) if callable(discover_block) else None
+    if block_draft is not None:
+        return str(model_plugin.speculative_provider_for(str(block_draft))), str(block_draft)
+    return None, None
 
 
 def _generation_request(prompt_tuple: tuple[Any, ...], params: SamplingParams):

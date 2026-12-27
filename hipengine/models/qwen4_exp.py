@@ -226,10 +226,10 @@ class Qwen4ExpGGUFModel:
         return discover_qwen4_exp_mtp_sidecar(model_path)
 
     def resolve_block_draft(self, model_path: str, *, backend: str):
-        """Find a DFlash2 drafter shipped beside the target, where it is the better default.
+        """Find a DFlash2 drafter shipped beside the target, for a load without an MTP head.
 
-        It is on gfx1100. The gfx1151 default stays the MTP head, which it was
-        measured with.
+        The head is the default where both exist: with UD-Q4_K_XL on a W7900 it
+        was faster on 9 of 10 prompts. Only gfx1100 is measured with DFlash2.
         """
 
         from hipengine.loading.qwen4_exp_mtp_gguf import (

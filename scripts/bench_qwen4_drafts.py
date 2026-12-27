@@ -1,10 +1,10 @@
-"""Plain and DFlash2 decoding of one Qwen4 GGUF, with the release protocol.
+"""Plain and drafted decoding of one Qwen4 GGUF, with the release protocol.
 
 512 prompt tokens and 128 decode steps of each category prompt, one request,
 prefix cache off, one warmup and three measured runs. Prefill includes the first
-output. The two modes load in turn from the same process.
+output. The modes load in turn in one process.
 
-    python3 scripts/bench_qwen4_dflash2.py --model DIR --context 262144 --output FILE
+    python3 scripts/bench_qwen4_drafts.py --model DIR --draft-model FILE ... --output FILE
 """
 from __future__ import annotations
 
@@ -24,15 +24,14 @@ from scripts import qwen4exp_canonical_ar_bench as canon
 
 def measure(model, context, draft):
     reset_memory_stats()
-    # The drafter is the one the server finds beside the model.
     with closing(LLM(model, max_sequence_length=context, max_active_requests=1, prefix_cache="off",
-                     speculative_mtp_serving=None if draft else "off")) as llm:
+                     draft_model=draft, speculative_mtp_serving=None if draft else "off")) as llm:
         generator = llm._get_text_generator()
         provider = getattr(generator._speculative_provider, "provider_name", None)
-        assert (provider == "qwen4_exp_dflash2") if draft else provider is None
+        assert bool(provider) == bool(draft)
         assert llm.resolved_execution_profile == "production"
         material = canon._read_prompt_rows(canon.DEFAULT_SOURCE_PROMPTS)
-        params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True, speculative_mtp=draft)
+        params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True, speculative_mtp=bool(draft))
         rows, seen = [], {}
         for visit in range(-1, 3):
             for category in canon.CANONICAL_CATEGORIES:
@@ -69,6 +68,7 @@ def measure(model, context, draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--model", required=True)
+    parser.add_argument("--draft-model", nargs="+", default=[])
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -77,14 +77,14 @@ def main():
     host.pop("machine_id", None)
     name = ctypes.create_string_buffer(256)
     ctypes.CDLL("libamdhip64.so").hipDeviceGetName(name, len(name), 0)
-    report = dict(command=["scripts/bench_qwen4_dflash2.py", *sys.argv[1:]], commit=git("rev-parse", "HEAD"),
+    report = dict(command=["scripts/bench_qwen4_drafts.py", *sys.argv[1:]], commit=git("rev-parse", "HEAD"),
                   dirty=bool(git("status", "--porcelain")), host=host, gpu=name.value.decode(),
                   prompts_sha256=canon.sha256_path(canon.DEFAULT_SOURCE_PROMPTS),
                   protocol="512 prompt tokens, 128 decode steps, 4 categories, 1 warmup + 3 runs, medians",
-                  plain=measure(args.model, args.context, False), drafted=measure(args.model, args.context, True))
+                  modes=[measure(args.model, args.context, draft) for draft in (None, *args.draft_model)])
     args.output.write_text(json.dumps(report, indent=1) + "\n")
-    for mode in ("plain", "drafted"):
-        print(mode, report[mode]["summary"])
+    for mode in report["modes"]:
+        print(mode["provider"] or "plain", mode["summary"])
 
 
 if __name__ == "__main__":
