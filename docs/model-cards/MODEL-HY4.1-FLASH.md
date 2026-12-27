@@ -61,15 +61,18 @@ Their text repeats. In single comparisons, text whose Engram rows are not cached
 yet and wait for the SSD ran at 1,134-1,144 tok/s instead of 1,160 at 4,096 tokens,
 and a chunk that follows 122,880 tokens at about 1,010.
 
-On the [release workload](../../benchmarks/results/2026-12-24-gfx1151-hy41-release/rates.json)
-of 2026-12-24, before the faster prefill, decode after 512 tokens is 19.0 tok/s with the drafter off and 37.0 with it on (24.3-50.8).
+On the [release workload](../../benchmarks/results/2026-12-27-gfx1151-hy4-release/rates.json),
+decode after 512 tokens is 19.0 tok/s with the drafter off and
+[37.7 with it on](../../benchmarks/results/2026-12-27-gfx1151-hy41-mtp/rates.json) (31.0-47.9).
 Those prompts repeat a short text, which can favour drafting.
 
 Plain decode is limited by memory bandwidth: almost all of a pass reads
 weights. For scale, llama.cpp (Vulkan, `c94333133`) ran the older Hy4 Flash
 Q4_K_M GGUF on the same machine at 342 and 330 tok/s prefill for 512 and 2,048
-tokens and 19.3 tok/s decode, without a drafter. That is a different checkpoint
-and quantization, so it is not a like-for-like comparison.
+tokens and 19.3 tok/s decode, without a drafter. hipEngine runs that file at
+[698 tok/s for 512 tokens, 713 for 4,096](../../benchmarks/results/2026-12-27-gfx1151-hy4-gguf-prefill-lengths.json)
+and 18.4 decode. Its [quality](../../benchmarks/README.md#hy4-flash-q4_k_m--radeon-8060s)
+is measured separately.
 
 ### Follow-up turns
 
