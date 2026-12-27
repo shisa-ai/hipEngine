@@ -1,0 +1,1165 @@
+{
+ "description": "Alternating runs of two versions, in this order.",
+ "runs": {
+  "nemo-1-base": {
+   "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+   "family": "nemo",
+   "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "tuned_active": "Current active profile: accelerator-performance",
+    "cpu_governors": {
+     "performance": 32
+    },
+    "gpu_clock_policies": {
+     "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.2.0",
+    "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+   },
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--output",
+    "/models/evals/gate-hy4-texts/retest/nemo-1-base.json",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--lengths",
+    "512,4096",
+    "--visits",
+    "1",
+    "--output-tokens",
+    "129"
+   ],
+   "commit": "e4ca6271e502cff2f47a50a96f79a447477cb70d",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512,
+     4096
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 8192,
+    "visits": 1,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3644762790063396,
+     "decode_s": 2.4639008439844474,
+     "wall_s": 2.828377122990787
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3539489370305091,
+     "decode_s": 2.456491173012182,
+     "wall_s": 2.8104401100426912
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3408812179695815,
+     "decode_s": 2.456010182038881,
+     "wall_s": 2.7968914000084624
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.35664975398685783,
+     "decode_s": 2.45571078103967,
+     "wall_s": 2.812360535026528
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": -1,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.6848816809942946,
+     "decode_s": 2.602534445002675,
+     "wall_s": 4.28741612599697
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6691478709690273,
+     "decode_s": 2.6030191860627383,
+     "wall_s": 4.272167057031766
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6561745300423354,
+     "decode_s": 2.6029182489728555,
+     "wall_s": 4.259092779015191
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6735404039500281,
+     "decode_s": 2.6034356319578364,
+     "wall_s": 4.276976035907865
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3635198259726167,
+     "decode_s": 2.456941858981736,
+     "wall_s": 2.8204616849543527
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.35402667499147356,
+     "decode_s": 2.456489871023223,
+     "wall_s": 2.8105165460146964
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.34005948796402663,
+     "decode_s": 2.4560466510010883,
+     "wall_s": 2.796106138965115
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3565425850683823,
+     "decode_s": 2.4567636479623616,
+     "wall_s": 2.813306233030744
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": 0,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.6853583919582888,
+     "decode_s": 2.602819873020053,
+     "wall_s": 4.288178264978342
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6706565789645538,
+     "decode_s": 2.6029111460084096,
+     "wall_s": 4.273567724972963
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6591930410359055,
+     "decode_s": 2.603214385919273,
+     "wall_s": 4.262407426955178
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6739505720324814,
+     "decode_s": 2.6025018109939992,
+     "wall_s": 4.276452383026481
+    }
+   ],
+   "model_identity": {
+    "path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": null,
+    "fingerprint": {
+     "algorithm": "sha256-directory-manifest-v1",
+     "value": "5143881e06a34d8d98a74135e95dff1036ca4dfb011b6489672e326570a03f81",
+     "size_bytes": 63329305510,
+     "sampled_bytes": 20923192,
+     "file_count": 22,
+     "exists": true,
+     "path_type": "directory"
+    }
+   },
+   "execution_profile": null,
+   "manifest": null,
+   "peak_allocated_bytes": 0,
+   "summary": {
+    "512": {
+     "prefill_tok_s": {
+      "min": 1408.451378491164,
+      "median": 1441.11615169363,
+      "max": 1505.618922928456,
+      "relative_stdev": 0.028402890427492028
+     },
+     "wall_s": {
+      "min": 2.796106138965115,
+      "median": 2.81191138952272,
+      "max": 2.8204616849543527,
+      "relative_stdev": 0.003636282988133305
+     },
+     "decode_tok_s": {
+      "min": 52.0972848958863,
+      "median": 52.103967321377645,
+      "max": 52.116273910280576,
+      "relative_stdev": 0.0001586744072284021
+     }
+    },
+    "4096": {
+     "prefill_tok_s": {
+      "min": 2430.343610916302,
+      "median": 2449.318432959135,
+      "max": 2468.6699490028545,
+      "relative_stdev": 0.006438736383643144
+     },
+     "wall_s": {
+      "min": 4.262407426955178,
+      "median": 4.275010053999722,
+      "max": 4.288178264978342,
+      "relative_stdev": 0.002476687697523216
+     },
+     "decode_tok_s": {
+      "min": 49.16998027221618,
+      "median": 49.17657081069748,
+      "max": 49.18344320041479,
+      "relative_stdev": 0.00011269021676172186
+     }
+    }
+   }
+  },
+  "nemo-2-vec8": {
+   "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+   "family": "nemo",
+   "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "tuned_active": "Current active profile: accelerator-performance",
+    "cpu_governors": {
+     "performance": 32
+    },
+    "gpu_clock_policies": {
+     "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.2.0",
+    "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+   },
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--output",
+    "/models/evals/gate-hy4-texts/retest/nemo-2-vec8.json",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--lengths",
+    "512,4096",
+    "--visits",
+    "1",
+    "--output-tokens",
+    "129"
+   ],
+   "commit": "79a14b61c4b18714b0b78eff9f8e1f883a862d3e",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512,
+     4096
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 8192,
+    "visits": 1,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3653068719431758,
+     "decode_s": 2.439200528082438,
+     "wall_s": 2.8045074000256136
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3513922729762271,
+     "decode_s": 2.432114294031635,
+     "wall_s": 2.783506567007862
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.33783569803927094,
+     "decode_s": 2.432159118936397,
+     "wall_s": 2.769994816975668
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.35375323391053826,
+     "decode_s": 2.432037522085011,
+     "wall_s": 2.7857907559955493
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": -1,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.6766056609340012,
+     "decode_s": 2.5745479239849374,
+     "wall_s": 4.251153584918939
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6573775850702077,
+     "decode_s": 2.5747065329924226,
+     "wall_s": 4.23208411806263
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6465744060697034,
+     "decode_s": 2.574256189982407,
+     "wall_s": 4.22083059605211
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6636693619657308,
+     "decode_s": 2.5749363779323176,
+     "wall_s": 4.238605739898048
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.360221351031214,
+     "decode_s": 2.432036896934733,
+     "wall_s": 2.792258247965947
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3508689940208569,
+     "decode_s": 2.431945957010612,
+     "wall_s": 2.782814951031469
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.33820543403271586,
+     "decode_s": 2.4318327959626913,
+     "wall_s": 2.770038229995407
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3537048250436783,
+     "decode_s": 2.432233048020862,
+     "wall_s": 2.7859378730645403
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": 0,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.6718246770324185,
+     "decode_s": 2.573839165037498,
+     "wall_s": 4.245663842069916
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6606091439025477,
+     "decode_s": 2.5754156740149483,
+     "wall_s": 4.236024817917496
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.647345860954374,
+     "decode_s": 2.575048486003652,
+     "wall_s": 4.222394346958026
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6616384679218754,
+     "decode_s": 2.574216106091626,
+     "wall_s": 4.235854574013501
+    }
+   ],
+   "model_identity": {
+    "path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": null,
+    "fingerprint": {
+     "algorithm": "sha256-directory-manifest-v1",
+     "value": "5143881e06a34d8d98a74135e95dff1036ca4dfb011b6489672e326570a03f81",
+     "size_bytes": 63329305510,
+     "sampled_bytes": 20923192,
+     "file_count": 22,
+     "exists": true,
+     "path_type": "directory"
+    }
+   },
+   "execution_profile": null,
+   "manifest": null,
+   "peak_allocated_bytes": 0,
+   "summary": {
+    "512": {
+     "prefill_tok_s": {
+      "min": 1421.348286364164,
+      "median": 1453.3843879535068,
+      "max": 1513.8727781365935,
+      "relative_stdev": 0.026799236643738043
+     },
+     "wall_s": {
+      "min": 2.770038229995407,
+      "median": 2.7843764120480046,
+      "max": 2.792258247965947,
+      "relative_stdev": 0.0033573476582920256
+     },
+     "decode_tok_s": {
+      "min": 52.626535974484504,
+      "median": 52.63176449765599,
+      "max": 52.635197704589125,
+      "relative_stdev": 6.959893011382452e-05
+     }
+    },
+    "4096": {
+     "prefill_tok_s": {
+      "min": 2450.0176700768807,
+      "median": 2465.8007901696565,
+      "max": 2486.4238270080223,
+      "relative_stdev": 0.006059412194060041
+     },
+     "wall_s": {
+      "min": 4.222394346958026,
+      "median": 4.235939695965499,
+      "max": 4.245663842069916,
+      "relative_stdev": 0.002257778502520252
+     },
+     "decode_tok_s": {
+      "min": 49.70071483662837,
+      "median": 49.71583846797769,
+      "max": 49.731157151824284,
+      "relative_stdev": 0.00028268781444667823
+     }
+    }
+   }
+  },
+  "nemo-3-vec8": {
+   "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+   "family": "nemo",
+   "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "tuned_active": "Current active profile: accelerator-performance",
+    "cpu_governors": {
+     "performance": 32
+    },
+    "gpu_clock_policies": {
+     "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.2.0",
+    "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+   },
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--output",
+    "/models/evals/gate-hy4-texts/retest/nemo-3-vec8.json",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--lengths",
+    "512,4096",
+    "--visits",
+    "1",
+    "--output-tokens",
+    "129"
+   ],
+   "commit": "79a14b61c4b18714b0b78eff9f8e1f883a862d3e",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512,
+     4096
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 8192,
+    "visits": 1,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3648387669818476,
+     "decode_s": 2.439643632969819,
+     "wall_s": 2.8044823999516666
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.35100040200632066,
+     "decode_s": 2.4313767530256882,
+     "wall_s": 2.782377155032009
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.33693672402296215,
+     "decode_s": 2.432275510043837,
+     "wall_s": 2.7692122340667993
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.35396317101549357,
+     "decode_s": 2.4318158290116116,
+     "wall_s": 2.785779000027105
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": -1,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.678953772992827,
+     "decode_s": 2.5747865659650415,
+     "wall_s": 4.2537403389578685
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.654784935992211,
+     "decode_s": 2.5745191550813615,
+     "wall_s": 4.229304091073573
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6481595860095695,
+     "decode_s": 2.5734106269665062,
+     "wall_s": 4.221570212976076
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6628804879728705,
+     "decode_s": 2.573276747018099,
+     "wall_s": 4.236157234990969
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3599194480339065,
+     "decode_s": 2.430895407916978,
+     "wall_s": 2.7908148559508845
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.35164572403300554,
+     "decode_s": 2.432275158003904,
+     "wall_s": 2.7839208820369095
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3380249480251223,
+     "decode_s": 2.432983646984212,
+     "wall_s": 2.7710085950093344
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3533847969956696,
+     "decode_s": 2.432319652987644,
+     "wall_s": 2.7857044499833137
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": 0,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.671362634981051,
+     "decode_s": 2.57463171496056,
+     "wall_s": 4.245994349941611
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6607923830160871,
+     "decode_s": 2.574182813987136,
+     "wall_s": 4.234975197003223
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6487393289571628,
+     "decode_s": 2.5729112189728767,
+     "wall_s": 4.2216505479300395
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6642499229637906,
+     "decode_s": 2.5733776449924335,
+     "wall_s": 4.237627567956224
+    }
+   ],
+   "model_identity": {
+    "path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": null,
+    "fingerprint": {
+     "algorithm": "sha256-directory-manifest-v1",
+     "value": "5143881e06a34d8d98a74135e95dff1036ca4dfb011b6489672e326570a03f81",
+     "size_bytes": 63329305510,
+     "sampled_bytes": 20923192,
+     "file_count": 22,
+     "exists": true,
+     "path_type": "directory"
+    }
+   },
+   "execution_profile": null,
+   "manifest": null,
+   "peak_allocated_bytes": 0,
+   "summary": {
+    "512": {
+     "prefill_tok_s": {
+      "min": 1422.5405234333616,
+      "median": 1452.4282282110307,
+      "max": 1514.6810996978477,
+      "relative_stdev": 0.02676166339668719
+     },
+     "wall_s": {
+      "min": 2.7710085950093344,
+      "median": 2.7848126660101116,
+      "max": 2.7908148559508845,
+      "relative_stdev": 0.003025409225779229
+     },
+     "decode_tok_s": {
+      "min": 52.61030017964219,
+      "median": 52.62514350485794,
+      "max": 52.65549458982382,
+      "relative_stdev": 0.0003608529717059602
+     }
+    },
+    "4096": {
+     "prefill_tok_s": {
+      "min": 2450.694968447968,
+      "median": 2463.7307149930466,
+      "max": 2484.3223716818497,
+      "relative_stdev": 0.005705589531174457
+     },
+     "wall_s": {
+      "min": 4.2216505479300395,
+      "median": 4.2363013824797235,
+      "max": 4.245994349941611,
+      "relative_stdev": 0.002383933147511725
+     },
+     "decode_tok_s": {
+      "min": 49.715848389586384,
+      "median": 49.73229713442993,
+      "max": 49.74909318911457,
+      "relative_stdev": 0.00030131631172550553
+     }
+    }
+   }
+  },
+  "nemo-4-base": {
+   "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+   "family": "nemo",
+   "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "tuned_active": "Current active profile: accelerator-performance",
+    "cpu_governors": {
+     "performance": 32
+    },
+    "gpu_clock_policies": {
+     "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.2.0",
+    "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+   },
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--output",
+    "/models/evals/gate-hy4-texts/retest/nemo-4-base.json",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--lengths",
+    "512,4096",
+    "--visits",
+    "1",
+    "--output-tokens",
+    "129"
+   ],
+   "commit": "e4ca6271e502cff2f47a50a96f79a447477cb70d",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512,
+     4096
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 8192,
+    "visits": 1,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3677858089795336,
+     "decode_s": 2.4634024429833516,
+     "wall_s": 2.8311882519628853
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3551163679221645,
+     "decode_s": 2.457192793022841,
+     "wall_s": 2.8123091609450057
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3400300219655037,
+     "decode_s": 2.455844082054682,
+     "wall_s": 2.7958741040201858
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.35511742008384317,
+     "decode_s": 2.4564682039199397,
+     "wall_s": 2.811585624003783
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": -1,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.6893027849728242,
+     "decode_s": 2.60334418003913,
+     "wall_s": 4.292646965011954
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6697419539559633,
+     "decode_s": 2.6048827989725396,
+     "wall_s": 4.274624752928503
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6587320269318298,
+     "decode_s": 2.603555108071305,
+     "wall_s": 4.262287135003135
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6731134720612317,
+     "decode_s": 2.6029776158975437,
+     "wall_s": 4.2760910879587755
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3636525660986081,
+     "decode_s": 2.4565795779926702,
+     "wall_s": 2.8202321440912783
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.35395829600747675,
+     "decode_s": 2.456280076992698,
+     "wall_s": 2.8102383730001748
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.33980267599690706,
+     "decode_s": 2.456442874041386,
+     "wall_s": 2.796245550038293
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3563176830066368,
+     "decode_s": 2.456102244905196,
+     "wall_s": 2.812419927911833
+    },
+    {
+     "length": 4096,
+     "category": "code",
+     "visit": 0,
+     "prompt": "84eae112024765556fd0616f18c40cd95de6068bf9696ee9262a594ccf6355fc",
+     "output": "b190cd7b96cf5bc2bc556ddfb3c1d574fd9a63749d1f289039d86b09d070c81b",
+     "unique": 81,
+     "prefill_s": 1.68318133498542,
+     "decode_s": 2.6028300130274147,
+     "wall_s": 4.286011348012835
+    },
+    {
+     "length": 4096,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "11f58eafd7d3a7895eb26bc4797a80ce8c9dd6424d3c9122ae4a1db765809203",
+     "output": "9135fd3ed08c3ba55fe27f522fa601ac5367b64963af698a20ddc7c7c8fcf51f",
+     "unique": 58,
+     "prefill_s": 1.6733658079756424,
+     "decode_s": 2.602737021050416,
+     "wall_s": 4.276102829026058
+    },
+    {
+     "length": 4096,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "d824b9bedeb964259b7c53eb937192254752cf55d977d8a455af36b32b7a923b",
+     "output": "dbe66e0f3292714c7cd4728712024daa9fd7dc6f52ce9bda8a26bc077b8a6c2e",
+     "unique": 69,
+     "prefill_s": 1.6608369910391048,
+     "decode_s": 2.602485719951801,
+     "wall_s": 4.263322710990906
+    },
+    {
+     "length": 4096,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "8f96e2c0f5a84079508265a4d725b597ac176b85da28acbe1953de471777f450",
+     "output": "f14644351255c96d404acdac02cad8ad1933452b7787b9c8dbf832a559467a1a",
+     "unique": 103,
+     "prefill_s": 1.6772467120317742,
+     "decode_s": 2.6025026120478287,
+     "wall_s": 4.279749324079603
+    }
+   ],
+   "model_identity": {
+    "path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": null,
+    "fingerprint": {
+     "algorithm": "sha256-directory-manifest-v1",
+     "value": "5143881e06a34d8d98a74135e95dff1036ca4dfb011b6489672e326570a03f81",
+     "size_bytes": 63329305510,
+     "sampled_bytes": 20923192,
+     "file_count": 22,
+     "exists": true,
+     "path_type": "directory"
+    }
+   },
+   "execution_profile": null,
+   "manifest": null,
+   "peak_allocated_bytes": 0,
+   "summary": {
+    "512": {
+     "prefill_tok_s": {
+      "min": 1407.9372668613755,
+      "median": 1441.7090391422166,
+      "max": 1506.7568214343912,
+      "relative_stdev": 0.028802879377952006
+     },
+     "wall_s": {
+      "min": 2.796245550038293,
+      "median": 2.811329150456004,
+      "max": 2.8202321440912783,
+      "relative_stdev": 0.0035547111515221684
+     },
+     "decode_tok_s": {
+      "min": 52.10496787756896,
+      "median": 52.10959438028806,
+      "max": 52.11509425778841,
+      "relative_stdev": 8.396079858108661e-05
+     }
+    },
+    "4096": {
+     "prefill_tok_s": {
+      "min": 2433.487060997786,
+      "median": 2444.929379730487,
+      "max": 2466.226379891342,
+      "relative_stdev": 0.0056686318747197935
+     },
+     "wall_s": {
+      "min": 4.263322710990906,
+      "median": 4.277926076552831,
+      "max": 4.286011348012835,
+      "relative_stdev": 0.002236667431112666
+     },
+     "decode_tok_s": {
+      "min": 49.17724144848019,
+      "median": 49.18121327044295,
+      "max": 49.18374729924382,
+      "relative_stdev": 6.587636629342001e-05
+     }
+    }
+   }
+  }
+ }
+}

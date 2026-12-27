@@ -146,7 +146,7 @@ production plan actually selected before attributing old costs to the new path.
 
 | Priority | Candidate | First question |
 | --- | --- | --- |
-| First | [Qwen4-35B-A3B](../model-cards/MODEL-QWEN4-35B-A3B.md) | With routed F16, F16 router, wide Q8 and row-split recurrence already present, are expert rereads, conversion or chunk splits still visible? General dense F16 missed the mixed Japanese/English quality limit. |
+| First | [Qwen4-35B-A3B](../model-cards/MODEL-QWEN4-35B-A3B.md) | With routed F16, F16 router, wide Q8 and row-split recurrence already present, are expert rereads, conversion or chunk splits still visible? General dense F16 is in production since 2026-12-27. |
 | First | [NemoChonk Flash](../model-cards/MODEL-NEMOCHONK-FLASH.md) | Do multi-tile experts benefit from column ordering? Where do packed intermediates or sparse histories expand? |
 | First | [Gemma 4 MoE](../model-cards/MODEL-GEMMA4.md) | Can the parallel dense branch cover planning? Preserve GELU, expert scales and separate normalization. |
 | Next | [Qwen3.8-27B](../model-cards/MODEL-QWEN3.8-27B.md) | Which dense matrix loads and repacks remain around the fused gate/up path? |

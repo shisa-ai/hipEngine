@@ -1782,7 +1782,7 @@ def test_qwen4_35b_wmma_attention_is_enabled_outside_strict():
             assert (variant == "wmma_f16_masked_prefill_f32") is expected
 
 
-def test_bf16_wmma_is_scoped_to_wide_ple_and_indexer_shapes():
+def test_bf16_wmma_covers_prefill_from_64_rows():
     from hipengine.runtime import gguf_linear as gl
 
     register_gfx1151_kernels(replace=True)
@@ -1794,15 +1794,15 @@ def test_bf16_wmma_is_scoped_to_wide_ple_and_indexer_shapes():
         base = gl.GGUFLinearDispatch(
             gl.KernelKey('hip_gfx1151', 'dense_gemv', 'bf16', 'f32_hidden_f32_out'), 'dense_bf16')
         with gl.dense_f16_gemm_session(owner.runner.dense_f16_gemm_variants):
-            for rows in (1, 511, 512, 1027, 4096, 4097):
+            for rows in (1, 63, 64, 511, 512, 1027, 4096, 4097):
                 for cols in (128, 512, 2048, 8192):
                     chosen = gl._dense_f16_gemm_dispatch(
                         base, rows=rows, in_features=2048, out_features=cols)
                     expected = 'f32_hidden_f32_out'
                     if 512 <= rows <= 4096:
                         expected = 'k2048_rowtile8_col2_f32_hidden_f32_out'
-                        if profile is not ExecutionProfile.STRICT:
-                            expected = 'f16_wmma_f32_hidden_f32_out'
+                    if rows >= 64 and profile is not ExecutionProfile.STRICT:
+                        expected = 'f16_wmma_f32_hidden_f32_out'
                     assert chosen.key.variant == expected
 
 

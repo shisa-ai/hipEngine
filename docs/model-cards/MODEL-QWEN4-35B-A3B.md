@@ -96,10 +96,15 @@ when the current chunk has at least 512 rows and the mask fits. On gfx1100,
 single-slot AR and narrow sparse verification (1–8 rows) use partitioned FP32
 softmax with 256-token pages and selection strides of 128–4,096. Sparse AR
 keeps the ordered score reduction. Other short chunks retain the reference path.
-The BF16 per-layer embedding and indexer projections
-use F16 WMMA for 512–4,096 rows at input width 2,048 and output widths 128,
-512, 2,048 or 8,192. The general dense projection stays F32: changing it to
-F16 missed the mixed Japanese/English quality limit.
+Dense BF16 and F32 projections use F16 WMMA from 64 rows, at input widths
+that are a multiple of 32 and 16 or more outputs. Before 2026-12-27 only the
+per-layer embedding and indexer projections did, from 512 rows. On the 8060S
+the wider use raises prompt speed at 384 and 500 tokens from
+[1,463 and 1,567](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-short-prompts.json)
+to 1,689 and 1,849 tok/s, and changes nothing from 512. It was held back until
+then because two mixed Japanese and English texts of the quality gate were
+0.0282 nats/token worse; on 16 such texts production is now 0.0012 ± 0.0101
+better than `strict`.
 
 The following measurements predate the wide attention and projection
 promotion. Measured 2026-12-11 on the 8060S
@@ -121,6 +126,14 @@ the largest category is mixed_ja_en +0.0185 against the 0.02 limit. Rolling
 back the GDN rowsplit prefill instead also passes the gate but costs about 62%
 of prefill, so the production plan keeps it. `batch_invariant` has no plan and
 is refused.
+
+The plan of 2026-12-27 passes the gate on its extended corpus of 52 texts
+([report](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-f16-dense-quality.json),
+Radeon 8060S): 0.0016 ± 0.0041 nats/token worse than `strict` overall and
+0.0070 ± 0.0136 in the worst category, Japanese. That category needs more texts
+to rule out a loss above 0.02. Retrieval is 16/16. Against the plan
+[without the F16 dense projections](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-quality-52-texts.json)
+the difference is 0.0005 ± 0.0021, no more than rounding.
 
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.
