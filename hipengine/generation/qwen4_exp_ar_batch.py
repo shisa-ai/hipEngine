@@ -626,12 +626,14 @@ class Qwen4ExpARBatchOwner:
 
 
 def make_qwen4_exp_ar_batch_runner(
-    generator: object, *, state_slots: int, max_positions: int | None = None
+    generator: object, *, state_slots: int, max_positions: int | None = None,
+    storage: object | None = None,
 ) -> Any:
     """Build the production batch runner over the generator's shared weights.
 
     The slots share one block pool sized from the device memory that is free
     when the runner is built, so it is built after every other serving owner.
+    A single slot uses the cache of ``storage``, its prefill runner, instead.
     """
 
     from hipengine.runtime.qwen4_exp_batch_runner import Qwen4ExpGGUFBatchRunner
@@ -653,6 +655,7 @@ def make_qwen4_exp_ar_batch_runner(
         backend=generator.backend,
         runtime=getattr(runner, "runtime", None),
         pool_blocks="auto",
+        **({} if storage is None else {"storage": storage}),
         graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)

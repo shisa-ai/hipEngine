@@ -448,6 +448,7 @@ class Qwen4ExpBatchAttentionState:
         block_host: np.ndarray | None = None,
         position_view: DeviceBuffer | None = None,
         context_view: DeviceBuffer | None = None,
+        storage: object | None = None,
     ) -> "Qwen4ExpBatchAttentionState":
         """Allocate ``state_slots`` disjoint paged caches of ``max_positions``.
 
@@ -473,6 +474,9 @@ class Qwen4ExpBatchAttentionState:
         ``Qwen4ExpBatchStepMetadata`` buffer, so a single packed upload serves
         every layer and the published addresses never move. Each view must hold
         exactly one int64 per state slot.
+
+        ``storage`` is a c1 attention state whose K/V buffers a one-slot pool
+        uses instead of its own. Its owner keeps and frees them.
         """
 
         slots = _positive_int(state_slots, "state_slots")
@@ -531,11 +535,20 @@ class Qwen4ExpBatchAttentionState:
         token_bytes = parsed_kv_heads * parsed_head_dim * 2
         cache_bytes = total_blocks * parsed_block * token_bytes
         buffers: list[DeviceBuffer] = []
+        if storage is not None and (
+            slots != 1 or not pooled or int(storage.block_size) != parsed_block
+            or int(storage.key_cache.nbytes) != cache_bytes
+            or int(storage.value_cache.nbytes) != cache_bytes
+        ):
+            raise ValueError("shared K/V storage requires one pooled slot of the same extent")
         try:
-            key_cache = malloc(cache_bytes, runtime=active_runtime)
-            buffers.append(key_cache)
-            value_cache = malloc(cache_bytes, runtime=active_runtime)
-            buffers.append(value_cache)
+            if storage is None:
+                key_cache = malloc(cache_bytes, runtime=active_runtime)
+                buffers.append(key_cache)
+                value_cache = malloc(cache_bytes, runtime=active_runtime)
+                buffers.append(value_cache)
+            else:
+                key_cache, value_cache = storage.key_cache, storage.value_cache
             block_table = malloc(block_table_host.nbytes, runtime=active_runtime)
             buffers.append(block_table)
             position = malloc(position_host.nbytes, runtime=active_runtime)
@@ -553,8 +566,9 @@ class Qwen4ExpBatchAttentionState:
             copy_host_array_to_device(
                 context, context_host, runtime=active_runtime
             )
-            active_runtime.memset(key_cache.ptr, 0, key_cache.nbytes)
-            active_runtime.memset(value_cache.ptr, 0, value_cache.nbytes)
+            if storage is None:
+                active_runtime.memset(key_cache.ptr, 0, key_cache.nbytes)
+                active_runtime.memset(value_cache.ptr, 0, value_cache.nbytes)
         except BaseException as error:
             try:
                 _free_pending(buffers, active_runtime)

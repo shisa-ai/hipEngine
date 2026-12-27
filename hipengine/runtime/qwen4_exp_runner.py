@@ -1591,7 +1591,9 @@ class Qwen4ExpQSAIndexDeviceState:
         # row, so it stays a field even though no engine path reads it.
         scores_host = np.empty(complete_blocks, dtype=np.float32)
         sizes = (
-            capacity * dimension * DType.FP32.itemsize,
+            # Whole pages, as in the K/V cache, so a batch slot can use this buffer.
+            int(attention_state.block_host.size) * attention_state.block_size
+            * dimension * DType.FP32.itemsize,
             member_host.nbytes,
             block_starts_init.nbytes,
             complete_blocks * dimension * DType.FP32.itemsize,

@@ -261,7 +261,7 @@ def _qsa_index_state_bytes(config: Qwen4ExpGGUFConfig, context_tokens: int) -> i
     ratio = config.qsa_compression_ratio
     complete_blocks = context // ratio
     per_layer = (
-        context * config.indexer_key_length * 4
+        (context + 255) // 256 * 256 * config.indexer_key_length * 4  # whole pages
         + complete_blocks * ratio * 4  # physical member indices
         + complete_blocks * 8  # logical block starts
         + complete_blocks * config.indexer_key_length * 4  # pooled FP32 keys

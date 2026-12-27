@@ -1156,6 +1156,8 @@ class _Qwen4ExpServingRow:
     prefill_completed_at: float | None = None
     phase_completed_at: float | None = None
     runner: Qwen4ExpGGUFResidentModelRunner | None = None
+    # The prefill runner whose cache this row's batch slot uses.
+    cache_owner: Qwen4ExpGGUFResidentModelRunner | None = None
     prefill_tokens_seen: int = 0
     next_result: Any | None = None
     generated_ids: list[int] = field(default_factory=list)
@@ -1346,6 +1348,7 @@ class Qwen4ExpResidentServingRunner(
         # prepare() so one serving runner never mixes the c1 step path and the
         # shared N-row step path for plain AR requests.
         self._ar_batch: Qwen4ExpARBatchOwner | None = None
+        self._shares_cache = False
         self._ar_batch_mode: str | None = None
         self._demotions = 0
         self._prefill_slices = deque(maxlen=64)
@@ -1400,10 +1403,17 @@ class Qwen4ExpResidentServingRunner(
             self._ar_batch_mode = "qwen4exp_c1_request_owned_step"
             return
         slots = self.capacity
-        positions = batch_slot_positions(self.generator.runner.max_sequence_length)
+        # A second full cache would double the largest allocation after the
+        # weights, so a lone slot decodes in the cache its prompt was read into.
+        storage = self._all_runners[0] if slots == 1 and len(self._all_runners) == 1 else None
+        self._shares_cache = storage is not None
+        positions = (
+            batch_slot_positions(self.generator.runner.max_sequence_length)
+            if storage is None else int(storage.max_sequence_length)
+        )
         owner = Qwen4ExpARBatchOwner(
             batch_factory=lambda: make_qwen4_exp_ar_batch_runner(
-                self.generator, state_slots=slots, max_positions=positions,
+                self.generator, state_slots=slots, max_positions=positions, storage=storage,
             ),
             state_slots=slots,
             max_positions=positions,
@@ -1786,6 +1796,7 @@ class Qwen4ExpResidentServingRunner(
 
         The staging runner returns to the pool as soon as the copy is made, so
         it can prefill the next arrival while this row decodes in the batch.
+        With a shared cache there is no copy, and the row keeps the runner.
         """
 
         owner = self._ar_batch
@@ -1798,6 +1809,9 @@ class Qwen4ExpResidentServingRunner(
         runner, row.runner = row.runner, None
         if getattr(runner, 'mixed_taps', None):
             runner.mixed_taps = None
+        if self._shares_cache:
+            row.cache_owner = runner
+            return
         if runner is not None and runner in self._all_runners and runner not in self._available:
             self._available.append(runner)
 
@@ -1814,6 +1828,7 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if (
             owner is None
+            or self._shares_cache  # Reserving the slot would clear this row's cache.
             or not row.mtp_budget
             or not getattr(row.request, "speculative_mtp_automatic", False)
             or not row.generated_ids
@@ -2237,7 +2252,7 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if owner is not None:
             owner.release(row.request_id)
-        runner, row.runner = row.runner, None
+        runner, row.runner, row.cache_owner = row.runner or row.cache_owner, None, None
         if runner is not None and runner in self._all_runners and runner not in self._available:
             if getattr(runner, "_pending_prefill_append", None) is not None:
                 runner.reset()

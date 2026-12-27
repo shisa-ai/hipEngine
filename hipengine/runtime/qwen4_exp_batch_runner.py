@@ -1202,6 +1202,7 @@ class Qwen4ExpGGUFBatchRunner:
     # on every plan that keeps it. ``None`` is the unbound parent. The MoE runs
     # eager inside the captured layer segment, so the name is part of the key.
     q8_down_variant: str | None = None
+    storage: object | None = None
     q8_selected_down_enabled: bool | None = None
     q4_iu8_prefill_enabled: bool | None = None
     q4_iu8_layers: str | None = None
@@ -1225,6 +1226,7 @@ class Qwen4ExpGGUFBatchRunner:
         graph_segments: bool = True,
         pool_blocks: int | str | None = None,
         pool_reserve_bytes: int = 3 * 1024**3,
+        storage: object | None = None,
     ) -> None:
         plan = getattr(resident, "plan")
         config = plan.config
@@ -1260,6 +1262,14 @@ class Qwen4ExpGGUFBatchRunner:
                 raise ValueError("pool_blocks must be positive")
         self._pool_request = pool_blocks
         self._pool_reserve_bytes = int(pool_reserve_bytes)
+        # One slot can use the cache and index buffers of the c1 runner that
+        # prefills for it. The caller then keeps that runner idle until the
+        # slot is released.
+        self.storage = storage
+        if storage is not None:
+            if slots != 1 or int(storage.max_sequence_length) != positions:
+                raise ValueError("shared cache storage requires one slot of the source's extent")
+            self._pool_request = pool_blocks = (positions + int(block_size) - 1) // int(block_size)
         self.pooled = pool_blocks is not None
         blocks_per_request = (positions + int(block_size) - 1) // int(block_size)
         self._block_host = np.zeros((slots, blocks_per_request), dtype=np.int32)
@@ -1501,6 +1511,7 @@ class Qwen4ExpGGUFBatchRunner:
                 block_host=self._block_host if pool_blocks is not None else None,
                 position_view=step_metadata.views(layer).position,
                 context_view=step_metadata.views(layer).context,
+                storage=None if self.storage is None else self.storage.attention_states[layer],
             )
             for layer in range(cfg.qsa_layer_count)
         )
@@ -1515,6 +1526,7 @@ class Qwen4ExpGGUFBatchRunner:
                 block_budget=cfg.qsa_block_budget,
                 runtime=self.runtime,
                 position_view=step_metadata.views(layer).index_position,
+                storage=None if self.storage is None else self.storage.index_states[layer],
             )
             for layer, attention in enumerate(attention_states)
         )
@@ -1958,7 +1970,13 @@ class Qwen4ExpGGUFBatchRunner:
                     "import source has no PLE n-gram history for its request; "
                     "prefill it with the c1 runner before importing"
                 )
-        for layer, state in enumerate(source_attention):
+        shares_storage = self.storage is not None
+        if shares_storage and (source is not self.storage or any(
+            not np.array_equal(blocks[:needed_blocks], self._block_host[parsed, :needed_blocks])
+            for blocks in source_blocks
+        )):
+            raise ValueError("a slot that shares its cache imports only from the runner that owns it")
+        for layer, state in enumerate(() if shares_storage else source_attention):
             _require_disjoint(
                 state.key_cache,
                 attention_states[layer].key_cache,
@@ -1992,7 +2010,8 @@ class Qwen4ExpGGUFBatchRunner:
                 name="PLE conv history",
             )
 
-        copy_plans = self._prefilled_copy_plans(
+        # The K/V and raw index keys are already in place when storage is shared.
+        copy_plans = ((),) * len(self.index_states) if shares_storage else self._prefilled_copy_plans(
             parsed, position=position, needed_blocks=needed_blocks,
             source_attention=source_attention, source_blocks=source_blocks,
             source_index=source_index,

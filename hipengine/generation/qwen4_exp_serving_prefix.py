@@ -58,7 +58,7 @@ def _rows(attention: Any, index: Any) -> list[KVRows]:
     pooled = capacity // ratio
     return [
         *(KVRows(int(cache.ptr), int(cache.nbytes) // rows, rows) for cache in (attention.key_cache, attention.value_cache)),
-        KVRows(int(index.raw_keys.ptr), int(index.raw_keys.nbytes) // capacity, capacity),
+        KVRows(int(index.raw_keys.ptr), int(index.raw_keys.nbytes) // rows, rows),
         KVRows(int(index.pooled_keys.ptr), int(index.pooled_keys.nbytes) // pooled, pooled, tokens=ratio),
     ]
 

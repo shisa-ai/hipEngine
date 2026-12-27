@@ -104,9 +104,10 @@ class FakeBatchRunner:
 
     def __init__(
         self, resident=None, *, state_slots, max_positions, backend=None, runtime=None,
-        pool_blocks=None, graph_segments=True,
+        pool_blocks=None, graph_segments=True, storage=None,
     ):
         del graph_segments
+        self.storage = storage
         self.resident = resident
         self.state_slots = int(state_slots)
         self.max_positions = int(max_positions)
