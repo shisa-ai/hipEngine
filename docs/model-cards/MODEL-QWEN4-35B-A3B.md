@@ -29,8 +29,9 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
 An MTP head in the repository's `MTP` folder, or beside the target, is loaded
 without options. To draft with DFlash2 on `gfx1100`, pass its file as `draft_model`
 to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
-`SamplingParams(speculative_mtp=True)` or `"speculative": true`; others decode
-without drafts. Muse Glimmer uses a different provider (`dflash`).
+`SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
+`gfx1151` also drafts greedy requests that do not ask for it, while they run alone;
+on `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of
