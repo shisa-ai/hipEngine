@@ -80,3 +80,13 @@ def test_marks_need_a_graph_in_stream_order(monkeypatch, edges, accepted):
     else:
         with pytest.raises(RuntimeError, match="one stream"):
             context.instantiate(request, "pm4")
+
+
+def test_the_shared_down_kernel_names_its_workgroup_size():
+    """Without it 7 and 8 rows spill to scratch memory, which PM4 replay refuses."""
+    from pathlib import Path
+
+    import hipengine
+
+    source = Path(hipengine.__file__).parent / "kernels/hip_gfx1100/quant/gguf_k_gemv.hip"
+    assert "__launch_bounds__(128, 2) void q8_shared_down_combine_kernel(" in source.read_text()

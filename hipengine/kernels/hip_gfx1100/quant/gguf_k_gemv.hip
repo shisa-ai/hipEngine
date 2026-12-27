@@ -2877,8 +2877,10 @@ __global__ void q8_gdn_verify_inputs_conv_kernel(
 // The 512->2048 pack8 projection keeps its per-column totals in shared memory
 // and immediately applies weighted_lanes_gated_bf16_kernel's arithmetic,
 // removing the shared_down F32 round trip and the combine launch.
+// The launch bound matters: without it 7 and 8 rows run out of registers and use
+// scratch memory, which PM4 replay cannot launch.
 template <int ROWS>
-__global__ void q8_shared_down_combine_kernel(
+__global__ __launch_bounds__(128, 2) void q8_shared_down_combine_kernel(
     const float* x, const uint8_t* weight,
     const uint16_t* routed_values, const float* routing_weights,
     const int64_t* sorted_lanes, const float* gate_logits,

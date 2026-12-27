@@ -755,7 +755,8 @@ void append_dispatch(std::vector<uint32_t>* words, const Dispatch& dispatch,
                      RegisterState* state) {
   const KernelInfo& image = dispatch.kernel;
   if (image.private_size != 0 || image.dynamic_stack)
-    throw Error("gfx1100 retained PM4 does not support scratch or dynamic call stacks");
+    throw Error("gfx1100 retained PM4 does not support scratch or dynamic call stacks: " +
+                dispatch.symbol);
   const uint16_t unsupported = image.properties & ~kSupportedProperties;
   if (unsupported != 0) throw Error("gfx1100 kernel uses unsupported implicit SGPR properties");
   if ((image.properties & kEnableWave32) == 0)
