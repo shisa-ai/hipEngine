@@ -8,6 +8,11 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
+- **Qwen4-35B-A3B with 256Ki context on 24 GB.** The `UD-IQ3_XXS` quantization now runs
+  with its full 262,144 tokens on an RX 7900 XTX, with room for the DFlash2 drafter. The
+  server failed to start with this file before. Two faults that could give wrong text are
+  fixed too: weights damaged while loading a large model, and an old token returned when
+  the same prompt was sent twice. See [Context length](docs/API.md#context-length).
 - **Qwen 4 no longer blocks the GPU beside other work.** A kernel of the Qwen 4 models
   could start only with the whole GPU to itself. Beside another program that used the GPU,
   both could stop for minutes or for good. This affects 0.10.0 to 0.12.1. Decoding without

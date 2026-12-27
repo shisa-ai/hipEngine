@@ -484,6 +484,17 @@ above. Other models take their published length if its history fits in half of
 the memory left after the weights and 4 GiB, and a shorter one if not. Each
 model also has a minimum, from 4,096 to 32,768 tokens.
 
+**Qwen4-35B-A3B with 262,144 tokens on a 24 GB card.** Use the `UD-IQ3_XXS`
+quantization; `UD-Q4_K_XL` leaves almost no room for context.
+
+```bash
+hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS --max-context-tokens 262144
+```
+
+The server then takes one request at a time and stores its history as INT8. If
+the repository's `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` is present, it is loaded
+too. Requests use it when they send `"speculative": true`.
+
 Muse Glimmer accepts a length beyond the one it was trained for, with a warning.
 No option adds YaRN or other position scaling to a model yet. Laguna uses the
 YaRN scaling that its own file describes.

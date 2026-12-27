@@ -122,6 +122,7 @@ decode steps.
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2461.7** | **100.5** | 115.2 |
 | Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **545.5** | **29.3** | 49.9 |
 | Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **660.0** | **27.4** | 47.1 |
+| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3419.5** | **110.4** | 143.4 (DFlash2) |
 | Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2859.3** | **97.1** | 122.1 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
@@ -169,6 +170,10 @@ context from available GPU memory.
 | BF16 KV | 66,560 | 92,928 |
 | INT8 KV | 86,784 | 123,136 |
 | DMS INT8 | 262,144 | 262,144 |
+
+Qwen4-35B-A3B also fits with its full 262,144 tokens and a DFlash2 drafter. Use
+[`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ3_XXS)
+with `--max-context-tokens 262144`.
 
 ### Prefix caching
 

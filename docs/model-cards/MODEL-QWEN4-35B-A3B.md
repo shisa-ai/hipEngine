@@ -26,10 +26,11 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
 - optional: a Q8 MTP head or, on `gfx1100`, a matching DFlash2 GGUF
 - optional: a BF16 vision encoder (untested for this model)
 
-For DFlash2 on `gfx1100`, pass `speculative_provider="qwen4_exp_dflash2"`
-and `draft_model` pointing to the draft GGUF when creating `LLM`. Use
-`--speculative-provider qwen4_exp_dflash2 --draft-model /path/to/draft.gguf`
-with `hipengine serve`. Muse Glimmer uses a different provider (`dflash`).
+On `gfx1100` a DFlash2 file in the repository's `MTP` folder, or beside the target,
+is loaded without options. For a file elsewhere pass `draft_model` to `LLM` or
+`--draft-model` to `hipengine serve`. A request uses it with
+`SamplingParams(speculative_mtp=True)` or `"speculative": true`; others decode
+without drafts. Muse Glimmer uses a different provider (`dflash`).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of
@@ -70,13 +71,14 @@ A drafter that you name is always counted, and the load fails if it does not
 fit. One found beside the model is left out when there is no room.
 `context_admission` on the generator records the choice.
 
-For the full 262,144 tokens with DFlash2 on a 24 GB card:
+For the full 262,144 tokens on a 24 GB card, use `UD-IQ3_XXS`:
 
-```python
-LLM("/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS", max_active_requests=1,
-    max_sequence_length=262144, speculative_provider="qwen4_exp_dflash2",
-    draft_model="/path/to/draft.gguf")
+```bash
+hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS --max-context-tokens 262144
 ```
+
+This takes one request slot and INT8 K/V, with room for DFlash2.
+[Speed, quality and the gap to Caldera](../../benchmarks/results/2026-12-27-gfx1100-qwen4-iq3-xxs/README.md).
 
 ## What was exercised
 
