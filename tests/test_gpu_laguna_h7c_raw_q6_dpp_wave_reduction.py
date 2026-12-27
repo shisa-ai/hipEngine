@@ -76,7 +76,7 @@ _RAW_DISPATCH_SHA256 = (
     # d31dbe21b adds a retirement guard only when the final selection is a plain
     # rowbatch slab. H7C role/coltile variants bypass it; their selection and
     # kernel arithmetic are unchanged and checked below.
-    "3be3ee53e39b01b61bf53eb6a6ce90bc85b35da7520127d1dadcf75fbb4e4970"
+    "e07615f5fd9339a9976b1806d8d23510d1305e2b55ad17d31fdad01688138e77"
 )
 _SELECTION_ARITHMETIC = {
     "bf16_calls": 2,

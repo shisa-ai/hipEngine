@@ -49,7 +49,7 @@ _RUNTIME_DISPATCH_SHA256 = (
     # capability read, the in_features multiple, the `prefill_` variant strip, the
     # coltile2_rowbatch16/coltile4_rowbatch8 choice, and the role-variant lookup.
     # `_assert_policy_routes` exercises those roles through the live selector.
-    "3be3ee53e39b01b61bf53eb6a6ce90bc85b35da7520127d1dadcf75fbb4e4970"
+    "e07615f5fd9339a9976b1806d8d23510d1305e2b55ad17d31fdad01688138e77"
 )
 
 
