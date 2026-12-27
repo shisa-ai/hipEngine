@@ -210,12 +210,7 @@ class Qwen4ExpGGUFTextGenerator:
                 f"1..{maximum} (the indexed batch decode kernels take at most "
                 f"{maximum} rows)"
             )
-        self._staging_capacity = min(
-            self._configured_resident_capacity, QWEN4_EXP_STAGING_RUNNERS,
-        )
-        # Publish the resolved capability on this instance only.
-        self.server_plain_ar_max_active_requests = self._configured_resident_capacity
-        self.server_plain_ar_max_active_requests_by_max_sequence_length = {1024:self._configured_resident_capacity}
+        self._set_resident_capacity(self._configured_resident_capacity)
         self.context_admission = None
         self.kv_storage = "bf16" if kv_storage in (None, "auto") else str(kv_storage)
         # Why this load has no room for a drafter that nobody asked for.
@@ -418,25 +413,32 @@ class Qwen4ExpGGUFTextGenerator:
                 ladder, plan_fn = _AUTO_PREFILL_CHUNK_LADDER, plan_qwen4_exp_residency
             else:
                 ladder, plan_fn = (prefill_chunk_size,), lambda *_args, **_kwargs: plan
+            slots = (self._configured_resident_capacity,)
+            if resident_capacity is None and max_sequence_length is not None:
+                # The caller named the context and not the slots, so the slots give way.
+                slots += (1,)
             fits, (prefill_chunk_size, plan, admission) = _select_fit(
-                _fit_candidates(kv_storage, draft_model, draft_required, backend=self.backend),
+                _fit_candidates(kv_storage, draft_model, draft_required, slots=slots,
+                                backend=self.backend),
                 lambda fit: _select_prefill_chunk(
                     model_map,
                     ladder=ladder,
                     available_device_bytes=free_bytes-vision_reserve,
                     requested_context=max_sequence_length,
                     native_context_length=native_context,
-                    resident_capacity=self._staging_capacity,
+                    resident_capacity=min(fit.slots, QWEN4_EXP_STAGING_RUNNERS),
                     plan_fn=plan_fn,
                     admit_fn=partial(
                         resolve_qwen4_exp_context, kv_storage=fit.kv_storage,
                         extra_device_bytes=_serving_extra_bytes(
-                            model_map.config, slots=self._configured_resident_capacity,
-                            owners=self._staging_capacity, draft_model=fit.draft_model))),
+                            model_map.config, slots=fit.slots,
+                            owners=min(fit.slots, QWEN4_EXP_STAGING_RUNNERS),
+                            draft_model=fit.draft_model))),
                 wanted=(min(native_context, OPEN_CONTEXT_TOKENS) if max_sequence_length is None
                         else int(max_sequence_length)),
             )
             self.kv_storage = fits.kv_storage
+            self._set_resident_capacity(fits.slots)
             if draft_model is not None and fits.draft_model is None:
                 self._draft_decline_reason = (
                     "the drafter does not fit beside the model at "
@@ -448,6 +450,7 @@ class Qwen4ExpGGUFTextGenerator:
                 "vision_weight_reserve_bytes": vision_reserve,
                 "plan": asdict(admission),
                 "kv_storage": self.kv_storage,
+                "request_slots": fits.slots,
                 "draft_admitted": fits.draft_model is not None,
                 "scratch_policy": "runner scratch, repair queues and lazy prefill scratch per runner",
             }
@@ -469,6 +472,14 @@ class Qwen4ExpGGUFTextGenerator:
                 self._resident = None
                 raise
         self.runner = runner
+
+    def _set_resident_capacity(self, slots: int) -> None:
+        """Publish the request slots on this instance only."""
+
+        self._configured_resident_capacity = slots
+        self._staging_capacity = min(slots, QWEN4_EXP_STAGING_RUNNERS)
+        self.server_plain_ar_max_active_requests = slots
+        self.server_plain_ar_max_active_requests_by_max_sequence_length = {1024: slots}
 
     def _new_resident_runner(
         self,
@@ -2348,17 +2359,18 @@ LAST_RESORT_CHUNK = 512
 
 @dataclass(frozen=True)
 class _Fit:
-    """One way to load the model: its K/V storage and the drafter beside it."""
+    """One way to load the model."""
 
     kv_storage: str
     draft_model: str | Path | None
+    slots: int
 
 
-def _fit_candidates(kv_storage, draft_model, draft_required, *, backend) -> tuple[_Fit, ...]:
+def _fit_candidates(kv_storage, draft_model, draft_required, *, slots, backend) -> tuple[_Fit, ...]:
     """The loads to try, best first. What the caller asked for never changes.
 
     An open choice gives up a drafter that was only discovered before it gives
-    up BF16 K/V.
+    up BF16 K/V, and BF16 K/V before request slots.
     """
 
     from hipengine.kernels.backends import load_backend_kernel_package
@@ -2376,7 +2388,8 @@ def _fit_candidates(kv_storage, draft_model, draft_required, *, backend) -> tupl
         except NotImplementedError:
             pass
     drafts = (draft_model,) if draft_model is None or draft_required else (draft_model, None)
-    return tuple(_Fit(storage, draft) for storage in storages for draft in drafts)
+    return tuple(_Fit(storage, draft, count)
+                 for count in slots for storage in storages for draft in drafts)
 
 
 def _select_fit(candidates, admit, *, wanted: int):

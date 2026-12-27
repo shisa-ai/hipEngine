@@ -13,7 +13,7 @@ INT8 = "int8_per_token_head"
 
 def order(*args, backend="hip_gfx1100"):
     return [(fit.kv_storage, fit.draft_model)
-            for fit in generation._fit_candidates(*args, backend=backend)]
+            for fit in generation._fit_candidates(*args, slots=(8,), backend=backend)]
 
 
 def test_a_discovered_drafter_is_given_up_before_bf16() -> None:
@@ -25,6 +25,12 @@ def test_what_the_caller_named_never_changes() -> None:
     assert order(INT8, "head", True) == [(INT8, "head")]
     assert order("bf16", "head", True) == [("bf16", "head")]
     assert order("auto", "head", True) == [("bf16", "head"), (INT8, "head")]
+
+
+def test_request_slots_are_given_up_last() -> None:
+    fits = generation._fit_candidates(None, "head", True, slots=(8, 1), backend="hip_gfx1100")
+    assert [(fit.slots, fit.kv_storage) for fit in fits] == [
+        (8, "bf16"), (8, INT8), (1, "bf16"), (1, INT8)]
 
 
 def test_a_backend_without_int8_kernels_refuses_it_by_name(monkeypatch) -> None:
