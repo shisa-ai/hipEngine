@@ -126,10 +126,10 @@ def test_register_resident_score_matches_cpu_reference():
     np.testing.assert_allclose(reg, expected, rtol=2e-5, atol=2e-5)
 
 
-def test_five_to_fifteen_queries_still_match_parent():
+def test_five_to_fifteen_queries_match_parent():
     rng = np.random.default_rng(9)
-    for query_count in (5, 8, 15):
-        queries, keys = _operands(rng, query_count, 50)
+    for query_count, blocks in ((5, 1), (5, 50), (5, 1024), (7, 33), (8, 50), (9, 31), (13, 4100), (15, 50)):
+        queries, keys = _operands(rng, query_count, blocks)
         np.testing.assert_array_equal(
             _scores(queries, keys, mode="dispatch").view(np.uint32),
             _scores(queries, keys, mode="parent").view(np.uint32),

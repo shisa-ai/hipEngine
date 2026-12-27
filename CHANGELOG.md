@@ -13,6 +13,21 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   both could stop for minutes or for good. This affects 0.10.0 to 0.12.1. Decoding without
   drafts is 1 to 4 % slower on `gfx1151`. With drafts, the server's default, the speed is
   the same.
+- **Qwen 4 drafts faster on Radeon 8060S.** The server's default drafts are checked
+  with less work on the CPU. Answers of 256 tokens came out 9 to 22 % faster on
+  Qwen4-35B-A3B, with prompts of about 440 and 2,700 tokens. How much depends on the power
+  the machine allows. Past about 2,000 tokens of context, a text can differ from before.
+- **Long answers stay fast.** For each new token, a stream decoded the whole answer again
+  for its text. On a Radeon Pro W7900, streams of 3,000 tokens now take 13 % less time per
+  token on Qwen 4, or 6 % with drafts. NemoChonk's of 6,000 tokens take 5 % less with
+  drafts. The text is the same.
+- **NemoChonk Nano on `gfx1100`.** It now also runs on a Radeon Pro W7900. Experts that do
+  not fit on the card stay in system memory, and the ones in use are kept on the card.
+- **Qwen GGUF servers on 24 GB cards.** The memory plan now counts what drafts need, so a
+  server on an RX 7900 XTX has room for its requests again.
+- **Qwen3.8 27B drafts for several requests together.** With the Q4_K_M file on a default
+  server on `gfx1151`, two requests at once decode 1.35 times as fast, three 1.12 times and
+  four 1.18 times.
 - **Full model length.** Several models stopped far below the length they were published
   with: Hy4.1 Flash at 131,072 of 1,048,576 tokens, Laguna S 2.1 at 4,096 of 262,144,
   YuE2 at 16,000 of 24,576, and VibeVoice at 16,000 of 65,536 or 131,072. Gemma 4 with
