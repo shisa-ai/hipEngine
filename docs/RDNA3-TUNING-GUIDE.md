@@ -1480,6 +1480,18 @@ path shows a small fraction of peak bandwidth, the big-grid kernels are usually
 not the underutilized part. The token wall is, because of the dispatch intervals
 between kernels. Attribute the shortfall before designing around it.
 
+**A workgroup may not wait for one that has not started.** A grid barrier in an
+ordinary launch, made from an atomic counter and a loop, does that: it ends only
+when every workgroup of the launch is on the GPU at once, which HIP does not
+promise. Another queue or another process can hold the missing room for any time.
+Qwen 4's fused hyper-connection read asked for all 1,280 wave slots of gfx1151
+this way. One wave of another process stopped it, and it held the GPU for both
+([the hang](reference/DEBUG-GFX1151-SERVING-STALL.md#a-hang-that-a-remap-did-not-free-27-december-2026)).
+It is gone, and its three launches are back. Waiting for a workgroup with a lower
+index, or for an earlier launch on the same queue, is a weaker assumption: those
+start first. `tests/test_unit_kernel_waits.py` lists every kernel that waits, and
+why it may.
+
 One structural constraint bounds the design space: HIP does not support dynamic
 parallelism for this use, so a persistent kernel cannot device-launch existing
 `__global__` kernels. Every inner loop it needs must be extracted or rewritten
