@@ -28,10 +28,11 @@ After the 200K prompt, decode ran at 102 tok/s plain and 94 with DFlash2, and
 1.57 GiB and 0.55 GiB of the card stayed free. A server at this context answered
 three questions about a 227,704-token document correctly.
 
-Quality against the strict profile on the W7900, before the last speed changes:
-gold-text loss changed by −0.0001 (INT8 K/V) and +0.0002 (BF16), and all 16
-retrieval questions were right. On the final code only the drafted verify step was
-measured again: with INT8 K/V, checking 5 to 8 tokens at once adds 0.0045, close to
+Quality of `UD-IQ3_XXS` against the strict profile on the W7900
+(`scripts/quality_gate.py --candidate-kv-storage ... --repeats 2`): gold-text loss
+changes by −0.0001 (INT8 K/V) and +0.0002 (BF16), and all 16 retrieval questions
+are right. The gate decodes without drafts. Through the drafted verify step with
+INT8 K/V, checking 5 to 8 tokens at once adds 0.0045 against single steps, close to
 the limit of 0.005. BF16 changes by −0.0003.
 
 ## Compared with Caldera
