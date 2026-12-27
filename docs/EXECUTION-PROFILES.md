@@ -135,7 +135,7 @@ the same artifact, quant and KV policy.
 
 | Check | Binding requirement |
 | --- | --- |
-| Gold-text likelihood | Teacher-forced NLL over committed gold text (hand-written answers to the canonical category suite, `benchmarks/prompts/quality-gate-gold-v1.jsonl`, 14 more mixed Japanese and English texts in `quality-gate-mixed-extra-v1.jsonl`, plus the long retrieval suite `benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl` for long-context models). Mean ΔNLL (production − strict) `<= 0.005` nats/token overall (≈0.5% perplexity) and `<= 0.02` in every category. |
+| Gold-text likelihood | Teacher-forced NLL over committed gold text (hand-written answers to the canonical category suite, `benchmarks/prompts/quality-gate-gold-v1.jsonl`, 14 more mixed Japanese and English texts in `quality-gate-mixed-extra-v1.jsonl`, 12 more English and 12 more Japanese ones in `quality-gate-general-extra-v1.jsonl`, plus the long retrieval suite `benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl` for long-context models). Mean ΔNLL (production − strict) `<= 0.005` nats/token overall (≈0.5% perplexity) and `<= 0.02` in every category. |
 | Task battery | Every predeclared task check that applies to the model (long-context retrieval, code execution/tests, structured-output parsing, multilingual, tool schemas) passes at least as many items as `strict`, minus at most one item or 2%, whichever is larger. Retrieval must preserve or improve the number of correct gold answers versus `strict`. |
 | Determinism and finiteness | Three identical repeats under the same schedule; finite logits and state. |
 | Ownership | Every §3 surface exact under the applicable dynamic scenarios (ragged lengths, neighbor substitution, cancellation, width transitions). |
@@ -161,7 +161,8 @@ nothing, because their margin is 13 standard errors.
 
 Gold files after the first count fully for their category. In the overall mean,
 each category keeps the weight it has in the first file, so more texts in one
-category do not dilute a loss in another.
+category do not dilute a loss in another. The repeats for determinism run the
+first file and the retrieval suite only.
 
 A candidate that beats `strict` on NLL passes the likelihood check by
 definition. Report alongside, never as the decision: NLL of the same GGUF
@@ -171,8 +172,9 @@ against llama.cpp on the same GGUF triggers a bug hunt in both of our profiles.
 **Tooling.** [`scripts/quality_gate.py`](../scripts/quality_gate.py) is the
 clearing command for the likelihood, retrieval, determinism and finiteness
 checks. It teacher-forces both profiles through the gold answers in
-`benchmarks/prompts/quality-gate-gold-v1.jsonl` and
-`quality-gate-mixed-extra-v1.jsonl` (hand-written answers, so neither arm's own
+`benchmarks/prompts/quality-gate-gold-v1.jsonl`,
+`quality-gate-mixed-extra-v1.jsonl` and
+`quality-gate-general-extra-v1.jsonl` (hand-written answers, so neither arm's own
 output defines the gold) and the long retrieval suite, then applies the limits above. Exit status 0 is a
 pass. A `--limit` run is a harness smoke test, not a gate result. Ownership and
 the rest of the task battery are not covered by the tool; the report lists them

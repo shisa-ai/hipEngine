@@ -36,6 +36,7 @@ from scripts.quality_gate import (  # noqa: E402
     evaluate,
     load_gold,
     load_retrieval,
+    repeated_items,
     run_arm,
 )
 
@@ -162,7 +163,7 @@ def _run_quality_arm(
     for repeat in range(repeats):
         arm_label = label if repeats == 1 else f"{label} #{repeat + 1}"
         out = {}
-        for item in items:
+        for item in repeated_items(items) if repeat else items:
             started = time.perf_counter()
             prompt, gold = item["prompt_ids"], item["gold_ids"]
             out[item["id"]] = teacher_force(runner, prompt, gold)

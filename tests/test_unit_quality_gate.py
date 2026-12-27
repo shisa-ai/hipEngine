@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -181,6 +182,17 @@ def test_repeats_must_be_bit_identical() -> None:
     assert verdict["determinism"]["mismatches"] == [{"repeat": 2, "id": "a"}]
 
 
+def test_repeats_leave_out_the_extra_texts() -> None:
+    items = [{"id": "a", "category": "c", "gold_ids": [0], "extra": False},
+             {"id": "b", "category": "c", "gold_ids": [0], "extra": True}]
+    assert [item["id"] for item in gate.repeated_items(items)] == ["a"]
+    whole = {"a": _trajectory([1.0]), "b": _trajectory([1.0])}
+    verdict = gate.evaluate(items, retrieval_spans={}, reference=whole, candidate_repeats=[whole, {"a": whole["a"]}])
+    assert verdict["checks"]["determinism"] is True
+    assert verdict["determinism"] == {"repeats": 2, "texts": 1, "mismatches": []}
+    assert verdict["categories"]["c"]["texts"] == 2
+
+
 def test_top1_agreement_is_reported_but_never_decides() -> None:
     verdict = _evaluate({"a": [0.0, 0.0]}, reference_argmax={"a": [1, 2]},
                         candidate_argmax={"a": [3, 4]})
@@ -195,7 +207,7 @@ def test_retrieval_gold_tokens_mark_each_answer_span() -> None:
 
 
 def test_committed_gold_corpus_covers_the_category_suite() -> None:
-    base, mixed = gate.DEFAULT_GOLD
+    base = gate.DEFAULT_GOLD[0]
     items = gate.load_gold(base)
     suite = [json.loads(line) for line in
              (ROOT / "benchmarks/prompts/mtpbench-code-general-ja.jsonl").read_text().splitlines()]
@@ -203,8 +215,8 @@ def test_committed_gold_corpus_covers_the_category_suite() -> None:
     assert all(len(i.gold_text) > 200 for i in items)
     assert not any(i.extra for i in items)
     both = gate.load_gold(*gate.DEFAULT_GOLD)
-    assert both[:len(items)] == items and all(i.extra and len(i.gold_text) > 200 for i in both[len(items):])
-    assert [i.category for i in both[len(items):]] == ["mixed_ja_en"] * 14
+    assert both[:len(items)] == items and all(i.extra and len(i.gold_text) > 150 for i in both[len(items):])
+    assert Counter(i.category for i in both) == {"code": 4, "general_en": 14, "general_ja": 14, "mixed_ja_en": 16}
     retrieval = gate.load_retrieval(gate.DEFAULT_RETRIEVAL)
     assert retrieval and all(i.is_retrieval and i.category == gate.RETRIEVAL_CATEGORY
                              for i in retrieval)

@@ -13,7 +13,8 @@ committed gold text, and the gate compares the gold tokens' log-probabilities:
   arm's argmax reproduces every token of its number. The candidate must answer
   at least as many as the reference.
 * Determinism and finiteness: the candidate's repeats produce bit-identical
-  logits, and every logit row is finite.
+  logits, and every logit row is finite. Repeats run the first gold file and
+  the retrieval suite; further texts are scored once.
 
 Beside each mean stands a 95% margin from how much the texts of the category
 differ, and a reading of it. Rounding pushes the scores of different texts both
@@ -74,7 +75,7 @@ if str(ROOT) not in sys.path:
 KIND = "hipengine_model_quality_gate"
 SCHEMA_VERSION = 2
 DEFAULT_GOLD = tuple(ROOT / "benchmarks" / "prompts" / f"quality-gate-{name}.jsonl"
-                     for name in ("gold-v1", "mixed-extra-v1"))
+                     for name in ("gold-v1", "mixed-extra-v1", "general-extra-v1"))
 DEFAULT_RETRIEVAL = ROOT / "benchmarks" / "prompts" / "qwen4exp-long-retrieval-v1.jsonl"
 #: Binding limits from docs/EXECUTION-PROFILES.md section 4.2.
 MAX_MEAN_DELTA_NLL = 0.005
@@ -355,7 +356,7 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "categories": details,
         "failing_categories": failing_categories,
         "retrieval": retrieval,
-        "determinism": {"repeats": len(candidate_repeats), "mismatches": mismatched},
+        "determinism": {"repeats": len(candidate_repeats), "texts": len(candidate_repeats[-1]), "mismatches": mismatched},
         "gold_tokens": rows,
         "diagnostics": {"top1_agreement": agree / rows if rows else None},
         "position_buckets": position_summary["buckets"],
@@ -559,6 +560,12 @@ def run_arm(generator: Any, items: Sequence[Mapping[str, Any]], *, label: str
     return out
 
 
+def repeated_items(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """What a determinism repeat runs: the extra texts are there for the margins only."""
+
+    return [item for item in items if not item["extra"]]
+
+
 def _close(generator: Any) -> None:
     close = getattr(generator, "close", None)
     if callable(close):
@@ -602,7 +609,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         max_sequence_length=args.max_sequence_length)
     try:
         candidate_repeats = [
-            run_arm(generator, items, label=f"{args.candidate} #{index + 1}")
+            run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
             for index in range(args.repeats)
         ]
     finally:
