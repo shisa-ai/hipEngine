@@ -3032,6 +3032,17 @@ extern "C" int hipengine_qwen4_exp_qsa_score_f32(
         static_cast<float*>(scores), query_count, blocks);
     return static_cast<int>(hipGetLastError());
   }
+  if (heads == 4 && index_dim == 128) {
+    // 5 to 15 queries, such as a draft check: up to four at a time.
+    for (int64_t first = 0; first < query_count; first += 4) {
+      const int64_t rows = query_count - first < 4 ? query_count - first : 4;
+      const int status = hipengine_qwen4_exp_qsa_score_f32(
+          static_cast<const float*>(queries) + first * heads * index_dim, pooled_keys,
+          static_cast<float*>(scores) + first * blocks, rows, blocks, heads, index_dim, stream);
+      if (status != 0) return status;
+    }
+    return 0;
+  }
   constexpr int threads = 32;
   hipLaunchKernelGGL(
       qsa_score_f32_kernel,

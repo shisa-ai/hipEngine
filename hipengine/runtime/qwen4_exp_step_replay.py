@@ -5,6 +5,7 @@ kernels only reference runner-owned allocations, never a request's host data.
 """
 from __future__ import annotations
 
+from collections import Counter
 from contextvars import ContextVar
 
 from hipengine.core.pm4.transport import (
@@ -14,7 +15,10 @@ from hipengine.core.pm4.transport import (
 
 
 AR_CAPTURE = ContextVar('qwen4_ar_capture', default=False)
-VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=False)
+# How many blocks of the context a captured draft check scores. 0 outside a capture.
+VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=0)
+# Recording a check costs as much as 10 to 15 replays save. The rare widths, at the end of an answer, seldom get there.
+VERIFY_CAPTURE_CHECKS = 8
 _OVERLAPS = ContextVar('qwen4_replay_overlaps', default=None)
 
 
@@ -38,11 +42,14 @@ def recording_overlaps() -> bool:
 
 
 def verify_replay_plan(runner, start, rows):
-    """Require a fixed layer schedule, contiguous appends and no pooling backlog."""
+    """Require a fixed layer schedule, contiguous appends and no pooling backlog.
+
+    Returns whether attention is sparse, how many blocks to score, and the transport.
+    """
     policy = runner.qsa_flash_prefill_policy
     if runner.mixed_taps and not hasattr(runner.mixed_taps, 'replay_key'):
         return None
-    if (not 2 <= rows <= 8 or not runner.qsa_batched_selection
+    if (not runner.qsa_batched_selection
             or not getattr(policy, 'split_sparse', False) or not runner.index_states
             or runner.config.attention_head_count != 16):
         return None
@@ -61,7 +68,12 @@ def verify_replay_plan(runner, start, rows):
     if transport == 'hipgraph':
         return None
     resolve_submission_transport_factory(runner.backend, transport)
-    return sparse, transport
+    # A graph scores the same number of blocks each time. The whole capacity would be slow
+    # in a long context that is still nearly empty, so the number doubles as the context fills.
+    blocks = 1
+    while sparse and blocks < (start + rows) // runner.index_states[0].compression_ratio:
+        blocks *= 2
+    return sparse, min(blocks, runner.qsa_prefill_metadata.score_blocks), transport
 
 
 def create_step_replay(batch, *, min_capture_steps: int = 0):
@@ -116,6 +128,7 @@ class StepReplay:
         self.entries = {}
         self.outputs = {}
         self.captures = self.replays = 0
+        self.checks = Counter()
         self.tap_key = None
 
     def can_run(self, sparse, policy, remaining: int) -> bool:
@@ -168,12 +181,18 @@ class StepReplay:
         self.replays += 1
         return self.outputs[key]
 
-    def verify(self, runner, start, rows, sparse, policy, layers):
+    def pays(self, sparse, policy) -> bool:
+        """Whether this kind of draft check is there to replay, or comes often enough to record it."""
+        key = sparse, policy
+        self.checks[key] += 1
+        return key in self.entries or self.checks[key] >= VERIFY_CAPTURE_CHECKS
+
+    def verify(self, runner, start, rows, sparse, blocks, policy, layers):
         """Rebind the position planes; only capture traverses the Python layers."""
         runner.qsa_prefill_metadata.set_contiguous(start, rows)
 
         def execute(stream):
-            token = VERIFY_CAPTURE.set(True)
+            token = VERIFY_CAPTURE.set(blocks)
             try:
                 steps = layers(stream)
                 try:
@@ -194,7 +213,7 @@ class StepReplay:
         if taps and taps.captured:
             raise RuntimeError('uncommitted mixed taps before verification')
         before = self.replays
-        result = self.run((), start, sparse, (rows, policy), execute)
+        result = self.run((), start, sparse, policy, execute)
         if taps and self.replays != before:
             taps.publish_replay(rows)
         for ix in runner.index_states:

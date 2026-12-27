@@ -764,8 +764,9 @@ thread per (query, block) pair, for four index heads of 128 dimensions and
 at least 16 queries. For one to four queries,
 `qsa_score_h4_d128_reg_rows_f32_kernel<NQ>` gives each lane one (block, head)
 pair, eight blocks per warp, stages the query and key tiles once per CTA in
-padded LDS, and reduces the four ReLU terms with two shuffles. Other
-geometries and 5-15 queries keep `qsa_score_f32_kernel` (one 32-thread
+padded LDS, and reduces the four ReLU terms with two shuffles. 5 to 15
+queries, such as a draft check with four drafts, run it for up to four at a
+time. Other geometries keep `qsa_score_f32_kernel` (one 32-thread
 workgroup per pair, four threads doing work). Each head's dot product and the
 four-term ReLU sum keep the parent's order, so the scores are bit-identical;
 `parent=True` on the wrapper launches the parent on any geometry. Correctness

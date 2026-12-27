@@ -3792,11 +3792,13 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 rotary_dim=index_rotary_dim, theta=theta, eps=eps, stream=stream)
         mask_direct = False
         if batched_selection:
-            # Replay scores a fixed plane. Device positions bound each row's top-k.
-            score_blocks = metadata.score_blocks if moving else (start + count) // index_state.compression_ratio
+            # Replay scores a fixed number of blocks. Device positions bound each row's top-k.
+            score_blocks = moving or (start + count) // index_state.compression_ratio
             if score_blocks > metadata.score_blocks:
                 raise ValueError("QSA score width exceeds prefill metadata capacity")
-            direct_select = not moving and index_heads == 4 and index_dim == 128
+            # A draft check scores like the decode step it stands in for, replayed or not.
+            checks_drafts = _GDN_STATE_ROWS_CAPTURE.get() is not None
+            direct_select = not checks_drafts and index_heads == 4 and index_dim == 128
             sparse_query_ptr = (
                 scratch.index_query.ptr
                 + dense_rows * index_heads * index_dim * DType.FP32.itemsize
@@ -14225,30 +14227,30 @@ class Qwen4ExpGGUFResidentModelRunner:
 
         plan = None
         if (not yield_layers and defer_decode_position and rope_positions_ptr is None
-                and _GDN_STATE_ROWS_CAPTURE.get() is not None
-                and (_VERIFY_Q5K_GATE.get() or (self.verify_q5k_gate and self.mixed_taps))):
+                and _GDN_STATE_ROWS_CAPTURE.get() is not None and _VERIFY_GR_DECODE_ROWS.get()):
             plan = verify_replay_plan(self, start, count)
         try:
-            if plan is None:
-                residual_ptr = yield from layers(0)
-            else:
-                # Replay graphs skip the Python layer walk, so the captured
-                # device PLE buffer must be refreshed before verify() launches.
-                consume_ple_prefetch()
-                sparse, transport = plan
+            if plan is not None:
+                sparse, blocks, transport = plan
                 owner = self._verify_replay
                 if owner is None or owner.options['transport'] != transport:
                     if owner is not None:
                         owner.close()
                     owner = self._verify_replay = StepReplay(self.runtime, self.backend, transport)
-                policy = (self.prefill_residual.ptr, _VERIFY_GR_DECODE_ROWS.get(), q4_dp4a_decision,
+                policy = (count, blocks, self.prefill_residual.ptr, q4_dp4a_decision,
                           self.qsa_flash_prefill_policy)
                 if self.mixed_taps:
                     # Wider prefill can replace the exact-repair queues between
                     # requests. Never replay a graph that captured older storage.
                     policy += (self.gdn_prefill_scratch.moe.risk_generation,
                                self.qsa_prefill_scratch.moe.risk_generation)
-                residual_ptr = owner.verify(self, start, count, sparse, policy, layers)
+            if plan is None or not owner.pays(sparse, policy):
+                residual_ptr = yield from layers(0)
+            else:
+                # Replay graphs skip the Python layer walk, so the captured
+                # device PLE buffer must be refreshed before verify() launches.
+                consume_ple_prefetch()
+                residual_ptr = owner.verify(self, start, count, sparse, blocks, policy, layers)
         finally:
             prefetcher = ple_prefetch["prefetch"]
             if prefetcher is not None:
