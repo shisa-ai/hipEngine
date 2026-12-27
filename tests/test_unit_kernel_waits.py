@@ -9,7 +9,6 @@ import re
 KERNELS = Path(__file__).resolve().parents[1] / "hipengine/kernels"
 WAITS = {
     "hip_gfx1100/moe/router.hip": 1,  # For the launch before it on the same queue.
-    "hip_gfx1100/quant/paro_awq_gemv.hip": 3,  # For the first workgroups of the launch. Off by default.
 }
 
 

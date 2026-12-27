@@ -634,9 +634,7 @@ rounding boundaries are defined in the wrappers and execution profiles.
 | `head_rmsnorm+partial_rotary` | HIP PARO/GGUF/Laguna | head RMSNorm → partial rotary |
 | `head_rmsnorm+partial_rotary+kv_write` | HIP Laguna | head RMSNorm → partial rotary → KV write |
 | `attention_projection+head_rmsnorm+partial_rotary+kv_write` | HIP Laguna | projection (pair/triple/quad as applicable) → head RMSNorm → partial rotary → KV write |
-| `rotate+dual_pack8_gemv` | HIP PARO | rotate input(s) → two pack8 GEMVs |
 | `rotate+selected_dual_pack8_gemv` | HIP PARO | selected dual pack8 GEMV → output rotate, or explicit rotate and projection primitives matching the variant |
-| `silu_rotate+selected_pack8_gemv` | HIP PARO | SiLU/product → rotate → selected down pack8 GEMV |
 | `split_qgate+key_cast` | HIP PARO | split query/gate → key cast |
 | `weighted_lanes_sum+shared_add` | HIP PARO | weighted lane reduction → shared add |
 | `shared_gate_combine+residual` | HIP PARO/GGUF | shared-gate combine → residual add |
@@ -2059,9 +2057,7 @@ A new or ported kernel lands only when all applicable checks pass:
 | `head_rmsnorm+partial_rotary` | PARO/GGUF/Laguna | Head RMSNorm → rotary |
 | `head_rmsnorm+partial_rotary+kv_write` | Laguna | Head RMSNorm → rotary → cache write |
 | Projection + head norm + rotary + cache write | Laguna | Projection → head RMSNorm → rotary → cache write |
-| `rotate+dual_pack8_gemv` | PARO | Input rotation → two projections |
 | `rotate+selected_dual_pack8_gemv` | PARO | Selected projections and rotation in variant order |
-| `silu_rotate+selected_pack8_gemv` | PARO | SiLU/product → rotation → down projection |
 | `split_qgate+key_cast` | PARO | Query/gate split → key cast |
 | `weighted_lanes_sum+shared_add` | PARO | Weighted reduction → shared add |
 | `shared_gate_combine+residual` | PARO/GGUF | Shared-gate combine → residual add |

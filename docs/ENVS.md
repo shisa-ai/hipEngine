@@ -619,7 +619,6 @@ an env variable.
 | `HIPENGINE_SHARED_GATE_UP_PREFILL_MIN_TOKENS` | `1024` | Retained prefill tiling | Minimum tokens for shared gate/up token tiling. |
 | `HIPENGINE_SHARED_DOWN_COMBINE_PREFILL_TOKEN_TILE` | `2` | Retained prefill tiling | Valid values: `0`, `2`, `4`; `0` disables. |
 | `HIPENGINE_SHARED_DOWN_COMBINE_PREFILL_MIN_TOKENS` | `2` | Retained prefill tiling | Minimum tokens for shared down/combine token tiling. |
-| `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED` | false | Rejected/diagnostic | Leave unset unless reproducing fusion probes. |
 | `HIPENGINE_PARO_FULL_ATTN_KV_PACK8_FUSED` | false | Rejected/diagnostic | Leave unset unless reproducing fusion probes. |
 | `HIPENGINE_QWEN35_INT8_PREFILL_ATTENTION` | `auto` (unset) | Capacity/perf policy | `streaming` reads retained INT8 directly; `oracle` uses a temporary BF16 pair. Uniform `auto` requires the minimum prompt length and either total memory at/below the configured limit or free memory at/below oracle bytes plus reserve. Tail-four `auto` keeps the mixed BF16-oracle bridge. |
 | `HIPENGINE_QWEN35_INT8_PREFILL_STREAMING_MIN_TOKENS` | `229376` (224K) | Capacity policy | Minimum prompt tokens before `auto` selects the streaming direct INT8 prefill. |
@@ -1392,8 +1391,11 @@ These names appear in the tree but must not be confused with env knobs:
   fused RMSNorm/rotate primitive remains registered for direct comparisons.
 - `HIPENGINE_SHARED_EXPERT_FUSED_ROTATE` is retired and ignored.
   Shared experts use separate input rotation and projection. The unused keyed
-  barrier scratch, host counters and graph-capture toggle are removed; direct
-  staged primitive APIs and independent attention fusion remain available.
+  barrier scratch, host counters and graph-capture toggle are removed.
+- `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED` is retired and ignored. Its kernels did
+  the input rotation in the projection's launch: the projection waited in a loop
+  for the rotation groups and kept its place on the GPU. Beside another program
+  both could stop. Attention inputs are rotated in a launch of their own.
 - `HIPENGINE_SELECTED_MOE_STAGED_ROTATE` is retired and ignored.
   Selected gate/up execution uses separate rotation and projection in Python
   and native C dispatch. Selected-only barrier fields are removed; staged
@@ -1470,7 +1472,7 @@ These names appear in the tree but must not be confused with env knobs:
   rollback-prefix snapshots remain.
 - `HIPENGINE_SELECTED_MOE_DOWN_STAGED` is retired and ignored. Python and
   C-dispatched selected-MoE down execution use the SiLU/rotate then projection
-  chain. The staged primitive remains independently registered for diagnostics.
+  chain.
 - `HIPENGINE_LINEAR_OUT_CAST_ROTATE_FUSED` is retired and ignored.
   Multi-row linear-attention output projection fuses the FP32-to-FP16 cast
   with rotation; single-row and explicit exact-row paths keep their

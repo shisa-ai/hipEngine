@@ -264,8 +264,6 @@ def test_qwen35_decode_state_reserves_full_attention_split_k_scratch() -> None:
 
     assert scratch.attn_input.shape == (1, 4096)
     assert scratch.q_rot.shape == (1, 4096)
-    assert scratch.rotate_fuse_barrier.shape == (2,)
-    assert scratch.rotate_fuse_barrier.dtype is DType.INT32
     assert scratch.q_proj_key.shape == (1, 8704)
     assert scratch.q_proj.shape == (1, 8192)
     assert scratch.key_bf16.shape == (1, 512)
@@ -375,11 +373,6 @@ def test_qwen35_decode_state_projects_full_attention_qkv_fp16_with_kv_fusion(mon
         "gemv_awq_dual_pack8_transposed_fp16",
         lambda *args, **kwargs: calls.append(("dual_kv", args, kwargs)),
     )
-    monkeypatch.setattr(
-        qwen_runtime,
-        "gemv_awq_dual_pack8_transposed_rotate_staged_fp16",
-        lambda *args, **kwargs: calls.append(("unexpected_rotate_fused", args, kwargs)),
-    )
 
     q_proj, key, value = state.project_full_attention_qkv_fp16(scratch, tokens=1)
 
@@ -400,39 +393,6 @@ def test_qwen35_decode_state_projects_full_attention_qkv_fp16_with_kv_fusion(mon
         scratch.key_bf16.ptr,
     )
     assert calls[1][1][9:14] == (1, 4096, 64, 64, 128)
-
-
-def test_qwen35_decode_state_projects_linear_qkv_z_fp16_with_fused_rotation_when_deferred(monkeypatch) -> None:
-    monkeypatch.setenv("HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED", "1")
-    runtime = FakeRuntime()
-    state = _state(runtime, _linear_weights())
-    scratch = state.reserve_linear_attention_scratch(tokens=1, activation_dtype="fp16")
-    calls = []
-
-    monkeypatch.setattr(qwen_runtime, "paro_rotate2_fp16", lambda *args, **kwargs: calls.append(("unexpected_rotate2", args, kwargs)))
-    monkeypatch.setattr(
-        qwen_runtime,
-        "gemv_awq_dual_pack8_transposed_rotate_staged_fp16",
-        lambda *args, **kwargs: calls.append(("fused", args, kwargs)),
-    )
-    monkeypatch.setattr(
-        qwen_runtime,
-        "gemv_awq_dual_pack8_transposed_fp16",
-        lambda *args, **kwargs: calls.append(("unexpected_dual", args, kwargs)),
-    )
-
-    state.rotate_linear_attention_inputs_fp16(scratch.attn_input, scratch, tokens=1)
-    qkv, z = state.project_linear_attention_qkv_z_fp16(scratch, tokens=1)
-
-    assert qkv is scratch.qkv
-    assert z is scratch.z
-    assert [kind for kind, _args, _kwargs in calls] == ["fused"]
-    args = calls[0][1]
-    assert args[0] == scratch.attn_input.ptr
-    assert args[1] == scratch.qkv_rot.ptr
-    assert args[2] == scratch.z_rot.ptr
-    assert args[15] == scratch.qkv_z.ptr
-    assert args[16] == scratch.rotate_fuse_barrier.ptr
 
 
 def test_qwen35_decode_state_projects_linear_qkv_z_fp16_batch_gemv(monkeypatch) -> None:
@@ -1566,8 +1526,6 @@ def test_qwen35_decode_state_reserves_linear_attention_scratch() -> None:
 
     assert scratch.attn_input.shape == (1, 4096)
     assert scratch.qkv_z.shape == (1, 12288)
-    assert scratch.rotate_fuse_barrier.shape == (2,)
-    assert scratch.rotate_fuse_barrier.dtype is DType.INT32
     assert scratch.qkv.shape == (1, 8192)
     assert scratch.z.shape == (1, 4096)
     assert scratch.qkv_f32.shape == (1, 8192)
@@ -1962,7 +1920,6 @@ def test_qwen35_decode_state_runs_linear_attention_moe_layer_chain(monkeypatch) 
     monkeypatch.setattr(qwen_runtime, "paro_rotate2_bf16", record("rotate2"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_pack8_strided_bf16", record("pack8"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_dual_pack8_transposed_bf16", record("dual_pack8"))
-    monkeypatch.setattr(qwen_runtime, "gemv_awq_dual_pack8_transposed_rotate_staged_bf16", record("fused_dual_pack8"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_pack8_transposed_bf16", record("single_pack8"))
     monkeypatch.setattr(qwen_runtime, "dense_gemv_out_bf16", record("dense"))
     monkeypatch.setattr(qwen_runtime, "dense_dual_gemv_out_bf16", record("dense_dual"))
@@ -2109,7 +2066,6 @@ def test_qwen35_decode_state_runs_full_attention_moe_layer_chain(monkeypatch) ->
     monkeypatch.setattr(qwen_runtime, "paro_rotate2_bf16", record("rotate2"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_pack8_strided_bf16", record("pack8"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_dual_pack8_transposed_bf16", record("dual_pack8"))
-    monkeypatch.setattr(qwen_runtime, "gemv_awq_dual_pack8_transposed_rotate_staged_bf16", record("fused_dual_pack8"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_pack8_transposed_bf16", record("single_pack8"))
     monkeypatch.setattr(qwen_runtime, "qwen35_split_qgate_bf16", record("split_qgate"))
     monkeypatch.setattr(qwen_runtime, "bf16_to_f32", record("bf16_to_f32"))
@@ -2736,10 +2692,6 @@ def test_qwen35_decode_state_selected_moe_fp16_ignores_retired_staged_rotate(mon
 
     monkeypatch.setattr(qwen_runtime, "paro_rotate1_fp16", record("rotate1"))
     monkeypatch.setattr(qwen_runtime, "gemv_awq_selected_dual_pack8_transposed_fp16", record("selected_dual"))
-    monkeypatch.setattr(
-        qwen_runtime, "gemv_awq_selected_dual_pack8_transposed_rotate_staged_keyed_fp16",
-        record("rejected_staged"), raising=False,
-    )
     out1 = state.selected_moe_gate_up_pack8_fp16(hidden, scratch, tokens=3, stream=0x77)
     out2 = state.selected_moe_gate_up_pack8_fp16(hidden, scratch, tokens=3, stream=0x77)
     assert out1 is out2 is scratch.gate_up
@@ -2750,28 +2702,6 @@ def test_qwen35_decode_state_selected_moe_fp16_ignores_retired_staged_rotate(mon
     assert not hasattr(scratch, "shared_rotate_fuse_barrier")
     assert not hasattr(state, "_shared_rotate_fuse_barrier_state")
     assert not any("shared_rotate_fuse_barrier" in name for name in state.workspace.names)
-
-
-def test_selected_moe_staged_gate_up_remains_a_registered_primitive() -> None:
-    from hipengine.kernels.registry import resolve
-    from hipengine.kernels.hip_gfx1100.quant.paro_awq_gemv import (
-        gemv_awq_selected_dual_pack8_transposed_rotate_staged_keyed_fp16,
-    )
-    assert resolve(
-        backend="hip_gfx1100", layer="rotate+selected_dual_pack8_gemv",
-        quant="w4_paro", variant="transposed_staged_keyed_fp16",
-    ) is gemv_awq_selected_dual_pack8_transposed_rotate_staged_keyed_fp16
-
-
-def test_selected_moe_staged_down_remains_a_registered_primitive() -> None:
-    from hipengine.kernels.registry import resolve
-    from hipengine.kernels.hip_gfx1100.quant.paro_awq_gemv import (
-        gemv_awq_selected_pack8_transposed_silu_rotate_staged_keyed_fp16,
-    )
-    assert resolve(
-        backend="hip_gfx1100", layer="silu_rotate+selected_pack8_gemv",
-        quant="w4_paro", variant="transposed_staged_keyed_fp16",
-    ) is gemv_awq_selected_pack8_transposed_silu_rotate_staged_keyed_fp16
 
 
 def test_qwen35_decode_state_runs_shared_expert_paro_w4_bf16(monkeypatch) -> None:
@@ -2904,7 +2834,6 @@ def test_shared_expert_fp16_ignores_retired_fused_rotate(monkeypatch, retired, t
     for name, label in (
         ("paro_rotate1_fp16", "rotate1"), ("paro_rotate2_fp16", "rotate2"),
         ("gemv_awq_dual_pack8_transposed_fp16", "dual_gemv"),
-        ("gemv_awq_dual_pack8_transposed_rotate_staged_keyed_fp16", "rejected_keyed"),
         ("silu_mul_dual_rotate_out_fp16", "silu_rotate"),
         ("gemv_awq_pack8_transposed_fp16", "single_pack8"),
     ):
@@ -2921,17 +2850,6 @@ def test_shared_expert_fp16_ignores_retired_fused_rotate(monkeypatch, retired, t
     assert not hasattr(scratch, "shared_rotate_fuse_barrier")
     assert not hasattr(state, "_shared_rotate_fuse_barrier_state")
     assert not any("shared_rotate_fuse_barrier" in name for name in state.workspace.names)
-
-
-def test_shared_expert_keyed_rotation_remains_a_registered_primitive() -> None:
-    from hipengine.kernels.registry import resolve
-    from hipengine.kernels.hip_gfx1100.quant.paro_awq_gemv import (
-        gemv_awq_dual_pack8_transposed_rotate_staged_keyed_fp16,
-    )
-    assert resolve(
-        backend="hip_gfx1100", layer="rotate+dual_pack8_gemv",
-        quant="w4_paro", variant="transposed_keyed_fp16",
-    ) is gemv_awq_dual_pack8_transposed_rotate_staged_keyed_fp16
 
 
 def test_qwen35_decode_state_dispatches_legacy_shared_expert_w8a16_bf16(monkeypatch) -> None:
@@ -3362,9 +3280,8 @@ def test_qwen35_decode_state_free_releases_workspace() -> None:
     state.free()
 
     assert runtime.allocations == {}
-    # Attention/MoE scratch plus shared-expert buffers; the retired shared
-    # rotation route no longer reserves its barrier tensor.
-    assert len(runtime.freed) == 37
+    # Attention/MoE scratch plus shared-expert buffers.
+    assert len(runtime.freed) == 36
 
 
 def test_qwen35_decode_state_reserves_parent_mixed_fp16_scratch() -> None:
@@ -3905,7 +3822,6 @@ def test_qwen35_decode_state_runs_full_attention_fp16_pre_moe_chain(monkeypatch)
         ("paro_rmsnorm_out_fp16", "input_norm"),
         ("paro_rotate3_fp16", "rotate3"),
         ("gemv_awq_dual_pack8_transposed_fp16", "dual_pack8"),
-        ("gemv_awq_dual_pack8_transposed_rotate_staged_fp16", "fused_dual_pack8"),
         ("gemv_awq_pack8_strided_fp16", "pack8"),
         ("qwen35_split_qgate_fp16", "split_qgate"),
         ("fp16_to_f32", "fp16_to_f32"),

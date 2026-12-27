@@ -138,8 +138,6 @@ from hipengine.kernels.hip_gfx1100.quant.paro_awq_gemv import (
     gemv_awq_pack8_multi_row_transposed_fp16,
     gemv_awq_dual_pack8_transposed_bf16,
     gemv_awq_dual_pack8_transposed_fp16,
-    gemv_awq_dual_pack8_transposed_rotate_staged_bf16,
-    gemv_awq_dual_pack8_transposed_rotate_staged_fp16,
     gemv_awq_pack8_output_tiled_bf16,
     gemv_awq_pack8_output_tiled_fp16,
     gemv_awq_dual_pack8_output_tiled_split_transposed_fp16,
@@ -412,7 +410,6 @@ class Qwen35ParoAttentionScratch:
     q_rot: Tensor
     k_rot: Tensor
     v_rot: Tensor
-    rotate_fuse_barrier: Tensor
     q_proj_key: Tensor
     q_proj: Tensor
     key_bf16: Tensor
@@ -437,7 +434,6 @@ class Qwen35ParoLinearAttentionScratch:
     attn_input: Tensor
     qkv_rot: Tensor
     z_rot: Tensor
-    rotate_fuse_barrier: Tensor
     qkv_z: Tensor
     qkv: Tensor
     z: Tensor
@@ -561,7 +557,6 @@ class Qwen35ParoDecodeState:
         # direct callers may leave "auto", which is resolved once per state.
         self._paged_backend_requested = backend
         self._paged_backend_resolved: str | None = None
-        self._rotate_fuse_ready: set[int] = set()
         # M14.dispatch.1-beta: lazy per-layer cache for the C-side MoE C1
         # dispatcher.  Key: layer_kind ('linear_attention' | 'full_attention').
         # Populated on first matching call from run_moe_c1_fp16.
@@ -667,7 +662,6 @@ class Qwen35ParoDecodeState:
             q_rot=self.workspace.reserve_tensor("attn.q_rot", (tokens, cfg.hidden_size), lowp),
             k_rot=self.workspace.reserve_tensor("attn.k_rot", (tokens, cfg.hidden_size), lowp),
             v_rot=self.workspace.reserve_tensor("attn.v_rot", (tokens, cfg.hidden_size), lowp),
-            rotate_fuse_barrier=self.workspace.reserve_tensor("attn.rotate_fuse_barrier", (2,), DType.INT32),
             q_proj_key=q_proj_key,
             q_proj=q_proj,
             key_bf16=key_bf16,
@@ -990,29 +984,6 @@ class Qwen35ParoDecodeState:
         q_pairs = self.tensor(f"{q}.pairs")
         k_pairs = self.tensor(f"{k}.pairs")
         v_pairs = self.tensor(f"{v}.pairs")
-        if (
-            tokens == 1
-            and hidden.ptr == scratch.attn_input.ptr
-            and _rotate_dual_pack8_fused_enabled()
-            and not _full_attn_kv_pack8_fused_enabled()
-        ):
-            self._rotate_fuse_ready.add(scratch.rotate_fuse_barrier.ptr)
-            paro_rotate1_bf16(
-                hidden.ptr,
-                scratch.v_rot.ptr,
-                v_pairs.ptr,
-                self.tensor(f"{v}.theta").ptr,
-                self.tensor(f"{v}.channel_scales").ptr,
-                tokens,
-                self.config.hidden_size,
-                group_size,
-                _rotation_krot(v_pairs),
-                stream=stream,
-                library=_library_for(library, "rotate"),
-                runtime=self.runtime,
-            )
-            return scratch.q_rot, scratch.k_rot, scratch.v_rot
-        self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
         paro_rotate3_bf16(
             hidden.ptr,
             scratch.q_rot.ptr,
@@ -1057,8 +1028,7 @@ class Qwen35ParoDecodeState:
         awq_library = _library_for(library, "awq")
         kv_fused = False
         if tokens == 1:
-            use_rotate_fused = scratch.rotate_fuse_barrier.ptr in self._rotate_fuse_ready
-            if scratch.kv_proj is not None and not use_rotate_fused:
+            if scratch.kv_proj is not None:
                 v_qweight = self.tensor(f"{v}.qweight_pack8_decode")
                 v_out_packed = _out_packed_from_generic_transposed_qweight(v_qweight)
                 self.project_pack8_bf16(
@@ -1090,36 +1060,6 @@ class Qwen35ParoDecodeState:
                     runtime=self.runtime,
                 )
                 kv_fused = True
-            elif use_rotate_fused:
-                gemv_awq_dual_pack8_transposed_rotate_staged_bf16(
-                    scratch.attn_input.ptr,
-                    scratch.q_rot.ptr,
-                    scratch.k_rot.ptr,
-                    self.tensor(f"{q}.pairs").ptr,
-                    self.tensor(f"{k}.pairs").ptr,
-                    self.tensor(f"{q}.theta").ptr,
-                    self.tensor(f"{k}.theta").ptr,
-                    self.tensor(f"{q}.channel_scales").ptr,
-                    self.tensor(f"{k}.channel_scales").ptr,
-                    q_qweight.ptr,
-                    self.tensor(f"{q}.qzeros").ptr,
-                    self.tensor(f"{q}.scales").ptr,
-                    k_qweight.ptr,
-                    self.tensor(f"{k}.qzeros").ptr,
-                    self.tensor(f"{k}.scales").ptr,
-                    scratch.q_proj_key.ptr,
-                    scratch.rotate_fuse_barrier.ptr,
-                    tokens,
-                    scratch.q_rot.shape[-1],
-                    q_out_packed,
-                    k_out_packed,
-                    group_size,
-                    _rotation_krot(self.tensor(f"{q}.pairs")),
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
-                self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
             else:
                 gemv_awq_dual_pack8_transposed_bf16(
                     scratch.q_rot.ptr,
@@ -1331,7 +1271,6 @@ class Qwen35ParoDecodeState:
             attn_input=self.workspace.reserve_tensor("linear_attn.attn_input", (tokens, cfg.hidden_size), lowp),
             qkv_rot=self.workspace.reserve_tensor("linear_attn.qkv_rot", (tokens, cfg.hidden_size), lowp),
             z_rot=self.workspace.reserve_tensor("linear_attn.z_rot", (tokens, cfg.hidden_size), lowp),
-            rotate_fuse_barrier=self.workspace.reserve_tensor("linear_attn.rotate_fuse_barrier", (2,), DType.INT32),
             qkv_z=qkv_z,
             qkv=qkv,
             z=z,
@@ -1393,10 +1332,6 @@ class Qwen35ParoDecodeState:
         theta_z = self.tensor(f"{z}.theta")
         scales_qkv = self.tensor(f"{qkv}.channel_scales")
         scales_z = self.tensor(f"{z}.channel_scales")
-        if tokens == 1 and hidden.ptr == scratch.attn_input.ptr and _rotate_dual_pack8_fused_enabled():
-            self._rotate_fuse_ready.add(scratch.rotate_fuse_barrier.ptr)
-            return scratch.qkv_rot, scratch.z_rot
-        self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
         paro_rotate2_bf16(
             hidden.ptr,
             scratch.qkv_rot.ptr,
@@ -1435,57 +1370,25 @@ class Qwen35ParoDecodeState:
         z_out_packed = _out_packed_from_generic_transposed_qweight(z_qweight)
         if tokens == 1:
             awq_library = _library_for(library, "awq")
-            use_rotate_fused = scratch.rotate_fuse_barrier.ptr in self._rotate_fuse_ready
-            if use_rotate_fused:
-                gemv_awq_dual_pack8_transposed_rotate_staged_bf16(
-                    scratch.attn_input.ptr,
-                    scratch.qkv_rot.ptr,
-                    scratch.z_rot.ptr,
-                    self.tensor(f"{qkv}.pairs").ptr,
-                    self.tensor(f"{z}.pairs").ptr,
-                    self.tensor(f"{qkv}.theta").ptr,
-                    self.tensor(f"{z}.theta").ptr,
-                    self.tensor(f"{qkv}.channel_scales").ptr,
-                    self.tensor(f"{z}.channel_scales").ptr,
-                    qkv_qweight.ptr,
-                    self.tensor(f"{qkv}.qzeros").ptr,
-                    self.tensor(f"{qkv}.scales").ptr,
-                    z_qweight.ptr,
-                    self.tensor(f"{z}.qzeros").ptr,
-                    self.tensor(f"{z}.scales").ptr,
-                    scratch.qkv_z.ptr,
-                    scratch.rotate_fuse_barrier.ptr,
-                    tokens,
-                    scratch.qkv_rot.shape[-1],
-                    qkv_out_packed,
-                    z_out_packed,
-                    group_size,
-                    _rotation_krot(self.tensor(f"{qkv}.pairs")),
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
-                self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
-            else:
-                gemv_awq_dual_pack8_transposed_bf16(
-                    scratch.qkv_rot.ptr,
-                    scratch.z_rot.ptr,
-                    qkv_qweight.ptr,
-                    self.tensor(f"{qkv}.qzeros").ptr,
-                    self.tensor(f"{qkv}.scales").ptr,
-                    z_qweight.ptr,
-                    self.tensor(f"{z}.qzeros").ptr,
-                    self.tensor(f"{z}.scales").ptr,
-                    scratch.qkv_z.ptr,
-                    tokens,
-                    scratch.qkv_rot.shape[-1],
-                    qkv_out_packed,
-                    z_out_packed,
-                    group_size,
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
+            gemv_awq_dual_pack8_transposed_bf16(
+                scratch.qkv_rot.ptr,
+                scratch.z_rot.ptr,
+                qkv_qweight.ptr,
+                self.tensor(f"{qkv}.qzeros").ptr,
+                self.tensor(f"{qkv}.scales").ptr,
+                z_qweight.ptr,
+                self.tensor(f"{z}.qzeros").ptr,
+                self.tensor(f"{z}.scales").ptr,
+                scratch.qkv_z.ptr,
+                tokens,
+                scratch.qkv_rot.shape[-1],
+                qkv_out_packed,
+                z_out_packed,
+                group_size,
+                stream=stream,
+                library=awq_library,
+                runtime=self.runtime,
+            )
         else:
             # The dual GEMV writes row-major [qkv,z] per token.  Native
             # prefill conv/GDN consumes contiguous [tokens,qkv] and [tokens,z]
@@ -2528,29 +2431,6 @@ class Qwen35ParoDecodeState:
         q_pairs = self.tensor(f"{q}.pairs")
         k_pairs = self.tensor(f"{k}.pairs")
         v_pairs = self.tensor(f"{v}.pairs")
-        if (
-            tokens == 1
-            and hidden.ptr == scratch.attn_input.ptr
-            and _rotate_dual_pack8_fused_enabled()
-            and not _full_attn_kv_pack8_fused_enabled()
-        ):
-            self._rotate_fuse_ready.add(scratch.rotate_fuse_barrier.ptr)
-            paro_rotate1_fp16(
-                hidden.ptr,
-                scratch.v_rot.ptr,
-                v_pairs.ptr,
-                self.tensor(f"{v}.theta").ptr,
-                self.tensor(f"{v}.channel_scales").ptr,
-                tokens,
-                self.config.hidden_size,
-                group_size,
-                _rotation_krot(v_pairs),
-                stream=stream,
-                library=_library_for(library, "rotate"),
-                runtime=self.runtime,
-            )
-            return scratch.q_rot, scratch.k_rot, scratch.v_rot
-        self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
         paro_rotate3_fp16(
             hidden.ptr,
             scratch.q_rot.ptr,
@@ -2604,8 +2484,7 @@ class Qwen35ParoDecodeState:
         # ``awq_fusedw4_prefill_dual_fp16``'s two-output ABI without paying for
         # the prefill-tuned kernel at small batch).
         if tokens == 1:
-            use_rotate_fused = scratch.rotate_fuse_barrier.ptr in self._rotate_fuse_ready
-            if scratch.kv_proj is not None and not use_rotate_fused:
+            if scratch.kv_proj is not None:
                 v_qweight = self.tensor(f"{v}.qweight_pack8_decode")
                 v_out_packed = _out_packed_from_generic_transposed_qweight(v_qweight)
                 self.project_pack8_fp16(
@@ -2642,36 +2521,6 @@ class Qwen35ParoDecodeState:
                     runtime=self.runtime,
                 )
                 kv_fused = True
-            elif use_rotate_fused:
-                gemv_awq_dual_pack8_transposed_rotate_staged_fp16(
-                    scratch.attn_input.ptr,
-                    scratch.q_rot.ptr,
-                    scratch.k_rot.ptr,
-                    self.tensor(f"{q}.pairs").ptr,
-                    self.tensor(f"{k}.pairs").ptr,
-                    self.tensor(f"{q}.theta").ptr,
-                    self.tensor(f"{k}.theta").ptr,
-                    self.tensor(f"{q}.channel_scales").ptr,
-                    self.tensor(f"{k}.channel_scales").ptr,
-                    q_qweight.ptr,
-                    self.tensor(f"{q}.qzeros").ptr,
-                    self.tensor(f"{q}.scales").ptr,
-                    k_qweight.ptr,
-                    self.tensor(f"{k}.qzeros").ptr,
-                    self.tensor(f"{k}.scales").ptr,
-                    scratch.q_proj_key.ptr,
-                    scratch.rotate_fuse_barrier.ptr,
-                    tokens,
-                    scratch.q_rot.shape[-1],
-                    q_out_packed,
-                    k_out_packed,
-                    group_size,
-                    _rotation_krot(self.tensor(f"{q}.pairs")),
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
-                self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
             else:
                 qk_dual_fn = (
                     gemv_awq_dual_pack8_output_tiled_transposed_fp16
@@ -3005,7 +2854,6 @@ class Qwen35ParoDecodeState:
             attn_input=self._row_tensor_view(hidden, row),
             qkv_rot=self.workspace.reserve_tensor("linear_attn.decode_row.qkv_rot", (1, cfg.hidden_size), lowp),
             z_rot=self.workspace.reserve_tensor("linear_attn.decode_row.z_rot", (1, cfg.hidden_size), lowp),
-            rotate_fuse_barrier=self.workspace.reserve_tensor("linear_attn.decode_row.rotate_fuse_barrier", (2,), DType.INT32),
             qkv_z=qkv_z,
             qkv=qkv,
             z=z,
@@ -3039,7 +2887,6 @@ class Qwen35ParoDecodeState:
             attn_input=self._row_tensor_view(scratch.attn_input, row),
             qkv_rot=self._row_tensor_view(scratch.qkv_rot, row),
             z_rot=self._row_tensor_view(scratch.z_rot, row),
-            rotate_fuse_barrier=scratch.rotate_fuse_barrier,
             qkv_z=scratch.qkv_z,
             qkv=self._row_tensor_view(scratch.qkv, row),
             z=self._row_tensor_view(scratch.z, row),
@@ -3416,7 +3263,6 @@ class Qwen35ParoDecodeState:
             q_rot=self.workspace.reserve_tensor("attn.decode_row.q_rot", (1, cfg.hidden_size), lowp),
             k_rot=self.workspace.reserve_tensor("attn.decode_row.k_rot", (1, cfg.hidden_size), lowp),
             v_rot=self.workspace.reserve_tensor("attn.decode_row.v_rot", (1, cfg.hidden_size), lowp),
-            rotate_fuse_barrier=self.workspace.reserve_tensor("attn.decode_row.rotate_fuse_barrier", (2,), DType.INT32),
             q_proj_key=q_proj_key,
             q_proj=q_proj,
             key_bf16=key_bf16,
@@ -3495,7 +3341,6 @@ class Qwen35ParoDecodeState:
             q_rot=self._row_tensor_view(scratch.q_rot, row),
             k_rot=self._row_tensor_view(scratch.k_rot, row),
             v_rot=self._row_tensor_view(scratch.v_rot, row),
-            rotate_fuse_barrier=scratch.rotate_fuse_barrier,
             q_proj_key=temp,
             q_proj=q_proj,
             key_bf16=key_bf16,
@@ -3528,7 +3373,6 @@ class Qwen35ParoDecodeState:
             q_rot=self._row_slice_tensor_view(scratch.q_rot, row_start, rows),
             k_rot=self._row_slice_tensor_view(scratch.k_rot, row_start, rows),
             v_rot=self._row_slice_tensor_view(scratch.v_rot, row_start, rows),
-            rotate_fuse_barrier=scratch.rotate_fuse_barrier,
             q_proj_key=scratch.q_proj_key,
             q_proj=self._row_slice_tensor_view(scratch.q_proj, row_start, rows),
             key_bf16=self._row_slice_tensor_view(scratch.key_bf16, row_start, rows),
@@ -6340,10 +6184,6 @@ class Qwen35ParoDecodeState:
         z = f"{prefix}.in_proj_z"
         pairs_qkv = self.tensor(f"{qkv}.pairs")
         pairs_z = self.tensor(f"{z}.pairs")
-        if tokens == 1 and hidden.ptr == scratch.attn_input.ptr and _rotate_dual_pack8_fused_enabled():
-            self._rotate_fuse_ready.add(scratch.rotate_fuse_barrier.ptr)
-            return scratch.qkv_rot, scratch.z_rot
-        self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
         paro_rotate2_fp16(
             hidden.ptr,
             scratch.qkv_rot.ptr,
@@ -6389,62 +6229,30 @@ class Qwen35ParoDecodeState:
         # writing the views' backing memory directly.
         if tokens == 1:
             awq_library = _library_for(library, "awq")
-            use_rotate_fused = scratch.rotate_fuse_barrier.ptr in self._rotate_fuse_ready
-            if use_rotate_fused:
-                gemv_awq_dual_pack8_transposed_rotate_staged_fp16(
-                    scratch.attn_input.ptr,
-                    scratch.qkv_rot.ptr,
-                    scratch.z_rot.ptr,
-                    self.tensor(f"{qkv}.pairs").ptr,
-                    self.tensor(f"{z}.pairs").ptr,
-                    self.tensor(f"{qkv}.theta").ptr,
-                    self.tensor(f"{z}.theta").ptr,
-                    self.tensor(f"{qkv}.channel_scales").ptr,
-                    self.tensor(f"{z}.channel_scales").ptr,
-                    qkv_qweight.ptr,
-                    self.tensor(f"{qkv}.qzeros").ptr,
-                    self.tensor(f"{qkv}.scales").ptr,
-                    z_qweight.ptr,
-                    self.tensor(f"{z}.qzeros").ptr,
-                    self.tensor(f"{z}.scales").ptr,
-                    scratch.qkv_z.ptr,
-                    scratch.rotate_fuse_barrier.ptr,
-                    tokens,
-                    scratch.qkv_rot.shape[-1],
-                    qkv_out_packed,
-                    z_out_packed,
-                    group_size,
-                    _rotation_krot(self.tensor(f"{qkv}.pairs")),
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
-                self._rotate_fuse_ready.discard(scratch.rotate_fuse_barrier.ptr)
-            else:
-                qkvz_dual_fn = (
-                    gemv_awq_dual_pack8_output_tiled_transposed_fp16
-                    if tokens in _PACK8_OUTPUT_TILED_ROWS
-                    else gemv_awq_dual_pack8_transposed_fp16
-                )
-                qkvz_dual_fn(
-                    scratch.qkv_rot.ptr,
-                    scratch.z_rot.ptr,
-                    qkv_qweight.ptr,
-                    self.tensor(f"{qkv}.qzeros").ptr,
-                    self.tensor(f"{qkv}.scales").ptr,
-                    z_qweight.ptr,
-                    self.tensor(f"{z}.qzeros").ptr,
-                    self.tensor(f"{z}.scales").ptr,
-                    scratch.qkv_z.ptr,
-                    tokens,
-                    scratch.qkv_rot.shape[-1],
-                    qkv_out_packed,
-                    z_out_packed,
-                    group_size,
-                    stream=stream,
-                    library=awq_library,
-                    runtime=self.runtime,
-                )
+            qkvz_dual_fn = (
+                gemv_awq_dual_pack8_output_tiled_transposed_fp16
+                if tokens in _PACK8_OUTPUT_TILED_ROWS
+                else gemv_awq_dual_pack8_transposed_fp16
+            )
+            qkvz_dual_fn(
+                scratch.qkv_rot.ptr,
+                scratch.z_rot.ptr,
+                qkv_qweight.ptr,
+                self.tensor(f"{qkv}.qzeros").ptr,
+                self.tensor(f"{qkv}.scales").ptr,
+                z_qweight.ptr,
+                self.tensor(f"{z}.qzeros").ptr,
+                self.tensor(f"{z}.scales").ptr,
+                scratch.qkv_z.ptr,
+                tokens,
+                scratch.qkv_rot.shape[-1],
+                qkv_out_packed,
+                z_out_packed,
+                group_size,
+                stream=stream,
+                library=awq_library,
+                runtime=self.runtime,
+            )
         elif force_gemv:
             awq_library = _library_for(library, "awq")
             qkv_proj_fn = (
@@ -10536,14 +10344,6 @@ class Qwen35ParoDecodeState:
     def free(self) -> None:
         self.workspace.free()
         self.layer_weights.free(runtime=self.runtime)
-
-
-
-def _rotate_dual_pack8_fused_enabled() -> bool:
-    value = os.environ.get("HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED")
-    if value is None or value.strip() == "":
-        return False
-    return value.strip().lower() not in {"0", "false", "off", "no"}
 
 
 

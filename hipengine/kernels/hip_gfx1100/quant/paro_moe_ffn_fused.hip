@@ -18,8 +18,8 @@
 // thread owns whole output columns (no cross-thread GEMV reduction), so the
 // kernel is row-invariant by construction (a row's result is identical alone or
 // batched -- the T1 verifier requirement). The cooperative Givens rotation and
-// AWQ pack8 dequant math are forked from paro_awq_gemv.hip
-// (gemv_awq_dual_pack8_transposed_rotate_staged_kernel / gemv_awq_pack8_kernel,
+// AWQ pack8 dequant math are forked from paro_awq_gemv.hip (gemv_awq_pack8_kernel and
+// the rotation of gemv_awq_selected_dual_pack8_strided_rotate_out_kernel,
 // nano-vllm-amd@59195ed) and must stay bit-for-bit faithful to the cpu_reference
 // paro_moe_selected_ffn oracle within the project KL<=0.05 gate.
 
