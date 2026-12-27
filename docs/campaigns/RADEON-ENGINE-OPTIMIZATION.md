@@ -4,7 +4,7 @@ owns: Source review of Caldera, Krater, Pyroclast and Carnelian and the experime
 ---
 # Radeon engine research and optimization campaign
 
-**2026-12-27 · W7900 results.** Original NemoChonk reaches 118 tok/s with
+**2026-12-27 · W7900 results.** Original NemoChonk reaches 123 tok/s with
 multi-token prediction (MTP), up from 83 the day before and short of 140
 tok/s. Keep the dense expert kernel. Qwen4's fastest tested hipEngine configuration used Q8 MTP, not
 DFlash2. [Decisions and remaining blockers](#w7900-decisions) follow below.
@@ -35,13 +35,15 @@ median of three run means in milliseconds per subsequent committed token.
 Before and after on 2026-12-27, over `mtpbench-code-general-ja` and
 `gdn-prefill-category-heldouts` with one mode per process:
 
-| | `ef80f7403f` | `d3ba1ed5b2` |
-| --- | ---: | ---: |
-| MTP, two runs each | 12.074 / 12.068 ms/token | 8.398 / 8.523 ms/token |
-| Plain decode, one run each | 14.652 ms/token | 10.383 ms/token |
-| Median first token, MTP | 522 / 520 ms | 169 / 170 ms |
+| | `ef80f7403f` | `d3ba1ed5b2` | v0.13.0 candidate |
+| --- | ---: | ---: | ---: |
+| MTP, two runs each | 12.074 / 12.068 ms/token | 8.398 / 8.523 ms/token | 8.113 / 8.109 ms/token |
+| Plain decode, one run each | 14.652 ms/token | 10.383 ms/token | 9.981 ms/token |
+| Median first token, MTP | 522 / 520 ms | 169 / 170 ms | 171 / 171 ms |
 
-All 18 prompts were faster in both modes with identical output. Reaching 140
+The last column is `8232f3f047` for MTP and `dd642f974d` for plain decode, on the
+same NemoChonk code. All 18 prompts were faster at `d3ba1ed5b2` in both modes with
+identical output; `e89fa40be6` changed the output since. Reaching 140
 tok/s requires 7.143 ms/token. What changed, in order:
 
 - [Free BF16 weights no route reads](../../benchmarks/experiments/2026-12-26-nemochonk-unread-bf16-ptFhnL9441Of.md) and map the embedding
@@ -74,7 +76,9 @@ The 2026-12-26 run started from plain decode at 14.682 ms/token and MTP at
 control went from 17.148 to 12.307 ms/token across the retained changes.
 The quality gate passed at +0.00408 nats/token over 3267 gold tokens; both
 arms answered 16 retrieval questions correctly. The eight-request MTP edge
-smoke passed. These checks do not establish parity with another quantization.
+smoke passed. On 2026-12-27 the gate with 52 texts passed at
++0.00089 ± 0.00449 over 10,465 tokens, again with all 16 retrieval answers right
+(`dd642f974d`, `scripts/nemochonk_quality_gate.py --repeats 2`). These checks do not establish parity with another quantization.
 
 - Keep [one draft when spilling](../../benchmarks/experiments/2026-12-26-nemochonk-spill-depth-dMI2wJaQP2ov.md),
   [remove redundant target weights](../../benchmarks/experiments/2026-12-26-nemochonk-packed-footprint-UoIKmWurkuys.md)

@@ -25,6 +25,9 @@ classifiers = [
 ]
 dependencies = [
   "fastapi>=0.115",
+  # Compiles the fast Qwen4 kernels. The only Linux wheel needs glibc 2.39, which
+  # markers cannot express; docs/LOOM.md has the workaround for older systems.
+  "hrx-loom==0.3.0; python_version >= '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
   "jinja2>=3.1",
   "llguidance>=1.8,<2",
   "numpy>=1.26",
@@ -38,8 +41,8 @@ dependencies = [
 [project.optional-dependencies]
 # Server dependencies install by default; this extra is intentionally empty.
 server = []
-# The compiler wheel requires Python 3.12+ and manylinux_2_39_x86_64.
-loom = ["hrx-loom==0.3.0; python_version >= '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# Loom installs by default; this extra is intentionally empty.
+loom = []
 # Rich terminal UI for `hipengine chat`; without it the chat client runs in plain mode.
 chat = [
   "prompt_toolkit>=3.0",

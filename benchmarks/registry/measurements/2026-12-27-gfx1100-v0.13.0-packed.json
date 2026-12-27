@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1100-v0.13.0/rates-a.json",
+  "artifact_key": "packed",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "packed",
+    "/models/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "packed.json"
+  ],
+  "commit": "45e1b83fb350ef78b7ab6e2c86959e8e32899555",
+  "family": "inkling",
+  "host": "gfx1100",
+  "id": "2026-12-27-gfx1100-v0.13.0-packed",
+  "measured_at": "2026-12-27",
+  "model": "Inkling 2 Mini",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/inkling*",
+    "hipengine/chat/inkling*",
+    "hipengine/runtime/inkling*",
+    "hipengine/loading/inkling*",
+    "hipengine/kernels/**/*inkling*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 54.19864578714417,
+      "median": 53.58239898245966,
+      "min": 53.50532886599734,
+      "relative_stdev": 0.004633123294441062
+    },
+    "prefill_tok_s": {
+      "max": 1533.5710596081854,
+      "median": 1507.038193062971,
+      "min": 1500.5176712809357,
+      "relative_stdev": 0.00728174362245309
+    },
+    "wall_s": {
+      "max": 2.73243092699704,
+      "median": 2.727658303003409,
+      "min": 2.695543906003877,
+      "relative_stdev": 0.004641526443375518
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

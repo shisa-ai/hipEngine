@@ -105,25 +105,25 @@ context** is a capacity limit, not a full-length prefill.
 
 ### Radeon Pro W7900 — 48 GB (`gfx1100`)
 
-Except for Laguna and Gemma MTP, these runs use 512 input tokens and 128
-decode steps.
+Except for Laguna, these runs use 512 input tokens and 128 decode steps.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **4027.4** | **55.4** | **120.2** |
-| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **1500.5** | **53.2** | 46.0 (DSpark) |
+| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **3849.0** | **71.1** | **135.3** |
+| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **1507.0** | **53.6** | 46.7 (DSpark) |
 | Laguna S 2.1 | GGUF [`UD-Q2_K_XL`](https://huggingface.co/unsloth/Laguna-S-2.1-GGUF?show_file_info=Laguna-S-2.1-UD-Q2_K_XL.gguf) | **440.9** | — | — |
-| Maple-Preview | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **1307.7** | **56.2** | — |
-| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **1157.9** | **35.5** | — |
-| Muse Glimmer 1.5 30B | [Native INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | **964.6** | **25.7** | — |
-| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1128.4** | **88.4** | 103.8 |
-| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **1140.3** | **88.7** | — |
-| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1990.2** | **90.5** | — |
-| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2461.7** | **100.5** | 115.2 |
-| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **545.5** | **29.3** | 49.9 |
-| Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **660.0** | **27.4** | 47.1 |
-| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3478.1** | **111.1** | 142.7 |
-| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **4083.9** | **102.0** | 142.7 |
+| Maple-Preview | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **1329.7** | **56.4** | — |
+| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **1181.2** | **35.5** | — |
+| Muse Glimmer 1.5 30B | [Native INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | **974.6** | **31.2** | — |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1241.3** | **97.2** | 135.7 |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2091.8** | **91.7** | 103.7 |
+| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2107.0** | **92.0** | — |
+| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2679.7** | **93.4** | — |
+| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2481.1** | **101.0** | 119.4 |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **794.8** | **29.6** | 55.0 |
+| Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **712.8** | **27.8** | 44.1 |
+| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3426.9** | **110.8** | 143.5 |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **4147.4** | **103.0** | 143.4 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 

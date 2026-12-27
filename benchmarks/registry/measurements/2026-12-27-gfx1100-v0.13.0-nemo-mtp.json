@@ -1,0 +1,81 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1100-v0.13.0/rates-b.json",
+  "artifact_key": "nemo-mtp",
+  "benchmark": "mtp-rates",
+  "command": [
+    "w7900.py",
+    "nemo",
+    "/models/hf/NemoChonk-Nano-95B-A7B-Preview",
+    "nemo-mtp.json",
+    "--mtp"
+  ],
+  "commit": "8232f3f0475d7153eb2ede18741804f88552c50b",
+  "family": "nemochonk",
+  "host": "gfx1100",
+  "id": "2026-12-27-gfx1100-v0.13.0-nemo-mtp",
+  "measured_at": "2026-12-27",
+  "model": "NemoChonk Nano 95B-A7B",
+  "notes": "",
+  "quant": "W8 + MXFP4",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/nemochonk*",
+    "hipengine/chat/nemochonk*",
+    "hipengine/runtime/nemochonk*",
+    "hipengine/loading/nemochonk*",
+    "hipengine/kernels/**/*nemochonk*",
+    "hipengine/quant/nemochonk*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 142.9779525259753,
+      "median": 135.70325987083942,
+      "min": 126.36597372508464,
+      "relative_stdev": 0.050106208774137566
+    },
+    "prefill_tok_s": {
+      "max": 1438.4483794520543,
+      "median": 1209.0834320699962,
+      "min": 1036.8842343229508,
+      "relative_stdev": 0.1307441701119758
+    },
+    "wall_s": {
+      "max": 1.5067179469988332,
+      "median": 1.368885384497844,
+      "min": 1.2560109100013506,
+      "relative_stdev": 0.0738739934532092
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

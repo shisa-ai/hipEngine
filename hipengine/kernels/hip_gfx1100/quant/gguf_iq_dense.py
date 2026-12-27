@@ -33,7 +33,7 @@ _DENSE_RESIDUAL_HANDLES = {}
 
 
 def _local32_waves(in_features, out_features):
-    """Split-K wave count shared by the rows==1 owner and its rows 2-4 sibling.
+    """Split-K wave count shared by the rows==1 owner and its rows 2-6 sibling.
 
     Narrow-N shapes leave too few single-wave blocks on a 96-CU part
     (ffn_down at N=5120 -> 640), so they take 4 waves; wide-N takes 2
@@ -89,7 +89,7 @@ def launch_local32(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
                            + [ctypes.c_void_p])
         fn.restype = ctypes.c_int
         _LOCAL32_HANDLES[(key, quant)] = fn
-    # Split-K wave count: see _local32_waves. Shared with the rows 2-4
+    # Split-K wave count: see _local32_waves. Shared with the rows 2-6
     # sibling so the two owners' cross-wave reduction order cannot drift.
     waves = _local32_waves(in_features, out_features)
     if quant in _LOCAL32_SPLIT_QUANTS:
@@ -108,7 +108,7 @@ def launch_local32(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
 def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
                         out_features, *, quant='gguf_iq4_xs', output='bf16',
                         stream=0, library=None, runtime=None, prefer_col2=False):
-    """Launch the rows 2-4 verifier sibling of the local32 IQ decode owner.
+    """Launch the rows 2-6 verifier sibling of the local32 IQ decode owner.
 
     One block owns ``rows`` prompt rows and shares the weight decode across
     them. Every row keeps the rows == 1 owner's per-(row, column) k ownership,
@@ -125,9 +125,9 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
                          'IQ2 family only')
     if output != 'bf16':
         raise ValueError('local32 dense IQ rows decode writes bf16 only')
-    if (rows not in (2, 3, 4) or in_features <= 0 or in_features % 256
+    if (rows not in (2, 3, 4, 5, 6) or in_features <= 0 or in_features % 256
             or out_features <= 0 or out_features % 8):
-        raise ValueError('local32 dense IQ rows decode requires rows in 2..4, '
+        raise ValueError('local32 dense IQ rows decode requires rows in 2..6, '
                          'K divisible by 256 and N divisible by 8')
     if not all((x_ptr, qweight_ptr, out_ptr)):
         raise ValueError('local32 dense IQ rows decode pointers must be nonzero')
@@ -426,7 +426,7 @@ def register_gguf_iq_dense_kernels(*, backend='hip_gfx1100', replace=True):
                            'local32_gemv_bf16_bf16_out'),
                  partial(launch_local32, quant=quant), replace=replace)
     # Verifier sibling (2026-09-12): the same local32 owner geometry at rows
-    # 2-4. Registered under its own variant so the strict per-row GEMV stays
+    # 2-6. Registered under its own variant so the strict per-row GEMV stays
     # the default owner everywhere the backend policy does not admit it.
     register(KernelKey(backend, 'linear', 'gguf_iq4_xs',
                        'local32_rows_gemv_bf16_bf16_out'),

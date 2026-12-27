@@ -1289,7 +1289,9 @@ Runtime reserves can be large and are tunable. ROCr 7.2.4 reserves 140 MiB of
 single-dispatch scratch per process and GPU by default, with dispatches above
 that limit using a use-once scheme. Lowering the homogeneous `gfx1100` default
 to 8 MiB through `HSA_SCRATCH_SINGLE_LIMIT` recovered 132 MiB of unused reserve
-while retaining full-engine behavior. The variable must be applied before
+while retaining full-engine behavior on Qwen3.6. Qwen4 later needed 16 MiB: its
+wide prefill kernels use more than 80 bytes per lane, and at 8 MiB 512-token
+prefill was 11% slower. The variable must be applied before
 `libamdhip64` loads, and an explicit user value should always win over an engine
 default.
 

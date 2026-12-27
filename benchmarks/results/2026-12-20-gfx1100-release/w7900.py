@@ -29,9 +29,12 @@ def stamp_first(owner, method, split):
 def main():
     family, model, dest, *options = sys.argv[1:]
     dspark = family == 'packed' and len(options) == 2 and options[0] == '--dspark'
-    assert dspark or options in ([], ['--mtp'])
+    assistant = family == 'gemma' and len(options) == 2 and options[0] == '--assistant'
+    assert dspark or assistant or options in ([], ['--mtp'])
     mtp = options == ['--mtp']
     provider = dict(speculative_provider='dspark', draft_model=options[1]) if dspark else {}
+    if assistant:
+        provider = dict(speculative_provider='gemma4_mtp', draft_model=options[1], speculative_candidate_budget=4)
     assert not Path(dest).exists()
     assert not subprocess.check_output(['git', 'status', '--porcelain'])
     split = []
@@ -55,7 +58,7 @@ def main():
         stamp_first(NemochonkResidentModelRunner, 'prefill_batch', split)
     elif family == 'gemma':
         from hipengine.runtime.gemma4 import Gemma4Runner
-        stamp_first(Gemma4Runner, 'forward_argmax', split)
+        stamp_first(Gemma4Runner, 'forward' if assistant else 'forward_argmax', split)
     else:
         assert family in ('flash', 'q4', 'muse')
     src = canon.DEFAULT_SOURCE_PROMPTS
@@ -64,8 +67,9 @@ def main():
                   dirty=False, source_sha256=canon.sha256_path(src), rows=[])
     report['host'].pop('machine_id', None)
     with closing(LLM(model, backend='hip_gfx1100', max_sequence_length=4096,
-                     max_active_requests=1, prefix_cache='off',
-                     speculative_mtp_serving='opt_in' if mtp or dspark else 'off', **provider)) as llm:
+                     max_active_requests=1, prefix_cache='off', **provider,
+                     **({} if assistant else dict(
+                         speculative_mtp_serving='opt_in' if mtp or dspark else 'off')))) as llm:
         g = llm._get_text_generator()
         if family in ('nemo', 'muse', 'maple'):
             assert llm.resolved_execution_profile is None and llm.execution_profile_manifest_sha256 is None
@@ -84,7 +88,7 @@ def main():
                 ids = (ids * (512 // len(ids) + 1))[:512]
             cases[category] = tuple(ids)
         params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True, speculative_mtp=mtp)
-        generate = llm.generate_speculative_mtp_detailed if dspark else llm.generate_detailed
+        generate = llm.generate_speculative_mtp_detailed if dspark or assistant else llm.generate_detailed
         refs = {}
         for visit in range(-1, 3):
             for category, ids in cases.items():
@@ -96,9 +100,13 @@ def main():
                 spec = diag.get('specdec2_mtp2') or {}
                 if mtp:
                     assert spec.get('cycles', 0) > 0 and spec['generated_draft_tokens'] > 0, spec
-                else:
+                elif not assistant:
                     assert not spec.get('cycles'), spec
                 draft = diag['speculative_mtp'] if dspark else {}
+                if assistant:
+                    assert diag['speculative_provider'] == 'gemma4_mtp' and diag['proposed_draft_tokens'] > 0
+                    draft = dict(generated_draft_tokens=diag['proposed_draft_tokens'],
+                                 accepted_draft_tokens=diag['accepted_draft_tokens'])
                 if dspark:
                     assert draft['provider'] == 'dspark' and draft['proposed_tokens'] > 0
                 cache = diag.get('prefix_cache', {})

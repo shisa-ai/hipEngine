@@ -1095,13 +1095,13 @@ GGUF_IQ_DENSE_DECODE_POLICY = {
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
                   "gguf_iq2_s", "gguf_iq2_xs")
 }
-# Verifier sibling at rows 2-4. Each row's output is bit-identical to the
+# Verifier sibling at rows 2-6. Each row's output is bit-identical to the
 # rows==1 owner's output for that row, so it adds no arithmetic of its own; it
 # keeps the same per-slot strict pin as the decode policy below.
 GGUF_IQ_DENSE_VERIFY_POLICY = {
     quant: {
         "min_rows": 2,
-        "max_rows": 4,
+        "max_rows": 6,
         "variant": "local32_rows_gemv_bf16_bf16_out",
     }
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",

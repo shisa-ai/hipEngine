@@ -900,7 +900,7 @@ def _infer_quant(model_path: str, key: str) -> str:
     if key == "int4":
         return "Native INT4"
     lower = model_path.lower()
-    for token in ("UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-Q3_K_M", "Q4_K_M", "Q4_K_S", "Q8_0", "Q4_1"):
+    for token in ("UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-Q3_K_M", "UD-IQ4_XS", "UD-IQ3_XXS", "Q4_K_M", "Q4_K_S", "Q8_0", "Q4_1"):
         if token.lower() in lower:
             return f"GGUF {token}"
     if "paro" in lower or key.startswith("paro"):
@@ -909,6 +909,8 @@ def _infer_quant(model_path: str, key: str) -> str:
         return "2-bit MLX"
     if "ternarynet" in lower:
         return "GGUF ternary (2.0 bpw)"
+    if "nemochonk-nano" in lower:
+        return "W8 + MXFP4"
     return "unknown"
 
 

@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1100-v0.13.0/rates-a.json",
+  "artifact_key": "int4",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "muse",
+    "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4/snapshots/a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "int4.json"
+  ],
+  "commit": "45e1b83fb350ef78b7ab6e2c86959e8e32899555",
+  "family": "muse",
+  "host": "gfx1100",
+  "id": "2026-12-27-gfx1100-v0.13.0-int4",
+  "measured_at": "2026-12-27",
+  "model": "Muse Glimmer 1.5 30B",
+  "notes": "",
+  "quant": "Native INT4",
+  "refresh_paths": [
+    "hipengine/generation/muse*",
+    "hipengine/chat/muse*",
+    "hipengine/runtime/muse*",
+    "hipengine/loading/muse*",
+    "hipengine/kernels/**/*muse*",
+    "hipengine/quant/muse*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 31.24059568070738,
+      "median": 31.234622647017716,
+      "min": 31.2257513592093,
+      "relative_stdev": 0.00014754340119185416
+    },
+    "prefill_tok_s": {
+      "max": 979.9518765607495,
+      "median": 974.5939671791687,
+      "min": 970.829120085464,
+      "relative_stdev": 0.002763861677424132
+    },
+    "wall_s": {
+      "max": 4.62740063900128,
+      "median": 4.625326635497913,
+      "min": 4.621195412997622,
+      "relative_stdev": 0.0003815821713314126
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

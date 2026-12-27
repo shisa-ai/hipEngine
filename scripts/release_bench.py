@@ -41,6 +41,7 @@ def matrix(root, int4, paro):
         'maple': ('maple', root / 'hf/maple-preview-2bit-mlx'),
     }
     jobs['packed-dspark'] = (*jobs['packed'], '--dspark', gguf / 'dspark-Inkling-2-Mini-Q8_0.gguf')
+    jobs['gemma-mtp'] = (*jobs['gemma'], '--assistant', gguf / 'mtp-gemma-4-26B-A4B-it-Q8_0.gguf')
     jobs['denseud_Q4_K_S'] = ('dense', gguf / 'Qwen3.8-27B-UD-Q4_K_S.gguf')
     for key in ('dense', 'denseud', 'ornith', 'denseud_Q4_K_S'):
         jobs[key + '-mtp'] = (*jobs[key], '--mtp')
@@ -48,6 +49,10 @@ def matrix(root, int4, paro):
         jobs['tiny_' + quant] = ('dense', gguf / f'Qwen3.5-0.8B-{quant}.gguf')
     for quant in ('Q3_K_M', 'Q4_K_S'):
         jobs['ud_' + quant] = ('ud', gguf / f'Qwen3.6-35B-A3B-UD-{quant}.gguf')
+    jobs['q4_UD-IQ3_XXS'] = ('q4', q4 / 'UD-IQ3_XXS')
+    jobs['q4_UD-IQ3_XXS-mtp'] = ('q4-mtp', q4 / 'UD-IQ3_XXS', *jobs['q4-mtp'][2:])
+    jobs['nemo'] = ('nemo', root / 'hf/NemoChonk-Nano-95B-A7B-Preview')
+    jobs['nemo-mtp'] = (*jobs['nemo'], '--mtp')
     return jobs
 
 
@@ -97,6 +102,9 @@ def environment(output, device):
     compiler = subprocess.check_output([root / 'bin/hipcc', '--version'], env=env, text=True)
     if str(site) not in compiler or '/opt/rocm' in compiler:
         raise RuntimeError(f'unexpected HIP compiler: {compiler}')
+    # Without it, Qwen4 falls back to slower kernels and still finishes.
+    if not (Path(sys.executable).parent / 'loom-compile').is_file():
+        raise RuntimeError("requires loom-compile: install the hrx-loom version in pyproject.toml")
     version = output / 'hipcc.txt'
     version.write_text(compiler)
     env['HIPENGINE_COMPILER_VERSION_FILE'] = str(version)
@@ -117,6 +125,9 @@ def worker(key, job, dest):
     if ctypes.CDLL('libamdhip64.so').hipDeviceGetName(name, len(name), 0):
         raise RuntimeError('cannot identify HIP device 0')
     data['gpu'] = name.value.decode()
+    # A sleeping card hides its clock policy, so read it after the run.
+    from scripts.qwen4exp_canonical_ar_bench import _host_metadata
+    data['host']['gpu_clock_policies'] = _host_metadata()['gpu_clock_policies']
     data['device'] = os.environ['HIP_VISIBLE_DEVICES']
     data['summary'] = summarize(data['rows'])
     data['summary']['peak_allocator_gib'] = data['peak_allocated_bytes'] / 2**30

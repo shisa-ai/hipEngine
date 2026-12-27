@@ -1,6 +1,6 @@
-"""Local32 IQ verifier sibling: one block owning 2-4 prompt rows (gfx1100 lane).
+"""Local32 IQ verifier sibling: one block owning 2-6 prompt rows (gfx1100 lane).
 
-The native target verifier reaches the same raw-IQ tensors at rows 2-4 that
+The native target verifier reaches the same raw-IQ tensors at rows 2-6 that
 single-stream decode reaches at row 1. The rows == 1 local32 owner is a
 one-row-per-block kernel, so those rows ran the strict per-row GEMV while
 decode ran the local32 owner - the verifier was paying the slow population for
@@ -19,7 +19,7 @@ per-row GEMV, the sibling carries the decode owner's gate obligations: an
 opened dense-IQ session, a backend ``GGUF_IQ_DENSE_VERIFY_POLICY`` entry, the
 per-slot strict pin, and the production-referenced accuracy gate on any route
 admitting it. The strict per-row GEMV stays registered and remains the owner
-for rows 1, rows 5 and up, and wherever the policy is absent.
+for rows 1, rows 7 and up, and wherever the policy is absent.
 """
 from __future__ import annotations
 
@@ -134,7 +134,8 @@ def test_verify_route_declines_for_a_quant_without_a_policy_entry(monkeypatch):
     import hipengine.kernels.hip_gfx1100 as be
     from hipengine.kernels.hip_gfx1100.quant import gguf_iq_source_mmq_prefill as iq_mmq
     monkeypatch.setattr(be, "GGUF_IQ_DENSE_VERIFY_POLICY",
-                        {"gguf_iq4_xs": {"variant": "local32_rows_gemv_bf16_bf16_out"}})
+                        {"gguf_iq4_xs": {"min_rows": 2, "max_rows": 4,
+                                         "variant": "local32_rows_gemv_bf16_bf16_out"}})
     with iq_mmq.iq_dense_mmq_session(True):
         assert _dispatch("gguf_iq4_xs", rows=2).key.variant == \
             "local32_rows_gemv_bf16_bf16_out"
@@ -148,7 +149,8 @@ def test_verify_route_declines_for_an_unregistered_variant(monkeypatch):
     import hipengine.kernels.hip_gfx1100 as be
     from hipengine.kernels.hip_gfx1100.quant import gguf_iq_source_mmq_prefill as iq_mmq
     monkeypatch.setattr(be, "GGUF_IQ_DENSE_VERIFY_POLICY",
-                        {"gguf_iq4_xs": {"variant": "not_a_kernel"}})
+                        {"gguf_iq4_xs": {"min_rows": 2, "max_rows": 4,
+                                         "variant": "not_a_kernel"}})
     with iq_mmq.iq_dense_mmq_session(True):
         out = _dispatch(rows=2)
     assert out.key.variant == _parent_variant(2)
@@ -183,16 +185,16 @@ def test_verify_route_declines_when_n_is_not_a_multiple_of_8():
             assert out.key.variant == _parent_variant(2), n
 
 
-def test_verify_route_declines_above_four_rows():
+def test_verify_route_declines_above_six_rows():
     from hipengine.kernels.hip_gfx1100.quant import gguf_iq_source_mmq_prefill as iq_mmq
     with iq_mmq.iq_dense_mmq_session(True):
-        for rows in (5, 8, 512):
+        for rows in (7, 8, 512):
             out = _dispatch(rows=rows)
             assert out.key.variant == _parent_variant(rows), rows
 
 
 def test_verify_route_requires_the_prefill_alias_parent():
-    """Rows 2-4 must not be claimed through the decode parent variant.
+    """Rows 2-6 must not be claimed through the decode parent variant.
 
     The verifier reaches the strict owner under ``prefill_bf16_bf16_out``;
     accepting the decode name here would route a caller that is not the
@@ -229,7 +231,7 @@ def test_verify_route_does_not_engage_for_prefill_or_non_raw_dispatch():
 
 @pytest.mark.parametrize("kwargs", (
     {"rows": 1},
-    {"rows": 5},
+    {"rows": 7},
     {"rows": 8},
     {"in_features": 5000},
     {"out_features": 17405},
@@ -303,9 +305,9 @@ def test_verify_context_stays_closed_outside_the_declared_row_window():
 
     stub = _VerifyContextStub()
     assert stub._iq_dense_verify_binding_needed(2)
-    assert stub._iq_dense_verify_binding_needed(4)
+    assert stub._iq_dense_verify_binding_needed(6)
     assert not stub._iq_dense_verify_binding_needed(1)
-    assert not stub._iq_dense_verify_binding_needed(5)
+    assert not stub._iq_dense_verify_binding_needed(7)
     assert not stub._iq_dense_verify_binding_needed(8)
     with Qwen35GGUFResidentSession._iq_dense_mmq_verify_context(stub, rows=8):
         assert iq_mmq.iq_dense_mmq_workspace() is None
@@ -370,7 +372,7 @@ def _load_fixture(quant_type):
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("quant_type", tuple(QUANT_TYPES))
-@pytest.mark.parametrize("rows", (2, 3, 4))
+@pytest.mark.parametrize("rows", (2, 3, 4, 5, 6))
 def test_verify_rows_are_bit_exact_with_the_rows_one_owner(quant_type, rows):
     """Each row of the sibling must be bit-identical to the one-row owner.
 

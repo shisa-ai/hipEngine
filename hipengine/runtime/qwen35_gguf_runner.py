@@ -19639,7 +19639,7 @@ class Qwen35GGUFResidentSession:
         """Bind the dense raw-IQ execution-owner session around the verifier.
 
         The block verifier runs the same raw-IQ projections the single-row AR
-        route runs, at rows 2-4 instead of row 1, so it needs the same
+        route runs, at rows 2-6 instead of row 1, so it needs the same
         execution-owner binding for the backend's verifier-row policy to
         admit a multi-row sibling. Without the binding every raw-IQ
         projection in the verifier keeps the strict per-row GEMV owner even

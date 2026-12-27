@@ -581,6 +581,9 @@ outside the checkout. Use a fresh directory for a new run. `--resume` reuses
 completed rows after checking the source revision, device, compiler, request
 arguments and rates. Do not replace weights in place during a run.
 
+The dependencies include `loom-compile`. Without it Qwen4 runs slower kernels,
+so the runner refuses to start.
+
 The runner starts a fresh process per configuration with an isolated search
 path, a run-specific compiler record and a separate build cache. It checks
 loaded HIP and BLAS paths in `/proc/self/maps` after timing. A Python package
