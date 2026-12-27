@@ -68,6 +68,9 @@ class FakeRuntime:
         assert nbytes <= self.allocations[dst]
         self.copies.append((dst, ctypes.string_at(src, nbytes), nbytes))
 
+    def memcpy_async(self, dst, src, nbytes, kind, stream=0) -> None:
+        self.memcpy(dst, src, nbytes, kind)
+
     # Copy traffic grouped per destination buffer keeps assertions readable.
     def copies_to(self, buffer: object) -> list[bytes]:
         ptr = getattr(buffer, "ptr", buffer)
@@ -980,6 +983,10 @@ def test_attention_and_packed_uploads_route_through_the_owning_array_api(
 
     monkeypatch.setattr(
         batch_state_module, "copy_host_array_to_device", recording_upload
+    )
+    # The packed upload is followed by its readers on one stream, so it is enqueued.
+    monkeypatch.setattr(
+        batch_state_module, "enqueue_host_array_to_device", recording_upload
     )
     state, _ = _allocate()
     try:

@@ -54,6 +54,7 @@ from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_host_array_to_device,
+    enqueue_host_array_to_device,
     free,
     malloc,
 )
@@ -347,7 +348,10 @@ class Qwen4ExpBatchStepMetadata:
             self._token_host[:tokens.size] = tokens
         payload = self.host if self._upload_host is None else self._upload_host
         if payload.size:
-            copy_host_array_to_device(self.upload_buffer, payload, payload.nbytes, runtime=self.runtime)
+            # The step's kernels follow on the same stream, and the call consumes
+            # the host array before it returns. Waiting here cost 0.2 ms a token.
+            enqueue_host_array_to_device(
+                self.upload_buffer, payload, payload.nbytes, runtime=self.runtime)
 
     # -- lifecycle --------------------------------------------------------
 

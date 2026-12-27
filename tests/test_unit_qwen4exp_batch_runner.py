@@ -95,6 +95,9 @@ class _FakeRuntime:
             data = self.device_read(source, nbytes)
             ctypes.memmove(int(destination), data, int(nbytes))
 
+    def memcpy_async(self, dst, src, nbytes, kind, stream=0) -> None:
+        self.memcpy(dst, src, nbytes, kind)
+
     def device_synchronize(self) -> None:
         self.calls.append(("sync",))
 
