@@ -122,8 +122,8 @@ decode steps.
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2461.7** | **100.5** | 115.2 |
 | Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **545.5** | **29.3** | 49.9 |
 | Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **660.0** | **27.4** | 47.1 |
-| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3419.5** | **110.4** | 143.4 (DFlash2) |
-| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2859.3** | **97.1** | 122.1 |
+| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3478.1** | **111.1** | 142.7 |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **4083.9** | **102.0** | 142.7 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 

@@ -491,9 +491,10 @@ quantization; `UD-Q4_K_XL` leaves almost no room for context.
 hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS --max-context-tokens 262144
 ```
 
-The server then takes one request at a time and stores its history as INT8. If
-the repository's `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` is present, it is loaded
-too. Requests use it when they send `"speculative": true`.
+The server then takes one request at a time and stores its history as INT8. There
+is room for a drafter: add
+`--draft-model /models/Qwen4-35B-A3B-GGUF/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf`, and
+send `"speculative": true` with the requests that should use it.
 
 Muse Glimmer accepts a length beyond the one it was trained for, with a warning.
 No option adds YaRN or other position scaling to a model yet. Laguna uses the

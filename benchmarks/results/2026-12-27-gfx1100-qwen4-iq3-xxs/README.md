@@ -1,16 +1,25 @@
-# Qwen4-35B-A3B UD-IQ3_XXS on gfx1100
+# Qwen4-35B-A3B on gfx1100: UD-IQ3_XXS, drafters and 256Ki context
 
 ## Radeon Pro W7900
 
-[Measurements](w7900.json) from `scripts/bench_qwen4_dflash2.py --model /models/gguf/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS --context 4096`
-at `2f44c537c`, ROCm 10.2.0, production profile, BF16 K/V, one request. 512 prompt
-tokens and 128 decode steps on four category prompts, one warmup and three runs.
-Medians in tok/s. The drafter is the Q8 DFlash2 file of the same repository.
+`scripts/bench_qwen4_drafts.py` at `db41fb64b3`, ROCm 10.2.0, production profile,
+4,096 context, BF16 K/V, one request. 512 prompt tokens and 128 decode steps on
+four category prompts, one warmup and three runs. Medians in tok/s. Both drafters
+are the Q8 files of the model's repository.
+[UD-IQ3_XXS](w7900-UD-IQ3_XXS.json) · [UD-Q4_K_XL](w7900-UD-Q4_K_XL.json)
 
-| | Prompt processing | Decode | code | English | Japanese | mixed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Plain | 3419.5 | 110.4 | 110.5 | 110.4 | 110.3 | 110.2 |
-| DFlash2 | 3358.8 | 143.4 | 136.7 | 157.1 | 140.4 | 146.5 |
+| Quant | Decode mode | Prompt processing | Decode | code | English | Japanese | mixed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `UD-IQ3_XXS` | Plain | 3478.1 | 111.1 | 111.1 | 111.2 | 111.1 | 111.1 |
+| `UD-IQ3_XXS` | MTP head | 3209.9 | 142.7 | 142.9 | 143.8 | 137.3 | 154.9 |
+| `UD-IQ3_XXS` | DFlash2 | 3377.9 | 143.9 | 137.1 | 157.4 | 140.5 | 147.1 |
+| `UD-Q4_K_XL` | Plain | 4083.9 | 102.0 | 102.1 | 102.0 | 102.0 | 102.0 |
+| `UD-Q4_K_XL` | MTP head | 3792.0 | 142.7 | 141.3 | 131.2 | 146.6 | 144.2 |
+| `UD-Q4_K_XL` | DFlash2 | 4021.7 | 137.6 | 141.8 | 129.6 | 133.3 | 152.2 |
+
+On ten prompts of 16 to 5,664 tokens with 256 outputs, the head was faster
+than DFlash2 on nine with `UD-Q4_K_XL`. With `UD-IQ3_XXS` DFlash2 led on short code
+and prose, the head on long prose and summaries. The head is the default.
 
 ## 262,144 tokens on a 24 GB RX 7900 XTX
 
@@ -25,8 +34,8 @@ card, so its rates do not compare with those above.
 | 200K | 4,136 | 3,912 |
 
 After the 200K prompt, decode ran at 102 tok/s plain and 94 with DFlash2, and
-1.57 GiB and 0.55 GiB of the card stayed free. A server at this context answered
-three questions about a 227,704-token document correctly.
+1.57 GiB and 0.55 GiB of the card stayed free. A server at this context found
+both facts asked for in a 227,704-token document.
 
 Quality of `UD-IQ3_XXS` against the strict profile on the W7900
 (`scripts/quality_gate.py --candidate-kv-storage ... --repeats 2`): gold-text loss
