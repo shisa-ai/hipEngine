@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `ae73530d8` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `abaebd7d8` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
