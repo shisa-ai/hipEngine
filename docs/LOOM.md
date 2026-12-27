@@ -8,7 +8,8 @@ Loom is a kernel implementation option, not a new backend. A compiled AMD GPU
 code object (HSACO) can run on a hipEngine HIP stream alongside native HIP
 kernels. It uses the same GPU buffers and can participate in the same HIP
 graph. It does not require `loom-serve`, a second scheduler or a separate HSA
-queue. Ordinary hipEngine imports and native execution do not require Loom.
+queue. The compiler, `hrx-loom`, installs with hipEngine on x86-64 Linux with
+Python 3.12 or later. Imports and native execution do not need it.
 
 The shared example is a BF16-to-FP32 cast. Native HIP remains the default.
 The Loom variant requires a prepared module; it is not an automatic speed
@@ -135,18 +136,19 @@ The wheel includes the Q8 tile and matrix store from the pinned revision
 above. See [source and notices](../hipengine/kernels/hip_gfx1100/quant/loom_src/NOTICE.txt).
 The runtime never reads kernel source from the checkpoint. Only the live
 tests use `LOOM_QWEN4_PACKAGE` for the GGUF shards under `parameter/` and
-the separate Q6 example. On x86-64 Linux with glibc 2.39 or later and
-Python 3.12 or later, install the compiler in the serving environment:
+the separate Q6 example. The compiler installs with hipEngine:
 
 ```bash
-uv sync --extra loom
+uv sync
 . .venv/bin/activate
 hipengine serve --model "$MODEL" --backend hip_gfx1100 --execution-profile production
 ```
 
 hipEngine searches `PATH`, then the running Python environment's scripts
 directory. This also works when invoking `.venv/bin/hipengine` without
-activation. Python 3.11 users can use the separate compiler environment above.
+activation. Its only Linux wheel needs glibc 2.39, so a source install with
+Python 3.12 or later fails on older systems. Use Python 3.11 there. It skips
+Loom, and the separate compiler environment above can supply it on glibc 2.39.
 Without `loom-compile`, hipEngine runs native HIP. With it, production
 selects `linear/gguf_q8_0/loom_q8_128x256_f32_f32_out` for raw Qwen4
 attention and recurrent projections with 128–2047 rows for (input, output)

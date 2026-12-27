@@ -8,6 +8,10 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
+- **The Loom compiler installs by default.** Qwen4-35B-A3B needs it for its fastest kernels
+  and ran slower without saying so. This applies to x86-64 Linux with Python 3.12 or newer.
+  On systems older than glibc 2.39, install from source with Python 3.11
+  ([details](docs/LOOM.md)).
 - **Drafting is faster again with Qwen3.8-27B `UD-Q4_K_M` and `UD-Q4_K_S`.** Since 0.12.0,
   confident drafts were checked by a slow kernel. On a Radeon Pro W7900 the two decode at 44 and
   41 tokens/s instead of 36 and 32. Files with other IQ weights gain too.
