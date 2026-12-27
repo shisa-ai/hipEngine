@@ -2,7 +2,7 @@
 
 On `epyc`, Radeon Pro W7900, ROCm 10.2.0, with `scripts/release_bench.py` ([setup](../../../docs/reference/THEROCK.md#w7900-release-benchmarks-on-rocm-102)). One request, 4,096 context, prefix cache off, 512 inputs and 128 decode steps. One warmup and three measured requests for each of four prompts. Medians in tok/s, compared with [v0.10.0](../2026-12-20-gfx1100-therock102/README.md). The runs are separate, not paired.
 
-The rows come from three revisions, because the runs found two faults that were then fixed: a `45e1b83fb3`, b `8232f3f047`, c `af447f0fa7`. PARO uses per-segment attention.
+The rows come from four revisions, because the runs found two faults that were then fixed and Gemma MTP was added last: a `45e1b83fb3`, b `8232f3f047`, c `af447f0fa7`, d `0265899c0b`. PARO uses per-segment attention.
 
 | Configuration | Prefill: v0.10.0 → now | Decode: v0.10.0 → now | Data |
 | --- | ---: | ---: | --- |
@@ -32,6 +32,7 @@ The rows come from three revisions, because the runs found two faults that were 
 | `tiny_UD-Q4_K_XL` | 2977.9 → 3132.4 (+5.2%) | 190.0 → 202.5 (+6.6%) | [a](rates-a.json) |
 | `ud_Q3_K_M` | 1189.1 → 1420.8 (+19.5%) | 86.1 → 88.7 (+3.0%) | [a](rates-a.json) |
 | `ud_Q4_K_S` | 2099.1 → 2882.5 (+37.3%) | 89.5 → 92.9 (+3.8%) | [a](rates-a.json) |
+| `gemma-mtp` | 3864.9 | 135.3 | [d](rates-d.json) |
 | `nemo` | 1241.3 | 97.2 | [b](rates-b.json) |
 | `nemo-mtp` | 1209.1 | 135.7 | [b](rates-b.json) |
 | `q4_UD-IQ3_XXS` | 3426.9 | 110.8 | [c](rates-c.json) |
@@ -41,4 +42,5 @@ The rows come from three revisions, because the runs found two faults that were 
 
 - **Qwen4 needs Loom.** Without the optional `loom-compile`, `q4` measured 3,024 prefill and 123 MTP decode. The v0.10.0 rows were also measured without it, so their change includes Loom.
 - **Qwen3.8 `UD-Q4_K_M` and `UD-Q4_K_S` MTP decode is still below v0.10.0.** A confident draft now has five tokens. Checking them used a slow kernel, at 35.7 and 32.3 tok/s, until `49546f6e5d`. A cycle still costs 17% more than with three tokens and saves about 10% of the cycles.
+- **Gemma MTP** uses the `Q8_0` assistant head with up to four drafts. The earlier 120.2 tok/s timed whole requests on 18 other prompts.
 - **NemoChonk rates here exceed its [18-prompt battery](../../../docs/campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview)** (123 with MTP, 100 plain), probably because each prompt repeats and its experts are already on the card. [Quality gate](nemochonk-quality.json) at `dd642f974d`: +0.0009 ± 0.0045 nats/token over 52 texts, all 16 retrieval answers right.

@@ -1,0 +1,81 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1100-v0.13.0/rates-d.json",
+  "artifact_key": "gemma-mtp",
+  "benchmark": "mtp-rates",
+  "command": [
+    "w7900.py",
+    "gemma",
+    "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+    "gemma-mtp.json",
+    "--assistant",
+    "/models/gguf/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+  ],
+  "commit": "0265899c0b2f60749ae84cb882fa99cf3e2dd793",
+  "family": "gemma4",
+  "host": "gfx1100",
+  "id": "2026-12-27-gfx1100-v0.13.0-gemma-mtp",
+  "measured_at": "2026-12-27",
+  "model": "Gemma 4 26B-A4B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/gemma4*",
+    "hipengine/chat/gemma4*",
+    "hipengine/runtime/gemma4*",
+    "hipengine/loading/gemma4*",
+    "hipengine/kernels/**/*gemma4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 141.42056154124253,
+      "median": 135.32270651237332,
+      "min": 130.10767829437063,
+      "relative_stdev": 0.038075244412130886
+    },
+    "prefill_tok_s": {
+      "max": 3913.8063348954806,
+      "median": 3864.927670811552,
+      "min": 3809.0962214944134,
+      "relative_stdev": 0.009058035711744572
+    },
+    "wall_s": {
+      "max": 1.1167827579993173,
+      "median": 1.0788331250041665,
+      "min": 1.0359872480039485,
+      "relative_stdev": 0.03354718260861127
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
