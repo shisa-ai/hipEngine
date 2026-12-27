@@ -809,19 +809,6 @@ def _qwen4_35b_production_selections(
     """
 
     overrides = _ud_production_overrides(gdn_prefill_variant=gdn_prefill_variant)
-    # The 35B production plan keeps the strict dense projection. The F16 WMMA
-    # dense projection is inside the operator gate, but the model-quality gate
-    # measured mixed_ja_en +0.0129 with the strict projection; the fast route
-    # measured +0.0282. The GDN rowsplit prefill stays: rolling it back costs
-    # about 62% of prefill. See
-    # benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-dense-f16.json.
-    for quant in ("bf16", "f32"):
-        key = ("dense_gemv", f"{_DENSE_F16_GEMM_SCOPE}_{quant}")
-        if key in overrides:
-            row = overrides[key]
-            overrides[key] = replace(
-                row, selected_variant=row.strict_fallback_variant
-            )
     # Every production row falls back to this plan's own strict selection.
     return tuple(
         replace(overrides.get((row.layer, row.scope), row),
@@ -2286,7 +2273,7 @@ def _plan_selections(
                 _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
             ),)
         # Both profiles use wide attention and the shape-guarded PLE and
-        # indexer projections. Keep the generic dense projection unchanged.
+        # indexer projections.
         return tuple(
             replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
             if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
