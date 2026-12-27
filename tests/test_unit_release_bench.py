@@ -20,6 +20,7 @@ def test_release_matrix_distinguishes_quants_and_drafters(tmp_path):
     assert jobs['dense'][1] != jobs['denseud'][1]
     assert jobs['packed-dspark'][2] == '--dspark'
     assert jobs['packed-dspark'][1] == jobs['packed'][1]
+    assert jobs['gemma-mtp'][:3] == (*jobs['gemma'], '--assistant')
     assert jobs['paro-mtp'][1] == tmp_path / 'paro'
     assert jobs['ornith-mtp'][2] == '--mtp'
     assert jobs['q4_UD-IQ3_XXS-mtp'][1] == jobs['q4_UD-IQ3_XXS'][1] != jobs['q4'][1]

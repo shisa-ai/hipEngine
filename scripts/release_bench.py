@@ -41,6 +41,7 @@ def matrix(root, int4, paro):
         'maple': ('maple', root / 'hf/maple-preview-2bit-mlx'),
     }
     jobs['packed-dspark'] = (*jobs['packed'], '--dspark', gguf / 'dspark-Inkling-2-Mini-Q8_0.gguf')
+    jobs['gemma-mtp'] = (*jobs['gemma'], '--assistant', gguf / 'mtp-gemma-4-26B-A4B-it-Q8_0.gguf')
     jobs['denseud_Q4_K_S'] = ('dense', gguf / 'Qwen3.8-27B-UD-Q4_K_S.gguf')
     for key in ('dense', 'denseud', 'ornith', 'denseud_Q4_K_S'):
         jobs[key + '-mtp'] = (*jobs[key], '--mtp')
@@ -103,7 +104,7 @@ def environment(output, device):
         raise RuntimeError(f'unexpected HIP compiler: {compiler}')
     # Without it, Qwen4 falls back to slower kernels and still finishes.
     if not (Path(sys.executable).parent / 'loom-compile').is_file():
-        raise RuntimeError("requires loom-compile: install pyproject.toml's loom extra")
+        raise RuntimeError("requires loom-compile: install the hrx-loom version in pyproject.toml")
     version = output / 'hipcc.txt'
     version.write_text(compiler)
     env['HIPENGINE_COMPILER_VERSION_FILE'] = str(version)
