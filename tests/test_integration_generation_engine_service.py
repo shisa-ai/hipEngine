@@ -953,6 +953,27 @@ def test_the_last_streamed_chunk_reports_the_reused_prompt(many) -> None:
             None, None, {"prefix_cache": {"reused_tokens": 512}}]
 
 
+def test_a_client_that_leaves_during_the_last_step_ends_as_cancelled() -> None:
+    """The loop passes on no token of such a step, but the finished output has it."""
+    token = GenerationCancellationToken()
+
+    class Driver(_FakeSoleDriver):
+        def poll(self, *, max_ticks: int = 1):
+            events = super().poll(max_ticks=max_ticks)
+            if self._outputs:
+                token.cancel()
+                return tuple(event for event in events if event.kind != "token")
+            return events
+
+    service = EngineService(Driver())
+    try:
+        with pytest.raises(GenerationCancelled) as ended:
+            service.generate_detailed(_request("blocking:3", cancellation_token=token))
+        assert ended.value.finish_details.cancelled
+    finally:
+        service.close()
+
+
 def test_engine_service_blocking_and_streaming_share_one_driver() -> None:
     driver = _FakeSoleDriver()
     service = EngineService(driver, command_queue_size=16)

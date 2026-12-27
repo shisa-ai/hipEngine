@@ -5,7 +5,7 @@ owns: Open gfx1151 short-prompt serving no-progress stall: reproduction, KFD/AQL
 # Debugging the gfx1151 short-prompt serving stall
 
 **Status:** open; reproduced on two machines, and without a model or server in about 2 s. An unprivileged KFD queue remap frees the stalled queue<br>
-**Last updated:** 2026-12-24<br>
+**Last updated:** 2026-12-27<br>
 **Capture host:** Framework Desktop, Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), kernel `7.3.8-1-cachyos`, MES `0x96`<br>
 **Reproducer:** [`scripts/repro_gfx1151_serving_stall.py`](../../scripts/repro_gfx1151_serving_stall.py), commit `3ae7621d1`<br>
 **Companion 128K record:** [`DEBUG-GFX1151-STALL.md`](DEBUG-GFX1151-STALL.md)<br>
@@ -338,19 +338,30 @@ sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise re
 
 ### A hang that a remap did not free (27 December 2026)
 
-Two servers ran at once on zbook: Qwen4-35B-A3B and NemoChonk Nano 95B, 97 GB of memory in use together, both with a drafting request. Both stopped about 35 s into a request and stayed so for 16 minutes, until Qwen 4 was ended.
+**Solved. The cause was a kernel of hipEngine, not the GPU.** Qwen4-35B-A3B and NemoChonk Nano 95B ran side by side on zbook and stopped in 3 of 3 rounds. Any other work on the GPU can cause it, and v0.10.0 to v0.12.1 have it.
 
-| | Qwen 4 | NemoChonk |
-| --- | --- | --- |
-| Where the engine waited | The copy of the hidden rows after a draft check in the replayed graph (`_read_hidden_seed_rows`) | An upload of the K/V block table (`_upload_block_table`) |
-| Compute units in use, from `cu_occupancy` in KFD's sysfs | 30 to 40 of 40 | 0 |
-| Remaps by the stall guard | 121 in the first 240 s, one each 2 s, without effect | The same rate. One wait ended after 110 s, and the next one stopped again |
+What the capture of the third round showed, taken with `scripts/capture_gfx1151_stall.py`:
 
-- `gpu_busy_percent` was 100 and the power 35 W, at 2,447 MHz. The kernel logged nothing.
-- The number of units stayed the same for seconds and then changed, as when a remap spreads the same waves again. That is no proof of progress.
-- Ending Qwen 4 with SIGABRT freed the GPU within 10 s, without a reset. NemoChonk had units again at once, and the GPU then ran the next model normally. So the waves of one process held the GPU for both.
+| Evidence | Value |
+| --- | --- |
+| Packets Qwen 4's queue retired in 12 s | 0, with 1,016 waiting |
+| Packets NemoChonk's queues retired in the same 12 s | 94 |
+| Waves on the GPU | 1,276, all of Qwen 4's queue, all in `qwen4_exp_gr_decode_fused_kernel` |
+| Where they were | 957 at a barrier of their workgroup, 319 in one loop of 40 bytes |
+| Free wave slots | 4 of 1,280, all in one WGP |
 
-This differs from the stall above, which a remap frees. A dispatch that never ends, or takes very long, would look like this, because a remap saves its waves and goes on with them. That is not confirmed: the wave state needs root, and nobody captured it. When it happens again, run `scripts/capture_gfx1151_stall.py` on the process with units in use, before anything ends it. Seen once. Other pairs of models ran side by side for some minutes each that day without it.
+The kernel joined three launches into one and separated its stages with a barrier of its own: each workgroup counts itself in, and one of its waves then loops until all have arrived. The launch asked for as many workgroups as the GPU holds, 320 of 4 waves. So all 1,280 slots had to be its own at once. NemoChonk's waves used the last four in turn, one workgroup never started, and the other 319 waited for it. A remap saves and restores the same waiting waves, so it changes nothing. NemoChonk went on in those four slots, at about 8 launches a second.
+
+The kernel is gone. The three launches it replaced give the same bits. On zbook 12 answers of 256 tokens had the same text, plain decoding is 1 to 4 % slower, and decoding with drafts, the server's default, is as fast as before.
+
+- `tests/test_gpu_qwen4exp_gr_read_shared_gpu.py` shows it without a model: foreign waves hold three quarters of the GPU, and the read has to finish beside them. It fails on the code before the fix.
+- The W7900 had the bug too, but was harder to stop. The kernel took half of its 3,072 wave slots, so it finished beside 1,530 foreign waves and hung beside 1,540. One foreign wave, which is enough on gfx1151, does not show it there.
+- `tests/test_unit_kernel_waits.py` lists the kernels that wait for other workgroups, and why those have started.
+- The pair that hung ran six more rounds, two of them with the remap off, and two Qwen 4 servers ran one. All passed, with no remap and no report of a stuck request. Neither process had all units while the other had none for longer than 1.5 s. In the hang it was 129 s. Free memory was as low as before, below 1 GB in five of the seven rounds.
+
+How to tell it from the stall above: remaps count up without effect, one process holds all compute units and the other none, and the power is low for the clock. In the capture, `waves_by_queue` names one queue, nearly every slot is taken, and the waves stand at a few addresses of one kernel.
+
+Not explained by this: the queue stall that this document is about, and two Qwen3.8 27B servers that printed nothing for 800 s on 25 December.
 
 ### Corrections to the first capture
 

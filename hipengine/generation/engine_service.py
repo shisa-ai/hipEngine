@@ -1629,6 +1629,8 @@ class EngineService:
                                 )
                             state.token_ids.append(int(token_id))
                     if output_ids is not None and tuple(output_ids) != tuple(state.token_ids):
+                        if self._retire_expired_state(state):  # It ended during a step, whose token was not passed on.
+                            continue
                         raise RuntimeError("driver terminal token history differs from routed token events")
                     finish_details = generation_output.finish_details or FinishDetails(reason="length")
                     self._publish_terminal(

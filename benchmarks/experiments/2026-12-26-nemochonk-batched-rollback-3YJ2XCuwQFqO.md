@@ -1,0 +1,1 @@
+2026-12-26 | NemoChonk Nano 95B original / epyc W7900 | Rollback after a rejected draft | Restore every layer's recurrent state with one launch instead of 62 buffer copies | Six prompts, 129 outputs, second pass, one mode per process: 8.823 → 8.692 and 8.615 ms/token | Token IDs identical; rollback GPU test passes | Keep | LLM.generate_detailed MTP depth 1

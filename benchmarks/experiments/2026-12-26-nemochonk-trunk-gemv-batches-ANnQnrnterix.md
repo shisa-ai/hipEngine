@@ -1,0 +1,1 @@
+2026-12-27 | NemoChonk Nano 95B original / epyc W7900 | Low-bit trunk multiply | Load values and scales rounds ahead; 1 or 4 output columns per wave instead of 2 | Alone, Q4 two rows 9216←3072: 32.3 µs now, 31.6–32.9 with 2 or 4 columns, 37.0 with 1; the other shapes tie or lose | Ahead-loading outputs bit-identical | Reject: not bound by load latency | Kernel microbenchmark

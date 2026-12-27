@@ -250,7 +250,6 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GDN_VERIFY_INPUTS_CONV_VARIANT,
     GDN_VERIFY_INPUTS_VARIANT,
-    GR_DECODE_FUSED_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_DOWN_WMMA_SMALL_M_VARIANT,
     GR_UP_K256_DPP_VARIANT,
@@ -2491,7 +2490,6 @@ class Qwen4ExpGRScratch:
     mixed: DeviceBuffer
     runtime: HipRuntime
     closed: bool = False
-    barrier: DeviceBuffer | None = None
     wmma_partial: DeviceBuffer | None = None
 
     @classmethod
@@ -2508,7 +2506,6 @@ class Qwen4ExpGRScratch:
             raise ValueError("rows, branches, hidden, and low_rank must be positive")
         active_runtime = runtime or get_hip_runtime()
         buffers: list[DeviceBuffer] = []
-        barrier = None
         wmma_partial = None
         try:
             for elements in (
@@ -2519,10 +2516,6 @@ class Qwen4ExpGRScratch:
                 rows * hidden,
             ):
                 buffers.append(malloc(elements * 4, runtime=active_runtime))
-            # Software grid barrier state: arrival counter at 0, generation
-            # word 64 bytes away, zeroed once per scratch lifetime.
-            barrier = malloc(256, runtime=active_runtime)
-            active_runtime.memset(barrier.ptr, 0, 256)
             wmma_partial = malloc(
                 GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low_rank * 4,
                 runtime=active_runtime,
@@ -2530,14 +2523,11 @@ class Qwen4ExpGRScratch:
         except Exception:
             if wmma_partial is not None:
                 free(wmma_partial, runtime=active_runtime)
-            if barrier is not None:
-                free(barrier, runtime=active_runtime)
             for buffer in reversed(buffers):
                 free(buffer, runtime=active_runtime)
             raise
         return cls(
-            *buffers, runtime=active_runtime, barrier=barrier,
-            wmma_partial=wmma_partial,
+            *buffers, runtime=active_runtime, wmma_partial=wmma_partial,
         )
 
     def _borrow(self, owner: DeviceBuffer, rows: int, width: int, itemsize: int) -> DeviceBuffer:
@@ -2566,7 +2556,6 @@ class Qwen4ExpGRScratch:
                 self.gate,
                 self.inject_logits,
                 self.mixed,
-                self.barrier,
                 self.wmma_partial,
             )
         ):
@@ -4158,7 +4147,7 @@ def _qwen4_exp_gr_small_m_wmma_route(
     """Select registered small-M WMMA GR leaves for verify rows 2..8.
 
     Geometry and row thresholds come from measured gfx1151 operator timings:
-    K256 keeps the exact shared-row DPP up at rows 2 and DPP down through row 4,
+    K256 keeps the exact shared-row DPP up and DPP down through row 4,
     K320 keeps the pack8 down through row 3, and every other covered shape uses
     WMMA from row 4 down / row 3 up. Strict verification does not set
     ``verify_scope`` and therefore keeps its existing fallback path.
@@ -4182,7 +4171,7 @@ def _qwen4_exp_gr_small_m_wmma_route(
     split_k = GR_SMALL_M_SPLIT_K
     geometry = (branches, hidden, low_rank)
     if geometry == (4, 2048, 256):
-        down_min_rows, up_min_rows = 5, 3
+        down_min_rows, up_min_rows = 5, 5
     elif geometry == (4, 2560, 320):
         down_min_rows, up_min_rows = 4, 2
     else:
@@ -4282,32 +4271,6 @@ def run_qwen4_exp_gr_read(
         grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
             rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
         )
-        if (write_norm is not None and grid_k256 and 1 <= rows <= 4
-                and scratch.barrier is not None):
-            fused_key = KernelKey(
-                str(down_weight.backend), "gr_decode_fused",
-                down_weight.spec.quant_key, GR_DECODE_FUSED_VARIANT,
-            )
-            if is_registered(fused_key):
-                resolve(
-                    backend=fused_key.backend, layer=fused_key.layer,
-                    quant=fused_key.quant, variant=fused_key.variant,
-                )(
-                    pending_write[0], pending_write[1], pending_write[2],
-                    residual_ptr, norm_weight_ptr, scratch.normalized.ptr, eps,
-                    down_weight.allocation("raw").tensor.ptr,
-                    0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
-                    scratch.low_rank.ptr, scratch.inject_logits.ptr,
-                    up_weight.allocation("raw").tensor.ptr, scratch.mixed.ptr,
-                    scratch.barrier.ptr, rows, pending_write[3],
-                    stream=stream, runtime=active_runtime,
-                )
-                return Qwen4ExpGRReadDeviceResult(
-                    normalized=scratch.normalized,
-                    gate=scratch.gate,
-                    mixed=scratch.mixed,
-                    inject_logits=scratch.inject_logits,
-                )
         if write_norm is not None:
             write_norm(*pending_write[:3], residual_ptr, norm_weight_ptr, scratch.normalized.ptr,
                        eps, rows=rows, block_bf16=pending_write[3],

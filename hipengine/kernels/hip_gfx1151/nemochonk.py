@@ -156,6 +156,13 @@ class NemochonkGlue:
             (src, src_stride, dst, dst_stride, tokens, width, src_offset),
         )
 
+    def gdp_restore(self, table, layers, index, conv_bytes, state_bytes):
+        self._call(
+            "hipengine_nemochonk_gdp_restore",
+            (_V, _I, _I, _I, _I),
+            (table, layers, index, conv_bytes, state_bytes),
+        )
+
     def gdp_conv(self, mixed, conv_weight, history, out, tokens, conv_dim, kernel_size,
                  mixed_stride=None, history_snapshots=0, snapshot_tokens=0):
         if mixed_stride is None:

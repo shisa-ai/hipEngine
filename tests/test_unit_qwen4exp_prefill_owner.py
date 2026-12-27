@@ -52,9 +52,8 @@ def test_allocation_sequence_matches_frozen_census_with_moe_and_barrier_deltas()
             owner, _, field = item["owner"].rpartition(".")
             if field == "mixed" and owner in gr_owners:
                 gr_owners.remove(owner)
-                expected.append({"owner": f"{owner}.barrier", "nbytes": 256})
                 expected.append({"owner": f"{owner}.wmma_partial", "nbytes": partial_bytes})
-                owners[owner.split(".")[0]] += 256 + partial_bytes
+                owners[owner.split(".")[0]] += partial_bytes
         assert not gr_owners
         for name, nbytes in retired.items():
             owners[name.split(".")[0]] -= nbytes

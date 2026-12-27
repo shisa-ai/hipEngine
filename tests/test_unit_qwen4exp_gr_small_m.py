@@ -41,13 +41,9 @@ def test_small_m_route_rejects_unsupported_capabilities(monkeypatch, field, valu
     assert _route(monkeypatch, **kwargs) == (None, None, 0)
 
 
-def test_k256_geometry_selects_wmma_at_measured_row_thresholds(monkeypatch):
-    down, up, split = _route(monkeypatch, rows=2, hidden=2048, low_rank=256)
-    assert down is None and up is None and split == 0
-    down, up, split = _route(monkeypatch, rows=3, hidden=2048, low_rank=256)
-    assert down is None and up.variant == "gr_up_mean_wmma_small_m" and split == 8
-    down, up, split = _route(monkeypatch, rows=4, hidden=2048, low_rank=256)
-    assert down is None and up.variant == "gr_up_mean_wmma_small_m"
+def test_k256_geometry_keeps_the_exact_kernels_through_row_four(monkeypatch):
+    for rows in (2, 3, 4):
+        assert _route(monkeypatch, rows=rows, hidden=2048, low_rank=256) == (None, None, 0)
     down, up, split = _route(monkeypatch, rows=5, hidden=2048, low_rank=256)
     assert down.variant == "gr_down_inject_wmma_small_m"
     assert up.variant == "gr_up_mean_wmma_small_m"

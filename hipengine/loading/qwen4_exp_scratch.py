@@ -81,9 +81,9 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
     score_blocks = (context + config.qsa_compression_ratio - 1) // config.qsa_compression_ratio
 
     def gr(n):
-        # The grid barrier and FP32 split-K partials have fixed capacity.
+        # The FP32 split-K partials have fixed capacity.
         partial = GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low * 4
-        return 4 * n * (2 * branches * h + low + branches + h) + 256 + partial
+        return 4 * n * (2 * branches * h + low + branches + h) + partial
 
     def moe(n):
         compact = n * top_k

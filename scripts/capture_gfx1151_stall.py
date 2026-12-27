@@ -7,8 +7,8 @@ Everything is sampled twice so "frozen" is measured. It never halts waves, reset
 GPU or signals the process, but it does read SQ and CP registers: run it only after a
 stall, never on a round you want to count, because the reads may perturb launching waves.
 Fields that read zero (EXEC, MODE, GPR_ALLOC) mean the wave was busy, not uninitialised.
-The *_identical fields in summary.json cover only this PID's queues; waves cannot be
-attributed, so check other_gpu_processes is empty before trusting the wave fields.
+The *_identical fields in summary.json cover only this PID's queues. The waves are those
+of every process; waves_by_queue says whose they are, by the names under "queues".
 See docs/reference/DEBUG-GFX1151-SERVING-STALL.md.
 """
 from __future__ import annotations
@@ -113,6 +113,11 @@ def waves():
                             found.append(w)
     os.close(fd)
     return found
+
+
+def queue_of(wave):
+    """The hardware queue a wave belongs to, named as in hqds()."""
+    return f"p{wave['HW_ID2'] >> 4 & 3}q{wave['HW_ID2'] & 15}"
 
 
 class Mem:
@@ -228,7 +233,8 @@ def main():
                                   capture_output=True, text=True, timeout=30)
             (a.out / f"regs-{n}.txt").write_text(regs.stdout + regs.stderr)
         pcs = collections.Counter(mem.name(w["PC"], code=True) for w in live)
-        snap = {"t": time.time(), "waves": len(live), "pcs": pcs.most_common(12), "queues": {}}
+        snap = {"t": time.time(), "waves": len(live), "waves_by_queue": collections.Counter(map(queue_of, live)),
+                "pcs": pcs.most_common(12), "queues": {}}
         for name, q in qs:
             if q["ACTIVE"] & 1 and q["VMID"]:
                 size = 2 << (q["PQ_CONTROL"] & 63)
