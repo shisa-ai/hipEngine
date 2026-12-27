@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1151-hy4-release/rates.json",
+  "artifact_key": "hy4",
+  "benchmark": "release-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--output",
+    "/tmp/claude-1000/s/146306182504/scratchpad/rates5/gguf-plain.json",
+    "--family",
+    "hy4",
+    "--model",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "9f9c6e360923cd6b3e7f0718304b9b2f7a85fb02",
+  "family": "hy4",
+  "host": "gfx1151",
+  "id": "2026-12-27-gfx1151-hy4-release-hy4",
+  "measured_at": "2026-12-27",
+  "model": "Hy4 Flash",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/hy4*",
+    "hipengine/chat/hy4*",
+    "hipengine/runtime/hy4*",
+    "hipengine/kernels/hip_gfx1151/hy4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 18.38108074960301,
+      "median": 18.377668111449328,
+      "min": 18.344284398920596,
+      "relative_stdev": 0.0006048005892907844
+    },
+    "prefill_tok_s": {
+      "max": 738.9553809166172,
+      "median": 727.5638325927225,
+      "min": 718.3415461030869,
+      "relative_stdev": 0.011516095377095392
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

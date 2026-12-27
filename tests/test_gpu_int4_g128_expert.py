@@ -65,7 +65,9 @@ class Device:
 # Single rows, one tile +-1, paired tiles +-1, a full chunk, and 4,096 routes.
 @pytest.mark.parametrize("live", [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 512, 4096])
 def test_grouped_projections(live):
-    from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_gate_up, int4_g128_gemm, int4_g128_stage
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
+        int4_g128_gate_up, int4_g128_gather, int4_g128_gemm, int4_g128_stage,
+    )
 
     rng = np.random.default_rng(live)
     n, k, e, limit = 39, 1536 if live == 512 else 512, 3, 2.0
@@ -85,18 +87,25 @@ def test_grouped_projections(live):
     ref_g = np.stack([gate[i] @ v.astype("f8") for i, v in zip(ids[:, 0], x)])
     ref_u = np.stack([up[i] @ v.astype("f8") for i, v in zip(ids[:, 0], x)])
     with Device() as d:
-        xp, sp, gp, upp = d.up(x), d.up(spiky), d.up(gate_raw), d.up(up_raw)
+        gp, upp = d.up(gate_raw), d.up(up_raw)
         src, mask, te, units, tc, route = (d.up(plan[f]) for f in (
             "row_src", "rowmask", "tile_expert", "units", "tile_cnt", "row_route"))
         parts, scale = d.alloc((rows, k), np.float16), d.alloc((rows, k // 256), np.float32)
         out = d.output(live, n)
-        for source, ref in ((sp, ref_s), (xp, ref_g)):
-            int4_g128_stage(source, src, mask, parts, scale, rows, k, **d.opts)
+        for source, ref in ((spiky, ref_s), (x, ref_g)):
+            int4_g128_stage(d.up(source[plan["row_src"]]), mask, parts, scale, rows, k, **d.opts)
             int4_g128_gemm(parts, scale, gp, te, units, tc, route, out + n * 4, rows, n, k, count, **d.opts)
             assert rel_l2(d.read(out, live, n), ref) <= 2e-3
-        fused = d.output(rows, n)
-        int4_g128_gate_up(parts, scale, gp, upp, te, units, tc, fused + n * 4, rows, n, k, count, limit, **d.opts)
-        y = d.read(fused, rows, n)
+        tokens, tokens_scale = d.alloc((live, k + 64), np.float16), d.alloc((live, k // 256), np.float32)
+        int4_g128_stage(d.up(x), 0, tokens, tokens_scale, live, k, by_row=True, **d.opts)
+        int4_g128_gather(tokens, tokens_scale, src, parts, scale, live, rows, k, **d.opts)
+        results = []
+        for rows_of, scales_of, pick in ((parts, scale, {}), (tokens, tokens_scale, dict(row_src=src, tokens=live))):
+            fused = d.output(rows, n)
+            int4_g128_gate_up(rows_of, scales_of, gp, upp, te, units, tc, fused + n * 4, rows, n, k, count, limit, **pick, **d.opts)
+            results.append(d.read(fused, rows, n))
+        y = results[0]
+        np.testing.assert_array_equal(y, results[1])
         assert (y[~valid] == GUARD).all()
         ref = silu_product(ref_g, ref_u, limit)[plan["row_route"][valid]]
         assert rel_l2(y[valid], ref) <= 2e-3
@@ -119,14 +128,13 @@ def test_packed_experts_match_float64():
             v = x[t].astype("f8")
             want[t] += weights[t, r] * (down[i] @ silu_product(gate[i] @ v, up[i] @ v, limit))
     with Device() as d:
-        src, mask, te, units, tc, route = (d.up(plan[f]) for f in (
-            "row_src", "rowmask", "tile_expert", "units", "tile_cnt", "row_route"))
-        parts, packed = d.alloc((rows, n), np.float16), d.alloc((rows, n), np.float16)
-        scale, scales = d.alloc((rows, n // 256), np.float32), d.alloc((rows, n // 256), np.float32)
+        src, te, units, tc, route = (d.up(plan[f]) for f in ("row_src", "tile_expert", "units", "tile_cnt", "row_route"))
+        parts, packed = d.alloc((tokens, n + 64), np.float16), d.alloc((rows, n), np.float16)
+        scale, scales = d.alloc((tokens, n // 256), np.float32), d.alloc((rows, n // 256), np.float32)
         half, out = d.alloc((tokens * routes, n), np.float16), d.output(tokens, n)
-        int4_g128_stage(d.up(x), src, mask, parts, scale, rows, n, **d.opts)
+        int4_g128_stage(d.up(x), 0, parts, scale, tokens, n, by_row=True, **d.opts)
         int4_g128_gate_up(parts, scale, d.up(gate_raw), d.up(up_raw), te, units, tc, packed, rows, n, n, count, limit,
-                          packed_scale=scales, **d.opts)
+                          row_src=src, tokens=tokens, packed_scale=scales, **d.opts)
         int4_g128_gemm(packed, scales, d.up(down_raw), te, units, tc, route, half, rows, n, n, count, half=True, **d.opts)
         int4_g128_weighted_sum(half, d.up(weights), out + n * 4, tokens, routes, n, **d.opts)
         assert rel_l2(d.read(out, tokens, n), want) <= 3e-3
@@ -199,7 +207,7 @@ def test_invalid_geometry_is_rejected_before_launch():
     with Device() as d:
         p = d.alloc((64,), np.float32)
         with pytest.raises(HipError):
-            int4_g128_stage(p, 0, p, p, p, 16, 128, **d.opts)
+            int4_g128_stage(p, 0, p, p, 16, 128, **d.opts)
         with pytest.raises(HipError):
             int4_g128_gemm(p, p, p, p, p, p, 0, p, 8, 32, 256, 1, **d.opts)
         with pytest.raises(HipError):

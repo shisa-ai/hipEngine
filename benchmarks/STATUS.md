@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `bb4ef6b06` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `9981cd1a1` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
@@ -41,7 +41,7 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 
 | Model | Quant | Mode | Prefill | Decode | Tested | Release | Commit | Status | Evidence |
 | --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 3,803.3 | 55.2 |  2026-12-20 | unknown | `41b3f4467` | UNKNOWN | [gemma](results/2026-12-20-gfx1100-release/rates.json) |
+| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 3,803.3 | 55.2 |  2026-12-20 | unknown | `41b3f4467` | REFRESH | [gemma](results/2026-12-20-gfx1100-release/rates.json) |
 | Inkling 2 Mini | GGUF UD-Q4_K_M | AR | 1,502.9 | 53.2 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [packed](results/2026-12-20-gfx1100-release/rates.json) |
 | Maple-Preview | 2-bit MLX | AR | 1,374.7 | 57.2 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [maple](results/2026-12-20-gfx1100-release/rates.json) |
 | Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | AR | 1,125.3 | 35.5 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [muse](results/2026-12-20-gfx1100-release/rates.json) |
@@ -60,7 +60,7 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 | Qwen3.8-27B Dense | GGUF Q4_K_M | MTP | 511.1 | 51.2 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [dense-mtp](results/2026-12-20-gfx1100-release/rates.json) |
 | Qwen3.8-27B Dense | GGUF UD-Q4_K_M | AR | 644.4 | 26.9 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [denseud](results/2026-12-20-gfx1100-release/rates.json) |
 | Qwen3.8-27B Dense | GGUF UD-Q4_K_M | MTP | 608.8 | 44.0 |  2026-12-20 | v0.10.0 | `4f09d3ca4` | REFRESH | [denseud-mtp](results/2026-12-20-gfx1100-release/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 2,831.9 | 98.2 |  2026-12-20 | unknown | `41b3f4467` | UNKNOWN | [q4](results/2026-12-20-gfx1100-release/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 2,831.9 | 98.2 |  2026-12-20 | unknown | `41b3f4467` | REFRESH | [q4](results/2026-12-20-gfx1100-release/rates.json) |
 | Qwen4-35B-A3B | GGUF UD-Q4_K_XL | MTP | 2,608.5 | 124.7 |  2026-12-20 | v0.10.0 | `34c3a1bfa` | REFRESH | [q4-mtp](results/2026-12-20-gfx1100-release/rates.json) |
 
 ## gfx1151 · gfx1151 · ROCm 10.2.0 · 512 input / 129 output
@@ -69,8 +69,9 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 | --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
 | Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 1,896.4 | 43.0 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [gemma](results/2026-12-22-gfx1151-release/rates.json) |
 | Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | Assistant | — | 78.9 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [gemma](results/2026-12-22-gfx1151-mtp/rates.json) |
-| Hy4.1 Flash | Native INT4 | AR | 470.1 | 19.0 |  2026-12-24 | unreleased | `562f7ca34` | REFRESH | [hy41](results/2026-12-24-gfx1151-hy41-release/rates.json) |
-| Hy4.1 Flash | Native INT4 | DFly | — | 37.0 |  2026-12-24 | unreleased | `562f7ca34` | REFRESH | [hy41-dfly](results/2026-12-24-gfx1151-hy41-mtp/rates.json) |
+| Hy4 Flash | GGUF Q4_K_M | AR | 727.6 | 18.4 |  2026-12-27 | unreleased | `9f9c6e360` | REFRESH | [hy4](results/2026-12-27-gfx1151-hy4-release/rates.json) |
+| Hy4.1 Flash | Native INT4 | AR | 859.5 | 19.0 |  2026-12-27 | unreleased | `9f9c6e360` | REFRESH | [hy41](results/2026-12-27-gfx1151-hy4-release/rates.json) |
+| Hy4.1 Flash | Native INT4 | DFly | — | 37.7 |  2026-12-27 | unreleased | `9f9c6e360` | REFRESH | [hy41-dfly](results/2026-12-27-gfx1151-hy41-mtp/rates.json) |
 | Inkling 2 Mini | UD-Q4_K_M | DSpark | — | 34.8 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [packed](results/2026-12-22-gfx1151-mtp/rates.json) |
 | Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | AR | 611.7 | 14.0 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [muse](results/2026-12-22-gfx1151-release/rates.json) |
 | Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | DFlash2 | — | 36.8 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [muse](results/2026-12-22-gfx1151-mtp/rates.json) |

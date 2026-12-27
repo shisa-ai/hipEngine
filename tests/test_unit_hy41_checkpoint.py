@@ -1,6 +1,9 @@
 """Hy4.1 Flash safetensors mapping on a synthetic checkpoint."""
 from __future__ import annotations
 
+import ctypes
+import mmap
+
 import numpy as np
 import pytest
 
@@ -123,6 +126,35 @@ def test_engram_reader_round_trips_selected_rows(loaded):
             reader.read_rows(np.full((1, 4), 36))
     with pytest.raises(RuntimeError, match="closed"):
         reader.read_rows(ids)
+
+
+def test_engram_read_ahead_asks_for_every_page_of_the_rows_once(tmp_path, monkeypatch):
+    from hipengine.loading import hy4_safetensors as module
+
+    page, size = mmap.PAGESIZE, 192
+    path = tmp_path / "table"
+    path.write_bytes(bytes(3000 * page))
+    rows = np.memmap(path, dtype=f"V{size}", mode="r")
+    ids = np.unique(np.concatenate(([0, len(rows) - 1], np.random.default_rng(5).integers(0, len(rows), 4000))))
+    calls, real = [], module._system_call
+
+    def record(number, *arguments):
+        result = real(number, *arguments)
+        if number == module._PROCESS_MADVISE:
+            _, at, count, advice, _ = arguments
+            spans = np.ctypeslib.as_array((ctypes.c_int64 * (2 * count)).from_address(at)).reshape(-1, 2).copy()
+            calls.append((spans, advice, result))
+        return result
+
+    monkeypatch.setattr(module, "_system_call", record)
+    module._read_ahead(rows.ctypes.data + ids * size, size)
+    if not calls or calls[0][2] < 0:
+        pytest.skip("this kernel takes no batched advice about its own process")
+    spans = np.concatenate([c[0] for c in calls])
+    want = {(rows.ctypes.data + int(i) * size + end) // page for i in ids for end in (0, size - 1)}
+    assert len(calls) > 1 and all(len(c[0]) <= 1024 and c[1] == mmap.MADV_WILLNEED for c in calls)
+    assert [c[2] for c in calls] == [len(c[0]) * page for c in calls]  # Accepted in full.
+    assert spans[:, 0].tolist() == [n * page for n in sorted(want)] and (spans[:, 1] == page).all()
 
 
 def test_e4m3_round_trip_picks_the_nearest_representable_value():

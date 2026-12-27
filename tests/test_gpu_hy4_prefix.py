@@ -62,7 +62,7 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
             np.testing.assert_array_equal(warm, cold)
 
 
-@pytest.mark.parametrize("tail", [1, 9, 40])
+@pytest.mark.parametrize("tail", [1, 3, 9, 40])
 @pytest.mark.parametrize("rows", [512, 2048])
 def test_long_window_fork_matches_cold_logits(model, rows, tail):
     from hipengine import LLM

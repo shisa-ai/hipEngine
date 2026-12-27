@@ -27,13 +27,20 @@ def _call(symbol, argtypes, args, stream, library, runtime):
         (runtime or get_hip_runtime()).check(status)
 
 
-def int4_g128_stage(x, row_map, rowmask, parts, scale, rows, k, *, stream=0, library=None, runtime=None):
-    """Stage padded compact rows: two bytes per value, one FP32 scale per 256 values.
+def int4_g128_stage(x, rowmask, parts, scale, rows, k, *, by_row=False, stream=0, library=None, runtime=None):
+    """Stage rows: two bytes per value, one FP32 scale per 256 values.
 
-    A null row map means identity. Masked rows never read their source.
+    Rows that a mask excludes are not read. Compact rows can be picked from the order ``by_row``, in which a row takes
+    64 values more; ``int4_g128_gemm`` takes the other.
     """
-    _call('hipengine_int4_g128_stage', (_P,) * 5 + (_I,) * 2,
-          (x, row_map or 0, rowmask, parts, scale, rows, k), stream, library, runtime)
+    _call('hipengine_int4_g128_stage', (_P,) * 4 + (_I,) * 3,
+          (x, rowmask or 0, parts, scale, rows, k, int(by_row)), stream, library, runtime)
+
+
+def int4_g128_gather(parts, scale, row_src, out, out_scale, tokens, rows, k, *, stream=0, library=None, runtime=None):
+    """Compact row ``r`` from row ``row_src[r]`` of ``tokens`` rows staged ``by_row``."""
+    _call('hipengine_int4_g128_gather', (_P,) * 5 + (_I,) * 3, (parts, scale, row_src, out, out_scale, tokens, rows, k),
+          stream, library, runtime)
 
 
 def int4_g128_gemm(parts, scale, weights, tile_expert, units, tile_cnt, out_row, out, rows, n, k, count, *,
@@ -48,14 +55,20 @@ def int4_g128_gemm(parts, scale, weights, tile_expert, units, tile_cnt, out_row,
 
 
 def int4_g128_gate_up(parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit, *,
-                      packed_scale=0, stream=0, library=None, runtime=None):
+                      row_src=0, tokens=0, packed_scale=0, stream=0, library=None, runtime=None):
     """Both input projections and the clamped SwiGLU, written to live compact rows only.
 
+    With ``row_src``, ``parts`` has ``tokens`` rows staged ``by_row``, and compact row ``r`` is row ``row_src[r]`` of them.
     With ``packed_scale``, ``out`` and it get what ``int4_g128_stage`` makes of the rows: FP16 parts and scales.
     """
-    _call('hipengine_int4_g128_gate_up', (_P,) * 8 + (_I,) * 4 + (ctypes.c_float, _P),
-          (parts, scale, gate, up, tile_expert, units, tile_cnt, out, rows, n, k, count, limit, packed_scale),
+    _call('hipengine_int4_g128_gate_up', (_P,) * 9 + (_I,) * 5 + (ctypes.c_float, _P),
+          (parts, scale, gate, up, tile_expert, units, tile_cnt, row_src, out, tokens, rows, n, k, count, limit, packed_scale),
           stream, library, runtime)
+
+
+def int4_g128_route_tiles(ids, tile_expert, routes, *, stream=0, library=None, runtime=None):
+    """``tile_expert`` of a plan where each of at most 1,024 routes has a tile of its own, from the int64 routes."""
+    _call('hipengine_int4_g128_route_tiles', (_P,) * 2 + (_I,), (ids, tile_expert, routes), stream, library, runtime)
 
 
 def int4_g128_weighted_sum(values, weights, out, tokens, routes, n, *, stream=0, library=None, runtime=None):

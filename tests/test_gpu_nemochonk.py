@@ -495,9 +495,10 @@ def test_index_panel_scores_match_the_generic_scorer(heads, start, pages):
         allocator.free_all()
 
 
-@pytest.mark.parametrize("head_dim,topk,heads", [(256, 2048, 4), (128, 100, 3), (44, 33, 2)])
-def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
-    """Selected keys in shuffled pages, with unused slots."""
+@pytest.mark.parametrize("head_dim,topk,heads", [
+    (256, 2048, 4), (128, 100, 3), (44, 33, 2), (256, None, 4), (128, None, 3), (44, None, 2)])
+def test_fp8_attention_matches_float64(head_dim, topk, heads):
+    """Keys in shuffled pages: selected ones with unused slots, or all of them."""
     from hipengine.core.device import Device
     from hipengine.core.dtype import DType
     from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
@@ -520,7 +521,7 @@ def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
 
     try:
         rng = np.random.default_rng(head_dim)
-        rows, page, pages, blocks = 2, 16, 160, (head_dim + 127) // 128
+        rows, page, pages, blocks = 2, 16, 160 if topk else head_dim // 2, (head_dim + 127) // 128
         live, scale = page * pages, head_dim**-0.5
         table = rng.permutation(pages).astype(np.int32)
         cache, values = [], []
@@ -535,8 +536,12 @@ def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
             assert np.abs(exact - x).max() < 0.3
             cache.append((upload(codes), upload(scales)))
             values.append(exact)
-        index = np.stack([rng.permutation(live)[:topk] for _ in range(rows)]).astype(np.int32)
-        index[1, rng.permutation(topk)[: topk // 3]] = -1
+        if topk:
+            index = np.stack([rng.permutation(live)[:topk] for _ in range(rows)]).astype(np.int32)
+            index[1, rng.permutation(topk)[: topk // 3]] = -1
+        else:
+            index = np.stack([np.where(np.arange(live) < live - rows + row + 1, np.arange(live), -1)
+                              for row in range(rows)])
         q = float32_to_bf16_bits(rng.standard_normal((rows, heads, head_dim)).astype(np.float32))
         device = Device("hip", 0)
         spans = KVLiveSpans.paged_uniform(
@@ -547,9 +552,14 @@ def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
         )
         out = upload(np.zeros_like(q))
         (keys, key_scales), (vals, val_scales) = cache
-        glue.mqa_sparse_attention_fp8_paged(
-            upload(q), keys, vals, key_scales, val_scales, upload(index), out, rows, heads, head_dim, topk, scale,
-            spans, 4, pages)
+        if topk:
+            glue.mqa_sparse_attention_fp8_paged(
+                upload(q), keys, vals, key_scales, val_scales, upload(index), out, rows, heads, head_dim, topk,
+                scale, spans, 4, pages)
+        else:
+            glue.mqa_dense_attention_fp8_paged(
+                upload(q), keys, vals, key_scales, val_scales, out, rows, live - rows, heads, head_dim,
+                scale, spans, 4, pages)
         runtime.stream_synchronize(0)
         found = np.empty_like(q)
         runtime.memcpy(found.ctypes.data, out, found.nbytes, HipMemcpyKind.DEVICE_TO_HOST)

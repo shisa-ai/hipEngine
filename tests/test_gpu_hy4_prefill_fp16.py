@@ -61,7 +61,8 @@ def attention(query, keys, sinks, pos0, window, scale):
     (0, 60, 512, 100), (40, 60, 512, 100),
     (0, 1, 0, 0), (4096, 1, 512, 1023), (4096, 9, 512, 1023), (1536, 9, 0, 0)])
 @pytest.mark.parametrize("sharp", [1., 12.])
-def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
+@pytest.mark.parametrize("packed", [False, True])
+def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp, packed):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention, fused_scratch_bytes
 
     rng, heads, end = np.random.default_rng(pos0 + tokens), 4, pos0 + tokens
@@ -72,10 +73,16 @@ def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
     first = max(0, pos0 - window + 1) if window else 0
     held[np.arange(first, end) % len(held)] = keys[first:]
     with closing(Device()) as d:
-        out = d.alloc(tokens * heads * 512 * 4)
+        pitch, source = (tokens + 63) // 64 * 64, query
+        if packed:  # [head][16 values][row]; rows that pad the last tile must not matter.
+            source = np.full((heads, 36, pitch, 16), np.nan, np.float16)
+            source[:, :, :tokens] = query.reshape(tokens, heads, 36, 16).transpose(1, 2, 0, 3)
+        out = d.alloc(pitch * heads * 512 * 4)
         scratch = d.alloc(fused_scratch_bytes(tokens, heads, (window or end) + tokens))
-        fused_attention(d.put(query), d.put(held), d.put(sinks), out, scratch, tokens, heads, pos0, window, ring, scale)
-        got = d.get(out, (tokens, heads, 512))
+        fused_attention(d.put(source), d.put(held), d.put(sinks), out, scratch, tokens, heads, pos0, window, ring, scale,
+                        packed=packed)
+        got = d.get(out, (tokens, heads, 512)) if not packed else unpack(
+            d.get(out, (heads * 32 * pitch * 8,)).view(np.float16), heads, tokens).astype(np.float64)
     want = attention(query, keys, sinks, pos0, window, scale)
     # What FP16 inputs alone cost in float64. Weights below 6e-8 vanish, so a row that is all sink counts absolutely.
     half = attention(query.astype(np.float16), keys.astype(np.float16), sinks, pos0, window, scale)
@@ -86,7 +93,8 @@ def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
 
 
 @pytest.mark.parametrize("rows, heads, n, k", [
-    (1, 1, 128, 64), (129, 1, 1536, 3072), (300, 1, 48, 1536), (512, 1, 3072, 256), (200, 3, 512, 192), (130, 2, 256, 512)])
+    (1, 1, 128, 64), (129, 1, 1536, 3072), (300, 1, 48, 1536), (512, 1, 3072, 256), (200, 3, 512, 192), (130, 2, 256, 512),
+    (300, 1, 3072, 192), (700, 1, 1040, 128), (513, 3, 528, 64), (2, 40, 48, 192)])
 def test_dense_fp16_matches_float64(rows, heads, n, k):
     from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_fp16, dense_scratch_bytes
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
@@ -107,6 +115,42 @@ def test_dense_fp16_matches_float64(rows, heads, n, k):
     norm = np.linalg.norm(want, axis=-1)
     error = np.linalg.norm(got - want, axis=-1)[norm > 0] / norm[norm > 0]
     assert not got[0, 0].any() and (error < 1e-3).all()
+
+
+@pytest.mark.parametrize("packed, weights", [(True, 0), (False, 0), (False, 1), (False, 2)])
+def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
+    """Batches choose between kernels by their number of tiles, and a prompt can resume with any number of rows."""
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import FLOATS, PANELS, _kernel
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
+
+    rng, rows, heads, n, k, inputs_apart, pitch = np.random.default_rng(7), 700, 4, 256, 512, 704, 768
+    blocks = np.zeros((heads * n, k // 32), np.dtype([("d", "<f2"), ("q", "i1", 32)]))
+    blocks["d"] = rng.uniform(1e-3, 3e-3, blocks.shape)
+    blocks["q"] = rng.integers(-128, 128, (*blocks.shape, 32))
+    x = rng.standard_normal((heads, k // 16, inputs_apart, 16), np.float32).astype(np.float16)
+    gate = rng.standard_normal((heads, n // 16, pitch, 16), np.float32).astype(np.float16)
+    with closing(Device()) as d:
+        panels, inputs, gates, spare = d.put(blocks), d.put(x), d.put(gate), d.alloc(heads * n * k * 2)
+        if weights == FLOATS:
+            panels = d.put((blocks["d"].astype(np.float32)[..., None] * blocks["q"]).reshape(heads * n, k))
+        elif weights == PANELS:
+            source, panels = panels, d.alloc(blocks.nbytes)
+            hy4_pack_dense_panel(source, panels, heads * n, k)
+
+        def run(first, count):
+            size = pitch * heads * n * (2 if packed else 4)
+            out = d.alloc(size)
+            d.runtime.memset(out, 0xFF, size)
+            d.runtime.check(_kernel("_gemm", 6, 10)(
+                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, spare, count, inputs_apart,
+                pitch, heads, n, k, k // 16, n // 16, int(packed), weights, 0))
+            if packed:
+                return d.get(out, (size // 4,)).view(np.uint16).reshape(heads, n // 16, pitch, 16)[:, :, :count]
+            return d.get(out, (pitch, heads, n)).view(np.uint32)[:count].transpose(1, 2, 0)[..., None]
+
+        whole = run(0, rows)
+        for first, count in ((0, 1), (3, 9), (512, 31), (512, 33), (100, 140), (512, 188)):
+            assert np.array_equal(run(first, count), whole[:, :, first:first + count]), (first, count)
 
 
 def unpack(blocks, heads, rows):
@@ -183,7 +227,8 @@ def test_dense_with_other_weight_layouts_matches_float64(floats):
     with closing(Device()) as d:
         stage, scale, out = d.alloc(dense_scratch_bytes(row_pitch(rows), 1, k)), d.alloc(rows * 4), d.alloc(rows * n * 4)
         dense_stage(d.put(x), stage, scale, rows, k)
-        dense_packed(stage, scale, d.put(source), out, rows, n, k, packed=False, weights=FLOATS if floats else BLOCKS)
+        dense_packed(stage, scale, d.put(source), out, rows, n, k, packed=False, weights=FLOATS if floats else BLOCKS,
+                     spare=d.alloc(n * k * 2) if floats else 0)
         got = d.get(out, (rows, n))
     want = x.astype(np.float64) @ w.T
     assert np.linalg.norm(got - want) < 1e-3 * np.linalg.norm(want)
@@ -216,16 +261,45 @@ def test_selected_attention_matches_float64(pos0, tokens):
     assert np.isfinite(got).all() and error.max() < 3e-3 and np.sqrt((error ** 2).mean()) < 1e-3
 
 
-@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9)])
-@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("pos0, tokens", [(2560, 512), (2561, 70), (7003, 33)])
+def test_a_history_that_grows_piece_by_piece_equals_a_new_one(pos0, tokens):
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_selected_attention, selected_scratch_bytes
+
+    rng, before, end, room = np.random.default_rng(pos0), pos0 - 200, pos0 + tokens, pos0 + tokens + 301
+    query = rng.standard_normal((32 * 36 * 512 * 16,), np.float32).astype(np.float16)
+    keys, sinks = rng.standard_normal((end, 576), np.float32), rng.standard_normal(32, np.float32)
+    active = np.sort(np.stack([rng.choice(before // 4, 511, replace=False) for _ in range(512)])).astype(np.int32)
+    with closing(Device()) as d:
+        q, a, s, scratch = d.put(query), d.put(active), d.put(sinks), d.alloc(selected_scratch_bytes(room))
+        new, grown = d.alloc(32 * 512 * 512 * 2), d.alloc(32 * 512 * 512 * 2)
+        run = lambda k, out, tokens, pos0, **part: fused_selected_attention(
+            q, k, a, s, out, scratch, tokens, pos0, 511, 1 / 16, pitch=512, **part)
+        full = d.put(keys)
+        run(full, new, tokens, pos0)
+        want = d.get(new, (32 * 256 * 512,)).view(np.uint32)
+        d.runtime.memset(scratch, 0xFF, selected_scratch_bytes(room))
+        run(full, grown, tokens, pos0, packed=-1, room=room)  # Only the groups that are read; the rest stays NaN.
+        sparse = d.get(grown, (32 * 256 * 512,)).view(np.uint32)
+        d.runtime.memset(scratch, 0xFF, selected_scratch_bytes(room))
+        run(d.put(keys[:pos0]), grown, 200, before, room=room)
+        keys[:pos0 // 4 * 4] = np.nan  # Whole groups of the earlier call are not read again.
+        run(d.put(keys), grown, tokens, pos0, packed=pos0, room=room)
+        got = d.get(grown, (32 * 256 * 512,)).view(np.uint32)
+    rows = lambda v: v.view(np.float16).reshape(32, 32, 512, 16)[:, :, :tokens]
+    assert np.isfinite(rows(want)).all() and np.array_equal(rows(got), rows(want))
+    assert np.array_equal(rows(sparse), rows(want))
+
+
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9), (16380, 9), (70003, 5)])
+@pytest.mark.parametrize("ties", [0, 40, 1])
 def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
 
     rng, groups = np.random.default_rng(pos0), (pos0 + tokens - 1) // 4
     query, pools = rng.standard_normal((tokens, 16, 128), np.float32), rng.standard_normal((groups, 128), np.float32)
     weights = rng.standard_normal((tokens, 16), np.float32)  # Some scores are negative.
-    if ties:
-        pools = pools[rng.integers(0, 40, groups)]
+    if ties:  # Of 40 different scores, or of one: more than a selection can collect before it cuts.
+        pools = pools[rng.integers(0, ties, groups)]
     with closing(Device()) as d:
         scores, active = d.alloc(tokens * groups * 4), d.alloc(tokens * groups * 4)
         index_history(d.put(query), d.put(weights), d.put(pools), scores, active, d.alloc(256 * (16 * tokens + groups)),
@@ -237,3 +311,29 @@ def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
         complete = (pos0 + t) // 4
         best = np.lexsort((np.arange(complete), -got[t, :complete].astype(np.float64)))[:511]
         assert np.array_equal(kept[t], np.sort(best))
+
+
+@pytest.mark.parametrize("ties", [0, 40])
+def test_index_history_selects_a_long_history_as_it_does_for_each_part_of_the_tokens(ties):
+    """Past 16,384 groups, 128 tokens at a time share one buffer of scores."""
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
+
+    pos0, tokens = 70001, 300
+    rng, groups = np.random.default_rng(3), (pos0 + tokens - 1) // 4
+    query, pools = rng.standard_normal((tokens, 16, 128), np.float32), rng.standard_normal((groups, 128), np.float32)
+    weights = rng.standard_normal((tokens, 16), np.float32)
+    if ties:
+        pools = pools[rng.integers(0, ties, groups)]
+    with closing(Device()) as d:
+        scratch, history = d.alloc(256 * (16 * tokens + groups)), d.put(pools)
+
+        def select(first, last):
+            stride = (pos0 + last - 1) // 4
+            active = d.alloc((last - first) * stride * 4)
+            index_history(d.put(query[first:last]), d.put(weights[first:last]), history,
+                          d.alloc((last - first) * stride * 4), active, scratch, last - first, pos0 + first)
+            return d.get(active, (last - first, stride)).view(np.int32)[:, :511]
+
+        whole = select(0, tokens)
+        for first in range(0, tokens, 50):  # Few enough for a buffer of their own.
+            assert np.array_equal(whole[first:first + 50], select(first, first + 50))
