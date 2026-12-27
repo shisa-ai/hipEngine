@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `d908e0716` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `2f9d7167f` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
@@ -11,6 +11,7 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 | Model | Quant | Mode | Prefill | Decode | Tested | Release | Commit | Status | Evidence |
 | --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
 | Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 3,849.0 | 71.1 |  2026-12-27 | unreleased | `45e1b83fb` | REVIEW | [gemma](results/2026-12-27-gfx1100-v0.13.0/rates-a.json) |
+| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | MTP | 3,864.9 | 135.3 |  2026-12-27 | unreleased | `0265899c0` | UNCHANGED | [gemma-mtp](results/2026-12-27-gfx1100-v0.13.0/rates-d.json) |
 | Inkling 2 Mini | GGUF UD-Q4_K_M | AR | 1,507.0 | 53.6 |  2026-12-27 | unreleased | `45e1b83fb` | REVIEW | [packed](results/2026-12-27-gfx1100-v0.13.0/rates-a.json) |
 | Inkling 2 Mini | GGUF UD-Q4_K_M | DSpark | 1,405.2 | 46.7 |  2026-12-27 | unreleased | `45e1b83fb` | REVIEW | [packed-dspark](results/2026-12-27-gfx1100-v0.13.0/rates-a.json) |
 | Maple-Preview | 2-bit MLX | AR | 1,329.7 | 56.4 |  2026-12-27 | unreleased | `45e1b83fb` | REVIEW | [maple](results/2026-12-27-gfx1100-v0.13.0/rates-a.json) |
