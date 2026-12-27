@@ -311,3 +311,29 @@ def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
         complete = (pos0 + t) // 4
         best = np.lexsort((np.arange(complete), -got[t, :complete].astype(np.float64)))[:511]
         assert np.array_equal(kept[t], np.sort(best))
+
+
+@pytest.mark.parametrize("ties", [0, 40])
+def test_index_history_selects_a_long_history_as_it_does_for_each_part_of_the_tokens(ties):
+    """Past 16,384 groups, 128 tokens at a time share one buffer of scores."""
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
+
+    pos0, tokens = 70001, 300
+    rng, groups = np.random.default_rng(3), (pos0 + tokens - 1) // 4
+    query, pools = rng.standard_normal((tokens, 16, 128), np.float32), rng.standard_normal((groups, 128), np.float32)
+    weights = rng.standard_normal((tokens, 16), np.float32)
+    if ties:
+        pools = pools[rng.integers(0, ties, groups)]
+    with closing(Device()) as d:
+        scratch, history = d.alloc(256 * (16 * tokens + groups)), d.put(pools)
+
+        def select(first, last):
+            stride = (pos0 + last - 1) // 4
+            active = d.alloc((last - first) * stride * 4)
+            index_history(d.put(query[first:last]), d.put(weights[first:last]), history,
+                          d.alloc((last - first) * stride * 4), active, scratch, last - first, pos0 + first)
+            return d.get(active, (last - first, stride)).view(np.int32)[:, :511]
+
+        whole = select(0, tokens)
+        for first in range(0, tokens, 50):  # Few enough for a buffer of their own.
+            assert np.array_equal(whole[first:first + 50], select(first, first + 50))

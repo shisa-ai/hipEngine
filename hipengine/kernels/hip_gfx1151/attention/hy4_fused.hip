@@ -599,12 +599,13 @@ __global__ __launch_bounds__(256) void index_scores(const h16* __restrict__ quer
 // The 511 best of the groups complete before each query, by position. Of equal scores the earlier group wins.
 // A row of scores at a depth of 128K tokens is 128 KiB, so it is read as few times as possible: once if its keys fit in
 // local memory. Otherwise a sample of it gives a key that somewhat more than 511 groups should reach, and one more pass
-// collects those. If they turn out too few or too many, as with equal scores, the whole row is searched instead.
-constexpr int kRoom = 4096;
+// collects those, four times 256 groups between barriers. If they turn out too few or too many, as with equal scores,
+// the whole row is searched instead.
+constexpr int kRoom = 4096, kRounds = 4;
 
 __global__ __launch_bounds__(256) void index_select(const float* __restrict__ scores, int* __restrict__ active, int pos0,
                                                     int groups) {
-  __shared__ uint32_t keys[kRoom], bins[256], better[8], equal[8], prefix, rest;
+  __shared__ uint32_t keys[kRoom], bins[256], better[8], equal[8], prefix, rest, hits[kRounds][8];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, t = blockIdx.x, complete = (pos0 + t) / kGroup;
   const float* row = scores + (int64_t)t * groups;
   int* target = active + (int64_t)t * groups;
@@ -677,9 +678,31 @@ __global__ __launch_bounds__(256) void index_select(const float* __restrict__ sc
   need = (uint32_t)(share + 4.f * sqrtf(share)) + 4;
   const uint32_t low = cut((complete + stride - 1) / stride, need, held);
   constexpr int kHalf = kRoom / 2;  // Keys, then their groups.
-  const uint32_t some = keep(complete, low, ~0u, key_of, [&](uint32_t at, int g, uint32_t key) {
-    if (at < kHalf) keys[at] = key, keys[at + kHalf] = g;
-  });
+  uint32_t some = 0;
+  for (int from = tid; from - tid < complete; from += kRounds * 256) {
+    uint32_t key[kRounds], at[kRounds];
+    bool hit[kRounds];
+#pragma unroll
+    for (int r = 0; r < kRounds; ++r) key[r] = from + r * 256 < complete ? key_of(from + r * 256) : 0;
+#pragma unroll
+    for (int r = 0; r < kRounds; ++r) {
+      hit[r] = from + r * 256 < complete && key[r] >= low;
+      const uint32_t mask = __ballot(hit[r]);
+      if (!lane) hits[r][wave] = mask;
+    }
+    sync();
+#pragma unroll
+    for (int r = 0; r < kRounds; ++r)
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (w == wave) at[r] = some + __popcll(hits[r][w] & ((1u << lane) - 1));
+        some += __popcll(hits[r][w]);
+      }
+#pragma unroll
+    for (int r = 0; r < kRounds; ++r)
+      if (hit[r] && at[r] < kHalf) keys[at[r]] = key[r], keys[at[r] + kHalf] = from + r * 256;
+    sync();
+  }
   need = kKept;
   if (some >= kKept && some <= kHalf) {
     const uint32_t found = cut(some, need, held);
@@ -692,7 +715,8 @@ __global__ __launch_bounds__(256) void index_select(const float* __restrict__ sc
 }  // namespace
 
 // query [tokens][16][128], weights [tokens][16] and pools [groups][128] in FP32. active and scores [tokens][groups],
-// with the groups complete before the last token. scratch takes 256 bytes for each query head and group.
+// with the groups complete before the last token. scratch takes 256 bytes for each query head and group. After a long
+// history, scores holds only what the last tokens needed.
 extern "C" int hipengine_hy4_index_history(const float* query, const float* weights, const float* pools, float* scores,
                                            int* active, h16* scratch, int pos0, int tokens, hipStream_t stream) {
   if (!query || !weights || !pools || !scores || !active || !scratch || tokens < 1 || pos0 < kSelected)
@@ -701,8 +725,14 @@ extern "C" int hipengine_hy4_index_history(const float* query, const float* weig
   h16* packed = scratch + (int64_t)heads * kIndexSteps;
   pack_index<<<(heads + 31) / 32, 256, 0, stream>>>(query, scratch, heads);
   pack_index<<<(groups + 31) / 32, 256, 0, stream>>>(pools, packed, groups);
-  index_scores<<<dim3((tokens + kTokens - 1) / kTokens, (groups + kSpan - 1) / kSpan), 256, 0, stream>>>(scratch, packed, weights, scores, tokens, groups);
-  index_select<<<tokens, 256, 0, stream>>>(scores, active, pos0, groups);
+  // Long rows of scores stay in the last-level cache until they are read, if few tokens at a time share one buffer.
+  const int part = groups > 4 * kRoom ? 128 : tokens;
+  for (int at = 0; at < tokens; at += part) {
+    const int n = min(part, tokens - at);
+    index_scores<<<dim3((n + kTokens - 1) / kTokens, (groups + kSpan - 1) / kSpan), 256, 0, stream>>>(
+        scratch + (int64_t)at * kIndexHeads * kIndexSteps, packed, weights + (int64_t)at * kIndexHeads, scores, n, groups);
+    index_select<<<n, 256, 0, stream>>>(scores, active + (int64_t)at * groups, pos0 + at, groups);
+  }
   return hipGetLastError();
 }
 
