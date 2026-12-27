@@ -8,6 +8,11 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
+- **Drafting is faster again with Qwen3.8-27B `UD-Q4_K_M` and `UD-Q4_K_S`.** Since 0.12.0,
+  confident drafts were checked by a slow kernel. On a Radeon Pro W7900 the two decode at 44 and
+  41 tokens/s instead of 36 and 32. Files with other IQ weights gain too.
+- **Qwen4-35B-A3B reads prompts faster on Radeon RX 7900 and Pro W7900.** With `UD-IQ3_XXS`,
+  512 tokens are read at about 3,300 instead of 2,970 tokens/s on a W7900.
 - **Qwen4-35B-A3B with 256Ki context on 24 GB.** The `UD-IQ3_XXS` quantization now runs
   with its full 262,144 tokens on an RX 7900 XTX, with room for the DFlash2 drafter. The
   server failed to start with this file before. Two faults that could give wrong text are

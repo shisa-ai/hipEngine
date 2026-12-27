@@ -421,8 +421,8 @@ and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochon
 With one resident slot the scheduler processes up to 16,384 prompt tokens per
 chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
-On a W7900 with 14 of 28 expert banks spilled, `d3ba1ed5b2` decodes at 96
-tok/s plain and 118 tok/s with MTP depth 1, over the
+On a W7900 with 14 of 28 expert banks spilled, `dd642f974d` decodes at 100
+tok/s plain and 123 tok/s with MTP depth 1, over the
 [18 prompts and settings of the Radeon campaign](../campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview).
 
 Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):

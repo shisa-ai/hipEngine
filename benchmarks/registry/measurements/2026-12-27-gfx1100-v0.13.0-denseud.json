@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-27-gfx1100-v0.13.0/rates-b.json",
+  "artifact_key": "denseud",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "dense",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "denseud.json"
+  ],
+  "commit": "8232f3f0475d7153eb2ede18741804f88552c50b",
+  "family": "qwen38",
+  "host": "gfx1100",
+  "id": "2026-12-27-gfx1100-v0.13.0-denseud",
+  "measured_at": "2026-12-27",
+  "model": "Qwen3.8-27B Dense",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/llama_dense*",
+    "hipengine/generation/qwen38*",
+    "hipengine/chat/qwen38*",
+    "hipengine/runtime/llama_dense*",
+    "hipengine/kernels/**/*dense*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 27.899045422681507,
+      "median": 27.7867395584498,
+      "min": 27.508401978234467,
+      "relative_stdev": 0.003296948719059931
+    },
+    "prefill_tok_s": {
+      "max": 723.5571339457739,
+      "median": 712.8366783824466,
+      "min": 710.6079542953819,
+      "relative_stdev": 0.005533281672775229
+    },
+    "wall_s": {
+      "max": 5.373633609000535,
+      "median": 5.324936741999409,
+      "min": 5.298304198004189,
+      "relative_stdev": 0.0032243648436350927
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
