@@ -157,24 +157,23 @@ def test_shipped_policy_routes_the_local32_owner():
     assert out.key.variant == "local32_gemv_bf16_bf16_out"
 
 
-def test_route_declines_above_four_rows():
-    """The decode owner serves rows 1 and the verifier sibling rows 2-4.
+def test_route_declines_above_six_rows():
+    """The decode owner serves rows 1 and the verifier sibling rows 2-6.
 
-    Rows 5 and up have no local32 owner (the native target bucket stops at
-    B3), and the prefill owners stay put.
+    Rows 7 and up have no local32 owner, and the prefill owners stay put.
     """
     from hipengine.kernels.hip_gfx1100.quant import gguf_iq_source_mmq_prefill as iq_mmq
     with iq_mmq.iq_dense_mmq_session(True):
-        for rows in (5, 8, 512):
+        for rows in (7, 8, 512):
             out = _dispatch(rows=rows)
             assert out.key.variant == _parent_variant(rows), rows
 
 
-def test_route_selects_the_verifier_sibling_for_rows_two_to_four():
-    """Rows 2-4 take the local32 verifier sibling under the shipped policy."""
+def test_route_selects_the_verifier_sibling_for_rows_two_to_six():
+    """Rows 2-6 take the local32 verifier sibling under the shipped policy."""
     from hipengine.kernels.hip_gfx1100.quant import gguf_iq_source_mmq_prefill as iq_mmq
     with iq_mmq.iq_dense_mmq_session(True):
-        for rows in (2, 3, 4):
+        for rows in (2, 3, 4, 5, 6):
             out = _dispatch(rows=rows)
             assert out.key.variant == "local32_rows_gemv_bf16_bf16_out", rows
             assert out.abi == "raw"

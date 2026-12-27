@@ -1289,7 +1289,7 @@ extern "C" int hipengine_gguf_iq4_xs_local32_gemv(const void* x,
     }
 }
 
-// Verifier sibling (2026-09-12): rows 2-4 of the same local32 owners. ROWS is
+// Verifier sibling (2026-09-12): rows 2-6 of the same local32 owners. ROWS is
 // a template parameter, so every row keeps the rows == 1 accumulation order and
 // each row's output is bit-identical to the rows == 1 owner's output for that
 // row. The host keeps the strict per-row GEMV registered as the fallback.
@@ -1347,14 +1347,16 @@ int launch_iq_split_local32_rows(const void* x, const void* w, void* out,
 extern "C" int hipengine_gguf_iq4_xs_local32_rows_gemv(const void* x,
     const void* w, void* out, int64_t rows, int64_t K, int64_t N,
     int waves, void* stream) {
-    if (!x || !w || !out || rows < 2 || rows > 4 || K <= 0 || K % 256
+    if (!x || !w || !out || rows < 2 || rows > 6 || K <= 0 || K % 256
         || N <= 0 || N % 8)
         return int(hipErrorInvalidValue);
     const hipStream_t s = (hipStream_t)stream;
     switch (rows) {
         case 2: return launch_iq4_xs_local32_rows<2>(x, w, out, K, N, waves, s);
         case 3: return launch_iq4_xs_local32_rows<3>(x, w, out, K, N, waves, s);
-        default: return launch_iq4_xs_local32_rows<4>(x, w, out, K, N, waves, s);
+        case 4: return launch_iq4_xs_local32_rows<4>(x, w, out, K, N, waves, s);
+        case 5: return launch_iq4_xs_local32_rows<5>(x, w, out, K, N, waves, s);
+        default: return launch_iq4_xs_local32_rows<6>(x, w, out, K, N, waves, s);
     }
 }
 
@@ -1371,7 +1373,7 @@ extern "C" int hipengine_gguf_iq4_xs_local32_rows_col2_gemv(const void* x,
 extern "C" int hipengine_gguf_iq_split_local32_rows_gemv(const void* x,
     const void* w, void* out, int64_t rows, int64_t K, int64_t N,
     int quant, int waves, void* stream) {
-    if (!x || !w || !out || rows < 2 || rows > 4 || K <= 0 || K % 256
+    if (!x || !w || !out || rows < 2 || rows > 6 || K <= 0 || K % 256
         || N <= 0 || N % 8)
         return int(hipErrorInvalidValue);
     if (quant != 2 && quant != 4 && quant != 5 && quant != 6)
@@ -1382,7 +1384,9 @@ extern "C" int hipengine_gguf_iq_split_local32_rows_gemv(const void* x,
     switch (rows) {
         case 2: return launch_iq_split_local32_rows<2>(x, w, out, K, N, quant, waves, s);
         case 3: return launch_iq_split_local32_rows<3>(x, w, out, K, N, quant, waves, s);
-        default: return launch_iq_split_local32_rows<4>(x, w, out, K, N, quant, waves, s);
+        case 4: return launch_iq_split_local32_rows<4>(x, w, out, K, N, quant, waves, s);
+        case 5: return launch_iq_split_local32_rows<5>(x, w, out, K, N, quant, waves, s);
+        default: return launch_iq_split_local32_rows<6>(x, w, out, K, N, quant, waves, s);
     }
 }
 
@@ -1408,14 +1412,16 @@ int launch_iq4_nl_local32_rows(const void* x, const void* w, void* out,
 extern "C" int hipengine_gguf_iq4_nl_local32_rows_gemv(const void* x,
     const void* w, void* out, int64_t rows, int64_t K, int64_t N,
     int waves, void* stream) {
-    if (!x || !w || !out || rows < 2 || rows > 4 || K <= 0 || K % 256
+    if (!x || !w || !out || rows < 2 || rows > 6 || K <= 0 || K % 256
         || N <= 0 || N % 8)
         return int(hipErrorInvalidValue);
     const hipStream_t s = (hipStream_t)stream;
     switch (rows) {
         case 2: return launch_iq4_nl_local32_rows<2>(x, w, out, K, N, waves, s);
         case 3: return launch_iq4_nl_local32_rows<3>(x, w, out, K, N, waves, s);
-        default: return launch_iq4_nl_local32_rows<4>(x, w, out, K, N, waves, s);
+        case 4: return launch_iq4_nl_local32_rows<4>(x, w, out, K, N, waves, s);
+        case 5: return launch_iq4_nl_local32_rows<5>(x, w, out, K, N, waves, s);
+        default: return launch_iq4_nl_local32_rows<6>(x, w, out, K, N, waves, s);
     }
 }
 
@@ -1444,7 +1450,7 @@ extern "C" int hipengine_gguf_iq_dense(const void* x,const void* w,void* out,
 // are the same RNE conversion gguf_bf16_add_kernel performs). The composite
 // therefore replaces [owner, gguf_bf16_add] bit-for-bit at rows=1.
 //
-// Host validation keeps rows==1: the parents' verifier siblings (rows 2-4)
+// Host validation keeps rows==1: the parents' verifier siblings (rows 2-6)
 // have no residual variant, and GGUF_LINEAR_RESIDUAL_MAX_ROWS_BY_QUANT caps
 // these quants at rows 1 so the residual path never asks for one.
 

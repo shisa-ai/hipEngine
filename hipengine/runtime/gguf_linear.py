@@ -13835,8 +13835,9 @@ def _iq_dense_decode_dispatch(
     """Select the backend-declared dense raw-IQ owner for the caller's rows.
 
     ``rows == 1`` is the decode owner (``GGUF_IQ_DENSE_DECODE_POLICY``) and
-    arrives under the ``gemv_bf16_bf16_out`` parent; ``rows`` 2-4 is its
-    verifier sibling (``GGUF_IQ_DENSE_VERIFY_POLICY``) and arrives under the
+    arrives under the ``gemv_bf16_bf16_out`` parent; the rows its
+    policy declares (2-6) go to its verifier sibling
+    (``GGUF_IQ_DENSE_VERIFY_POLICY``) and arrives under the
     ``prefill_bf16_bf16_out`` alias, because above one row the strict per-row
     GEMV is reached through the prefill name until a prefill policy claims it
     (that policy starts at 8 rows, so at verifier row counts the alias still
@@ -13855,12 +13856,10 @@ def _iq_dense_decode_dispatch(
         if dispatch.key.variant != "gemv_bf16_bf16_out":
             return dispatch
         policy_name = "GGUF_IQ_DENSE_DECODE_POLICY"
-    elif 2 <= rows <= 4:
+    else:
         if dispatch.key.variant != "prefill_bf16_bf16_out":
             return dispatch
         policy_name = "GGUF_IQ_DENSE_VERIFY_POLICY"
-    else:
-        return dispatch
     if iq_dense_mmq_workspace() is None:
         return dispatch
     # Per-slot quality admission (the decode sibling of the prefill pin):
@@ -13882,6 +13881,8 @@ def _iq_dense_decode_dispatch(
         return dispatch
     entry = policy.get(dispatch.key.quant)
     if not isinstance(entry, Mapping):
+        return dispatch
+    if rows > 1 and not entry["min_rows"] <= rows <= entry["max_rows"]:
         return dispatch
     key = KernelKey(
         dispatch.key.backend,

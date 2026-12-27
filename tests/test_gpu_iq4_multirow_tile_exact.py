@@ -16,7 +16,7 @@ from hipengine.kernels.hip_gfx1100.quant import gguf_iq_dense as iq
 from tests.test_gpu_gguf_iq_local32_rows import bf16, bf16_f32
 
 
-@pytest.mark.parametrize('rows', [2, 3, 4])
+@pytest.mark.parametrize('rows', [2, 3, 4, 5, 6])
 @pytest.mark.parametrize('waves', [1, 2, 4])
 @pytest.mark.parametrize('k,n', [(256, 8), (1024, 24), (5120, 128)])
 def test_iq4_row_tiles_match_scalar_rows_and_cpu(rows, waves, k, n):
