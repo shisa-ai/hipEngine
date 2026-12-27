@@ -48,6 +48,10 @@ def matrix(root, int4, paro):
         jobs['tiny_' + quant] = ('dense', gguf / f'Qwen3.5-0.8B-{quant}.gguf')
     for quant in ('Q3_K_M', 'Q4_K_S'):
         jobs['ud_' + quant] = ('ud', gguf / f'Qwen3.6-35B-A3B-UD-{quant}.gguf')
+    jobs['q4_UD-IQ3_XXS'] = ('q4', q4 / 'UD-IQ3_XXS')
+    jobs['q4_UD-IQ3_XXS-mtp'] = ('q4-mtp', q4 / 'UD-IQ3_XXS', *jobs['q4-mtp'][2:])
+    jobs['nemo'] = ('nemo', root / 'hf/NemoChonk-Nano-95B-A7B-Preview')
+    jobs['nemo-mtp'] = (*jobs['nemo'], '--mtp')
     return jobs
 
 

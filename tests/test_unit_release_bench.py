@@ -22,6 +22,9 @@ def test_release_matrix_distinguishes_quants_and_drafters(tmp_path):
     assert jobs['packed-dspark'][1] == jobs['packed'][1]
     assert jobs['paro-mtp'][1] == tmp_path / 'paro'
     assert jobs['ornith-mtp'][2] == '--mtp'
+    assert jobs['q4_UD-IQ3_XXS-mtp'][1] == jobs['q4_UD-IQ3_XXS'][1] != jobs['q4'][1]
+    assert jobs['q4_UD-IQ3_XXS-mtp'][2] == jobs['q4-mtp'][2]
+    assert jobs['nemo-mtp'] == (*jobs['nemo'], '--mtp')
 
 
 def test_release_summary_drops_warmup_and_rejects_incomplete_matrix():
