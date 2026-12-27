@@ -78,7 +78,7 @@ class Qwen4ExpGGUFModel:
             name="gguf_qwen4exp_mtp_bf16_c1_discrete",
             kv_storage="bf16",
             backends=(("hip_gfx1100", "gfx1100"),),
-            max_candidate_count=4,
+            max_candidate_count=7,
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
             sampling_modes=("greedy_fast", "processed_argmax", "sampled"),

@@ -72,7 +72,7 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
     try:
         for rows in (2, 3, 4):
             assert callable(select(gate, gate, rows, 2048, 512))
-        for rows in (1, 5, 16):
+        for rows in (1, 9, 16):
             assert select(gate, gate, rows, 2048, 512) is None
         for up in (weight('gguf_q5_k'), weight(layout='packed'), weight(backend='other')):
             assert select(gate, up, 3, 2048, 512) is None
@@ -90,9 +90,9 @@ def test_verify_combine_requires_grouped_eight_way_rows_and_registered_backend()
     scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
     token = scope.set({})
     try:
-        for rows in (1, 2, 3, 4):
+        for rows in (1, 2, 3, 4, 5, 8):
             assert callable(select('hip_gfx1100', rows, 8))
-        for rows, top_k in ((0, 8), (5, 8), (3, 7), (3, 9)):
+        for rows, top_k in ((0, 8), (9, 8), (3, 7), (3, 9)):
             assert select('hip_gfx1100', rows, top_k) is None
         assert select('unregistered_backend', 3, 8) is None
     finally:

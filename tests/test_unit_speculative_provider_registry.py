@@ -170,7 +170,7 @@ def test_qwen4_discrete_mtp_is_explicit_and_bounded():
     assert resolve_speculative_provider_candidate_budget(
         'qwen4_exp_mtp', target_model='qwen4_exp_gguf', backend='hip_gfx1100', quant=quant,
     ) == 3
-    for depth in (1, 2, 3, 4, 5):
+    for depth in (1, 4, 7, 8):
         key = SpeculativeMTPServingKey(
             artifact_sha256=None, artifact_size_bytes=None, content_verified=False,
             backend='hip_gfx1100', target_arch='gfx1100', weight_quant=quant,
@@ -178,7 +178,7 @@ def test_qwen4_discrete_mtp_is_explicit_and_bounded():
             resident_capacity=1, candidate_budget=depth, sampling_mode='greedy_fast', memory_fit=True,
         )
         plan = QWEN4_EXP_GGUF.resolve_speculative_mtp_serving_plan(key=key, request_mode='explicit')
-        assert plan.admitted is (depth <= 4)
+        assert plan.admitted is (depth <= 7)
         assert not plan.automatic_eligible
 
 

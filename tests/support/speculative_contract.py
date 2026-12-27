@@ -617,7 +617,7 @@ def _qwen4(monkeypatch, provider_module: str, provider_name: str) -> Case:
     provider_class = getattr(module, provider_name)
     config = SpeculativeProviderConfig(provider_class.provider_name, "unused", BUDGET)
     if provider_module == "qwen4_dflash2":
-        monkeypatch.setattr(module, "Qwen4DFlash2Draft", lambda runner, path: Drafter())
+        monkeypatch.setattr(module, "Qwen4DFlash2Draft", lambda runner, path, adaptive: Drafter())
         provider = provider_class(target_generator=generator, config=config)
     else:
         provider = provider_class(target_generator=generator, config=config,

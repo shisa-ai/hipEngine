@@ -15,12 +15,12 @@ def test_pending_write_ignores_retired_switch(monkeypatch, legacy, rows):
     assert runtime._qwen4_exp_gr_defer_write(None,rows,11,22,33) is False
 
 
-@pytest.mark.parametrize('rows', [1, 2, 3, 4, 5, 8, 37])
+@pytest.mark.parametrize('rows', [1, 2, 3, 4, 5, 8, 9, 37])
 def test_narrow_verifier_defers_both_writes_only_in_scope(rows):
     assert runtime._qwen4_exp_gr_pending_write(rows, 11, 22, 33) is None
     token = runtime._VERIFY_GR_DECODE_ROWS.set(True)
     try:
-        narrow = 2 <= rows <= 4
+        narrow = 2 <= rows <= 8
         assert runtime._qwen4_exp_gr_pending_write(rows, 11, 22, 33) == (
             (11, 22, 33, False) if narrow else None
         )

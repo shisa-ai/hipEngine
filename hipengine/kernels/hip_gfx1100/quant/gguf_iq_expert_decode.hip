@@ -177,7 +177,8 @@ __global__ void dense_gemv_kernel(
 template <int Q, int ROWS>
 int launch_dense(const float*& x, const uint8_t* weight, float*& out, int K, int N,
                  hipStream_t stream) {
-  constexpr int COLS = ROWS > 2 ? 4 : 8;
+  // Wider tiles than these run out of registers.
+  constexpr int COLS = ROWS > 6 ? 2 : ROWS > 2 ? 4 : 8;
   hipLaunchKernelGGL((dense_gemv_kernel<Q, COLS, ROWS>), dim3(N / COLS), dim3(32), 0, stream,
                      x, weight, out, K, N);
   x += static_cast<int64_t>(ROWS) * K;
@@ -185,13 +186,17 @@ int launch_dense(const float*& x, const uint8_t* weight, float*& out, int K, int
   return static_cast<int>(hipGetLastError());
 }
 
-// Rows run in groups of four and one shorter group.
+// Rows run in groups of eight and one shorter group.
 template <int Q>
 int launch_dense_rows(const float* x, const uint8_t* weight, float* out, int rows, int K, int N,
                       hipStream_t stream) {
   int error = 0;
-  for (; rows >= 4 && !error; rows -= 4) error = launch_dense<Q, 4>(x, weight, out, K, N, stream);
+  for (; rows >= 8 && !error; rows -= 8) error = launch_dense<Q, 8>(x, weight, out, K, N, stream);
   if (error) return error;
+  if (rows == 7) return launch_dense<Q, 7>(x, weight, out, K, N, stream);
+  if (rows == 6) return launch_dense<Q, 6>(x, weight, out, K, N, stream);
+  if (rows == 5) return launch_dense<Q, 5>(x, weight, out, K, N, stream);
+  if (rows == 4) return launch_dense<Q, 4>(x, weight, out, K, N, stream);
   if (rows == 3) return launch_dense<Q, 3>(x, weight, out, K, N, stream);
   if (rows == 2) return launch_dense<Q, 2>(x, weight, out, K, N, stream);
   if (rows == 1) return launch_dense<Q, 1>(x, weight, out, K, N, stream);

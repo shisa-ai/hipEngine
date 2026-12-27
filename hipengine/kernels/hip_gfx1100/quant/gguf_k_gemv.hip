@@ -2887,7 +2887,7 @@ __global__ void q8_shared_down_combine_kernel(
   constexpr int N = 2048;
   const int tid = threadIdx.x;
   __shared__ float totals[ROWS * 8];
-  __shared__ int inverse[32];
+  __shared__ int inverse[ROWS * 8];
   if (tid < ROWS * 8) inverse[sorted_lanes[tid]] = tid;
   gguf_k_pack8_rows_block<float, float, 8, ROWS, true>(
       x, weight, nullptr, K, N, blockIdx.x, totals);
@@ -8506,6 +8506,10 @@ extern "C" int hipengine_qwen4_exp_shared_down_combine(
     SHARED_DOWN_COMBINE_CASE(2);
     SHARED_DOWN_COMBINE_CASE(3);
     SHARED_DOWN_COMBINE_CASE(4);
+    SHARED_DOWN_COMBINE_CASE(5);
+    SHARED_DOWN_COMBINE_CASE(6);
+    SHARED_DOWN_COMBINE_CASE(7);
+    SHARED_DOWN_COMBINE_CASE(8);
     default: return hipErrorInvalidValue;
   }
 #undef SHARED_DOWN_COMBINE_CASE
@@ -8522,6 +8526,10 @@ extern "C" int hipengine_qwen4_exp_shared_verify_gate(
     case 2: q8_shared_verify_gate_kernel<2><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 3: q8_shared_verify_gate_kernel<3><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 4: q8_shared_verify_gate_kernel<4><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 5: q8_shared_verify_gate_kernel<5><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 6: q8_shared_verify_gate_kernel<6><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 7: q8_shared_verify_gate_kernel<7><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 8: q8_shared_verify_gate_kernel<8><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     default: return hipErrorInvalidValue;
   }
   return hipGetLastError();

@@ -25,7 +25,8 @@ _LAYOUTS = {
 
 @pytest.mark.parametrize("quant", sorted(DENSE_UNPACK_QUANTS))
 @pytest.mark.parametrize(("rows", "features", "columns"), (
-    (98, 2048, 520), (130, 256, 8192), (17, 512, 2048), (1, 256, 8)))
+    (98, 2048, 520), (130, 256, 8192), (17, 512, 2048), (1, 256, 8),
+    *((rows, 512, 64) for rows in range(2, 9))))
 def test_unpacked_product_matches_the_float64_reference(quant, rows, features, columns) -> None:
     try:
         ctypes.CDLL("libamdhip64.so")

@@ -444,8 +444,10 @@ def test_verify_rows_workspace_replay_omits_matrix_snapshot(monkeypatch):
     matrix_bytes = 48 * 128 * 128 * 4
     conv_bytes = (2 * 16 * 128 + 48 * 128) * 4 * 4
     record_bytes = (64 * 128 + 3 * 48) * 4
-    assert buffers['replay_records'].nbytes == 4 * record_bytes
-    assert buffers['gdn_conv_rows'].nbytes == 4 * conv_bytes
+    # Sized for the widest block at once: growing would drop the recorded replays.
+    assert buffers['replay_records'].nbytes == 8 * record_bytes
+    assert buffers['gdn_conv_rows'].nbytes == 8 * conv_bytes
+    assert runner._verify_rows_workspace(8, replay=True) is buffers
     assert 'gdn_matrix_rows' not in buffers
     assert runner._verify_rows_replay is True
 

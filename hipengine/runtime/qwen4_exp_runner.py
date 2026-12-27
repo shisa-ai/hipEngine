@@ -4045,7 +4045,7 @@ def _qwen4_exp_gr_pending_write(
     `tests/test_gpu_qwen4exp_gr_write_norm.py`.
     """
 
-    if rows < 1024 and not (2 <= rows <= 4 and _VERIFY_GR_DECODE_ROWS.get()):
+    if rows < 1024 and not (2 <= rows <= 8 and _VERIFY_GR_DECODE_ROWS.get()):
         return None
     return (int(source_ptr), int(block_ptr), int(logits_ptr), False)
 
@@ -7500,7 +7500,7 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     supported = (rows == 1 and AR_CAPTURE.get()) or (
-        2 <= rows <= 4 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
+        2 <= rows <= 8 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
     if not supported or (hidden, ffn) != (2048, 512):
         return None
     if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
@@ -7539,7 +7539,7 @@ def _verify_replay_kernel(backend: str):
 
 
 def _verify_combine_kernel(backend: str, rows: int, top_k: int):
-    if top_k != 8 or not 1 <= rows <= 4 or _GDN_STATE_ROWS_CAPTURE.get() is None:
+    if top_k != 8 or not 1 <= rows <= 8 or _GDN_STATE_ROWS_CAPTURE.get() is None:
         return None
     key = KernelKey(backend, 'weighted_lanes_sum+shared_gate_combine', 'bf16', 'top8')
     if not is_registered(key):
@@ -9910,7 +9910,7 @@ def run_qwen4_exp_moe(
         )
     shared_down = weights["shared_down"]
     fused_shared_combine = None
-    if (verify_combine is not None and 2 <= rows <= 4
+    if (verify_combine is not None and 2 <= rows <= 8
             and (hidden, ffn) == (2048, 512)
             and shared_down.spec.quant_key == 'gguf_q8_0'
             and shared_down.spec.layout == LAYOUT_RAW_GGUF
@@ -12942,6 +12942,9 @@ class Qwen4ExpGGUFResidentModelRunner:
                 and getattr(self, "_verify_rows_replay", False) == replay):
             return self._verify_rows_buffers
         assert self.state is not None
+        if replay:
+            # Growing it would drop every width recorded so far.
+            rows = 8
         cfg = self.config
         matrix, conv = self._state_row_strides()
         gdn_layers = len(self.gdn_bindings)

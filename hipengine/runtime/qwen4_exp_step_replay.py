@@ -22,7 +22,7 @@ def verify_replay_plan(runner, start, rows):
     policy = runner.qsa_flash_prefill_policy
     if runner.mixed_taps and not hasattr(runner.mixed_taps, 'replay_key'):
         return None
-    if (rows not in (3, 4) or not runner.qsa_batched_selection
+    if (not 2 <= rows <= 8 or not runner.qsa_batched_selection
             or not getattr(policy, 'split_sparse', False) or not runner.index_states
             or runner.config.attention_head_count != 16):
         return None

@@ -2017,8 +2017,8 @@ def qwen4_exp_shared_down_combine(
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
     """Project shared-expert down and combine routed/shared outputs."""
-    if not 2 <= rows <= 4:
-        raise ValueError("fused shared down combine requires 2..4 rows")
+    if not 2 <= rows <= 8:
+        raise ValueError("fused shared down combine requires 2..8 rows")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(
@@ -2042,8 +2042,8 @@ def qwen4_exp_shared_verify_gate(
     """Apply Q8_0 SiLU(gate) * up and optionally project a dense F32 gate vector."""
     if bool(scalar_ptr) != bool(logits_ptr):
         raise ValueError('shared scalar weight and logits must be supplied together')
-    if not 1 <= rows <= 4:
-        raise ValueError("shared gate requires 1..4 rows")
+    if not 1 <= rows <= 8:
+        raise ValueError("shared gate requires 1..8 rows")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_shared_verify_gate",
