@@ -132,7 +132,7 @@ def test_branch_checkpoint_preserves_rowsplit_window_phase():
     from hipengine.generation.qwen4_exp_serving_prefix import FlashNextStops
 
     rows, heads, dim = 1295, 32, 128
-    split = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048), rows).split(0, 769, rows)
+    split = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048)).split(0, 769, rows)
     assert 0 < split <= 769
     rng = np.random.default_rng(412)
     inputs = [rng.normal(0, 0.1, (rows, k)).astype(np.float32)
