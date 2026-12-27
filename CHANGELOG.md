@@ -8,148 +8,59 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## v0.13.0 - 2026-12-28
 
-This release was tested on Radeon 8060S (`gfx1151`), Radeon Pro W7900 and RX 7900 XTX
-(`gfx1100`). Speeds are for one request unless noted.
+This release completes the engine refactor started in v0.12.0. Models now share code for
+prefix caching, speculative decoding, sampling and request batching.
 
-### Before you upgrade
+It also adds support for Hy4.1 Flash and NemoChonk Flash 422B on Strix Halo and NemoChonk
+Nano on Radeon Pro W7900, and speeds up Qwen4, Qwen3.6, Qwen3.8 and NemoChonk Nano.
 
-- **The Loom compiler installs by default.** Qwen4-35B-A3B needs it for its fastest kernels
-  and ran slower without saying so. On a Radeon 8060S it now reads prompts of 4,096 tokens
-  5 % faster, and text can differ from before within rounding. This applies to x86-64 Linux
-  with Python 3.12 or newer.
-  On systems older than glibc 2.39, install from source with Python 3.11
-  ([details](docs/LOOM.md)).
-- **Longer context by default.** Hy4.1, Laguna, Maple, Muse Glimmer, Gemma 4, NemoChonk
-  and VibeVoice started with 4,096 to 32,768 tokens unless you asked for more. They now
-  start with the model's full length, or as much as half of the free memory holds. Set
-  `--max-context-tokens` to use less memory. See
-  [Context length](docs/API.md#context-length).
-- **What ends an answer is no longer in its text.** `LLM.generate()` left the end token
-  (`<|im_end|>`) or your stop in the text for Qwen, NemoChonk, Maple and Inkling 2;
-  streams did not. `generated_token_ids` still has every token.
-- **One rule for the end of an answer.** `min_tokens` holds back only the model's end
-  token, and a stop that you name always ends the answer. The model's end token is reported
-  as `eos` by all but Gemma 4 and Muse Glimmer. `matched_stop` names your stop string in
-  streams too. NemoChonk servers accept `min_tokens`.
-- **One rule for seeds.** A seed now draws the same numbers with the GPU sampler, the
-  host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
-  request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.
-  Gemma 4 keeps its own random numbers.
-- **Full context.** The error now uses OpenAI's words, "maximum context length is N
-  tokens", which agents recognize to shorten a conversation.
+Tested on Radeon 8060S (`gfx1151`), Radeon Pro W7900 and RX 7900 XTX (`gfx1100`).
+All speeds are tok/s for one request.
 
-### New
+### New models and hardware
 
-- **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
-  GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
-  628 tok/s and then generates about 16 tok/s. See the
-  [model page](docs/model-cards/MODEL-NEMOCHONK-FLASH.md).
-- **NemoChonk Nano on `gfx1100`.** It now also runs on a Radeon Pro W7900. Experts that do
-  not fit on the card stay in system memory, and the ones in use are kept on the card.
-- **Qwen4-35B-A3B with 256Ki context on 24 GB.** The `UD-IQ3_XXS` quantization now runs
-  with its full 262,144 tokens on an RX 7900 XTX, with room for the DFlash2 drafter. The
-  server failed to start with this file before. Two faults that could give wrong text are
-  fixed too: weights damaged while loading a large model, and an old token returned when
-  the same prompt was sent twice. See [Context length](docs/API.md#context-length).
-- **Full model length.** Several models stopped far below the length they were published
-  with: Hy4.1 Flash at 131,072 of 1,048,576 tokens, Laguna S 2.1 at 4,096 of 262,144,
-  YuE2 at 16,000 of 24,576, and VibeVoice at 16,000 of 65,536 or 131,072. Gemma 4 with
-  INT8 history and some Llama models stopped near 15,800. Now memory is the only limit.
-- **Images anywhere in a chat.** Hy4.1 Flash, Muse Glimmer and NemoChonk Nano read images
-  in any message, also with streaming and tools, so agents can return screenshots.
-  PNG, JPEG, WebP and GIF work. See
-  [Images in a conversation](docs/API.md#images-in-a-conversation). Pillow is now a
-  required package.
-- **Requests with the same system prompt share it.** Before, a prompt was reused only by
-  its own continuation. On `gfx1151`, the third request behind a system prompt of about
-  2,600 tokens starts after 0.6 to 1.1 s instead of 3 s on Qwen3.6-35B-A3B.
-- **Dense Llama catches up.** The model reuses prompts, streams, and honors stop
-  sequences and `logprobs`.
-- **Live NemoChonk chat.** Streamed chat replies now send reasoning, text and
-  tool-call arguments as they are generated. They used to arrive in one piece at the
-  end. Streamed `logprobs` were missing for NemoChonk, Gemma 4, Muse Glimmer and
-  Inkling 2 chat; they are now sent with the complete reply.
-- **A stuck server says why.** If nothing finishes for 30 seconds while a request runs, the
-  log shows `REQUEST_STUCK` with the request and what it waits for.
+| Model | GPU | Prompt | Generation | With drafting |
+| --- | --- | ---: | ---: | ---: |
+| [Hy4.1 Flash](docs/model-cards/MODEL-HY4.1-FLASH.md) INT4 | 8060S | 1,146 | 19.0 | 37.6 |
+| [NemoChonk Flash 422B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md) ternary | 8060S | 628 | 16.1 | — |
+| [NemoChonk Nano 95B](docs/model-cards/MODEL-NEMOCHONK.md) | W7900 | 1,241 | 97.2 | 135.7 |
+
+- **Qwen4-35B-A3B:** [256K context](docs/API.md#context-length) on 24 GB cards with `UD-IQ3_XXS`
+- **[Images](docs/API.md#images-in-a-conversation):** any chat message, on Hy4.1 Flash, Muse Glimmer and NemoChonk Nano
+- **Prefix caching:** shared system prompts, Hy4 and dense Llama
 
 ### Faster
 
-- **Qwen4-35B-A3B reads prompts faster on Radeon RX 7900 and Pro W7900.** With `UD-IQ3_XXS`,
-  512 tokens are read at about 3,300 instead of 2,970 tokens/s on a W7900.
-- **Qwen4-35B-A3B reads short prompts faster.** On a Radeon 8060S, prompts of 384 and 500
-  tokens are read 15 and 18 % faster, at 1,689 and 1,849 tokens/s. Prompts of 512 tokens
-  and more are unchanged. Text can differ from before within rounding.
-- **Qwen 4 drafts faster on Radeon 8060S.** The server's default drafts are checked
-  with less work on the CPU. Answers of 256 tokens came out 9 to 22 % faster on
-  Qwen4-35B-A3B, with prompts of about 440 and 2,700 tokens. How much depends on the power
-  the machine allows. Past about 2,000 tokens of context, a text can differ from before.
-- **Long Qwen 4 conversations start faster.** Past 4,096 tokens each turn read up to
-  4,096 tokens again. In a conversation of six turns with drafts on `gfx1151`, the long
-  turns now take 2.1 s instead of 5.2 to 5.7 s. A recorded coding session of 32 requests on
-  Qwen4-35B-A3B takes 84 s instead of 107 s.
-- **NemoChonk Nano writes faster on Radeon 8060S.** After a prompt of 512 tokens it decodes
-  at 52.7 instead of 44.7 tokens/s. With drafts, a short answer comes at 71 instead of 63.
-- **Hy4.1 Flash reads prompts faster.** On a Radeon 8060S, prompts of 4,096 tokens are
-  read at 1,146 instead of 939 tokens/s, and those of 16,384 at 1,132 instead of 888.
-- **Drafting is faster again with Qwen3.8-27B `UD-Q4_K_M` and `UD-Q4_K_S`.** Since 0.12.0,
-  confident drafts were checked by a slow kernel. On a Radeon Pro W7900 the two decode at 44 and
-  41 tokens/s instead of 36 and 32. Files with other IQ weights gain too.
-- **Qwen3.8 27B drafts for several requests together.** With the Q4_K_M file on a default
-  server on `gfx1151`, two requests at once decode 1.35 times as fast, three 1.12 times and
-  four 1.18 times.
-- **Qwen GGUF servers remember more conversations.** They kept one finished prompt per
-  request slot, so eight agents on a default server reused nothing. Now the limit is a
-  quarter of the free memory. In that test on `gfx1151`, the second turn of about 2,600
-  tokens starts after 2.1 s instead of 11.6 s on Qwen 3.8 27B.
-- **NemoChonk remembers longer conversations.** With one request slot, two conversations
-  of 50,000 tokens that take turns on Nano now start after 1.6 s instead of 23 s on
-  `gfx1151`. Stored prompts can use up to a quarter of the free memory instead of 1 GiB.
-  When it runs out, earlier turns of a conversation go before instructions that several
-  conversations share.
-- **Long answers stay fast.** For each new token, a stream decoded the whole answer again
-  for its text. On a Radeon Pro W7900, streams of 3,000 tokens now take 13 % less time per
-  token on Qwen 4, or 6 % with drafts. NemoChonk's of 6,000 tokens take 5 % less with
-  drafts. The text is the same.
-- **Faster NemoChonk prompts when serving.** With several request slots, a prompt
-  now runs in large steps unless another request is generating.
-- **NemoChonk requests run together.** A new request now joins while others
-  generate. It used to wait until they had finished.
-- **Faster NemoChonk Flash with several requests.** Two requests together decode at
-  27.1 tok/s instead of 20.6, and eight at 53.4 instead of 47.8, on `gfx1151`.
-- **NemoChonk shares its memory between requests.** They use one KV pool, so a long
-  request can use room that others do not need. Requests that do not fit yet wait in the
-  queue.
+| Model | GPU | Prompt | Generation | With drafting |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B `UD-Q4_K_XL` | 8060S | 2,852 → 3,007 | 56.9 → 57.6 | 64.1 → 72.5 |
+| NemoChonk Nano | 8060S | 2,441 → 2,450 | 44.7 → 52.7 | 63.3 → 70.7 |
+| Qwen4-35B-A3B `UD-Q4_K_XL` | W7900 | 2,859 → 4,147 | 97.1 → 103.0 | 122.1 → 143.4 |
+| Qwen3.6-35B-A3B `Q4_K_M` | W7900 | 1,140 → 2,107 | 88.7 → 92.0 | — |
+| Qwen3.8-27B `Q4_K_M` | W7900 | 546 → 795 | 29.3 → 29.6 | 49.9 → 55.0 |
+
+8060S is compared with v0.12.1. W7900 is compared with v0.10.0, whose Qwen4 rates were
+measured without Loom. Qwen3.8-27B `UD-Q4_K_M` drafting on W7900 is slower: 47.1 → 44.1.
+[All models](README.md#performance-highlights) ·
+[W7900 results](benchmarks/results/2026-12-27-gfx1100-v0.13.0/README.md)
 
 ### Fixed
 
-- **Qwen 4 no longer blocks the GPU beside other work.** A kernel of the Qwen 4 models
-  could start only with the whole GPU to itself. Beside another program that used the GPU,
-  both could stop for minutes or for good. This affects 0.10.0 to 0.12.1. Decoding without
-  drafts is 1 to 4 % slower on `gfx1151`. With drafts, the server's default, the speed is
-  the same.
-- **More Radeon 8060S stalls are recovered.** Since 0.12.0 hipEngine restarts compute queues
-  that stop responding. This now also covers Loom kernels, graphs and memory fills.
-- **Fixed: HTTP 500 on long follow-ups.** From v0.11.0 on, a later turn of a conversation
-  past 8,192 tokens could fail on Qwen3.6-35B-A3B. From v0.9.0 on, prompts of more than
-  4,096 tokens failed with DMS and drafts.
-- **Fixed: one timeout could fail other requests.** When a request with drafts was
-  cancelled or reached its deadline just after a drafting step had finished, the server
-  answered every request in that step with HTTP 500. Now only that request ends.
-- **Fixed: refused prompts with the prompt cache on.** When KV memory was short, a Qwen
-  GGUF server could answer a long prompt with HTTP 429 because its free memory was not in
-  one piece. It now uses the pieces.
-- **Qwen GGUF servers on 24 GB cards.** The memory plan now counts what drafts need, so a
-  server on an RX 7900 XTX has room for its requests again.
-- **Hy4 keeps memory free.** Stored prompts of Hy4 and Hy4.1 Flash now leave 8 GiB of
-  system memory. Before, a long conversation could use all of it, and Linux then ended
-  other programs. A request that does not fit fails with an out-of-memory error.
-- **Long waits no longer cut a stream.** A stream with nothing to send for 15 seconds
-  sends a comment line. Some agents close a reply after 300 silent seconds.
-- **Fixed: tool-call arguments in another order.** NemoChonk, Hy4, Qwen 4 and Inkling 2
-  could only write arguments in the order in which the tool declares them. NemoChonk
-  could run on until the token or time limit, and Hy4 left the argument out.
-- **Fixed: refused NemoChonk tool calls.** Text after a tool call ended the reply with the
-  error `invalid_tool_call`. The reply now ends after its calls.
+- **Qwen 4:** GPU hang when another program used the GPU (v0.10.0 to v0.12.1)
+- **Qwen 4:** wrong output when the same prompt was sent twice
+- **Model loading:** corrupted weights when a second GPU was busy
+- **Qwen3.6-35B-A3B:** HTTP 500 in conversations over 8,192 tokens
+- **Qwen GGUF:** HTTP 429 on long prompts when cache memory was fragmented
+- **NemoChonk:** chat replies stream, and requests no longer wait for others to finish
+- **Tool calls:** arguments accepted in any order
+- **Context limits:** Laguna S 2.1, YuE2 and VibeVoice support their full length
+
+### Changed
+
+- **[Loom compiler](docs/LOOM.md):** installed by default on x86-64 Linux with Python 3.12+
+- **[Default context](docs/API.md#context-length):** full model length, or what fits in half of free memory; Qwen GGUF is unchanged
+- **`LLM.generate()`:** text no longer includes the end token or matched stop
+- **Seeds:** output can change with host sampling or DFlash2
 
 ### Upgrade
 
