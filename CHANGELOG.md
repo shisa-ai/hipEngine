@@ -107,9 +107,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the
   [model page](docs/model-cards/MODEL-NEMOCHONK-FLASH.md).
-- **NemoChonk context and memory.** The default context is now 32,768 tokens, up
-  from 8,192. Requests share one KV pool, so a long request can use room that
-  others do not need. Requests that do not fit yet wait in the queue.
+- **NemoChonk shares its memory between requests.** They use one KV pool, so a long
+  request can use room that others do not need. Requests that do not fit yet wait in the
+  queue.
 - **Faster NemoChonk prompts when serving.** With several request slots, a prompt
   now runs in large steps unless another request is generating.
 - **NemoChonk requests run together.** A new request now joins while others

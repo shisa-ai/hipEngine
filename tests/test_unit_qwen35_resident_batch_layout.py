@@ -764,16 +764,14 @@ def test_qwen35_resident_release_decode_scratch_for_prefill_frees_state_workspac
         def free(self) -> None:
             self.free_calls += 1
 
-    state0 = SimpleNamespace(workspace=FakeWorkspace(), _rotate_fuse_ready={0x1000})
-    state1 = SimpleNamespace(workspace=FakeWorkspace(), _rotate_fuse_ready={0x2000})
+    state0 = SimpleNamespace(workspace=FakeWorkspace())
+    state1 = SimpleNamespace(workspace=FakeWorkspace())
     session.states = [state0, state1]
 
     session._release_decode_scratch_for_prefill()
 
     assert state0.workspace.free_calls == 1
     assert state1.workspace.free_calls == 1
-    assert state0._rotate_fuse_ready == set()
-    assert state1._rotate_fuse_ready == set()
     assert session.linear_scratch == {}
     assert session.full_scratch == {}
     assert session.moe_scratch == {}

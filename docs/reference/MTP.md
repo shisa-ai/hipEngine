@@ -583,7 +583,7 @@ Last retained verifier profile triage before the cap65536 acceptance-density row
   design, not as a standalone hot item.
 - The old full-attn KV/rotate flags
   (`HIPENGINE_PARO_FULL_ATTN_KV_PACK8_FUSED`,
-  `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED`) have rejected artifacts and should
+  `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED`, removed) have rejected artifacts and should
   not be re-run as generic "maybe" checks. Reopen only if the callsite and
   shape differ from those artifacts.
 - Forcing grouped compact MoE at the B=3 verifier shape is also no-held:
@@ -602,8 +602,8 @@ Last retained verifier profile triage before the cap65536 acceptance-density row
     whole-row/inter-block design and must beat the current `VTILE=4 + finalize`
     profile, not just remove 30 launches/pass on paper.
   - Do **not** route the current B=3 linear-attn QKV/Z site through the legacy
-    `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED` staged kernel. That kernel writes
-    the old concatenated `[qkv,z]` row layout and is only wired for token-1
+    `HIPENGINE_PARO_ROTATE_DUAL_PACK8_FUSED` staged kernel (removed). It wrote
+    the old concatenated `[qkv,z]` row layout and was only wired for token-1
     deferred rotation; the exact rows>1 verifier path writes separate
     contiguous `qkv` and `z` buffers through the split-dual decode kernel. A
     real retry requires a new keyed-barrier, separate-output rotate-staged dual

@@ -59,7 +59,6 @@ def test_selected_gate_up_dispatch_uses_unfused_chain(host_dispatcher, tokens, r
             assert offset_fn(index) == getattr(structure, name).offset
     fields = dict(MoeC1Args._fields_)
     assert not {"selected_rotate_barrier_target", "selected_rotate_barrier_epoch", "selected_rotate_fuse_barrier"} & fields.keys()
-    assert "gemv_awq_selected_dual_pack8_transposed_rotate_staged_keyed_fp16" not in dict(MoeC1Fns._fields_)
     ptr, num = ctypes.c_void_p, ctypes.c_int64
     rotate_type = ctypes.CFUNCTYPE(ctypes.c_int32, *([ptr] * 5 + [num] * 4 + [ptr]))
     project_type = ctypes.CFUNCTYPE(ctypes.c_int32, *([ptr] * 9 + [num] * 8 + [ptr]))
@@ -104,7 +103,6 @@ def test_selected_down_dispatch_runs_unfused_chain(host_dispatcher, rows, activa
     assert host_dispatcher.args_size_test() == ctypes.sizeof(MoeC1Args)
     assert host_dispatcher.fns_size_test() == ctypes.sizeof(MoeC1Fns)
     assert "selected_down_barrier_target" not in dict(MoeC1Args._fields_)
-    assert "gemv_awq_selected_pack8_transposed_silu_rotate_staged_keyed_fp16" not in dict(MoeC1Fns._fields_)
     ptr = ctypes.c_void_p
     num = ctypes.c_int64
     activation_type = ctypes.CFUNCTYPE(ctypes.c_int32, *([ptr] * 5 + [num] * 4 + [ptr]))

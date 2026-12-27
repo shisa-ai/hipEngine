@@ -4486,9 +4486,6 @@ class Qwen35ParoResidentSession:
         workspace = getattr(self, "prefill_workspace", None)
         if workspace is not None:
             workspace.free()
-        prefill_state = getattr(self, "_prefill_scratch_state", None)
-        if prefill_state is not None:
-            prefill_state._rotate_fuse_ready.clear()
         self.prefill_linear_scratch = None
         self.prefill_full_scratch = None
         self.prefill_moe_scratch = None
@@ -4501,7 +4498,6 @@ class Qwen35ParoResidentSession:
         self._invalidate_verify_graph_cache()
         for state in getattr(self, "states", ()):
             state.workspace.free()
-            state._rotate_fuse_ready.clear()
         for name in ("linear_scratch", "full_scratch", "moe_scratch"):
             scratch = getattr(self, name, None)
             if scratch is None:
@@ -15186,7 +15182,6 @@ class Qwen35ParoResidentSession:
             attn_input=row_view(scratch.attn_input, cfg.hidden_size),
             qkv_rot=row_view(scratch.qkv_rot, cfg.hidden_size),
             z_rot=row_view(scratch.z_rot, cfg.hidden_size),
-            rotate_fuse_barrier=scratch.rotate_fuse_barrier,
             qkv_z=qkv_z,
             qkv=qkv,
             z=z,
