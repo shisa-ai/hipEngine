@@ -290,7 +290,7 @@ def test_a_model_that_reuses_nothing_does_not_claim_to(made, caplog):
         caplog.clear()
         return client.get("/v1/hipengine/capabilities").json()["cache"]["prefix_cache"], text.split("Prefix cache ")[1].split("\n")[0]
 
-    caplog.set_level("INFO")
+    caplog.set_level("INFO", logger="uvicorn.error")
     with server() as client:
         assert shown(client) == ("radix", "radix")
     with server(prefix_cache="off") as client:
