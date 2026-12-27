@@ -397,6 +397,17 @@ class HipRuntime:
         )
         return int(status.value) != 0
 
+    def stream_captured_nodes(self, stream: int) -> int:
+        """How many nodes the capture on ``stream`` has recorded so far."""
+
+        function = self._inspection_function("hipStreamGetCaptureInfo_v2")
+        status, graph = ctypes.c_int(), ctypes.c_void_p()
+        self.check(function(ctypes.c_void_p(stream), ctypes.byref(status), None,
+                            ctypes.byref(graph), None, None))
+        if status.value != 1 or not graph.value:
+            raise RuntimeError("the stream is not capturing")
+        return len(self.graph_nodes(int(graph.value)))
+
     def graph_instantiate(self, graph: int) -> int:
         graph_exec = ctypes.c_void_p()
         error_node = ctypes.c_void_p()
@@ -687,6 +698,11 @@ class HipRuntime:
         self.library.hipGraphDestroy.argtypes = [ctypes.c_void_p]
         self.library.hipGraphDestroy.restype = ctypes.c_int
         inspection_signatures = {
+            "hipStreamGetCaptureInfo_v2": (
+                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+                 ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p],
+                ctypes.c_int,
+            ),
             "hipGraphGetNodes": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int),
             "hipGraphGetEdges": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int),
             "hipGraphNodeGetType": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int),

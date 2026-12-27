@@ -82,7 +82,7 @@ from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.qwen4_exp_runner import (
     Qwen4ExpGDNScratch, _gdn_verify_inputs_kernel, try_qwen4_exp_gdn_coeff_pair,
 )
-from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE
+from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE, overlap_next
 
 # The indexed recurrence owner is compiled for this head geometry only; the
 # conv owner has no such bound but is always paired with it here.
@@ -464,6 +464,8 @@ def run_qwen4_exp_batch_gdn_input_projections(
         ("attn_qkv", scratch.qkv, plan.qkv_width),
         ("attn_gate", scratch.gate, plan.core_width),
     ):
+        if slot == "attn_gate":
+            overlap_next(plan.runtime, stream)
         launch_gguf_linear(
             weights[slot],
             mixed_ptr,
@@ -476,6 +478,7 @@ def run_qwen4_exp_batch_gdn_input_projections(
             stream=stream,
             runtime=plan.runtime,
         )
+    overlap_next(plan.runtime, stream)
     if try_qwen4_exp_gdn_coeff_pair(
         weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
         scratch.beta.ptr, plan.rows, hidden, state.num_v_heads,

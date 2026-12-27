@@ -20,7 +20,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE, VERIFY_CAPTURE, StepReplay, verify_replay_plan
+from hipengine.runtime.qwen4_exp_step_replay import (
+    AR_CAPTURE, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
+)
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -387,6 +389,8 @@ def _launch_qwen4_exp_dense_pair(
     with scope:
         for weight, output, n in ((weight_a, out_a_ptr, out_features_a),
                                   (weight_b, out_b_ptr, out_features_b)):
+            if output == out_b_ptr:
+                overlap_next(runtime, stream)
             _prefill_projection(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
@@ -8515,6 +8519,39 @@ def run_qwen4_exp_moe(
         _qwen4_exp_router_producer_variant(rows, router_producer_variant),
         backend, rows, hidden, experts,
     )
+    # The shared expert reads only this layer's input, so a replay runs it beside
+    # the router and the routed experts instead of after them.
+    shared_gate_pair = _shared_verify_gate_kernel(
+        weights["shared_gate"], weights["shared_up"], rows, hidden, ffn)
+    scalar = weights["shared_gate_weight"]
+    fuse_scalar = (shared_gate_pair is not None
+                   and scalar.backend == weights["shared_gate"].backend
+                   and scalar.spec.layout == LAYOUT_DENSE_F32
+                   and scalar.spec.source.shape in ((hidden,), (1, hidden)))
+
+    def launch_shared_gate() -> None:
+        shared_gate_pair(
+            mixed_ptr, weights["shared_gate"].allocation("raw").tensor.ptr,
+            weights["shared_up"].allocation("raw").tensor.ptr,
+            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
+            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
+            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
+        )
+
+    def launch_shared_down() -> None:
+        launch_gguf_linear(
+            weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
+            rows, ffn, hidden,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=active_runtime,
+        )
+
+    shared_gate_early = shared_gate_pair is not None and recording_overlaps()
+    shared_down_early = shared_gate_early and rows == 1
+    if shared_gate_early:
+        launch_shared_gate()
+        overlap_next(active_runtime, stream)
     if router_variant is not None:
         router_logits = resolve(
             backend=backend,
@@ -8548,6 +8585,9 @@ def run_qwen4_exp_moe(
         mixed_ptr, scratch.hidden_bf16.ptr, rows, experts, experts, top_k, hidden,
         stream=stream, runtime=active_runtime,
     )
+    if shared_down_early:
+        launch_shared_down()
+        overlap_next(active_runtime, stream)
     compact = rows * top_k
 
     def selected_projection(
@@ -9887,18 +9927,10 @@ def run_qwen4_exp_moe(
                     runtime=active_runtime,
                 )
     gate, up = weights["shared_gate"], weights["shared_up"]
-    shared_pair = _shared_verify_gate_kernel(gate, up, rows, hidden, ffn)
-    scalar = weights['shared_gate_weight']
-    fuse_scalar = (shared_pair is not None and scalar.backend == gate.backend
-                   and scalar.spec.layout == LAYOUT_DENSE_F32
-                   and scalar.spec.source.shape in ((hidden,), (1, hidden)))
-    if shared_pair is not None:
-        shared_pair(
-            mixed_ptr, gate.allocation("raw").tensor.ptr, up.allocation("raw").tensor.ptr,
-            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
-            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
-            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
-        )
+    if shared_gate_early:
+        pass
+    elif shared_gate_pair is not None:
+        launch_shared_gate()
     else:
         _launch_qwen4_exp_dense_pair(
             gate, up, mixed_ptr, scratch.shared_gate.ptr, scratch.shared_up.ptr,
@@ -9941,13 +9973,8 @@ def run_qwen4_exp_moe(
             scratch.output.ptr, rows, stream=stream, runtime=active_runtime,
         )
     else:
-        launch_gguf_linear(
-            shared_down, scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
-            rows, ffn, hidden,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream, runtime=active_runtime,
-        )
+        if not shared_down_early:
+            launch_shared_down()
         # Both paths round the routed sum and shared output to BF16 before adding.
         if verify_combine is not None:
             verify_combine(
@@ -11277,6 +11304,7 @@ def run_qwen4_exp_gdn_token_mixer(
             scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
             stream=stream, runtime=active_runtime,
         )
+        overlap_next(active_runtime, stream)
         if not try_qwen4_exp_gdn_coeff_pair(
             weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
             scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
