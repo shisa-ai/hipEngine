@@ -354,7 +354,8 @@ The kernel joined three launches into one and separated its stages with a barrie
 
 The kernel is gone. The three launches it replaced give the same bits. On zbook 12 answers of 256 tokens had the same text, plain decoding is 1 to 4 % slower, and decoding with drafts, the server's default, is as fast as before.
 
-- `tests/test_gpu_qwen4exp_gr_read_shared_gpu.py` shows it without a model: one foreign wave is on the GPU, and the read has to finish beside it. It fails on v0.12.1.
+- `tests/test_gpu_qwen4exp_gr_read_shared_gpu.py` shows it without a model: foreign waves hold three quarters of the GPU, and the read has to finish beside them. It fails on the code before the fix.
+- The W7900 had the bug too, but was harder to stop. The kernel took half of its 3,072 wave slots, so it finished beside 1,530 foreign waves and hung beside 1,540. One foreign wave, which is enough on gfx1151, does not show it there.
 - `tests/test_unit_kernel_waits.py` lists the kernels that wait for other workgroups, and why those have started.
 - The pair that hung ran six more rounds, two of them with the remap off, and two Qwen 4 servers ran one. All passed, with no remap and no report of a stuck request. Neither process had all units while the other had none for longer than 1.5 s. In the hang it was 129 s. Free memory was as low as before, below 1 GB in five of the seven rounds.
 
