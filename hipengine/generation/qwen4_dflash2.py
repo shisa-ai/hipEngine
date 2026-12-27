@@ -193,7 +193,7 @@ class Qwen4DFlash2Draft:
     def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
         m = self.model
         self.tokens[0] = start_token
-        m._h2d(self.ids, self.tokens)
+        m._enqueue(self.ids, self.tokens)
         self.lookup(self.ids.ptr, self.embedding, m.block_hidden_a.ptr, 8, 2048, m.vocab_size,
                     runtime=self.runtime)
         hidden = m.forward_device(self.positions)

@@ -7168,18 +7168,17 @@ extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
 extern "C" int hipengine_gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out(
     const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
     int64_t n, int64_t threads, hipStream_t stream) {
-  if (!x || !w || !y || rows < 2 || rows > 4 || k != 2048 || n <= 0 || n % 8 ||
+  if (!x || !w || !y || rows < 2 || rows > 8 || k != 2048 || n <= 0 || n % 8 ||
       n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
     return hipErrorInvalidValue;
   }
-  // Four rows use a smaller column tile to limit live accumulators.
-  if (rows == 4) {
-    q6_k_vocab_k2048_pair_dpp_kernel<4, 4><<<n / 4, 128, 0, stream>>>(x, w, y, n);
-  } else if (rows == 3) {
-    q6_k_vocab_k2048_pair_dpp_kernel<3, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
-  } else {
-    q6_k_vocab_k2048_pair_dpp_kernel<2, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+#define HE_VOCAB_ROWS(R) \
+    case R: q6_k_vocab_k2048_pair_dpp_kernel<R, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n); break;
+  switch (rows) {
+    HE_VOCAB_ROWS(2) HE_VOCAB_ROWS(3) HE_VOCAB_ROWS(4) HE_VOCAB_ROWS(5)
+    HE_VOCAB_ROWS(6) HE_VOCAB_ROWS(7) HE_VOCAB_ROWS(8)
   }
+#undef HE_VOCAB_ROWS
   return hipGetLastError();
 }
 

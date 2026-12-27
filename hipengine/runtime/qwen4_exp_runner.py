@@ -30,6 +30,7 @@ from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
     copy_host_array_to_device,
+    enqueue_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -104,6 +105,7 @@ from hipengine.kernels.hip_gfx1100.moe.group_scatter import (
 )
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32,
+    argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
 from hipengine.kernels.hip_gfx1100.linear_attn.conv import (
@@ -323,7 +325,7 @@ def qwen4_exp_lm_head_variant(
     weight: GGUFDeviceWeight, rows: int, in_features: int, out_features: int,
 ) -> str | None:
     """Choose the registered single-row or verifier vocabulary projection."""
-    if not 1 <= rows <= 4 or (in_features, out_features) != (2048, 248320):
+    if not 1 <= rows <= 8 or (in_features, out_features) != (2048, 248320):
         return None
     if weight.spec.layout != LAYOUT_RAW_GGUF:
         return None
@@ -12976,11 +12978,14 @@ class Qwen4ExpGGUFResidentModelRunner:
         cfg = self.config
         matrix, conv = self._state_row_strides()
         gdn_layers = len(self.gdn_bindings)
+        argmax_blocks = lm_head_argmax_stage1_blocks(cfg.vocab_size, threads=256)
         sizes = {
             "gdn_conv_rows": gdn_layers * rows * conv,
             "ple_conv": self.state.ple_conv.nbytes,
             "ple_out": rows * cfg.residual_width * DType.FP32.itemsize,
-            "argmax_ids": rows * DType.INT64.itemsize,
+            "argmax_ids": rows * DType.INT32.itemsize,
+            "argmax_values": rows * argmax_blocks * DType.FP32.itemsize,
+            "argmax_blocks": rows * argmax_blocks * DType.INT32.itemsize,
         }
         if replay:
             sizes["replay_records"] = (
@@ -13099,7 +13104,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         )
         try:
             last_residual_ptr, hidden_rows = self._prefill_chunk(
-                tokens, capture_hidden_seeds=True, defer_decode_position=compact
+                tokens, capture_hidden_seeds=not self.mixed_taps, defer_decode_position=compact
             )
         finally:
             if replay_token is not None:
@@ -13142,7 +13147,9 @@ class Qwen4ExpGGUFResidentModelRunner:
                 activation_dtype=GGUF_ACTIVATION_F32,
                 output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
             )
-        assert hidden_rows is not None
+        if hidden_rows is None:
+            # A draft that reads the captured layers on the device needs no rows here.
+            hidden_rows = np.empty((count, 0), dtype=np.float32)
         if capture_logits:
             logits = np.empty((count, cfg.vocab_size), dtype=np.float32)
             copy_device_to_host(
@@ -13156,18 +13163,12 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
         # The decode step's device argmax per row; only the ids come back.
         ids_buffer = buffers["argmax_ids"]
-        row_logits = cfg.vocab_size * DType.FP32.itemsize
-        for row in range(count):
-            argmax_f32(
-                output.logits_rows.ptr + row * row_logits,
-                self.argmax_block_values.ptr,
-                self.argmax_block_indices.ptr,
-                ids_buffer.ptr + row * DType.INT64.itemsize,
-                self.argmax_value.ptr,
-                cfg.vocab_size,
-                runtime=self.runtime,
-            )
-        ids = np.empty(count, dtype=np.int64)
+        argmax_f32_rows_i32(
+            output.logits_rows.ptr, buffers["argmax_values"].ptr,
+            buffers["argmax_blocks"].ptr, ids_buffer.ptr, None,
+            count, cfg.vocab_size, runtime=self.runtime,
+        )
+        ids = np.empty(count, dtype=np.int32)
         copy_device_to_host(host_array_ptr(ids), ids_buffer, ids.nbytes, runtime=self.runtime)
         return Qwen4ExpTargetVerifyResult(
             token_ids=tuple(int(token) for token in ids),
@@ -13645,7 +13646,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         host = self._shared_position_context_host
         host[0::2] = position
         host[1::2] = position + 1
-        copy_host_array_to_device(
+        enqueue_host_array_to_device(
             self._shared_position_context,
             host,
             runtime=self.runtime,
@@ -14075,7 +14076,11 @@ class Qwen4ExpGGUFResidentModelRunner:
         token_host = np.ascontiguousarray(token_ids, dtype=np.int64)
         if np.any(token_host < 0) or np.any(token_host >= cfg.vocab_size):
             raise ValueError("token_id is outside Qwen4Exp vocabulary")
-        copy_host_array_to_device(
+        # A block this small is a verify step: its uploads join the stream its
+        # readers follow on, and its few embedding rows need no helper thread.
+        small = count <= 8
+        upload = enqueue_host_array_to_device if small else copy_host_array_to_device
+        upload(
             self.prefill_token_ids,
             token_host,
             token_host.nbytes,
@@ -14157,7 +14162,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         def upload_ple(staged: np.ndarray) -> None:
             ple_telemetry = self.resident.ple_table.telemetry() is not None
             ple_h2d_started = time.perf_counter_ns() if ple_telemetry else 0
-            copy_host_array_to_device(
+            upload(
                 self.prefill_ple_embeddings,
                 staged,
                 staged.nbytes,
@@ -14173,7 +14178,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 )
 
         ple_prefetch: dict[str, ChunkRowPrefetcher | None] = {"prefetch": None}
-        if cfg.ple_layers:
+        if cfg.ple_layers and not small:
             ple_prefetch["prefetch"] = ChunkRowPrefetcher(
                 [
                     (
