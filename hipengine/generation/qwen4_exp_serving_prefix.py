@@ -181,8 +181,9 @@ class Qwen4ExpServingPrefix:
             counts[name] += int(count)
         if run.answer is not None:
             token, logits = run.answer
+            # Nobody sampled this token on the device, so the next step has to upload it.
             row.next_result = SimpleNamespace(token_id=token, logits=None if logits is None else logits.copy(),
-                                              hidden_seeds=None, native_sample=None)
+                                              hidden_seeds=None, native_sample=None, stored=True)
             row.prefill_started_at = row.prefill_completed_at = now
             run.close()
             self._import_ar_batch(row)

@@ -225,10 +225,14 @@ class _ArenaRunner:
         if capture_logits:
             logits = np.full(64, -1.0, dtype=np.float32)
             logits[token_id] = 0.25 + (self._state_digest() % 7) * 0.01
+        self.device_token = token_id
         return SimpleNamespace(token_id=token_id, logits=logits)
 
-    def step(self, token, **kwargs):
-        return self.prefill_append([int(token)], **kwargs)
+    def step(self, token, *, token_id_resident=False, **kwargs):
+        """A resident token is the one that was sampled last, whatever ``token`` says."""
+
+        return self.prefill_append(
+            [self.device_token if token_id_resident else int(token)], **kwargs)
 
     def dump(self):
         """Every byte that describes positions below the cursor."""

@@ -1858,9 +1858,10 @@ class Qwen4ExpResidentServingRunner(
             row.mtp_steps.close()
             row.mtp_steps = None
         self._release_mtp(row)
-        step_kwargs = _qwen4_exp_compact_step_kwargs()
+        # The device's token buffer holds what the drafting cycles left there.
+        step_kwargs = dict(_qwen4_exp_compact_step_kwargs(), token_id_resident=False)
         if row.controlled:
-            step_kwargs.update(capture_logits=True, token_id_resident=False)
+            step_kwargs["capture_logits"] = True
         row.next_result = row.runner.step(last, **step_kwargs)
         row.mtp_budget = 0
         self._ar_batch.reserve(row.request_id, positions=self._row_extent(row))
@@ -1945,6 +1946,8 @@ class Qwen4ExpResidentServingRunner(
                     and callable(getattr(row.runner, "sample_native_with_grammar", None))
                 )
                 step_kwargs = _qwen4_exp_compact_step_kwargs()
+                if getattr(row.next_result, "stored", False):
+                    step_kwargs["token_id_resident"] = False
                 if row.controlled:
                     if native_grammar:
                         step_kwargs.update(capture_logits=False, token_id_resident=False)
