@@ -96,9 +96,10 @@ class LoomKernel:
         size = ct.c_size_t(ct.sizeof(args))
         # HIP_LAUNCH_PARAM_BUFFER_POINTER, BUFFER_SIZE, END (hip_runtime_api.h).
         extra = (ct.c_void_p * 5)(1, ct.addressof(args), 2, ct.addressof(size), 3)
-        self.runtime.check(self.runtime.library.hipModuleLaunchKernel(
-            self._function, *grid, *block, 0, ct.c_void_p(stream or capture_stream()), None, extra,
-        ))
+        with self.runtime.stall_guard:
+            self.runtime.check(self.runtime.library.hipModuleLaunchKernel(
+                self._function, *grid, *block, 0, ct.c_void_p(stream or capture_stream()), None, extra,
+            ))
 
     def close(self) -> None:
         if not self._closed:
