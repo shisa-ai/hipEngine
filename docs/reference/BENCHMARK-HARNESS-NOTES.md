@@ -350,7 +350,7 @@ ROCm-default scheduler diagnostic. Never attribute a result across different
 queue policies without an explicit process-level comparison. gfx1100 and mixed
 recognized architecture sets retain ROCm's queue default.
 
-On gfx1100, hipEngine applies `HSA_SCRATCH_SINGLE_LIMIT=8388608` before loading
+On gfx1100, hipEngine applies `HSA_SCRATCH_SINGLE_LIMIT=16777216` (8 MiB until v0.12.1) before loading
 `libamdhip64` unless the user already supplied a value. ROCr 7.2.4's upstream
 140-MiB threshold is reserved per process/GPU; dispatches above it use
 use-once scratch. Cached 4K tracing at the intermediate 32-MiB threshold

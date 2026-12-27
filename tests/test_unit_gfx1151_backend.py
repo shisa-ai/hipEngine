@@ -210,8 +210,8 @@ def test_gfx1100_hip_process_environment_caps_reclaimable_scratch() -> None:
 
     applied = configure_hip_process_environment(detected_arches=["gfx1100"], env=env)
 
-    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
-    assert env["HSA_SCRATCH_SINGLE_LIMIT"] == "8388608"
+    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "16777216"}
+    assert env["HSA_SCRATCH_SINGLE_LIMIT"] == "16777216"
     assert "GPU_MAX_HW_QUEUES" not in env
 
 
@@ -229,7 +229,7 @@ def test_explicit_gfx1100_arch_hint_applies_scratch_default() -> None:
 
     applied = configure_hip_process_environment(env=env)
 
-    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
+    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "16777216"}
 
 
 def test_mixed_hip_arches_do_not_receive_a_process_wide_queue_default() -> None:
@@ -258,7 +258,7 @@ def test_explicit_gfx1100_backend_hint_applies_when_arch_detection_is_empty() ->
 
     applied = configure_hip_process_environment(detected_arches=[], env=env)
 
-    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
+    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "16777216"}
 
 
 def test_rocm_host_reclaim_policy_is_off_by_default() -> None:
@@ -286,7 +286,7 @@ def test_rocm_host_reclaim_policy_applies_pinned_min_xfer_on_gfx1100() -> None:
     applied = configure_hip_process_environment(detected_arches=["gfx1100"], env=env)
 
     assert applied == {
-        "HSA_SCRATCH_SINGLE_LIMIT": "8388608",
+        "HSA_SCRATCH_SINGLE_LIMIT": "16777216",
         "GPU_PINNED_MIN_XFER_SIZE": "1048576",
     }
     assert env["GPU_PINNED_MIN_XFER_SIZE"] == "1048576"
@@ -312,7 +312,7 @@ def test_rocm_host_reclaim_policy_preserves_explicit_pinned_override() -> None:
 
     applied = configure_hip_process_environment(detected_arches=["gfx1100"], env=env)
 
-    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
+    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "16777216"}
     assert env["GPU_PINNED_MIN_XFER_SIZE"] == "2097152"
 
 

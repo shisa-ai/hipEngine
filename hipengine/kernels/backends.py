@@ -55,13 +55,14 @@ CUDA_TARGET_ARCH_BACKEND: dict[str, str] = {
 }
 # Process-start HIP runtime defaults are backend metadata, not dispatch logic.
 # On gfx1100, rocprof identifies repeated 300-MiB use-once allocations for the
-# 3,200-byte/thread AOTriton prefill kernel; 8 MiB preserves measured
-# full-engine behavior while materially reducing whole-device peak.
+# 3,200-byte/thread AOTriton prefill kernel, which no small limit avoids. 16 MiB keeps the
+# reserve low and covers the wide Q8_0 and FP16 prefill kernels: at 8 MiB they
+# allocated per launch and Qwen4 UD-IQ3_XXS prefilled 512 tokens 11% slower.
 # ROCm's documented default is four hardware queues. Complete Qwen3.8
 # fixed-width, arrival/soak, context/graph, prefix, and pressure matrices retain
 # two on gfx1151. Explicit user values always win.
 HIP_BACKEND_PROCESS_ENV_DEFAULTS: dict[str, dict[str, str]] = {
-    "hip_gfx1100": {_ENV_HSA_SCRATCH_SINGLE_LIMIT: "8388608"},
+    "hip_gfx1100": {_ENV_HSA_SCRATCH_SINGLE_LIMIT: "16777216"},
     "hip_gfx1151": {_ENV_GPU_MAX_HW_QUEUES: "2"},
 }
 
