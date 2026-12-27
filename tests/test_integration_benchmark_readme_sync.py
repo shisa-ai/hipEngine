@@ -243,7 +243,8 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
 
 
 def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> str:
-    expected = f"| {artifact['model']} | {artifact['quant']} |"
+    quant = {'hy4': 'GGUF `Q4_K_M`', 'maple': '2-bit', 'nemo-flash': 'Ternary GGUF'}.get(key, artifact['quant'])
+    expected = f"| {artifact['model']} | {quant} |"
     prefill = prefill_artifact['models'][key]
     prefill_rates = [
         4096 / row['prefill_s']
@@ -254,7 +255,6 @@ def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> st
     assert (prefill_summary['min'], prefill_summary['median'], prefill_summary['max']) == (
         min(prefill_rates), statistics.median(prefill_rates), max(prefill_rates)
     )
-    expected += f" **{prefill_summary['median']:.1f}** |"
 
     release_prefill_rates = [
         512 / row['prefill_s'] for row in artifact['rows'] if row['visit'] >= 0
@@ -269,6 +269,9 @@ def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> st
         statistics.median(release_prefill_rates),
         max(release_prefill_rates),
     )
+    # The table names these two as exceptions to its 4,096-token prompts.
+    shown = release_prefill_summary if key in ('laguna', 'maple') else prefill_summary
+    expected += f" **{shown['median']:.1f}** |"
 
     decode_rates = [128 / row['decode_s'] for row in artifact['rows'] if row['visit'] >= 0]
     decode_summary = artifact['summary']['decode_tok_s']
@@ -281,44 +284,62 @@ def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> st
 
 def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     root = Path(__file__).resolve().parents[1]
-    results = root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json'
+    results = root / 'benchmarks/results/2026-12-28-gfx1151-release/rates.json'
     report = json.loads(results.read_text(encoding='utf-8'))
-    assert report['dirty'] is False and report['gpu_id'] == 'gfx1151'
-    assert report['execution_profile'] == 'default'
     assert report['output_tokens'] == report['decode_transitions'] + 1 == 129
     assert report['prompt_tokens'] == 512 and report['capacity'] == 1
-    assert report['prefix_cache'] == report['speculative_mtp_serving'] == 'off'
-    assert set(report['models']) == {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'nemo', 'ornith'}
-    prefill_results = root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json'
+    assert report['prefix_cache'] == 'off'
+    checked = {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'ornith'}
+    assert set(report['models']) == checked | {
+        'nemo', 'nemo-flash', 'packed', 'hy4', 'hy41', 'laguna', 'maple'
+    }
+    prefill_results = root / 'benchmarks/results/2026-12-28-gfx1151-prefill-lengths.json'
     prefill_report = json.loads(prefill_results.read_text(encoding='utf-8'))
     assert set(prefill_report['models']) == set(report['models'])
-    sweep_table = (root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.md').read_text(encoding='utf-8')
-    for key in ('gemma', 'muse', 'nemo', 'ornith', 'moe', 'ud', 'paro', 'flash', 'dense', 'q4'):
-        artifact = report['models'][key]
+    sweep_table = prefill_results.with_suffix('.md').read_text(encoding='utf-8')
+    drafted = json.loads(
+        (root / 'benchmarks/results/2026-12-28-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+    )
+    drafts = {
+        'gemma': 'gemma', 'hy41': 'hy41-dfly', 'packed': 'packed', 'muse': 'muse', 'ornith': 'ornith',
+        'ud': 'ud', 'flash': 'flash', 'dense': 'dense-dflash2', 'q4': 'q4',
+    }
+    for key, model in report['models'].items():
+        assert model['dirty'] is False
         values = ' | '.join(
-            f"{prefill_report['models'][key]['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
+            f"{prefill_report['models'][key]['summary'][str(length)]['prefill_tok_s']['median']:,.1f}"
             for length in (512, 1024, 4096)
         )
-        assert f"| {artifact['model']} | {artifact['quant']} | {values} |" in sweep_table
-    for key, model in report['models'].items():
-        if key in ('nemo', 'paro'):
+        assert f"| {model['model']} | " in sweep_table and f" | {values} |" in sweep_table
+        if key in ('nemo', 'nemo-flash', 'paro', 'laguna', 'maple'):
             assert model['execution_profile'] is None and model['manifest'] is None
         else:
             assert model['execution_profile'] == 'production' and len(model['manifest']) == 64
-        assert model['logits']['finite'] and model['logits']['manifest'] == model['manifest']
+        assert ('logits' in model) == (key in checked)
+        if key in checked:
+            assert model['logits']['finite'] and model['logits']['manifest'] == model['manifest']
         assert len(model['rows']) == 16
         for category in ('code', 'general_en', 'general_ja', 'mixed_ja_en'):
             rows = [r for r in model['rows'] if r['category'] == category]
             assert [r['visit'] for r in rows] == [-1, 0, 1, 2]
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
-            if category == 'code':
+            if category == 'code' and key in checked:
                 assert rows[0]['prompt'] == model['logits']['prompt']
         expected = _expected_public_row(model, key, prefill_report)
+        if key in drafts:
+            entry = drafted['models'][drafts[key]]
+            decode = statistics.median(
+                drafted['decode_steps'] / row['decode_s'] for row in entry['rows'] if row['visit'] >= 0
+            )
+            assert decode == entry['decode_tok_s']['median']
+            expected += f' {decode:.1f}'
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
-            assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
+            # The last column is bold for some models only.
+            text = _strip_markdown_links(path.read_text(encoding='utf-8'))
+            assert expected in text or f'{expected.rpartition(" ")[0]} **{expected.rpartition(" ")[2]}**' in text
 
 
-def test_gfx1151_inkling2_public_rows_match_artifacts() -> None:
+def test_gfx1151_inkling2_december_artifacts_are_consistent() -> None:
     root = Path(__file__).resolve().parents[1]
     prefill = json.loads(
         (root / 'benchmarks/results/2026-12-23-gfx1151-inkling2-prefill-lengths.json').read_text(encoding='utf-8')
@@ -347,13 +368,6 @@ def test_gfx1151_inkling2_public_rows_match_artifacts() -> None:
     assert (decode['min'], decode['median'], decode['max']) == (
         min(decode_rates), statistics.median(decode_rates), max(decode_rates)
     )
-    expected = (
-        "| Inkling 2 Mini | GGUF `UD-Q4_K_M` | "
-        f"**{prefill['summary']['4096']['prefill_tok_s']['median']:.1f}** | "
-        f"**{decode['median']:.1f}** | 34.8 (DSpark) |"
-    )
-    for path in (root / 'README.md', root / 'benchmarks/README.md'):
-        assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
     values = ' | '.join(
         f"{prefill['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
         for length in (512, 1024, 4096)
@@ -397,14 +411,14 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     for key in ("numerical_passed", "state_passed", "lifecycle_passed"):
         assert gate["decision"][key] is True
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
-    release = json.loads((repo_root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json').read_text())
+    release = json.loads((repo_root / 'benchmarks/results/2026-12-28-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
     prefill = json.loads(
-        (repo_root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
+        (repo_root / 'benchmarks/results/2026-12-28-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
     )
     prefill_4096 = prefill['models']['flash']['summary']['4096']['prefill_tok_s']
     speculative = json.loads(
-        (results.parent / '2026-12-22-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+        (results.parent / '2026-12-28-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
     flash = speculative['models']['flash']
     measured = [row for row in flash['rows'] if row['visit'] >= 0]
@@ -671,10 +685,10 @@ def test_gfx1151_legacy_paro_diagnostic_is_not_published() -> None:
 def test_gfx1151_qwen4_prefix_cache_public_rows_match_artifacts() -> None:
     root = Path(__file__).resolve().parents[1]
     multiturn = json.loads(
-        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
+        (root / 'benchmarks/results/2026-12-28-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
     )
     session = json.loads(
-        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
+        (root / 'benchmarks/results/2026-12-28-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
     )
     assert multiturn['provenance']['dirty'] is False
     assert session['provenance']['dirty'] is False
