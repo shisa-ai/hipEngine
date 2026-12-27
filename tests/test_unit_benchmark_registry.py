@@ -247,6 +247,8 @@ def test_nemochonk_checkpoints_get_their_own_labels():
     flash = "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B"
     assert registry._infer_model_name(flash, "nemo-flash") == "NemoChonk Flash 422B-A24B"
     assert registry._infer_quant(flash, "nemo-flash") == "GGUF ternary (2.0 bpw)"
+    assert registry._infer_quant("/m/NemoChonk-Nano-95B-A7B-Preview", "nemo") == "W8 + MXFP4"
+    assert registry._infer_quant("/m/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS", "q4") == "GGUF UD-IQ3_XXS"
     assert registry._infer_model_name("/models/NemoChonk-Nano-95B-A7B-Preview", "nemo") == "NemoChonk Nano 95B-A7B"
     paths = {
         family: registry.dependency_paths(registry.load_catalog(REPO_ROOT), "release-rates", family, "gfx1151")[0]
