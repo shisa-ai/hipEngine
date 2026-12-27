@@ -791,6 +791,7 @@ decode steps.
 | Maple-Preview | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **1329.7** | **56.4** | — |
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **1181.2** | **35.5** | — |
 | Muse Glimmer 1.5 30B | [Native INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | **974.6** | **31.2** | — |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1241.3** | **97.2** | 135.7 |
 | Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2091.8** | **91.7** | 103.7 |
 | Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2107.0** | **92.0** | — |
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2679.7** | **93.4** | — |
