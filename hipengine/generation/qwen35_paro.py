@@ -37,7 +37,7 @@ from hipengine.generation.batch_scheduler import (
 from hipengine.generation.constraints import token_sequence_state_for_tokens
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.engine_loop import ExecutionFailure
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import finish_details_with_sampling_state, stop_reason, visible_tokens
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -703,8 +703,9 @@ class Qwen35ParoOneTokenGenerator:
                 raise RuntimeError("sampled true c1 fallback ended without finish details")
             outputs.append(
                 GenerationOutput(
-                    text="".join(chunk.text for chunk in relabeled_chunks),
-                    token_logprobs=tuple(output_tokens),
+                    text="".join(
+                        chunk.text for chunk in visible_tokens(relabeled_chunks, final_chunk.finish_details)),
+                    token_logprobs=tuple(visible_tokens(output_tokens, final_chunk.finish_details)),
                     generated_token_ids=tuple(token.token_id for token in output_tokens),
                     finish_details=final_chunk.finish_details,
                     telemetry=final_chunk.telemetry,
@@ -1116,19 +1117,20 @@ class Qwen35ParoOneTokenGenerator:
         generated_text.append(next_result.token_text)
         generated_token_ids.append(int(next_result.token_id))
         if not ignore_eos and _is_eos(session.tokenizer, next_result.token_id, eos_token_id):
+            finish_details = _finish_details_for_tokens(
+                session.tokenizer,
+                generated_token_ids,
+                ignore_eos=ignore_eos,
+                eos_token_id=eos_token_id,
+                stop_token_ids=(),
+                stop_token_sequences=(),
+                max_tokens=max_tokens,
+                sampler_mode=sampler_mode,
+            )
             return GenerationOutput(
-                text="".join(generated_text),
+                text="".join(visible_tokens(generated_text, finish_details)),
                 generated_token_ids=generated_token_ids,
-                finish_details=_finish_details_for_tokens(
-                    session.tokenizer,
-                    generated_token_ids,
-                    ignore_eos=ignore_eos,
-                    eos_token_id=eos_token_id,
-                    stop_token_ids=(),
-                    stop_token_sequences=(),
-                    max_tokens=max_tokens,
-                    sampler_mode=sampler_mode,
-                ),
+                finish_details=finish_details,
                 telemetry=_telemetry_for_tokens(
                     prompt_ids,
                     generated_token_ids,
@@ -1177,19 +1179,20 @@ class Qwen35ParoOneTokenGenerator:
                     generated_token_ids.append(int(current_result.token_id))
                     if not ignore_eos and _is_eos(session.tokenizer, current_result.token_id, eos_token_id):
                         break
+        finish_details = _finish_details_for_tokens(
+            session.tokenizer,
+            generated_token_ids,
+            ignore_eos=ignore_eos,
+            eos_token_id=eos_token_id,
+            stop_token_ids=(),
+            stop_token_sequences=(),
+            max_tokens=max_tokens,
+            sampler_mode=sampler_mode,
+        )
         return GenerationOutput(
-            text="".join(generated_text),
+            text="".join(visible_tokens(generated_text, finish_details)),
             generated_token_ids=generated_token_ids,
-            finish_details=_finish_details_for_tokens(
-                session.tokenizer,
-                generated_token_ids,
-                ignore_eos=ignore_eos,
-                eos_token_id=eos_token_id,
-                stop_token_ids=(),
-                stop_token_sequences=(),
-                max_tokens=max_tokens,
-                sampler_mode=sampler_mode,
-            ),
+            finish_details=finish_details,
             telemetry=_telemetry_for_tokens(
                 prompt_ids,
                 generated_token_ids,
@@ -1637,20 +1640,24 @@ class Qwen35ParoOneTokenGenerator:
             native_caware_decode=self.last_batch_generation["native_caware_decode"],
             serial_decode_fallback=self.last_batch_generation["serial_decode_fallback"],
         )
+        finishes = {
+            request_id: _finish_details_for_tokens(
+                session.tokenizer,
+                generated_ids[request_id],
+                ignore_eos=ignore_eos,
+                eos_token_id=eos_token_id,
+                stop_token_ids=(),
+                stop_token_sequences=(),
+                max_tokens=max_tokens,
+                sampler_mode=sampler_mode,
+            )
+            for request_id in request_ids
+        }
         return [
             GenerationOutput(
-                text="".join(output_parts[request_id]),
+                text="".join(visible_tokens(output_parts[request_id], finishes[request_id])),
                 generated_token_ids=generated_ids[request_id],
-                finish_details=_finish_details_for_tokens(
-                    session.tokenizer,
-                    generated_ids[request_id],
-                    ignore_eos=ignore_eos,
-                    eos_token_id=eos_token_id,
-                    stop_token_ids=(),
-                    stop_token_sequences=(),
-                    max_tokens=max_tokens,
-                    sampler_mode=sampler_mode,
-                ),
+                finish_details=finishes[request_id],
                 telemetry=_telemetry_for_tokens(
                     prompt_rows_by_request[request_id],
                     generated_ids[request_id],
@@ -3694,9 +3701,9 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
             else ()
         )
         return GenerationOutput(
-            text="".join(step.token_text for step in visible_steps),
+            text="".join(step.token_text for step in visible_tokens(visible_steps, finish_details)),
             generated_token_ids=ids,
-            token_logprobs=token_logprobs,
+            token_logprobs=visible_tokens(token_logprobs, finish_details),
             finish_details=finish_details,
             telemetry=self._row_telemetry(
                 row,
@@ -3819,8 +3826,8 @@ def _generation_output_from_steps(
 ) -> GenerationOutput:
     tokens = tuple(_token_logprob_from_step(tokenizer, step) for step in steps)
     return GenerationOutput(
-        text="".join(step.token_text for step in steps),
-        token_logprobs=tokens,
+        text="".join(step.token_text for step in visible_tokens(steps, finish_details)),
+        token_logprobs=visible_tokens(tokens, finish_details),
         generated_token_ids=tuple(token.token_id for token in tokens),
         finish_details=finish_details,
         telemetry=telemetry,
@@ -4579,14 +4586,13 @@ def _is_finished(
     stop_token_ids: tuple[int, ...],
     stop_token_sequences: tuple[tuple[int, ...], ...],
 ) -> bool:
-    if not generated_token_ids:
-        return False
-    token_id = int(generated_token_ids[-1])
-    if not ignore_eos and _is_eos(tokenizer, token_id, eos_token_id):
-        return True
-    if token_id in {int(stop_id) for stop_id in stop_token_ids}:
-        return True
-    return _ends_with_stop_sequence(generated_token_ids, stop_token_sequences)
+    return _stop_reason(tokenizer, generated_token_ids, ignore_eos, eos_token_id, stop_token_ids, stop_token_sequences) is not None
+
+
+def _stop_reason(tokenizer, tokens, ignore_eos, eos_token_id, stop_token_ids, stop_token_sequences):
+    last = int(tokens[-1]) if tokens else -1
+    return stop_reason(tokens, end_ids=(last,) if _is_eos(tokenizer, last, eos_token_id) else (),
+                       stop_token_ids=stop_token_ids, stop_token_sequences=stop_token_sequences, ignore_eos=ignore_eos)
 
 
 def _finish_details_for_tokens(
@@ -4601,23 +4607,15 @@ def _finish_details_for_tokens(
     sampler_mode: str,
     sampling_state: RowSamplingState | None = None,
 ) -> FinishDetails:
-    details: FinishDetails
-    if generated_token_ids:
-        token_id = int(generated_token_ids[-1])
-        if not ignore_eos and _is_eos(tokenizer, token_id, eos_token_id):
-            details = FinishDetails(reason="eos", eos_token_id=token_id, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, sampling_state)
-        if token_id in {int(stop_id) for stop_id in stop_token_ids}:
-            details = FinishDetails(reason="stop", stop_sequence=(token_id,), sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, sampling_state)
-        sequence = _matched_stop_sequence(generated_token_ids, stop_token_sequences)
-        if sequence:
-            details = FinishDetails(reason="stop", stop_sequence=sequence, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, sampling_state)
-    if len(generated_token_ids) >= max(0, int(max_tokens)):
+    reason, hidden = _stop_reason(
+        tokenizer, generated_token_ids, ignore_eos, eos_token_id, stop_token_ids, stop_token_sequences) or ("", ())
+    if reason:
+        details = FinishDetails(reason=reason, eos_token_id=hidden[0] if reason == "eos" else None,
+                                stop_sequence=hidden if reason == "stop" else (), sampler_mode=sampler_mode)
+    elif len(generated_token_ids) >= max(0, int(max_tokens)):
         details = FinishDetails(reason="length", length_limit=max_tokens, sampler_mode=sampler_mode)
-        return finish_details_with_sampling_state(details, sampling_state)
-    details = FinishDetails(reason="stop", sampler_mode=sampler_mode)
+    else:
+        details = FinishDetails(reason="stop", sampler_mode=sampler_mode)
     return finish_details_with_sampling_state(details, sampling_state)
 
 
@@ -4626,13 +4624,6 @@ def _matched_stop_sequence(
     stop_token_sequences: tuple[tuple[int, ...], ...],
 ) -> tuple[int, ...]:
     return token_sequence_state_for_tokens(generated_token_ids, stop_token_sequences).matched_sequence
-
-
-def _ends_with_stop_sequence(
-    generated_token_ids: list[int] | tuple[int, ...],
-    stop_token_sequences: tuple[tuple[int, ...], ...],
-) -> bool:
-    return token_sequence_state_for_tokens(generated_token_ids, stop_token_sequences).matched
 
 
 def make_qwen35_paro_one_token_generator(

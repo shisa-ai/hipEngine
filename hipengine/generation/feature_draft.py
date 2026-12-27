@@ -9,6 +9,7 @@ from hipengine.generation.deadline import (
     GenerationDeadlineExceeded,
     raise_if_generation_deadline_expired,
 )
+from hipengine.generation.finish import held_tokens, visible_tokens
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
 from hipengine.kernels.backends import hip_target_arch_environment
 from hipengine.speculative.streaming import trim_speculative_output
@@ -168,10 +169,6 @@ class FeatureDraftChild:
                     self._decoder = factory(skip_special=False) if callable(factory) else None
                     self._eos = tokenizer.eos_token_id if self.request.eos_token_id is None else self.request.eos_token_id
                     self._stops = set(self.request.stop_token_ids)
-                    self._prefixes = tuple(
-                        tuple(sequence[:width]) for sequence in self.request.stop_token_sequences
-                        for width in range(1, len(sequence))
-                    )
                 raise_if_generation_deadline_expired(self.request)
                 started = time.perf_counter()
                 self._between_steps = False
@@ -195,7 +192,6 @@ class FeatureDraftChild:
             details = update["finish_details"]
             finished = details is not None
             tokens = update["output_ids"]
-            matched = details.stop_sequence if finished else ()
         else:
             tail = trim_speculative_output(
                 update["output_ids"], max_tokens=request.max_tokens, min_tokens=request.min_tokens,
@@ -212,7 +208,7 @@ class FeatureDraftChild:
                     length_limit=request.max_tokens if reason == "length" else None,
                     sampler_mode="greedy", phase="decode",
                 )
-            tokens, matched = tail.token_ids, tail.matched_stop_sequence
+            tokens = tail.token_ids
         logprobs = update.get("token_logprobs")
         new_ids = tokens[len(self._ids):]
         for index, token in enumerate(new_ids):
@@ -220,12 +216,9 @@ class FeatureDraftChild:
             self._pending.append(token)
             final = finished and index == len(new_ids) - 1
             if final:
-                suppressed = len(matched) or (1 if details.reason == "eos" else 0)
-                visible = self._pending[:-suppressed] if suppressed else self._pending
-                self._pending = []
+                visible, self._pending = visible_tokens(self._pending, details), []
             else:
-                retained = max((len(p) for p in self._prefixes if tuple(self._pending[-len(p):]) == p), default=0)
-                count = len(self._pending) - retained
+                count = len(self._pending) - held_tokens(self._pending, request.stop_token_sequences)
                 visible, self._pending = self._pending[:count], self._pending[count:]
             text = (self._decoder.feed(visible, final=final) if self._decoder is not None
                     else self.provider.target.tokenizer.decode(visible, skip_special=False))
@@ -238,7 +231,7 @@ class FeatureDraftChild:
         self.output = GenerationOutput(
             text="".join(self._text), generated_token_ids=tuple(self._ids),
             prompt_tokens=len(self._prompt), finish_details=details,
-            token_logprobs=logprobs or (),
+            token_logprobs=visible_tokens(logprobs or (), details),
             telemetry={
                 "execution_path": self.provider.execution_path,
                 "prompt_tokens": len(self._prompt), "generated_tokens": len(self._ids),

@@ -10,11 +10,11 @@ import threading
 import time
 from typing import Any, Sequence
 
-from hipengine.chat.qwen4_exp import decode_generated_text
+from hipengine.chat.qwen4_exp import GeneratedTextStream, decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, visible_tokens
 from hipengine.generation.sampling import (
     RowSamplingState, SamplingMode, plan_sampler, row_sampling_state,
     select_token,
@@ -166,17 +166,7 @@ def _token_finish(request, ids, grammar, default_eos):
         return FinishDetails(reason="eos" if is_eos else "stop",
                              eos_token_id=eos if is_eos else None,
                              sampler_mode="grammar_greedy")
-    if len(ids) >= request.min_tokens and ids:
-        if not request.ignore_eos and ids[-1] == eos:
-            return FinishDetails(reason="eos", eos_token_id=eos, sampler_mode="greedy")
-        if ids[-1] in request.stop_token_ids:
-            return FinishDetails(reason="stop", stop_sequence=(ids[-1],), sampler_mode="greedy")
-        for sequence in request.stop_token_sequences:
-            if len(sequence) <= len(ids) and ids[-len(sequence):] == sequence:
-                return FinishDetails(reason="stop", stop_sequence=sequence, sampler_mode="greedy")
-    if len(ids) >= request.max_tokens:
-        return FinishDetails(reason="length", length_limit=request.max_tokens, sampler_mode="greedy")
-    return None
+    return answer_end(request, ids, eos, sampler_mode="greedy")
 
 
 class Qwen4ExpGGUFTextGenerator:
@@ -932,9 +922,9 @@ class Qwen4ExpGGUFTextGenerator:
                         )
             outputs.append(
                 GenerationOutput(
-                    text=decode_generated_text(self.tokenizer, generated),
+                    text=decode_generated_text(self.tokenizer, visible_tokens(generated, finish)),
                     generated_token_ids=tuple(generated),
-                    token_logprobs=tuple(token_logprobs),
+                    token_logprobs=tuple(visible_tokens(token_logprobs, finish)),
                     finish_details=finish_details_with_sampling_state(
                         replace(
                             finish,
@@ -957,6 +947,16 @@ class Qwen4ExpGGUFTextGenerator:
     @property
     def supports_speculative_grammar(self) -> bool:
         return bool(getattr(self._speculative_provider, "supports_grammar", False))
+
+    @property
+    def speculative_decline_reason(self) -> str | None:
+        """Why this execution profile cannot draft, or None."""
+        from hipengine.runtime.qwen4_exp_runner import keeps_gdn_row_states
+
+        if keeps_gdn_row_states(self, self.backend):
+            return None
+        return ("the recurrent kernel of this execution profile does not keep the state after each row, "
+                "so a rejected draft token cannot be taken back")
 
     def attach_speculative_provider(self, provider: Any) -> None:
         self._require_open()
@@ -1159,6 +1159,8 @@ class _Qwen4ExpServingRow:
     next_result: Any | None = None
     generated_ids: list[int] = field(default_factory=list)
     emitted_text: str = ""
+    text_stream: GeneratedTextStream | None = None
+    streamed_ids: int = 0
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
@@ -1732,10 +1734,9 @@ class Qwen4ExpResidentServingRunner(
         resume = getattr(row.runner, "prefill_append_resumable", None)
         # A suspended append owns its exact token tuple. Otherwise checkpoint
         # the shared prefix before consuming the rest of this scheduler slice.
-        # MTP primes the draft over the original chunk's hidden-seed buffer.
         if pending is not None:
             pending_tokens = pending[2]
-        elif row.mtp_budget or row.prompt_run is None:
+        elif row.prompt_run is None:
             pending_tokens = chunk
         else:
             pending_tokens = chunk[:row.prompt_run.take(start, len(chunk))]
@@ -2008,14 +2009,19 @@ class Qwen4ExpResidentServingRunner(
             row.next_result = results[row.request_id]
 
     def _stream_text_delta(self, row, visible, *, final):
-        text = decode_generated_text(self.generator.tokenizer, visible)
         if not final:
-            # Byte-fallback tokens may end inside a UTF-8 codepoint. Do not
-            # publish a replacement character that the next token will repair.
-            text = text.rstrip("\ufffd")
+            # Decode only the new tokens; the stream holds back a codepoint
+            # that the next token will complete.
+            if row.text_stream is None:
+                row.text_stream = GeneratedTextStream(self.generator.tokenizer)
+            delta = row.text_stream.feed(visible[row.streamed_ids:])
+            row.streamed_ids = len(visible)
+            row.emitted_text += delta
+            return delta
+        text = decode_generated_text(self.generator.tokenizer, visible)
         if text.startswith(row.emitted_text):
             delta = text[len(row.emitted_text):]
-        elif final and row.emitted_text.startswith(text):
+        elif row.emitted_text.startswith(text):
             # A terminal stop suffix is held by the service's token filter.
             delta = ""
         else:
@@ -2282,16 +2288,7 @@ class Qwen4ExpResidentServingRunner(
     def _visible_ids(
         self, row: _Qwen4ExpServingRow, finish: FinishDetails | None
     ) -> tuple[int, ...]:
-        ids = tuple(row.generated_ids)
-        if finish is None or finish.reason == "length":
-            return ids
-        if row.grammar is not None and row.grammar.done and finish.reason == "stop" and not finish.stop_sequence:
-            return ids
-        if finish.stop_sequence:
-            return ids[: -len(finish.stop_sequence)]
-        if finish.reason in {"stop", "eos"} and ids:
-            return ids[:-1]
-        return ids
+        return visible_tokens(tuple(row.generated_ids), finish)
 
 
 _AUTO_PREFILL_CHUNK_LADDER = (4096, 2048, 1024)

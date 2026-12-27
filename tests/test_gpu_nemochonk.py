@@ -1572,8 +1572,14 @@ def test_direct_drafting_calls_reuse_prompts(tmp_path: Path, monkeypatch, temper
             for _ in range(2):
                 assert draft(fresh, prompt)[2:] == (0, False)
             fresh.close()
-        assert generator.generate_detailed(request(text))[0].generated_token_ids == cold[text][0]
-        # An ordinary call has stored nothing that the draft head could go on from. The first drafting one does.
+        # A drafting call goes on from what an ordinary one has stored. The head knows the rest of the prompt only.
+        after_ordinary = make()
+        assert after_ordinary.generate_detailed(request(text))[0].generated_token_ids == cold[text][0]
+        for prompt in (text, other, text[:513]):
+            tokens, _first, start, _lookup = draft(after_ordinary, prompt)
+            assert (tokens, start) == (cold[prompt][0], 512)
+        after_ordinary.close()
+        # After a drafting one the head too goes on where it was.
         for prompt, reused in ((text, 0), (text, 512), (other, 512), (text[:513], 512)):
             tokens, first, start, _lookup = draft(generator, prompt)
             assert start == reused and (tokens, first) == cold[prompt][:2]
@@ -1865,7 +1871,7 @@ def test_generator_greedy_uses_device_resident_path(tmp_path: Path, monkeypatch)
         assert stopped.generated_token_ids == stop_expected.generated_token_ids
         assert stopped.finish_details == stop_expected.finish_details
         assert stopped.finish_details.reason == "stop"
-        assert stopped.finish_details.eos_token_id == expected.generated_token_ids[2]
+        assert stopped.finish_details.stop_sequence == (expected.generated_token_ids[2],)
     finally:
         generator.close()
 
@@ -2082,9 +2088,9 @@ def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
 
         # Stop tokens and EOS in verification slots must stop identically.
         stop_token = int(ar.generated_token_ids[1])
-        for stop_kwargs in (
-            {"stop_token_ids": (stop_token,), "ignore_eos": True},
-            {"eos_token_id": stop_token, "ignore_eos": False},
+        for reason, stop_kwargs in (
+            ("stop", {"stop_token_ids": (stop_token,), "ignore_eos": True}),
+            ("eos", {"eos_token_id": stop_token, "ignore_eos": False}),
         ):
             stopped_request = GenerationRequest(
                 prompts=[(5, 6, 7, 8)],
@@ -2096,7 +2102,8 @@ def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
             ar_stopped = generator.generate_detailed(stopped_request)[0]
             mtp_stopped = generator.generate_speculative_mtp_detailed(stopped_request)[0]
             assert mtp_stopped.generated_token_ids == ar_stopped.generated_token_ids
-            assert mtp_stopped.finish_details.reason == "stop"
+            assert mtp_stopped.text == ar_stopped.text
+            assert mtp_stopped.finish_details.reason == ar_stopped.finish_details.reason == reason
 
         # Context boundary: prompt plus generation fills the declared context.
         boundary = GenerationRequest(
@@ -4515,10 +4522,6 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             ),
         )
         try:
-            # An AR-only entry has no target hidden/MTP prefix, so speculative
-            # requests must not reuse it.
-            ar = adapter.generate_detailed(request)[0]
-            mtp_forward_tokens.clear()
             first = run_speculative(adapter, request)
             first_mtp_tokens = list(mtp_forward_tokens)
             mtp_forward_tokens.clear()
@@ -4530,6 +4533,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             mtp_forward_tokens.clear()
             third = run_speculative(adapter, request)
             third_mtp_tokens = list(mtp_forward_tokens)
+            ar = adapter.generate_detailed(request)[0]
             expected_ar = fresh_adapter.generate_detailed(request)[0]
             expected_mtp = run_speculative(fresh_adapter, request)
             expected_divergent = fresh_adapter.generate_detailed(
@@ -4560,6 +4564,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             second_prefix = second.telemetry.diagnostics["prefix_cache"]
             divergent_prefix = divergent.telemetry.diagnostics["prefix_cache"]
             third_prefix = third.telemetry.diagnostics["prefix_cache"]
+            assert ar.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 512
             assert first_prefix["reused_tokens"] == 0
             for reused_prefix in (
                 second_prefix,
@@ -5270,7 +5275,7 @@ def test_generator_resident_mtp_sampled_processed_stops_and_context(tmp_path: Pa
             else:
                 assert got.telemetry.decode_state.sampler_mode == "greedy"
         assert actual[5].finish_details.reason == "stop"
-        assert actual[6].finish_details.reason == "stop"
+        assert actual[6].finish_details.reason == "eos"
         assert len(actual[7].generated_token_ids) == 4
         with pytest.raises(ValueError):
             gen.generate_detailed(

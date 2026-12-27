@@ -1730,7 +1730,7 @@ def test_qwen35_paro_native_sampler_honors_stop_sequence_after_selection(monkeyp
         )
     )
 
-    assert out == ["AB"]
+    assert out == [""]
     assert calls[0] == ("configure_native_sampler", 0.7)
     assert not any(call[0] == "configure_host_sampler" for call in calls)
     assert ("step", 100, 2, True) in calls
@@ -1906,7 +1906,7 @@ def test_qwen35_paro_host_sampler_stops_on_stop_token_id(monkeypatch) -> None:
 
     out = generator.generate(_request(max_tokens=2, stop_token_ids=(100,)))
 
-    assert out == ["A"]
+    assert out == [""]
     assert generator.last_generation_outputs[0].finish_details is not None
     assert generator.last_generation_outputs[0].finish_details.to_json_dict() == {
         "reason": "stop",
@@ -1948,7 +1948,7 @@ def test_qwen35_paro_host_sampler_stops_on_multi_token_stop_sequence(monkeypatch
 
     out = generator.generate(_request(max_tokens=3, stop_token_sequences=((100, 101),)))
 
-    assert out == ["AB"]
+    assert out == [""]
     assert generator.last_generation_outputs[0].finish_details is not None
     assert generator.last_generation_outputs[0].finish_details.to_json_dict() == {
         "reason": "stop",
@@ -2611,7 +2611,7 @@ def test_qwen35_paro_processed_batch_honors_stop_tokens_per_row(monkeypatch) -> 
     generator.last_generation_outputs = tuple(outputs)
     out = [output.text for output in outputs]
 
-    assert out == ["AC", "B"]
+    assert out == ["", ""]
     assert calls == [
         ("init", runner, 4096, 2),
         ("configure_host_sampler_rows", 0.0, {0: (), 1: ()}),
@@ -3601,7 +3601,7 @@ def test_qwen35_paro_generator_stops_on_im_end_and_reports_eos(monkeypatch) -> N
 
     outputs = generator.generate_detailed(_request(max_tokens=4, ignore_eos=False))
 
-    assert [output.text for output in outputs] == ["<|im_end|>"]
+    assert [output.text for output in outputs] == [""]
     assert outputs[0].generated_token_ids == (248046,)
     assert outputs[0].finish_details is not None
     assert outputs[0].finish_details.to_json_dict() == {

@@ -23,7 +23,7 @@ _REQUEST_FIELDS = {f.name for f in fields(GenerationRequest)}
 REFUSING_TARGETS = (
     ("muse_glimmer_gguf", "MuseGlimmerGGUFGenerator", "_validate_request"),
     ("inkling2_mini", "Inkling2ReferenceGenerator", "_validate_request"),
-    ("llama_dense", "LlamaDenseGenerator", "_validate_request"),
+    ("llama_dense", "LlamaDenseGenerator", "validate_request"),
     ("hy4_gguf", "Hy4GGUFGenerator", "validate_request"),
 )
 

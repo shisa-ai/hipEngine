@@ -14,11 +14,12 @@ from types import SimpleNamespace
 import numpy as np
 
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
+from tests._fake_streaming import StreamsByDecode
 
 VOCAB = 64
 
 
-class FakeTokenizer:
+class FakeTokenizer(StreamsByDecode):
     eos_token_id = VOCAB - 1
 
     def encode(self, text):

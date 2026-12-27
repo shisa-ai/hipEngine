@@ -26,6 +26,8 @@ from hipengine.server.finish import (
     _apply_stop,
     _chat_finish_details_payload,
     _finish_reason_for_output,
+    _stop_texts,
+    _with_hidden_stop,
 )
 from hipengine.server.generation_service import GenerationService
 from hipengine.server.logprob_payloads import _chat_visible_content_logprobs
@@ -182,6 +184,7 @@ class ChatMediaEndpoint:
             if error is exc:
                 raise
             raise error from exc
+        detail = _with_hidden_stop(detail, await run_in_threadpool(_stop_texts, engine, sampling))
         response = await self._response(request, prompt, engine, detail)
         reasoning_metadata = _reasoning_control_metadata(thinking)
         if reasoning_metadata is not None:

@@ -275,7 +275,7 @@ class CompletionEndpoint:
         stream.prompts = live.admitted.prompts
         stream.resolve_routing()
         accounting = _stream_token_accounting(engine) if stream.include_hipengine else None
-        stops = _LiteralStopStream(request.stop)
+        stops = _LiteralStopStream(request.stop, live.admitted.stop_texts)
         pending_logprobs: list[TokenLogprob] = []
         last_chunk: GenerationStreamChunk | None = None
         async for token in _iterate_with_literal_stops(live.submit(), lifecycle.control, stops):

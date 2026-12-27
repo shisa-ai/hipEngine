@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from hipengine.generation.batch_scheduler import (
     CompletedRequest,
     GeneratedToken,
 )
+from hipengine.generation.finish import answer_end, visible_tokens
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
     FinishDetails,
@@ -165,41 +166,22 @@ class MapleGenerator:
                 runner.reset()
                 next_step = runner.prefill_native(prompt_ids)
                 generated: list[int] = []
-                finish_reason = "length"
-                eos_id: int | None = None
-                stop_ids = set(request.stop_token_ids)
-                configured_eos = (
-                    self.checkpoint.spec.eos_token_id
-                    if request.eos_token_id is None
-                    else int(request.eos_token_id)
-                )
+                ended = FinishDetails(reason="length", length_limit=request.max_tokens, sampler_mode="greedy")
                 for _ in range(request.max_tokens):
                     raise_if_generation_deadline_expired(request)
                     token_id = int(next_step.token_id)
                     generated.append(token_id)
-                    if token_id in stop_ids:
-                        finish_reason = "stop"
-                        eos_id = token_id
-                        break
-                    if not request.ignore_eos and token_id == configured_eos:
-                        finish_reason = "stop"
-                        eos_id = token_id
+                    ended = _maple_finish_details(
+                        generated, request, default_eos_token_id=self.checkpoint.spec.eos_token_id)
+                    if ended is not None:
                         break
                     next_step = runner.step(token_id)
-                text = self.tokenizer.decode(generated, skip_special=False)
+                text = self.tokenizer.decode(visible_tokens(generated, ended), skip_special=False)
                 outputs.append(
                     GenerationOutput(
                         text=text,
                         generated_token_ids=tuple(generated),
-                        finish_details=FinishDetails(
-                            reason=finish_reason,
-                            eos_token_id=eos_id,
-                            length_limit=(
-                                request.max_tokens if finish_reason == "length" else None
-                            ),
-                            sampler_mode="greedy",
-                            phase="decode",
-                        ),
+                        finish_details=replace(ended, phase="decode"),
                     )
                 )
                 self.last_generation_seconds = time.perf_counter() - started
@@ -528,7 +510,7 @@ class MapleResidentModelRunner:
             finish = completed.finish_details
         generated = tuple(row.generated_ids)
         self._outputs[row.request_id] = GenerationOutput(
-            text=self.generator.tokenizer.decode(generated, skip_special=False),
+            text=self.generator.tokenizer.decode(visible_tokens(generated, finish), skip_special=False),
             generated_token_ids=generated,
             finish_details=finish,
         )
@@ -653,33 +635,8 @@ def _maple_finish_details(
     *,
     default_eos_token_id: int,
 ) -> FinishDetails | None:
-    if not generated_ids:
-        return None
-    token_id = int(generated_ids[-1])
-    eos_id = (
-        int(default_eos_token_id)
-        if request.eos_token_id is None
-        else int(request.eos_token_id)
-    )
-    if token_id in set(request.stop_token_ids):
-        return FinishDetails(
-            reason="stop",
-            eos_token_id=token_id,
-            sampler_mode="greedy",
-        )
-    if not request.ignore_eos and eos_id is not None and token_id == int(eos_id):
-        return FinishDetails(
-            reason="stop",
-            eos_token_id=token_id,
-            sampler_mode="greedy",
-        )
-    if len(generated_ids) >= int(request.max_tokens):
-        return FinishDetails(
-            reason="length",
-            length_limit=int(request.max_tokens),
-            sampler_mode="greedy",
-        )
-    return None
+    return answer_end(request, generated_ids, default_eos_token_id, sampler_mode="greedy")
+
 
 
 def make_maple_generator_cuda_sm120a(

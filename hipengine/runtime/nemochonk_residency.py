@@ -2,57 +2,87 @@
 
 from __future__ import annotations
 
+# Experts one promotion can hold at once (NEMO_POOL_PAIRS in nemochonk.hip).
+MAX_POOL_PAIRS = 256
+# Host memory left for the page cache, the process and everything else.
+_HOST_MARGIN = 8 << 30
+
+
+def available_host_bytes() -> int | None:
+    try:
+        with open('/proc/meminfo') as lines:
+            return next(int(line.split()[1]) << 10 for line in lines if line.startswith('MemAvailable'))
+    except (OSError, StopIteration):
+        return None
+
+
+def host_expert_budget() -> int | None:
+    available = available_host_bytes()
+    return None if available is None else max(0, available - _HOST_MARGIN)
+
 
 class ExpertResidency:
+    """Whole banks on the device, plus one pool of slots shared by the spilled ones."""
+
     def __init__(self, runtime):
         self.runtime = runtime
         self.cold: set[int] = set()
         self._owners: list[int] = []
-        self.caches: dict[int, tuple[int, tuple[int, ...], tuple[int, ...]]] = {}
+        # Block -> (first lookup key, bank in host memory).
+        self.caches: dict[int, tuple[int, tuple[int, ...]]] = {}
         self.slots = 0
+        self.limit = 0
+        self.state = 0
+        self.pool: tuple[int, ...] = ()
 
     @staticmethod
-    def _state_bytes(experts: int, slots: int) -> int:
-        # LRU headers, expert lookup, owner/prev/next (slot zero is null), misses.
-        return 4 * (3 + experts + 3 * (slots + 1) + slots)
+    def _state_bytes(keys: int, slots: int) -> int:
+        # Clock, lookup, owner and last use of each slot, misses of one batch.
+        return 4 * (1 + keys + 2 * slots + MAX_POOL_PAIRS)
 
     def plan(self, blocks: list[int], *, bank_bytes: int, budget: int,
-             experts: int = 0, top_k: int = 1) -> None:
-        # Early layers had the least reuse in W7900 code, prose and JSON traces.
-        # Reserve a cache per spilled layer before filling whole early banks.
+             experts: int = 0, top_k: int = 1, host_budget: int | None = None) -> None:
+        # Early layers had the least reuse in W7900 code, prose and JSON traces,
+        # so they keep whole banks.
         self.slots = 0
-        hot = max(0, budget // bank_bytes)
-        slots = min(experts // 4, 112)
-        if hot < len(blocks) and slots >= top_k:
-            cache = slots * (bank_bytes // experts) + self._state_bytes(experts, slots)
-            if cache < bank_bytes and budget >= len(blocks) * cache:
-                hot = (budget - len(blocks) * cache) // (bank_bytes - cache)
-                # Spend the fraction left after the last complete bank on
-                # additional slots, without changing host RAM or scratch space.
-                per_bank = (budget - hot * bank_bytes) // (len(blocks) - hot)
-                fixed = self._state_bytes(experts, 0)
-                per_slot = bank_bytes // experts + self._state_bytes(experts, 1) - fixed
-                self.slots = min(experts, (per_bank - fixed) // per_slot)
+        count = len(blocks)
+        hot = min(count, max(0, budget // bank_bytes))
+        if hot < count and experts:
+            expert = bank_bytes // experts
+            # Spill twice the shortfall. The pool then holds about half of the
+            # experts that compete for it, enough for recency to choose well.
+            shortfall = count * bank_bytes - max(0, budget)
+            cold = min(count, -(-2 * shortfall // bank_bytes))
+            if host_budget is not None:
+                cold = min(cold, max(count - hot, host_budget // bank_bytes))
+            while cold >= count - hot:
+                spare = budget - (count - cold) * bank_bytes - self._state_bytes(cold * experts, 0)
+                slots = min(cold * experts, max(0, spare) // (expert + 8))
+                if slots >= top_k:
+                    hot, self.slots = count - cold, slots
+                    break
+                cold -= 1
         self.cold = set(blocks[hot:])
 
     def enable(self, weights) -> None:
-        """Build private device slots for each spilled bank, shared by its two projections."""
+        """Build the device pool shared by the spilled banks."""
         slots = self.slots
         if not slots or not self.cold:
             return
         width = weights.spec.expert_hidden_dim * weights.spec.expert_latent_dim // 2
         if width % 256:
             return  # vectorized copies include a 16-byte scale vector
-        self.experts = weights.spec.num_experts
+        experts = weights.spec.num_experts
         self.vectors = width // 16
+        self.keys = len(self.cold) * experts
+        self.limit = min(MAX_POOL_PAIRS, slots)
         plane = width * slots
         scales = plane // 16
-        for block in sorted(self.cold):
-            src = self.original(weights, block)
-            base = weights.allocator.alloc(2 * (plane + scales))
-            dest = (base, base + plane, base + plane + scales, base + 2 * plane + scales)
-            state = weights.allocator.alloc(self._state_bytes(self.experts, slots), zero=True)
-            self.caches[block] = state, src, dest
+        base = weights.allocator.alloc(2 * (plane + scales))
+        self.pool = (base, base + plane, base + plane + scales, base + 2 * plane + scales)
+        self.state = weights.allocator.alloc(self._state_bytes(self.keys, slots), zero=True)
+        for i, block in enumerate(sorted(self.cold)):
+            self.caches[block] = i * experts, self.original(weights, block)
 
     @staticmethod
     def original(weights, block):
@@ -60,20 +90,34 @@ class ExpertResidency:
         return tuple(weights.ptr(prefix + key) for key in ('w1', 'w1_scale', 'w2', 'w2_scale'))
 
     def banks(self, weights, block, ids, pairs, glue):
+        """Bring this batch's experts into the pool and rewrite ``ids`` to slots.
+
+        A block without a cache, or a batch over ``limit``, keeps its IDs.
+        """
         cache = self.caches.get(block)
-        if cache is None or pairs > self.slots:
+        if cache is None or pairs > self.limit:
             return self.original(weights, block)
-        state, source, dest = cache
-        # Model execution is serialized on stream zero. Never expose remapped
-        # IDs without the matching copy or reuse potentially partial metadata.
-        if glue.stream:
-            return source
+        base, source = cache
+        # One stream uses the pool at a time: a caller off stream zero orders
+        # itself against it. Never expose remapped IDs without the matching
+        # copy or reuse potentially partial metadata.
         try:
-            glue.promote_experts(ids, state, source, dest[0], self.experts, self.slots, pairs, self.vectors)
+            glue.promote_experts(ids, self.state, source, self.pool[0], self.keys, self.slots,
+                                 pairs, self.vectors, base)
         except BaseException:
-            self.caches.pop(block)
+            self.caches.clear()
             raise
-        return dest
+        return self.pool
+
+    def sorted_banks(self, weights, block, ws, max_chunks, glue):
+        """(bank, chunk experts) pairs that together cover a batch sorted by expert."""
+        original = self.original(weights, block), ws['chunk_expert']
+        cache = self.caches.get(block)
+        if cache is None or glue.stream:
+            return (original,)
+        glue.split_chunks(ws['chunk_expert'], ws['chunk_count'], self.state + 4 * (1 + cache[0]),
+                          ws['chunk_pooled'], ws['chunk_host'], max_chunks)
+        return (self.pool, ws['chunk_pooled']), (original[0], ws['chunk_host'])
 
     def mapped(self, size: int) -> int:
         host = self.runtime.host_malloc(size)

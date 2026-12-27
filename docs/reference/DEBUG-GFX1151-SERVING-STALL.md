@@ -172,6 +172,18 @@ GPU wait exceeded 2.0 s; remapped 3 compute queue(s) in case of a gfx1151 queue 
 GPU wait finished 287 ms after the queue remap
 ```
 
+**Most of these warnings are slow steps, not stalls.** The guard cannot tell them
+apart when the limit passes. The logs of campaign L (24 to 27 December, `zbook`) have
+about 480 remaps in 24 runs, and every wait ended. They come from work that takes
+longer than 2 s in one piece: the strict profile, a prompt of thousands of tokens that
+is launched at once, or two processes on one GPU. How to read the log afterwards:
+
+- **A slow step** lasts as long each time. One test had three waits of 26.2 s and two
+  of 34.1 s, and each went on through several remaps.
+- **A stall** ended after its first remap in 83 of 83 cases, and the same work is fast
+  when it runs again.
+- **A hang** does not end. The server then logs which calls and requests are stuck.
+
 If no queue could be remapped, the log says `queue remap failed` with the reason,
 and later `GPU wait finished after N s without a successful queue remap`.
 
@@ -324,6 +336,22 @@ cat /sys/bus/pci/devices/<pci-address>/gpu_busy_percent   # must fall below 10
 sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise reset; affects every GPU client
 ```
 
+### A hang that a remap did not free (27 December 2026)
+
+Two servers ran at once on zbook: Qwen4-35B-A3B and NemoChonk Nano 95B, 97 GB of memory in use together, both with a drafting request. Both stopped about 35 s into a request and stayed so for 16 minutes, until Qwen 4 was ended.
+
+| | Qwen 4 | NemoChonk |
+| --- | --- | --- |
+| Where the engine waited | The copy of the hidden rows after a draft check in the replayed graph (`_read_hidden_seed_rows`) | An upload of the K/V block table (`_upload_block_table`) |
+| Compute units in use, from `cu_occupancy` in KFD's sysfs | 30 to 40 of 40 | 0 |
+| Remaps by the stall guard | 121 in the first 240 s, one each 2 s, without effect | The same rate. One wait ended after 110 s, and the next one stopped again |
+
+- `gpu_busy_percent` was 100 and the power 35 W, at 2,447 MHz. The kernel logged nothing.
+- The number of units stayed the same for seconds and then changed, as when a remap spreads the same waves again. That is no proof of progress.
+- Ending Qwen 4 with SIGABRT freed the GPU within 10 s, without a reset. NemoChonk had units again at once, and the GPU then ran the next model normally. So the waves of one process held the GPU for both.
+
+This differs from the stall above, which a remap frees. A dispatch that never ends, or takes very long, would look like this, because a remap saves its waves and goes on with them. That is not confirmed: the wave state needs root, and nobody captured it. When it happens again, run `scripts/capture_gfx1151_stall.py` on the process with units in use, before anything ends it. Seen once. Other pairs of models ran side by side for some minutes each that day without it.
+
 ### Corrections to the first capture
 
 - `CP_HQD_PERSISTENT_STATE` bit 31 is `DISP_ACTIVE`. It reads both 0 and 1
@@ -433,6 +461,9 @@ stopping a stalled server.
 - Two fresh servers stalled on their first request soon after another stall in
   the earlier work. The GPU may stay degraded. Reset or reboot between rounds
   before trusting a comparison.
+- Read the server's own log first. `REQUEST_STUCK` says whether the GPU, the
+  engine's thread or the handling of the request has stopped, and shows the
+  stacks ([API](../API.md#a-request-that-gets-stuck)).
 - Capture the first stall promptly. The stall in this capture later drained on
   its own (or after some unknown event); do not wait hours before sampling.
 - Do not kill the process until after the first two HQD snapshots and the

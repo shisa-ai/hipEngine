@@ -421,6 +421,10 @@ and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochon
 With one resident slot the scheduler processes up to 16,384 prompt tokens per
 chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
+On a W7900 with 14 of 28 expert banks spilled, `d3ba1ed5b2` decodes at 96
+tok/s plain and 118 tok/s with MTP depth 1, over the
+[18 prompts and settings of the Radeon campaign](../campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview).
+
 Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):
 
 | Workload | Rate |
@@ -595,8 +599,8 @@ elementwise/normalization glue.
   `LLM(path, backend="hip_gfx1100", max_sequence_length=8192)`. When the
   expert banks exceed the device budget, the loader keeps the trunk, shared
   experts, draft head and early routed layers on the GPU. Later banks use
-  pinned system RAM. When space permits, the GPU caches recently selected
-  experts for small batches. Larger batches read the mapped banks directly.
+  pinned system RAM and share one pool of GPU slots for recently used
+  experts. Prompts read pooled experts from the GPU and the rest from RAM.
   Offload caps each prefill call at 2048 tokens, not the context length.
   With a packed router, the scheduler groups short prompts by projection
   width and verifies up to eight token rows at once. Wider groups changed

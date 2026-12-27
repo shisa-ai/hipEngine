@@ -1006,6 +1006,8 @@ class ResidentBatchScheduler:
         self._completed: dict[int, CompletedRequest] = {}
         self._observability: dict[int, _RequestObservabilityState] = {}
         self._sampling: dict[int, PerRowSamplingParams] = {}
+        # Request -> (GPU flags, plan). A row's parameters never change.
+        self._sampler_plans: dict[int, tuple[tuple[bool, bool, bool], SamplerPlan]] = {}
         self._sampling_states: dict[int, RowSamplingState] = {}
         self._next_request_id = 0
         self._next_sampling_row_index = 0
@@ -2250,16 +2252,19 @@ class ResidentBatchScheduler:
         )
         forced_tokens = () if sampler_state is None else tuple(sampler_state.forced_tokens)
         forced_reason = None if sampler_state is None else sampler_state.forced_token_reason
-        plan = (
-            None
-            if params is None or not needs_scheduler_chunk
-            else plan_sampler(
-                params,
-                native_gpu_available=bool(native_gpu_available),
-                native_gpu_requested=bool(native_gpu_requested),
-                native_only=bool(native_only),
-            )
-        )
+        plan = None
+        if params is not None and needs_scheduler_chunk:
+            flags = bool(native_gpu_available), bool(native_gpu_requested), bool(native_only)
+            cached = self._sampler_plans.get(token.request_id)
+            if cached is None or cached[0] != flags:
+                cached = flags, plan_sampler(
+                    params,
+                    native_gpu_available=flags[0],
+                    native_gpu_requested=flags[1],
+                    native_only=flags[2],
+                )
+                self._sampler_plans[token.request_id] = cached
+            plan = cached[1]
         if sampler_state is not None:
             sampler_state.observe(token.token_id)
         updated = request.append_generated(token.token_id, finished=token.finished)
@@ -2468,6 +2473,7 @@ class ResidentBatchScheduler:
             observability=observability,
         )
         self._sampling.pop(done.request_id, None)
+        self._sampler_plans.pop(done.request_id, None)
         self._sampling_states.pop(done.request_id, None)
         self._completed[done.request_id] = done
         self._reclaimed_total += 1

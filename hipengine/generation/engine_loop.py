@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Protocol, Sequence
 
+from hipengine.core.failure import is_device_fault
 from hipengine.dispatch import RequestState, SlotMove, WorkItem, WorkKind
 from hipengine.generation.batch_scheduler import (
     CompletedRequest,
@@ -38,6 +39,7 @@ from hipengine.kvcache import (
     PREFIX_CACHE_DEFAULT,
     resolve_prefix_cache_mode,
 )
+from hipengine.generation.finish import held_tokens, hidden_tokens
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -598,6 +600,8 @@ class SubmitPollTextGenerator:
                     prepare_runner()
             # Locks protect individual scheduler transitions, not whole requests.
             self._loop_lock = threading.Lock()
+            # For each request whose caller waits in ``generate_detailed``: where to put the error that ended it.
+            self._blocking: dict[int, dict[int, BaseException]] = {}
             self._closed = False
             self._submission_priority = _SubmissionPriority()
             self._stream_queue_max_chunks = int(stream_queue_max_chunks)
@@ -1054,6 +1058,13 @@ class SubmitPollTextGenerator:
         return getattr(self._inner, name)
 
     @property
+    def reuses_prompts(self) -> bool:
+        """Whether the model takes the ``prefix_cache`` setting. One that does not reads every prompt from its beginning."""
+
+        owner = self._runner if self._has_resident_runner else self._inner
+        return callable(getattr(owner, "configure_engine_loop", None))
+
+    @property
     def server_mtp_batch_max_active_requests(self) -> int | None:
         """Expose the resident runner's explicit-MTP batch-route width bound."""
 
@@ -1089,10 +1100,13 @@ class SubmitPollTextGenerator:
         if not prompts:
             return []
         submission = self.submit_detailed(replace(request, prompts=prompts))
-        ticks = 0
+        ticks, ended = 0, {}
+        self._blocking.update(dict.fromkeys(submission.request_ids, ended))
         try:
             while not self.generation_complete(submission):
                 events = self.poll(max_ticks=1)
+                if ended:  # Perhaps another caller's poll has seen it.
+                    raise next(iter(ended.values()))
                 if _events_advance_submission_tick(events, submission.request_ids):
                     ticks += 1
                 if not events:
@@ -1110,6 +1124,9 @@ class SubmitPollTextGenerator:
         except Exception:
             self._abort_submission(submission)
             raise
+        finally:
+            for request_id in submission.request_ids:
+                self._blocking.pop(request_id, None)
 
     def submit_detailed(self, request: GenerationRequest) -> GenerationSubmission:
         """Submit rows without driving the shared loop to completion."""
@@ -1219,6 +1236,9 @@ class SubmitPollTextGenerator:
                         error=exc,
                     ),
                 )
+            for event in events:
+                if event.kind in {"failed", "rejected"} and event.request_id in self._blocking:
+                    self._blocking[event.request_id][event.request_id] = event.error
             for request_id in _terminal_failure_request_ids(events):
                 # A contained execution failure already reclaimed its rows in the
                 # loop; retire the submission here so the service never waits on
@@ -1685,7 +1705,11 @@ class SubmitPollTextGenerator:
             state = self._stream_states_by_request.get(request_id)
             if state is None:
                 continue
-            for stream_chunk in _stop_safe_resident_stream_chunks(state, event):
+            pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
+            chunks = stop_safe_chunks(pending, event.token_id, event.stream_chunk, state.submission.request)
+            if not pending:
+                del state.pending_stop_chunks_by_request[request_id]
+            for stream_chunk in chunks:
                 if len(state.events) >= _resident_stream_queue_bound(state):
                     state.overflowed_request_ids.add(request_id)
                     self._loop.cancel(request_id, reason="cancel")
@@ -1793,6 +1817,7 @@ class _SubmitPollTextRunner:
         self._rows: dict[int, _SubmitPollTextRow] = {}
         self._outputs: dict[int, GenerationOutput] = {}
         self._next_batch_id = 0
+        self._running: tuple[int, ...] = ()  # The rows of the generator's latest call.
 
     def configure_engine_loop(self, config: Any) -> None:
         """Pass serving policy (for example ``prefix_cache``) to a generator that binds it."""
@@ -1854,7 +1879,13 @@ class _SubmitPollTextRunner:
 
         tokens_by_request: dict[int, GeneratedToken] = {}
         for grouped_ids in grouped.values():
-            ids = tuple(grouped_ids)
+            self._running = ids = tuple(grouped_ids)
+            if self.has_outputs(ids):  # From before another group was cancelled.
+                tokens_by_request.update(
+                    (request_id, GeneratedToken(request_id, row_index, finished=True))
+                    for row_index, request_id in enumerate(ids)
+                )
+                continue
             subrequest = self._subset_request(ids)
             detailed = getattr(self._inner, "generate_detailed", None)
             if callable(detailed):
@@ -1872,6 +1903,28 @@ class _SubmitPollTextRunner:
                 self._outputs[request_id] = generation_output
                 tokens_by_request[request_id] = GeneratedToken(request_id, row_index, finished=True)
         return tuple(tokens_by_request[request_id] for request_id in request_ids)
+
+    def contain_execution_failure(
+        self,
+        error: BaseException,
+        *,
+        phase: str,
+        request_ids: tuple[int, ...],
+        work_kind: str,
+    ) -> ExecutionFailure | None:
+        """A request that the generator ended because it was told to is over, and nothing else is.
+
+        The generator has cleaned up behind it, as it does when it runs without this loop. Any other failure
+        stays fatal: nobody here knows what it has left.
+        """
+
+        if (
+            phase != "decode"
+            or not isinstance(error, (GenerationCancelled, GenerationDeadlineExceeded))
+            or is_device_fault(error)
+        ):
+            return None
+        return ExecutionFailure(self._running, phase, work_kind, "partial", str(error), error)
 
     def compact_batch(self, moves: Sequence[SlotMove]) -> None:
         del moves
@@ -1936,84 +1989,28 @@ def _surrogate_prompt_tokens(prompt: Any) -> tuple[int, ...]:
     return (len(prompt),)
 
 
-def _stop_safe_resident_stream_chunks(
-    state: _ResidentStreamState,
-    event: EngineLoopEvent,
-) -> tuple[GenerationStreamChunk, ...]:
-    """Hold only token chunks that can still complete a configured stop."""
-
-    assert event.request_id is not None and event.token_id is not None
-    assert event.stream_chunk is not None
-    request_id = int(event.request_id)
-    chunk = event.stream_chunk
-    pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
-    pending.append((int(event.token_id), chunk))
-    finish = chunk.finish_details
-    if finish is not None:
-        suppressed = _resident_stream_suppressed_suffix(
-            pending,
-            finish,
-            state.submission.request,
-        )
-        if suppressed <= 0:
-            output = tuple(item[1] for item in pending)
-        else:
-            output = (
-                *(item[1] for item in pending[:-suppressed]),
-                replace(chunk, text="", token_logprobs=()),
-            )
-        state.pending_stop_chunks_by_request.pop(request_id, None)
-        return output
-
-    prefixes = _resident_stream_proper_stop_prefixes(
-        state.submission.request.stop_token_sequences
-    )
-    token_ids = tuple(item[0] for item in pending)
-    retained = max(
-        (
-            len(prefix)
-            for prefix in prefixes
-            if len(prefix) <= len(token_ids)
-            and token_ids[-len(prefix) :] == prefix
-        ),
-        default=0,
-    )
-    emit_count = len(pending) - retained
-    output = tuple(item[1] for item in pending[:emit_count])
-    del pending[:emit_count]
-    return output
-
-
-def _resident_stream_proper_stop_prefixes(
-    stop_sequences: Sequence[Sequence[int]],
-) -> frozenset[tuple[int, ...]]:
-    return frozenset(
-        tuple(int(token) for token in sequence[:width])
-        for sequence in stop_sequences
-        for width in range(1, len(sequence))
-    )
-
-
-def _resident_stream_suppressed_suffix(
-    pending: Sequence[tuple[int, GenerationStreamChunk]],
-    finish: FinishDetails,
+def stop_safe_chunks(
+    pending: list[tuple[int, GenerationStreamChunk]],
+    token_id: int,
+    chunk: GenerationStreamChunk,
     request: GenerationRequest,
-) -> int:
-    if finish.stop_sequence:
-        return min(len(pending), len(finish.stop_sequence))
-    token_ids = tuple(item[0] for item in pending)
-    if finish.reason == "stop":
-        for sequence in request.stop_token_sequences:
-            normalized = tuple(int(token) for token in sequence)
-            if normalized and len(normalized) <= len(token_ids) and token_ids[
-                -len(normalized) :
-            ] == normalized:
-                return len(normalized)
-        if token_ids and token_ids[-1] in set(request.stop_token_ids):
-            return 1
-    if finish.reason == "eos" and finish.eos_token_id is not None:
-        return 1
-    return 0
+) -> tuple[GenerationStreamChunk, ...]:
+    """What a stream may publish now that ``chunk`` came. ``pending`` keeps what may still become a stop."""
+
+    pending.append((int(token_id), chunk))
+    tokens = [token for token, _ in pending]
+    finish = chunk.finish_details
+    if finish is None:
+        ready = len(pending) - held_tokens(tokens, request.stop_token_sequences)
+        output = tuple(item for _, item in pending[:ready])
+        del pending[:ready]
+        return output
+    shown = len(pending) - min(len(pending), hidden_tokens(finish, tokens, request))
+    output = tuple(item for _, item in pending[:shown])
+    if shown < len(pending):
+        output += (replace(chunk, text="", token_logprobs=()),)
+    pending.clear()
+    return output
 
 
 def _generated_token_request_id(item: GeneratedToken | Sequence[int]) -> int:

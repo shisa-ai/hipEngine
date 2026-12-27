@@ -17,7 +17,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative_mtp,
     _provider_is_automatic,
 )
-from hipengine.server.metrics import _nested_mapping, _prefix_cache_metric_values
+from hipengine.server.metrics import _nested_mapping
 from hipengine.server.metrics_collection import (
     _live_loop_snapshot,
     _resident_session_for_engine,
@@ -621,8 +621,10 @@ def _log_pretty_startup_summary(
     # stored, whether a repeated prefix is reused, and whether speculation is
     # served. A reader must not have to probe /ready to learn any of them.
     prefix_mode = resolve_prefix_cache_mode(config.prefix_cache)
-    prefix_block = _prefix_cache_metric_values(snapshot).get("block_size_tokens")
-    if prefix_mode == "off":
+    prefix_block = _nested_mapping(_nested_mapping(snapshot, "runner"), "prefix_cache").get("block_size_tokens")
+    if getattr(engine, "reuses_prompts", None) is False:
+        prefix_text = "not available for this model"
+    elif prefix_mode == "off":
         prefix_text = "off"
     elif prefix_block:
         prefix_text = f"{prefix_mode} ({int(prefix_block)}-token blocks)"

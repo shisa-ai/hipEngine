@@ -35,6 +35,7 @@ from hipengine.generation.gemma4_mtp import Gemma4MTPTextProvider
 from hipengine.generation.gemma4_sampling import Gemma4Sampler
 from hipengine.generation.registry import GenerationRequest
 from hipengine.speculative.registry import SpeculativeProviderConfig
+from tests._fake_streaming import StreamsByDecode
 
 _VOCAB = 64
 _PROMPT = (5, 11, 17, 23, 29, 31, 37)
@@ -134,7 +135,7 @@ class _FakeDrafter:
         return chosen
 
 
-class _FakeTokenizer:
+class _FakeTokenizer(StreamsByDecode):
     eos_token_id = _EOS
 
     @staticmethod

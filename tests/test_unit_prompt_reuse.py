@@ -9,9 +9,12 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, block_bytes
+from hipengine.kvcache import prompt_reuse
+from hipengine.kvcache.prompt_parts import (
+    CopiedArrays, CopiedRows, HostValue, KVRows, SessionState, StatePart, Stops, StoredState, block_bytes,
+)
 from hipengine.kvcache.prompt_reuse import PromptReuse
-from tests.support.failures import FAULTS, shortage
+from tests.support.failures import FAULTS, fault, shortage
 
 STEP, WIDTH = 4, 3
 
@@ -113,7 +116,8 @@ A, B = list(range(100, 122)), list(range(100, 109)) + list(range(300, 313))
 
 
 @pytest.fixture
-def setup():
+def setup(monkeypatch):
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 0)  # Two steps of these models.
     memory = Memory()
     return memory, PromptReuse(48)
 
@@ -374,6 +378,42 @@ def test_the_cache_can_end_while_a_prompt_is_restored(setup, ending):
     assert not memory.live and not reuse.nbytes
 
 
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("ending", ["close", "clear", "off"])
+def test_the_cache_can_end_while_a_prompt_is_stored(setup, ending, paged):
+    """A server that shuts down while a snapshot is built. It waits for that one, and nothing is stored after it."""
+
+    memory, reuse = setup
+    pool = Pool(32)
+    device, name = (pool, "retain_prefix") if paged else (memory, "memcpy")
+    end = {"close": reuse.close, "clear": reuse.clear, "off": lambda: reuse.configure(NS(prefix_cache="off"))}[ending]
+    keep, enders, early = getattr(device, name), [], []
+
+    def slow(*args):
+        if not enders:
+            enders.append(threading.Thread(target=end))
+            enders[0].start()
+            enders[0].join(0.05)
+            early.append(not enders[0].is_alive())
+        return keep(*args)
+
+    setattr(device, name, slow)
+    if paged:
+        read_all(reuse, Paged(memory, pool), A)
+        pool.restore_prefix(0, ())  # The request ends.
+    else:
+        generate(reuse, Model(memory), A)
+    enders[0].join(5)
+    assert early == [False] and not enders[0].is_alive()
+    setattr(device, name, keep)
+    if ending == "clear":
+        reuse.clear()  # What was read after it could be stored again.
+    assert not len(reuse) and not memory.live and not any(pool.refs)
+    if ending != "clear":  # Nothing is stored any more.
+        generate(reuse, Model(memory), A)
+        assert not len(reuse) and not memory.live
+
+
 def test_stored_prompts_give_way_a_few_at_a_time(setup):
     memory, reuse = setup
     for first in range(8):
@@ -436,7 +476,7 @@ class Pool:
         elif self.refs[table[-1]] > 1:
             page = self._new()
             self.rows[page] = self.rows[table[-1]]
-            self.release_pages(table[-1:])
+            self._drop(table[-1:])
             table[-1] = page
         return self.rows[table[-1]][at % self.page]
 
@@ -446,12 +486,19 @@ class Pool:
             self.refs[page] += 1
         return pages
 
-    def release_pages(self, pages):
+    def _drop(self, pages):
         for page in pages:
             self.refs[page] -= 1
 
+    def release_pages(self, pages):
+        self._drop(pages)
+
+    def blank(self, slot, start, end):
+        for at in range(start, end):
+            self.row(slot, at)[:] = 0
+
     def restore_prefix(self, slot, pages):
-        self.release_pages(self.tables[slot])
+        self._drop(self.tables[slot])
         self.tables[slot] = list(pages)
         for page in pages:
             self.refs[page] += 1
@@ -568,36 +615,15 @@ class Summary(StatePart):
         self.model.sums = {end: kept[-1]}
 
 
-class Drafts(StatePart):
-    """A drafter's part. Only requests that draft need it."""
-
-    kind, extra = "drafts", True
-
-    def __init__(self, model):
-        self.model = model
-
-    def reaches(self, start, end, cursor):
-        return True
-
-    def fits(self, stored):
-        return not self.model.drafting or stored.kept[self.kind]
-
-    def save(self, state, start, end, cursor):
-        return state.own((self.model.drafting,), lambda _: None)[0] or ()
-
-    def restore(self, kept, done, end):
-        pass
-
-
 class Hybrid(Paged):
     """Paged attention and a recurrence, as Qwen has them."""
 
-    def __init__(self, runtime, pool, slot=0, drafting=False):
+    def __init__(self, runtime, pool, slot=0):
         super().__init__(runtime, pool, slot)
-        self.sums, self.inside, self.copies, self.gone, self.drafting = {0: 0.0}, None, [], [], drafting
+        self.sums, self.inside, self.copies, self.gone = {0: 0.0}, None, [], []
 
     def other_state(self):
-        return Summary(self), Drafts(self)
+        return (Summary(self),)
 
     def resume(self, tokens, tags):
         super().resume(tokens, tags)
@@ -626,6 +652,133 @@ def test_a_costly_state_is_taken_once_at_the_last_full_step(setup):
     # Nothing is stored in the middle of a prompt.
     model = Hybrid(memory, pool)
     assert read_all(reuse, model, [7] * 21, most=4)[2] == [4] * 5 + [1] and model.copies == [20]
+
+
+@pytest.mark.parametrize("header", [1, 3])
+def test_a_costly_state_is_not_taken_in_the_header_that_ends_a_prompt(setup, monkeypatch, header):
+    """The next turn has another header there, and went back a whole turn if the last step ended in it."""
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 3)
+    memory, reuse = setup
+    pool, cold = Pool(60), lambda ids: Hybrid(memory, Pool(60)).read(ids)
+    said = list(range(40, 60))
+    for turn, tokens in enumerate((20, 28, 36)):  # Each ends with a full step.
+        ids, model = [*said[:tokens - header], *[90] * header], Hybrid(memory, pool)
+        said = said[:tokens - header] + list(range(60 + 10 * turn, 70 + 10 * turn))
+        logits, start, _ = read_all(reuse, model, ids)
+        assert logits == cold(ids) and (start, model.copies) == ((0, 16, 24)[turn], [(16, 24, 32)[turn]])
+
+
+@pytest.fixture
+def close_stops(monkeypatch):
+    monkeypatch.setattr(Stops, "apart", STEP)
+
+
+SYSTEM = list(range(100, 113))  # Three full steps and one token.
+
+
+@pytest.mark.parametrize("costly", [True, False])
+@pytest.mark.parametrize("most", [STEP, 64])
+def test_a_shared_beginning_is_stored_when_the_second_prompt_with_it_comes(setup, monkeypatch, close_stops, costly, most):
+    monkeypatch.setattr(Summary, "costly", costly)
+    memory, reuse = setup
+    pool, starts = Pool(200), []
+    for i in range(4):
+        ids, model = SYSTEM + [i] * 40, Hybrid(memory, pool)
+        logits, start, calls = read_all(reuse, model, ids, most)
+        assert logits == Hybrid(memory, Pool(60)).read(ids)
+        starts.append(start)
+        if most == 64:  # Only the second one needs a call more, once.
+            assert calls == ([52, 1] if costly else [48, 4, 1]) if i == 0 else calls[0] == (12 if i == 1 else 40 - (not costly) * 4)
+        elif costly:
+            assert model.copies == [[52], [12, 52], [52], [52]][i]
+    assert starts == ([0, 0, 12, 12] if costly or most == 64 else [0, 12, 12, 12])  # Or each call is stored anyway.
+
+
+def test_waiting_prompts_share_what_the_first_one_reads(setup, close_stops):
+    memory, reuse = setup
+    pool, prompts = Pool(200), [SYSTEM + [i] * 40 for i in range(3)] + [SYSTEM[:9] + [9] * 40]
+    waiting = list(prompts)
+    reuse.waiting = lambda: [(ids, None) for ids in waiting]
+    starts = []
+    for ids in prompts:
+        waiting.remove(ids)
+        logits, start, _ = read_all(reuse, Hybrid(memory, pool), ids)
+        assert logits == Hybrid(memory, Pool(60)).read(ids)
+        starts.append(start)
+    assert starts == [0, 12, 12, 8]
+
+
+def test_a_prompt_waits_only_while_another_one_is_about_to_store_more_of_it(setup, close_stops):
+    memory, reuse = setup
+    pool, ids = Pool(200), [tuple(SYSTEM + [i] * 40) for i in range(3)] + [tuple(range(50)), tuple(range(100, 104)) * 9]
+    waiting = list(ids)
+    reuse.waiting = lambda: [(prompt, None) for prompt in waiting]
+    ready = lambda: [prompt[-1] for prompt in waiting if not reuse.later(prompt)]
+    assert ready() == [0, 49]  # The last one shares only one full step with the others.
+    del waiting[0]
+    model = Hybrid(memory, pool)
+    with reuse.prompt(model, ids[0]) as run:
+        assert ready() == [49]
+        model.read(ids[0][:8])
+        run.done(8)
+        assert ready() == [49]
+        model.read(ids[0][8:12])
+        run.done(12)
+        assert ready() == [1, 2, 49, 103]
+        reuse.clear()
+        assert ready() == [1, 49]  # Too late for the first one. But now the second one will store it.
+    reuse.mode = "off"
+    assert len(ready()) == 4
+
+
+def test_a_prompt_does_not_wait_for_one_that_ended_or_for_what_it_has(setup, close_stops):
+    memory, reuse = setup
+    pool, own = Pool(200), tuple(SYSTEM + [1] * 40)
+    waiting = [(own + (3,), None)]
+    reuse.waiting = lambda: waiting
+    read_all(reuse, Hybrid(memory, pool), own)
+    run = reuse.begin(Hybrid(memory, pool), SYSTEM + [2] * 40)
+    assert not reuse.later(*waiting[0])  # All of its own beginning is stored.
+    run.close()
+    reuse.clear()
+    run = reuse.begin(Hybrid(memory, pool), SYSTEM + [2] * 40)
+    assert reuse.later(*waiting[0])
+    run.close()
+    assert not reuse.later(*waiting[0]) and not reuse._reading
+
+
+def test_a_prompt_that_starts_to_wait_later_is_seen_too(setup, close_stops):
+    memory, reuse = setup
+    waiting = []
+    reuse.waiting = lambda: waiting
+    model, ids = Hybrid(memory, Pool(200)), SYSTEM + [1] * 40
+    with reuse.prompt(model, ids) as run:
+        model.read(ids[:run.take(0, 4)])
+        run.done(4)
+        waiting += [(SYSTEM + [2] * 40, None), (ids, None), (ids[:4] + [3] * 40, None)]
+        assert run.take(4, 64) == 8  # Not where the last one parts: that is behind.
+        model.read(ids[4:12])
+        run.done(12)
+        waiting.clear()
+        assert run.take(12, 64) == 40
+
+
+def test_a_waiting_prompt_with_another_image_parts_there(setup, close_stops):
+    memory, reuse = setup
+    ids = SYSTEM + [1] * 40
+    tags = [0] * 6 + [5] * 6 + [0] * 41
+    other = np.asarray([0] * 6 + [6] * 6 + [0] * 41, np.uint64)
+    for waits, end in ((tags, 52), (other, 4), (None, 4)):
+        reuse.waiting = lambda: [(ids + [3] * 20, None if waits is None else list(waits) + [0] * 20)]
+        with reuse.prompt(Hybrid(memory, Pool(200)), ids, tags) as run:
+            assert run.take(0, 64) == end
+
+
+def test_a_beginning_that_saves_little_is_not_worth_a_stop(setup):
+    memory, reuse = setup
+    pool = Pool(200)
+    for i in range(3):
+        assert read_all(reuse, Hybrid(memory, pool), SYSTEM + [i] * 40)[1:] == (0, [52, 1])
 
 
 def test_what_a_session_generates_is_stored_once_and_goes_first(setup):
@@ -671,23 +824,6 @@ def test_what_a_session_generates_never_costs_its_own_prompt(setup):
     assert [entry.tokens for entry in reuse._store] == [20, 28]
 
 
-def test_a_drafting_request_uses_the_longest_beginning_that_has_its_part(setup):
-    memory, reuse = setup
-    pool = Pool(60)
-    read_all(reuse, Hybrid(memory, pool, drafting=True), A[:9])
-    read_all(reuse, Hybrid(memory, pool), A)
-    run = reuse.begin(Hybrid(memory, pool, drafting=True), A)
-    assert run.start == 8
-    run.close()
-    # It stores the long one again, now with its part. Then both kinds can use it.
-    read_all(reuse, Hybrid(memory, pool, drafting=True), A)
-    for drafting in (True, False):
-        run = reuse.begin(Hybrid(memory, pool, drafting=drafting), A)
-        assert run.start == 20
-        run.close()
-    assert [entry.tokens for entry in reuse._store] == [8, 20]
-
-
 def test_an_account_outside_the_store_limits_it(setup):
     memory, reuse = setup
     pool, seen = Pool(60), []
@@ -715,6 +851,37 @@ def test_an_account_outside_the_store_limits_it(setup):
     for slot in range(2):
         pool.restore_prefix(slot, ())
     assert not any(pool.refs) and seen[-1] == 0
+
+
+def test_what_others_continue_does_not_go_for_the_limit(setup):
+    """That raised in the middle of a prefill, and the engine stopped."""
+    memory, reuse = setup
+
+    class Free(Extra):
+        """Its prefill can end anywhere. Each prompt is stored at its end: a sum, and the rows since the one before."""
+
+        stops = Stops()
+        stops.call = 64
+
+        def __init__(self):
+            super().__init__(memory, "sum", 2)
+            self.keys[1] = np.full_like(self.keys[0], np.nan)  # No ring.
+
+        def read(self, tokens):
+            return self.step(tokens, [0] * len(tokens))
+
+    reuse.most = 1
+    for ids, start in ((A[:8], 0), (A[:16], 8)):  # The second one continues the first one, of which only the rows stay.
+        assert read_all(reuse, Free(), ids)[:2] == (Free().read(ids), start)
+    assert [(entry.tokens, entry.bare) for entry in reuse._store] == [(8, True), (16, False)]
+    model = Free()
+    with reuse.prompt(model, A) as run:  # Both are read from, so neither can go when the first one is complete again.
+        assert run.start == 16
+        assert read_all(reuse, Free(), A[:8])[:2] == (Free().read(A[:8]), 0) and len(reuse.states()) == 2
+        assert model.read(A[16:]) == Free().read(A)
+    assert reuse.fit() and len(reuse.states()) == 1
+    reuse.clear()
+    assert not reuse.nbytes and not reuse._store.held()
 
 
 def test_a_session_that_got_its_state_from_another_one_stores_what_follows(setup):
@@ -765,4 +932,168 @@ def test_windows_inside_one_large_read_are_copied_on_the_way(setup):
         got, again = generate(reuse, warm, ids[:length])
         assert again.start == (length - 1) // STEP * STEP and got == cold
     reuse.clear()
+    assert not memory.live
+
+
+class Behind(StatePart):
+    """A drafter that may have read less than the model. ``read`` is where it has a copy of its state."""
+
+    kind, late, nbytes = "behind", True, 24
+
+    def __init__(self, runtime, read, room=True):
+        self.runtime, self.read, self.room, self.resumed = runtime, set(read), room, None
+
+    def reaches(self, start, end, cursor):
+        return end in self.read
+
+    def save(self, state, start, end, cursor):
+        return state.block(self.runtime, self.nbytes) if self.room else None
+
+    def resume(self, kept, known, end):
+        assert len(kept) == bool(known) and all(block.ptr in self.runtime.live for block in kept)
+        self.resumed = known, end
+
+
+def drafting(model, *read, **how):
+    """``model`` with a drafter that can be copied after ``read`` tokens."""
+
+    model.behind = Behind(model.runtime, read, **how)
+    others = model.other_state() if hasattr(model, "other_state") else ()
+    model.other_state = lambda: (*others, model.behind)
+    return model
+
+
+@pytest.fixture(params=["rows", "pages", "costly"])
+def late_model(request, setup):
+    memory, reuse = setup
+    pool = Pool(200, slots=1)
+    make = {"rows": lambda: Model(memory), "pages": lambda: Paged(memory, pool), "costly": lambda: Hybrid(memory, pool)}
+
+    def ask(ids, model):
+        """Read ``ids`` as a generator does. Returns where the model and its drafter went on."""
+
+        run = reuse.begin(model, ids)
+        at = run.start
+        while at < len(ids):
+            n = run.take(at, STEP)
+            model.step(ids[at:at + n], [0] * n) if request.param == "rows" else model.read(ids[at:at + n])
+            at += n
+            run.done(at)
+        run.close()
+        return run.start, model.behind.resumed if hasattr(model, "behind") else None
+
+    return make[request.param], ask
+
+
+def test_a_part_that_is_behind_never_costs_the_session_its_beginning(late_model):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    assert ask(A, drafting(make())) == (0, (0, 0))  # Its drafter could not be copied anywhere.
+    assert ask(A, drafting(make())) == (last, (0, last))
+    longer = A + [91] * (2 * STEP)
+    end = (len(longer) - 1) // STEP * STEP
+    assert ask(longer, drafting(make(), end)) == (last, (0, last))  # Now it could, at the end.
+    assert ask(longer, make()) == (end, None)
+    assert ask(longer, drafting(make())) == (end, (end, end))
+    more = longer + [92] * (3 * STEP)
+    ask(more, make())  # Somebody without a drafter goes on from there.
+    assert ask(more, drafting(make()))[1] == (end, (len(more) - 1) // STEP * STEP)
+
+
+def test_a_part_that_has_caught_up_joins_what_is_stored(late_model, setup):
+    make, ask = late_model
+    memory, reuse = setup
+    last = (len(A) - 1) // STEP * STEP
+    model = drafting(make(), last)
+    run = reuse.begin(model, A)  # Both read the same prompt, and the one without a drafter is faster.
+    ask(A, make())
+    saves, used, entries = reuse.counts["saves"], reuse.nbytes, len(reuse)
+    for at in range(0, last, STEP):
+        model.step(A[at:at + STEP], [0] * STEP) if hasattr(model, "step") else model.read(A[at:at + STEP])
+        run.done(at + STEP)
+    run.close()
+    assert (reuse.counts["saves"], len(reuse), reuse.nbytes) == (saves, entries, used + Behind.nbytes)
+    assert ask(A, drafting(make())) == (last, (last, last))
+
+
+def test_without_memory_for_a_late_part_the_rest_is_stored(late_model, setup):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    ask(A, drafting(make(), last, room=False))
+    assert ask(A, drafting(make())) == (last, (0, last))
+    setup[1].clear()
+    assert not setup[0].live or all(not getattr(entry, "nbytes", 0) for entry in setup[1]._store)
+
+
+@pytest.mark.parametrize("error", [ValueError("no"), fault()])
+@pytest.mark.parametrize("held", [0, 2 * STEP])
+def test_a_prompt_that_could_not_begin_is_not_waited_for(setup, close_stops, held, error):
+    """P5-R1. Nobody gets the run of a ``begin`` that fails, so nobody could close it."""
+
+    memory, reuse = setup
+    pool, ids = Pool(200), SYSTEM + [1] * 40
+    read_all(reuse, Hybrid(memory, pool), SYSTEM[:9])  # So the failure comes after a restore, with a loan.
+    waiting = tuple(SYSTEM + [2] * 40)
+    reuse.waiting = lambda: [(waiting, None)]
+    model = drafting(Hybrid(memory, pool))
+
+    def refuse(kept, known, end):
+        raise error
+
+    model.behind.resume = refuse
+    with pytest.raises(type(error)):
+        reuse.begin(model, ids, held=held)
+    assert not reuse._reading and not reuse.later(waiting) and not any(entry.leases for entry in reuse._store)
+    with reuse.prompt(Hybrid(memory, pool, 1), ids):
+        assert reuse.later(waiting)  # As it is while somebody does read it.
+    pool.restore_prefix(0, ())
+    pool.restore_prefix(1, ())
+    reuse.close()
+    assert not memory.live and not any(pool.refs)
+
+
+def test_a_late_part_can_have_the_session_read_again_only_if_that_can_go_back(late_model, setup):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    ask(A, make())
+    model = drafting(make())
+    model.behind.replays = lambda kept, known, end: end - 2 * STEP
+    start, resumed = ask(A, model)
+    goes_back = SessionState(model).rewinds(last)  # A recurrence cannot, and neither can a ring that has dropped rows.
+    assert start == (last - 2 * STEP if goes_back else last) and resumed == (0, start)
+    # What it read again was stored already, and what comes after that still is.
+    entries = len(setup[1])
+    longer = A + [91] * (2 * STEP)
+    model = drafting(make())
+    model.behind.replays = lambda kept, known, end: end - STEP
+    ask(longer, model)
+    assert ask(longer, make())[0] == (len(longer) - 1) // STEP * STEP and len(setup[1]) > entries
+
+
+def test_strategies_leave_nothing_of_another_prompt_in_a_gap(setup):
+    """What a late part does not have is zero, wherever its copy ends."""
+
+    memory, _reuse = setup
+    rows = np.full((12, 3), 9, np.uint8)
+    state, value = np.full(5, 9, np.uint8), []
+    parts = (CopiedRows(memory, [KVRows(rows.ctypes.data, 3, 12)], 4, "drafter", late=True),
+             CopiedArrays(memory, "last", lambda end: [(state.ctypes.data, 5)], late=True),
+             HostValue("seen", lambda: 7, value.append, late=True))
+    kept = []
+    for end in (4, 8):
+        stored = StoredState()
+        assert stored.add(parts, end - 4, end, end)
+        kept.append(stored)
+    for links, known, end, zero in ((kept, 8, 8, ()), (kept, 8, 11, (8, 9, 10)), (kept[1:], 8, 8, (0, 1, 2, 3)),
+                                    ([], 0, 11, range(11)), ([], 0, 0, ())):
+        rows[:], state[:] = 5, 5
+        value.clear()
+        for part in parts:
+            part.resume([link.kept[part.kind] for link in links], known, end)
+        assert [n for n in range(end) if not rows[n].any()] == list(zero)
+        assert all((rows[n] == 9).all() for n in range(end) if n not in zero) and (rows[end:] == 5).all()
+        assert (state == (5 if not end else 9 if known == end else 0)).all()
+        assert value == ([] if not end else [7 if known == end else None])
+    for stored in kept:
+        stored.release()
     assert not memory.live

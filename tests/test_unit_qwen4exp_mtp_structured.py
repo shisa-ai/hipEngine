@@ -14,6 +14,7 @@ from tests.test_unit_qwen4exp_mtp_sampling import provider, Target
 from tests.test_unit_qwen4exp_mtp_resident_sampling import driver
 from tests.test_unit_qwen4exp_mtp_submission import _finish
 from tests.test_unit_qwen4exp_sampling import generator, request
+from tests._fake_streaming import StreamsByDecode
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +29,7 @@ def _request_owned_c1_path(monkeypatch):
     select_request_owned_c1(monkeypatch)
 
 
-class ByteTokenizer:
+class ByteTokenizer(StreamsByDecode):
     eos_token_id = 256
 
     def __init__(self):
@@ -97,8 +98,6 @@ def test_real_grammar_and_tool_routes_use_mtp_and_preserve_all_visible_tokens(mo
             actual, events = _finish(api, sub)
             assert tuple(e.token_id for e in events if e.kind == 'token') == actual.generated_token_ids
             assert actual.text == expected.text == text
-            visible = expected.token_logprobs[:-1] if expected.finish_details.reason == 'eos' else expected.token_logprobs
-            assert actual.token_logprobs == visible
         else:
             if route == 'stream':
                 chunks = list(api.stream_speculative_detailed(req))
@@ -112,7 +111,7 @@ def test_real_grammar_and_tool_routes_use_mtp_and_preserve_all_visible_tokens(mo
                 assert actual.text == expected.text == text
             else:
                 actual = (api.generate_speculative_detailed(req) if route == 'direct' else api.generate_detailed(req))[0]
-            assert actual.token_logprobs == expected.token_logprobs
+        assert actual.token_logprobs == expected.token_logprobs
         assert actual.generated_token_ids == expected.generated_token_ids
         assert replace(actual.finish_details, sampler_mode=None) == replace(expected.finish_details, sampler_mode=None)
         assert actual.telemetry.timing['mtp_cycles_count'] > 0

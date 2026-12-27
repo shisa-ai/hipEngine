@@ -11,8 +11,10 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from starlette.concurrency import run_in_threadpool
 
 from hipengine import SamplingParams
 from hipengine.generation import GenerationCancellationToken, GenerationStreamChunk, PromptInput
@@ -43,6 +45,7 @@ from hipengine.server.engine_probes import _engine_supports_stream_many
 from hipengine.server.error_payloads import _deadline_exceeded_error
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.failure_reporting import FailureReporter
+from hipengine.server.finish import _stop_texts, _with_hidden_stop
 from hipengine.server.metrics_collection import _kv_pool_stream_payload_async
 from hipengine.server.model_lifecycle import ModelBuildSpec, ModelLifecycle
 from hipengine.server.prompt_tokens import (
@@ -112,6 +115,8 @@ class AdmittedGeneration:
     prompts: tuple[PromptInput, ...]
     sampling: SamplingParams
     dispatch: _DispatchRoute
+    # What the engine leaves out at the end of an answer, by its tokens.
+    stop_texts: Mapping[tuple[int, ...], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -447,7 +452,10 @@ class GenerationService:
         rows = tuple(
             _with_admission_prepare_ms(rows, (time.perf_counter() - started) * 1_000.0)
         )
-        return AdmittedGeneration(engine, rows, sampling, dispatch)
+        stop_texts = {}
+        if sampling.stop_token_ids or sampling.stop_token_sequences:
+            stop_texts = await run_in_threadpool(_stop_texts, engine, sampling)
+        return AdmittedGeneration(engine, rows, sampling, dispatch, stop_texts)
 
     async def generate(
         self,
@@ -671,9 +679,11 @@ def _generated_batch(
         )
     if _request_logprobs_enabled(request):
         _validate_logprob_details(details, outputs)
+    usage = _usage(admitted.engine, admitted.prompts, outputs, details=details)
+    details = [_with_hidden_stop(item, admitted.stop_texts) for item in details]
     return _GeneratedBatch(
-        outputs=outputs,
-        usage=_usage(admitted.engine, admitted.prompts, outputs, details=details),
+        outputs=[item.text for item in details],
+        usage=usage,
         details=details,
         prepared_prompts=admitted.prompts,
         scheduler_token_chunks=result.scheduler_token_chunks,

@@ -592,36 +592,6 @@ def test_capability_publishes_the_row_provider_readiness_it_refused(
     assert seen == [(7, PROVIDER_READY, None, True)]
 
 
-def test_observe_prefill_result_names_a_reused_prefix_refusal() -> None:
-    """A prompt finish with no hidden rows records why the row has no provider.
-
-    A prefix-cache hit never prefills the reused tokens, so the full-prompt
-    hidden rows a provider needs cannot be produced. The row is then refused by
-    every later capability call; without this the only published reason was the
-    planner's ``no_provider``, which reads as a transient wait.
-    """
-
-    adapter = _adapter(
-        backend="hip_gfx1100",
-        capacity=1,
-        rid=7,
-        eligibility=_wide_eligibility(7, rows=2),
-    )
-    adapter._prompt_hidden_rows = {}
-    adapter._states = {}
-    row = SimpleNamespace(
-        prompt_ids=(1, 2, 3),
-        lease=None,
-        prefix_reused_tokens=256,
-        mtp2_prompt_fallback_reason=None,
-    )
-    adapter.owner._row = lambda rid: row
-
-    adapter.observe_prefill_result(7, row.prompt_ids, SimpleNamespace(token_id=9))
-
-    assert row.mtp2_prompt_fallback_reason == "prefix_reuse_k0"
-
-
 def test_observe_prefill_result_names_a_missing_hidden_row_refusal() -> None:
     """A full-prompt finish that returned no hidden rows is refused explicitly."""
 

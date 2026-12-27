@@ -546,7 +546,7 @@ def test_engine_service_speculative_blocking_and_streaming_trim_same_committed_t
         chunks = tuple(service.stream_speculative_mtp_detailed(request))
 
         assert blocking.generated_token_ids == (10, 2)
-        assert blocking.text == "10,2"
+        assert blocking.text == "10"
         assert blocking.finish_details is not None
         assert blocking.finish_details.reason == "eos"
         assert len(chunks) == 1

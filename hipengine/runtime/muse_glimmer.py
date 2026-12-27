@@ -1092,6 +1092,12 @@ class MuseGlimmerResidentSession:
     def kv_rows(self) -> list[KVRows]:
         return [KVRows(buf.ptr, self.config.kv_dim * 2, self.max_context) for pair in self._kv for buf in pair]
 
+    # A drafter that keeps rows of the same prompts sets this.
+    drafter_rows: Any = None
+
+    def other_state(self) -> tuple[Any, ...]:
+        return () if self.drafter_rows is None else (self.drafter_rows,)
+
     def resume(self, tokens: Sequence[int], tags: np.ndarray | None = None) -> None:
         """Continue after ``tokens``, whose rows are in place."""
 

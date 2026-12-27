@@ -5,6 +5,7 @@ import pytest
 
 from hipengine.server import errors, request_sampling
 from hipengine.server.schemas import CompletionRequest
+from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 
 @pytest.mark.parametrize('wrapped', [False, True])
@@ -14,6 +15,13 @@ def test_min_tokens_resolves_model_eos(wrapped, eos):
     engine = SimpleNamespace(_text_generator=target) if wrapped else target
     request = CompletionRequest(prompt='x', min_tokens=2)
     assert request_sampling._request_eos_token_id(request, engine) == eos
+
+
+def test_min_tokens_finds_the_end_token_of_nemochonk():
+    tokenizer = TekkenTokenizer(pattern=".", vocab_size=3, num_special_tokens=3, ranks={}, token_bytes=(),
+                                special_tokens=("<unk>", "<s>", "</s>"), special_token_ids={})
+    engine = SimpleNamespace(tokenizer=tokenizer)
+    assert request_sampling._request_eos_token_id(CompletionRequest(prompt='x', min_tokens=2), engine) == tokenizer.eos_id
 
 
 @pytest.mark.parametrize('min_tokens,explicit,expected', [(0, None, None), (2, 7, 7)])

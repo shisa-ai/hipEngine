@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from hipengine.core.failure import is_device_fault, raise_all
 from hipengine.core.runtime import MemcpyKind
 
 DEFAULT_SLAB_BYTES = 64 << 20
@@ -38,7 +39,7 @@ class HostExtent:
     active: bool = True
 
 
-@dataclass
+@dataclass(eq=False)
 class _HostSlab:
     slab_id: int
     ptr: int
@@ -196,7 +197,10 @@ class HostParkingArena:
         return extent
 
     def free(self, extent: HostExtent) -> None:
-        """Release one extent and return an empty slab to the runtime."""
+        """Release one extent and return an empty slab to the runtime.
+
+        If the runtime refuses the slab, the extent is still active and a second call tries again.
+        """
 
         if not isinstance(extent, HostExtent):
             raise TypeError("host arena free requires a HostExtent")
@@ -208,6 +212,8 @@ class HostParkingArena:
             or slab.extents.get(extent.offset) is not extent
         ):
             raise ValueError("host extent is not owned by this arena")
+        if len(slab.extents) == 1:
+            self._return(slab)
         del slab.extents[extent.offset]
         extent.active = False
         self._payload_bytes -= extent.nbytes
@@ -220,14 +226,20 @@ class HostParkingArena:
             else:
                 merged.append([offset, size])
         slab.free = merged
-        if not slab.extents:
-            for index, item in enumerate(self._slabs):
-                if item is slab:
-                    self._slabs.pop(index)
-                    break
-            self._committed_bytes -= slab.nbytes
-            self._slab_releases += 1
+
+    def _return(self, slab: _HostSlab) -> None:
+        """Give a slab back to the runtime. After a device fault it may be free already: it still counts as
+        committed, and nobody uses or frees it again."""
+
+        try:
             self._free_host(slab.ptr)
+        except Exception as error:
+            if is_device_fault(error):
+                self._slabs.remove(slab)
+            raise
+        self._slabs.remove(slab)
+        self._committed_bytes -= slab.nbytes
+        self._slab_releases += 1
 
     # -- copies -----------------------------------------------------------
 
@@ -294,17 +306,19 @@ class HostParkingArena:
         self.runtime.host_free(int(ptr))
 
     def close(self) -> None:
-        if self.closed:
-            return
+        """Give every slab back. A second call tries those that the runtime has refused."""
+
         self.closed = True
+        self._payload_bytes, failed = 0, []
         for slab in tuple(self._slabs):
             for extent in slab.extents.values():
                 extent.active = False
             slab.extents.clear()
-            self._free_host(slab.ptr)
-        self._slabs.clear()
-        self._committed_bytes = 0
-        self._payload_bytes = 0
+            try:
+                self._return(slab)
+            except Exception as error:
+                failed.append(error)
+        raise_all(failed)
 
 
 __all__ = [

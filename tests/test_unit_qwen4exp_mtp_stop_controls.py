@@ -46,7 +46,8 @@ def test_provider_stops_at_root_accepted_correction_bonus_or_cross_cycle_boundar
     assert output.finish_details.reason == reason
     assert output.finish_details.stop_sequence == (() if reason == 'eos' else controls.get('stop_token_sequences', ((1,),))[0])
     assert tuple(t for s in steps for t in s.token_ids) == prefix
-    assert len(output.token_logprobs) == len(prefix)  # raw provider output includes terminal tokens
+    hidden = len(output.finish_details.stop_sequence) or 1
+    assert len(output.token_logprobs) == len(prefix) - hidden  # Like its text.
     assert steps[-1].finished and not any(s.finished for s in steps[:-1])
     assert target.history == [1, *prefix[:-1]]
     assert target.position == draft.position == len(prefix)

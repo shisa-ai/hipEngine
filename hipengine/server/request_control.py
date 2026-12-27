@@ -20,6 +20,7 @@ from hipengine.server.error_payloads import (
 )
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.metrics import _ServerMetrics
+from hipengine.server.request_watch import RequestWatch
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 from hipengine.server.stream_bridge import StreamBridgePool
 
@@ -88,9 +89,11 @@ class _RequestLifecycle:
     However the request ends, it is counted once and its cleanup runs once.
     """
 
-    def __init__(self, control: _RequestControl, outcome: _RequestOutcome) -> None:
+    def __init__(self, control: _RequestControl, outcome: _RequestOutcome,
+                 watch: RequestWatch | None = None) -> None:
         self.control = control
         self.outcome = outcome
+        self._watch, self._unwatch = watch, None
         self._cleanups: list[Callable[[], Awaitable[None]]] = []
         self._failure_hooks: list[Callable[[OpenAIHTTPError], Awaitable[None]]] = []
         self._handed_over = False
@@ -120,6 +123,8 @@ class _RequestLifecycle:
         self.control = replace(self.control, disconnected=None)
 
     async def __aenter__(self) -> _RequestLifecycle:
+        if self._watch is not None:
+            self._unwatch = self._watch.begin()
         return self
 
     async def __aexit__(self, exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
@@ -144,8 +149,12 @@ class _RequestLifecycle:
         cleanups, self._cleanups = self._cleanups, []
         # A cancelled response must still give back what it reserved.
         with CancelScope(shield=True):
-            for cleanup in reversed(cleanups):
-                await cleanup()
+            try:
+                for cleanup in reversed(cleanups):
+                    await cleanup()
+            finally:
+                if self._unwatch is not None:
+                    self._unwatch()
 
     async def cancel(self) -> None:
         """End a request whose client left. A complete answer still completes it."""

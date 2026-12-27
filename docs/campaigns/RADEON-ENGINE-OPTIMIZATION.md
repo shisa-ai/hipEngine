@@ -4,9 +4,9 @@ owns: Source review of Caldera, Krater, Pyroclast and Carnelian and the experime
 ---
 # Radeon engine research and optimization campaign
 
-**2026-12-26 · W7900 results.** Original NemoChonk reached 82.5 tok/s with
-multi-token prediction (MTP), short of 140 tok/s. Keep the dense expert
-kernel. Qwen4's fastest tested hipEngine configuration used Q8 MTP, not
+**2026-12-27 · W7900 results.** Original NemoChonk reaches 118 tok/s with
+multi-token prediction (MTP), up from 83 the day before and short of 140
+tok/s. Keep the dense expert kernel. Qwen4's fastest tested hipEngine configuration used Q8 MTP, not
 DFlash2. [Decisions and remaining blockers](#w7900-decisions) follow below.
 
 The source review started with two questions:
@@ -32,9 +32,45 @@ median of three run means in milliseconds per subsequent committed token.
 
 ### Original NemoChonk Nano 95B A7B Preview
 
-Across `mtpbench-code-general-ja` and `gdn-prefill-category-heldouts`, plain
-decode took 14.682 ms/token and MTP took 12.123 (12.023–12.255). Reaching
-140 tok/s requires 7.143 ms/token. The separate three-prompt, 256-output
+Before and after on 2026-12-27, over `mtpbench-code-general-ja` and
+`gdn-prefill-category-heldouts` with one mode per process:
+
+| | `ef80f7403f` | `d3ba1ed5b2` |
+| --- | ---: | ---: |
+| MTP, two runs each | 12.074 / 12.068 ms/token | 8.398 / 8.523 ms/token |
+| Plain decode, one run each | 14.652 ms/token | 10.383 ms/token |
+| Median first token, MTP | 522 / 520 ms | 169 / 170 ms |
+
+All 18 prompts were faster in both modes with identical output. Reaching 140
+tok/s requires 7.143 ms/token. What changed, in order:
+
+- [Free BF16 weights no route reads](../../benchmarks/experiments/2026-12-26-nemochonk-unread-bf16-ptFhnL9441Of.md) and map the embedding
+  table, which leaves more VRAM for experts.
+- [Share one slot pool](../../benchmarks/experiments/2026-12-26-nemochonk-shared-pool-14G2qXBnbbKQ.md) between all spilled banks. The
+  measured plan spills 14 banks into 3672 slots.
+- [Faster one-row trunk and 3-8 row expert kernels](../../benchmarks/experiments/2026-12-26-nemochonk-small-row-kernels-Pds2Qkne9Fme.md).
+- [Run the routed experts beside the mixer](../../benchmarks/experiments/2026-12-26-nemochonk-routed-branch-stream-kGfGEgJDzlNd.md) on
+  their own stream, after [copies alone](../../benchmarks/experiments/2026-12-26-nemochonk-copy-overlap-fxo3LFfO6zMp.md) proved the idea.
+  A block's router reads the streams from before its mixer.
+
+Settled since, so do not retry without new evidence:
+[draft depth 2 or 3](../../benchmarks/experiments/2026-12-26-nemochonk-draft-depth-gNB5cii6UaPD.md) only ties depth 1, and
+[running missed experts on the CPU](../../benchmarks/experiments/2026-12-26-nemochonk-cpu-experts-bBrEXjNM2wR0.md) was projected to gain
+less than the second stream did. Filling the last 1.1 GiB of VRAM would save
+about 0.2 ms per pass in route replay. What is left per two-row pass is mainly
+trunk multiplies, copies in layers with several misses (replay: about 1.6 ms)
+and gaps between about 700 launches. Outside the model, the engine loop leaves
+the GPU idle for about 0.4 ms per cycle while it delivers tokens.
+Most of the growing part was re-decoding the whole answer for every token, now
+fixed for NemoChonk, Qwen4 and Gemma 4. A 6,000-token NemoChonk MTP answer went
+from 9.28 to 8.80 ms/token, a 3,000-token plain Qwen4 answer from 16.07 to
+14.05. About 0.25-0.4 ms per NemoChonk cycle remains.
+
+Launch gaps depend on the memory clock: 5.6 us per launch at 456 MHz, 3.4 at
+1124 MHz. Decoding holds 1124 MHz, so load the GPU before timing small kernels.
+
+The 2026-12-26 run started from plain decode at 14.682 ms/token and MTP at
+12.123 (12.023–12.255). The separate three-prompt, 256-output
 control went from 17.148 to 12.307 ms/token across the retained changes.
 The quality gate passed at +0.00408 nats/token over 3267 gold tokens; both
 arms answered 16 retrieval questions correctly. The eight-request MTP edge
@@ -43,7 +79,8 @@ smoke passed. These checks do not establish parity with another quantization.
 - Keep [one draft when spilling](../../benchmarks/experiments/2026-12-26-nemochonk-spill-depth-dMI2wJaQP2ov.md),
   [remove redundant target weights](../../benchmarks/experiments/2026-12-26-nemochonk-packed-footprint-UoIKmWurkuys.md)
   and [use spare capacity for slots](../../benchmarks/experiments/2026-12-26-nemochonk-lru-slack-X3eu9LNLNRC5.md).
-  The measured plan mapped 16 expert banks into host RAM with 136 device slots each.
+  That plan mapped 16 expert banks into host RAM with 136 device slots each;
+  the shared pool replaced it.
 - Keep [grouped prompt staging](../../benchmarks/experiments/2026-12-26-nemochonk-grouped-staging-V1k1yU8v5Jur.md)
   and [RDNA3 byte permutations](../../benchmarks/experiments/2026-12-26-nemochonk-grouped-perm-CfIJ8ULieedS.md).
   Reject the [one-column wave](../../benchmarks/experiments/2026-12-26-nemochonk-g32-wave-bS5Gm4oQ3CIP.md).
@@ -53,8 +90,8 @@ smoke passed. These checks do not establish parity with another quantization.
   slowed public generation. Repeat the mask capture and timing on an available
   `gfx1151` host with the original checkpoint; neither local GPU is Strix Halo.
 - **P3:** [Miss-ranked placement](../../benchmarks/experiments/2026-12-26-nemo-miss-ranked-h5qYcsyJoURe.md)
-  moved fewer bytes but did not reliably improve both decode modes. Keep the
-  existing order. Test a general policy rather than hard-coding trace ranks.
+  moved fewer bytes but did not reliably improve both decode modes. The shared
+  pool supersedes it: recency now decides across layers.
 
 ### Qwen4 35B A3B UD-Q4_K_XL
 
@@ -68,9 +105,10 @@ DFlash2 spent 2.190 ms/token proposing and 6.618 verifying across the full set.
   One reduction changed decisions; the exact variant did not finish before a GPU reset.
 - **K2:** Keep [adaptive width](../../benchmarks/experiments/2026-12-26-qwen4-draft-width-YKSuIh3McXCb.md).
   [Parallel selection](../../benchmarks/experiments/2026-12-26-qwen4-selector-VEUMtyH5DSad.md)
-  helped in 88 of 90 pairs but remains out of production. The last unmodified
-  W7900 check still exceeded the 8% limit for attention (+24.36%) and Q4_K
-  rows 16 (+15.41%). Re-establish a passing stock run before retesting.
+  is [in production](../../benchmarks/experiments/2026-12-26-dflash2-parallel-selector-DBSxTx01QVvJ.md): 9.031 → 8.361 ms/token.
+  The W7900 check that blocked it (+24.36% attention, +15.41% Q4_K rows 16)
+  slowed after a GPU reset and passed on unchanged code after a reboot. Reboot
+  after a reset before trusting a timing.
 - **K3:** [Q8 vs BF16](../../benchmarks/experiments/2026-12-26-qwen4-draft-precision-JP8GpbVBnB3x.md)
   compared precision, not independent training. Both Unbound v1.4 sidecars
   declare `gpt2`, mask 248077, mixed taps 20/24/28/32/36 and window 2048.

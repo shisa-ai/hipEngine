@@ -313,16 +313,16 @@ than recomputing its prefix at the longer prompt's chunk widths. Width-dependent
 arithmetic can therefore produce different tokens from a fresh whole-prompt
 prefill; exact cache hits do not have this partition difference.
 
-NextN checkpoints restore draft KV and the carried hidden row at the same
-boundary. If the source request was autoregressive or its draft checkpoint was
-evicted, cached target hidden rows prime NextN without replaying target prefill.
+A stored prompt can also hold the NextN drafter's K/V and hidden row. If the
+copy covers less of the prompt than the target reuses, or is missing, cached
+target hidden rows prime NextN from there without replaying target prefill.
 MTP continues through the serial transactional verifier rather than dense target
 graphs. Completed requests release their private sessions; owned cache entries
 survive until eviction, reconfiguration, or engine close.
 
 Prefix telemetry reports `reuse_scope="prompt_prefix"`, reused and executed
-prefill tokens, `cache_host_bytes`, and `cache_provider_device_bytes`.
-`cache_resident_bytes` includes both cache tiers, separate from live target KV.
+prefill tokens, and `cache_host_bytes`, which includes the drafter's copies.
+`cache_resident_bytes` is separate from live target KV.
 MTP timing fields `specdec2_mtp2_prompt_prime_rows` and
 `specdec2_mtp2_prompt_reused_rows` distinguish draft work from restored state.
 
@@ -863,7 +863,10 @@ puts a dropped window back. Set `--prefix-cache off` to disable reuse.
 With the default `--prefix-cache radix`, NemoChonk saves its recurrent state at
 512-token positions of a prompt, always including the last one, and shares the KV
 pages before them. A prompt that ends less than 32 tokens behind that position also
-has the one before saved, because the next turn may render its end differently. A
+has the one before saved, because the next turn may render its end differently. Prompts
+that share a system text of 512 tokens or more also have the end of the shared part
+saved, when the second of them comes or while it waits. Requests that arrive at once
+are then read one after another, so that the later ones can go on from there. A
 prompt continues from the longest stored position it starts with. The states use up
 to a quarter of the free device memory, at most 32 GiB, with 28 MB each on Nano and
 59 MB on Flash. Earlier turns of a conversation go first, then the least recently
@@ -1121,7 +1124,8 @@ logprobs remain live token/chunk streams. Engines that explicitly advertise
 `supports_stream_logprobs` may instead return live completion/chat stream chunks
 with per-chunk token metadata, advertised as
 `features.logprobs.live_chunk_metadata=true`; the bundled PARO/GGUF c=1
-host-sampled stream paths emit that metadata for logprob requests. If a backend
+host-sampled stream paths emit that metadata for logprob requests, and so does
+the shared loop of Hy4 and dense Llama. If a backend
 response path cannot provide token metadata for a logprobs request, the server
 returns HTTP 501 `unsupported_feature` with `error.param="logprobs"`. The
 capabilities manifest reports this under
@@ -1662,6 +1666,13 @@ always contains `reason` and may include `eos_token_id`, `stop_sequence`,
 backend's `eos_token_id`, `length_limit`, and `stop_sequence` from the same
 payload: generation may have also reached EOS, but that is not the reported
 cause and a second cause field beside `reason` would contradict it.
+
+What ends an answer is not part of its text: neither the model's end token nor
+the stop that a request names. This holds for direct calls and the server, with
+and without streaming. `generated_token_ids` keeps all tokens, and `logprobs`
+have the entries of the text. `min_tokens` holds back only the model's end
+token; a named stop always ends the answer. Gemma 4 and Muse Glimmer still
+leave their end token in the text of a direct call.
 
 `finish_reason` remains the coarse OpenAI value for compatibility. For example,
 backend `reason: "eos"` is exposed as `finish_reason: "stop"` with
@@ -2581,6 +2592,23 @@ A blocking request has no first-token timestamp, so it reports `decode_ms` and
 (`request_total_ms - prefill_ms`, which covers the whole blocking request). The two
 field sets never appear on the same line, so a rate is always labelled with the
 basis it was measured on.
+
+### A request that gets stuck
+
+If nothing finishes for 30 seconds while a generation request runs, the server
+logs `REQUEST_STUCK` with the place where it stopped and the stacks of the
+threads that run hipEngine. It needs no setting. The line names one of these:
+
+| It says | What has stopped |
+| --- | --- |
+| `The GPU` | A thread waits for the GPU. The line says how long, in which function, and whether the compute queues were remapped. |
+| `The engine` | The engine's thread has ended, or runs one step without waiting for the GPU. |
+| `The engine's schedule` | The engine's thread runs, but gets nothing done for its requests. |
+| `The request itself` | The engine has no work for the request: it was not submitted, its result was not picked up, or its client does not read. |
+
+It is repeated after 1, 2, 4, ... minutes, and `REQUEST_STUCK is over` follows if
+something finishes again. A slow request is not reported: each finished wait for
+the GPU counts as progress.
 
 ### Engine command budget
 

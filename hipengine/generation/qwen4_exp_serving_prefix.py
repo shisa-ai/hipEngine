@@ -4,7 +4,7 @@
 row can be copied until the prompt has been read. Beside K/V rows, raw index keys and pooled
 index blocks there is state of one position: the recurrent matrices, the convolution
 histories, the residual, and the n-gram history of the PLE on the host. A drafting request
-adds the rows of its draft and the hidden state that the draft reads next.
+adds the rows of its draft and the hidden state that the draft reads next, or the window of DFlash2.
 """
 
 from __future__ import annotations
@@ -64,25 +64,17 @@ def _rows(attention: Any, index: Any) -> list[KVRows]:
 
 
 class FlashNextStops(Stops):
-    """A long prompt is read in wide calls of a fixed grid, and goes on only from there. A shorter one is read in one
-    call, which may stop early where enough of it is left."""
+    """A prompt can go on, and a call can stop early, where enough of the prompt is left for a wide step."""
 
     least = PAGE_TOKENS
 
-    def __init__(self, runner: Any, prompt_tokens: int):
+    def __init__(self, runner: Any):
         self.call = max(1, int(runner.prefill_chunk_size))
-        grid = getattr(runner, "prefill_chunk_grid", None)
-        self.grid = grid(prompt_tokens) if callable(grid) else None
 
     def resumes(self, at: int, prompt_tokens: int, whole: bool) -> bool:
-        if self.grid is None:
-            return whole or prompt_tokens - at >= WIDE_ROWS
-        stride, last = self.grid
-        return at == last or at < last and at % stride == 0
+        return whole or prompt_tokens - at >= WIDE_ROWS
 
     def split(self, start: int, limit: int, end: int) -> int:
-        if self.grid is not None:
-            return start
         limit = min(limit, end - WIDE_ROWS)
         return max(start, limit - (limit - start) % SPLIT_CYCLE)
 
@@ -96,7 +88,7 @@ class FlashNextPrompt:
     def __init__(self, runner: Any, prompt_tokens: int, row: Any = None):
         self.runner, self.row, self.prompt_tokens = runner, row, prompt_tokens
         self.draft = None if row is None else row.draft
-        self.runtime, self.stops = runner.runtime, FlashNextStops(runner, prompt_tokens)
+        self.runtime, self.stops = runner.runtime, FlashNextStops(runner)
         self.prefill_rows = min(PAGE_TOKENS, self.stops.call)
         self._ngrams: Any = {}
         self._begun = False
@@ -110,10 +102,13 @@ class FlashNextPrompt:
         buffers = self.runner.state.owned_buffers
         parts = [CopiedArrays(self.runtime, "recurrent", lambda end: [(b.ptr, b.nbytes) for b in buffers.values()]),
                  HostValue("ngrams", lambda: dict(self.runner.ple_hash_states), self._put_ngrams)]
-        if self.draft is not None:
+        window = getattr(self.draft, "window_rows", None)
+        if window is not None:  # DFlash2 reads the target's layers, and nothing on the host.
+            parts.append(CopiedArrays(self.runtime, "draft window", window, late=True))
+        elif self.draft is not None:
             parts += [CopiedRows(self.runtime, _rows(self.draft.attention, self.draft.index), self.prefill_rows,
-                                 "draft rows", extra=True),
-                      HostValue("draft hidden", self._hidden, self._put_hidden, extra=True)]
+                                 "draft rows", late=True),
+                      HostValue("draft hidden", self._hidden, self._put_hidden, late=True)]
         return parts
 
     def _put_ngrams(self, value: Any) -> None:
@@ -123,8 +118,10 @@ class FlashNextPrompt:
         hidden = self.row.previous_hidden
         return None if hidden is None else np.array(hidden, dtype=np.float32)
 
-    def _put_hidden(self, value: np.ndarray) -> None:
-        self.row.previous_hidden = value.copy()
+    def _put_hidden(self, value: np.ndarray | None) -> None:
+        """The target's hidden row of the last token that was read. Nobody has that if it was read without drafts."""
+
+        self.row.previous_hidden = np.zeros(self.draft.config.residual_width, np.float32) if value is None else value.copy()
 
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
         at = len(tokens)

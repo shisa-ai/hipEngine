@@ -162,6 +162,24 @@ def test_tekken_stream_keeps_only_complete_utf8_prefixes(tmp_path: Path):
     assert tokenizer.decode((*ids[:3], ids[0]), final=False) == "a�a"
 
 
+def test_tekken_stream_decoder_adds_up_to_the_full_decode(tmp_path: Path):
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    offset = tokenizer.num_special_tokens
+    rng = np.random.default_rng(5)
+    # Bytes that start, continue, break or cannot appear in UTF-8 sequences.
+    alphabet = [offset + b for b in (0x41, 0x80, 0xA0, 0xBF, 0xC3, 0xE2, 0xED, 0xF0, 0xF4, 0xFF)]
+    alphabet += [tokenizer.bos_id, tokenizer.eos_id]
+    for _ in range(300):
+        ids = [int(token) for token in rng.choice(alphabet, size=12)]
+        stream, text = tokenizer.stream_decoder(), ""
+        for count, token in enumerate(ids, 1):
+            text += stream.push(token)
+            assert text == tokenizer.decode(ids[:count], final=False)
+        assert text + stream.finish() == tokenizer.decode(ids)
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        stream.push(tokenizer.vocab_size)
+
+
 def test_tekken_tokenizer_roundtrip_and_chat(tmp_path: Path):
     path, params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
     tokenizer = TekkenTokenizer.from_model_path(path)
@@ -1343,7 +1361,7 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
 
     resident = object.__new__(NemochonkResidentModelRunner)
     resident._prefill_chunk_size = 512
-    resident.generator = SimpleNamespace(prefix_cache_mode=prefix_cache)
+    resident.generator = SimpleNamespace(prefix_cache_mode=prefix_cache, _reuse=PromptReuse(0))
     resident._rows = {
         index: SimpleNamespace(
             prompt_ids=(1,) * prompt,
@@ -1352,6 +1370,7 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
             slot=None,
             position=0,
             prefill_tokens_seen=0,
+            images=None,
         )
         for index, (prompt, output) in enumerate(sizes)
     }
@@ -1434,3 +1453,21 @@ def test_nemochonk_admission_waits_for_room_in_the_shared_pool():
     resident._rows[0].slot = None
     assert resident.plan_admission(pending[3:], max_items=8) == (3,)
     assert resident.plan_admission(pending[2:3], max_items=0) == ()
+
+
+def test_nemochonk_admits_a_prompt_once_it_can_go_on_from_an_earlier_one(monkeypatch):
+    from types import SimpleNamespace
+
+    resident = _resident_with_rows((100, 4), (100, 4), (100, 4), (100, 4))
+    resident._require_device_runner = lambda: SimpleNamespace(kv_store=SimpleNamespace(
+        pool_pages=20, max_pages_per_slot=20, prefix_pages_for_position=lambda tokens: 1))
+    pending, waits = [SimpleNamespace(request_id=index) for index in range(4)], {1, 2}
+    ids = [row.prompt_ids for row in resident._rows.values()]
+    monkeypatch.setattr(resident.generator._reuse, "later",
+                        lambda prompt, tags: next(i for i, other in enumerate(ids) if other is prompt) in waits)
+    for row in resident._rows.values():
+        row.prompt_ids = tuple(list(row.prompt_ids))  # Equal prompts that are different objects.
+    ids[:] = [row.prompt_ids for row in resident._rows.values()]
+    assert resident.plan_admission(pending, max_items=2) == (0, 3)  # Others may overtake them.
+    waits.clear()
+    assert resident.plan_admission(pending[1:3], max_items=2) == (1, 2)

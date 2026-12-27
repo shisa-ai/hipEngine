@@ -14,9 +14,10 @@ from hipengine.loading.qwen4_exp_vision_materialize import (
     qwen4_exp_vision_streaming_device_bytes,
 )
 from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionFeatures
+from tests._fake_streaming import StreamsByDecode
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 99
 
     def encode(self, text):

@@ -28,7 +28,7 @@ class _Row:
     prefilled: int = 0
     speculative: bool = False
     published: int = 0
-    published_text: str = ""
+    text_stream: Any = None
     latest: GenerationOutput | None = None
     target_widths: list[int] = field(default_factory=list)
     proposal_widths: list[int] = field(default_factory=list)
@@ -281,15 +281,9 @@ class Gemma4ResidentModelRunner:
             token = int(output.generated_token_ids[row.published])
             row.published += 1
             terminal = bool(row.operation.terminal and row.published == len(output.generated_token_ids))
-            # A byte-fallback token can leave an incomplete UTF-8 suffix. Retain
-            # that suffix until a later token completes it, or terminal flush.
-            text = self.generator.tokenizer.decode(output.generated_token_ids[:row.published], skip_special=False)
-            if not terminal:
-                text = text.rstrip("\ufffd")
-            if not text.startswith(row.published_text):
-                raise RuntimeError("Gemma tokenizer changed an already published prefix")
-            delta = text[len(row.published_text):]
-            row.published_text = text
+            if row.text_stream is None:
+                row.text_stream = self.generator.tokenizer.incremental_decoder()
+            delta = row.text_stream.feed((token,), final=terminal)
             records = output.token_logprobs[row.published - 1:row.published]
             telemetry = self._telemetry(row)
             events.append(GeneratedToken(int(rid), token, finished=terminal,

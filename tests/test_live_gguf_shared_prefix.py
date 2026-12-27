@@ -54,35 +54,31 @@ def _device_ranges(value, found=None):
 
 
 def _stored(loop):
-    """Pages and state of each stored prompt, by its tokens."""
+    """Each stored prompt: its length and pages by its name, its state, and the drafter's copy."""
 
-    from hipengine.generation.qwen35_gguf_prompts import names, snapshots
+    from hipengine.generation.qwen35_gguf_prompts import snapshots
 
-    states = loop._prompts.states()
-    return {tokens: (pages, snapshot) for (tokens, pages), snapshot in zip(names(states), snapshots(states))}
+    return {entry.key: (snapshot, entry.state.kept.get("drafter"))
+            for entry in loop._prompts._store if not entry.bare for snapshot in snapshots((entry.state,))}
 
 
 class _Watch:
     """One retained prefix: where it lives, what it held, and who may write there."""
 
-    def __init__(self, loop, tokens):
-        self.loop, self.tokens = loop, tokens
-        self.pages, self.snapshot = _stored(loop)[tokens]
-        snapshot = self.snapshot
+    def __init__(self, loop, name):
+        self.loop, self.name = loop, name
+        self.snapshot, self.draft = _stored(loop)[name]
+        snapshot, self.pages = self.snapshot, tuple(self.snapshot.block_ids)
         backing, self.kv = snapshot.backing, []
         for plane in (*backing.full_key_caches, *backing.full_value_caches):
             if plane is not None:
                 size = int(plane.nbytes) // int(backing.pages)
                 self.kv += [(int(plane.ptr) + page * size, size) for page in self.pages]
         self.state = _device_ranges((snapshot.layer_conv_states, snapshot.layer_recurrent_states))
-        self.draft = self.draft_ranges()
         assert self.kv and self.state and self.draft
-        self.before = [self.read(ranges) for ranges in (self.kv, self.state, self.draft)]
+        self.before = [self.read(ranges) for ranges in (self.kv, self.state)]
+        self.drafter = self.draft.rows[0].tobytes(), self.draft.hidden.tobytes()
         self.checks = self.borrowers = self.widest = 0
-
-    def draft_ranges(self):
-        store = self.loop._mtp2_adapter._prefix_checkpoint_store_instance
-        return store.device_allocations_for(self.tokens)
 
     def read(self, ranges):
         from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
@@ -117,7 +113,7 @@ class _Watch:
                 assert not {ptr for ptr, _ in live} & {ptr for ptr, _ in self.state}
                 # Rows below the boundary are the shared ones.
                 assert row.lease.session.position in {0, *range(self.snapshot.position, 4096)}
-        cached = self.tokens in _stored(self.loop)
+        cached = self.name in _stored(self.loop)
         for page in self.pages:
             assert pool.refcount(page) == borrowers + cached
         self.borrowers += borrowers > 0
@@ -127,11 +123,8 @@ class _Watch:
             self.checks += 1
         if cached:
             assert self.unchanged(self.state, 1), "the saved state was written"
-            if self.draft_ranges() != self.draft:
-                # A borrower that drafts saves the boundary again, in new buffers.
-                self.draft = self.draft_ranges()
-                self.before[2] = self.read(self.draft)
-            assert self.unchanged(self.draft, 2), "the draft checkpoint was written"
+            assert _stored(self.loop)[self.name][1] is self.draft, "a borrower replaced the drafter's copy"
+            assert self.drafter == (self.draft.rows[0].tobytes(), self.draft.hidden.tobytes()), "the drafter's copy was written"
 
 
 def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
@@ -173,8 +166,9 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
         first, cached = ask(QUESTIONS[0])
         assert cached == 0
         loop = loops[0]
-        (tokens,) = _stored(loop)
-        watch = _Watch(loop, tokens)
+        (name,) = _stored(loop)
+        watch = _Watch(loop, name)
+        shared = 256 * len(watch.pages)
         watches.append(watch)
 
         # Drafting, sampled and plain borrowers, beside prompts that make the packed
@@ -190,7 +184,7 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
                 ((QUESTIONS[3],), {}),
             ]))
         assert not failures, failures[0]
-        assert [replies[i][1] for i in (0, 1, 2, 5)] == [len(tokens)] * 4
+        assert [replies[i][1] for i in (0, 1, 2, 5)] == [shared] * 4
         assert replies[0][0] == first
         assert watch.widest == 4 and watch.borrowers >= 10
 
@@ -205,7 +199,6 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
                 return False
             self._prompts.clear()
             assert not _stored(self) and watch.snapshot.closed
-            assert not self._mtp2_adapter.has_prefix_checkpoint(tokens, watch.pages)
             evicted.append([self._kv_pool.refcount(page) for page in watch.pages])
             return True
 
@@ -214,7 +207,7 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
         jobs.append(evict)
         borrowed, cached = ask(QUESTIONS[1], **sampled)
         assert not failures, failures[0]
-        assert cached == len(tokens)
+        assert cached == shared
         assert evicted == [[1] * len(watch.pages)]
         watches.clear()
 
@@ -222,6 +215,6 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
         assert not any(loop._kv_pool.refcount(page) for page in watch.pages)
         assert ask(QUESTIONS[1], **sampled) == (borrowed, 0)
         # That sampled request cached the prefix again, for a greedy one.
-        assert ask(QUESTIONS[0]) == (first, len(tokens))
+        assert ask(QUESTIONS[0]) == (first, shared)
         assert not failures, failures[0]
     print(f"{watch.checks} checks, {watch.borrowers} with a borrower, widest {watch.widest}")

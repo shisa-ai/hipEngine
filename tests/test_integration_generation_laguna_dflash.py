@@ -420,11 +420,11 @@ def test_laguna_dflash_provider_blocking_streaming_stop_and_close_order(
     assert blocked.text == "AB"
     assert blocked.generated_token_ids == (10, 11, 24)
     assert blocked.finish_details is not None
-    assert blocked.finish_details.reason == "stop"
+    assert blocked.finish_details.reason == "eos"
     assert "".join(chunk.text for chunk in chunks) == "AB"
     assert chunks[-1].generated_token_ids == (10, 11, 24)
     assert chunks[-1].finish_details is not None
-    assert chunks[-1].finish_details.reason == "stop"
+    assert chunks[-1].finish_details.reason == "eos"
     assert target.prepared == 1
     assert events.count("target_reset") == 4
     assert events.count("drafter_reset") == 4

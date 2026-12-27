@@ -6,12 +6,14 @@ import json
 import re
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from hipengine.generation.finish import answer_end, visible_tokens
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
     DecodeState, FinishDetails, GenerationOutput, GenerationRequest, GenerationTelemetry, register_text_generator,
@@ -308,25 +310,16 @@ class Inkling2ReferenceGenerator:
 
     def _iterate_row_with_session(self, request, row, ids, session, draft, *, image_start, features, drafter):
         generated = []
-        reason, eos, stop_sequence, mode = "length", None, (), None
+        ended = FinishDetails(reason="length", length_limit=request.max_tokens, phase="decode")
         proposed = accepted = blocks = 0
         packed = draft is not None and self.packed_verification
         candidates = deque()
 
         def emit(sampled):
-            nonlocal reason, eos, stop_sequence, mode
-            token = sampled.token_id
-            generated.append(token)
-            mode = str(sampled.mode.value)
-            if token in request.stop_token_ids or (not request.ignore_eos and token == request.eos_token_id):
-                reason, eos = "stop", token
-                return True
-            stop_sequence = next((seq for seq in request.stop_token_sequences
-                                  if tuple(generated[-len(seq):]) == seq), ())
-            if stop_sequence:
-                reason = "stop"
-                return True
-            return len(generated) == request.max_tokens
+            nonlocal ended
+            generated.append(sampled.token_id)
+            ended = answer_end(request, generated, None, sampler_mode=str(sampled.mode.value), phase="decode")
+            return ended is not None
         if session is not None:
             taps = frozenset(drafter.taps) if draft is not None else ()
             # Verification starts after prefill. Both modes must sample the same first target row.
@@ -426,10 +419,8 @@ class Inkling2ReferenceGenerator:
                                              **({"target_blocks": blocks} if packed else {})}},
         )
         return GenerationOutput(
-            self.detokenize(generated), generated_token_ids=tuple(generated), prompt_tokens=len(ids), telemetry=telemetry,
-            finish_details=FinishDetails(reason=reason, eos_token_id=eos, stop_sequence=stop_sequence,
-                                         length_limit=request.max_tokens if reason == "length" else None,
-                                         sampler_mode=mode, phase="decode"),
+            self.detokenize(visible_tokens(generated, ended)), generated_token_ids=tuple(generated), prompt_tokens=len(ids), telemetry=telemetry,
+            finish_details=ended,
         )
 
     @staticmethod

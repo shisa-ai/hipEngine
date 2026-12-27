@@ -5696,6 +5696,17 @@ def resolve_gdn_tile16_variant(owner: Any) -> str | None:
         getattr(owner, "gdn_tile16_variant", None))
 
 
+def keeps_gdn_row_states(owner: Any, backend: str) -> bool:
+    """Whether the recurrent step that ``owner`` selects can keep the state after each row.
+
+    A draft check reads several rows in one step, and a rejected draft token has to be taken out again.
+    """
+    variant = resolve_gdn_tile16_variant(owner)
+    kernel = qwen4_exp_gdn_prefill_tiled16_f32 if variant is None else resolve(
+        backend=backend, layer="gdn_recurrence_norm_gate", quant="f32_state", variant=variant, missing="none")
+    return resolve_gdn_colwarps_prefill(owner) and bool(getattr(kernel, "supports_state_rows", False))
+
+
 def _gdn_tile16_variant_targets(owner: Any) -> list[Any]:
     targets = [owner]
     runner = getattr(owner, "runner", None)

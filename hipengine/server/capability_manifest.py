@@ -346,7 +346,8 @@ def capabilities_payload(
             "speculative": _speculative_provider_capability(config, engine=engine),
         },
         "cache": {
-            "prefix_cache": state.hipengine_prefix_cache_mode,
+            "prefix_cache": ("unsupported" if getattr(engine, "reuses_prompts", None) is False
+                             else state.hipengine_prefix_cache_mode),
             "kv_storage": config.kv_storage,
             "kv_scale_dtype": config.kv_scale_dtype,
             "kv_scale_granularity": config.kv_scale_granularity,

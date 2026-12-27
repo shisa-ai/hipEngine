@@ -196,7 +196,7 @@ class MuseGlimmerGGUFGenerator:
         config = self.config
         return default_context_length(
             self._declared_context(), config.n_layers * 2 * config.kv_dim * 2,
-            weight_file_bytes(self.model_path) + _STORED_PREFIX_BYTES, at_least=_DEFAULT_CONTEXT,
+            weight_file_bytes(self.model_path), at_least=_DEFAULT_CONTEXT,
         )
 
     def _declared_context(self) -> int:
@@ -250,10 +250,6 @@ class MuseGlimmerGGUFGenerator:
         """Bind the serving prefix-cache mode (``--prefix-cache``)."""
 
         self._reuse.configure(config)
-        if self._reuse.mode == "off":
-            with self._lock:  # A request may be copying the drafter's rows.
-                if self._speculative_provider is not None:
-                    self._speculative_provider.clear_prefixes()
 
     def with_room(self, make: Any) -> Any:
         """``make()``, for which stored prompts give way when memory is short."""

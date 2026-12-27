@@ -52,7 +52,8 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
     weights = object.__new__(device.NemochonkDeviceWeights)
     weights.use_w8_trunk = weights.use_lowp_trunk = True
     weights.target_arch = 'gfx1100'
-    weights.ptrs, weights.sizes = {key: 1}, {}
+    only = packed and not w8 and not key.endswith('gate_w')
+    weights.ptrs, weights.sizes = ({} if only else {key: 1}), {}
     weights._w8_by_bf16_ptr, weights._lowp_by_bf16_ptr = {}, {}
     weights.w8_trunk_seconds = weights.lowp_trunk_seconds = 0
     weights.allocator = SimpleNamespace(alloc=lambda size, zero=False: size, free=lambda p: None)
@@ -70,8 +71,11 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
     src = SimpleNamespace(shape=(rows, 128), dtype='BF16')
     weights._maybe_quantize_bf16(key, [(src, 0)], 128, rows)
     assert bool(quantized) == w8
-    assert (weights.w8_for(1) is not None) == w8
-    assert (weights.lowp_for(1) is not None) == packed
+    assert weights._packed_only(key, [(src, 0)], 128, rows) == only
+    handle = weights.ptrs[key]
+    assert (handle == weights.ptrs.get(key + '.lowp_codes')) == only
+    assert (weights.w8_for(handle) is not None) == w8
+    assert (weights.lowp_for(handle) is not None) == packed
     assert (key + '.w8' in weights.ptrs) == (key + '.w8_scale' in weights.ptrs) == w8
 
 
@@ -103,19 +107,33 @@ def test_bank_fit(budget, cold):
     assert tier.cold <= {3, 4, 6, 7}
 
 
-@pytest.mark.parametrize('budget, hot, slots', [
-    (40000, 4, 0), (39999, 3, 7), (25000, 1, 3), (25200, 2, 2), (9999, 0, 0), (-1, 0, 0),
-    (33853, 3, 2), (33854, 3, 3), (33855, 3, 3),
+@pytest.mark.parametrize('budget, hot', [
+    (280000, 28), (279999, 27), (211600, 14), (162500, 4), (100000, 0), (30000, 0),
 ])
-def test_cache_budget_includes_metadata(budget, hot, slots):
-    tier = ExpertResidency(Runtime())
-    blocks = [3, 4, 6, 7]
-    tier.plan(blocks, bank_bytes=10000, budget=budget, experts=8, top_k=2)
+def test_pool_spills_twice_the_shortfall_within_budget(budget, hot):
+    tier, blocks = ExpertResidency(Runtime()), list(range(28))
+    tier.plan(blocks, bank_bytes=10000000, budget=budget * 1000, experts=500, top_k=10)
     assert tier.cold == set(blocks[hot:])
-    assert tier.slots == slots
-    if slots:
-        cost = lambda n: hot * 10000 + len(tier.cold) * (1250 * n + tier._state_bytes(8, n))
-        assert cost(slots) <= budget < cost(slots + 1)
+    if tier.cold:
+        cost = lambda n: hot * 10000000 + 20000 * n + tier._state_bytes(len(tier.cold) * 500, n)
+        assert 10 <= tier.slots <= len(tier.cold) * 500
+        assert cost(tier.slots) <= budget * 1000 < cost(tier.slots + 1)
+
+
+@pytest.mark.parametrize('host, cold', [(None, 14), (200000, 14), (90000, 9), (0, 7)])
+def test_host_memory_bounds_the_spill_but_not_below_the_shortfall(host, cold):
+    tier = ExpertResidency(Runtime())
+    tier.plan(list(range(28)), bank_bytes=10000000, budget=211600000, experts=500, top_k=10,
+              host_budget=None if host is None else host * 1000)
+    assert len(tier.cold) == cold
+    assert tier.slots >= 10
+
+
+def test_no_pool_when_one_token_does_not_fit():
+    tier = ExpertResidency(Runtime())
+    for budget in (-1, 0, 2000):
+        tier.plan([3, 4], bank_bytes=10000, budget=budget, experts=100, top_k=10)
+        assert tier.cold == {3, 4} and tier.slots == 0
 
 
 @pytest.mark.parametrize('rows', [9, 10, 11, 36, 64])
@@ -123,12 +141,13 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     from hipengine.runtime.nemochonk_device import _stage_grouped_experts
 
     tier = ExpertResidency(Runtime())
-    tier.slots, tier.experts, tier.vectors = 21, 32, 16
-    tier.caches[3] = (1, (2, 3, 4, 5), (6, 7, 8, 9))
+    tier.slots, tier.limit, tier.keys, tier.vectors, tier.state = 50, 21, 64, 16, 1
+    tier.pool = (6, 7, 8, 9)
+    tier.caches[3] = (32, (2, 3, 4, 5))
     ws = dict(router_ids=100, router_weights=200, grouped_hidden=300,
               grouped_accum=400, routed_in=500)
     calls = []
-    glue = SimpleNamespace(stream=0, promote_experts=lambda *a: calls.append(('copy', a[0], a[6])),
+    glue = SimpleNamespace(stream=0, promote_experts=lambda *a: calls.append(('copy', a[0], a[6], a[8])),
                            mxfp4_grouped_relu2=lambda *a: calls.append(('up', *a)),
                            mxfp4_grouped_accum=lambda *a: calls.append(('down', *a)))
     weights = SimpleNamespace(residency=tier)
@@ -138,7 +157,7 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
         for start in range(0, rows, 10):
             count = min(10, rows - start)
             ids, hidden = 100 + start * 8, 300 + start * 256
-            expected.extend([('copy', ids, count * 2),
+            expected.extend([('copy', ids, count * 2, 32),
                              ('up', 500 + start * 64, 6, 7, ids, hidden, count, 2, 32, 64, 7.),
                              ('down', hidden, 8, 9, ids, 200 + start * 8, 400 + start * 256,
                               count, 2, 64, 32)])
@@ -148,26 +167,35 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     assert calls == expected
 
 
-def test_failed_promotion_disables_only_the_affected_bank():
+def test_failed_promotion_disables_the_shared_pool():
     tier = ExpertResidency(Runtime())
-    tier.slots = 2
-    tier.experts = 8
-    tier.vectors = 64
+    tier.slots = tier.limit = 2
+    tier.keys, tier.vectors, tier.state, tier.pool = 16, 64, 9, (5, 6, 7, 8)
     src = (1, 2, 3, 4)
-    dest = (5, 6, 7, 8)
-    tier.caches = {3: (9, src, dest), 4: (10, src, dest)}
+    tier.caches = {3: (0, src), 4: (8, src)}
     weights = SimpleNamespace(ptr=lambda key: 42)
 
     def fail(*args):
         raise RuntimeError('copy launch failed')
 
-    glue = SimpleNamespace(stream=1, promote_experts=fail)
-    assert tier.banks(weights, 3, 11, 2, glue) == src
-    glue.stream = 0
+    glue = SimpleNamespace(stream=0, promote_experts=fail)
+    assert tier.banks(weights, 3, 11, 3, glue) == (42,) * 4
     with pytest.raises(RuntimeError, match='copy launch failed'):
         tier.banks(weights, 3, 11, 2, glue)
-    assert tier.banks(weights, 3, 11, 2, glue) == (42,) * 4
-    assert set(tier.caches) == {4}
+    # Slots are shared, so a partial update may have moved any block's experts.
+    assert not tier.caches
+    assert tier.banks(weights, 4, 11, 2, glue) == (42,) * 4
+
+
+def test_sorted_batches_cover_pooled_and_host_experts():
+    tier, ws = ExpertResidency(Runtime()), dict(chunk_expert=10, chunk_count=11, chunk_pooled=12, chunk_host=13)
+    weights = SimpleNamespace(ptr=lambda key: 42)
+    calls = []
+    glue = SimpleNamespace(stream=0, split_chunks=lambda *a: calls.append(a))
+    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((42,) * 4, 10),)
+    tier.caches, tier.state, tier.pool = {4: (8, (1, 2, 3, 4))}, 100, (5, 6, 7, 8)
+    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((5, 6, 7, 8), 12), ((42,) * 4, 13))
+    assert calls == [(10, 11, 100 + 4 * 9, 12, 13, 7)]
 
 
 def test_release_after_last_use_and_failed_mapping(monkeypatch):

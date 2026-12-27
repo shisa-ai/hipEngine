@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.generation.constraints import token_sequence_state_for_tokens
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import answer_end, finish_details_with_sampling_state
 from hipengine.generation.registry import FinishDetails, GenerationRequest, TokenLogprob
 from hipengine.generation.sampling import (
     RowSamplingState,
@@ -123,28 +123,10 @@ def gguf_finished(
     tokenizer: Any,
     request: GenerationRequest,
 ) -> bool:
-    if not generated_ids:
-        return False
-    token_id = int(generated_ids[-1])
-    eos_token_id = (
-        getattr(tokenizer, "eos_token_id", None)
-        if request.eos_token_id is None
-        else request.eos_token_id
-    )
-    if (
-        not request.ignore_eos
-        and eos_token_id is not None
-        and token_id == int(eos_token_id)
-    ):
-        return True
-    if token_id in {int(stop_id) for stop_id in request.stop_token_ids}:
-        return True
-    for sequence in request.stop_token_sequences:
-        if len(sequence) <= 0 or len(sequence) > len(generated_ids):
-            continue
-        if tuple(int(token) for token in generated_ids[-len(sequence) :]) == sequence:
-            return True
-    return False
+    """Whether the last token ends the answer. The length is the caller's business."""
+
+    end = answer_end(request, generated_ids, getattr(tokenizer, "eos_token_id", None))
+    return end is not None and end.reason != "length"
 
 
 def gguf_finish_details(
@@ -155,38 +137,9 @@ def gguf_finish_details(
     *,
     sampler_plan: Any | None = None,
 ) -> FinishDetails:
-    details: FinishDetails
-    sampler_mode = (
-        _sampler_mode_value(request)
-        if sampler_plan is None
-        else str(sampler_plan.mode.value)
-    )
-    if generated_ids:
-        token_id = int(generated_ids[-1])
-        eos_token_id = (
-            getattr(tokenizer, "eos_token_id", None)
-            if request.eos_token_id is None
-            else request.eos_token_id
-        )
-        if (
-            not request.ignore_eos
-            and eos_token_id is not None
-            and token_id == int(eos_token_id)
-        ):
-            details = FinishDetails(reason="eos", eos_token_id=token_id, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-        if token_id in {int(stop_id) for stop_id in request.stop_token_ids}:
-            details = FinishDetails(reason="stop", stop_sequence=(token_id,), sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-        sequence = _gguf_stop_sequence_match(generated_ids, request.stop_token_sequences)
-        if sequence:
-            details = FinishDetails(reason="stop", stop_sequence=sequence, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-    if len(generated_ids) >= max(0, int(request.max_tokens)):
-        details = FinishDetails(reason="length", length_limit=request.max_tokens, sampler_mode=sampler_mode)
-        return finish_details_with_sampling_state(details, state)
-    details = FinishDetails(reason="stop", sampler_mode=sampler_mode)
-    return finish_details_with_sampling_state(details, state)
+    mode = _sampler_mode_value(request) if sampler_plan is None else str(sampler_plan.mode.value)
+    details = answer_end(request, generated_ids, getattr(tokenizer, "eos_token_id", None), sampler_mode=mode)
+    return finish_details_with_sampling_state(details or FinishDetails(reason="stop", sampler_mode=mode), state)
 
 
 def _gguf_stop_sequence_match(

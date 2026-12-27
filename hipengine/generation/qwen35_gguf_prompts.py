@@ -2,19 +2,18 @@
 
 ``PromptReuse`` decides what is stored, reused and dropped. This module only says how the
 state of one request is kept and put back: K/V pages of the pool, which prompts and requests
-share, the Conv and GDN state after one position, and a drafter's checkpoint, which stays in
-the drafter's own store.
+share, the Conv and GDN state after one position, and a copy of the drafter's state.
 """
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import numpy as np
 
 from hipengine.core.failure import is_out_of_memory
-from hipengine.kvcache.prompt_parts import StatePart, StoredState
+from hipengine.kvcache.prompt_parts import HostCopy, StatePart, StoredState
 
 PAGE_TOKENS = 256
 
@@ -83,43 +82,39 @@ class RecurrentState(StatePart):
         self.slot.owner._prefix_phase_add("admission_restore_state", start)
 
 
-class DrafterState(StatePart):
-    """The checkpoint that the drafter stores for the same tokens and pages, if it has one.
+class DrafterPrompt:
+    """What the drafter of one request gets from stored prompts, and gives to them.
 
-    The drafter takes and restores it. It goes with the target's state, and a request that
-    drafts can only use a beginning that has one.
+    Its stream reads the prompt from ``start`` on, with ``copy`` as its state. The copy can
+    know fewer tokens than that, or be None. While the drafter reads, it copies its state at
+    ``ends()``. The copies wait here until the target's state at the same place is stored.
     """
 
-    kind, extra = "drafter", True
+    def __init__(self) -> None:
+        self.copy: Any = None
+        self.start = 0
+        self.ends: Callable[[], Sequence[int]] = tuple
+        self.copies: dict[int, Any] = {}
 
-    def __init__(self, slot: PromptSlot):
-        self.slot = slot
 
-    def _drafter(self) -> Any:
-        return getattr(self.slot.owner, "_mtp2_adapter", None)
+class DrafterState(StatePart):
+    """The drafter's copy, on the host. A target never waits for it or reads a prompt again for it."""
 
-    def fits(self, stored: StoredState) -> bool:
-        if int(getattr(self.slot.row, "mtp2_candidate_budget", 0)) <= 0:
-            return True
-        has, name = getattr(self._drafter(), "has_prefix_checkpoint", None), stored.kept[self.kind]
-        if callable(has) and has(*name):
-            return True
-        self.slot.lacking = max(self.slot.lacking, len(name[0]))
-        return False
+    kind, late = "drafter", True
+
+    def __init__(self, drafter: DrafterPrompt):
+        self.drafter = drafter
 
     def reaches(self, start: int, end: int, cursor: int) -> bool:
-        return True
+        return end in self.drafter.copies
 
-    def save(self, state: StoredState, start: int, end: int, cursor: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        return state.own((self.slot.tokens(end), self.slot.pages(end)), self._discard)
+    def save(self, state: StoredState, start: int, end: int, cursor: int) -> Any:
+        copy = self.drafter.copies.pop(end)
+        state.own(HostCopy(copy.nbytes), HostCopy.free)
+        return copy
 
-    def _discard(self, name: tuple[tuple[int, ...], tuple[int, ...]]) -> None:
-        discard = getattr(self._drafter(), "discard_prefix_checkpoint", None)
-        if callable(discard):
-            discard(*name)
-
-    def restore(self, kept: Sequence[Any], done: int, end: int) -> None:
-        """The drafter does that when it opens its stream for the rest of the prompt."""
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        self.drafter.copy, self.drafter.start = kept[-1] if kept else None, end
 
 
 class PromptSlot:
@@ -134,10 +129,9 @@ class PromptSlot:
         self.captured: Any = None  # A state that a prefill call has copied on its way.
         self.copied_bytes = 0
         self.refused: tuple[str, int] | None = None  # Why not to share stored pages, and how many tokens they hold.
-        self.lacking = 0  # Tokens of the longest beginning that lacked the drafter's part.
 
     def other_state(self) -> tuple[StatePart, ...]:
-        return RecurrentState(self), DrafterState(self)
+        return RecurrentState(self), DrafterState(self.row.drafter)
 
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
         """A failed restore starts over, without pages and without state."""
@@ -156,11 +150,6 @@ class PromptSlot:
             raise RuntimeError("the K/V pages of the request end before its state")
         return pages
 
-    def tokens(self, end: int) -> tuple[int, ...]:
-        row = self.row
-        generated = () if row.slot is None else row.slot.generated_ids
-        return tuple(int(token) for token in (*row.prompt_ids, *generated)[:end])
-
 
 def recurrent_bytes(session: Any) -> int:
     """Size of the state that a copy takes."""
@@ -176,7 +165,7 @@ def snapshots(states: Iterable[StoredState]) -> list[Any]:
     return [kept for state in states for kind, kept in state.kept.items() if kind[0] == "recurrent"]
 
 
-def names(states: Iterable[StoredState]) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
-    """Tokens and pages of stored states."""
+def stored_pages(states: Iterable[StoredState]) -> set[int]:
+    """The K/V pages of stored states."""
 
-    return [state.kept[DrafterState.kind] for state in states if DrafterState.kind in state.kept]
+    return {int(page) for state in states for kind, kept in state.kept.items() if kind[0] == "pages" for page in kept}

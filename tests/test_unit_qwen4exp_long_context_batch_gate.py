@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from scripts import qwen4exp_long_context_gate as gate
+from tests._fake_streaming import StreamsByDecode
 
 
 def _trajectory(rows: int) -> tuple[dict, ...]:
@@ -72,7 +73,7 @@ def _fake_rows() -> tuple[list[dict], list[dict]]:
     return numeric, retrieval
 
 
-class _FakeTokenizer:
+class _FakeTokenizer(StreamsByDecode):
     eos_token_id = 7
 
     def encode(self, text):
