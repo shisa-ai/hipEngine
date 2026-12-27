@@ -278,14 +278,15 @@ class HipRuntime:
     def memset_async(self, dst: int, value: int, nbytes: int, stream: int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
-        self.check(
-            self.library.hipMemsetAsync(
-                ctypes.c_void_p(dst),
-                ctypes.c_int(value),
-                ctypes.c_size_t(nbytes),
-                ctypes.c_void_p(stream),
+        with self.stall_guard:
+            self.check(
+                self.library.hipMemsetAsync(
+                    ctypes.c_void_p(dst),
+                    ctypes.c_int(value),
+                    ctypes.c_size_t(nbytes),
+                    ctypes.c_void_p(stream),
+                )
             )
-        )
 
     def mem_get_info(self) -> tuple[int, int]:
         """Return the HIP budget, checking local VRAM on a zero-free report."""
@@ -424,7 +425,8 @@ class HipRuntime:
         return 0 if graph_exec.value is None else int(graph_exec.value)
 
     def graph_launch(self, graph_exec: int, stream: int) -> None:
-        self.check(self.library.hipGraphLaunch(ctypes.c_void_p(graph_exec), ctypes.c_void_p(stream)))
+        with self.stall_guard:
+            self.check(self.library.hipGraphLaunch(ctypes.c_void_p(graph_exec), ctypes.c_void_p(stream)))
 
     def graph_exec_destroy(self, graph_exec: int) -> None:
         self.check(self.library.hipGraphExecDestroy(ctypes.c_void_p(graph_exec)))

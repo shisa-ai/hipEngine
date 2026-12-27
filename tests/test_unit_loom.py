@@ -110,7 +110,10 @@ def test_module_artifact_registration_tracks_function_handle():
 
 def test_module_cleanup_and_capture_stream(monkeypatch):
     lib = Mock()
-    rt = SimpleNamespace(library=lib, check=Mock())
+    from hipengine.core.gpu_stall import StallGuard
+
+    guard = StallGuard(remap=lambda: 1)
+    rt = SimpleNamespace(library=lib, check=Mock(), stall_guard=guard)
     rt.check.side_effect = [None, RuntimeError('missing symbol'), None]
     with pytest.raises(RuntimeError, match='missing symbol'):
         LoomKernel('kernel.hsaco', 'missing', runtime=rt)
@@ -126,6 +129,7 @@ def test_module_cleanup_and_capture_stream(monkeypatch):
         kernel.launch(args, grid=(2, 1, 1), block=(64, 1, 1), stream=88)
         assert lib.hipModuleLaunchKernel.call_args.args[8].value == 88
     kernel.close()
+    assert guard.finished == 2
     assert lib.hipModuleUnload.call_count == 2
     with pytest.raises(RuntimeError, match='closed'):
         kernel.launch(args, grid=(1, 1, 1), block=(64, 1, 1))

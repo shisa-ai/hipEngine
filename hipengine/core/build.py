@@ -350,6 +350,25 @@ def plan_cuda_build(
     )
 
 
+def _guard_hip_launches(lib: ctypes.CDLL) -> None:
+    """Watch submissions without replacing ctypes symbols with Python proxies."""
+    from hipengine.core import gpu_stall
+    from hipengine.core.hip import get_hip_runtime
+
+    # CDLL creates a separate function type per handle. Keep argtypes, restype and
+    # native function addresses intact. Install before any symbol lookup or caching.
+    pointer = getattr(lib, "_FuncPtr", None)
+    if pointer is None or not gpu_stall.gfx1151_gpu_ids():
+        return
+    call = pointer.__call__
+
+    def launch(self, *args):
+        with get_hip_runtime().stall_guard:
+            return call(self, *args)
+
+    pointer.__call__ = launch
+
+
 def build_hip(
     *,
     sources: Sequence[str | Path],
@@ -495,6 +514,7 @@ def build_hip(
     if not load:
         return artifact
     lib = ctypes.CDLL(str(artifact.output_path))
+    _guard_hip_launches(lib)
     if cache_key is not None:
         _LOADED_LIB_CACHE[cache_key] = lib
     if fast_key is not None:
