@@ -1252,8 +1252,8 @@ def qwen4_exp_qsa_score_f32(
     """Compute ReLU-per-index-head QSA block scores.
 
     Four heads of 128 dimensions with one to four queries run the
-    register-resident rows kernel and at least 16 queries run the tiled kernel,
-    both bit-identical to the pair-per-workgroup parent; ``parent=True``
+    register-resident rows kernel, 5 to 15 queries run it several times, and
+    at least 16 queries run the tiled kernel, all bit-identical to the pair-per-workgroup parent; ``parent=True``
     launches the parent on any geometry for parity tests.
     """
 
