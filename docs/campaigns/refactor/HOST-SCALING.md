@@ -4,7 +4,7 @@ owns: Campaign K sequence, initial evidence and acceptance checks for avoidable 
 ---
 # K. Avoid repeated work as requests grow
 
-**Status, 27 December 2026:** reviewed on `503d2bff3`. One change is worth making: [replay Qwen 4's draft checks on gfx1151](#1-qwen-4-checks-its-drafts-launch-by-launch), 12 to 13 % more tokens per second through the server. The host work this campaign was planned for (prefix lookup, eviction, admission, stop rules) costs at most 2 % of any run measured, and stays as it is.
+**Status, 27 December 2026:** reviewed on `503d2bff3`. One change was worth making, and is [made](#what-was-changed): Qwen 4's draft checks on gfx1151 are replayed, for 9 to 22 % more tokens per second through the server. The host work this campaign was planned for (prefix lookup, eviction, admission, stop rules) costs at most 2 % of any run measured, and stays as it is.
 
 ## Review of 27 December 2026
 
@@ -40,6 +40,28 @@ Answers went through the server in the order old, new, new, old, twice each per 
 **Up to 2,051 tokens the replay is bit for bit what runs today. Beyond, it isn't.** There attention picks blocks of the context by score. Single launches score them with an FP16 kernel, the graph with the FP32 one that FP16 stands in for. Where two blocks score almost the same, another one can be picked, and logits moved by up to 1.8. With the FP32 kernel in the single launches too, both agree bit for bit (2 and 4 rows). So the change needs the quality check for long prompts, not only a comparison of texts.
 
 Recording costs 60 to 140 ms (3 and 4 rows), once per number of rows, attention mode and server process.
+
+### What was changed
+
+- **Every width is replayed on both GPUs**, from two rows on, in the production profile. A graph is recorded with the eighth check of its kind, because recording costs about as much as ten to fifteen replays save. The rare widths at the end of an answer never get there.
+- **A check scores blocks like plain decoding**, replayed or not, with the FP32 kernel. So an answer doesn't depend on which graphs a server has recorded.
+- **The graph scores as many blocks as the context needs, rounded up to a power of two.** The trial scored the whole capacity. In a server with room for 131,072 tokens, that took 15 of the 19 ms again.
+- **FP32 scores for 5 to 15 rows** use the fast kernels, up to four rows at a time. The bits are the same. Twelve layers at 32,768 blocks take 2.2 ms instead of 15.1.
+
+| Through the server, 40,960 tokens of context | Before | Now |
+| --- | ---: | ---: |
+| 256 tokens after a prompt of 437 | 38.2 to 38.9 tokens/s | 41.8 to 47.3 tokens/s |
+| 256 tokens after a prompt of 2,727 | 55.4 to 56.1 tokens/s | 61.9 to 67.6 tokens/s |
+| 256 tokens after a prompt of 14,198, another text | 28.7 to 29.0 tokens/s | 34.8 to 36.9 tokens/s |
+| First 32 tokens of a new server | 0.96 s | 1.07 to 1.15 s |
+| 32 tokens from then on | 0.86 to 0.91 s | 0.69 to 0.79 s |
+| One check, 69,000 tokens deep | 73.1 ms | 65.8 ms |
+
+Each speed is the mean of four answers in two processes, in the order old, new, new, old. The ranges are two such runs an hour apart, the faster one still without the last change, which only long contexts use. **The gain depends on the power the machine allows.** Right after the slower run the GPU drew 35 W with the old code and the new, at 1,510 MHz and about 1,200 MHz: it no longer waits for the host.
+
+**Quality.** Over 800 tokens of this repository's documentation, 2,600 to 24,000 tokens deep, the checks' loss is 0.003 nats per token above plain decoding. It was 0.005 with the FP16 scores. The top token agrees with plain decoding in 95.6 % (94.9 %). Of the numbers that the four [long retrieval prompts](../../../benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl) ask for, 32 of 32 are right with drafts, before and after, with thinking and without.
+
+`tests/test_live_qwen4_verify_replay.py` compares logits, hidden rows, the step after a partial commit and a separate drafter's inputs with single launches, bit for bit: 2 to 8 rows, at 512 to 8,190 tokens.
 
 ### The examples from 25 December
 

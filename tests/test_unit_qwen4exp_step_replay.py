@@ -59,6 +59,40 @@ def test_capture_span_excludes_transitions_after_the_dense_boundary(position, en
     assert replay.capture_span(position, end, sparse, 2051) == expected
 
 
+def verifier(start, *, capacity=65536, **changes):
+    ix = SimpleNamespace(closed=False, count=start, dense_equivalent_limit=2051, compression_ratio=4,
+                         pooled_count=start // 4, capacity=capacity)
+    return SimpleNamespace(**{**dict(
+        backend='hip_gfx1151', mixed_taps=None, qsa_batched_selection=True, index_states=[ix],
+        qsa_flash_prefill_policy=SimpleNamespace(split_sparse=True, enabled=False),
+        config=SimpleNamespace(attention_head_count=16),
+        qsa_prefill_metadata=SimpleNamespace(score_blocks=capacity // 4)), **changes})
+
+
+@pytest.mark.parametrize('start,rows,expected', [
+    (100, 2, (False, 1)), (2046, 5, (False, 1)), (2047, 5, None), (2051, 5, (True, 1024)),
+    (4091, 5, (True, 1024)), (4094, 5, (True, 1024)), (4095, 5, (True, 2048)), (50000, 8, (True, 16384)),
+])
+def test_a_check_scores_as_many_blocks_as_the_context_needs(start, rows, expected):
+    plan = replay.verify_replay_plan(verifier(start), start, rows)
+    assert (plan and plan[:2]) == expected
+    if plan and plan[0]:
+        assert (start + rows) // 4 <= plan[1] < (start + rows) // 2
+
+
+def test_a_check_never_scores_more_blocks_than_there_is_room_for():
+    assert replay.verify_replay_plan(verifier(5000, capacity=6000), 5000, 5)[1] == 1500
+
+
+def test_only_a_kind_of_check_that_comes_often_is_recorded(monkeypatch):
+    owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4')
+    often = [owner.pays(True, 'five rows') for _ in range(replay.VERIFY_CAPTURE_CHECKS)]
+    assert often == [False] * (replay.VERIFY_CAPTURE_CHECKS - 1) + [True]
+    assert not owner.pays(True, 'two rows') and not owner.pays(False, 'five rows')
+    owner.entries[False, 'two rows'] = Mock()  # Recorded before: replayed from the first check.
+    assert owner.pays(False, 'two rows')
+
+
 def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypatch):
     sub, rt = Mock(), Mock()
     monkeypatch.setattr(replay, 'create_graph_submission_context', lambda **kw: Mock())
@@ -75,13 +109,13 @@ def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypa
     for _ in range(2):
         taps = runner.mixed_taps = MixedTaps({7: Mock()}, {})
         for pos in (0, 4):
-            assert owner.verify(runner, pos, 4, False, (), layers) == 42
+            assert owner.verify(runner, pos, 4, False, 1, (), layers) == 42
             assert taps.captured == {7: 4}
             taps.captured.clear()
     assert (owner.captures, owner.replays) == (2, 2)
     sub.launch.side_effect = RuntimeError('failed')
     with pytest.raises(RuntimeError, match='failed'):
-        owner.verify(runner, 8, 4, False, (), layers)
+        owner.verify(runner, 8, 4, False, 1, (), layers)
     assert not taps.captured
     owner.close()
 

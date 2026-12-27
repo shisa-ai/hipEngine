@@ -205,12 +205,12 @@ def test_per_row_fallback_survives_the_transport_change() -> None:
         )
         for node in ast.walk(tree)
     )
-    # The H4/D128 direct-scoring guard stays a runtime decision.
+    # The H4/D128 direct-scoring guard stays a runtime decision. A draft check scores like plain decoding.
     decision = next(node.value for node in ast.walk(tree)
                     if isinstance(node, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == "direct_select"
                             for t in node.targets))
-    expected = ast.parse('not moving and index_heads == 4 and index_dim == 128', mode='eval')
+    expected = ast.parse('not checks_drafts and index_heads == 4 and index_dim == 128', mode='eval')
     assert ast.dump(decision) == ast.dump(expected.body)
 
 

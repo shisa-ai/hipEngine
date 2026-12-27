@@ -13,6 +13,10 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   both could stop for minutes or for good. This affects 0.10.0 to 0.12.1. Decoding without
   drafts is 1 to 4 % slower on `gfx1151`. With drafts, the server's default, the speed is
   the same.
+- **Qwen 4 drafts faster on Radeon 8060S.** The server's default drafts are checked
+  with less work on the CPU. Answers of 256 tokens came out 9 to 22 % faster on
+  Qwen4-35B-A3B, with prompts of about 440 and 2,700 tokens. How much depends on the power
+  the machine allows. Past about 2,000 tokens of context, a text can differ from before.
 - **Full model length.** Several models stopped far below the length they were published
   with: Hy4.1 Flash at 131,072 of 1,048,576 tokens, Laguna S 2.1 at 4,096 of 262,144,
   YuE2 at 16,000 of 24,576, and VibeVoice at 16,000 of 65,536 or 131,072. Gemma 4 with
