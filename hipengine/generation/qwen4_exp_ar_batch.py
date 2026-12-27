@@ -625,6 +625,19 @@ class Qwen4ExpARBatchOwner:
                 self._failures.append(message)
 
 
+def serving_reserve_bytes(generator: object) -> int:
+    """Device memory that prefill runners and the batch take at their first long requests."""
+
+    from hipengine.loading.qwen4_exp_context import (
+        POOL_RESERVE_BYTES, qwen4_exp_lazy_scratch_bytes)
+
+    runner = generator.runner
+    lazy = qwen4_exp_lazy_scratch_bytes(
+        runner.config, context_tokens=runner.max_sequence_length,
+        prefill_chunk_size=runner.prefill_chunk_size)
+    return POOL_RESERVE_BYTES + generator._staging_capacity * lazy
+
+
 def make_qwen4_exp_ar_batch_runner(
     generator: object, *, state_slots: int, max_positions: int | None = None,
     storage: object | None = None,
@@ -655,7 +668,10 @@ def make_qwen4_exp_ar_batch_runner(
         backend=generator.backend,
         runtime=getattr(runner, "runtime", None),
         pool_blocks="auto",
+        **({} if getattr(generator, "context_admission", None) is None
+           else {"pool_reserve_bytes": serving_reserve_bytes(generator)}),
         **({} if storage is None else {"storage": storage}),
+        **({} if (kv := getattr(runner, "kv_storage", "bf16")) == "bf16" else {"kv_storage": kv}),
         graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)

@@ -189,7 +189,7 @@ class _FakeAttention(_ResetOwner):
             ],
             dtype=np.int32,
         )
-        row_bytes = self.kv_heads * self.head_dim * 2
+        row_bytes = self.token_bytes = self.kv_heads * self.head_dim * 2
         size = slots * blocks * self.block_size * row_bytes
         self.key_cache = DeviceBuffer(0x100000, size)
         self.value_cache = DeviceBuffer(0x200000, size)

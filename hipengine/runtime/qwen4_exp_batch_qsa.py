@@ -99,6 +99,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     Qwen4ExpQSAMixerDeviceWeights,
     Qwen4ExpQSAScratch,
 )
+from hipengine.runtime.qwen4_exp_kv import holds_int8, int8_attention, int8_workspace, int8_writer
 
 # The dense paged decode wrapper requires this block size; checking it here keeps
 # a misconfigured state from writing a token that the decode can never read.
@@ -360,7 +361,8 @@ def run_qwen4_exp_batch_dense_qsa_token_mixer(
         stream=stream,
         runtime=active_runtime,
     )
-    qwen35_write_paged_kv_f32_batch_spans(
+    int8_kv = holds_int8(attention_state)
+    (int8_writer(weights) if int8_kv else qwen35_write_paged_kv_f32_batch_spans)(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
@@ -373,22 +375,33 @@ def run_qwen4_exp_batch_dense_qsa_token_mixer(
         stream=stream,
         runtime=active_runtime,
     )
-    qwen35_paged_full_attn_decode_context_bf16_batch_spans(
-        scratch.query.ptr,
-        attention_state.key_cache.ptr,
-        attention_state.value_cache.ptr,
-        scratch.context.ptr,
-        active.decode_spans,
-        count,
-        context_limit,
-        attention_state.block_size,
-        query_heads,
-        kv_heads,
-        head_dim,
-        head_dim**-0.5,
-        stream=stream,
-        runtime=active_runtime,
-    )
+    if int8_kv:
+        int8_attention(weights)(
+            scratch.query.ptr, attention_state.key_cache.ptr, attention_state.value_cache.ptr,
+            0, 0, scratch.context.ptr, active.decode_spans,
+            rows=count, selected_stride=context_limit, block_size=attention_state.block_size,
+            query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim,
+            workspace=int8_workspace(
+                scratch, rows=count, query_heads=query_heads, stride=context_limit),
+            stream=stream, runtime=active_runtime,
+        )
+    else:
+        qwen35_paged_full_attn_decode_context_bf16_batch_spans(
+            scratch.query.ptr,
+            attention_state.key_cache.ptr,
+            attention_state.value_cache.ptr,
+            scratch.context.ptr,
+            active.decode_spans,
+            count,
+            context_limit,
+            attention_state.block_size,
+            query_heads,
+            kv_heads,
+            head_dim,
+            head_dim**-0.5,
+            stream=stream,
+            runtime=active_runtime,
+        )
     qwen4_exp_qsa_gate_context_f32(
         scratch.context.ptr,
         scratch.gate.ptr,
@@ -733,7 +746,8 @@ def run_qwen4_exp_batch_qsa_attention(
         stream=stream,
         runtime=active_runtime,
     )
-    qwen35_write_paged_kv_f32_batch_spans(
+    int8_kv = holds_int8(attention_state)
+    (int8_writer(weights) if int8_kv else qwen35_write_paged_kv_f32_batch_spans)(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
@@ -826,7 +840,7 @@ def run_qwen4_exp_batch_qsa_attention(
     workspace = selection.ordered_c1_workspace
     workspace_bytes = 0 if workspace is None else workspace.nbytes
     selected_stride = selection.stride if device_selection is None else device_selection.stride
-    ordered_key = _ordered_c1_key(
+    ordered_key = None if int8_kv else _ordered_c1_key(
         backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
         dense_selection=not sparse_rows,
         selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
@@ -838,7 +852,8 @@ def run_qwen4_exp_batch_qsa_attention(
                               QSA_ORDERED_DENSE_C1_VARIANT)
         if is_registered(dense_key):
             ordered_key = dense_key
-    contiguous = ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT
+    contiguous = (not sparse_rows if int8_kv else
+                  ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT)
     if (ordered_key is not None and (sparse_rows or contiguous)
             and selection.split_sparse and selected_stride >= 128):
         split = KernelKey(ordered_key.backend, ordered_key.layer, ordered_key.quant, QSA_SPLIT_VARIANT)
@@ -862,7 +877,13 @@ def run_qwen4_exp_batch_qsa_attention(
         selected_positions_ptr = device_selection.positions_ptr
         selected_counts_ptr = device_selection.counts_ptr
     workspace_args = {}
-    if ordered_key is not None:
+    if int8_kv:
+        attention_fn = int8_attention(weights)
+        # The planes of one row hold the split storage of any row count they fit.
+        plane = count * query_heads * selected_stride * DType.FP32.itemsize
+        if workspace_bytes >= 3 * plane and selected_stride >= 128:
+            workspace_args = {"workspace": (workspace.ptr, plane, workspace.ptr + plane, 2 * plane)}
+    elif ordered_key is not None:
         assert workspace is not None
         attention_fn = resolve(backend=ordered_key.backend, layer=ordered_key.layer,
                                quant=ordered_key.quant, variant=ordered_key.variant)

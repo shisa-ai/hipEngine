@@ -59,6 +59,7 @@ from hipengine.core.memory import (
 )
 from hipengine.core.tensor import Tensor
 from hipengine.kvcache import KVLiveSpans
+from hipengine.runtime.qwen4_exp_kv import kv_storage_dtype, kv_token_bytes
 
 # Column order inside one layer's slice of the packed per-step metadata buffer.
 # One int64 per slot per column; the runner stages every QSA owner's dynamic
@@ -422,6 +423,7 @@ class Qwen4ExpBatchAttentionState:
     #: the batch runner assigns blocks to a slot at admission.
     pool_blocks: int = field(default=0)
     pooled: bool = field(default=False)
+    kv_storage: str = field(default="bf16")
     closed: bool = field(default=False)
     # Set before the first free of a close attempt. Uploads are rejected from that
     # point on, because a partial close can leave earlier buffers released while
@@ -449,6 +451,7 @@ class Qwen4ExpBatchAttentionState:
         position_view: DeviceBuffer | None = None,
         context_view: DeviceBuffer | None = None,
         storage: object | None = None,
+        kv_storage: str = "bf16",
     ) -> "Qwen4ExpBatchAttentionState":
         """Allocate ``state_slots`` disjoint paged caches of ``max_positions``.
 
@@ -532,7 +535,7 @@ class Qwen4ExpBatchAttentionState:
         position_host = np.zeros(slots, dtype=np.int64)
         context_host = np.zeros(slots, dtype=np.int64)
 
-        token_bytes = parsed_kv_heads * parsed_head_dim * 2
+        token_bytes = kv_token_bytes(kv_storage, parsed_kv_heads, parsed_head_dim)
         cache_bytes = total_blocks * parsed_block * token_bytes
         buffers: list[DeviceBuffer] = []
         if storage is not None and (
@@ -595,6 +598,7 @@ class Qwen4ExpBatchAttentionState:
             runtime=active_runtime,
             pool_blocks=total_blocks,
             pooled=pooled,
+            kv_storage=kv_storage,
             position_view=position_view,
             context_view=context_view,
             _pending_free=list(buffers),
@@ -618,6 +622,12 @@ class Qwen4ExpBatchAttentionState:
 
         blocks = self.pool_blocks or self.state_slots * self.blocks_per_request
         return blocks * self.block_size
+
+    @property
+    def token_bytes(self) -> int:
+        """Bytes of one position in the key cache, and in the value cache."""
+
+        return kv_token_bytes(self.kv_storage, self.kv_heads, self.head_dim)
 
     @property
     def cache_bytes_per_slot(self) -> int:
@@ -783,13 +793,13 @@ class Qwen4ExpBatchAttentionState:
             block_table=block_table_tensor,
             live_counts=position_tensor,
             max_live_count=self.max_positions - 1,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(self.kv_storage),
         )
         decode_spans = KVLiveSpans.paged_uniform(
             block_table=block_table_tensor,
             live_counts=context_tensor,
             max_live_count=self.max_positions,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(self.kv_storage),
         )
         active = Qwen4ExpBatchActiveRows(
             rows=rows,
@@ -877,7 +887,7 @@ class Qwen4ExpBatchAttentionState:
 
         self._require_open()
         parsed = checked_slot(slot, self.state_slots)
-        block_bytes = self.block_size * self.kv_heads * self.head_dim * DType.BF16.itemsize
+        block_bytes = self.block_size * self.token_bytes
         zero_block_runs(self.runtime, (self.key_cache, self.value_cache), blocks, block_bytes)
         if self.active is not None and parsed in self.active.slot_ids:
             self.active = None

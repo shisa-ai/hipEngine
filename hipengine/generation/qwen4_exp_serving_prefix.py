@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.generation.prefix_cohort import MIN_COHORT_PREFIX_TOKENS
+from hipengine.generation.qwen4_exp_ar_batch import serving_reserve_bytes
 from hipengine.kvcache.prefix_store import host_available_bytes
 from hipengine.kvcache.prompt_parts import Answer, CopiedArrays, CopiedRows, HostValue, KVRows, StatePart, Stops
 from hipengine.kvcache.prompt_reuse import STORED_PROMPT_BYTES, PromptReuse, PromptRun
@@ -143,19 +144,43 @@ class Qwen4ExpServingPrefix:
 
     def _init_prefix(self) -> None:
         limit = _bytes_from(_LIMIT_ENV)
-        fixed = {} if limit is None else {"available": lambda: limit}
+        self._spare_bytes: int | None = None
+        available = self._device_room if limit is None else lambda: limit
         self._prompts = PromptReuse(int(self.generator.runner.max_sequence_length), host_limit=_host_limit(),
-                                    limit=STORED_PROMPT_BYTES if limit is None else limit, **fixed)
+                                    limit=STORED_PROMPT_BYTES if limit is None else limit, available=available,
+                                    save_to_host=True)
         self._prompts.mode = "off"  # Until the engine loop says otherwise.
+        self._storing = False
+        reclaimers = getattr(self.generator.runner.runtime, "reclaimers", None)
+        if reclaimers is not None:
+            reclaimers.append(self._reclaim_prefix)
         self._prefix_reasons: dict[str, int] = {}
         self._prefix_counts = {"hits": 0, "reused_tokens": 0, "restore_bytes": 0, "host_restores": 0,
                                "exact_retries": 0, "exact_logit_retries": 0}
+
+    def _device_room(self) -> int:
+        """Device memory for more stored prompts: what no buffer of a running request will need."""
+
+        runner = self.generator.runner
+        free = int(runner.runtime.mem_get_info()[0])
+        if self._spare_bytes is None:  # The first request is about to start.
+            admitted = getattr(self.generator, "context_admission", None) is not None
+            self._spare_bytes = free - (serving_reserve_bytes(self.generator) if admitted else free // 2)
+        return min(self._spare_bytes - self._prompts.nbytes, free)
 
     def configure_engine_loop(self, config: Any) -> None:
         self._prompts.configure(config)
 
     def _close_prefix(self) -> None:
+        reclaimers = getattr(self.generator.runner.runtime, "reclaimers", ())
+        if self._reclaim_prefix in reclaimers:
+            reclaimers.remove(self._reclaim_prefix)
         self._prompts.close()
+
+    def _reclaim_prefix(self) -> bool:
+        """Generation needs memory: drop a stored prompt. A prompt that is being stored gets none this way."""
+
+        return not self._storing and self._prompts.give_way()
 
     # -- admission --------------------------------------------------------
 
@@ -210,7 +235,11 @@ class Qwen4ExpServingPrefix:
                 logits = np.array(logits, dtype=np.float32)
                 token = int(np.argmax(logits)) if token is None else token
             answer = None if token is None else Answer(int(token), logits)
-        run.done(depth, answer)
+        self._storing = True
+        try:
+            run.done(depth, answer)
+        finally:
+            self._storing = False
         if depth == len(row.prompt_ids):
             run.close()
 

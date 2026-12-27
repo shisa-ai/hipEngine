@@ -314,7 +314,7 @@ def _mean(values: Iterable[float]) -> float:
 
 
 def build_arm(model: str, *, backend: str, quant: str, profile: str,
-              max_sequence_length: int) -> tuple[Any, dict[str, Any]]:
+              max_sequence_length: int, kv_storage: str | None = None) -> tuple[Any, dict[str, Any]]:
     """Construct one generator the way ``hipengine.LLM`` resolves it."""
 
     from hipengine import LLM
@@ -323,7 +323,7 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
 
     register_builtin_generators()
     llm = LLM(model, backend=backend, quant=quant, execution_profile=profile,
-              max_sequence_length=max_sequence_length)
+              max_sequence_length=max_sequence_length, kv_storage=kv_storage)
     weight_index, plugin = llm._load_model_metadata()
     concrete_backend = llm._resolve_backend()
     concrete_quant = llm._resolve_quant(plugin)
@@ -339,7 +339,10 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
                               "model_plugin": plugin}
     kwargs.update(_factory_capacity_kwargs(
         resolution.factory or factory, max_sequence_length=max_sequence_length,
-        resident_capacity=1))
+        resident_capacity=1, kv_storage=kv_storage))
+    loaded = getattr(resolution.factory or factory, "__name__", "generator factory")
+    if kv_storage is not None and "kv_storage" not in kwargs:
+        raise GateError(f"{loaded} takes no K/V storage; the gate cannot compare it")
     generator = resolution.construct_generator(factory, **kwargs)
     identity = {
         "requested_profile": profile,
@@ -351,6 +354,7 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
         "model": plugin.name,
         "backend": concrete_backend,
         "quant": concrete_quant,
+        "kv_storage": getattr(generator, "kv_storage", None),
     }
     return generator, identity
 
@@ -536,7 +540,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     generator, candidate_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.candidate,
-        max_sequence_length=args.max_sequence_length)
+        max_sequence_length=args.max_sequence_length, kv_storage=args.candidate_kv_storage)
     try:
         candidate_repeats = [
             run_arm(generator, items, label=f"{args.candidate} #{index + 1}")
@@ -580,6 +584,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="profile under test (default: production)")
     parser.add_argument("--reference", default="strict",
                         help="reference profile (default: strict)")
+    parser.add_argument("--candidate-kv-storage", default=None,
+                        help="K/V storage of the candidate, for a model that offers more than one")
     parser.add_argument("--gold", type=Path, default=DEFAULT_GOLD)
     parser.add_argument("--retrieval", type=Path, default=DEFAULT_RETRIEVAL)
     parser.add_argument("--no-retrieval", action="store_true",

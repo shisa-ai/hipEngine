@@ -2,7 +2,7 @@
 
 from hipengine.kernels.registry import KernelKey, is_registered, register
 from .attention import qwen4_exp_qsa as qsa
-from .attention import qwen4_exp_qsa_wmma  # noqa: F401 - import-time registrations
+from .attention import qwen4_exp_qsa_int8, qwen4_exp_qsa_wmma  # noqa: F401 - import-time registrations
 from .linear import dense_gemv as dense
 from .linear_attn import loom_gdn, qwen4_exp_gdn as gdn
 from .moe import router

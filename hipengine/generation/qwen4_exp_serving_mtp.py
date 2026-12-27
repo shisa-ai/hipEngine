@@ -102,8 +102,10 @@ class Qwen4ExpServingMTP:
             if provider is None:
                 raise NotImplementedError("Flash-Next MTP provider is not attached")
             provider._validate_sampling(request)
-            if request.kv_storage not in ("auto", "bf16"):
-                raise NotImplementedError("Flash-Next MTP requires BF16 KV")
+            loaded = getattr(self.generator, "kv_storage", "bf16")
+            if request.kv_storage not in ("auto", loaded):
+                raise NotImplementedError(
+                    f"this model was loaded with {loaded} K/V storage, not {request.kv_storage}")
             if len(row.prompt_ids) + request.max_tokens > min(
                 self.generator.runner.max_sequence_length, provider.draft.max_sequence_length
             ):

@@ -203,7 +203,8 @@ class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
         return Qwen4DFlash2Draft(self.target_generator.runner, Path(self.config.draft_model))
 
     def capabilities(self):
-        return dict(super().capabilities(), transaction_mode='target_state_rows')
+        # Whoever loads this drafter wants it used: a request does not have to name it.
+        return dict(super().capabilities(), transaction_mode='target_state_rows', policy='automatic')
 
     def iter_generate(self, *args, **kwargs):
         target = kwargs.get('target') or self.target_generator.runner

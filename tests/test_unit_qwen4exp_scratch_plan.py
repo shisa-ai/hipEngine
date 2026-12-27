@@ -13,14 +13,14 @@ def config():
 def test_scratch_plan_matches_real_allocation_recipes(context, chunk):
     from hipengine.loading.qwen4_exp_scratch import qwen4_exp_scratch_breakdown
     from hipengine.loading.qwen4_exp_materialize import (
-        _qsa_index_state_bytes, _runtime_state_bytes_per_request,
+        _qsa_index_state_bytes, qwen4_exp_runtime_state_bytes,
     )
     from scripts.qwen4exp_allocation_census import census
 
     cfg = config()
     actual = census(cfg, context=context, chunk=chunk)
     kv = ((context + 255) // 256 * 256) * cfg.bf16_kv_bytes_per_token
-    nonscratch = kv + _qsa_index_state_bytes(cfg, context) + _runtime_state_bytes_per_request(cfg)
+    nonscratch = kv + _qsa_index_state_bytes(cfg, context) + qwen4_exp_runtime_state_bytes(cfg)
     planned = qwen4_exp_scratch_breakdown(cfg, context_tokens=context, prefill_chunk_size=chunk)
     assert sum(planned.values()) == actual["prepared_bytes"] - nonscratch
     for name in ("gdn_scratch", "qsa_scratch", "head_scratch", "ple_scratch",
@@ -29,9 +29,10 @@ def test_scratch_plan_matches_real_allocation_recipes(context, chunk):
         assert planned[name] == actual["owner_bytes"][name]
 
 
-def test_context_admission_preserves_old_floor_and_reserve_but_accounts_large_chunks():
+def test_context_admission_counts_the_scratch_of_the_chunk():
     from types import SimpleNamespace
-    from hipengine.loading.qwen4_exp_context import resolve_qwen4_exp_context
+    from hipengine.loading.qwen4_exp_context import (
+        RUNTIME_RESERVE_BYTES, resolve_qwen4_exp_context)
     from hipengine.loading.qwen4_exp_scratch import qwen4_exp_scratch_breakdown
 
     cfg = config()
@@ -40,7 +41,8 @@ def test_context_admission_preserves_old_floor_and_reserve_but_accounts_large_ch
     before = resolve_qwen4_exp_context(residency, **kwargs)
     small = resolve_qwen4_exp_context(residency, prefill_chunk_size=2048, **kwargs)
     large = resolve_qwen4_exp_context(residency, prefill_chunk_size=4096, **kwargs)
-    assert before == small
+    assert before.scratch_bytes == 2 * (4 << 30), "no chunk to compute the scratch from"
+    assert small.scratch_bytes < large.scratch_bytes
     required = sum(qwen4_exp_scratch_breakdown(
         cfg, context_tokens=4352, prefill_chunk_size=4096).values())
     from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes
@@ -52,9 +54,8 @@ def test_context_admission_preserves_old_floor_and_reserve_but_accounts_large_ch
     from hipengine.loading.qwen4_exp_scratch import dense_unpack_nbytes
     unpack = dense_unpack_nbytes(cfg)
     assert large.scratch_bytes == 2 * (required + staging + qsa + unpack)
-    assert large.scratch_bytes > before.scratch_bytes
-    assert large.reserve_bytes == before.reserve_bytes == 4 << 30
-    kwargs["available_device_bytes"] = before.required_bytes
+    assert large.reserve_bytes == small.reserve_bytes == RUNTIME_RESERVE_BYTES
+    kwargs["available_device_bytes"] = small.required_bytes
     with pytest.raises(MemoryError):
         resolve_qwen4_exp_context(residency, prefill_chunk_size=4096, **kwargs)
 

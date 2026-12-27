@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field, replace
 import contextvars
+from functools import partial
 import math
 import os
 import time
@@ -304,6 +305,16 @@ from hipengine.loading.qwen4_exp_scratch import (
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.runtime.qwen4_exp_kv import (
+    holds_int8,
+    int8_attention,
+    int8_gather,
+    int8_workspace,
+    int8_writer,
+    kv_storage_dtype,
+    kv_token_bytes,
+    require_kv_storage,
+)
 
 
 def qwen4_exp_lm_head_variant(
@@ -1114,6 +1125,7 @@ class Qwen4ExpDenseAttentionState:
     runtime: HipRuntime
     closed: bool = False
     owns_position_context: bool = True
+    kv_storage: str = "bf16"
 
     @classmethod
     def allocate(
@@ -1126,6 +1138,7 @@ class Qwen4ExpDenseAttentionState:
         runtime: HipRuntime | None = None,
         position_view: DeviceBuffer | None = None,
         context_view: DeviceBuffer | None = None,
+        kv_storage: str = "bf16",
     ) -> "Qwen4ExpDenseAttentionState":
         if max_positions <= 0 or block_size <= 0 or kv_heads <= 0 or head_dim <= 0:
             raise ValueError("attention state dimensions must be positive")
@@ -1137,7 +1150,7 @@ class Qwen4ExpDenseAttentionState:
         buffers: list[DeviceBuffer] = []
         try:
             key_cache = malloc(
-                blocks * block_size * kv_heads * head_dim * 2,
+                blocks * block_size * kv_token_bytes(kv_storage, kv_heads, head_dim),
                 runtime=active_runtime,
             )
             buffers.append(key_cache)
@@ -1185,19 +1198,20 @@ class Qwen4ExpDenseAttentionState:
             block_table=block_tensor,
             live_counts=position_tensor,
             max_live_count=max_positions - 1,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(kv_storage),
         )
         decode_spans = KVLiveSpans.paged_uniform(
             block_table=block_tensor,
             live_counts=context_tensor,
             max_live_count=max_positions,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(kv_storage),
         )
         return cls(
             key_cache, value_cache, block_table, position, context,
             append_spans, decode_spans, block_host, position_host, context_host,
             block_size, max_positions, active_runtime,
             owns_position_context=owns_position_context,
+            kv_storage=kv_storage,
         )
 
     def written_cache_bytes(self) -> int:
@@ -1333,6 +1347,7 @@ class Qwen4ExpQSAPrefillMetadata:
     score_blocks: int
     max_positions: int
     runtime: HipRuntime
+    storage_dtype: DType = DType.BF16
     closed: bool = False
     _uploaded_contiguous: tuple[int, int] | None = None
 
@@ -1393,6 +1408,7 @@ class Qwen4ExpQSAPrefillMetadata:
             score_capacity,
             attention_state.max_positions,
             attention_state.runtime,
+            storage_dtype=attention_state.append_spans.storage_dtype,
         )
 
     def set_contiguous(self, start_position: int, rows: int) -> None:
@@ -1453,7 +1469,7 @@ class Qwen4ExpQSAPrefillMetadata:
                 device,
             ),
             max_live_count=self.max_positions if decode else self.max_positions - 1,
-            storage_dtype=DType.BF16,
+            storage_dtype=self.storage_dtype,
         )
 
     def upload_selections(self, rows: int) -> None:
@@ -2885,22 +2901,45 @@ def run_qwen4_exp_dense_qsa_token_mixer(
         stream=stream,
         runtime=active_runtime,
     )
-    qwen35_write_paged_kv_f32_spans(
+    int8_kv = holds_int8(attention_state)
+    write_kv = (partial(int8_writer(weights), rows=1) if int8_kv else qwen35_write_paged_kv_f32_spans)
+    write_kv(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
         attention_state.value_cache.ptr,
         attention_state.append_spans,
-        attention_state.block_size,
-        kv_heads,
-        head_dim,
+        block_size=attention_state.block_size,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
         stream=stream,
         runtime=active_runtime,
     )
     if cache_only:
         return None
     gated_epilogue = False
-    if selected_positions is None:
+    if int8_kv:
+        sparse = selected_positions is not None
+        stride = (selected_positions.nbytes // DType.INT64.itemsize if sparse else context_limit)
+        int8_attention(weights)(
+            scratch.query.ptr,
+            attention_state.key_cache.ptr,
+            attention_state.value_cache.ptr,
+            selected_positions.ptr if sparse else 0,
+            index_state.selected_count.ptr if sparse else 0,
+            scratch.context.ptr,
+            attention_state.decode_spans,
+            rows=1,
+            selected_stride=stride,
+            block_size=attention_state.block_size,
+            query_heads=query_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            workspace=int8_workspace(scratch, rows=1, query_heads=query_heads, stride=stride),
+            stream=stream,
+            runtime=active_runtime,
+        )
+    elif selected_positions is None:
         qwen35_paged_full_attn_decode_context_bf16_spans(
             scratch.query.ptr,
             attention_state.key_cache.ptr,
@@ -3557,7 +3596,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             block_table_ptr=attention_state.block_table.ptr,
             block_size=attention_state.block_size, stream=stream)
 
-    qwen35_write_paged_kv_f32_batch_spans(
+    int8_kv = holds_int8(attention_state)
+    (int8_writer(weights) if int8_kv else qwen35_write_paged_kv_f32_batch_spans)(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
@@ -3573,7 +3613,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     if cache_only:
         return None
     dense_rows = max(0, min(count, index_state.dense_equivalent_limit - start))
-    qsa_flash = qsa_flash_prefill_selected(
+    qsa_flash = not int8_kv and qsa_flash_prefill_selected(
         weights.projections["attn_q"], qsa_flash_prefill_policy,
         dense_rows=dense_rows, head_dim=head_dim, kv_heads=kv_heads,
     )
@@ -3605,7 +3645,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 if owned is not None:
                     free(owned, runtime=active_runtime)
                 setattr(scratch, name, malloc(nbytes, runtime=active_runtime))
-        qwen4_exp_qsa_wmma_gather_kv_f16(
+        (int8_gather(weights) if int8_kv else qwen4_exp_qsa_wmma_gather_kv_f16)(
             attention_state.key_cache.ptr,
             attention_state.value_cache.ptr,
             metadata.spans(start_row=0, rows=1, decode=True),
@@ -3662,6 +3702,28 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             metadata.block_table_len,
             context_len,
             head_dim ** -0.5,
+            stream=stream,
+            runtime=active_runtime,
+        )
+    elif dense_rows and int8_kv:
+        stride = (min(index_state.dense_equivalent_limit, metadata.max_positions)
+                  if moving else start + dense_rows)
+        int8_attention(weights)(
+            scratch.query.ptr,
+            attention_state.key_cache.ptr,
+            attention_state.value_cache.ptr,
+            0,
+            0,
+            scratch.context.ptr,
+            metadata.spans(start_row=0, rows=dense_rows, decode=True),
+            rows=dense_rows,
+            selected_stride=stride,
+            block_size=attention_state.block_size,
+            query_heads=query_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            workspace=int8_workspace(
+                scratch, rows=dense_rows, query_heads=query_heads, stride=stride),
             stream=stream,
             runtime=active_runtime,
         )
@@ -3880,11 +3942,16 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32
             )
         if not qsa_wmma:
-            ordered_key = _ordered_narrow_qsa_key(
+            ordered_key = None if int8_kv else _ordered_narrow_qsa_key(
                 backend, sparse_rows, metadata.selection_capacity, attention_state.block_size,
                 query_heads, kv_heads, head_dim,
                 split_sparse=getattr(qsa_flash_prefill_policy, 'split_sparse', False))
             launch_kwargs = {}
+            if int8_kv:
+                sparse_attention_rows = int8_attention(weights)
+                launch_kwargs['workspace'] = int8_workspace(
+                    scratch, rows=sparse_rows, query_heads=query_heads,
+                    stride=metadata.selection_capacity)
             if ordered_key is not None:
                 sparse_attention_rows = resolve(
                     backend=ordered_key.backend, layer=ordered_key.layer,
@@ -11814,6 +11881,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     # runner; an unbound runner keeps the parent route. This is the request's
     # own decision, not the effective one: a diagnostic scope may outrank it.
     mixed_taps = None
+    kv_storage: str = "bf16"
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
     dense_small_n_enabled: bool | None = None
@@ -12138,6 +12206,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         raw_prefill_policy: RawPrefillPolicy | None = None,
         q8_dpp_reduction_enabled: bool | None = None,
         expert_grid_policy: ExpertGridPolicy | None = None,
+        kv_storage: str = "bf16",
     ) -> None:
         self.resident = resident
         self.config = resident.plan.config
@@ -12205,10 +12274,12 @@ class Qwen4ExpGGUFResidentModelRunner:
             status = getattr(ple_table, "page_cache_warm_status", None)
             self.ple_page_cache_warm = status() if callable(status) else {}
         self.max_sequence_length = int(max_sequence_length)
+        self.kv_storage = str(kv_storage)
         self.prefill_chunk_size = int(prefill_chunk_size)
         if self.prefill_chunk_size <= 0:
             raise ValueError("Qwen4Exp prefill_chunk_size must be positive")
         load_backend_kernel_package(self.backend)
+        require_kv_storage(self.backend, self.kv_storage)
         self.rebind_resident_weights()
         self.state: Qwen4ExpDecodeState | None = None
         self.gdn_scratch: Qwen4ExpGDNLayerScratch | None = None
@@ -12334,6 +12405,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 kv_heads=cfg.attention_kv_head_count,
                 head_dim=cfg.attention_key_length,
                 runtime=self.runtime,
+                kv_storage=self.kv_storage,
                 position_view=(
                     DeviceBuffer(
                         self._shared_position_context.ptr + 16 * index,

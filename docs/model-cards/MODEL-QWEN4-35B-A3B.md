@@ -60,6 +60,24 @@ stay on segmented execution. Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph`
 to use segmented execution. This does not enable the W7900 split-attention
 kernel or change the MTP verifier. See the [8060S results](../../benchmarks/README.md#strix-halo-release-measurements).
 
+### Memory and context
+
+The loader picks the prefill chunk, the K/V storage and, when no context is
+named, the context from free device memory. K/V is BF16 while the context fits
+and `int8_per_token_head` when it does not: 260 bytes per head and token
+instead of 512. Pass `kv_storage="bf16"` or `"int8_per_token_head"` to fix it.
+A drafter that you name is always counted, and the load fails if it does not
+fit. One found beside the model is left out when there is no room.
+`context_admission` on the generator records the choice.
+
+For the full 262,144 tokens with DFlash2 on a 24 GB card:
+
+```python
+LLM("/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS", max_active_requests=1,
+    max_sequence_length=262144, speculative_provider="qwen4_exp_dflash2",
+    draft_model="/path/to/draft.gguf")
+```
+
 ## What was exercised
 
 Measured on an AMD Radeon 8060S (gfx1151, Strix Halo) with 120 GiB of unified

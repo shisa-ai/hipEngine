@@ -529,6 +529,25 @@ def test_what_the_device_has_no_room_for_waits_on_the_host():
     assert not arena.host_live
 
 
+@pytest.mark.parametrize("budget", [0, STATE])
+def test_a_state_larger_than_the_device_budget_is_saved_to_the_host(budget):
+    prompts = [_tokens(900, seed=seed) for seed in range(60, 64)]
+    arena = _HostArena()
+    before = set(arena.live)
+    reuse = _reuse(arena, budget, host_limit=3 << 16, save_to_host=True)
+    runner = _ArenaRunner(arena)
+    before |= set(arena.live)
+    for prompt in prompts:
+        _read(reuse, runner, prompt)
+        assert reuse.nbytes == 0 and set(arena.live) == before, "nothing passes through the device"
+        assert 0 < reuse.counts["host_bytes"] <= 3 << 16
+    longer = [*prompts[-1], *_tokens(30, seed=18)]
+    run = _read(reuse, runner, longer)
+    assert run.hosted and run.start == 900 and runner.dump() == _cold(_HostArena(), longer)
+    _released(arena, reuse, before)
+    assert not arena.host_live
+
+
 def test_the_host_keeps_what_is_worth_most_and_nothing_without_a_limit():
     prompts = [_tokens(900, seed=seed) for seed in range(20, 26)]
     limit = _size(900) + 4 * STATE

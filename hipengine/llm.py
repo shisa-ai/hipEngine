@@ -78,7 +78,7 @@ def _candidate_budget_owner(generator: Any) -> Any:
     return owner
 
 
-def _factory_capacity_kwargs(factory, *, max_sequence_length, resident_capacity, vision_max_scratch_bytes=None, prefill_max_scratch_bytes=None, vision_max_seconds=None):
+def _factory_capacity_kwargs(factory, *, max_sequence_length, resident_capacity, vision_max_scratch_bytes=None, prefill_max_scratch_bytes=None, vision_max_seconds=None, **settings):
     """Forward configured limits only to factories that explicitly declare them."""
     try:
         parameters = inspect.signature(factory).parameters
@@ -89,7 +89,7 @@ def _factory_capacity_kwargs(factory, *, max_sequence_length, resident_capacity,
             ("max_sequence_length",max_sequence_length),("resident_capacity",resident_capacity),
             ("vision_max_scratch_bytes",vision_max_scratch_bytes),
             ("prefill_max_scratch_bytes",prefill_max_scratch_bytes),
-            ("vision_max_seconds",vision_max_seconds))
+            ("vision_max_seconds",vision_max_seconds),*settings.items())
         if value is not None and name in parameters and parameters[name].kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,inspect.Parameter.KEYWORD_ONLY)
     }
@@ -1688,8 +1688,18 @@ class LLM:
             # audio, so it is a model input rather than a server-only setting.
             factory_kwargs["vae_model_path"] = self.vae_model
         effective_factory = factory if profile_resolution is None else (profile_resolution.factory or factory)
+        effective_provider, effective_draft_model = _resolve_speculative_owner(
+            provider=self.speculative_provider,
+            draft_model=self.draft_model,
+            model_plugin=model_plugin,
+            model=self.model,
+            speculative_mtp_serving=self.speculative_mtp_serving,
+        )
         factory_kwargs.update(_factory_capacity_kwargs(
-            effective_factory,max_sequence_length=self.max_sequence_length,
+            effective_factory,kv_storage=self.kv_storage,
+            draft_model=effective_draft_model,
+            draft_required=self.draft_model is not None or self.speculative_provider is not None,
+            max_sequence_length=self.max_sequence_length,
             vision_max_scratch_bytes=self.vision_max_scratch_bytes,
             prefill_max_scratch_bytes=self.prefill_max_scratch_bytes,
             vision_max_seconds=self.vision_max_seconds,
@@ -1744,13 +1754,6 @@ class LLM:
             target_model=model_plugin.name,
             backend=backend,
             quant=quant,
-        )
-        effective_provider, effective_draft_model = _resolve_speculative_owner(
-            provider=self.speculative_provider,
-            draft_model=self.draft_model,
-            model_plugin=model_plugin,
-            model=self.model,
-            speculative_mtp_serving=self.speculative_mtp_serving,
         )
         if effective_provider is not None:
             requested = (
