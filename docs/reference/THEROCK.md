@@ -566,7 +566,7 @@ From a clean checkout, with `uv` on `PATH`:
 V=~/.venvs/hipengine-therock102
 uv venv --python 3.12 "$V"
 uv pip install --python "$V/bin/python" --index https://stable.repo.amd.com/rocm/whl-next/ 'rocm[libraries,devel,device-gfx1100]==10.2.0'
-uv pip install --python "$V/bin/python" -r pyproject.toml
+uv pip install --python "$V/bin/python" -r pyproject.toml --extra loom
 env -u LD_LIBRARY_PATH -u ROCM_PATH -u HIP_PATH "$V/bin/python" -m rocm_sdk init
 OUT=~/.local/state/hipengine/w7900-102
 "$V/bin/python" scripts/release_bench.py --output "$OUT" --list
@@ -580,6 +580,9 @@ and `--paro-mtp` for the packed W4 trunk with the BF16 sidecar. Keep outputs
 outside the checkout. Use a fresh directory for a new run. `--resume` reuses
 completed rows after checking the source revision, device, compiler, request
 arguments and rates. Do not replace weights in place during a run.
+
+The `loom` extra supplies `loom-compile`; without it Qwen4 runs slower kernels,
+so the runner refuses to start.
 
 The runner starts a fresh process per configuration with an isolated search
 path, a run-specific compiler record and a separate build cache. It checks

@@ -101,6 +101,9 @@ def environment(output, device):
     compiler = subprocess.check_output([root / 'bin/hipcc', '--version'], env=env, text=True)
     if str(site) not in compiler or '/opt/rocm' in compiler:
         raise RuntimeError(f'unexpected HIP compiler: {compiler}')
+    # Without it, Qwen4 falls back to slower kernels and still finishes.
+    if not (Path(sys.executable).parent / 'loom-compile').is_file():
+        raise RuntimeError("requires loom-compile: install pyproject.toml's loom extra")
     version = output / 'hipcc.txt'
     version.write_text(compiler)
     env['HIPENGINE_COMPILER_VERSION_FILE'] = str(version)
@@ -121,6 +124,9 @@ def worker(key, job, dest):
     if ctypes.CDLL('libamdhip64.so').hipDeviceGetName(name, len(name), 0):
         raise RuntimeError('cannot identify HIP device 0')
     data['gpu'] = name.value.decode()
+    # A sleeping card hides its clock policy, so read it after the run.
+    from scripts.qwen4exp_canonical_ar_bench import _host_metadata
+    data['host']['gpu_clock_policies'] = _host_metadata()['gpu_clock_policies']
     data['device'] = os.environ['HIP_VISIBLE_DEVICES']
     data['summary'] = summarize(data['rows'])
     data['summary']['peak_allocator_gib'] = data['peak_allocated_bytes'] / 2**30
