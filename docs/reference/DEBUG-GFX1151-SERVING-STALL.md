@@ -199,7 +199,7 @@ wait for only some of them. Each call was timed behind a 0.5 s kernel (HIP
 | `hipMemcpy` | yes, for work on the default stream |
 | `hipMemcpyAsync` | yes, for pageable host memory: any read back from the GPU, and uploads of 32 MiB but not 4 KiB |
 | `hipMemset` | yes, for host memory and unaligned device ranges |
-| Kernel and graph launches, `hipMemsetAsync` | only when the queue is full |
+| Kernel and graph launches, `hipMemsetAsync` | returned behind the test kernel, but can block on submission |
 
 With the guard's limit set to 0.1 s, every call marked yes triggered remaps, and the
 interrupted kernel's output was correct after 5 remaps each. The guard costs
@@ -213,12 +213,19 @@ stack in both cores: the handler waited for a signal that never came. A stalled 
 explains that, but nobody inspected the queues. `get_hip_runtime` now waits for the
 GPU just before Python stops, under the guard, so that handler finds no work left.
 
-Two waits are not guarded:
+**Blocked launches (27 December, zbook).** The guard now covers Python calls into
+`build_hip` libraries on gfx1151 hosts, Loom module launches, graph launches and
+`hipMemsetAsync`. It watches the host call, not the time the kernel spends on the GPU.
+A native caller using a raw function address bypasses the Python hook.
 
-- A launch into a full queue. The queue holds 16,384 packets. The captures of
-  stalled queues had 32, 528 and 1,063 pending.
-- `hipFree` inside `gemma4_attention_tiled.hip` and `eagle4.hip`, which release
-  scratch buffers.
+After a clean reboot the standalone reproducer stalled 5 times in 433 bursts.
+In a separate probe we submitted one counter increment behind a stalled burst,
+then another 20,000 in one call. The first submission returned immediately. The
+batch blocked in `hipLaunchKernel` (`sched_yield`), consistent with filling the
+16,384-packet queue. Before the fix it needed a separate remap. With the guard it
+returned 11 ms after the first remap, and the counter read 20,001. This does not
+explain why two earlier tests blocked at startup: six paired reruns before the
+fix did not repeat that hang.
 
 **Settings tried as prevention.** Two interleaved 20 s runs each, counting
 stalls freed by the rescue:

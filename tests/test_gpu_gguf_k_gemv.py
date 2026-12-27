@@ -340,7 +340,7 @@ def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-@pytest.mark.parametrize('rows', [2, 3, 4])
+@pytest.mark.parametrize('rows', range(2, 9))
 def test_q8_shared_down_combine_matches_chain(rows):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import (
@@ -511,7 +511,7 @@ def test_q8_gdn_verify_inputs_conv_matches_chain(rows):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+@pytest.mark.parametrize('rows', range(1, 9))
 @pytest.mark.parametrize('with_scalar', [False, True])
 def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):
     from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
@@ -579,7 +579,7 @@ def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+@pytest.mark.parametrize('rows', range(1, 9))
 def test_q6_k_fixed_vocab_matches_pack8_and_cpu(rows):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc

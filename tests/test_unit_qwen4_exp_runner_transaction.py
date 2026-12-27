@@ -132,6 +132,7 @@ def uploads(monkeypatch):
         calls.append((int(buffer.ptr), array.nbytes if nbytes is None else int(nbytes)))
 
     monkeypatch.setattr(runner_module, "copy_host_array_to_device", record)
+    monkeypatch.setattr(runner_module, "enqueue_host_array_to_device", record)
     return calls
 
 
@@ -422,7 +423,7 @@ def test_verify_rows_workspace_replay_omits_matrix_snapshot(monkeypatch):
     runner._verify_replay = None
     runner.config = SimpleNamespace(
         gdn_time_step_rank=48, gdn_state_size=128, gdn_group_count=16,
-        gdn_inner_size=48 * 128, gdn_conv_kernel=4, residual_width=512,
+        gdn_inner_size=48 * 128, gdn_conv_kernel=4, residual_width=512, vocab_size=1024,
     )
     allocations = []
     next_ptr = 0x10000
@@ -440,12 +441,15 @@ def test_verify_rows_workspace_replay_omits_matrix_snapshot(monkeypatch):
     buffers = runner._verify_rows_workspace(4, replay=True)
     assert set(buffers) == {
         'replay_records', 'gdn_conv_rows', 'ple_conv', 'ple_out', 'argmax_ids',
+        'argmax_values', 'argmax_blocks',
     }
     matrix_bytes = 48 * 128 * 128 * 4
     conv_bytes = (2 * 16 * 128 + 48 * 128) * 4 * 4
     record_bytes = (64 * 128 + 3 * 48) * 4
-    assert buffers['replay_records'].nbytes == 4 * record_bytes
-    assert buffers['gdn_conv_rows'].nbytes == 4 * conv_bytes
+    # Sized for the widest block at once: growing would drop the recorded replays.
+    assert buffers['replay_records'].nbytes == 8 * record_bytes
+    assert buffers['gdn_conv_rows'].nbytes == 8 * conv_bytes
+    assert runner._verify_rows_workspace(8, replay=True) is buffers
     assert 'gdn_matrix_rows' not in buffers
     assert runner._verify_rows_replay is True
 

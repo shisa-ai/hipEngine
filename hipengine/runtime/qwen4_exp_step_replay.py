@@ -19,6 +19,26 @@ AR_CAPTURE = ContextVar('qwen4_ar_capture', default=False)
 VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=0)
 # Recording a check costs as much as 10 to 15 replays save. The rare widths, at the end of an answer, seldom get there.
 VERIFY_CAPTURE_CHECKS = 8
+_OVERLAPS = ContextVar('qwen4_replay_overlaps', default=None)
+
+
+def overlap_next(runtime, stream) -> bool:
+    """Let the replay run the next launch beside its predecessors.
+
+    Only for a launch that touches nothing the launches since the last barrier
+    write, and writes nothing they read. A barrier precedes every other launch,
+    so the rest of the step still waits for all of them. Outside a capture this
+    does nothing and returns False.
+    """
+    overlaps = _OVERLAPS.get()
+    if overlaps is None:
+        return False
+    overlaps.add(runtime.stream_captured_nodes(stream))
+    return True
+
+
+def recording_overlaps() -> bool:
+    return _OVERLAPS.get() is not None
 
 
 def verify_replay_plan(runner, start, rows):
@@ -125,17 +145,21 @@ class StepReplay:
             try:
                 self.runtime.stream_begin_capture(self.stream, 2)
                 token = AR_CAPTURE.set(bool(indices))
+                overlaps = set() if self.options['transport'] == 'pm4' else None
+                overlap_token = _OVERLAPS.set(overlaps)
                 try:
                     for ix in indices:
                         ix.capture_step = True
                     output = execute(self.stream)
                 finally:
+                    _OVERLAPS.reset(overlap_token)
                     AR_CAPTURE.reset(token)
                     for ix in indices:
                         ix.capture_step = False
                     graph = self.runtime.stream_end_capture(self.stream)
                 submission = create_graph_submission(
-                    **self.options, graph=graph, stream=self.stream, submission_context=self.context)
+                    **self.options, graph=graph, stream=self.stream, submission_context=self.context,
+                    overlaps=frozenset(overlaps or ()))
                 self.entries[key] = submission
                 self.outputs[key] = output
             finally:

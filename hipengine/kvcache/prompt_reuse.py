@@ -319,7 +319,9 @@ class PromptReuse:
     """
 
     def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES, lock: Any = None,
-                 available: Callable[[], int] | None = None, host_limit: int = 0):
+                 available: Callable[[], int] | None = None, host_limit: int = 0, save_to_host: bool = False):
+        # Whether a state that the device has no room for is saved to the host at once. All its parts have to be copies.
+        self._save_to_host = save_to_host
         self._available = available
         self.context, self.mode = context, resolve_prefix_cache_mode(None)
         self._limit, self._lock = limit, RLock() if lock is None else lock
@@ -723,9 +725,21 @@ class PromptReuse:
 
     def _add(self, state: SessionState, names: dict[int, bytes], start: int, end: int, cursor: int,
              parent: StoredPrefix | None, *, window: bool = False) -> StoredPrefix | None:
-        return self._store.add(names[end], end, state.size(start, end, cursor) + (state.window.nbytes if window else 0),
-                               lambda: state.save(start, end, cursor, self._store.discard, window=window),
-                               parent=parent, names=names)
+        def add(nbytes: int, arena: HostParkingArena | None = None) -> StoredPrefix | None:
+            return self._store.add(names[end], end, nbytes,
+                                   lambda: state.save(start, end, cursor, self._store.discard, window=window, arena=arena),
+                                   parent=parent, names=names)
+
+        nbytes = state.size(start, end, cursor) + (state.window.nbytes if window else 0)
+        entry = add(nbytes)
+        if entry is not None or not self._save_to_host or self._host is None or nbytes > self._host_limit:
+            return entry
+        with self._store.borrow(parent):
+            while entry is None:
+                entry = add(0, self._host)
+                if entry is None and not self._store.drop_hosted():
+                    return None
+        return entry
 
     def _save_stop(self, run: PromptRun, end: int, parent: StoredPrefix | None) -> StoredPrefix | None:
         """Store the state at ``end``, where the session stands, with the rows that ``parent`` lacks."""

@@ -156,7 +156,7 @@ def test_auto_chunk_fallback_sizes_the_plan_for_the_admitted_rung(monkeypatch):
     monkeypatch.setattr(
         "hipengine.loading.qwen4_exp_context.resolve_qwen4_exp_context", admit_only_2048)
     generator = _construct(prefill_chunk_size=None)
-    assert generation._AUTO_PREFILL_CHUNK_LADDER == (4096, 2048, 1024)
+    assert generation._AUTO_PREFILL_CHUNK_LADDER == (4096, 2048, 1024, 512)
     assert seen["plan"] == [4096, 2048]
     assert seen["runner"] == [{"chunk": 2048, "context": 262144}]
     assert generator.admitted_prefill_chunk_size == 2048

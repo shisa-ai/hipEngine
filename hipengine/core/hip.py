@@ -9,6 +9,8 @@ from __future__ import annotations
 import atexit
 import ctypes
 import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -94,12 +96,23 @@ class HipMemcpy3DParms(ctypes.Structure):
     ]
 
 
+HIP_ERROR_OUT_OF_MEMORY = 2
+
+
 class HipError(RuntimeError):
     """Raised when a HIP runtime call returns a non-success code."""
 
     def __init__(self, code: int, message: str):
         self.code = int(code)
         super().__init__(f"HIP error {self.code}: {message}")
+
+
+# ``hipMemcpy`` pins ordinary host pages for each 32 MiB of a large copy. With another GPU busy in
+# a second process, the device has read such pages after they were unmapped: the copy reported
+# success and left up to 32 MiB of a weight wrong. Copies of 64 KiB or more go through a buffer
+# that stays page-locked instead; smaller ones were never seen to fail and keep the direct call.
+_PAGEABLE_COPY_DIRECT_BYTES = 64 * 1024
+_COPY_STAGING_BYTES = 32 * 1024 * 1024
 
 
 @dataclass
@@ -112,6 +125,14 @@ class HipRuntime:
     # tests/test_unit_gpu_stall.py fails when a new HIP call is neither guarded nor listed there.
     stall_guard: StallGuard = field(default_factory=StallGuard, repr=False, compare=False)
     _zero_free_devices: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
+    # Host ranges the caller page-locked, by start address; copies from them need no staging.
+    _pinned_ranges: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # Owners of memory that they can do without, such as stored prompts. When an allocation fails,
+    # each is asked to free some, and returns whether it did.
+    reclaimers: list[Callable[[], bool]] = field(default_factory=list, init=False, repr=False, compare=False)
+    _copy_staging_ptr: int = field(default=0, init=False, repr=False, compare=False)
+    _copy_staging_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     @classmethod
     def load(cls, path: str = DEFAULT_HIP_LIBRARY) -> "HipRuntime":
@@ -123,7 +144,12 @@ class HipRuntime:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
         ptr = ctypes.c_void_p()
-        self.check(self.library.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes)))
+        while True:
+            result = self.library.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes))
+            if int(result) != HIP_ERROR_OUT_OF_MEMORY or not any(
+                    reclaim() for reclaim in tuple(self.reclaimers)):
+                break
+        self.check(result)
         return 0 if ptr.value is None else int(ptr.value)
 
     def free(self, ptr: int) -> None:
@@ -137,12 +163,14 @@ class HipRuntime:
             raise ValueError("nbytes must be positive")
         ptr = ctypes.c_void_p()
         self.check(self.library.hipHostMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)))
+        self._pinned_ranges[int(ptr.value)] = nbytes
         return int(ptr.value)
 
     def host_free(self, ptr: int) -> None:
         """Release storage allocated by host_malloc, after its last transfer."""
         with self.stall_guard:
             self.check(self.library.hipHostFree(ctypes.c_void_p(ptr)))
+        self._pinned_ranges.pop(ptr, None)
 
     def host_register(self, ptr: int, nbytes: int, *, flags: int = 0) -> None:
         """Page-lock a host range and optionally map it into the device address space."""
@@ -158,12 +186,14 @@ class HipRuntime:
                 ctypes.c_uint(flags),
             )
         )
+        self._pinned_ranges[ptr] = nbytes
 
     def host_unregister(self, ptr: int) -> None:
         if ptr <= 0:
             raise ValueError("ptr must be positive")
         with self.stall_guard:
             self.check(self.library.hipHostUnregister(ctypes.c_void_p(ptr)))
+        self._pinned_ranges.pop(ptr, None)
 
     def host_get_device_pointer(self, ptr: int, *, flags: int = 0) -> int:
         """Return the device-visible address for a registered mapped host range."""
@@ -183,12 +213,45 @@ class HipRuntime:
     def memcpy(self, dst: int, src: int, nbytes: int, kind: HipMemcpyKind | int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
+        direction = int(kind)
+        if nbytes >= _PAGEABLE_COPY_DIRECT_BYTES and direction in (
+            HipMemcpyKind.HOST_TO_DEVICE, HipMemcpyKind.DEVICE_TO_HOST
+        ):
+            upload = direction == HipMemcpyKind.HOST_TO_DEVICE
+            if not self._is_pinned(src if upload else dst, nbytes):
+                self._memcpy_staged(dst, src, nbytes, direction, upload=upload)
+                return
+        self._memcpy_direct(dst, src, nbytes, direction)
+
+    def _is_pinned(self, ptr: int, nbytes: int) -> bool:
+        return any(
+            start <= ptr and ptr + nbytes <= start + size
+            for start, size in tuple(self._pinned_ranges.items())
+        )
+
+    def _memcpy_staged(self, dst: int, src: int, nbytes: int, kind: int, *, upload: bool) -> None:
+        """Copy between device memory and ordinary host memory through page-locked storage."""
+
+        with self._copy_staging_lock:
+            if not self._copy_staging_ptr:
+                self._copy_staging_ptr = self.host_malloc(_COPY_STAGING_BYTES)
+            staging = self._copy_staging_ptr
+            for offset in range(0, nbytes, _COPY_STAGING_BYTES):
+                count = min(_COPY_STAGING_BYTES, nbytes - offset)
+                if upload:
+                    ctypes.memmove(staging, src + offset, count)
+                    self._memcpy_direct(dst + offset, staging, count, kind)
+                else:
+                    self._memcpy_direct(staging, src + offset, count, kind)
+                    ctypes.memmove(dst + offset, staging, count)
+
+    def _memcpy_direct(self, dst: int, src: int, nbytes: int, kind: int) -> None:
         with self.stall_guard:
             result = self.library.hipMemcpy(
                 ctypes.c_void_p(dst),
                 ctypes.c_void_p(src),
                 ctypes.c_size_t(nbytes),
-                int(kind),
+                kind,
             )
         self.check(result)
 
@@ -215,14 +278,15 @@ class HipRuntime:
     def memset_async(self, dst: int, value: int, nbytes: int, stream: int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
-        self.check(
-            self.library.hipMemsetAsync(
-                ctypes.c_void_p(dst),
-                ctypes.c_int(value),
-                ctypes.c_size_t(nbytes),
-                ctypes.c_void_p(stream),
+        with self.stall_guard:
+            self.check(
+                self.library.hipMemsetAsync(
+                    ctypes.c_void_p(dst),
+                    ctypes.c_int(value),
+                    ctypes.c_size_t(nbytes),
+                    ctypes.c_void_p(stream),
+                )
             )
-        )
 
     def mem_get_info(self) -> tuple[int, int]:
         """Return the HIP budget, checking local VRAM on a zero-free report."""
@@ -334,6 +398,17 @@ class HipRuntime:
         )
         return int(status.value) != 0
 
+    def stream_captured_nodes(self, stream: int) -> int:
+        """How many nodes the capture on ``stream`` has recorded so far."""
+
+        function = self._inspection_function("hipStreamGetCaptureInfo_v2")
+        status, graph = ctypes.c_int(), ctypes.c_void_p()
+        self.check(function(ctypes.c_void_p(stream), ctypes.byref(status), None,
+                            ctypes.byref(graph), None, None))
+        if status.value != 1 or not graph.value:
+            raise RuntimeError("the stream is not capturing")
+        return len(self.graph_nodes(int(graph.value)))
+
     def graph_instantiate(self, graph: int) -> int:
         graph_exec = ctypes.c_void_p()
         error_node = ctypes.c_void_p()
@@ -350,7 +425,8 @@ class HipRuntime:
         return 0 if graph_exec.value is None else int(graph_exec.value)
 
     def graph_launch(self, graph_exec: int, stream: int) -> None:
-        self.check(self.library.hipGraphLaunch(ctypes.c_void_p(graph_exec), ctypes.c_void_p(stream)))
+        with self.stall_guard:
+            self.check(self.library.hipGraphLaunch(ctypes.c_void_p(graph_exec), ctypes.c_void_p(stream)))
 
     def graph_exec_destroy(self, graph_exec: int) -> None:
         self.check(self.library.hipGraphExecDestroy(ctypes.c_void_p(graph_exec)))
@@ -624,6 +700,11 @@ class HipRuntime:
         self.library.hipGraphDestroy.argtypes = [ctypes.c_void_p]
         self.library.hipGraphDestroy.restype = ctypes.c_int
         inspection_signatures = {
+            "hipStreamGetCaptureInfo_v2": (
+                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+                 ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p],
+                ctypes.c_int,
+            ),
             "hipGraphGetNodes": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int),
             "hipGraphGetEdges": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int),
             "hipGraphNodeGetType": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int),

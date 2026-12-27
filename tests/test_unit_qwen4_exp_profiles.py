@@ -1045,9 +1045,9 @@ def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant(monkeypatch
             key.variant != row["selected_variant"] and registered(key)
         ))
         assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
-    for count in (2, 3, 4):
+    for count in range(2, 9):
         assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) == 'vocab_verify_pair_dpp_f32_f32_out'
-    for count in (0, 5, 8):
+    for count in (0, 9):
         assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) is None
     assert qwen4_exp_lm_head_variant(weight, 3, 2048, 248319) is None
     # Refresh aliases after the discrete keys exist, not only before them.
@@ -1724,6 +1724,21 @@ def test_qwen4_35b_default_inherits_fast_routes(backend):
         production.pop(key)
         fast.pop(key)
     assert production == fast
+
+
+@pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
+def test_gfx1100_replays_single_slot_decode_from_the_first_step(profile):
+    from hipengine.generation.qwen4_exp_profiles import register_qwen4_exp_gfx1100_profiles
+
+    register_qwen4_exp_gfx1100_profiles()
+    plan = resolve_runtime_profile(
+        model=QWEN4_EXP_MODEL, backend='hip_gfx1100', quant=QWEN4_35B_A3B_QUANT,
+        profile=ExecutionProfile(profile))
+    owner = SimpleNamespace(_resident=object(), backend='hip_gfx1100',
+                            runner=SimpleNamespace(max_sequence_length=4096))
+    plan.binder(owner, plan)
+    # Zero, not None: None leaves every kernel an individual launch.
+    assert owner.ar_step_capture_steps == (None if profile == 'strict' else 0)
 
 
 @pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])

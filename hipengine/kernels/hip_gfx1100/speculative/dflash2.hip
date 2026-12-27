@@ -434,26 +434,32 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
     __syncthreads();
   }
 
+  // Every lane reduces its own keys; lane 0 then joins the lanes' results.
+  float best = -3.4028234663852886e+38F;
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x) best = fmaxf(best, scores[i]);
+  partial[threadIdx.x] = best;
+  __syncthreads();
   if (threadIdx.x == 0) {
-    float max_score = -3.4028234663852886e+38F;
-    for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
-      max_score = fmaxf(max_score, scores[kv_row]);
-    }
-    partial[0] = max_score;
+    for (int i = 1; i < static_cast<int>(blockDim.x); ++i) best = fmaxf(best, partial[i]);
+    partial[0] = best;
   }
   __syncthreads();
-  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
-    scores[i] = expf(scores[i] - partial[0]);
+  best = partial[0];
+  __syncthreads();
+  float denom = 0.0f;
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x) {
+    const float weight = expf(scores[i] - best);
+    scores[i] = weight;
+    denom += weight;
+  }
+  partial[threadIdx.x] = denom;
   __syncthreads();
   if (threadIdx.x == 0) {
-    float denom = 0.0f;
-    for (int64_t i = 0; i < kv_len; ++i) denom += scores[i];
+    for (int i = 1; i < static_cast<int>(blockDim.x); ++i) denom += partial[i];
     partial[0] = denom > 0.0f ? 1.0f / denom : 0.0f;
   }
   __syncthreads();
-  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
-    scores[i] *= partial[0];
-  __syncthreads();
+  const float inverse = partial[0];
 
   const int64_t out_base = ((batch * query_len + q_row) * num_q_heads + q_head) * head_dim;
   for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
@@ -463,7 +469,7 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
       const int64_t v_base = ((batch * kv_len + kv_row) * num_kv_heads + kv_head) * head_dim;
       acc += scores[kv_row] * bf16_bits_to_float(value[v_base + dim]);
     }
-    out[out_base + dim] = float_to_bf16_bits(acc);
+    out[out_base + dim] = float_to_bf16_bits(acc * inverse);
   }
 }
 

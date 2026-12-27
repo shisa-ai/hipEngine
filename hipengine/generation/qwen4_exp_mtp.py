@@ -95,6 +95,7 @@ class Qwen4ExpMTPTextProvider:
     """
 
     provider_name = _PROVIDER
+    max_candidate_budget = 4
     controls = ControlSupport((*TARGET_DISTRIBUTION_CONTROLS, "grammar"), processed=True)
     supports_grammar = True
 
@@ -109,8 +110,9 @@ class Qwen4ExpMTPTextProvider:
         self.target_generator = target_generator
         self.config = config
         self.candidate_budget = int(config.candidate_budget)
-        if not 1 <= self.candidate_budget <= 4:
-            raise ValueError("Qwen4Exp MTP candidate budget must be in 1..4")
+        if not 1 <= self.candidate_budget <= self.max_candidate_budget:
+            raise ValueError(
+                f"{self.provider_name} candidate budget must be in 1..{self.max_candidate_budget}")
         self._resident = draft_resident
         self._owns_resident = draft_resident is None
         self._owns_runner = draft_runner is None

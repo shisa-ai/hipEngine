@@ -80,6 +80,19 @@ class Qwen4ExpGGUFConfigError(ValueError):
     """Raised when a qwen4exp artifact matches no declared geometry."""
 
 
+#: What a K/V cache can hold: BF16 values, or INT8 codes with one FP32 scale per
+#: token and head beside them.
+KV_STORAGES = ("bf16", "int8_per_token_head")
+
+
+def kv_token_bytes(storage: str, kv_heads: int, head_dim: int) -> int:
+    """Bytes of one position in a key cache or a value cache."""
+
+    if storage not in KV_STORAGES:
+        raise ValueError(f"Qwen4Exp K/V storage must be one of {KV_STORAGES}, got {storage!r}")
+    return kv_heads * (2 * head_dim if storage == "bf16" else head_dim + 4)
+
+
 @dataclass(frozen=True)
 class Qwen4ExpGeometry:
     """Every header value one declared qwen4exp geometry must carry."""
@@ -305,17 +318,15 @@ class Qwen4ExpGGUFConfig:
     def qsa_layer_count(self) -> int:
         return self.layer_types.count(QSA)
 
+    def kv_bytes_per_token(self, storage: str = "bf16") -> int:
+        """Key and value bytes of one position across every QSA layer."""
+
+        return 2 * self.qsa_layer_count * kv_token_bytes(
+            storage, self.attention_kv_head_count, self.attention_key_length)
+
     @property
     def bf16_kv_bytes_per_token(self) -> int:
-        dtype_bytes = 2
-        key_and_value = 2
-        return (
-            self.qsa_layer_count
-            * self.attention_kv_head_count
-            * self.attention_key_length
-            * key_and_value
-            * dtype_bytes
-        )
+        return self.kv_bytes_per_token()
 
     @property
     def fp32_raw_index_bytes_per_token(self) -> int:

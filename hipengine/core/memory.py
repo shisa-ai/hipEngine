@@ -193,6 +193,27 @@ def copy_host_array_to_device(
     helper adds no device-wide synchronization and is not an async upload API.
     The default size is the source size, not the possibly padded destination.
     """
+    count = _host_array_copy_size(buffer, array, nbytes)
+    copy_host_to_device(buffer, host_array_ptr(array), count, runtime=runtime)
+
+
+def enqueue_host_array_to_device(
+    buffer: DeviceBuffer,
+    array: object,
+    nbytes: int | None = None,
+    *,
+    stream: int = 0,
+    runtime: DeviceRuntime | None = None,
+) -> None:
+    """:func:`copy_host_array_to_device` for a reader that follows on ``stream``.
+
+    The array is consumed before the call returns (:func:`enqueue_host_to_device`).
+    """
+    count = _host_array_copy_size(buffer, array, nbytes)
+    enqueue_host_to_device(buffer, host_array_ptr(array), count, stream=stream, runtime=runtime)
+
+
+def _host_array_copy_size(buffer: DeviceBuffer, array: object, nbytes: int | None) -> int:
     flags = getattr(array, "flags", None)
     if not getattr(flags, "c_contiguous", False):
         raise ValueError("host upload requires a C-contiguous array")
@@ -200,7 +221,7 @@ def copy_host_array_to_device(
     count = source_size if nbytes is None else nbytes
     _check_copy_size(count, source_size)
     _check_copy_size(count, buffer.nbytes)
-    copy_host_to_device(buffer, host_array_ptr(array), count, runtime=runtime)
+    return count
 
 
 def copy_device_to_host(

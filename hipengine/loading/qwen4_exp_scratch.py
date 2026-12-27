@@ -17,6 +17,16 @@ def wide_q8_pack_nbytes(config, *, context_tokens: int, prefill_chunk_size: int)
     return 8192 * 2048 // 32 * 34
 
 
+def dense_unpack_nbytes(config):
+    """One transient FP16 copy of the largest attention or GDN projection."""
+
+    return 2 * config.hidden_size * max(
+        config.gdn_inner_size + 2 * config.gdn_group_count * config.gdn_state_size,
+        config.attention_head_count * config.attention_key_length,
+        config.residual_branch_count * config.hidden_size,
+    )
+
+
 def wide_q8_streamk_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
     """Caller-owned slot storage for the two-kernel 128x128 stream-K sibling.
 

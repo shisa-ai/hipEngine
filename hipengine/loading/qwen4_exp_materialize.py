@@ -229,7 +229,7 @@ def plan_qwen4_exp_memory_admission(
         raise ValueError("resident_capacity must be positive")
     kv_bytes = capacity * context * residency.config.bf16_kv_bytes_per_token
     index_bytes = capacity * _qsa_index_state_bytes(residency.config, context)
-    runtime_state = capacity * _runtime_state_bytes_per_request(residency.config)
+    runtime_state = capacity * qwen4_exp_runtime_state_bytes(residency.config)
     required = (
         residency.device_weight_bytes
         + residency.staging_bytes
@@ -261,7 +261,7 @@ def _qsa_index_state_bytes(config: Qwen4ExpGGUFConfig, context_tokens: int) -> i
     ratio = config.qsa_compression_ratio
     complete_blocks = context // ratio
     per_layer = (
-        context * config.indexer_key_length * 4
+        (context + 255) // 256 * 256 * config.indexer_key_length * 4  # whole pages
         + complete_blocks * ratio * 4  # physical member indices
         + complete_blocks * 8  # logical block starts
         + complete_blocks * config.indexer_key_length * 4  # pooled FP32 keys
@@ -274,7 +274,7 @@ def _qsa_index_state_bytes(config: Qwen4ExpGGUFConfig, context_tokens: int) -> i
     return config.qsa_layer_count * per_layer
 
 
-def _runtime_state_bytes_per_request(config: Qwen4ExpGGUFConfig) -> int:
+def qwen4_exp_runtime_state_bytes(config: Qwen4ExpGGUFConfig) -> int:
     gdn_layers = config.layer_types.count(GDN)
     fp32_bytes = 4
     matrix_state = (

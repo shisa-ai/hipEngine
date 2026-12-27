@@ -286,10 +286,17 @@ class PrefixStore:
                     self._count(entry)
                 if moved:
                     return not entry.nbytes  # After a fault, some memory may never be free again.
-                least = self._least(None, lambda e: e.hosted)
-                if least is None:
+                if not self.drop_hosted():
                     return False
-                self._drop(least)
+
+    def drop_hosted(self) -> bool:
+        """Drop what is worth least on the host. False if there is nothing that may go."""
+
+        least = self._least(None, lambda e: e.hosted)
+        if least is None:
+            return False
+        self._drop(least)
+        return True
 
     def _least(self, helps: Callable[[Any], int] | None, among: Callable[[StoredPrefix], Any]) -> StoredPrefix | None:
         whole = [e for e in self if not e.children or e.state.private()]

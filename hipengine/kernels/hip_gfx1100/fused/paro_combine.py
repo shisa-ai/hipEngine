@@ -1479,8 +1479,8 @@ def weighted_lanes_gated_bf16(
     sorted_lanes must be a permutation of the original token-major lane indices.
     """
     _check_matrix_shape(tokens, features, 128)
-    if tokens > 4 or features > (2**31 - 1) // (tokens * 8):
-        raise ValueError('gated lane sum needs at most four tokens and int32 offsets')
+    if tokens > 8 or features > (2**31 - 1) // (tokens * 8):
+        raise ValueError('gated lane sum needs at most eight tokens and int32 offsets')
     library = library or build_paro_combine(load=True)
     fn = library.hipengine_weighted_lanes_gated_bf16
     fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int64] * 2 + [ctypes.c_void_p]

@@ -62,6 +62,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
     iq_dense_mmq_workspace,
     register_gguf_iq_source_mmq_prefill_kernels,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
+    IQ_EXPERT_GATE_UP_VARIANT,
+    IQ_EXPERT_GEMV_VARIANT,
+    register_gguf_iq_expert_decode_kernels,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_gemv import (
     build_gguf_iq_gemv,
     gguf_iq2_xs_selected_dual_silu_gemv_tile2_grid64_local64_reduce_bf16_bf16_out,
@@ -333,7 +338,10 @@ __all__ = [
     "iq_dense_mmq_nbytes",
     "iq_dense_mmq_session",
     "iq_dense_mmq_workspace",
+    "register_gguf_iq_expert_decode_kernels",
     "register_gguf_iq_gemv_kernels",
+    "IQ_EXPERT_GATE_UP_VARIANT",
+    "IQ_EXPERT_GEMV_VARIANT",
     "build_gguf_iq_wmma_prefill",
     "register_gguf_iq_source_mmq_prefill_kernels",
     "register_gguf_iq_wmma_prefill_kernels",

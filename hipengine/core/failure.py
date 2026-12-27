@@ -14,11 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 
-from hipengine.core.hip import HipError
+from hipengine.core.hip import HIP_ERROR_OUT_OF_MEMORY, HipError
 from hipengine.core.hipblaslt import HipblasLtError
 from hipengine.core.virtual_memory import HIP_ERROR_NOT_SUPPORTED
 
-HIP_ERROR_OUT_OF_MEMORY = 2
 
 
 def error_chain(error: BaseException | None) -> Iterator[BaseException]:

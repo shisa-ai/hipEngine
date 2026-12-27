@@ -123,6 +123,7 @@ from hipengine.runtime.qwen4_exp_batch_state import (
     Qwen4ExpBatchAttentionState,
     Qwen4ExpBatchStepMetadata,
 )
+from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
     ExpertGridPolicy, resolve_expert_grid_policy,
     _qwen4_exp_q8_tile_scope,
@@ -1137,6 +1138,7 @@ class Qwen4ExpGGUFBatchRunner:
     routed_f16_enabled: bool = False
     moe_decode_warp: frozenset[str] = frozenset()
     selected_down_decode_pack8: frozenset[str] = frozenset()
+    dense_unpack_enabled: bool = False
     # The chain's non-expertgrid fallback rung: every plan publishes the out8
     # owner, and the output1 base is a diagnostic binding on one runner.
     q51_out8: bool = True
@@ -1201,6 +1203,7 @@ class Qwen4ExpGGUFBatchRunner:
     # on every plan that keeps it. ``None`` is the unbound parent. The MoE runs
     # eager inside the captured layer segment, so the name is part of the key.
     q8_down_variant: str | None = None
+    storage: object | None = None
     q8_selected_down_enabled: bool | None = None
     q4_iu8_prefill_enabled: bool | None = None
     q4_iu8_layers: str | None = None
@@ -1224,6 +1227,8 @@ class Qwen4ExpGGUFBatchRunner:
         graph_segments: bool = True,
         pool_blocks: int | str | None = None,
         pool_reserve_bytes: int = 3 * 1024**3,
+        storage: object | None = None,
+        kv_storage: str = "bf16",
     ) -> None:
         plan = getattr(resident, "plan")
         config = plan.config
@@ -1259,6 +1264,15 @@ class Qwen4ExpGGUFBatchRunner:
                 raise ValueError("pool_blocks must be positive")
         self._pool_request = pool_blocks
         self._pool_reserve_bytes = int(pool_reserve_bytes)
+        # One slot can use the cache and index buffers of the c1 runner that
+        # prefills for it. The caller then keeps that runner idle until the
+        # slot is released.
+        self.storage = storage
+        self.kv_storage = str(kv_storage)
+        if storage is not None:
+            if slots != 1 or int(storage.max_sequence_length) != positions:
+                raise ValueError("shared cache storage requires one slot of the source's extent")
+            self._pool_request = pool_blocks = (positions + int(block_size) - 1) // int(block_size)
         self.pooled = pool_blocks is not None
         blocks_per_request = (positions + int(block_size) - 1) // int(block_size)
         self._block_host = np.zeros((slots, blocks_per_request), dtype=np.int32)
@@ -1306,6 +1320,7 @@ class Qwen4ExpGGUFBatchRunner:
         self._graphs: MoeGraphCache | None = None
         try:
             load_backend_kernel_package(self.backend)
+            require_kv_storage(self.backend, self.kv_storage)
             self.gdn_bindings = MappingProxyType(
                 {
                     layer: bind_qwen4_exp_gdn_layer(resident, layer)
@@ -1500,6 +1515,8 @@ class Qwen4ExpGGUFBatchRunner:
                 block_host=self._block_host if pool_blocks is not None else None,
                 position_view=step_metadata.views(layer).position,
                 context_view=step_metadata.views(layer).context,
+                storage=None if self.storage is None else self.storage.attention_states[layer],
+                kv_storage=self.kv_storage,
             )
             for layer in range(cfg.qsa_layer_count)
         )
@@ -1514,6 +1531,7 @@ class Qwen4ExpGGUFBatchRunner:
                 block_budget=cfg.qsa_block_budget,
                 runtime=self.runtime,
                 position_view=step_metadata.views(layer).index_position,
+                storage=None if self.storage is None else self.storage.index_states[layer],
             )
             for layer, attention in enumerate(attention_states)
         )
@@ -1530,34 +1548,41 @@ class Qwen4ExpGGUFBatchRunner:
         return int(self._block_host.shape[1])
 
     @staticmethod
-    def pool_block_bytes(config: object, block_size: int = QWEN4_EXP_BATCH_BLOCK_SIZE) -> int:
+    def pool_block_bytes(
+        config: object, block_size: int = QWEN4_EXP_BATCH_BLOCK_SIZE, kv_storage: str = "bf16",
+    ) -> int:
         """Device bytes one pooled block costs across every QSA layer.
 
-        One block holds ``block_size`` positions of BF16 K and V per QSA layer
+        One block holds ``block_size`` positions of K and V per QSA layer
         plus the matching FP32 raw index keys.
         """
 
-        kv = 2 * int(config.attention_kv_head_count) * int(config.attention_key_length) * 2
+        kv = 2 * kv_token_bytes(
+            kv_storage, int(config.attention_kv_head_count), int(config.attention_key_length))
         index = int(config.indexer_key_length) * DType.FP32.itemsize
         return int(block_size) * (kv + index) * int(config.qsa_layer_count)
 
-    def _index_fixed_bytes(self) -> int:
-        """Per-slot index slabs that do not live in the block pool."""
+    @staticmethod
+    def index_fixed_bytes(config: object, *, slots: int, positions: int) -> int:
+        """Index slabs of ``slots`` slots that do not live in the block pool."""
 
-        cfg = self.config
-        ratio = int(cfg.qsa_compression_ratio)
-        complete = self.max_positions // ratio
-        stride = int(cfg.qsa_block_budget) * ratio + ratio - 1
-        per_layer = self.state_slots * (
+        ratio = int(config.qsa_compression_ratio)
+        complete = int(positions) // ratio
+        stride = int(config.qsa_block_budget) * ratio + ratio - 1
+        per_layer = int(slots) * (
             complete * ratio * 4
             + complete * 8
-            + complete * int(cfg.indexer_key_length) * 4
+            + complete * int(config.indexer_key_length) * 4
             + complete * 4
             + 8
             + stride * 8
             + 4
         )
-        return per_layer * int(cfg.qsa_layer_count)
+        return per_layer * int(config.qsa_layer_count)
+
+    def _index_fixed_bytes(self) -> int:
+        return self.index_fixed_bytes(
+            self.config, slots=self.state_slots, positions=self.max_positions)
 
     def _resolve_pool_blocks(self) -> int | None:
         request = self._pool_request
@@ -1568,7 +1593,7 @@ class Qwen4ExpGGUFBatchRunner:
             return min(int(request), maximum)
         free_bytes, _total = self.runtime.mem_get_info()
         budget = int(free_bytes) - self._index_fixed_bytes() - self._pool_reserve_bytes
-        blocks = budget // self.pool_block_bytes(self.config, self.block_size)
+        blocks = budget // self.pool_block_bytes(self.config, self.block_size, self.kv_storage)
         if blocks < 1:
             raise MemoryError(
                 "Qwen4Exp batch KV pool does not fit: "
@@ -1957,7 +1982,13 @@ class Qwen4ExpGGUFBatchRunner:
                     "import source has no PLE n-gram history for its request; "
                     "prefill it with the c1 runner before importing"
                 )
-        for layer, state in enumerate(source_attention):
+        shares_storage = self.storage is not None
+        if shares_storage and (source is not self.storage or any(
+            not np.array_equal(blocks[:needed_blocks], self._block_host[parsed, :needed_blocks])
+            for blocks in source_blocks
+        )):
+            raise ValueError("a slot that shares its cache imports only from the runner that owns it")
+        for layer, state in enumerate(() if shares_storage else source_attention):
             _require_disjoint(
                 state.key_cache,
                 attention_states[layer].key_cache,
@@ -1991,7 +2022,8 @@ class Qwen4ExpGGUFBatchRunner:
                 name="PLE conv history",
             )
 
-        copy_plans = self._prefilled_copy_plans(
+        # The K/V and raw index keys are already in place when storage is shared.
+        copy_plans = ((),) * len(self.index_states) if shares_storage else self._prefilled_copy_plans(
             parsed, position=position, needed_blocks=needed_blocks,
             source_attention=source_attention, source_blocks=source_blocks,
             source_index=source_index,
@@ -2025,7 +2057,7 @@ class Qwen4ExpGGUFBatchRunner:
 
         attention_states = self._require_attention_states()
         attention = attention_states[0]
-        row_bytes = attention.kv_heads * attention.head_dim * DType.BF16.itemsize
+        row_bytes = attention.token_bytes
         slot_blocks = self._block_host[slot]
         copy_plans = []
         for layer, state in enumerate(source_attention):

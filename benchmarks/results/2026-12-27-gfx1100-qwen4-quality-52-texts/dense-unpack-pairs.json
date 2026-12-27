@@ -1,0 +1,157 @@
+{
+ "what": "Gold-text NLL of Qwen4-35B-A3B on 48 gate texts with dense prefill projections off (per-row kernels), through FP16, and through split BF16 (precise), in three production plans.",
+ "hosts": {
+  "UD-Q4_K_XL": "epyc Radeon Pro W7900",
+  "UD-IQ3_XXS": "epyc RX 7900 XTX"
+ },
+ "commit": "3d743f17f2",
+ "margin": "95%, clustered by text and token-weighted; each text is first averaged over its pairs",
+ "rows": [
+  {
+   "model": "UD-Q4_K_XL",
+   "plan": "production",
+   "delta_to_strict": {
+    "off": 0.001319,
+    "fp16": 0.004986,
+    "precise": 0.005169
+   },
+   "kl_to_strict": {
+    "off": 0.01409,
+    "fp16": 0.014199,
+    "precise": 0.014218
+   },
+   "fp16-off": {
+    "mean": 0.003667,
+    "margin": 0.00447
+   },
+   "precise-off": {
+    "mean": 0.003849,
+    "margin": 0.005349
+   }
+  },
+  {
+   "model": "UD-Q4_K_XL",
+   "plan": "production, strict GDN decode",
+   "delta_to_strict": {
+    "off": 0.003277,
+    "fp16": 0.004643,
+    "precise": 0.005277
+   },
+   "kl_to_strict": {
+    "off": 0.014081,
+    "fp16": 0.014013,
+    "precise": 0.014115
+   },
+   "fp16-off": {
+    "mean": 0.001366,
+    "margin": 0.005014
+   },
+   "precise-off": {
+    "mean": 0.001999,
+    "margin": 0.004969
+   }
+  },
+  {
+   "model": "UD-Q4_K_XL",
+   "plan": "production, strict prefill rows except GDN",
+   "delta_to_strict": {
+    "off": 0.001593,
+    "fp16": 0.004053,
+    "precise": 0.003861
+   },
+   "kl_to_strict": {
+    "off": 0.013588,
+    "fp16": 0.013722,
+    "precise": 0.014607
+   },
+   "fp16-off": {
+    "mean": 0.00246,
+    "margin": 0.004734
+   },
+   "precise-off": {
+    "mean": 0.002268,
+    "margin": 0.005081
+   }
+  },
+  {
+   "model": "UD-IQ3_XXS",
+   "plan": "production",
+   "delta_to_strict": {
+    "off": 0.003276,
+    "fp16": 0.005067,
+    "precise": 0.004046
+   },
+   "kl_to_strict": {
+    "off": 0.009179,
+    "fp16": 0.009171,
+    "precise": 0.008826
+   },
+   "fp16-off": {
+    "mean": 0.00179,
+    "margin": 0.003498
+   },
+   "precise-off": {
+    "mean": 0.00077,
+    "margin": 0.004378
+   }
+  },
+  {
+   "model": "UD-IQ3_XXS",
+   "plan": "production, strict GDN decode",
+   "delta_to_strict": {
+    "off": 0.00309,
+    "fp16": 0.002093,
+    "precise": 0.005088
+   },
+   "kl_to_strict": {
+    "off": 0.008565,
+    "fp16": 0.009178,
+    "precise": 0.00876
+   },
+   "fp16-off": {
+    "mean": -0.000997,
+    "margin": 0.004029
+   },
+   "precise-off": {
+    "mean": 0.001998,
+    "margin": 0.003479
+   }
+  },
+  {
+   "model": "UD-IQ3_XXS",
+   "plan": "production, strict prefill rows except GDN",
+   "delta_to_strict": {
+    "off": 0.002427,
+    "fp16": 0.004943,
+    "precise": 0.004769
+   },
+   "kl_to_strict": {
+    "off": 0.008035,
+    "fp16": 0.00921,
+    "precise": 0.008477
+   },
+   "fp16-off": {
+    "mean": 0.002516,
+    "margin": 0.004099
+   },
+   "precise-off": {
+    "mean": 0.002341,
+    "margin": 0.003628
+   }
+  }
+ ],
+ "pooled_six_pairs": {
+  "fp16-off": {
+   "mean": 0.0018,
+   "margin": 0.001686
+  },
+  "precise-off": {
+   "mean": 0.002204,
+   "margin": 0.002096
+  },
+  "fp16-precise": {
+   "mean": -0.000404,
+   "margin": 0.002056
+  }
+ }
+}

@@ -69,6 +69,11 @@ class Qwen4ExpServingMTP:
                 checkpoint = target.begin_device_transaction(reuse_snapshot=True)
                 target.commit_device_transaction(checkpoint)
                 self._mtp_snapshot_ready.add(id(target))
+                # A recording belongs to one runner and one draft. Only a lone slot
+                # always pairs the same two.
+                record = getattr(provider, "record_widths", None)
+                if callable(record) and len(self._all_runners) == len(self._all_drafts) == 1:
+                    record(target, self._all_drafts[0])
 
     def bind_request_lifetime(self, request_ids, original_request):
         for request_id in request_ids:
@@ -102,8 +107,10 @@ class Qwen4ExpServingMTP:
             if provider is None:
                 raise NotImplementedError("Flash-Next MTP provider is not attached")
             provider._validate_sampling(request)
-            if request.kv_storage not in ("auto", "bf16"):
-                raise NotImplementedError("Flash-Next MTP requires BF16 KV")
+            loaded = getattr(self.generator, "kv_storage", "bf16")
+            if request.kv_storage not in ("auto", loaded):
+                raise NotImplementedError(
+                    f"this model was loaded with {loaded} K/V storage, not {request.kv_storage}")
             if len(row.prompt_ids) + request.max_tokens > min(
                 self.generator.runner.max_sequence_length, provider.draft.max_sequence_length
             ):
@@ -125,7 +132,8 @@ class Qwen4ExpServingMTP:
         row.requires_mixed_taps = getattr(provider, 'uses_mixed_taps', False)
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)
         # Keep the registered ceiling intact for mixed batching and accounting.
-        if (row.mtp_budget == 3 and getattr(self.generator, 'mtp_adaptive_depth', False)
+        if (row.mtp_budget == 3 and not getattr(provider.draft, 'adaptive', False)
+                and getattr(self.generator, 'mtp_adaptive_depth', False)
                 and provider.config.adaptive_depth):
             row.mtp_next_depth = 2
 
@@ -319,7 +327,9 @@ class Qwen4ExpServingMTP:
                 raise RuntimeError("Flash-Next MTP step violated output/cursor bounds")
             if plan is not None:
                 cycle = progress.cycle
-                if (cycle is None or len(cycle.candidates) != budget
+                proposed = 0 if cycle is None else len(cycle.candidates)
+                shorter = getattr(draft, 'adaptive', False)
+                if (cycle is None or not (proposed == budget or (shorter and 0 < proposed < budget))
                         or not 0 <= cycle.accepted <= len(progress.token_ids)
                         or len(progress.token_ids) - cycle.accepted > 1):
                     raise RuntimeError("Flash-Next MTP step differs from the planned cycle")

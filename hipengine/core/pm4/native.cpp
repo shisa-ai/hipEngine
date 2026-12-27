@@ -34,7 +34,7 @@
 
 namespace {
 
-constexpr uint32_t kAbiVersion = 2;
+constexpr uint32_t kAbiVersion = 3;
 constexpr uint32_t kExecutableFlagTimestamps = 1u << 0;
 constexpr uint32_t kExecutableFlagStatefulRegisters = 1u << 1;
 constexpr uint32_t kExecutableFlagLocalCacheDependencies = 1u << 2;
@@ -748,13 +748,15 @@ struct Dispatch {
   std::array<uint32_t, 3> grid{};
   std::array<uint32_t, 3> block{};
   uint32_t dynamic_lds = 0;
+  bool overlaps = false;
 };
 
 void append_dispatch(std::vector<uint32_t>* words, const Dispatch& dispatch,
                      RegisterState* state) {
   const KernelInfo& image = dispatch.kernel;
   if (image.private_size != 0 || image.dynamic_stack)
-    throw Error("gfx1100 retained PM4 does not support scratch or dynamic call stacks");
+    throw Error("gfx1100 retained PM4 does not support scratch or dynamic call stacks: " +
+                dispatch.symbol);
   const uint16_t unsupported = image.properties & ~kSupportedProperties;
   if (unsupported != 0) throw Error("gfx1100 kernel uses unsupported implicit SGPR properties");
   if ((image.properties & kEnableWave32) == 0)
@@ -1117,7 +1119,9 @@ std::string executable_json(Executable* executable) {
           ? std::numeric_limits<uint64_t>::max()
           : static_cast<uint64_t>(timestamp_ns_wide);
   const uint64_t dependency_barriers =
-      executable->dispatches.empty() ? 0 : executable->dispatches.size() - 1;
+      executable->dispatches.empty() ? 0 : std::count_if(
+          executable->dispatches.begin() + 1, executable->dispatches.end(),
+          [](const Dispatch& d) { return !d.overlaps; });
   constexpr uint64_t kDependencyDwords = 11;
   constexpr uint64_t kTimestampDwords = 14;
   const uint64_t dependency_dwords = dependency_barriers * kDependencyDwords;
@@ -1243,6 +1247,8 @@ struct he_pm4_node {
   uint32_t expected_private_segment_size;
   uint32_t expected_dynamic_stack;
   uint32_t expected_wavefront_size;
+  // Reads nothing written since the last dependency barrier: launch beside it.
+  uint32_t overlaps;
 };
 
 uint32_t he_pm4_native_abi_version() { return kAbiVersion; }
@@ -1544,6 +1550,7 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
         dispatch.block[axis] = source.block[axis];
       }
       dispatch.dynamic_lds = source.dynamic_lds;
+      dispatch.overlaps = source.overlaps != 0;
       executable->dispatches.push_back(std::move(dispatch));
     }
 
@@ -1613,7 +1620,7 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
     RegisterState register_state;
     RegisterState* state = executable->stateful_registers ? &register_state : nullptr;
     for (size_t index = 0; index < executable->dispatches.size(); ++index) {
-      if (index != 0) {
+      if (index != 0 && !executable->dispatches[index].overlaps) {
         if (executable->local_cache_dependencies)
           append_dependency_local_cache(&executable->pm4_words);
         else

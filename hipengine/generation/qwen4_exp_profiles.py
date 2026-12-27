@@ -25,6 +25,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     DENSE_BF16_K2048_ROWTILE8_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import IQ_EXPERT_GEMV_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
@@ -58,6 +59,9 @@ _DIRECT_C1 = 'direct_ar_c1'
 # mode separately; an already resident graph pays no capture cost.
 _STEP_CAPTURE_STEPS = 96
 _STEP_REPLAY = f'{_SEGMENTED}_step_replay_pm4_min{_STEP_CAPTURE_STEPS}'
+# Discrete gfx1100 replays from the first eligible step.
+_STEP_REPLAY_ALWAYS = f'{_SEGMENTED}_step_replay_pm4'
+_STEP_CAPTURE_MINIMUM = {_STEP_REPLAY: _STEP_CAPTURE_STEPS, _STEP_REPLAY_ALWAYS: 0}
 #: Plan key for the Qwen4-35B-A3B geometry. Its plans are the Flash-Next UD
 #: plans re-expressed on its own scopes: the strict plan adds its exact
 #: shape-specific routes, and production takes the UD production lane.
@@ -631,6 +635,7 @@ _QWEN4_35B_EXACT_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-r
 _GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
 _SELECTED_DOWN_DECODE_SCOPE = "qwen4exp_c1_routed_down_pack8"
 _SELECTED_DOWN_DECODE_PACK8 = "selected_pack8_gemv_bf16_bf16_out"
+_WINDOW_EXPERT_QUANTS = ("gguf_iq4_xs", "gguf_iq3_s", "gguf_iq3_xxs", "gguf_q4_k")
 _QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
 _QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
 _QSA_PREFILL_QUAD16_SCOPE = "prefill_h256_page256_q16_kv2_quad"
@@ -1925,6 +1930,7 @@ def _bind(
     # that selects the scalar parent reroutes nothing, so it is not published:
     # it cannot shadow another scope's route for the same quant.
     generator.dense_small_n_enabled = bool(production)
+    generator.dense_unpack_enabled = bool(production)
     generator.dense_f16_gemm_variants = tuple(
         (row["registry_quant"], row["selected_variant"])
         for row in resolved.manifest["selections"]
@@ -2059,7 +2065,8 @@ def _bind(
     generator.selected_down_decode_pack8 = frozenset(
         row["registry_quant"] for row in resolved.manifest["selections"]
         if row["scope"].startswith(_SELECTED_DOWN_DECODE_SCOPE + "_")
-        and row["selected_variant"] in (_SELECTED_DOWN_DECODE_PACK8, DOWN_K512_DECODE_BLOCK_VARIANT)
+        and row["selected_variant"] in (
+            _SELECTED_DOWN_DECODE_PACK8, DOWN_K512_DECODE_BLOCK_VARIANT, IQ_EXPERT_GEMV_VARIANT)
     )
     generator.q8_down_row4_prefill = q8_down_row4_prefill
     generator.q8_down_bundle_prefill = q8_down_bundle_prefill
@@ -2069,6 +2076,7 @@ def _bind(
     if runner is not None:
         runner.dense_f16_gemm_variants = generator.dense_f16_gemm_variants
         runner.dense_small_n_enabled = generator.dense_small_n_enabled
+        runner.dense_unpack_enabled = generator.dense_unpack_enabled
         runner.dense_wide_tail_variant = generator.dense_wide_tail_variant
         runner.dense_f16_pair_enabled = dp2_pair_enabled
         runner.dense_mmq_token64_enabled = dense_mmq_token64_enabled
@@ -2144,7 +2152,7 @@ def _bind(
     graph_policy = resolved.manifest.get('graph_policy')
     generator.ar_direct_c1 = production and graph_policy == _DIRECT_C1
     generator.ar_step_capture_steps = (
-        _STEP_CAPTURE_STEPS if production and graph_policy == _STEP_REPLAY else None
+        _STEP_CAPTURE_MINIMUM.get(graph_policy) if production else None
     )
     _publish_flash_prefill(
         generator, production=production, quant=resolved.manifest.get('quant'),
@@ -2261,6 +2269,16 @@ def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile
           mtp_adaptive_depth=True, mtp_eh_prefill=True)
 
 
+def _window_expert_selections(selected: str) -> tuple[VariantSelection, ...]:
+    """Expert decode for mixed IQ files, whose remaining layers are Q4_K."""
+
+    parent = "selected_gemv_bf16_bf16_out"
+    return tuple(
+        _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", selected, parent, quant)
+        for quant in _WINDOW_EXPERT_QUANTS
+    )
+
+
 def _plan_selections(
     quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
     discrete: bool = False,
@@ -2272,6 +2290,7 @@ def _plan_selections(
                 'moe_linear', 'verify_rows_2_4_q5k_gate_up',
                 _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
             ),)
+            rows += _window_expert_selections(IQ_EXPERT_GEMV_VARIANT)
         # Both profiles use wide attention and the shape-guarded PLE and
         # indexer projections.
         return tuple(
@@ -2380,9 +2399,10 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
         raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
     strict = _qwen4_35b_strict_selections() + (_selection(
         'moe_linear', 'verify_rows_2_4_q5k_gate_up', _Q5K_IU8, _Q5K_IU8, 'gguf_q5_k',
-    ),)
+    ),) + _window_expert_selections("selected_gemv_bf16_bf16_out")
     _register_plans(backend, {QWEN4_35B_A3B_QUANT: strict}, None,
-                    discrete=True, production_binder=_discrete_production_binder)
+                    discrete=True, production_binder=_discrete_production_binder,
+                    graph_policies={QWEN4_35B_A3B_QUANT: _STEP_REPLAY_ALWAYS})
     return True
 
 

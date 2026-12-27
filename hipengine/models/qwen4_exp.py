@@ -78,7 +78,7 @@ class Qwen4ExpGGUFModel:
             name="gguf_qwen4exp_mtp_bf16_c1_discrete",
             kv_storage="bf16",
             backends=(("hip_gfx1100", "gfx1100"),),
-            max_candidate_count=4,
+            max_candidate_count=7,
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
             sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
@@ -224,6 +224,32 @@ class Qwen4ExpGGUFModel:
         from hipengine.loading.qwen4_exp_mtp_gguf import discover_qwen4_exp_mtp_sidecar
 
         return discover_qwen4_exp_mtp_sidecar(model_path)
+
+    def resolve_block_draft(self, model_path: str, *, backend: str):
+        """Find a DFlash2 drafter shipped beside the target, for a load without an MTP head.
+
+        The head is the default where both exist: with UD-Q4_K_XL on a W7900 it
+        was faster on 9 of 10 prompts. Only gfx1100 is measured with DFlash2.
+        """
+
+        from hipengine.loading.qwen4_exp_mtp_gguf import (
+            discover_qwen4_exp_mtp_sidecar, is_qwen4_dflash2)
+
+        if backend != "hip_gfx1100":
+            return None
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2)
+
+    def speculative_provider_for(self, draft_model: str) -> str:
+        """The provider that runs this draft file, by what the file is."""
+
+        from hipengine.loading.gguf import load_gguf_index
+        from hipengine.loading.qwen4_exp_mtp_gguf import is_qwen4_dflash2
+
+        try:
+            block = is_qwen4_dflash2(load_gguf_index(draft_model))
+        except (OSError, ValueError):
+            block = False  # The provider names what is wrong with the file.
+        return "qwen4_exp_dflash2" if block else str(self.speculative_mtp_provider)
 
     def layer_sequence(self) -> tuple[str, ...]:
         """Return representative GDN/PLE and QSA paths for fusion planning."""

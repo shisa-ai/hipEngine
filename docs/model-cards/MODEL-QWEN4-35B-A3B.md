@@ -26,10 +26,12 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
 - optional: a Q8 MTP head or, on `gfx1100`, a matching DFlash2 GGUF
 - optional: a BF16 vision encoder (untested for this model)
 
-For DFlash2 on `gfx1100`, pass `speculative_provider="qwen4_exp_dflash2"`
-and `draft_model` pointing to the draft GGUF when creating `LLM`. Use
-`--speculative-provider qwen4_exp_dflash2 --draft-model /path/to/draft.gguf`
-with `hipengine serve`. Muse Glimmer uses a different provider (`dflash`).
+An MTP head in the repository's `MTP` folder, or beside the target, is loaded
+without options. To draft with DFlash2 on `gfx1100`, pass its file as `draft_model`
+to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
+`SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
+`gfx1151` also drafts greedy requests that do not ask for it, while they run alone;
+on `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of
@@ -59,6 +61,25 @@ the current attention mode. Short requests can reuse a graph but otherwise
 stay on segmented execution. Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph`
 to use segmented execution. This does not enable the W7900 split-attention
 kernel or change the MTP verifier. See the [8060S results](../../benchmarks/README.md#strix-halo-release-measurements).
+
+### Memory and context
+
+The loader picks the prefill chunk, the K/V storage and, when no context is
+named, the context from free device memory. K/V is BF16 while the context fits
+and `int8_per_token_head` when it does not: 260 bytes per head and token
+instead of 512. Pass `kv_storage="bf16"` or `"int8_per_token_head"` to fix it.
+A drafter that you name is always counted, and the load fails if it does not
+fit. One found beside the model is left out when there is no room.
+`context_admission` on the generator records the choice.
+
+For the full 262,144 tokens on a 24 GB card, use `UD-IQ3_XXS`:
+
+```bash
+hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS --max-context-tokens 262144
+```
+
+This takes one request slot and INT8 K/V, with room for DFlash2 (`--draft-model`).
+[Speed, quality and the gap to Caldera](../../benchmarks/results/2026-12-27-gfx1100-qwen4-iq3-xxs/README.md).
 
 ## What was exercised
 
@@ -134,6 +155,13 @@ Radeon 8060S): 0.0016 ± 0.0041 nats/token worse than `strict` overall and
 to rule out a loss above 0.02. Retrieval is 16/16. Against the plan
 [without the F16 dense projections](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-quality-52-texts.json)
 the difference is 0.0005 ± 0.0021, no more than rounding.
+
+On a W7900 `UD-IQ3_XXS` passes with BF16 and INT8 K/V, at 0.0025 and 0.0028 worse
+than `strict` ([reports](../../benchmarks/results/2026-12-27-gfx1100-qwen4-quality-52-texts/README.md)).
+`UD-Q4_K_XL` is 0.0054 ± 0.0040 worse, just over the limit of 0.005. The FP16
+unpacking of dense weights for short prompts causes the difference to `gfx1151`. It
+stays on by a lead decision of 2026-12-27: prompts of 24 to 128 tokens are read 2 to 3
+times as fast, and a more precise version scored the same.
 
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.

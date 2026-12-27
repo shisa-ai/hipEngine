@@ -12,7 +12,7 @@ from hipengine.core.pm4.native_build import build_pm4_native
 
 NativeTransport = Literal["aql", "pm4"]
 _ERROR_BYTES = 4096
-_ABI_VERSION = 2
+_ABI_VERSION = 3
 _EXECUTABLE_FLAG_TIMESTAMPS = 1 << 0
 _EXECUTABLE_FLAG_STATEFUL_REGISTERS = 1 << 1
 _EXECUTABLE_FLAG_LOCAL_CACHE_DEPENDENCIES = 1 << 2
@@ -37,6 +37,7 @@ class _NativeNode(ctypes.Structure):
         ("expected_private_segment_size", ctypes.c_uint32),
         ("expected_dynamic_stack", ctypes.c_uint32),
         ("expected_wavefront_size", ctypes.c_uint32),
+        ("overlaps", ctypes.c_uint32),
     ]
 
 
@@ -217,13 +218,18 @@ class NativePm4Context:
         timestamps: bool = False,
         stateful_registers: bool = False,
         local_cache_dependencies: bool = False,
+        overlaps: frozenset[int] = frozenset(),
     ) -> "NativePm4Executable":
+        """``overlaps``: positions of launches that need no barrier before them."""
+
         if not self.handle:
             raise NativePm4Error("native PM4 context is closed")
         if manifest.gfx_arch != self.gfx_arch:
             raise NativePm4Error(
                 f"manifest architecture {manifest.gfx_arch} does not match {self.gfx_arch}"
             )
+        if overlaps and not (0 < min(overlaps) and max(overlaps) < len(manifest.nodes)):
+            raise NativePm4Error("an overlapping launch needs one before it in the same graph")
         hsaco_buffers: dict[str, Any] = {}
         kernarg_buffers: list[Any] = []
         symbol_buffers: list[bytes] = []
@@ -257,6 +263,7 @@ class NativePm4Context:
                 node.private_segment_size,
                 int(node.dynamic_stack),
                 node.wavefront_size,
+                int(index in overlaps),
             )
         output = ctypes.c_void_p()
         flags = 0

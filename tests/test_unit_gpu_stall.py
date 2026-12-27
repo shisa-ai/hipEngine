@@ -27,6 +27,8 @@ BLOCKS = {
     "hipDeviceSynchronize": lambda rt: rt.device_synchronize(),
     "hipEventSynchronize": lambda rt: rt.event_synchronize(1),
     "hipFree": lambda rt: rt.free(1),
+    "hipGraphLaunch": lambda rt: rt.graph_launch(1, 2),
+    "hipMemsetAsync": lambda rt: rt.memset_async(1, 0, 4, 2),
     "hipHostFree": lambda rt: rt.host_free(1),
     "hipHostUnregister": lambda rt: rt.host_unregister(1),
     "hipMemcpy": lambda rt: rt.memcpy(1, 2, 4, HipMemcpyKind.HOST_TO_DEVICE),
@@ -35,13 +37,12 @@ BLOCKS = {
     "hipStreamDestroy": lambda rt: rt.stream_destroy(1),
     "hipStreamSynchronize": lambda rt: rt.stream_synchronize(1),
 }
-# Calls that returned at once behind the same kernel. hipGraphLaunch and hipMemsetAsync, like every
-# kernel launch, do block when the 16,384-packet queue is full.
+# Graph launches and async fills can block on submission, not just on execution.
 RETURNS = {
     "hipDeviceGetStreamPriorityRange", "hipEventDestroy", "hipEventQuery", "hipEventRecord",
-    "hipGraphDestroy", "hipGraphExecDestroy", "hipGraphInstantiate", "hipGraphLaunch",
+    "hipGraphDestroy", "hipGraphExecDestroy", "hipGraphInstantiate",
     "hipHostGetDevicePointer", "hipHostMalloc", "hipHostRegister", "hipMalloc", "hipMemGetInfo",
-    "hipMemsetAsync", "hipStreamBeginCapture", "hipStreamCreateWithFlags",
+    "hipStreamBeginCapture", "hipStreamCreateWithFlags",
     "hipStreamCreateWithPriority", "hipStreamEndCapture", "hipStreamIsCapturing",
     "hipStreamWaitEvent",
 }
@@ -248,6 +249,31 @@ def test_every_hip_call_in_the_runtime_is_classified():
     known = set(BLOCKS) | RETURNS | HOST_ONLY
     assert called - known == set(), "time these behind a long kernel, then guard or list them"
     assert known - called == set(), "no longer called"
+
+
+def test_cached_hip_launch_can_be_freed_by_the_guard(tmp_path, monkeypatch):
+    from hipengine.core import build, hip
+
+    freed = threading.Event()
+    guard = StallGuard(limit_s=0.05, remap=lambda: freed.set() or 1)
+    monkeypatch.setattr(hip, "_DEFAULT_RUNTIME", HipRuntime(ctypes.CDLL(None), stall_guard=guard))
+    monkeypatch.setattr(gpu_stall, "gfx1151_gpu_ids", lambda: frozenset({1}))
+    source = tmp_path / "stub.hip"
+    source.touch()
+    options = dict(sources=[source], family="stub", compiler_version="test", cache_root=tmp_path,
+                   target_arch="gfx1151")
+    artifact = build.plan_hip_build(**options)
+    artifact.cache_dir.mkdir(parents=True)
+    artifact.output_path.touch()
+    library = ctypes.CDLL(None)
+    monkeypatch.setattr(build.ctypes, "CDLL", lambda path: library)
+    # Use the library's actual function type: native dispatch also needs its address.
+    callback = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: int(freed.wait(1)))
+    address = ctypes.cast(callback, ctypes.c_void_p).value
+    fn = build.build_hip(**options)._FuncPtr(address)
+    assert ctypes.cast(fn, ctypes.c_void_p).value == address
+    assert fn() == 1
+    assert not guard.waiting()
 
 
 def test_the_native_graph_launcher_runs_inside_the_guard():

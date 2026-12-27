@@ -29,7 +29,7 @@ def test_verify_publishes_shared_cursor_once_before_head(shared, count):
         raise StopIteration
 
     runner = _TargetHarness(
-        _pending_verify_block=None, state=SimpleNamespace(ple_conv=plane),
+        _pending_verify_block=None, mixed_taps=None, state=SimpleNamespace(ple_conv=plane),
         config=SimpleNamespace(residual_width=8, gdn_state_size=8), gdn_bindings={}, position=17,
         _verify_rows_workspace=lambda n, *, replay: {'ple_conv': plane},
         _state_row_strides=lambda: (1, 1),

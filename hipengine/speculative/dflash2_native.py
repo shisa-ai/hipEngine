@@ -22,6 +22,7 @@ from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_array_to_device,
+    enqueue_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -284,15 +285,9 @@ class DFlash2NativeDrafter:
         self.q_out = _buf(self.block_size * self.q_features * 4)
         self.q_rot = _buf(self.block_size * self.q_features * 4)  # rotary output (no in-place pair race)
         self.k_out = _buf(self.block_size * self.kv_features * 4)
-        self.v_out = _buf(self.block_size * self.kv_features * 2)
-        self.k_block = _buf(self.block_size * self.kv_features * 4)
-        self.v_block = _buf(self.block_size * self.kv_features * 2)
-        # Contiguous context+block attention buffers (window + block rows).
         self.attn_rows = (
             self.sliding_window if self.sliding_window > 0 else self.max_context_len
         ) + self.block_size
-        self.k_cat = _buf(self.attn_rows * self.kv_features * 4)
-        self.v_cat = _buf(self.attn_rows * self.kv_features * 2)
         self.qpos = _buf(self.block_size * 4)
         self.kpos = _buf(self.attn_rows * 4)
         self.draft_hidden = _buf((self.block_size - 1) * self.hidden_size * 2)
@@ -307,8 +302,11 @@ class DFlash2NativeDrafter:
         # Projected-context + per-layer context K/V caches. Sliding-window
         # drafters keep only the resident window; positions stay absolute.
         self.projected_ctx = _buf(self._context_chunk * self.hidden_size * 2)
-        self.ctx_k = [_buf(self._kv_capacity * self.kv_features * 4) for _ in range(self.num_layers)]
-        self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
+        # The rows after the context take the drafted block's K/V, so attention
+        # reads one contiguous span. The next append overwrites them.
+        kv_rows = self._kv_capacity + self.block_size
+        self.ctx_k = [_buf(kv_rows * self.kv_features * 4) for _ in range(self.num_layers)]
+        self.ctx_v = [_buf(kv_rows * self.kv_features * 2) for _ in range(self.num_layers)]
         self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
 
@@ -424,6 +422,10 @@ class DFlash2NativeDrafter:
 
     def _h2d(self, buf, arr: np.ndarray) -> None:
         self._staged_h2d(buf.ptr, arr)
+
+    def _enqueue(self, buf, arr: np.ndarray) -> None:
+        """Upload the few values a pass needs without draining the pass before it."""
+        enqueue_host_array_to_device(buf, np.ascontiguousarray(arr), runtime=self.runtime)
 
     def _staged_h2d(self, dst_ptr: int, arr: np.ndarray) -> None:
         """Upload ``arr`` to ``dst_ptr`` through the persistent host staging
@@ -566,7 +568,7 @@ class DFlash2NativeDrafter:
         self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int, physical_base: int,
     ) -> None:
         """Project+rotate+store one bounded chunk of context K/V at ``physical_base``."""
-        self._h2d(self.ctx_kpos, positions_i32)
+        self._enqueue(self.ctx_kpos, positions_i32[:rows])
         kpos_ptr = self.ctx_kpos.ptr
         # WMMA dense amortizes the weight read over the appended rows, and both
         # outputs land in place: no per-layer scratch allocation or copy.
@@ -717,7 +719,15 @@ class DFlash2NativeDrafter:
 
     # -- attention ---------------------------------------------------------
 
-    def _run_attention(self, hidden_ptr: int, positions: np.ndarray, layer: int) -> None:
+    def _upload_positions(self, positions: np.ndarray) -> None:
+        """Publish the block's and its attention window's positions for every layer."""
+        ctx = self.ctx_len
+        block = positions[ctx : ctx + self.block_size].astype(np.int32)
+        self._enqueue(self.qpos, block)
+        first = max(0, ctx - self.sliding_window)
+        self._enqueue(self.kpos, np.concatenate([np.arange(first, ctx, dtype=np.int32), block]))
+
+    def _run_attention(self, hidden_ptr: int, layer: int) -> None:
         """q/k/v projections + head norms + rotary + sliding attention + o_proj
         into ``self.attn_out`` at the drafter's trained block geometry."""
         bs = self.block_size
@@ -727,6 +737,14 @@ class DFlash2NativeDrafter:
         v_proj = self._w(f"layers.{layer}.self_attn.v_proj.weight")
         q_norm = self._w(f"layers.{layer}.self_attn.q_norm.weight")
         k_norm = self._w(f"layers.{layer}.self_attn.k_norm.weight")
+        window = self.sliding_window
+        ctx_start = max(0, ctx - window)
+        physical_start = ctx_start - self._kv_start
+        if physical_start < 0:
+            raise ValueError("DFlash2 draft attention window is outside resident KV rows")
+        ctx_rows = ctx - ctx_start
+        keys = self.ctx_k[layer].ptr + physical_start * self.kv_features * 4
+        values = self.ctx_v[layer].ptr + physical_start * self.kv_features * 2
         # Q/K/V via the WMMA-tiled dense kernels (weight read amortized over the
         # 16-row tile) instead of the naive one-block-per-output scalar mixed
         # GEMV, which re-read each weight row per draft row (~18x the bandwidth
@@ -743,46 +761,23 @@ class DFlash2NativeDrafter:
             library=self._lib1, runtime=self.runtime,
         )
         dflash_dense_bf16_to_bf16_wmma(
-            hidden_ptr, v_proj, self.v_out.ptr,
+            hidden_ptr, v_proj, values + ctx_rows * self.kv_features * 2,
             bs, self.hidden_size, self.kv_features,
             library=self._lib1, runtime=self.runtime,
         )
-        qpos = positions[ctx : ctx + bs].astype(np.int32)
-        self._h2d(self.qpos, qpos)
         # Rotate q (block rows) and k (block rows) in one call.  query_out must
         # NOT alias query (the rotary reads paired dims in-place -> race).
         dflash_head_rmsnorm_rotary_f32(
             self.q_out.ptr, self.k_out.ptr, q_norm, k_norm,
             self.cos_table, self.sin_table, self.qpos.ptr, self.qpos.ptr,
-            self.q_rot.ptr, self.k_block.ptr,
+            self.q_rot.ptr, keys + ctx_rows * self.kv_features * 4,
             1, bs, bs, self.num_q_heads, self.num_kv_heads,
             self.head_dim, self.head_dim, self._rope_max,
             eps=self.eps, library=self._lib1, runtime=self.runtime,
         )
-        # Contiguous [trailing ctx K, block K] and [trailing ctx V, block V].
-        # Block V is the raw (unnormalized) v_out from the qkv projection.
-        window = self.sliding_window
-        ctx_start = max(0, ctx - window)
-        ctx_rows = ctx - ctx_start
-        physical_start = ctx_start - self._kv_start
-        if physical_start < 0:
-            raise ValueError("DFlash2 draft attention window is outside resident KV rows")
-        k_bytes = self.kv_features * 4
-        v_bytes = self.kv_features * 2
-        kctx_src = self.ctx_k[layer].ptr + physical_start * k_bytes
-        vctx_src = self.ctx_v[layer].ptr + physical_start * v_bytes
-        self._d2d(self.k_cat.ptr, kctx_src, ctx_rows * k_bytes)
-        self._d2d(self.k_cat.ptr + ctx_rows * k_bytes, self.k_block.ptr, bs * k_bytes)
-        self._d2d(self.v_cat.ptr, vctx_src, ctx_rows * v_bytes)
-        self._d2d(self.v_cat.ptr + ctx_rows * v_bytes, self.v_out.ptr, bs * v_bytes)
-        kv_len = ctx_rows + bs
-        kpos = np.concatenate(
-            [np.arange(ctx_start, ctx, dtype=np.int32), positions[ctx : ctx + bs].astype(np.int32)]
-        )
-        self._h2d(self.kpos, kpos)
         dflash2_sliding_attention_f32_bf16(
-            self.q_rot.ptr, self.k_cat.ptr, self.v_cat.ptr, self.qpos.ptr, self.kpos.ptr, self.attn_out.ptr,
-            1, bs, kv_len, self.num_q_heads, self.num_kv_heads, self.head_dim,
+            self.q_rot.ptr, keys, values, self.qpos.ptr, self.kpos.ptr, self.attn_out.ptr,
+            1, bs, ctx_rows + bs, self.num_q_heads, self.num_kv_heads, self.head_dim,
             sliding_window=window, is_causal=self._attention_is_causal,
             library=self._lib2, runtime=self.runtime,
         )
@@ -795,7 +790,7 @@ class DFlash2NativeDrafter:
 
     # -- forward -----------------------------------------------------------
 
-    def _forward_layer(self, layer: int, positions: np.ndarray, *, debug_callback=None) -> None:
+    def _forward_layer(self, layer: int, *, debug_callback=None) -> None:
         """Run one fixed-geometry drafter layer; ``block_hidden_a`` holds the
         layer output on return (and becomes the next layer's input)."""
         bs = self.block_size
@@ -817,7 +812,7 @@ class DFlash2NativeDrafter:
         self._dense_bf16(self.block_norm.ptr, conv_kp, self.conv_proj.ptr, bs, self.conv_proj_features)
         self._conv(self.block_norm.ptr, self.conv_proj.ptr, conv_base, self.conv_out.ptr, bs, 0)
         # attention
-        self._run_attention(self.conv_out.ptr, positions, layer)
+        self._run_attention(self.conv_out.ptr, layer)
         # attention conv finish (output side) reads o_proj_out.
         self._conv(self.o_proj_out.ptr, self.conv_proj.ptr, conv_base + 2 * self.hidden_size * 2, self.conv_out.ptr, bs, half_offset)
         # residual: layer_out = layer_input + attn_finish (B); mlp_norm = rmsnorm(layer_out)
@@ -871,8 +866,9 @@ class DFlash2NativeDrafter:
 
     def forward_device(self, positions: np.ndarray, *, debug_callback=None) -> int:
         """Run after the target embedding lookup filled block_hidden_a on device."""
+        self._upload_positions(positions)
         for layer in range(self.num_layers):
-            self._forward_layer(layer, positions, debug_callback=debug_callback)
+            self._forward_layer(layer, debug_callback=debug_callback)
         norm = self._w("norm.weight")
         dflash_rmsnorm_bf16(
             self.block_hidden_a.ptr + self.hidden_size * 2,
@@ -922,7 +918,7 @@ class DFlash2NativeDrafter:
             anchor = np.asarray([int(anchor_ids_arr)], dtype=np.int32)
         else:
             anchor = np.asarray(anchor_ids_arr.ravel()[0], dtype=np.int32).reshape(1)
-        self._h2d(self.anchor_buf, anchor)
+        self._enqueue(self.anchor_buf, anchor)
         dflash2_selector(
             draft_hidden_ptr, self._w("candidate_selector.hidden_projection.weight"),
             self.topk_ids.ptr, self.topk_vals.ptr, self.anchor_buf.ptr,

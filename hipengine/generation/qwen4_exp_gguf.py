@@ -186,6 +186,9 @@ class Qwen4ExpGGUFTextGenerator:
         prefill_chunk_size: int | None = 512,
         vision_model_path: str | Path | None = None,
         moe_graph_enabled: bool | None = None,
+        kv_storage: str | None = None,
+        draft_model: str | Path | None = None,
+        draft_required: bool = False,
     ) -> None:
         self.model_path = Path(model_path)
         self.weight_index = weight_index
@@ -207,13 +210,11 @@ class Qwen4ExpGGUFTextGenerator:
                 f"1..{maximum} (the indexed batch decode kernels take at most "
                 f"{maximum} rows)"
             )
-        self._staging_capacity = min(
-            self._configured_resident_capacity, QWEN4_EXP_STAGING_RUNNERS,
-        )
-        # Publish the resolved capability on this instance only.
-        self.server_plain_ar_max_active_requests = self._configured_resident_capacity
-        self.server_plain_ar_max_active_requests_by_max_sequence_length = {1024:self._configured_resident_capacity}
+        self._set_resident_capacity(self._configured_resident_capacity)
         self.context_admission = None
+        self.kv_storage = "bf16" if kv_storage in (None, "auto") else str(kv_storage)
+        # Why this load has no room for a drafter that nobody asked for.
+        self._draft_decline_reason = None
         # The chunk the admission was actually computed for. `None` means the
         # caller supplied a resident runner, so no admission ran and the binder
         # keeps its own default.
@@ -231,6 +232,7 @@ class Qwen4ExpGGUFTextGenerator:
         self.dense_f16_pair_enabled = False
         self.dense_f16_gemm_variants = ()
         self.dense_small_n_enabled = None
+        self.dense_unpack_enabled = False
         self.dense_wide_tail_variant = None
         self.dense_mmq_token64_enabled = False
         self.dense_mmq_raw_vector_enabled = False
@@ -408,29 +410,49 @@ class Qwen4ExpGGUFTextGenerator:
                 # The admission below is pure arithmetic on the residency plan,
                 # so the whole ladder is evaluated before any weight is
                 # materialized and the fallback costs no device memory or time.
-                prefill_chunk_size, plan, admission = _select_prefill_chunk(
+                ladder, plan_fn = _AUTO_PREFILL_CHUNK_LADDER, plan_qwen4_exp_residency
+            else:
+                ladder, plan_fn = (prefill_chunk_size,), lambda *_args, **_kwargs: plan
+            slots = (self._configured_resident_capacity,)
+            if resident_capacity is None and max_sequence_length is not None:
+                # The caller named the context and not the slots, so the slots give way.
+                slots += (1,)
+            fits, (prefill_chunk_size, plan, admission) = _select_fit(
+                _fit_candidates(kv_storage, draft_model, draft_required, slots=slots,
+                                backend=self.backend),
+                lambda fit: _select_prefill_chunk(
                     model_map,
-                    ladder=_AUTO_PREFILL_CHUNK_LADDER,
+                    ladder=ladder,
                     available_device_bytes=free_bytes-vision_reserve,
                     requested_context=max_sequence_length,
                     native_context_length=native_context,
-                    resident_capacity=self._staging_capacity,
-                    plan_fn=plan_qwen4_exp_residency,
-                    admit_fn=resolve_qwen4_exp_context)
-            else:
-                admission = resolve_qwen4_exp_context(
-                    plan,available_device_bytes=free_bytes-vision_reserve,
-                    requested_context=max_sequence_length,
-                    native_context_length=native_context,
-                    resident_capacity=self._staging_capacity,
-                    prefill_chunk_size=prefill_chunk_size)
+                    resident_capacity=min(fit.slots, QWEN4_EXP_STAGING_RUNNERS),
+                    plan_fn=plan_fn,
+                    admit_fn=partial(
+                        resolve_qwen4_exp_context, kv_storage=fit.kv_storage,
+                        extra_device_bytes=_serving_extra_bytes(
+                            model_map.config, slots=fit.slots,
+                            owners=min(fit.slots, QWEN4_EXP_STAGING_RUNNERS),
+                            draft_model=fit.draft_model))),
+                wanted=(min(native_context, OPEN_CONTEXT_TOKENS) if max_sequence_length is None
+                        else int(max_sequence_length)),
+            )
+            self.kv_storage = fits.kv_storage
+            self._set_resident_capacity(fits.slots)
+            if draft_model is not None and fits.draft_model is None:
+                self._draft_decline_reason = (
+                    "the drafter does not fit beside the model at "
+                    f"{admission.context_tokens} tokens of context")
             self.admitted_prefill_chunk_size = int(prefill_chunk_size)
             self.context_admission = {
                 "mode": "auto" if max_sequence_length is None else "explicit",
                 "device_free_bytes": free_bytes,"device_total_bytes": total_bytes,
                 "vision_weight_reserve_bytes": vision_reserve,
                 "plan": asdict(admission),
-                "scratch_policy": "max(4GiB floor, mandatory runner scratch and repair queues) per runner; optional resources require separate qualification",
+                "kv_storage": self.kv_storage,
+                "request_slots": fits.slots,
+                "draft_admitted": fits.draft_model is not None,
+                "scratch_policy": "runner scratch, repair queues and lazy prefill scratch per runner",
             }
             self._resident = materialize_qwen4_exp_weights(
                 readers,
@@ -450,6 +472,14 @@ class Qwen4ExpGGUFTextGenerator:
                 self._resident = None
                 raise
         self.runner = runner
+
+    def _set_resident_capacity(self, slots: int) -> None:
+        """Publish the request slots on this instance only."""
+
+        self._configured_resident_capacity = slots
+        self._staging_capacity = min(slots, QWEN4_EXP_STAGING_RUNNERS)
+        self.server_plain_ar_max_active_requests = slots
+        self.server_plain_ar_max_active_requests_by_max_sequence_length = {1024: slots}
 
     def _new_resident_runner(
         self,
@@ -490,6 +520,7 @@ class Qwen4ExpGGUFTextGenerator:
             raw_prefill_policy=self.raw_prefill_policy,
             q8_dpp_reduction_enabled=self.q8_dpp_reduction_enabled,
             expert_grid_policy=self.expert_grid_policy,
+            kv_storage=self.kv_storage,
         )
 
     server_plain_ar_max_active_requests = QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
@@ -516,9 +547,10 @@ class Qwen4ExpGGUFTextGenerator:
     ):
         """Resolve the MTP serving scope from the model plugin's declarations.
 
-        The key is mechanical request and runtime identity only. ``auto`` KV
-        storage resolves to the provider's BF16 contract; any other storage
-        keeps its value so the declaration refuses it by name.
+        The key is mechanical request and runtime identity only. The declared
+        BF16 storage is that of the drafter's own cache. The target's cache may
+        hold either storage, so the one this model was loaded with resolves to
+        that contract; any other keeps its value and is refused by name.
         """
 
         from hipengine.kernels.backends import hip_target_arch_for_backend
@@ -537,7 +569,7 @@ class Qwen4ExpGGUFTextGenerator:
             backend=self.backend,
             target_arch=hip_target_arch_for_backend(self.backend),
             weight_quant=str(getattr(self.model_plugin, "default_quant", "") or "gguf"),
-            kv_storage="bf16" if requested_kv == "auto" else requested_kv,
+            kv_storage="bf16" if requested_kv in ("auto", self.kv_storage) else requested_kv,
             kv_layout="uniform",
             realized_group_rows=int(realized_group_rows),
             resident_capacity=int(resident_capacity),
@@ -777,8 +809,11 @@ class Qwen4ExpGGUFTextGenerator:
         """Report the admitted context; never change the model's QSA budget."""
         with self._lock:
             self._require_open()
-            if getattr(sampling_params,"kv_storage",None) not in (None,"auto","bf16"):
-                raise NotImplementedError("Qwen4Exp context admission currently supports BF16 KV only")
+            wanted = getattr(sampling_params, "kv_storage", None)
+            if wanted not in (None, "auto", self.kv_storage):
+                raise NotImplementedError(
+                    f"this model was loaded with {self.kv_storage} K/V storage; load it with "
+                    f"kv_storage={wanted!r} to use that")
             requested = self.runner.max_sequence_length if max_sequence_length is None else int(max_sequence_length)
             if not 0 < requested <= self.runner.max_sequence_length:
                 raise ValueError("Qwen4Exp prepare exceeds admitted sequence capacity")
@@ -950,8 +985,11 @@ class Qwen4ExpGGUFTextGenerator:
 
     @property
     def speculative_decline_reason(self) -> str | None:
-        """Why this execution profile cannot draft, or None."""
+        """Why this load or its execution profile cannot draft, or None."""
         from hipengine.runtime.qwen4_exp_runner import keeps_gdn_row_states
+
+        if getattr(self, "_draft_decline_reason", None) is not None:
+            return self._draft_decline_reason
 
         if keeps_gdn_row_states(self, self.backend):
             return None
@@ -1155,6 +1193,8 @@ class _Qwen4ExpServingRow:
     prefill_completed_at: float | None = None
     phase_completed_at: float | None = None
     runner: Qwen4ExpGGUFResidentModelRunner | None = None
+    # The prefill runner whose cache this row's batch slot uses.
+    cache_owner: Qwen4ExpGGUFResidentModelRunner | None = None
     prefill_tokens_seen: int = 0
     next_result: Any | None = None
     generated_ids: list[int] = field(default_factory=list)
@@ -1205,6 +1245,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
         getattr(generator, '_profile_ignored_overrides', {}))
     runner.dense_f16_gemm_variants = getattr(generator, "dense_f16_gemm_variants", ())
     runner.dense_small_n_enabled = getattr(generator, "dense_small_n_enabled", None)
+    runner.dense_unpack_enabled = getattr(generator, "dense_unpack_enabled", False)
     runner.dense_wide_tail_variant = getattr(generator, "dense_wide_tail_variant", None)
     runner.dense_f16_pair_enabled = bool(
         getattr(generator, "dense_f16_pair_enabled", False))
@@ -1344,6 +1385,7 @@ class Qwen4ExpResidentServingRunner(
         # prepare() so one serving runner never mixes the c1 step path and the
         # shared N-row step path for plain AR requests.
         self._ar_batch: Qwen4ExpARBatchOwner | None = None
+        self._shares_cache = False
         self._ar_batch_mode: str | None = None
         self._demotions = 0
         self._prefill_slices = deque(maxlen=64)
@@ -1398,10 +1440,17 @@ class Qwen4ExpResidentServingRunner(
             self._ar_batch_mode = "qwen4exp_c1_request_owned_step"
             return
         slots = self.capacity
-        positions = batch_slot_positions(self.generator.runner.max_sequence_length)
+        # A second full cache would double the largest allocation after the
+        # weights, so a lone slot decodes in the cache its prompt was read into.
+        storage = self._all_runners[0] if slots == 1 and len(self._all_runners) == 1 else None
+        self._shares_cache = storage is not None
+        positions = (
+            batch_slot_positions(self.generator.runner.max_sequence_length)
+            if storage is None else int(storage.max_sequence_length)
+        )
         owner = Qwen4ExpARBatchOwner(
             batch_factory=lambda: make_qwen4_exp_ar_batch_runner(
-                self.generator, state_slots=slots, max_positions=positions,
+                self.generator, state_slots=slots, max_positions=positions, storage=storage,
             ),
             state_slots=slots,
             max_positions=positions,
@@ -1784,6 +1833,7 @@ class Qwen4ExpResidentServingRunner(
 
         The staging runner returns to the pool as soon as the copy is made, so
         it can prefill the next arrival while this row decodes in the batch.
+        With a shared cache there is no copy, and the row keeps the runner.
         """
 
         owner = self._ar_batch
@@ -1796,6 +1846,9 @@ class Qwen4ExpResidentServingRunner(
         runner, row.runner = row.runner, None
         if getattr(runner, 'mixed_taps', None):
             runner.mixed_taps = None
+        if self._shares_cache:
+            row.cache_owner = runner
+            return
         if runner is not None and runner in self._all_runners and runner not in self._available:
             self._available.append(runner)
 
@@ -1812,6 +1865,7 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if (
             owner is None
+            or self._shares_cache  # Reserving the slot would clear this row's cache.
             or not row.mtp_budget
             or not getattr(row.request, "speculative_mtp_automatic", False)
             or not row.generated_ids
@@ -1841,9 +1895,10 @@ class Qwen4ExpResidentServingRunner(
             row.mtp_steps.close()
             row.mtp_steps = None
         self._release_mtp(row)
-        step_kwargs = _qwen4_exp_compact_step_kwargs()
+        # The device's token buffer holds what the drafting cycles left there.
+        step_kwargs = dict(_qwen4_exp_compact_step_kwargs(), token_id_resident=False)
         if row.controlled:
-            step_kwargs.update(capture_logits=True, token_id_resident=False)
+            step_kwargs["capture_logits"] = True
         row.next_result = row.runner.step(last, **step_kwargs)
         row.mtp_budget = 0
         self._ar_batch.reserve(row.request_id, positions=self._row_extent(row))
@@ -1928,6 +1983,8 @@ class Qwen4ExpResidentServingRunner(
                     and callable(getattr(row.runner, "sample_native_with_grammar", None))
                 )
                 step_kwargs = _qwen4_exp_compact_step_kwargs()
+                if getattr(row.next_result, "stored", False):
+                    step_kwargs["token_id_resident"] = False
                 if row.controlled:
                     if native_grammar:
                         step_kwargs.update(capture_logits=False, token_id_resident=False)
@@ -2235,7 +2292,7 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if owner is not None:
             owner.release(row.request_id)
-        runner, row.runner = row.runner, None
+        runner, row.runner, row.cache_owner = row.runner or row.cache_owner, None, None
         if runner is not None and runner in self._all_runners and runner not in self._available:
             if getattr(runner, "_pending_prefill_append", None) is not None:
                 runner.reset()
@@ -2291,7 +2348,106 @@ class Qwen4ExpResidentServingRunner(
         return visible_tokens(tuple(row.generated_ids), finish)
 
 
-_AUTO_PREFILL_CHUNK_LADDER = (4096, 2048, 1024)
+_AUTO_PREFILL_CHUNK_LADDER = (4096, 2048, 1024, 512)
+#: A load with an open context gives up BF16 K/V or a discovered drafter only
+#: while its context is shorter than this. Any other room still becomes context.
+OPEN_CONTEXT_TOKENS = 131072
+#: This chunk exists to make a load fit. Prefill is slower with it, so an open
+#: context does not use it only to grow.
+LAST_RESORT_CHUNK = 512
+
+
+@dataclass(frozen=True)
+class _Fit:
+    """One way to load the model."""
+
+    kv_storage: str
+    draft_model: str | Path | None
+    slots: int
+
+
+def _fit_candidates(kv_storage, draft_model, draft_required, *, slots, backend) -> tuple[_Fit, ...]:
+    """The loads to try, best first. What the caller asked for never changes.
+
+    An open choice gives up a drafter that was only discovered before it gives
+    up BF16 K/V, and BF16 K/V before request slots.
+    """
+
+    from hipengine.kernels.backends import load_backend_kernel_package
+    from hipengine.runtime.qwen4_exp_kv import require_kv_storage
+
+    load_backend_kernel_package(backend)
+    if kv_storage not in (None, "auto"):
+        require_kv_storage(backend, str(kv_storage))
+        storages = (str(kv_storage),)
+    else:
+        storages = ("bf16",)
+        try:
+            require_kv_storage(backend, "int8_per_token_head")
+            storages += ("int8_per_token_head",)
+        except NotImplementedError:
+            pass
+    drafts = (draft_model,) if draft_model is None or draft_required else (draft_model, None)
+    return tuple(_Fit(storage, draft, count)
+                 for count in slots for storage in storages for draft in drafts)
+
+
+def _select_fit(candidates, admit, *, wanted: int):
+    """The first candidate that admits ``wanted`` tokens, else the longest context."""
+
+    best = failure = None
+    for fit in candidates:
+        try:
+            admitted = admit(fit)
+        except MemoryError as error:
+            failure = error  # That of the leanest load, which comes last.
+            continue
+        context = int(admitted[2].context_tokens)
+        if context >= wanted:
+            return fit, admitted
+        if best is None or context > int(best[1][2].context_tokens):
+            best = fit, admitted
+    if best is None:
+        raise failure
+    return best
+
+
+def _serving_extra_bytes(config, *, slots: int, owners: int, draft_model):
+    """Device bytes beside the target runners, as a function of the context."""
+
+    from hipengine.loading.qwen4_exp_context import (
+        DRIVER_BYTES, POOL_RESERVE_BYTES, RUNTIME_RESERVE_BYTES, SHARED_POOL_BYTES)
+    from hipengine.loading.qwen4_exp_materialize import qwen4_exp_runtime_state_bytes
+    from hipengine.runtime.qwen4_exp_batch_runner import Qwen4ExpGGUFBatchRunner
+
+    fixed, per_token = 0, 0
+    if draft_model is not None:
+        info = GGUFReader(Path(draft_model)).info
+        fixed = sum(int(tensor.nbytes) for tensor in info.tensors) + owners * 64 * 1024**2
+        if "dflash" in str(info.architecture):
+            # A DFlash2 drafter keeps a window of K/V, and rotary tables for
+            # every position. Each owner uploads its own weights.
+            fixed *= owners
+            per_token = owners * 1024
+        else:
+            # An MTP head is one attention layer with its own K/V and index.
+            per_token = owners * 2 * (
+                config.kv_bytes_per_token() + config.fp32_raw_index_bytes_per_token
+            ) // config.qsa_layer_count
+
+    def extra(context: int) -> int:
+        shared = 0
+        if slots > 1:
+            # The runtime reserve alone covers the driver, but not also what the
+            # pool leaves free.
+            shared = (
+                SHARED_POOL_BYTES + DRIVER_BYTES + POOL_RESERVE_BYTES - RUNTIME_RESERVE_BYTES
+                + slots * qwen4_exp_runtime_state_bytes(config)
+                + Qwen4ExpGGUFBatchRunner.index_fixed_bytes(
+                    config, slots=slots, positions=batch_slot_positions(context)))
+        return fixed + per_token * context + shared
+
+    return extra
 
 
 def _select_prefill_chunk(
@@ -2327,7 +2483,11 @@ def _select_prefill_chunk(
     """
     wanted = int(native_context_length if requested_context is None else requested_context)
     failure: Exception | None = None
+    previous = None
     for chunk in ladder:
+        if (chunk == LAST_RESORT_CHUNK and requested_context is None and previous is not None
+                and int(previous[2].context_tokens) >= min(wanted, OPEN_CONTEXT_TOKENS)):
+            return previous
         try:
             plan = plan_fn(model_map, staging_token_capacity=chunk)
             admission = admit_fn(
@@ -2342,6 +2502,7 @@ def _select_prefill_chunk(
         if int(admission.context_tokens) >= wanted:
             return int(chunk), plan, admission
         failure = None
+        previous = int(chunk), plan, admission
     if failure is not None:
         raise failure
     # No rung preserved the requested context; take the smallest and let the
@@ -2367,6 +2528,9 @@ def make_qwen4_exp_gguf_generator_gfx1151(
     resident_capacity: int | None = None,
     prefill_chunk_size: int | None = 512,
     backend: str = "hip_gfx1151",
+    kv_storage: str | None = None,
+    draft_model: str | Path | None = None,
+    draft_required: bool = False,
 ) -> Qwen4ExpGGUFTextGenerator:
     return Qwen4ExpGGUFTextGenerator(
         model_path=model_path,
@@ -2377,6 +2541,9 @@ def make_qwen4_exp_gguf_generator_gfx1151(
         max_sequence_length=max_sequence_length,
         resident_capacity=resident_capacity,
         prefill_chunk_size=prefill_chunk_size,
+        kv_storage=kv_storage,
+        draft_model=draft_model,
+        draft_required=draft_required,
     )
 
 
@@ -2390,6 +2557,9 @@ def make_qwen4_exp_ud_q4_k_xl_generator_gfx1151(
     resident_capacity: int | None = None,
     prefill_chunk_size: int | None = None,
     backend: str = "hip_gfx1151",
+    kv_storage: str | None = None,
+    draft_model: str | Path | None = None,
+    draft_required: bool = False,
 ) -> Qwen4ExpGGUFTextGenerator:
     return make_qwen4_exp_gguf_generator_gfx1151(
         backend=backend,
@@ -2398,13 +2568,16 @@ def make_qwen4_exp_ud_q4_k_xl_generator_gfx1151(
         resident_capacity=resident_capacity,
         # `None` asks the generator's capacity guard to take the largest chunk
         # whose admission still yields the requested context (ledger RT-1/RT-3),
-        # falling back 4096 -> 2048 -> 1024 when the device cannot afford it.
+        # falling back 4096 -> 2048 -> 1024 -> 512 when the device cannot afford it.
         # The guard evaluates the residency plan before any weight is
         # materialized, so a fallback costs no device allocation; it is host
         # arithmetic, not a free operation. The constructor sizes the PLE
         # staging ring, the plan and the resident session from this one value
         # and passes it to the runner, so no later step restates or narrows it.
         prefill_chunk_size=prefill_chunk_size,
+        kv_storage=kv_storage,
+        draft_model=draft_model,
+        draft_required=draft_required,
     )
 
 

@@ -283,6 +283,7 @@ class Qwen4ExpBatchQsaIndexState:
         block_budget: int,
         runtime: HipRuntime | None = None,
         position_view: DeviceBuffer | None = None,
+        storage: object | None = None,
     ) -> "Qwen4ExpBatchQsaIndexState":
         """Allocate per-slot index slabs matching the batch attention owner.
 
@@ -297,6 +298,9 @@ class Qwen4ExpBatchQsaIndexState:
         buffer. The batch runner passes a slice of one
         ``Qwen4ExpBatchStepMetadata`` buffer so a single packed upload serves
         every layer; it must hold exactly one int64 per state slot.
+
+        ``storage`` is a c1 index state whose raw and pooled keys a one-slot
+        pool uses instead of its own. Its owner keeps and frees them.
         """
 
         if attention_state.closed or attention_state.closing:
@@ -393,10 +397,22 @@ class Qwen4ExpBatchQsaIndexState:
             selected_positions_host.nbytes,
             selected_counts_host.nbytes,
         )
+        shared: dict[int, DeviceBuffer] = {}
+        if storage is not None:
+            shared = {0: storage.raw_keys, 3: storage.pooled_keys}
+            if slots != 1 or not pooled or any(
+                int(buffer.nbytes) != sizes[slab] for slab, buffer in shared.items()
+            ):
+                raise ValueError("shared index storage requires one pooled slot of the same extent")
         buffers: list[DeviceBuffer] = []
+        owned: list[DeviceBuffer] = []
         try:
-            for size in sizes:
+            for slab, size in enumerate(sizes):
+                if slab in shared:
+                    buffers.append(shared[slab])
+                    continue
                 buffers.append(malloc(size, runtime=active_runtime))
+                owned.append(buffers[-1])
             copy_host_array_to_device(
                 buffers[1], member_flat, runtime=active_runtime
             )
@@ -407,10 +423,11 @@ class Qwen4ExpBatchQsaIndexState:
                 buffers[7], selected_counts_host, runtime=active_runtime
             )
             # A key that was never appended must read as a checkable value.
-            active_runtime.memset(buffers[0].ptr, 0, buffers[0].nbytes)
-            active_runtime.memset(buffers[3].ptr, 0, buffers[3].nbytes)
+            for slab in (0, 3):
+                if slab not in shared:
+                    active_runtime.memset(buffers[slab].ptr, 0, buffers[slab].nbytes)
         except BaseException:
-            for buffer in reversed(buffers):
+            for buffer in reversed(owned):
                 free(buffer, runtime=active_runtime)
             raise
         return cls(
@@ -443,7 +460,7 @@ class Qwen4ExpBatchQsaIndexState:
             runtime=active_runtime,
             identity=next(_IDENTITY),
             position_view=position_view,
-            _pending_free=list(buffers),
+            _pending_free=owned,
         )
 
     # -- geometry ---------------------------------------------------------

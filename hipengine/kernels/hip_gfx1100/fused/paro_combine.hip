@@ -724,7 +724,7 @@ __global__ void weighted_lanes_gated_bf16_kernel(
     const int64_t* __restrict__ sorted_lanes, const float* __restrict__ shared,
     const float* __restrict__ gate_logits, uint16_t* __restrict__ out,
     int tokens, int features) {
-  __shared__ int inverse[32];
+  __shared__ int inverse[64];
   const int tid = threadIdx.x;
   if (tid < tokens * 8) inverse[sorted_lanes[tid]] = tid;
   __syncthreads();
@@ -1956,7 +1956,7 @@ extern "C" int hipengine_weighted_lanes_gated_bf16(
     const float* shared, const float* gate_logits, uint16_t* out,
     int64_t tokens, int64_t features, hipStream_t stream) {
   if (!values || !weights || !sorted_lanes || !shared || !gate_logits || !out ||
-      tokens < 1 || tokens > 4 || features < 1 || features > INT32_MAX / (tokens * 8)) {
+      tokens < 1 || tokens > 8 || features < 1 || features > INT32_MAX / (tokens * 8)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(weighted_lanes_gated_bf16_kernel,

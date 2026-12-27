@@ -16,6 +16,26 @@ from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
 
 
+# What a cycle costs before its first verified row, in units of one more row.
+# RX 7900 XTX, UD-IQ3_XXS: 12.0 to 17.8 ms for 2 to 8 rows, and 4 ms of drafting.
+FIXED_ROWS = 14.0
+
+
+def chain_length(scores, limit):
+    """How many drafted tokens to verify for the most output per unit of time.
+
+    ``scores`` holds the selector's logits, one row per position. The softmax
+    of the winner predicts well how often the target agrees, so the expected
+    output of a chain is the sum of the running products.
+    """
+    scores = np.asarray(scores[:limit], dtype=np.float64)
+    if not len(scores) or not np.isfinite(scores).all():
+        return limit
+    reach = np.cumprod(1.0 / np.exp(scores - scores.max(axis=1, keepdims=True)).sum(axis=1))
+    lengths = np.arange(1, len(scores) + 1)
+    return int(lengths[np.argmax((1.0 + np.cumsum(reach)) / (FIXED_ROWS + lengths + 1.0))])
+
+
 class MixedTaps(dict):
     """Stable destinations for one draft lifetime, including across resets."""
 
@@ -33,7 +53,8 @@ class Qwen4DFlash2Draft:
 
     _prefill_workspace = None
 
-    def __init__(self, target, path):
+    def __init__(self, target, path, *, adaptive=False):
+        self.adaptive = adaptive  # Whether a chain may be shorter than asked for.
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
         from hipengine.kernels.hip_gfx1100.quant.loom_q6 import draft_head_factory
 
@@ -172,7 +193,7 @@ class Qwen4DFlash2Draft:
     def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
         m = self.model
         self.tokens[0] = start_token
-        m._h2d(self.ids, self.tokens)
+        m._enqueue(self.ids, self.tokens)
         self.lookup(self.ids.ptr, self.embedding, m.block_hidden_a.ptr, 8, 2048, m.vocab_size,
                     runtime=self.runtime)
         hidden = m.forward_device(self.positions)
@@ -181,7 +202,9 @@ class Qwen4DFlash2Draft:
         else:
             m._d2d(self.pad.ptr, hidden, 7 * 2048 * 2)
             self.loom_head.launch(self.pad.ptr, self.head, m.logits.ptr, 7)
-        path, _ = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32))
+        path, scores = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32))
+        if self.adaptive:
+            draft_n_max = chain_length(scores, draft_n_max)
         return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
 
     def close(self):
@@ -191,19 +214,47 @@ class Qwen4DFlash2Draft:
 class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
     provider_name = 'qwen4_exp_dflash2'
     uses_mixed_taps = True
+    max_candidate_budget = 7  # The draft writes a block of eight: the root and these.
 
     def __init__(self, *, target_generator, config):
-        if not 1 <= config.candidate_budget <= 4:
-            raise ValueError('DFlash2 candidate budget must be in 1..4')
-        draft = Qwen4DFlash2Draft(target_generator.runner, Path(config.draft_model))
+        if not 1 <= config.candidate_budget <= self.max_candidate_budget:
+            raise ValueError('DFlash2 candidate budget must be in 1..7')
+        draft = Qwen4DFlash2Draft(target_generator.runner, Path(config.draft_model),
+                                  adaptive=config.adaptive_depth)
         super().__init__(target_generator=target_generator, config=config, draft_runner=draft)
         self._owns_runner = True
 
     def new_draft(self):
-        return Qwen4DFlash2Draft(self.target_generator.runner, Path(self.config.draft_model))
+        return Qwen4DFlash2Draft(self.target_generator.runner, Path(self.config.draft_model),
+                                 adaptive=self.config.adaptive_depth)
+
+    def record_widths(self, target, draft):
+        """Record the replay of every width now: 0.09 s each, on first use otherwise."""
+        widths = range(2, min(8, self.candidate_budget + 1) + 1)
+        starts = [16]
+        if target.index_states:
+            starts.append(int(target.index_states[0].dense_equivalent_limit) + 16)
+        previous = target.mixed_taps
+        try:
+            for start in starts:
+                if start + 8 > target.max_sequence_length:
+                    break
+                target.mixed_taps = None
+                target.reset()
+                target.prefill([0] * start)
+                target.mixed_taps = draft.taps
+                for rows in widths:
+                    target.verify_target_block_state_rows([0] * rows)
+                    target.commit_target_block_rows(1)
+                    draft.captured.clear()
+        finally:
+            target.mixed_taps = previous
+            draft.captured.clear()
+            target.reset()
 
     def capabilities(self):
-        return dict(super().capabilities(), transaction_mode='target_state_rows')
+        # Whoever loads this drafter wants it used: a request does not have to name it.
+        return dict(super().capabilities(), transaction_mode='target_state_rows', policy='automatic')
 
     def iter_generate(self, *args, **kwargs):
         target = kwargs.get('target') or self.target_generator.runner
@@ -219,5 +270,5 @@ class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
 register_speculative_provider(
     SpeculativeProviderKey(Qwen4DFlash2Provider.provider_name, 'qwen4_exp_gguf',
                            'hip_gfx1100', QWEN4_35B_A3B_QUANT),
-    Qwen4DFlash2Provider, candidate_budget=3,
+    Qwen4DFlash2Provider, candidate_budget=7,
 )

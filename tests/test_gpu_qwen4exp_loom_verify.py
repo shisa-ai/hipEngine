@@ -269,6 +269,8 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
             )
             executable = context.instantiate(manifest)
             runtime.memset(mid_hip, 0, 64 * 512 * 2)
+            # The clear runs on a HIP queue, which the PM4 queue does not wait for.
+            runtime.device_synchronize()
             executable.launch('pm4')
             runtime.device_synchronize()
             np.testing.assert_array_equal(read(mid_hip, (64, 512), 'u2'), expected)

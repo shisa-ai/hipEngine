@@ -2877,8 +2877,10 @@ __global__ void q8_gdn_verify_inputs_conv_kernel(
 // The 512->2048 pack8 projection keeps its per-column totals in shared memory
 // and immediately applies weighted_lanes_gated_bf16_kernel's arithmetic,
 // removing the shared_down F32 round trip and the combine launch.
+// The launch bound matters: without it 7 and 8 rows run out of registers and use
+// scratch memory, which PM4 replay cannot launch.
 template <int ROWS>
-__global__ void q8_shared_down_combine_kernel(
+__global__ __launch_bounds__(128, 2) void q8_shared_down_combine_kernel(
     const float* x, const uint8_t* weight,
     const uint16_t* routed_values, const float* routing_weights,
     const int64_t* sorted_lanes, const float* gate_logits,
@@ -2887,7 +2889,7 @@ __global__ void q8_shared_down_combine_kernel(
   constexpr int N = 2048;
   const int tid = threadIdx.x;
   __shared__ float totals[ROWS * 8];
-  __shared__ int inverse[32];
+  __shared__ int inverse[ROWS * 8];
   if (tid < ROWS * 8) inverse[sorted_lanes[tid]] = tid;
   gguf_k_pack8_rows_block<float, float, 8, ROWS, true>(
       x, weight, nullptr, K, N, blockIdx.x, totals);
@@ -7168,18 +7170,17 @@ extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
 extern "C" int hipengine_gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out(
     const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
     int64_t n, int64_t threads, hipStream_t stream) {
-  if (!x || !w || !y || rows < 2 || rows > 4 || k != 2048 || n <= 0 || n % 8 ||
+  if (!x || !w || !y || rows < 2 || rows > 8 || k != 2048 || n <= 0 || n % 8 ||
       n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
     return hipErrorInvalidValue;
   }
-  // Four rows use a smaller column tile to limit live accumulators.
-  if (rows == 4) {
-    q6_k_vocab_k2048_pair_dpp_kernel<4, 4><<<n / 4, 128, 0, stream>>>(x, w, y, n);
-  } else if (rows == 3) {
-    q6_k_vocab_k2048_pair_dpp_kernel<3, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
-  } else {
-    q6_k_vocab_k2048_pair_dpp_kernel<2, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+#define HE_VOCAB_ROWS(R) \
+    case R: q6_k_vocab_k2048_pair_dpp_kernel<R, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n); break;
+  switch (rows) {
+    HE_VOCAB_ROWS(2) HE_VOCAB_ROWS(3) HE_VOCAB_ROWS(4) HE_VOCAB_ROWS(5)
+    HE_VOCAB_ROWS(6) HE_VOCAB_ROWS(7) HE_VOCAB_ROWS(8)
   }
+#undef HE_VOCAB_ROWS
   return hipGetLastError();
 }
 
@@ -8506,6 +8507,10 @@ extern "C" int hipengine_qwen4_exp_shared_down_combine(
     SHARED_DOWN_COMBINE_CASE(2);
     SHARED_DOWN_COMBINE_CASE(3);
     SHARED_DOWN_COMBINE_CASE(4);
+    SHARED_DOWN_COMBINE_CASE(5);
+    SHARED_DOWN_COMBINE_CASE(6);
+    SHARED_DOWN_COMBINE_CASE(7);
+    SHARED_DOWN_COMBINE_CASE(8);
     default: return hipErrorInvalidValue;
   }
 #undef SHARED_DOWN_COMBINE_CASE
@@ -8522,6 +8527,10 @@ extern "C" int hipengine_qwen4_exp_shared_verify_gate(
     case 2: q8_shared_verify_gate_kernel<2><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 3: q8_shared_verify_gate_kernel<3><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 4: q8_shared_verify_gate_kernel<4><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 5: q8_shared_verify_gate_kernel<5><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 6: q8_shared_verify_gate_kernel<6><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 7: q8_shared_verify_gate_kernel<7><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 8: q8_shared_verify_gate_kernel<8><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     default: return hipErrorInvalidValue;
   }
   return hipGetLastError();

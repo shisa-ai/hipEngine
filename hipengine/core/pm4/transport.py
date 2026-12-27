@@ -88,6 +88,9 @@ class GraphSubmissionRequest:
     graph: int
     capture_stream: int
     timeout_seconds: float = 5.0
+    # Launches, by position, that read nothing written since the last barrier.
+    # A transport may run them beside their predecessors or ignore this.
+    overlaps: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         if not str(self.backend).strip():
@@ -238,6 +241,7 @@ def create_graph_submission(
     timeout_seconds: float = 5.0,
     env: Mapping[str, str] | None = None,
     submission_context: GraphSubmissionContext | None = None,
+    overlaps: frozenset[int] = frozenset(),
 ) -> GraphSubmission:
     """Instantiate the selected transport for one captured graph.
 
@@ -255,6 +259,7 @@ def create_graph_submission(
         graph=int(graph),
         capture_stream=int(stream),
         timeout_seconds=float(timeout_seconds),
+        overlaps=frozenset(overlaps),
     )
     if submission_context is not None:
         return submission_context.instantiate(request, selected)
@@ -454,6 +459,11 @@ class NativeGraphSubmissionContext:
         }
         if self.timestamps:
             instantiate_options["timestamps"] = True
+        if request.overlaps and selected == "pm4":
+            # Positions count launches in stream order, so the order must be that one.
+            if set(manifest.edges) != set(zip(manifest.order, manifest.order[1:])):
+                raise RuntimeError("overlapping launches need a graph from one stream")
+            instantiate_options["overlaps"] = request.overlaps
         executable = self.context.instantiate(manifest, **instantiate_options)
         self.last_native_instantiate_ns = time.perf_counter_ns() - instantiate_start_ns
         self.native_instantiate_ns_total += self.last_native_instantiate_ns

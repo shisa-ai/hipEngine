@@ -123,6 +123,15 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_mmq_prefill import (
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_pack8_gemv import (
     register_gguf_q8_0_pack8_gemv_kernels,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import (
+    DENSE_UNPACK_MIN_OUTPUTS,
+    DENSE_UNPACK_VARIANT,
+    dense_unpack_supported,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
+    WINDOW_DENSE_MAX_ROWS,
+    WINDOW_DENSE_VARIANT,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import (
     register_gguf_q8_0_dense_wide_kernels,
 )
@@ -3366,6 +3375,41 @@ def dense_small_n_session(enabled: bool | None):
     finally:
         _dense_small_n_session_enabled.reset(token)
 
+_dense_unpack_workspace: ContextVar[tuple[int, int] | None] = ContextVar(
+    "dense_unpack_workspace", default=None,
+)
+
+
+@contextlib.contextmanager
+def dense_unpack_session(ptr: int, nbytes: int):
+    """Lend storage for one FP16 weight; zero bytes keep the per-row kernels.
+
+    Launches on one stream may share it: each unpacks its weight and multiplies
+    before the next launch overwrites the storage.
+    """
+
+    token = _dense_unpack_workspace.set((int(ptr), int(nbytes)) if ptr and nbytes else None)
+    try:
+        yield
+    finally:
+        _dense_unpack_workspace.reset(token)
+
+
+def _dense_unpack_kernel(key: KernelKey, *, rows: int, in_features: int, out_features: int):
+    """The unpacking kernel for a projection that would otherwise run row by row."""
+
+    workspace = _dense_unpack_workspace.get()
+    if (workspace is None or key.layer != "linear" or key.variant != "prefill_f32_f32_out"
+            or rows < 2 or rows * out_features < DENSE_UNPACK_MIN_OUTPUTS
+            or not dense_unpack_supported(in_features, out_features, workspace[1])):
+        return None
+    unpack = replace(key, variant=DENSE_UNPACK_VARIANT)
+    if not is_registered(unpack):
+        return None
+    return resolve(backend=unpack.backend, layer=unpack.layer, quant=unpack.quant,
+                   variant=unpack.variant), workspace
+
+
 _DENSE_F16_GEMM_MIN_ROWS = 64
 # A 4-column matrix stays on the scalar GEMV: its cost is the activation
 # read, which the F32-input tile does not reduce (4096 rows, K=10240: 1.95 ms
@@ -4353,6 +4397,17 @@ def _raw_k_prefill_rowbatch_dispatch(
                 )
                 if is_registered(role_dispatch_key):
                     selected_variant = role_variant
+        # The session names one tile for every raw weight, but a quant may not
+        # implement it at this output dtype (Q8_0 owns ``coltile8`` F32 output;
+        # Q5_K/Q6_K do not). Keep that weight's own prefill kernel.
+        tile_key = KernelKey(
+            dispatch.key.backend, dispatch.key.layer, dispatch.key.quant,
+            selected_variant,
+        )
+        if not is_registered(tile_key):
+            _ensure_linear_kernel_registered(tile_key)
+            if not is_registered(tile_key):
+                return dispatch
     # Retirement is a row-slab question and this is the only point that knows
     # the final variant. A coltile or role override has replaced the row slab
     # with its own geometry, which this retirement does not cover, so only a
@@ -6135,6 +6190,7 @@ def _launch_gguf_linear_impl(
         _target_verifier_production_q4_rowtile_session_enabled.get(),
         _target_verifier_rowtile_chunk_child_enabled.get(),
         _dense_small_n_session_enabled.get(),
+        _window_decode_enabled.get(),
         threads is None or int(threads) in (0, 32),
     )
     cached = _DISPATCH_RESOLVE_CACHE.get(cache_key)
@@ -6164,6 +6220,8 @@ def _launch_gguf_linear_impl(
             use_gemv_decode=f_gemv,
             threads=threads,
         )
+        dispatch = _window_decode_dispatch(
+            dispatch, rows=rows, in_features=in_features, out_features=out_features)
         dispatch = _registered_variant_dispatch(
             dispatch,
             rows=rows,
@@ -6442,6 +6500,25 @@ def _launch_gguf_linear_impl(
         )
         _DISPATCH_RESOLVE_CACHE[cache_key] = cached
     abi, fn, dispatch_backend, layer, quant, variant = cached
+    if abi == "raw" and registered_variant is None and not threads:
+        unpack = _dense_unpack_kernel(
+            KernelKey(dispatch_backend, layer, quant, variant),
+            rows=rows, in_features=in_features, out_features=out_features,
+        )
+        if unpack is not None:
+            kernel, (work_ptr, work_nbytes) = unpack
+            _invalidate_wide_f16_pair()
+            _record_gguf_linear_dispatch(
+                backend=dispatch_backend, layer=layer, quant=quant, variant=DENSE_UNPACK_VARIANT,
+                abi=abi, rows=rows, in_features=in_features, out_features=out_features,
+                activation_dtype=activation_dtype, output_dtype=output_dtype,
+            )
+            _LAUNCH_ABI[abi](
+                kernel, weight, x_ptr, out_ptr, rows, in_features, out_features,
+                {"stream": stream, "runtime": runtime, "workspace_ptr": work_ptr,
+                 "workspace_nbytes": work_nbytes},
+            )
+            return
     # Only split the scalar F32 fallback. Keep specialized projections and
     # explicit variants intact. Resolve children normally so telemetry and
     # variant-scoped libraries describe the kernels that actually launch.
@@ -12685,6 +12762,34 @@ def _launch_raw_mmq_d4x2_f32(fn, weight, x_ptr, out_ptr, rows, in_features, out_
         out_features,
         **mmq_kwargs,
     )
+
+
+_window_decode_enabled: ContextVar[bool] = ContextVar("window_decode_enabled", default=False)
+
+
+@contextlib.contextmanager
+def window_decode_session(enabled: bool):
+    """Bind the owning profile's choice of whole-word one-row K-quant reads."""
+
+    token = _window_decode_enabled.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _window_decode_enabled.reset(token)
+
+
+def _window_decode_dispatch(
+    dispatch: GGUFLinearDispatch, *, rows: int, in_features: int, out_features: int,
+) -> GGUFLinearDispatch:
+    """Read a K-quant projection of a few rows in whole words under a production profile."""
+
+    if (dispatch.abi != "raw" or not 1 <= rows <= WINDOW_DENSE_MAX_ROWS
+            or dispatch.key.variant not in ("gemv_f32_f32_out", "prefill_f32_f32_out")
+            or in_features % 256 or out_features % 8
+            or not (_window_decode_enabled.get() or production_profile_enabled())):
+        return dispatch
+    window = replace(dispatch.key, variant=WINDOW_DENSE_VARIANT)
+    return GGUFLinearDispatch(window, dispatch.abi) if is_registered(window) else dispatch
 
 
 def _pack8_decode_dispatch(

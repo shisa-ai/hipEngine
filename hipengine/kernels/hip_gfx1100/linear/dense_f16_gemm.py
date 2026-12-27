@@ -24,6 +24,7 @@ _OUTPUT_NAME = "dense_f16_gemm.so"
 _SYMBOLS = {
     "f32": "hipengine_dense_f16_gemm_f32_f32w_f32_out",
     "bf16": "hipengine_dense_f16_gemm_f32_bf16w_f32_out",
+    "f16": "hipengine_dense_f16_gemm_f32_f16w_f32_out",
 }
 _F16_ACT_SYMBOLS = {
     "f32": "hipengine_dense_f16_gemm_f16_f32w_f32_out",
@@ -109,7 +110,7 @@ def _make(weight_dtype: str):
         # A declared F16 image of this exact activation buffer replaces the
         # in-kernel conversion; the kernel then stages the same F16 bytes.
         launch_symbol = symbol
-        if in_features % 64 == 0:
+        if in_features % 64 == 0 and weight_dtype in _F16_ACT_SYMBOLS:
             mirror_ptr = lookup_f16_mirror(x_ptr, rows * in_features)
             if mirror_ptr:
                 x_ptr, launch_symbol = mirror_ptr, _F16_ACT_SYMBOLS[weight_dtype]
@@ -134,6 +135,7 @@ def _make(weight_dtype: str):
 
 dense_f16_gemm_f32_f32w_f32_out = _make("f32")
 dense_f16_gemm_f32_bf16w_f32_out = _make("bf16")
+dense_f16_gemm_f32_f16w_f32_out = _make("f16")  # K must be a multiple of 64
 
 
 def _make_hilo(act_dtype: str, weight_dtype: str):
@@ -273,6 +275,7 @@ __all__ = [
     "dense_bf16_hilo_gemm_f32h_f32w_f32_out",
     "build_dense_f16_gemm",
     "dense_f16_gemm_f32_bf16w_f32_out",
+    "dense_f16_gemm_f32_f16w_f32_out",
     "dense_f16_gemm_f32_f32w_f32_out",
     "plan_dense_f16_gemm_build",
     "plan_router_hilo",

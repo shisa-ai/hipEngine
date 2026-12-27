@@ -77,6 +77,9 @@ class FakeRuntime:
         assert owned or src in self.allocations, (dst, src)
         self.copies.append((dst, int(nbytes), kind))
 
+    def memcpy_async(self, dst, src, nbytes, kind, stream=0) -> None:
+        self.memcpy(dst, src, nbytes, kind)
+
 
 class Recorder:
     def __init__(self) -> None:

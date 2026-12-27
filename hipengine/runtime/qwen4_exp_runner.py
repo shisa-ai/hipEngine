@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field, replace
 import contextvars
+from functools import partial
 import math
 import os
 import time
@@ -19,7 +20,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE, VERIFY_CAPTURE, StepReplay, verify_replay_plan
+from hipengine.runtime.qwen4_exp_step_replay import (
+    AR_CAPTURE, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
+)
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -27,6 +30,7 @@ from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
     copy_host_array_to_device,
+    enqueue_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -101,6 +105,7 @@ from hipengine.kernels.hip_gfx1100.moe.group_scatter import (
 )
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32,
+    argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
 from hipengine.kernels.hip_gfx1100.linear_attn.conv import (
@@ -204,6 +209,8 @@ from hipengine.runtime.gguf_linear import (
     _wide_packed_key,
     dense_f16_gemm_session,
     dense_small_n_session,
+    dense_unpack_session,
+    window_decode_session,
     dense_wide_tail_session,
     wide_f16_activation_pair,
     wide_f16_activation_enabled,
@@ -245,6 +252,15 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
+    IQ_EXPERT_GATE_UP_VARIANT,
+    IQ_EXPERT_GEMV_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_routed_gemm import (
+    IQ_ROUTED_QUANTS,
+    IQ_ROUTED_TILE_ROWS,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
@@ -288,17 +304,28 @@ from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
     GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
-    qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes, wide_q8_streamk_nbytes,
+    dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
+    wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.runtime.qwen4_exp_kv import (
+    holds_int8,
+    int8_attention,
+    int8_gather,
+    int8_workspace,
+    int8_writer,
+    kv_storage_dtype,
+    kv_token_bytes,
+    require_kv_storage,
+)
 
 
 def qwen4_exp_lm_head_variant(
     weight: GGUFDeviceWeight, rows: int, in_features: int, out_features: int,
 ) -> str | None:
     """Choose the registered single-row or verifier vocabulary projection."""
-    if not 1 <= rows <= 4 or (in_features, out_features) != (2048, 248320):
+    if not 1 <= rows <= 8 or (in_features, out_features) != (2048, 248320):
         return None
     if weight.spec.layout != LAYOUT_RAW_GGUF:
         return None
@@ -364,6 +391,8 @@ def _launch_qwen4_exp_dense_pair(
     with scope:
         for weight, output, n in ((weight_a, out_a_ptr, out_features_a),
                                   (weight_b, out_b_ptr, out_features_b)):
+            if output == out_b_ptr:
+                overlap_next(runtime, stream)
             _prefill_projection(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
@@ -1102,6 +1131,7 @@ class Qwen4ExpDenseAttentionState:
     runtime: HipRuntime
     closed: bool = False
     owns_position_context: bool = True
+    kv_storage: str = "bf16"
 
     @classmethod
     def allocate(
@@ -1114,6 +1144,7 @@ class Qwen4ExpDenseAttentionState:
         runtime: HipRuntime | None = None,
         position_view: DeviceBuffer | None = None,
         context_view: DeviceBuffer | None = None,
+        kv_storage: str = "bf16",
     ) -> "Qwen4ExpDenseAttentionState":
         if max_positions <= 0 or block_size <= 0 or kv_heads <= 0 or head_dim <= 0:
             raise ValueError("attention state dimensions must be positive")
@@ -1125,7 +1156,7 @@ class Qwen4ExpDenseAttentionState:
         buffers: list[DeviceBuffer] = []
         try:
             key_cache = malloc(
-                blocks * block_size * kv_heads * head_dim * 2,
+                blocks * block_size * kv_token_bytes(kv_storage, kv_heads, head_dim),
                 runtime=active_runtime,
             )
             buffers.append(key_cache)
@@ -1173,19 +1204,20 @@ class Qwen4ExpDenseAttentionState:
             block_table=block_tensor,
             live_counts=position_tensor,
             max_live_count=max_positions - 1,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(kv_storage),
         )
         decode_spans = KVLiveSpans.paged_uniform(
             block_table=block_tensor,
             live_counts=context_tensor,
             max_live_count=max_positions,
-            storage_dtype=DType.BF16,
+            storage_dtype=kv_storage_dtype(kv_storage),
         )
         return cls(
             key_cache, value_cache, block_table, position, context,
             append_spans, decode_spans, block_host, position_host, context_host,
             block_size, max_positions, active_runtime,
             owns_position_context=owns_position_context,
+            kv_storage=kv_storage,
         )
 
     def written_cache_bytes(self) -> int:
@@ -1321,6 +1353,7 @@ class Qwen4ExpQSAPrefillMetadata:
     score_blocks: int
     max_positions: int
     runtime: HipRuntime
+    storage_dtype: DType = DType.BF16
     closed: bool = False
     _uploaded_contiguous: tuple[int, int] | None = None
 
@@ -1381,6 +1414,7 @@ class Qwen4ExpQSAPrefillMetadata:
             score_capacity,
             attention_state.max_positions,
             attention_state.runtime,
+            storage_dtype=attention_state.append_spans.storage_dtype,
         )
 
     def set_contiguous(self, start_position: int, rows: int) -> None:
@@ -1441,7 +1475,7 @@ class Qwen4ExpQSAPrefillMetadata:
                 device,
             ),
             max_live_count=self.max_positions if decode else self.max_positions - 1,
-            storage_dtype=DType.BF16,
+            storage_dtype=self.storage_dtype,
         )
 
     def upload_selections(self, rows: int) -> None:
@@ -1579,7 +1613,9 @@ class Qwen4ExpQSAIndexDeviceState:
         # row, so it stays a field even though no engine path reads it.
         scores_host = np.empty(complete_blocks, dtype=np.float32)
         sizes = (
-            capacity * dimension * DType.FP32.itemsize,
+            # Whole pages, as in the K/V cache, so a batch slot can use this buffer.
+            int(attention_state.block_host.size) * attention_state.block_size
+            * dimension * DType.FP32.itemsize,
             member_host.nbytes,
             block_starts_init.nbytes,
             complete_blocks * dimension * DType.FP32.itemsize,
@@ -2871,22 +2907,45 @@ def run_qwen4_exp_dense_qsa_token_mixer(
         stream=stream,
         runtime=active_runtime,
     )
-    qwen35_write_paged_kv_f32_spans(
+    int8_kv = holds_int8(attention_state)
+    write_kv = (partial(int8_writer(weights), rows=1) if int8_kv else qwen35_write_paged_kv_f32_spans)
+    write_kv(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
         attention_state.value_cache.ptr,
         attention_state.append_spans,
-        attention_state.block_size,
-        kv_heads,
-        head_dim,
+        block_size=attention_state.block_size,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
         stream=stream,
         runtime=active_runtime,
     )
     if cache_only:
         return None
     gated_epilogue = False
-    if selected_positions is None:
+    if int8_kv:
+        sparse = selected_positions is not None
+        stride = (selected_positions.nbytes // DType.INT64.itemsize if sparse else context_limit)
+        int8_attention(weights)(
+            scratch.query.ptr,
+            attention_state.key_cache.ptr,
+            attention_state.value_cache.ptr,
+            selected_positions.ptr if sparse else 0,
+            index_state.selected_count.ptr if sparse else 0,
+            scratch.context.ptr,
+            attention_state.decode_spans,
+            rows=1,
+            selected_stride=stride,
+            block_size=attention_state.block_size,
+            query_heads=query_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            workspace=int8_workspace(scratch, rows=1, query_heads=query_heads, stride=stride),
+            stream=stream,
+            runtime=active_runtime,
+        )
+    elif selected_positions is None:
         qwen35_paged_full_attn_decode_context_bf16_spans(
             scratch.query.ptr,
             attention_state.key_cache.ptr,
@@ -3543,7 +3602,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             block_table_ptr=attention_state.block_table.ptr,
             block_size=attention_state.block_size, stream=stream)
 
-    qwen35_write_paged_kv_f32_batch_spans(
+    int8_kv = holds_int8(attention_state)
+    (int8_writer(weights) if int8_kv else qwen35_write_paged_kv_f32_batch_spans)(
         scratch.key.ptr,
         scratch.value_projected.ptr,
         attention_state.key_cache.ptr,
@@ -3559,7 +3619,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     if cache_only:
         return None
     dense_rows = max(0, min(count, index_state.dense_equivalent_limit - start))
-    qsa_flash = qsa_flash_prefill_selected(
+    qsa_flash = not int8_kv and qsa_flash_prefill_selected(
         weights.projections["attn_q"], qsa_flash_prefill_policy,
         dense_rows=dense_rows, head_dim=head_dim, kv_heads=kv_heads,
     )
@@ -3591,7 +3651,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 if owned is not None:
                     free(owned, runtime=active_runtime)
                 setattr(scratch, name, malloc(nbytes, runtime=active_runtime))
-        qwen4_exp_qsa_wmma_gather_kv_f16(
+        (int8_gather(weights) if int8_kv else qwen4_exp_qsa_wmma_gather_kv_f16)(
             attention_state.key_cache.ptr,
             attention_state.value_cache.ptr,
             metadata.spans(start_row=0, rows=1, decode=True),
@@ -3648,6 +3708,28 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             metadata.block_table_len,
             context_len,
             head_dim ** -0.5,
+            stream=stream,
+            runtime=active_runtime,
+        )
+    elif dense_rows and int8_kv:
+        stride = (min(index_state.dense_equivalent_limit, metadata.max_positions)
+                  if moving else start + dense_rows)
+        int8_attention(weights)(
+            scratch.query.ptr,
+            attention_state.key_cache.ptr,
+            attention_state.value_cache.ptr,
+            0,
+            0,
+            scratch.context.ptr,
+            metadata.spans(start_row=0, rows=dense_rows, decode=True),
+            rows=dense_rows,
+            selected_stride=stride,
+            block_size=attention_state.block_size,
+            query_heads=query_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            workspace=int8_workspace(
+                scratch, rows=dense_rows, query_heads=query_heads, stride=stride),
             stream=stream,
             runtime=active_runtime,
         )
@@ -3868,11 +3950,16 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32
             )
         if not qsa_wmma:
-            ordered_key = _ordered_narrow_qsa_key(
+            ordered_key = None if int8_kv else _ordered_narrow_qsa_key(
                 backend, sparse_rows, metadata.selection_capacity, attention_state.block_size,
                 query_heads, kv_heads, head_dim,
                 split_sparse=getattr(qsa_flash_prefill_policy, 'split_sparse', False))
             launch_kwargs = {}
+            if int8_kv:
+                sparse_attention_rows = int8_attention(weights)
+                launch_kwargs['workspace'] = int8_workspace(
+                    scratch, rows=sparse_rows, query_heads=query_heads,
+                    stride=metadata.selection_capacity)
             if ordered_key is not None:
                 sparse_attention_rows = resolve(
                     backend=ordered_key.backend, layer=ordered_key.layer,
@@ -3966,7 +4053,7 @@ def _qwen4_exp_gr_pending_write(
     `tests/test_gpu_qwen4exp_gr_write_norm.py`.
     """
 
-    if rows < 1024 and not (2 <= rows <= 4 and _VERIFY_GR_DECODE_ROWS.get()):
+    if rows < 1024 and not (2 <= rows <= 8 and _VERIFY_GR_DECODE_ROWS.get()):
         return None
     return (int(source_ptr), int(block_ptr), int(logits_ptr), False)
 
@@ -4264,7 +4351,7 @@ def run_qwen4_exp_gr_read(
     ):
         write_norm = None
         if (pending_write is not None and (branches, hidden) == (4, 2048)
-                and 1 <= rows <= 4):
+                and 1 <= rows <= 8):
             key = KernelKey(str(down_weight.backend), 'gr_write+gr_grouped_rmsnorm',
                             'bf16_f32', GR_WRITE_NORM_DECODE)
             if is_registered(key):
@@ -5152,8 +5239,9 @@ def q8_wmma_tiles(runner: Any, pair: object = _Q8_WMMA_TILES_UNSET):
         runner.q8_wmma_tiles = prior
 
 
+@contextlib.contextmanager
 def _qwen4_exp_q8_tile_scope(owner: Any):
-    """Bind the owner's Q8_0 tile pair for one execution entry.
+    """Bind the owner's Q8_0 tile pair and one-row window route for one entry.
 
     Every Qwen4Exp entry that can reach the Q8_0 dense WMMA prefill under an
     existing opt-in enters this, so the pair never depends on which entry the
@@ -5164,7 +5252,9 @@ def _qwen4_exp_q8_tile_scope(owner: Any):
     """
 
     pair = getattr(owner, "q8_wmma_tiles", None)
-    return wmma_tile_policy(*(pair if pair is not None else (None, None)))
+    with (wmma_tile_policy(*(pair if pair is not None else (None, None))),
+          window_decode_session(getattr(owner, "dense_unpack_enabled", False))):
+        yield
 
 
 # Q4 exact grouped gate/up gate. Production runs the exact grouped Q4_K gate/up
@@ -7382,15 +7472,26 @@ def q51_iu8_exact_enabled(owner: Any, enabled: bool | None):
 # runner's manifest selection; without it the grouped chains below are untouched.
 # Grouped prefill row counts each gate/up quant routes from, matching the
 # scopes the fast plan declares.
-_ROUTED_F16_MIN_ROWS = {"gguf_q4_k": 2, "gguf_q5_k": 64}
-_ROUTED_F16_GATE_UP_QUANTS = frozenset({"gguf_q4_k", "gguf_q5_k"})
+_ROUTED_F16_MIN_ROWS = {
+    "gguf_q4_k": 2, "gguf_q5_k": 64, **dict.fromkeys(IQ_ROUTED_QUANTS, 16),
+}
+_ROUTED_F16_GATE_UP_QUANTS = frozenset(_ROUTED_F16_MIN_ROWS)
 # (K alignment, largest macro tile): match the raw kernel ABI.
 _ROUTED_F16_DOWN_LAYOUTS = {
     "gguf_q5_1": (64, 64),
     "gguf_q8_0": (64, 64),
     "gguf_q5_k": (256, 48),
     "gguf_q6_k": (256, 64),
+    "gguf_q4_k": (256, 48),
+    **dict.fromkeys(IQ_ROUTED_QUANTS, (256, IQ_ROUTED_TILE_ROWS)),
 }
+
+
+def _routed_f16_registered(backend: str, gate_quant: str, down_quant: str) -> bool:
+    """Whether this backend has both routed products for one layer's quants."""
+
+    return all(is_registered(KernelKey(backend, "moe_linear", quant, variant)) for quant, variant in (
+        (gate_quant, ROUTED_F16_GATE_UP_VARIANT), (down_quant, ROUTED_F16_LINEAR_VARIANT)))
 
 
 @contextlib.contextmanager
@@ -7407,7 +7508,7 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     supported = (rows == 1 and AR_CAPTURE.get()) or (
-        2 <= rows <= 4 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
+        2 <= rows <= 8 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
     if not supported or (hidden, ffn) != (2048, 512):
         return None
     if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
@@ -7446,7 +7547,7 @@ def _verify_replay_kernel(backend: str):
 
 
 def _verify_combine_kernel(backend: str, rows: int, top_k: int):
-    if top_k != 8 or not 1 <= rows <= 4 or _GDN_STATE_ROWS_CAPTURE.get() is None:
+    if top_k != 8 or not 1 <= rows <= 8 or _GDN_STATE_ROWS_CAPTURE.get() is None:
         return None
     key = KernelKey(backend, 'weighted_lanes_sum+shared_gate_combine', 'bf16', 'top8')
     if not is_registered(key):
@@ -8042,13 +8143,21 @@ def _qwen4_exp_selected_gate_decode_variant(
 def _qwen4_exp_fused_gate_decode_key(
     *, backend: str, gate_quant: str, up_quant: str, rows: int, selected_rows: int,
     in_features: int, out_features: int, experts: int,
+    published: frozenset[str] = frozenset(),
 ) -> KernelKey | None:
-    if rows != 1 or gate_quant != up_quant:
+    if gate_quant != up_quant:
         return None
+    window = KernelKey(backend, "linear", gate_quant, IQ_EXPERT_GATE_UP_VARIANT)
+    window_ready = (gate_quant in published and in_features % 256 == 0
+                    and out_features % 8 == 0 and is_registered(window))
+    if rows != 1:
+        return window if window_ready else None
     if (selected_rows, in_features, out_features, experts) == (8, 2048, 512, 256):
         key = KernelKey(backend, "linear", gate_quant, Q4_GATE_DECODE_NATIVE_VARIANT)
         if is_registered(key):
             return key
+    if window_ready:
+        return window
     key = KernelKey(backend, "linear", gate_quant, "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out")
     return key if is_registered(key) else None
 
@@ -8057,7 +8166,11 @@ def _qwen4_exp_selected_down_decode_variant(
     *, backend: str, quant: str, rows: int, selected_rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
-    """Select the exact singleton or packed batch down projection."""
+    """Select the published window kernel, or the exact singleton or packed batch owner."""
+    if quant in published and in_features % 256 == 0 and out_features % 8 == 0:
+        key = KernelKey(backend, "linear", quant, IQ_EXPERT_GEMV_VARIANT)
+        if is_registered(key):
+            return key.variant
     if rows > 1 and (in_features, out_features) == (512, 2048):
         batch = _batch_selected_pack8_variant(
             backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
@@ -8410,6 +8523,39 @@ def run_qwen4_exp_moe(
         _qwen4_exp_router_producer_variant(rows, router_producer_variant),
         backend, rows, hidden, experts,
     )
+    # The shared expert reads only this layer's input, so a replay runs it beside
+    # the router and the routed experts instead of after them.
+    shared_gate_pair = _shared_verify_gate_kernel(
+        weights["shared_gate"], weights["shared_up"], rows, hidden, ffn)
+    scalar = weights["shared_gate_weight"]
+    fuse_scalar = (shared_gate_pair is not None
+                   and scalar.backend == weights["shared_gate"].backend
+                   and scalar.spec.layout == LAYOUT_DENSE_F32
+                   and scalar.spec.source.shape in ((hidden,), (1, hidden)))
+
+    def launch_shared_gate() -> None:
+        shared_gate_pair(
+            mixed_ptr, weights["shared_gate"].allocation("raw").tensor.ptr,
+            weights["shared_up"].allocation("raw").tensor.ptr,
+            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
+            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
+            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
+        )
+
+    def launch_shared_down() -> None:
+        launch_gguf_linear(
+            weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
+            rows, ffn, hidden,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=active_runtime,
+        )
+
+    shared_gate_early = shared_gate_pair is not None and recording_overlaps()
+    shared_down_early = shared_gate_early and rows == 1
+    if shared_gate_early:
+        launch_shared_gate()
+        overlap_next(active_runtime, stream)
     if router_variant is not None:
         router_logits = resolve(
             backend=backend,
@@ -8443,6 +8589,9 @@ def run_qwen4_exp_moe(
         mixed_ptr, scratch.hidden_bf16.ptr, rows, experts, experts, top_k, hidden,
         stream=stream, runtime=active_runtime,
     )
+    if shared_down_early:
+        launch_shared_down()
+        overlap_next(active_runtime, stream)
     compact = rows * top_k
 
     def selected_projection(
@@ -8525,6 +8674,7 @@ def run_qwen4_exp_moe(
         and hidden % 256 == 0
         and down_tile_max > 0
         and ffn % down_alignment == 0
+        and _routed_f16_registered(backend, weights["expert_gate"].spec.quant_key, down_quant)
     )
     grouped_iq_gate_up_key = _qwen4_exp_iq_grouped_gate_up_key(
         backend=backend,
@@ -8720,7 +8870,12 @@ def run_qwen4_exp_moe(
                         runtime=active_runtime,
                     )
                 else:
-                    for cohort_min, cohort_max, gate_up_tile_rows in _routed_f16_gate_up_cohorts(compact, experts):
+                    gate_up_cohorts = (
+                        ((0, _ROUTED_F16_ANY_ROWS, IQ_ROUTED_TILE_ROWS),)
+                        if gate_quant in IQ_ROUTED_QUANTS
+                        else _routed_f16_gate_up_cohorts(compact, experts)
+                    )
+                    for cohort_min, cohort_max, gate_up_tile_rows in gate_up_cohorts:
                         gate_up_capacity = _routed_f16_tile_map(
                             scratch,
                             compact=compact,
@@ -9165,8 +9320,13 @@ def run_qwen4_exp_moe(
                 stream=stream,
             )
         elif routed_f16 and not verify_gate:
-            down_work_queue = bool(routed_f16_work_queue and verify_map is None)
-            if verify_map is not None:
+            down_work_queue = bool(
+                routed_f16_work_queue and verify_map is None
+                and is_registered(KernelKey(backend, "moe_linear", down_quant,
+                                            ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT)))
+            if down_quant in IQ_ROUTED_QUANTS:
+                down_cohorts = ((0, _ROUTED_F16_ANY_ROWS, IQ_ROUTED_TILE_ROWS),)
+            elif verify_map is not None:
                 down_cohorts = (
                     (
                         0,
@@ -9526,6 +9686,7 @@ def run_qwen4_exp_moe(
             backend=backend, gate_quant=gate_weight.spec.quant_key,
             up_quant=up_weight.spec.quant_key, rows=rows, selected_rows=compact,
             in_features=hidden, out_features=ffn, experts=experts,
+            published=selected_down_decode_pack8,
         )
         dp4a_key = _qwen4_exp_q4_dp4a_decode_key(
             backend, gate_weight.spec.quant_key)
@@ -9770,18 +9931,10 @@ def run_qwen4_exp_moe(
                     runtime=active_runtime,
                 )
     gate, up = weights["shared_gate"], weights["shared_up"]
-    shared_pair = _shared_verify_gate_kernel(gate, up, rows, hidden, ffn)
-    scalar = weights['shared_gate_weight']
-    fuse_scalar = (shared_pair is not None and scalar.backend == gate.backend
-                   and scalar.spec.layout == LAYOUT_DENSE_F32
-                   and scalar.spec.source.shape in ((hidden,), (1, hidden)))
-    if shared_pair is not None:
-        shared_pair(
-            mixed_ptr, gate.allocation("raw").tensor.ptr, up.allocation("raw").tensor.ptr,
-            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
-            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
-            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
-        )
+    if shared_gate_early:
+        pass
+    elif shared_gate_pair is not None:
+        launch_shared_gate()
     else:
         _launch_qwen4_exp_dense_pair(
             gate, up, mixed_ptr, scratch.shared_gate.ptr, scratch.shared_up.ptr,
@@ -9793,7 +9946,7 @@ def run_qwen4_exp_moe(
         )
     shared_down = weights["shared_down"]
     fused_shared_combine = None
-    if (verify_combine is not None and 2 <= rows <= 4
+    if (verify_combine is not None and 2 <= rows <= 8
             and (hidden, ffn) == (2048, 512)
             and shared_down.spec.quant_key == 'gguf_q8_0'
             and shared_down.spec.layout == LAYOUT_RAW_GGUF
@@ -9824,13 +9977,8 @@ def run_qwen4_exp_moe(
             scratch.output.ptr, rows, stream=stream, runtime=active_runtime,
         )
     else:
-        launch_gguf_linear(
-            shared_down, scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
-            rows, ffn, hidden,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream, runtime=active_runtime,
-        )
+        if not shared_down_early:
+            launch_shared_down()
         # Both paths round the routed sum and shared output to BF16 before adding.
         if verify_combine is not None:
             verify_combine(
@@ -10169,6 +10317,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     q51_iu8_exact_enabled: bool | None = None,
     q5k_iu8_exact_enabled: bool | None = None,
     consumed_rows: tuple[int, ...] | None = None,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
 ) -> DeviceBuffer:
     """Execute one complete Qwen4Exp QSA+MoE prompt chunk.
 
@@ -10365,6 +10514,7 @@ def run_qwen4_exp_qsa_prefill_layer(
             routed_f16_work_queue=routed_f16_work_queue,
             q4_pair_prefill=q4_pair_prefill,
             q4_bundle_prefill=q4_bundle_prefill,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
             q5k_row4_prefill=q5k_row4_prefill,
             q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
@@ -11158,6 +11308,7 @@ def run_qwen4_exp_gdn_token_mixer(
             scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
             stream=stream, runtime=active_runtime,
         )
+        overlap_next(active_runtime, stream)
         if not try_qwen4_exp_gdn_coeff_pair(
             weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
             scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
@@ -11762,9 +11913,11 @@ class Qwen4ExpGGUFResidentModelRunner:
     # runner; an unbound runner keeps the parent route. This is the request's
     # own decision, not the effective one: a diagnostic scope may outrank it.
     mixed_taps = None
+    kv_storage: str = "bf16"
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
     dense_small_n_enabled: bool | None = None
+    dense_unpack_enabled: bool = False
     dense_wide_tail_variant: str | None = None
     # Same shape for the Q8 MMQ lane: the profile publishes which variant
     # siblings this runner's prefill may select. Publication is independent of
@@ -12085,6 +12238,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         raw_prefill_policy: RawPrefillPolicy | None = None,
         q8_dpp_reduction_enabled: bool | None = None,
         expert_grid_policy: ExpertGridPolicy | None = None,
+        kv_storage: str = "bf16",
     ) -> None:
         self.resident = resident
         self.config = resident.plan.config
@@ -12152,10 +12306,12 @@ class Qwen4ExpGGUFResidentModelRunner:
             status = getattr(ple_table, "page_cache_warm_status", None)
             self.ple_page_cache_warm = status() if callable(status) else {}
         self.max_sequence_length = int(max_sequence_length)
+        self.kv_storage = str(kv_storage)
         self.prefill_chunk_size = int(prefill_chunk_size)
         if self.prefill_chunk_size <= 0:
             raise ValueError("Qwen4Exp prefill_chunk_size must be positive")
         load_backend_kernel_package(self.backend)
+        require_kv_storage(self.backend, self.kv_storage)
         self.rebind_resident_weights()
         self.state: Qwen4ExpDecodeState | None = None
         self.gdn_scratch: Qwen4ExpGDNLayerScratch | None = None
@@ -12281,6 +12437,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 kv_heads=cfg.attention_kv_head_count,
                 head_dim=cfg.attention_key_length,
                 runtime=self.runtime,
+                kv_storage=self.kv_storage,
                 position_view=(
                     DeviceBuffer(
                         self._shared_position_context.ptr + 16 * index,
@@ -12372,6 +12529,19 @@ class Qwen4ExpGGUFResidentModelRunner:
             enabled=bool(self.dense_f16_pair_enabled),
         )
 
+    def _dense_unpack_storage(self) -> tuple[int, int]:
+        """The runner's storage for one unpacked weight, or zeros without the route."""
+
+        if not self.dense_unpack_enabled or not is_registered(
+                KernelKey(self.backend, "linear", "gguf_q6_k", DENSE_UNPACK_VARIANT)):
+            return 0, 0
+        buffer = getattr(self, "_dense_unpack_buffer", None)
+        if buffer is None:
+            buffer = malloc(dense_unpack_nbytes(self.config), runtime=self.runtime)
+            self._buffers.append(buffer)
+            self._dense_unpack_buffer = buffer
+        return buffer.ptr, buffer.nbytes
+
     @contextlib.contextmanager
     def _wide_f16_pair_scopes(self, workspace_scope, *, enabled: bool):
         """Bind this runner's projection decisions around its workspace.
@@ -12384,6 +12554,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         with (workspace_scope, wide_f16_pair_session(enabled),
               dense_f16_gemm_session(self.dense_f16_gemm_variants),
               dense_small_n_session(self.dense_small_n_enabled),
+              dense_unpack_session(*self._dense_unpack_storage()),
               dense_wide_tail_session(self.dense_wide_tail_variant)):
             yield
 
@@ -12803,14 +12974,20 @@ class Qwen4ExpGGUFResidentModelRunner:
                 and getattr(self, "_verify_rows_replay", False) == replay):
             return self._verify_rows_buffers
         assert self.state is not None
+        if replay:
+            # Growing it would drop every width recorded so far.
+            rows = 8
         cfg = self.config
         matrix, conv = self._state_row_strides()
         gdn_layers = len(self.gdn_bindings)
+        argmax_blocks = lm_head_argmax_stage1_blocks(cfg.vocab_size, threads=256)
         sizes = {
             "gdn_conv_rows": gdn_layers * rows * conv,
             "ple_conv": self.state.ple_conv.nbytes,
             "ple_out": rows * cfg.residual_width * DType.FP32.itemsize,
-            "argmax_ids": rows * DType.INT64.itemsize,
+            "argmax_ids": rows * DType.INT32.itemsize,
+            "argmax_values": rows * argmax_blocks * DType.FP32.itemsize,
+            "argmax_blocks": rows * argmax_blocks * DType.INT32.itemsize,
         }
         if replay:
             sizes["replay_records"] = (
@@ -12929,7 +13106,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         )
         try:
             last_residual_ptr, hidden_rows = self._prefill_chunk(
-                tokens, capture_hidden_seeds=True, defer_decode_position=compact
+                tokens, capture_hidden_seeds=not self.mixed_taps, defer_decode_position=compact
             )
         finally:
             if replay_token is not None:
@@ -12972,7 +13149,9 @@ class Qwen4ExpGGUFResidentModelRunner:
                 activation_dtype=GGUF_ACTIVATION_F32,
                 output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
             )
-        assert hidden_rows is not None
+        if hidden_rows is None:
+            # A draft that reads the captured layers on the device needs no rows here.
+            hidden_rows = np.empty((count, 0), dtype=np.float32)
         if capture_logits:
             logits = np.empty((count, cfg.vocab_size), dtype=np.float32)
             copy_device_to_host(
@@ -12986,18 +13165,12 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
         # The decode step's device argmax per row; only the ids come back.
         ids_buffer = buffers["argmax_ids"]
-        row_logits = cfg.vocab_size * DType.FP32.itemsize
-        for row in range(count):
-            argmax_f32(
-                output.logits_rows.ptr + row * row_logits,
-                self.argmax_block_values.ptr,
-                self.argmax_block_indices.ptr,
-                ids_buffer.ptr + row * DType.INT64.itemsize,
-                self.argmax_value.ptr,
-                cfg.vocab_size,
-                runtime=self.runtime,
-            )
-        ids = np.empty(count, dtype=np.int64)
+        argmax_f32_rows_i32(
+            output.logits_rows.ptr, buffers["argmax_values"].ptr,
+            buffers["argmax_blocks"].ptr, ids_buffer.ptr, None,
+            count, cfg.vocab_size, runtime=self.runtime,
+        )
+        ids = np.empty(count, dtype=np.int32)
         copy_device_to_host(host_array_ptr(ids), ids_buffer, ids.nbytes, runtime=self.runtime)
         return Qwen4ExpTargetVerifyResult(
             token_ids=tuple(int(token) for token in ids),
@@ -13475,7 +13648,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         host = self._shared_position_context_host
         host[0::2] = position
         host[1::2] = position + 1
-        copy_host_array_to_device(
+        enqueue_host_array_to_device(
             self._shared_position_context,
             host,
             runtime=self.runtime,
@@ -13905,7 +14078,11 @@ class Qwen4ExpGGUFResidentModelRunner:
         token_host = np.ascontiguousarray(token_ids, dtype=np.int64)
         if np.any(token_host < 0) or np.any(token_host >= cfg.vocab_size):
             raise ValueError("token_id is outside Qwen4Exp vocabulary")
-        copy_host_array_to_device(
+        # A block this small is a verify step: its uploads join the stream its
+        # readers follow on, and its few embedding rows need no helper thread.
+        small = count <= 8
+        upload = enqueue_host_array_to_device if small else copy_host_array_to_device
+        upload(
             self.prefill_token_ids,
             token_host,
             token_host.nbytes,
@@ -13987,7 +14164,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         def upload_ple(staged: np.ndarray) -> None:
             ple_telemetry = self.resident.ple_table.telemetry() is not None
             ple_h2d_started = time.perf_counter_ns() if ple_telemetry else 0
-            copy_host_array_to_device(
+            upload(
                 self.prefill_ple_embeddings,
                 staged,
                 staged.nbytes,
@@ -14003,7 +14180,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 )
 
         ple_prefetch: dict[str, ChunkRowPrefetcher | None] = {"prefetch": None}
-        if cfg.ple_layers:
+        if cfg.ple_layers and not small:
             ple_prefetch["prefetch"] = ChunkRowPrefetcher(
                 [
                     (
@@ -14167,6 +14344,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 residual_ptr = run_qwen4_exp_gdn_layer(
                     residual_ptr,
                     binding,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     conv_state_ptr=(
                         self.state.gdn_conv.ptr
                         + binding.gdn_state_index * gdn_conv_row_bytes
@@ -14258,6 +14436,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 residual_ptr = run_qwen4_exp_qsa_prefill_layer(
                     residual_ptr,
                     binding,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     gr_iu8_policy=self.gr_iu8_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,

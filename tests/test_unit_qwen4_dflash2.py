@@ -1,9 +1,10 @@
 """Only verified target rows may extend the DFlash2 context."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft
+from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft, chain_length
 from hipengine.speculative.registry import register_builtin_speculative_providers, resolve_speculative_provider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 
@@ -72,3 +73,25 @@ def test_commit_and_cancel(accepted):
     with pytest.raises(RuntimeError, match='capture'):
         draft.trim(14)
     assert called == [accepted]
+
+
+def _scores(*winners):
+    """Selector logits over 16 candidates whose winner has the given probability."""
+    rows = []
+    for p in winners:
+        rows.append(np.log([p] + [(1.0 - p) / 15] * 15))
+    return np.array(rows, dtype=np.float32)
+
+
+def test_a_confident_draft_is_verified_whole_and_a_doubtful_one_is_cut():
+    assert chain_length(_scores(*[0.99] * 7), 7) == 7
+    assert chain_length(_scores(*[0.99] * 7), 3) == 3
+    assert chain_length(_scores(0.95, 0.95, 0.1, 0.99, 0.99, 0.99, 0.99), 7) == 2
+    # One token always goes along: a cycle verifies at least two rows.
+    assert chain_length(_scores(*[0.0667] * 7), 7) == 1
+
+
+def test_scores_that_are_not_finite_do_not_choose():
+    scores = _scores(*[0.5] * 7)
+    scores[2, 3] = np.nan
+    assert chain_length(scores, 7) == 7
