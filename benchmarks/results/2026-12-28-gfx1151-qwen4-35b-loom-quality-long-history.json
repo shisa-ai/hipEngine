@@ -1,21 +1,19 @@
 {
   "kind": "hipengine_model_quality_gate",
   "schema_version": 2,
-  "created_at": "2026-12-27T14:34:22.397849+00:00",
+  "created_at": "2026-12-27T18:20:48.826780+00:00",
   "command": [
     "quality_gate.py",
     "--model",
     "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
     "--gold",
-    "/models/evals/release-013b/gold-long.jsonl",
+    "benchmarks/prompts/quality-gate-long-history-v1.jsonl",
     "--no-retrieval",
-    "--repeats",
-    "2",
     "--output",
-    "/models/evals/release-013b/wl/gate-qwen4-long.json"
+    "/models/evals/release-013b/wl/gate-qwen4-long-final.json"
   ],
   "source": {
-    "head": "f38178a37752d48ccb4f96f173a9464348d9bcbb",
+    "head": "f53b214d0d222f2782b8c5565057d682d8a13c29",
     "tracked_clean": true
   },
   "host": {
@@ -24,7 +22,7 @@
   },
   "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
   "corpora": {
-    "/models/evals/release-013b/gold-long.jsonl": "685e8831ad5f00cf3e4e14b9d89ab70f72055ee65227e54fc64be63243c6b874"
+    "benchmarks/prompts/quality-gate-long-history-v1.jsonl": "77e9e7df8811affba1208540a8773ad7018ebb92518da2577d0f35ca46bcb360"
   },
   "reference": {
     "requested_profile": "strict",
@@ -51,7 +49,7 @@
     "kv_storage": "bf16"
   },
   "identical_plans": false,
-  "elapsed_seconds": 876.1,
+  "elapsed_seconds": 1136.2,
   "limit": null,
   "passed": true,
   "checks": {
@@ -117,7 +115,7 @@
     "items": []
   },
   "determinism": {
-    "repeats": 2,
+    "repeats": 3,
     "texts": 48,
     "mismatches": []
   },
