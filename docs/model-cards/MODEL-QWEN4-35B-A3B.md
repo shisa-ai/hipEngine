@@ -156,6 +156,13 @@ to rule out a loss above 0.02. Retrieval is 16/16. Against the plan
 [without the F16 dense projections](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-quality-52-texts.json)
 the difference is 0.0005 ± 0.0021, no more than rounding.
 
+On a W7900 `UD-IQ3_XXS` passes with BF16 and INT8 K/V, at 0.0025 and 0.0028 worse
+than `strict` ([reports](../../benchmarks/results/2026-12-27-gfx1100-qwen4-quality-52-texts/README.md)).
+`UD-Q4_K_XL` is 0.0054 ± 0.0040 worse, just over the limit of 0.005. The FP16
+unpacking of dense weights for short prompts causes the difference to `gfx1151`. It
+stays on by a lead decision of 2026-12-27: prompts of 24 to 128 tokens are read 2 to 3
+times as fast, and a more precise version scored the same.
+
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.
 
