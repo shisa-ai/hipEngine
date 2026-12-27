@@ -2,6 +2,8 @@
 
 A kernel may not wait for workgroups of its own launch that have not started. They start when there is room, and another
 queue or another process can hold that room for any time. One wave is enough to stop a launch that needs the whole GPU.
+The launch may need less: the kernel this was written for took all of gfx1151 but half of a W7900, where it stopped beside
+more than 1536 waves. So the other work here holds three quarters of the GPU.
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ from tests.test_gpu_gguf_k_gemv import make_q8_0_weight
 
 OCCUPANT = """
 #include <hip/hip_runtime.h>
-// Holds one wave until the host says otherwise, or for some seconds if it never does.
+// Holds its waves until the host says otherwise, or for some seconds if it never does.
 __global__ void occupy(const unsigned int* release, unsigned int* started) {
   if (threadIdx.x == 0) __hip_atomic_store(started, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
   for (int i = 0; i < 6000000; ++i) {
@@ -26,7 +28,10 @@ __global__ void occupy(const unsigned int* release, unsigned int* started) {
   }
 }
 extern "C" int launch_occupant(const unsigned int* release, unsigned int* started, hipStream_t stream) {
-  occupy<<<1, 32, 0, stream>>>(release, started);
+  int pairs = 0;  // Of compute units, with 4 SIMDs of 16 waves.
+  const hipError_t status = hipDeviceGetAttribute(&pairs, hipDeviceAttributeMultiprocessorCount, 0);
+  if (status != hipSuccess) return static_cast<int>(status);
+  occupy<<<pairs * 48, 32, 0, stream>>>(release, started);
   return static_cast<int>(hipGetLastError());
 }
 """
@@ -53,7 +58,7 @@ def done(what, seconds=5.0) -> bool:
 
 @contextmanager
 def occupied(runtime, folder, ordinary):
-    """One wave stays on the GPU. Gives a stream where ``ordinary`` work runs beside it, and two questions about both."""
+    """Waves stay on three quarters of the GPU. Gives a stream where ``ordinary`` work runs beside it, and two questions about both."""
     from hipengine.core.build import build_hip
 
     source = folder / "occupant.hip"
@@ -71,13 +76,14 @@ def occupied(runtime, folder, ordinary):
 
     try:
         runtime.check(library.launch_occupant(device, device + 64, first))
-        assert done(lambda: words[16]), "the wave did not start"
-        for stream in others:  # Some share a hardware queue with the wave, and wait for it whatever they run.
+        assert done(lambda: words[16]), "the waves did not start"
+        time.sleep(0.05)  # The first has. The others follow within microseconds.
+        for stream in others:  # Some share a hardware queue with the waves, and wait for it whatever they run.
             ordinary(stream)
             if done(lambda: finished(stream), 0.5):
                 break
         else:
-            pytest.fail("no stream runs beside the wave")
+            pytest.fail("no stream runs beside the waves")
         yield stream, lambda: finished(stream), lambda: not finished(first)
     finally:
         words[0] = 1
