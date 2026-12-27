@@ -122,6 +122,13 @@ back the GDN rowsplit prefill instead also passes the gate but costs about 62%
 of prefill, so the production plan keeps it. `batch_invariant` has no plan and
 is refused.
 
+The plan of 2026-12-27 passes the gate on its extended corpus of 52 texts
+([report](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-quality-52-texts.json)):
+0.0012 ± 0.0038 nats/token worse than `strict` overall, 0.0039 ± 0.0121 in the
+worst category, Japanese, and 0.0003 ± 0.0122 better in mixed Japanese and
+English. Retrieval is 16/16. The run was on the Radeon 8060S, before the fused
+decode read kernel was removed.
+
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.
 
