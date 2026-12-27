@@ -10,6 +10,7 @@ import atexit
 import ctypes
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -95,6 +96,9 @@ class HipMemcpy3DParms(ctypes.Structure):
     ]
 
 
+HIP_ERROR_OUT_OF_MEMORY = 2
+
+
 class HipError(RuntimeError):
     """Raised when a HIP runtime call returns a non-success code."""
 
@@ -123,6 +127,9 @@ class HipRuntime:
     _zero_free_devices: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
     # Host ranges the caller page-locked, by start address; copies from them need no staging.
     _pinned_ranges: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # Owners of memory that they can do without, such as stored prompts. When an allocation fails,
+    # each is asked to free some, and returns whether it did.
+    reclaimers: list[Callable[[], bool]] = field(default_factory=list, init=False, repr=False, compare=False)
     _copy_staging_ptr: int = field(default=0, init=False, repr=False, compare=False)
     _copy_staging_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False)
@@ -137,7 +144,12 @@ class HipRuntime:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
         ptr = ctypes.c_void_p()
-        self.check(self.library.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes)))
+        while True:
+            result = self.library.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes))
+            if int(result) != HIP_ERROR_OUT_OF_MEMORY or not any(
+                    reclaim() for reclaim in tuple(self.reclaimers)):
+                break
+        self.check(result)
         return 0 if ptr.value is None else int(ptr.value)
 
     def free(self, ptr: int) -> None:

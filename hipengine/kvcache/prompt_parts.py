@@ -37,6 +37,18 @@ class Block:
     def to_device(self) -> HipMemcpyKind:
         return HipMemcpyKind.DEVICE_TO_DEVICE if self.extent is None else HipMemcpyKind.HOST_TO_DEVICE
 
+    @property
+    def from_device(self) -> HipMemcpyKind:
+        return HipMemcpyKind.DEVICE_TO_DEVICE if self.extent is None else HipMemcpyKind.DEVICE_TO_HOST
+
+    @classmethod
+    def on_host(cls, runtime: Any, arena: HostParkingArena, nbytes: int) -> Block:
+        block = cls(runtime, 0, nbytes)
+        if nbytes:
+            extent = arena.allocate(nbytes)
+            block.ptr, block.extent = extent.ptr, (arena, extent)
+        return block
+
     def move(self, arena: HostParkingArena) -> Block:
         """Move to the host, and return the device memory that it had. The owner has to release that.
 
@@ -96,9 +108,10 @@ class StoredState:
     and while it moves. Only ``release`` gives anything back.
     """
 
-    __slots__ = ("kept", "links", "answer", "_saving", "_owned")
+    __slots__ = ("kept", "links", "answer", "arena", "_saving", "_owned")
 
-    def __init__(self):
+    def __init__(self, arena: HostParkingArena | None = None):
+        self.arena = arena  # Where new blocks go, if not to the device.
         self.kept: dict[Any, Any] = {}
         self.links: set[Any] = set()  # The kinds that a later stored prompt continues.
         self.answer: Answer | None = None  # What the model answered to exactly this prompt.
@@ -110,9 +123,12 @@ class StoredState:
         return thing
 
     def block(self, runtime: Any, nbytes: int) -> Block | None:
-        """New device memory. None if there is none: generation needs it more than a later prompt."""
+        """New memory, on the device unless this state has an ``arena``. None if there is none: generation needs it
+        more than a later prompt."""
 
         try:
+            if self.arena is not None:
+                return self.own(Block.on_host(runtime, self.arena, nbytes), Block.free)
             return self.own(Block(runtime, runtime.malloc(nbytes) if nbytes else 0, nbytes), Block.free)
         except Exception as error:
             if not is_out_of_memory(error):
@@ -323,7 +339,7 @@ class CopiedRows(StatePart):
         if block is None:
             return None
         for held, saved, size in self._copies(block.ptr, start, end, cursor):
-            self.runtime.memcpy(saved, held, size, HipMemcpyKind.DEVICE_TO_DEVICE)
+            self.runtime.memcpy(saved, held, size, block.from_device)
         return block, start, end
 
     def restore(self, kept: Sequence[tuple[Block, int, int]], done: int, end: int) -> None:
@@ -467,7 +483,7 @@ class CopiedArrays(StatePart):
 
     def _copy(self, end: int, block: Block, *, back: bool) -> None:
         copy = getattr(self.runtime, "memcpy_async", None)  # In the order of the stream, with no wait on the host.
-        at, kind = block.ptr, block.to_device if back else HipMemcpyKind.DEVICE_TO_DEVICE
+        at, kind = block.ptr, block.to_device if back else block.from_device
         for live, size in self.arrays(end):
             pair = (live, at) if back else (at, live)
             if copy is None or block.extent is not None:  # Nobody waits for the device before host memory goes.
@@ -608,11 +624,11 @@ class SessionState:
         return common if common == len(held) or self.rewinds(len(held)) else 0
 
     def save(self, start: int, end: int, cursor: int, discard: Callable[[StoredState], None], *,
-             window: bool = False) -> StoredState | None:
+             window: bool = False, arena: HostParkingArena | None = None) -> StoredState | None:
         """The state at ``end``, after what is stored up to ``start``, of a session that stands at ``cursor``.
-        ``discard`` gets one that is not complete."""
+        ``discard`` gets one that is not complete. With an ``arena`` it goes straight to the host."""
 
-        stored = StoredState()
+        stored = StoredState(arena)
         try:
             if stored.add((*(self._all() if window else self.parts), *self.late), start, end, cursor):
                 return stored
