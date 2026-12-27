@@ -688,6 +688,7 @@ def make_qwen4_exp_ar_batch_runner(
     batch.q51_exact_grouped_down = bool(
         getattr(generator, "q51_exact_grouped_down", True))
     batch.moe_decode_warp = getattr(generator, "moe_decode_warp", frozenset())
+    batch.dense_unpack_enabled = getattr(generator, "dense_unpack_enabled", False)
     batch.selected_down_decode_pack8 = getattr(generator, "selected_down_decode_pack8", frozenset())
     batch.routed_f16_enabled = bool(getattr(generator, "routed_f16_enabled", False))
     batch.q51_wmma_down = bool(getattr(generator, "q51_wmma_down", False))

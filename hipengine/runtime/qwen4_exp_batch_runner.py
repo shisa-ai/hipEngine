@@ -1137,6 +1137,7 @@ class Qwen4ExpGGUFBatchRunner:
     routed_f16_enabled: bool = False
     moe_decode_warp: frozenset[str] = frozenset()
     selected_down_decode_pack8: frozenset[str] = frozenset()
+    dense_unpack_enabled: bool = False
     # The chain's non-expertgrid fallback rung: every plan publishes the out8
     # owner, and the output1 base is a diagnostic binding on one runner.
     q51_out8: bool = True

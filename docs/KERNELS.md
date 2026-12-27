@@ -282,6 +282,10 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_q8_0_raw_to_t16.hip` | Repack raw Q8_0 weights into T16 storage. |
 | `quant/gguf_iq_dense.hip` | Raw IQ/Q3 dense projections and Q3_K embedding lookup. IQ4_XS local32 uses eight output columns per block for a scalar projection and four for rows 2–4, except that gfx1151 native single-request verification uses two columns for four rows at K5120/N17408 and K17408/N5120. The gfx1151 scalar gate/up pair uses four columns at K5120/N17408 and eight elsewhere. Tile width does not change the per-column reduction or rounding. The strict 256-element owner on gfx1151 loads each k step's payload bytes before decoding any column; the per-element rounding sequence is unchanged. |
 | `quant/gguf_iq_gemv.hip` | Raw IQ selected-expert projections. |
+| `quant/gguf_iq_window.h` | The decoder that `gguf_iq_expert_decode` and `gguf_iq_routed_gemm` share. It unpacks eight values of an IQ4_XS, IQ3_S, IQ3_XXS, Q4_K, Q5_K or Q6_K block from whole words. |
+| `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
+| `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
+| `quant/gguf_dense_unpack.hip` | Prefill. Unpacks one Q4_K, Q5_K, Q6_K or Q8_0 matrix to FP16 in storage the runner lends, then multiplies with `linear/dense_f16_gemm`. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
 | `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill. On gfx1151, bulk IQ3_S, IQ4_NL, and Q3_K shapes can share weight expansion across waves. Qualified IQ4_XS projections use the same cooperative kernel with activations cast once into resident FP16 scratch; inline conversion and per-slot strict routes remain available. On gfx1151, IQ4_XS projections of 8 to 64 rows run the one-row-tile variant of that kernel (`coop64_r1`), which does not change the per-output arithmetic. |
 | `quant/gguf_k_mmq_prefill.hip` | Activation quantization and integer Q5_K/Q6_K prefill projections. |
@@ -531,7 +535,11 @@ hipengine/kernels/hip_gfx1100/
 ├── quant/
 │   ├── gguf_expert_pack8_gemv.hip
 │   ├── gguf_iq2_xs_mmq_prefill.hip
+│   ├── gguf_dense_unpack.hip
+│   ├── gguf_iq_expert_decode.hip
 │   ├── gguf_iq_gemv.hip
+│   ├── gguf_iq_routed_gemm.hip
+│   ├── gguf_iq_window.h
 │   ├── qwen4_exp_q5_1.hip
 │   ├── qwen4_exp_routed_f16.hip
 │   ├── gguf_iq_selected_prefill.hip

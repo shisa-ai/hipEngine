@@ -750,6 +750,20 @@ extern "C" int hipengine_dense_f16_gemm_f16_f16w_f32_out(
   return static_cast<int>(hipGetLastError());
 }
 
+// FP32 activations and F16 weights on the 128x128 tile.
+extern "C" int hipengine_dense_f16_gemm_f32_f16w_f32_out(
+    const float* x, const void* weight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !weight || !out || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || (in_features % 64) != 0 || rows > INT32_MAX ||
+      in_features > INT32_MAX || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  return launch_staged<half_t, 128, 128, 2>(
+      x, static_cast<const half_t*>(weight), out, rows, in_features,
+      out_features, stream);
+}
+
 // F16 activations (an image of the FP32 buffer, half(value) per element) with
 // FP32 or BF16 weights: the staged 128x128 kernel without the activation
 // conversion, so the products are those of the FP32-activation entry points.

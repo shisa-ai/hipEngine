@@ -204,6 +204,8 @@ from hipengine.runtime.gguf_linear import (
     _wide_packed_key,
     dense_f16_gemm_session,
     dense_small_n_session,
+    dense_unpack_session,
+    window_decode_session,
     dense_wide_tail_session,
     wide_f16_activation_pair,
     wide_f16_activation_enabled,
@@ -245,6 +247,15 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
+    IQ_EXPERT_GATE_UP_VARIANT,
+    IQ_EXPERT_GEMV_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_routed_gemm import (
+    IQ_ROUTED_QUANTS,
+    IQ_ROUTED_TILE_ROWS,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
@@ -288,7 +299,8 @@ from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
     GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
-    qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes, wide_q8_streamk_nbytes,
+    dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
+    wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
@@ -5150,8 +5162,9 @@ def q8_wmma_tiles(runner: Any, pair: object = _Q8_WMMA_TILES_UNSET):
         runner.q8_wmma_tiles = prior
 
 
+@contextlib.contextmanager
 def _qwen4_exp_q8_tile_scope(owner: Any):
-    """Bind the owner's Q8_0 tile pair for one execution entry.
+    """Bind the owner's Q8_0 tile pair and one-row window route for one entry.
 
     Every Qwen4Exp entry that can reach the Q8_0 dense WMMA prefill under an
     existing opt-in enters this, so the pair never depends on which entry the
@@ -5162,7 +5175,9 @@ def _qwen4_exp_q8_tile_scope(owner: Any):
     """
 
     pair = getattr(owner, "q8_wmma_tiles", None)
-    return wmma_tile_policy(*(pair if pair is not None else (None, None)))
+    with (wmma_tile_policy(*(pair if pair is not None else (None, None))),
+          window_decode_session(getattr(owner, "dense_unpack_enabled", False))):
+        yield
 
 
 # Q4 exact grouped gate/up gate. Production runs the exact grouped Q4_K gate/up
@@ -7380,15 +7395,26 @@ def q51_iu8_exact_enabled(owner: Any, enabled: bool | None):
 # runner's manifest selection; without it the grouped chains below are untouched.
 # Grouped prefill row counts each gate/up quant routes from, matching the
 # scopes the fast plan declares.
-_ROUTED_F16_MIN_ROWS = {"gguf_q4_k": 2, "gguf_q5_k": 64}
-_ROUTED_F16_GATE_UP_QUANTS = frozenset({"gguf_q4_k", "gguf_q5_k"})
+_ROUTED_F16_MIN_ROWS = {
+    "gguf_q4_k": 2, "gguf_q5_k": 64, **dict.fromkeys(IQ_ROUTED_QUANTS, 16),
+}
+_ROUTED_F16_GATE_UP_QUANTS = frozenset(_ROUTED_F16_MIN_ROWS)
 # (K alignment, largest macro tile): match the raw kernel ABI.
 _ROUTED_F16_DOWN_LAYOUTS = {
     "gguf_q5_1": (64, 64),
     "gguf_q8_0": (64, 64),
     "gguf_q5_k": (256, 48),
     "gguf_q6_k": (256, 64),
+    "gguf_q4_k": (256, 48),
+    **dict.fromkeys(IQ_ROUTED_QUANTS, (256, IQ_ROUTED_TILE_ROWS)),
 }
+
+
+def _routed_f16_registered(backend: str, gate_quant: str, down_quant: str) -> bool:
+    """Whether this backend has both routed products for one layer's quants."""
+
+    return all(is_registered(KernelKey(backend, "moe_linear", quant, variant)) for quant, variant in (
+        (gate_quant, ROUTED_F16_GATE_UP_VARIANT), (down_quant, ROUTED_F16_LINEAR_VARIANT)))
 
 
 @contextlib.contextmanager
@@ -8040,13 +8066,21 @@ def _qwen4_exp_selected_gate_decode_variant(
 def _qwen4_exp_fused_gate_decode_key(
     *, backend: str, gate_quant: str, up_quant: str, rows: int, selected_rows: int,
     in_features: int, out_features: int, experts: int,
+    published: frozenset[str] = frozenset(),
 ) -> KernelKey | None:
-    if rows != 1 or gate_quant != up_quant:
+    if gate_quant != up_quant:
         return None
+    window = KernelKey(backend, "linear", gate_quant, IQ_EXPERT_GATE_UP_VARIANT)
+    window_ready = (gate_quant in published and in_features % 256 == 0
+                    and out_features % 8 == 0 and is_registered(window))
+    if rows != 1:
+        return window if window_ready else None
     if (selected_rows, in_features, out_features, experts) == (8, 2048, 512, 256):
         key = KernelKey(backend, "linear", gate_quant, Q4_GATE_DECODE_NATIVE_VARIANT)
         if is_registered(key):
             return key
+    if window_ready:
+        return window
     key = KernelKey(backend, "linear", gate_quant, "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out")
     return key if is_registered(key) else None
 
@@ -8055,7 +8089,11 @@ def _qwen4_exp_selected_down_decode_variant(
     *, backend: str, quant: str, rows: int, selected_rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
-    """Select the exact singleton or packed batch down projection."""
+    """Select the published window kernel, or the exact singleton or packed batch owner."""
+    if quant in published and in_features % 256 == 0 and out_features % 8 == 0:
+        key = KernelKey(backend, "linear", quant, IQ_EXPERT_GEMV_VARIANT)
+        if is_registered(key):
+            return key.variant
     if rows > 1 and (in_features, out_features) == (512, 2048):
         batch = _batch_selected_pack8_variant(
             backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
@@ -8523,6 +8561,7 @@ def run_qwen4_exp_moe(
         and hidden % 256 == 0
         and down_tile_max > 0
         and ffn % down_alignment == 0
+        and _routed_f16_registered(backend, weights["expert_gate"].spec.quant_key, down_quant)
     )
     grouped_iq_gate_up_key = _qwen4_exp_iq_grouped_gate_up_key(
         backend=backend,
@@ -8718,7 +8757,12 @@ def run_qwen4_exp_moe(
                         runtime=active_runtime,
                     )
                 else:
-                    for cohort_min, cohort_max, gate_up_tile_rows in _routed_f16_gate_up_cohorts(compact, experts):
+                    gate_up_cohorts = (
+                        ((0, _ROUTED_F16_ANY_ROWS, IQ_ROUTED_TILE_ROWS),)
+                        if gate_quant in IQ_ROUTED_QUANTS
+                        else _routed_f16_gate_up_cohorts(compact, experts)
+                    )
+                    for cohort_min, cohort_max, gate_up_tile_rows in gate_up_cohorts:
                         gate_up_capacity = _routed_f16_tile_map(
                             scratch,
                             compact=compact,
@@ -9163,8 +9207,13 @@ def run_qwen4_exp_moe(
                 stream=stream,
             )
         elif routed_f16 and not verify_gate:
-            down_work_queue = bool(routed_f16_work_queue and verify_map is None)
-            if verify_map is not None:
+            down_work_queue = bool(
+                routed_f16_work_queue and verify_map is None
+                and is_registered(KernelKey(backend, "moe_linear", down_quant,
+                                            ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT)))
+            if down_quant in IQ_ROUTED_QUANTS:
+                down_cohorts = ((0, _ROUTED_F16_ANY_ROWS, IQ_ROUTED_TILE_ROWS),)
+            elif verify_map is not None:
                 down_cohorts = (
                     (
                         0,
@@ -9524,6 +9573,7 @@ def run_qwen4_exp_moe(
             backend=backend, gate_quant=gate_weight.spec.quant_key,
             up_quant=up_weight.spec.quant_key, rows=rows, selected_rows=compact,
             in_features=hidden, out_features=ffn, experts=experts,
+            published=selected_down_decode_pack8,
         )
         dp4a_key = _qwen4_exp_q4_dp4a_decode_key(
             backend, gate_weight.spec.quant_key)
@@ -10167,6 +10217,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     q51_iu8_exact_enabled: bool | None = None,
     q5k_iu8_exact_enabled: bool | None = None,
     consumed_rows: tuple[int, ...] | None = None,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
 ) -> DeviceBuffer:
     """Execute one complete Qwen4Exp QSA+MoE prompt chunk.
 
@@ -10363,6 +10414,7 @@ def run_qwen4_exp_qsa_prefill_layer(
             routed_f16_work_queue=routed_f16_work_queue,
             q4_pair_prefill=q4_pair_prefill,
             q4_bundle_prefill=q4_bundle_prefill,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
             q5k_row4_prefill=q5k_row4_prefill,
             q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
@@ -11763,6 +11815,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
     dense_small_n_enabled: bool | None = None
+    dense_unpack_enabled: bool = False
     dense_wide_tail_variant: str | None = None
     # Same shape for the Q8 MMQ lane: the profile publishes which variant
     # siblings this runner's prefill may select. Publication is independent of
@@ -12370,6 +12423,19 @@ class Qwen4ExpGGUFResidentModelRunner:
             enabled=bool(self.dense_f16_pair_enabled),
         )
 
+    def _dense_unpack_storage(self) -> tuple[int, int]:
+        """The runner's storage for one unpacked weight, or zeros without the route."""
+
+        if not self.dense_unpack_enabled or not is_registered(
+                KernelKey(self.backend, "linear", "gguf_q6_k", DENSE_UNPACK_VARIANT)):
+            return 0, 0
+        buffer = getattr(self, "_dense_unpack_buffer", None)
+        if buffer is None:
+            buffer = malloc(dense_unpack_nbytes(self.config), runtime=self.runtime)
+            self._buffers.append(buffer)
+            self._dense_unpack_buffer = buffer
+        return buffer.ptr, buffer.nbytes
+
     @contextlib.contextmanager
     def _wide_f16_pair_scopes(self, workspace_scope, *, enabled: bool):
         """Bind this runner's projection decisions around its workspace.
@@ -12382,6 +12448,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         with (workspace_scope, wide_f16_pair_session(enabled),
               dense_f16_gemm_session(self.dense_f16_gemm_variants),
               dense_small_n_session(self.dense_small_n_enabled),
+              dense_unpack_session(*self._dense_unpack_storage()),
               dense_wide_tail_session(self.dense_wide_tail_variant)):
             yield
 
@@ -14165,6 +14232,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 residual_ptr = run_qwen4_exp_gdn_layer(
                     residual_ptr,
                     binding,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     conv_state_ptr=(
                         self.state.gdn_conv.ptr
                         + binding.gdn_state_index * gdn_conv_row_bytes
@@ -14256,6 +14324,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 residual_ptr = run_qwen4_exp_qsa_prefill_layer(
                     residual_ptr,
                     binding,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     gr_iu8_policy=self.gr_iu8_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,

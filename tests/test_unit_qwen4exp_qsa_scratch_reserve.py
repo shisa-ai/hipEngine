@@ -21,7 +21,7 @@ def test_qsa_wmma_reserve_matches_buffer_recipe(context, chunk):
 def test_admission_counts_shared_qsa_buffers_once_per_runner():
     from hipengine.loading.qwen4_exp_context import resolve_qwen4_exp_context
     from hipengine.loading.qwen4_exp_scratch import (
-        qwen4_exp_scratch_breakdown, qwen4_exp_wide_f16_activation_nbytes,
+        dense_unpack_nbytes, qwen4_exp_scratch_breakdown, qwen4_exp_wide_f16_activation_nbytes,
     )
 
     cfg = config()
@@ -35,7 +35,7 @@ def test_admission_counts_shared_qsa_buffers_once_per_runner():
         cfg, context_tokens=context, prefill_chunk_size=chunk)
     qsa = 4 * context * cfg.attention_kv_head_count * cfg.attention_key_length + 4 * chunk * 5
     plan = resolve_qwen4_exp_context(residency, available_device_bytes=128 << 30, **kwargs)
-    assert plan.scratch_bytes == 2 * (base + cast + qsa)
+    assert plan.scratch_bytes == 2 * (base + cast + qsa + dense_unpack_nbytes(cfg))
     with pytest.raises(MemoryError):
         resolve_qwen4_exp_context(residency, available_device_bytes=plan.required_bytes - 1, **kwargs)
 
