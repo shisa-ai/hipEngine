@@ -114,3 +114,42 @@ def test_explicit_pair_is_used_as_given() -> None:
     plugin = _Plugin("qwen4_exp_mtp", head="/models/head.gguf")
     assert _owner(plugin, provider="dflash", draft_model="d") == ("dflash", "d")
     assert plugin.discovered == 0
+
+
+@pytest.fixture
+def headers(monkeypatch):
+    """Describe a file by its name: ``dflash*`` is a block drafter."""
+
+    def load(path):
+        name = Path(path).name
+        if not Path(path).exists():
+            raise FileNotFoundError(path)
+        block = name.startswith("dflash")
+        return SimpleNamespace(path=Path(path), metadata={
+            "general.architecture": "dflash" if block else "qwen4exp",
+            **({"dflash.selector_rank": 256} if block else {})})
+
+    monkeypatch.setattr(gguf, "load_gguf_index", load)
+    monkeypatch.setattr(
+        mtp_gguf, "validate_qwen4_exp_mtp_gguf",
+        lambda infos, *, layout: SimpleNamespace(passed=infos[0].path.name.startswith("mtp-ok")))
+
+
+def test_a_shipped_block_drafter_comes_first_on_gfx1100(tmp_path, headers) -> None:
+    shard_dir = _target(tmp_path)
+    head = _touch(shard_dir.parent / "MTP" / "mtp-ok.gguf")
+    block = _touch(shard_dir.parent / "MTP" / "dflash-model.gguf")
+
+    def owner(backend, **options):
+        return llm._resolve_speculative_owner(**{**dict(
+            provider=None, draft_model=None, model_plugin=QWEN4_EXP_GGUF, model=str(shard_dir),
+            speculative_mtp_serving=None, backend=backend), **options})
+
+    assert owner("hip_gfx1100") == ("qwen4_exp_dflash2", str(block.resolve()))
+    assert owner("hip_gfx1151") == ("qwen4_exp_mtp", str(head.resolve()))
+    assert owner("hip_gfx1100", speculative_mtp_serving="off") == (None, None)
+    # A named file brings its own provider.
+    assert owner("hip_gfx1151", draft_model=str(block)) == ("qwen4_exp_dflash2", str(block))
+    assert owner("hip_gfx1100", draft_model=str(head)) == ("qwen4_exp_mtp", str(head))
+    block.unlink()
+    assert owner("hip_gfx1100") == ("qwen4_exp_mtp", str(head.resolve()))

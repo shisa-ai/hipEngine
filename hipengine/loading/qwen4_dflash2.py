@@ -7,7 +7,7 @@ def load_qwen4_dflash2(path, target):
     reader = GGUFReader(path)
     meta = reader.info.metadata
     expected = {
-        'general.architecture': 'dflash', 'dflash.target_feature': 'hc_mixed',
+        'general.architecture': 'dflash',
         'dflash.block_size': 8, 'dflash.embedding_length': 2048,
         'dflash.feed_forward_length': 6144, 'dflash.attention.head_count': 16,
         'dflash.attention.head_count_kv': 2, 'dflash.attention.key_length': 128,
@@ -16,6 +16,9 @@ def load_qwen4_dflash2(path, target):
         'dflash.selector_rank': 256, 'dflash.selector_top_k': 16,
         'dflash.attention.causal': True,
     }
+    # A draft for this target reads its mixed hyper-connections. Some files say so.
+    if meta.get('dflash.target_feature', 'hc_mixed') != 'hc_mixed':
+        raise ValueError(f"DFlash2 cannot read target feature {meta['dflash.target_feature']}")
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f'DFlash2 requires {key}={value}, got {meta.get(key)}')

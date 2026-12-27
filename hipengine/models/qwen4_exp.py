@@ -225,6 +225,32 @@ class Qwen4ExpGGUFModel:
 
         return discover_qwen4_exp_mtp_sidecar(model_path)
 
+    def resolve_block_draft(self, model_path: str, *, backend: str):
+        """Find a DFlash2 drafter shipped beside the target, where it is the better default.
+
+        It is on gfx1100. The gfx1151 default stays the MTP head, which it was
+        measured with.
+        """
+
+        from hipengine.loading.qwen4_exp_mtp_gguf import (
+            discover_qwen4_exp_mtp_sidecar, is_qwen4_dflash2)
+
+        if backend != "hip_gfx1100":
+            return None
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2)
+
+    def speculative_provider_for(self, draft_model: str) -> str:
+        """The provider that runs this draft file, by what the file is."""
+
+        from hipengine.loading.gguf import load_gguf_index
+        from hipengine.loading.qwen4_exp_mtp_gguf import is_qwen4_dflash2
+
+        try:
+            block = is_qwen4_dflash2(load_gguf_index(draft_model))
+        except (OSError, ValueError):
+            block = False  # The provider names what is wrong with the file.
+        return "qwen4_exp_dflash2" if block else str(self.speculative_mtp_provider)
+
     def layer_sequence(self) -> tuple[str, ...]:
         """Return representative GDN/PLE and QSA paths for fusion planning."""
 

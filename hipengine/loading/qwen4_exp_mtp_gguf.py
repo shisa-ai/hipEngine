@@ -24,7 +24,7 @@ from collections import Counter
 from dataclasses import dataclass
 from math import isclose
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from hipengine.loading.gguf import GGUFModelInfo, GGUFTensorInfo
 from hipengine.loading.qwen4_exp_gguf import (
@@ -626,8 +626,24 @@ def build_qwen4_exp_mtp_gguf_map(
     )
 
 
-def discover_qwen4_exp_mtp_sidecar(model_path: str | Path) -> Path | None:
+def _is_mtp_head(info) -> bool:
+    return any(validate_qwen4_exp_mtp_gguf((info,), layout=layout).passed for layout in MTP_LAYOUTS)
+
+
+def is_qwen4_dflash2(info) -> bool:
+    """Whether a GGUF header describes a DFlash2 block drafter."""
+
+    meta = info.metadata
+    return meta.get("general.architecture") == "dflash" and "dflash.selector_rank" in meta
+
+
+def discover_qwen4_exp_mtp_sidecar(
+    model_path: str | Path, *, accept: Callable[[Any], bool] = _is_mtp_head,
+) -> Path | None:
     """Find the MTP head GGUF that ships beside a Qwen4Exp target artifact.
+
+    ``accept`` decides from a file's header, so it can look for another kind of
+    drafter in the same places.
 
     The target GGUF omits the NextN block, so the head is a separate file.
     Candidates are searched nearest first: the target's own directory and its
@@ -676,10 +692,8 @@ def discover_qwen4_exp_mtp_sidecar(model_path: str | Path) -> Path | None:
                     continue
                 seen.add(resolved)
                 try:
-                    info = load_gguf_index(resolved)
-                    for layout in MTP_LAYOUTS:
-                        if validate_qwen4_exp_mtp_gguf((info,), layout=layout).passed:
-                            return resolved
+                    if accept(load_gguf_index(resolved)):
+                        return resolved
                 except Exception:
                     continue
     return None
@@ -697,6 +711,7 @@ __all__ = [
     "Qwen4ExpMTPLayout",
     "build_qwen4_exp_mtp_gguf_map",
     "discover_qwen4_exp_mtp_sidecar",
+    "is_qwen4_dflash2",
     "required_qwen4_exp_mtp_tensor_names",
     "validate_qwen4_exp_mtp_gguf",
 ]

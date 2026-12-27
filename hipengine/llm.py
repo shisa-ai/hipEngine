@@ -1694,6 +1694,7 @@ class LLM:
             model_plugin=model_plugin,
             model=self.model,
             speculative_mtp_serving=self.speculative_mtp_serving,
+            backend=backend,
         )
         factory_kwargs.update(_factory_capacity_kwargs(
             effective_factory,kv_storage=self.kv_storage,
@@ -2101,13 +2102,15 @@ def _resolve_speculative_owner(
     model_plugin: Any,
     model: str,
     speculative_mtp_serving: str | None,
+    backend: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve the speculative provider and draft artifact a load attaches.
 
     An explicit pair is used as given. A draft model alone takes the model
     plugin's declared MTP provider, and a plugin that declares none refuses it
     by name. With neither, a plugin that declares a provider may discover the
-    head shipped beside the target artifact, unless MTP serving is ``off``.
+    head shipped beside the target artifact, unless MTP serving is ``off``. A
+    plugin with a block drafter for this backend may name that one first.
     """
 
     declared_provider = getattr(model_plugin, "speculative_mtp_provider", None)
@@ -2118,11 +2121,19 @@ def _resolve_speculative_owner(
                 f"{getattr(model_plugin, 'name', model_plugin)!r} declares no "
                 "MTP provider"
             )
+        provider_for = getattr(model_plugin, "speculative_provider_for", None)
+        if callable(provider_for):
+            declared_provider = provider_for(draft_model)
         return str(declared_provider), draft_model
     if provider is not None or draft_model is not None:
         return provider, draft_model
     if speculative_mtp_serving == "off" or not declared_provider:
         return None, None
+    discover_block = getattr(model_plugin, "resolve_block_draft", None)
+    if callable(discover_block):
+        block_draft = discover_block(model, backend=str(backend))
+        if block_draft is not None:
+            return str(model_plugin.speculative_provider_for(str(block_draft))), str(block_draft)
     discover_head = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
     if not callable(discover_head):
         return None, None
