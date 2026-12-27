@@ -7,9 +7,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import get_hip_runtime
-from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
-from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
 from hipengine.kernels.hip_gfx1100.quant.loom_q8 import LoomQ8, SHAPES, VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.gguf import GGUFReader
@@ -17,13 +15,12 @@ from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.quant.gguf import dequantize_gguf_data
 
 
-def test_loom_dense(hip_test_target_arch):
+def test_loom_dense(loom_backend):
     package = os.getenv('LOOM_QWEN4_PACKAGE')
-    if not package or not find_loom_compiler():
-        pytest.skip('requires LOOM_QWEN4_PACKAGE and loom-compile')
+    if not package:
+        pytest.skip('requires LOOM_QWEN4_PACKAGE')
     package = Path(package)
-    backend = HIP_TARGET_ARCH_BACKEND[hip_test_target_arch]
-    key = dict(backend=backend, layer='linear', quant='gguf_q8_0', variant=VARIANT)
+    key = dict(backend=loom_backend, layer='linear', quant='gguf_q8_0', variant=VARIANT)
     assert is_registered(KernelKey(**key))
     launch = resolve(**key)
     reader = GGUFReader(next((package / 'parameter').glob('*UD-Q4_K_XL-00001*.gguf')))
@@ -37,7 +34,7 @@ def test_loom_dense(hip_test_target_arch):
 
         stream = rt.stream_create()
         stack.callback(rt.stream_destroy, stream)
-        op = LoomQ8(backend=backend, runtime=rt)
+        op = LoomQ8(backend=loom_backend, runtime=rt)
         stack.callback(op.close)
         dx, dw, dy = alloc(4096 * 4096 * 4), alloc(2048 * 8192 * 34 // 32), alloc(4097 * 8192 * 4)
         for k, n in SHAPES:

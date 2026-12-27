@@ -2,19 +2,15 @@
 from contextlib import ExitStack
 
 import numpy as np
-import pytest
 
 from hipengine.core.hip import get_hip_runtime
-from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_host_array_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.hip_gfx1100.quant.loom_draft import prepare
 from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.speculative.dflash2_native import _from_bf16_bits, _quantize_q8_0_raw, _to_bf16_bits
 
 
-def test_raw_draft(hip_test_target_arch):
-    if hip_test_target_arch != 'gfx1100' or not find_loom_compiler():
-        pytest.skip('requires gfx1100 and loom-compile')
+def test_raw_draft(loom_backend):
     rt = get_hip_runtime()
     rng = np.random.default_rng(173)
     with ExitStack() as stack:

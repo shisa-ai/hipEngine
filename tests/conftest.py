@@ -48,6 +48,20 @@ def hip_test_target_arch() -> str:
     pytest.skip(f"no supported HIP target detected (expected one of: {supported})")
 
 
+@pytest.fixture
+def loom_backend(hip_test_target_arch) -> str:
+    """The detected device's backend, with its kernels registered; skips without a Loom compiler."""
+
+    from hipengine.core.loom import find_loom_compiler
+    from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND, load_backend_kernel_package
+
+    if not find_loom_compiler():
+        pytest.skip("requires loom-compile")
+    backend = HIP_TARGET_ARCH_BACKEND[hip_test_target_arch]
+    load_backend_kernel_package(backend)
+    return backend
+
+
 @pytest.fixture(autouse=True)
 def _clear_mtp_weight_cache():
     """Clear the MTP weight cache before each test to avoid cross-test contamination."""

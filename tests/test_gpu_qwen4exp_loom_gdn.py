@@ -2,10 +2,8 @@
 from functools import partial
 
 import numpy as np
-import pytest
 
 from hipengine.core.hip import get_hip_runtime
-from hipengine.core.loom import find_loom_compiler
 from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from tests.test_gpu_qwen4exp_gdn_rowsplit_prefill import _run
 
@@ -28,12 +26,10 @@ def _reference(host, state):
     return out.reshape(len(x), -1), state
 
 
-def test_loom_gdn_state_and_tail(hip_test_target_arch):
-    if hip_test_target_arch != 'gfx1100' or not find_loom_compiler():
-        pytest.skip('requires gfx1100 and loom-compile')
+def test_loom_gdn_state_and_tail(loom_backend):
     runtime = get_hip_runtime()
     rng = np.random.default_rng(923)
-    workspace = loom_gdn.LoomGDN(backend='hip_gfx1100', runtime=runtime)
+    workspace = loom_gdn.LoomGDN(backend=loom_backend, runtime=runtime)
     try:
         op = partial(loom_gdn.prefill, workspace=workspace)
         for n in (512, 513, 777, 4096):

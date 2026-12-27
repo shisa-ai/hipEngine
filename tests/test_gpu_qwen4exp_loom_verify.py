@@ -1,4 +1,4 @@
-"""Direct checks for the gfx1100 Loom small-row verifier kernels."""
+"""Direct checks for the Loom small-row verifier kernels."""
 from contextlib import ExitStack
 import ctypes
 
@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import get_hip_runtime
-from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_host_array_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.hip_gfx1100.quant import qwen4_exp_routed_f16 as rf
 from hipengine.kernels.hip_gfx1100.quant.loom_verify import (
@@ -59,9 +58,7 @@ def _selected_with_shared_expert(rng, rows: int, experts: int = 8) -> np.ndarray
     return selected
 
 
-def test_loom_verify_gate_and_down_are_bit_exact(hip_test_target_arch):
-    if hip_test_target_arch != 'gfx1100' or not find_loom_compiler():
-        pytest.skip('requires gfx1100 and loom-compile')
+def test_loom_verify_gate_and_down_are_bit_exact(loom_backend):
     runtime = get_hip_runtime()
     rng = np.random.default_rng(1407)
     experts = 8
@@ -82,7 +79,7 @@ def test_loom_verify_gate_and_down_are_bit_exact(hip_test_target_arch):
             runtime.memcpy(host_array_ptr(out), ptr, out.nbytes, 2)
             return out
 
-        library = LoomVerify(backend='hip_gfx1100', runtime=runtime)
+        library = LoomVerify(backend=loom_backend, runtime=runtime)
         stack.callback(library.close)
         weight_makers = {
             4: make_q4_k_weight,
@@ -102,19 +99,19 @@ def test_loom_verify_gate_and_down_are_bit_exact(hip_test_target_arch):
             up_w = device(_tile_weight(weight_makers[gate_quant], experts * 512, 2048))
             down_w = device(_tile_weight(weight_makers[down_quant], experts * 2048, 512))
             gate_op = resolve(
-                backend='hip_gfx1100', layer='moe_linear',
+                backend=loom_backend, layer='moe_linear',
                 quant=f'gguf_q{gate_quant}_k', variant=gate_variant,
             )
             down_op = resolve(
-                backend='hip_gfx1100', layer='moe_linear',
+                backend=loom_backend, layer='moe_linear',
                 quant=f'gguf_q{down_quant}_k', variant=LINEAR_VARIANT,
             )
             native_gate = resolve(
-                backend='hip_gfx1100', layer='moe_linear',
+                backend=loom_backend, layer='moe_linear',
                 quant=f'gguf_q{gate_quant}_k', variant=native_gate_variant,
             )
             native_down = resolve(
-                backend='hip_gfx1100', layer='moe_linear',
+                backend=loom_backend, layer='moe_linear',
                 quant=f'gguf_q{down_quant}_k', variant=rf.ROUTED_F16_LINEAR_VARIANT,
             )
             for rows in (2, 3, 4):
@@ -166,9 +163,7 @@ def test_loom_verify_gate_and_down_are_bit_exact(hip_test_target_arch):
 
 
 @pytest.mark.skipif(not _rocm_available(), reason='requires ROCm HIP and HSA runtimes')
-def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
-    if hip_test_target_arch != 'gfx1100' or not find_loom_compiler():
-        pytest.skip('requires gfx1100 and loom-compile')
+def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch, loom_backend):
     from hipengine.core.pm4 import NativePm4Context, inspect_hip_graph
 
     runtime = get_hip_runtime()
@@ -199,7 +194,7 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
             runtime.memcpy(host_array_ptr(out), ptr, out.nbytes, 2)
             return out
 
-        library = LoomVerify(backend='hip_gfx1100', runtime=runtime)
+        library = LoomVerify(backend=loom_backend, runtime=runtime)
         stack.callback(library.close)
         x = float_array_to_bf16_bits(rng.normal(0, .3, (rows, 2048)).astype('f'))
         selected = _selected_with_shared_expert(rng, rows)
@@ -223,7 +218,7 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
         mid_hip = device(64 * 512 * 2)
         try:
             gate_op = resolve(
-                backend='hip_gfx1100', layer='moe_linear',
+                backend=loom_backend, layer='moe_linear',
                 quant='gguf_q4_k', variant=GATE_VARIANT,
             )
             gate_op(
@@ -238,7 +233,7 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
             )
             graph = runtime.stream_end_capture(stream)
             manifest = inspect_hip_graph(
-                runtime, graph, gfx_arch='gfx1100', stream=stream,
+                runtime, graph, gfx_arch=hip_test_target_arch, stream=stream,
             )
             assert len(manifest.nodes) == 1
             node = manifest.nodes[0]
@@ -255,7 +250,7 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
                 ) == pointer
             assert int.from_bytes(node.kernarg[52:56], 'little') == rows
             assert node.hsaco.startswith(b'\x7fELF')
-            assert node.target_id.endswith('gfx1100')
+            assert node.target_id.endswith(hip_test_target_arch)
 
             expected = read(mid_ref, (64, 512), 'u2')
             graph_exec = runtime.graph_instantiate(graph)
@@ -265,7 +260,7 @@ def test_loom_verify_gate_pm4_module_graph(hip_test_target_arch):
             np.testing.assert_array_equal(read(mid_hip, (64, 512), 'u2'), expected)
 
             context = NativePm4Context.create(
-                pci_bdf=runtime.device_pci_bus_id(), gfx_arch='gfx1100',
+                pci_bdf=runtime.device_pci_bus_id(), gfx_arch=hip_test_target_arch,
             )
             executable = context.instantiate(manifest)
             runtime.memset(mid_hip, 0, 64 * 512 * 2)
