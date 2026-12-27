@@ -37,6 +37,8 @@ FAMILIES = (
     "packed",
     "hy4",
     "hy4-draft",
+    "laguna",
+    "maple",
 )
 
 
@@ -160,6 +162,14 @@ def main() -> int:
             return session
 
         Hy4GGUFGenerator._make_session = timed_session
+    elif family == "laguna":
+        from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
+
+        stamp_first(LagunaGGUFResidentSession, "prefill", split)
+    elif family == "maple":
+        from hipengine.runtime.maple import MapleRunner
+
+        stamp_first(MapleRunner, "prefill_native", split)
     else:
         assert family in ("flash", "q4", "muse")
 
@@ -199,7 +209,7 @@ def main() -> int:
         )
     ) as llm:
         g = llm._get_text_generator()
-        if family in ("nemo", "paro"):
+        if family in ("nemo", "paro", "laguna", "maple"):
             assert llm.resolved_execution_profile is None
             assert llm.execution_profile_manifest_sha256 is None
         else:
