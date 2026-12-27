@@ -6,7 +6,7 @@ owns: Which local model is the strongest for coding and agent work on one Strix 
 
 Which model should run a coding agent on a single 128 GB Strix Halo machine?
 This page collects our speed numbers and eval scores and is updated as tests
-finish. Last update: 2026-12-26.
+finish. Last update: 2026-12-28.
 
 **So far there is no clear winner.** On short coding problems the models are
 within a few points of each other. On short agent tasks NemoChonk Nano took the
@@ -35,11 +35,11 @@ compare it only loosely with the column before it.
 
 | Model | Prompt processing | Text generation | With drafter |
 | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 2852.3 | 56.9 | 64.1 (MTP) |
-| NemoChonk Nano | 2441.1 | 44.7 | 63.3 (MTP) |
-| NemoChonk Flash | 628.3 | 15.3 | none |
-| Muse Glimmer 1.5 | 616.5 | 14.0 | 36.8 (DFlash2) |
-| Hy4.1 Flash | 1146.2 | 19.0 | 37.7 (DFly) |
+| Qwen4-35B-A3B | 3007.4 | 57.6 | 72.5 (MTP) |
+| NemoChonk Nano | 2450.3 | 52.7 | 70.7 (MTP) |
+| NemoChonk Flash | 627.6 | 16.1 | none |
+| Muse Glimmer 1.5 | 617.9 | 14.0 | 37.0 (DFlash2) |
+| Hy4.1 Flash | 1145.7 | 19.0 | 37.6 (DFly) |
 
 These are the rows of the [root README](../README.md); the
 [benchmark report](../benchmarks/README.md) has the runs behind them. In agent

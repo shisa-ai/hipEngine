@@ -156,6 +156,13 @@ to rule out a loss above 0.02. Retrieval is 16/16. Against the plan
 [without the F16 dense projections](../../benchmarks/results/2026-12-27-gfx1151-qwen4-35b-quality-52-texts.json)
 the difference is 0.0005 ± 0.0021, no more than rounding.
 
+The Loom compiler has been part of a default install since v0.13.0. With its kernels on the
+8060S the model passes the gate at 0.0013 ± 0.0039 worse than `strict`
+([report](../../benchmarks/results/2026-12-28-gfx1151-qwen4-35b-loom-quality-52-texts.json)).
+On 48 texts with prompts of 816 to 1,258 tokens, long enough to use them, it is
+0.0001 ± 0.0037 better
+([report](../../benchmarks/results/2026-12-28-gfx1151-qwen4-35b-loom-quality-long-history.json)).
+
 On a W7900 `UD-IQ3_XXS` passes with BF16 and INT8 K/V, at 0.0025 and 0.0028 worse
 than `strict` ([reports](../../benchmarks/results/2026-12-27-gfx1100-qwen4-quality-52-texts/README.md)).
 `UD-Q4_K_XL` is 0.0054 ± 0.0040 worse, just over the limit of 0.005. The FP16

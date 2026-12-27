@@ -15,34 +15,24 @@ Release measurements: unreleased, v0.10.0 · Snapshot `2f9d7167f` · [Rates and 
 
 ## Strix Halo release measurements
 
-The [plain runs](results/2026-12-22-gfx1151-release/README.md) on Ryzen AI Max+ 395,
-Radeon 8060S and ROCm 10.2.0 used clean commit `584b2081b` (two commits after
-`v0.11.0`). One request, 4,096 context, prefix cache off:
-`LLM.generate_detailed()` generated 129 greedy tokens from 512 inputs.
-Prefill includes the first output. Rates are medians over four categories,
-one warmup and three measurements each. See [whole-call times](results/2026-12-22-gfx1151-release/rates.json)
-for latency and [With MTP](results/2026-12-22-gfx1151-mtp/README.md) for draft models and timing windows.
-Qwen3.8-27B with MTP was [remeasured for v0.12.0](results/2026-12-24-gfx1151-mtp/README.md), along with
-its DFlash2 drafter: 29.4 tok/s with MTP, 32.4 with DFlash2.
-The Strix Halo prompt-processing table uses 4,096-token medians from the
-[prefill-length sweep](results/2026-12-22-gfx1151-prefill-lengths.md)
-([JSON](results/2026-12-22-gfx1151-prefill-lengths.json),
-`scripts/bench_prefill_lengths.py`), which maps 512/1,024/4,096 tokens for 11
-models; Inkling's [release run](results/2026-12-23-gfx1151-inkling2-release.json)
-fills the row omitted from the 2026-12-22 matrix.
+The [plain runs](results/2026-12-28-gfx1151-release/README.md) for v0.13.0 on Ryzen AI Max+ 395,
+Radeon 8060S and ROCm 10.2.0 used clean commit `f38178a37` with the Loom compiler installed.
+One request, 4,096 context, prefix cache off: 129 greedy tokens from 512 inputs. Rates are
+medians over four categories, one warmup and three measurements each. The README table takes
+its text-generation column from here, its prompt column from the 4,096-token rows of the
+[prefill-length sweep](results/2026-12-28-gfx1151-prefill-lengths.md), and its last column from the
+[runs with drafts](results/2026-12-28-gfx1151-mtp/README.md).
 
-The separate [PARO MTP streaming result on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
-was measured on 2026-12-20 and was not refreshed here. With two candidates,
-pooled decode rose from 67.71 to 70.68 tok/s and whole-call throughput from
-64.88 to 66.27 tok/s. Median time to first token rose from 96 to 131 ms. The
-earlier comparisons below keep their original hosts and protocols. They are not
-controlled comparisons with this release.
+Laguna and Maple show 512-token prompts instead. At 4,096 tokens Laguna reads 558 tok/s and
+Maple 62, because past 512 tokens Maple reads most of a prompt one token at a time. Until
+2026-12-28 the table listed Maple's text generation at 153.2 tok/s, measured after short prompts.
 
-The [NemoChonk 24-token prefill/MTP bench](results/2026-12-22-gfx1151-nemochonk-bench.json)
-at `584b2081b` measured 1776.7 / 2553.6 / 2638.2 tok/s prefill at 512 / 4096 /
-16384 tokens, 47.27 tok/s AR decode, and 63.25 tok/s adaptive MTP (depth 2:
-63.35). All MTP arms matched AR token IDs. The [production quality gate](results/2026-12-21-nemochonk-quality-gate-v0101.json)
-remains the last recorded gate (v0.10.1).
+Two rows of the last column use other workloads. ParoQuant streams 18 natural prompts: with two
+candidates pooled decode rose from 67.79 to 71.68 tok/s and whole-call throughput from 64.93 to
+67.19, while the median time to first token rose from 96 to 132 ms. NemoChonk Nano uses a
+[24-token bench](results/2026-12-28-gfx1151-mtp/nemochonk-bench.json): 51.8 tok/s plain and 70.7 with
+adaptive MTP, with the same tokens. Its [quality gate](results/2026-12-27-gfx1151-nemochonk-quality-52-texts.json)
+last ran on 2026-12-27 and passed.
 
 ##  Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
@@ -87,19 +77,18 @@ On `epyc`, Inkling `UD-Q4_K_M` at 8K decoded at 50.52 tok/s over HTTP versus 47.
 [First text and total time](../docs/campaigns/INKLING2-LONG-CONTEXT.md#h-long-decode-results-on-epyc).
 ## NemoChonk Flash 422B ternary — Radeon 8060S
 
-[Release workload](results/2026-12-25-gfx1151-nemochonk-release/rates.json) · [Prompt lengths](results/2026-12-25-gfx1151-nemochonk-prefill-lengths.json) · [Comparison, quality and serving](results/2026-12-25-gfx1151-nemochonk-flash.json) · [Model card](../docs/model-cards/MODEL-NEMOCHONK-FLASH.md)
+[Release workload](results/2026-12-28-gfx1151-release/README.md) · [Prompt lengths](results/2026-12-28-gfx1151-prefill-lengths.md) · [Comparison, quality and serving](results/2026-12-25-gfx1151-nemochonk-flash.json) · [Model card](../docs/model-cards/MODEL-NEMOCHONK-FLASH.md)
 
-TernaryNet's 105 GB GGUF at `6141da776`, one request at a time, medians of 12 runs over
-four categories. Prefill ran at 437.5, 520.1 and 628.3 tok/s for 512,
-1,024 and 4,096 tokens. At 512 input and 129 output tokens, decode ran at 15.3 tok/s.
+TernaryNet's 105 GB GGUF at `f38178a37`, one request at a time, medians of 12 runs over
+four categories. Prefill ran at 439.7, 522.8 and 627.6 tok/s for 512,
+1,024 and 4,096 tokens. At 512 input and 129 output tokens, decode ran at 16.1 tok/s.
 
 TernaryNet's own llama.cpp fork (`ce0c72e`, HIP) ran `llama-bench` on the same
 machine at 208.1 tok/s for 512 tokens, 229.3 for 4,096 and 14.0 for decode. Its
 prompts are random tokens, ours are repeated text.
 
-NemoChonk Nano was measured again at the same commit, because both models share
-code that changed: 1,428.8 tok/s prefill and 44.7 decode on the release workload (was 1,428.4 and
-44.7), and 2,437.2 at 4,096 tokens (was 2,441.1).
+NemoChonk Nano at the same commit: 1,452.1 tok/s prefill and 52.7 decode on the release workload
+(was 1,428.8 and 44.7), and 2,450.3 at 4,096 tokens (was 2,441.1).
 
 ##  Hy4.1 Flash INT4 — Radeon 8060S
 
@@ -809,22 +798,22 @@ benchmark report, not adjacent columns.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
-| Hy4 Flash | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | **713.0** | **18.4** | — |
-| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **1146.2** | **19.0** | **37.7** (DFly) |
-| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
-| Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
-| Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
-| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **616.5** | **14.0** | 36.8 (DFlash2) |
-| NemoChonk Flash 422B-A24B | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | **628.3** | **15.3** | — |
-| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **2441.1** | **44.7** | 63.3 |
-| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2498.5** | **68.5** | 60.5 |
-| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2500.3** | **68.4** | — |
-| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2472.4** | **60.7** | 67.2 |
-| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1793.2** | **68.7** | **70.7** |
-| Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1628.2** | **18.9** | **43.3** |
-| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **32.4** (DFlash2) |
-| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2852.3** | **56.9** | 64.1 |
+| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1937.6** | **43.0** | **78.6** |
+| Hy4 Flash | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | **713.2** | **18.4** | — |
+| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **1145.7** | **19.0** | **37.6** (DFly) |
+| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **860.6** | **41.1** | 34.7 (DSpark) |
+| Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **659.9** | **23.2** | — |
+| Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **753.4** | **51.2** | — |
+| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **617.9** | **14.0** | 37.0 (DFlash2) |
+| NemoChonk Flash 422B-A24B | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | **627.6** | **16.1** | — |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **2450.3** | **52.7** | 70.7 |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2495.1** | **68.3** | 60.2 |
+| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2502.3** | **68.3** | — |
+| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2480.7** | **60.8** | 66.8 |
+| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1801.1** | **68.5** | **71.7** |
+| Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1630.0** | **19.0** | **42.9** |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.2** | **12.2** | **32.0** (DFlash2) |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **3007.4** | **57.6** | 72.5 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)
 
@@ -859,10 +848,10 @@ repeats. Radix is the default for both the direct engine and HTTP serving
 
 | Lane | Cache off | Cache on | Wall time |
 | --- | ---: | ---: | ---: |
-| Coding, transcript resent | 31.75 tok/s | **40.78** tok/s | **-22.1%** |
-| Coding, transcript rebuilt | 31.35 tok/s | **39.16** tok/s | **-20.0%** |
-| Chat (ShareGPT) | 49.75 tok/s | 50.09 tok/s | -0.7% |
-| All lanes | 40.67 tok/s | **45.61** tok/s | **-10.8%** |
+| Coding, transcript resent | 32.81 tok/s | **42.40** tok/s | **-22.6%** |
+| Coding, transcript rebuilt | 32.25 tok/s | **42.11** tok/s | **-23.4%** |
+| Chat (ShareGPT) | 51.07 tok/s | 51.40 tok/s | -0.6% |
+| All lanes | 41.84 tok/s | **47.43** tok/s | **-11.8%** |
 
 ### Serving several requests at once
 
@@ -1196,13 +1185,13 @@ resident engine loop default to `radix`; `--prefix-cache off` (or
 `HIPENGINE_PREFIX_CACHE=off`) rolls it back. Radix reuses completed prompt
 prefixes at 256-token granularity. Measured on gfx1151 with Qwen4-35B-A3B
 `UD-Q4_K_XL`, 14 multi-turn lanes and three turns each through the in-process
-resident loop: radix resolves 15 of 29 lookups and reuses 48,203 of 87,670
-prompt tokens, cutting wall time **10.8% (146.4 s to 130.5 s, output rate
-40.67 to 45.61 tok/s, +12.2%)**. Cumulative coding falls **22.1%** (31.75 to
-40.78 tok/s), fixture coding **20.0%** (31.35 to 39.16 tok/s), and ShareGPT is
-near-flat at **-0.7%** (49.75 to 50.09 tok/s; most short prompts return
-`prompt_too_short` before a lookup).
-[Multi-turn artifact](results/2026-12-23-gfx1151-qwen4-prefix-cache-multiturn.json).
+resident loop: radix hits in 15 of 41 lookups and reuses 54,605 of 87,671
+prompt tokens, cutting wall time **11.8% (142.3 s to 125.5 s, output rate
+41.84 to 47.43 tok/s, +13.4%)**. Cumulative coding falls **22.6%** (32.81 to
+42.40 tok/s), fixture coding **23.4%** (32.25 to 42.11 tok/s), and ShareGPT is
+near-flat at **-0.6%** (51.07 to 51.40 tok/s; most of its prompts are too short
+to reuse).
+[Multi-turn artifact](results/2026-12-28-gfx1151-qwen4-prefix-cache-multiturn.json).
 
 W7900 BF16 cache-hit fidelity is tested independently: all 16 category/lifecycle
 scopes pass the calibrated envelope with exact logits and state against private
@@ -1246,18 +1235,17 @@ consecutive requests over one tool-using conversation, each re-sending the
 cumulative history, with prompts growing 740 to 13,762 tokens. On gfx1151,
 Qwen4-35B-A3B `UD-Q4_K_XL` runs through the in-process resident loop with the
 server chat renderer (one process per arm), at 16,384 context capacity. Radix
-reuses **166,429 of 241,627 prompt tokens (68.9%)**, hits **29 of 32** lookups,
-and completes the lane in **107.1 s against 164.2 s uncached (-34.8% wall,
-1.53x; 38.26 vs 24.94 tok/s)**, with an average turn of 3.35 s against 5.13 s.
-The retained-16 environment arm matched the default (38.24 tok/s, 29/32 hits)
-because Qwen4 uses its own cache rather than the Qwen3.6 count knob. This is
+reuses **228,001 of 241,627 prompt tokens (94.4%)**, hits **31 of 32** lookups,
+and completes the lane in **84.3 s against 158.5 s uncached (-46.8% wall,
+1.88x; 48.60 vs 25.83 tok/s)**, with an average turn of 2.63 s against 4.95 s.
+On 2026-12-23 it reused 166,429 tokens and took 107.1 s. This is
 one sequential repetition, not a general performance or correctness
 qualification. The replay substitutes system policy and tool schemas, omits
 thinking, caps tool results, and uses recorded rather than newly generated
 continuations. Outputs were not compared across arms.
 Session-replay artifacts:
-[off/radix](results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json);
-[retained-16 check](results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay-retained16.json);
+[off/radix](results/2026-12-28-gfx1151-qwen4-prefix-cache-session-replay.json);
+[2026-12-23](results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json);
 fixture: [agentic-session-replay-v1](prompts/agentic-session-replay-v1.json).
 
 For Qwen3.6, `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16` remains the

@@ -20,6 +20,12 @@ the W7900 (`gfx1100`). On Strix Halo (`gfx1151`), we ran the cast and
 through the shared HIP module loader. The projection replayed in a graph
 between two native casts. This tests interoperability, not model quality.
 
+On Strix Halo the Loom kernels of Qwen4-35B-A3B now run by default too: wide Q8 projections,
+routed experts, the recurrent state and the checks of drafts. On the Radeon 8060S they pass the
+operator tests, and the model passes the quality gate on 52 texts and on 48 with long prompts.
+Prompts of 4,096 tokens are read 5% faster and drafted text comes 2% faster
+([results](../benchmarks/results/2026-12-28-gfx1151-release/README.md#qwen4-35b-a3b-with-and-without-loom)).
+
 ## Run the shared example
 
 Use a separate compiler environment so the inference environment is unchanged:

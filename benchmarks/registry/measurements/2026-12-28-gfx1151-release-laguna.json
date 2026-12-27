@@ -1,0 +1,81 @@
+{
+  "artifact": "benchmarks/results/2026-12-28-gfx1151-release/rates.json",
+  "artifact_key": "laguna",
+  "benchmark": "release-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--family",
+    "laguna",
+    "--model",
+    "/models/gguf/laguna-s-2.1-e08e1fe855/laguna-s-2.1-Q4_K_M.gguf",
+    "--output",
+    "/models/evals/release-013b/wl/ar/laguna.json",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "f38178a37752d48ccb4f96f173a9464348d9bcbb",
+  "family": "laguna",
+  "host": "gfx1151",
+  "id": "2026-12-28-gfx1151-release-laguna",
+  "measured_at": "2026-12-28",
+  "model": "Laguna S 2.1",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/laguna*",
+    "hipengine/chat/laguna*",
+    "hipengine/runtime/laguna*",
+    "hipengine/loading/laguna*",
+    "hipengine/kernels/**/*laguna*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 23.2241273529746,
+      "median": 23.220581570703793,
+      "min": 23.21785138719802,
+      "relative_stdev": 7.782374629107968e-05
+    },
+    "prefill_tok_s": {
+      "max": 670.6877005470072,
+      "median": 659.9042297889724,
+      "min": 653.708882353527,
+      "relative_stdev": 0.007932847731515284
+    },
+    "wall_s": {
+      "max": 6.295618487056345,
+      "median": 6.287822087469976,
+      "min": 6.275766744976863,
+      "relative_stdev": 0.0010079844534674931
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

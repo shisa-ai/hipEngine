@@ -417,7 +417,7 @@ libraries, 2026-12-18) against the pinned snapshot above:
 ### Measured throughput
 
 For current release-workload rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements)
-and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochonk-gfx1151/README.md).
+and the [runs with MTP](../../benchmarks/results/2026-12-28-gfx1151-mtp/README.md).
 With one resident slot the scheduler processes up to 16,384 prompt tokens per
 chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
@@ -425,16 +425,16 @@ On a W7900 with 14 of 28 expert banks spilled, `dd642f974d` decodes at 100
 tok/s plain and 123 tok/s with MTP depth 1, over the
 [18 prompts and settings of the Radeon campaign](../campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview).
 
-Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):
+On Radeon 8060S for v0.13.0 (`f38178a37`):
 
 | Workload | Rate |
 | --- | ---: |
-| Release workload, 512 input / 129 output | 1378.3 tok/s prefill, 44.6 tok/s decode |
-| 24-token bench prefill, 512 / 4096 / 16384 tokens | 1730.8 / 2378.4 / 2363.9 tok/s |
-| 24-token bench AR decode | 47.15 tok/s |
-| MTP depth 1 / 2 / 3 / adaptive | 61.16 / 62.19 / 61.14 / 61.90 tok/s |
+| Release workload, 512 input / 129 output | 1452.1 tok/s prefill, 52.7 tok/s decode |
+| 24-token bench prefill, 512 / 4096 / 16384 tokens | 1805.0 / 2576.5 / 2659.7 tok/s |
+| 24-token bench AR decode | 51.77 tok/s |
+| MTP depth 1 / 2 / 3 / adaptive | 69.69 / 71.25 / 70.05 / 70.66 tok/s |
 
-The [24-token benchmark](../../benchmarks/results/2026-12-21-nemochonk-gfx1151-bench.json)
+The [24-token benchmark](../../benchmarks/results/2026-12-28-gfx1151-mtp/nemochonk-bench.json)
 times the whole request after load, not just decode, with prompt
 `"The capital of France is"`, 24 greedy outputs and median of three runs. All
 MTP arms matched AR token IDs. The [production quality gate](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
