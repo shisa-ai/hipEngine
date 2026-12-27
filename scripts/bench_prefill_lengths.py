@@ -54,6 +54,19 @@ def stamp_first(owner, method, split):
     setattr(owner, method, timed)
 
 
+def stamp_last(owner, method, split):
+    """For generators that call ``method`` once per piece of a long prompt."""
+
+    original = getattr(owner, method)
+
+    def timed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        split[:] = [time.perf_counter()]
+        return result
+
+    setattr(owner, method, timed)
+
+
 def parse_lengths(value: str) -> list[int]:
     lengths = sorted({int(part.strip()) for part in value.split(",") if part.strip()})
     if not lengths or any(length <= 0 for length in lengths):
@@ -165,11 +178,11 @@ def main() -> int:
     elif family == "laguna":
         from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
 
-        stamp_first(LagunaGGUFResidentSession, "prefill", split)
+        stamp_last(LagunaGGUFResidentSession, "prefill", split)
     elif family == "maple":
         from hipengine.runtime.maple import MapleRunner
 
-        stamp_first(MapleRunner, "prefill_native", split)
+        stamp_last(MapleRunner, "prefill_native", split)
     else:
         assert family in ("flash", "q4", "muse")
 
