@@ -1162,6 +1162,8 @@ harnesses read them but do not own them.
 | `VK_ICD_FILENAMES`, `RADV_PERFTEST` | Vulkan loaders (llama.cpp Vulkan arm) | Standard Vulkan ICD/performance inputs for the comparison harnesses. |
 | `CC`, `CXX` | build harnesses | Compiler overrides consumed by benchmark build wrappers. |
 | `PYTHONPATH`, `PYTHONUNBUFFERED`, `PYTORCH_...` (above) | harness wrappers | Standard Python process inputs. |
+| `XDG_RUNTIME_DIR` | `hipengine serve`, `add`, `ps` and the other router commands | Directory for the router's sockets, in `hipengine/<port>/`. Without it they use `/tmp/hipengine-<uid>/`; `serve` and the commands must agree. |
+| `FAKE_GPUS`, `FAKE_JOURNAL` | `tests/support/router_process.py` | GPU count and event log of the router tests' fake engine. |
 | `NO_COLOR`, `FORCE_COLOR` | server log styling | Honored by `HIPENGINE_LOG_COLOR=auto`. |
 | `AMDGPU_CARD_NAME`, `AMDGPU_CARD_NAME_W7900`, `HIP_VISIBLE_DEVICES_W7900` | TheRock/lab wrapper scripts | Card-name and device-pin locals used by the W7900 wrapper scripts. |
 

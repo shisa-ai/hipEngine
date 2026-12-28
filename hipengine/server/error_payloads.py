@@ -400,11 +400,32 @@ _ERROR_TAXONOMY: dict[str, dict[str, Any]] = {
         "emitted": True,
         "description": "The requested model is not served by this process.",
     },
+    "model_load_failed": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The requested model is listed but its last load failed. Fix the cause and run "
+            "`hipengine load`."
+        ),
+    },
+    "model_not_loaded": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The request reads state from a model that is not loaded. Only a POST request "
+            "loads a model."
+        ),
+    },
     "routing_failed": {
         "status_code": 502,
         "retryable": True,
-        "emitted": False,
-        "description": "Reserved for future multi-model or multi-worker routing failures.",
+        "emitted": True,
+        "description": (
+            "The process serving the model stopped before it finished the request. The "
+            "next request loads the model again."
+        ),
     },
 }
 _ERROR_CODE_ALIASES = {

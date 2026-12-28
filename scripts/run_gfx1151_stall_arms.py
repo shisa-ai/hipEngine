@@ -170,7 +170,7 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
         env = {"HIPENGINE_HIP_ARCH": capture.GPU["arch"]} | os.environ | settings
         with (out / "server.log").open("wb") as log:
             server = subprocess.Popen(
-                [sys.executable, "-c", "import sys; from hipengine.cli import main; sys.exit(main())", "serve",
+                [sys.executable, "-c", "import sys; from hipengine.cli import main; sys.exit(main())", "worker",
                  "--model", args.model, "--served-model-name", "pilot", "--host", "127.0.0.1", "--port", str(args.port),
                  "--max-context-tokens", "2048", "--speculative-mtp-serving", "enabled", "--max-active-requests", "4"],
                 cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)

@@ -53,7 +53,7 @@ def _withheld_reason(payload: dict) -> str:
     assert payload["modelOfferings"] == []
     # Jouzu quarantines an empty catalog that claims to be complete.
     assert payload["scope"]["complete"] is False
-    return payload["extensions"]["hipengine"]["reason"]
+    return payload["extensions"]["hipengine"]["withheld"]["other-model"]
 
 
 def test_catalog_projects_model_capabilities_without_model_name_gates() -> None:
@@ -66,7 +66,7 @@ def test_catalog_projects_model_capabilities_without_model_name_gates() -> None:
     assert payload["schemaVersion"] == "1.0"
     assert payload["source"] == {"id": "hipengine", "type": "authenticated_gateway"}
     assert payload["scope"]["complete"] is True
-    assert "reason" not in payload["extensions"]["hipengine"]
+    assert payload["extensions"]["hipengine"]["withheld"] == {}
     (offering,) = payload["modelOfferings"]
     assert offering["providerId"] == "hipengine"
     assert offering["modelId"] == "other-model"
@@ -162,7 +162,6 @@ def test_catalog_withholds_a_model_that_is_not_loaded(engine, readiness) -> None
     payload = _payload(engine, readiness=readiness)
 
     assert _withheld_reason(payload) == "model_not_loaded"
-    assert payload["extensions"]["hipengine"]["loaded"] is False
 
 
 def test_catalog_id_separates_servers_and_survives_restarts(monkeypatch) -> None:

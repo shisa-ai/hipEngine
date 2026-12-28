@@ -180,7 +180,11 @@ class ModelStartup:
         """
 
         self._mark_failed(stage, exc, guidance=guidance, warmup_complete=False)
-        raise StartupFailure(stage, guidance, exc) from exc
+        failure = StartupFailure(stage, guidance, exc)
+        # The public payload stays redacted; the process that started this one
+        # may report the cause.
+        self.state.hipengine_startup_failure = failure
+        raise failure from exc
 
     def _fail_check(self, stage: str, exc: BaseException, **details: Any) -> None:
         self._checks[stage] = {**details, "status": "failed", "exception_type": type(exc).__name__}

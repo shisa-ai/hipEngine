@@ -83,6 +83,7 @@ callers rather than inferring ownership from the filename.
 
 | Subsystem | Owns | Must delegate | Start here |
 | --- | --- | --- | --- |
+| Model routing | Which models are listed, their GPU, load, drain and unload, forwarding to one worker process per model | Everything about a model and its requests (the worker, `hipengine/server/`); the router opens no GPU | `hipengine/router/pool.py` (states and placement), `hipengine/router/worker.py` (process lifetime), `hipengine/router/app.py`; [several models](API.md#several-models) |
 | Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py` (routes), `hipengine/server/admission.py`, `hipengine/server/schemas.py`; [API](API.md) |
 | Speculative routing | Carrying request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`batcher.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_intent.py`, `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
 | Speculative failure outcome | Whether a failed cycle may continue autoregressively, and which requests are lost | Undoing the cycle and rebuilding the target (adapter), proving the device is quiet (runner), retiring requests (engine loop) | `hipengine/generation/speculative_failure.py`; [execution ownership](reference/EXECUTION-OWNERSHIP.md) |

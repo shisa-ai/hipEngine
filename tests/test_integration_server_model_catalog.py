@@ -79,8 +79,7 @@ def test_jouzu_catalog_endpoint_withholds_a_lazy_model() -> None:
     assert payload["modelOfferings"] == []
     assert payload["extensions"]["hipengine"] == {
         "capabilities_url": "/v1/hipengine/capabilities",
-        "loaded": False,
-        "reason": "model_not_loaded",
+        "withheld": {"fake-model": "model_not_loaded"},
     }
     assert payload["scope"]["complete"] is False
 

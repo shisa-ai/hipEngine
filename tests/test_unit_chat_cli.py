@@ -68,7 +68,7 @@ def test_chat_discovers_model_and_streams_completion(monkeypatch: pytest.MonkeyP
             return json.dumps(responses.pop(0)).encode()
 
     def fake_urlopen(request, timeout=None):
-        if request.full_url.endswith("/v1/models") or request.full_url.endswith("/ready"):
+        if request.full_url.endswith("/v1/models") or "/ready?model=" in request.full_url:
             return JsonResponse()
         return Response({})
 

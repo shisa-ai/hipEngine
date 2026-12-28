@@ -16,6 +16,9 @@ _BENCHMARKS = {
 }
 
 
+_ROUTER_COMMANDS = ("add", "ps", "load", "unload", "remove", "pin", "unpin")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Dispatch the ``hipengine`` console command."""
 
@@ -30,6 +33,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     command, rest = args[0], args[1:]
     if command == "serve":
         return _serve(rest)
+    if command in _ROUTER_COMMANDS:
+        from hipengine.router.cli import manage
+
+        return manage(command, rest)
+    if command == "worker":
+        return _worker(rest)
     if command == "chat":
         return _chat(rest)
     if command == "bench":
@@ -41,10 +50,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _serve(argv: Sequence[str]) -> int:
+    from hipengine.router.cli import serve
+
+    return serve(argv)
+
+
+def _worker(argv: Sequence[str]) -> int:
     from hipengine.server.__main__ import main as server_main
 
     old_argv = sys.argv
-    sys.argv = ["hipengine serve", *argv]
+    sys.argv = ["hipengine worker", *argv]
     try:
         return int(server_main(argv) or 0)
     finally:
@@ -103,8 +118,15 @@ def _print_help(*, file=None) -> None:
         "usage: hipengine <command> [args]\n\n"
         "Commands:\n"
         "  serve        Run the OpenAI-compatible server\n"
+        "  add          Add a model to the running server and load it\n"
+        "  ps           Show the server's models, their GPUs and memory\n"
+        "  load         Load a listed model\n"
+        "  unload       Free a model's GPU; a request loads it again\n"
+        "  remove       Unload a model and stop listing it\n"
+        "  pin, unpin   Keep a model loaded when another one needs its GPU\n"
         "  chat         Chat with a running local server\n"
         "  bench        Run or list benchmark helpers\n"
+        "  worker       Serve one model without the router, for measurements\n"
         "  version      Print the installed hipEngine version\n\n"
         "Examples:\n"
         "  hipengine serve --model shisa-ai/Qwen3.6-35B-A3B-PARO-packed\n"
