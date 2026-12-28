@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import time
 from collections.abc import Mapping
 from copy import deepcopy
@@ -77,6 +78,7 @@ from hipengine.server.metrics_collection import (
     _service_health_accepts_requests,
     _service_health_diagnostics,
 )
+from hipengine.server.model_catalog import CATALOG_MEDIA_TYPE, ModelCatalogPublisher
 from hipengine.server.model_startup import ModelStartup
 from hipengine.server.prompt_tokens import (
     _count_tokens_strict,
@@ -195,6 +197,7 @@ def create_app(
     app.state.hipengine_mtp_circuit_breaker = mtp_circuit_breaker
 
     context = ResidentContext(config, app.state)
+    model_catalog = ModelCatalogPublisher(config, app.state, context)
     failures = FailureReporter(config, app.state)
     service = GenerationService(
         config,
@@ -606,6 +609,28 @@ def create_app(
                 ),
                 media_type="text/plain; version=0.0.4; charset=utf-8",
             )
+
+    @app.get("/v1/jouzu/model-catalog")
+    async def jouzu_model_catalog(_auth: None = Depends(require_auth)) -> Response:
+        """Publish the loaded model using Jouzu's catalog contract."""
+
+        try:
+            payload = model_catalog.payload()
+        except ResidentPreparationError as exc:
+            raise _resident_prepare_http_error(exc) from exc
+        except OpenAIHTTPError:
+            raise
+        except Exception as exc:
+            raise OpenAIHTTPError(
+                503,
+                f"model catalog unavailable: {exc}",
+                error_type="server_error",
+                code="capabilities_unavailable",
+            ) from exc
+        return Response(
+            content=json.dumps(payload, separators=(",", ":")),
+            media_type=CATALOG_MEDIA_TYPE,
+        )
 
     @app.get("/v1/models")
     async def list_models(_auth: None = Depends(require_auth)) -> dict[str, Any]:

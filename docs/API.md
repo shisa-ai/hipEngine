@@ -2234,6 +2234,46 @@ The capabilities manifest exposes enforcement under
 `hard_close_token_forcing`, `soft_close_bias`, `eos_suppression`,
 `diagnostic_close_token_lowering`, and `diagnostic_initial_state`.
 
+### Jouzu model catalog
+
+`GET /v1/jouzu/model-catalog` publishes a Jouzu model-catalog v1 snapshot for
+the model currently loaded by this server. It uses the same bearer authentication
+as the other API endpoints and returns
+`application/vnd.jouzu.model-catalog+json; version=1`. The offering is derived
+from `/v1/hipengine/capabilities`, including the effective context, input
+modalities, tools, and reasoning levels; it does not use a model-name allowlist.
+`maxOutputTokens` uses the bounded `--chat-default-max-tokens` value (or a
+4,096-token fallback for `auto`), capped by the context window, because Jouzu
+uses that field as its default output budget and request ceiling.
+
+This is metadata discovery, not multi-model loading. Restart hipEngine with a
+different `--model` to serve a different checkpoint, then refresh the Jouzu
+catalog. A running server does not switch its resident model when the catalog
+changes.
+
+To let Jouzu create a route without a local `models.json` provider entry, add a
+custom catalog source with:
+
+- URL `http://127.0.0.1:8000/v1/jouzu/model-catalog` (or the corresponding
+  host and port).
+- Bearer authentication using the same API key configured on hipEngine. For
+  example, start hipEngine with `--api-key "$HIPENGINE_API_KEY"` and make that
+  variable available to Jouzu as well.
+- The source URL must end in `/v1/jouzu/model-catalog`; Jouzu uses that route to
+  derive the OpenAI-compatible `/v1` inference base URL.
+
+The published document declares `source.type: "authenticated_gateway"`, so
+Jouzu requires bearer authentication for this gateway route. An unauthenticated
+source is treated as an ordinary metadata catalog and can only update a provider
+that is already configured in `models.json`.
+
+After adding or changing the source, refresh it from Settings / Catalogs or with
+`Ctrl+Shift+R` in the Models view. The catalog contains one offering for the
+currently loaded text model. Models that declare only a non-text generation
+surface are not advertised as chat-completions models. With `--no-eager-load`,
+the catalog contains no offering until the model is loaded; this avoids guessing
+its modalities or reasoning levels from lazy-startup fallbacks.
+
 For pi, prefer `compat.thinkingFormat: "qwen"` with `reasoning: true` if you want
 pi's thinking toggle to send `enable_thinking`; keep `supportsReasoningEffort`
 set to `false` if you only want the Qwen flag and not OpenAI
