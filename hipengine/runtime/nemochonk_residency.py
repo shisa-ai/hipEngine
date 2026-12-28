@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 # Experts one promotion can hold at once (NEMO_POOL_PAIRS in nemochonk.hip).
 MAX_POOL_PAIRS = 256
 # Host memory left for the page cache, the process and everything else.
@@ -19,6 +21,43 @@ def available_host_bytes() -> int | None:
 def host_expert_budget() -> int | None:
     available = available_host_bytes()
     return None if available is None else max(0, available - _HOST_MARGIN)
+
+
+@dataclass(frozen=True)
+class RuntimePlan:
+    reserve: int
+    target_pages: int
+    draft_pages: int
+
+
+KV_PAGE_SIZE = 16
+
+
+def plan_runtime(*, context: int, slots: int, target_page: int, draft_page: int,
+                 state_bytes: int, pool_bytes: int, prefix_contexts: int,
+                 bank_bytes: int, spare: int) -> RuntimePlan:
+    """Reserve live pages before placing experts. Only spare space buys extra prefixes.
+
+    ``spare`` is free VRAM after budgeting all banks and the embedding. Keep
+    the old 5.5 GiB short-context floor, of which 1 GiB can hold state and KV.
+    The rest covers bounded prefill, draft workspace, head and repacking.
+    """
+    pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
+    limit = max(pages, pool_bytes // target_page)
+    live = min(slots * pages, limit)
+    wanted = min(max(slots, prefix_contexts) * pages, limit)
+    workspace = 9 << 29
+    floor = max(2 * bank_bytes, 11 << 29)
+    page_cost = target_page + draft_page
+    available = max(floor, spare) - workspace - state_bytes
+    # Admission uses the target pool, so the draft must cover every live page too.
+    target = min(wanted, max(live, available // page_cost))
+    draft = 0
+    if draft_page:
+        draft = min((slots + prefix_contexts) * pages,
+                    max(target, (available - target * target_page) // draft_page))
+    reserve = max(floor, workspace + state_bytes + target * target_page + draft * draft_page)
+    return RuntimePlan(reserve, target, draft)
 
 
 class ExpertResidency:

@@ -46,8 +46,11 @@ def _build_runner(
     index = load_weight_index(path)
     spec = load_nemochonk_spec(index)
     host = NemochonkHostWeights(spec, index)
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+
     device_weights = NemochonkDeviceWeights(
-        spec, index, target_arch="gfx1151", use_w8_trunk=use_w8_trunk
+        spec, index, target_arch=hip_target_arch_for_backend(resolve_backend('auto')),
+        use_w8_trunk=use_w8_trunk,
     )
     runner = NemochonkDeviceRunner(
         spec,
@@ -2506,6 +2509,7 @@ def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
 
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", with_mtp=True)
     try:
+        assert all(not conv and not state for _, _, conv, state in runner.state['gdp'].values())
         ref = NemochonkReference(spec, host)
         prompt = [1, 2, 3, 4]
         batch = [10, 11, 12]

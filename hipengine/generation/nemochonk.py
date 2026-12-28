@@ -83,7 +83,7 @@ DEFAULT_CONTEXT_LENGTH = 32768
 # Requests share a KV pool of this size, or of one full context if that is larger. Each reserves room for its
 # prompt and output limit, and waits in the queue until that is free.
 _KV_POOL_BYTES = 4 << 30
-# Within that size, the pool holds at least this many full contexts while prefixes are stored. A server with one
+# Within the memory budget, aim for this many full contexts while prefixes are stored. A server with one
 # slot would otherwise drop one conversation's prefix as soon as another of similar length runs.
 _KV_PREFIX_CONTEXTS = 4
 # Rejected drafts are written past the last token of a request.
@@ -471,12 +471,17 @@ class NemochonkGenerator:
 
     def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
         use_w8_trunk = self.execution_profile != "strict"
+        resident = self._resident_model_runner
         return NemochonkDeviceWeights(
             self.spec,
             self.weight_index,
             target_arch=target_arch,
             use_w8_trunk=use_w8_trunk,
             use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
+            context_length=self.context_length,
+            state_slots=resident.capacity if resident is not None else 1,
+            kv_pool_bytes=_KV_POOL_BYTES,
+            prefix_contexts=_KV_PREFIX_CONTEXTS if self.prefix_cache_mode != 'off' else 0,
         )
 
     def _default_context(self) -> int:
@@ -734,6 +739,8 @@ class NemochonkGenerator:
             self._mtp_runner.close()
             self._mtp_runner = None
         weights = self._ensure_weights()
+        if kv_pool_pages is None and weights.runtime_plan is not None:
+            kv_pool_pages = weights.runtime_plan.draft_pages
         mtp_runner = self._reuse.with_room(
             lambda: NemochonkMTPDeviceRunner(
                 self.spec,
@@ -1939,12 +1946,14 @@ class NemochonkResidentModelRunner:
             if self._closed or self.generator._closed:
                 raise RuntimeError("NemoChonk resident runner is closed")
             weights = self.generator._ensure_weights()
+            plan = getattr(weights, 'runtime_plan', None)
             self._device_runner = NemochonkDeviceRunner(
                 self.generator.spec,
                 weights,
                 context_length=self.generator.context_length,
                 state_slots=self.capacity,
                 kv_pool_bytes=_KV_POOL_BYTES,
+                kv_pool_pages=plan.target_pages if plan is not None else None,
                 kv_pool_contexts=None if self.generator.prefix_cache_mode == "off" else _KV_PREFIX_CONTEXTS,
             )
             self._prepared = True

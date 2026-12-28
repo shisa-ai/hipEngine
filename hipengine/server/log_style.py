@@ -344,6 +344,7 @@ def build_log_config(
     from uvicorn.config import LOGGING_CONFIG
 
     config = copy.deepcopy(LOGGING_CONFIG)
+    config['loggers']['hipengine.residency'] = dict(handlers=['default'], level='INFO', propagate=False)
     enabled = colors_enabled(mode, stream=stream, environ=environ)
     config["formatters"]["default"]["()"] = "hipengine.server.log_style.HipEngineLogFormatter"
     config["formatters"]["default"]["use_colors"] = enabled

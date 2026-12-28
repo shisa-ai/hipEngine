@@ -79,6 +79,72 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
     assert (key + '.w8' in weights.ptrs) == (key + '.w8_scale' in weights.ptrs) == w8
 
 
+@pytest.mark.parametrize('context', [4096, 250000, 250001, 1048576])
+@pytest.mark.parametrize('slots', [1, 4])
+def test_runtime_budget_protects_live_pages_before_stored_prefixes(context, slots):
+    from hipengine.runtime.nemochonk_residency import plan_runtime
+
+    # Nano target FP8 pages plus the draft's BF16 K/V and FP8 indexer.
+    pages = (context + 15) // 16
+    target, draft = 5280 * 16, 1156 * 16
+    state = slots * (244 << 20)
+    args = dict(context=context, slots=slots, target_page=target, draft_page=draft,
+                state_bytes=state, pool_bytes=4 << 30, prefix_contexts=4, bank_bytes=1711276032)
+    tight = plan_runtime(**args, spare=0)
+    roomy = plan_runtime(**args, spare=64 << 30)
+    active = min(slots * pages, max(pages, (4 << 30) // target))
+    assert active <= tight.target_pages <= roomy.target_pages
+    assert tight.draft_pages >= tight.target_pages
+    assert roomy.target_pages == min(max(slots, 4) * pages, max(pages, (4 << 30) // target))
+    assert roomy.draft_pages == (slots + 4) * pages
+    for plan in (tight, roomy):
+        assert plan.reserve >= (9 << 29) + state + plan.target_pages * target + plan.draft_pages * draft
+    if context == 4096:
+        assert tight.target_pages == roomy.target_pages
+    if context == 250000 and slots == 1:
+        assert tight.target_pages == tight.draft_pages == pages
+        assert tight.reserve > 11 << 29
+
+
+def test_no_prefix_or_draft_reservation_without_those_features():
+    from hipengine.runtime.nemochonk_residency import plan_runtime
+
+    plan = plan_runtime(context=4097, slots=1, target_page=8192, draft_page=0,
+                        state_bytes=0, pool_bytes=4 << 30, prefix_contexts=0,
+                        bank_bytes=1024, spare=64 << 30)
+    assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, 11 << 29)
+
+
+def test_snapshot_upload_failure_leaves_slot_retryable():
+    from hipengine.runtime.nemochonk_device import DeviceAllocator, NemochonkDeviceRunner
+
+    runner = object.__new__(NemochonkDeviceRunner)
+    runner.spec = SimpleNamespace(gdp_conv_kernel=4, gdp_conv_dim=32, gdp_v_heads=2,
+                                  gdp_v_head_dim=8, gdp_qk_head_dim=16)
+    runner.max_snapshot_tokens = 8
+    freed = []
+    runner.allocator = DeviceAllocator(SimpleNamespace(malloc=lambda n: 4096, free=freed.append,
+                                                        memset=lambda *args: None))
+    state = {'gdp': {1: (100, 200, 0, 0), 3: (300, 400, 0, 0)}}
+
+    def fail(ptr, rows):
+        raise RuntimeError('table copy failed')
+
+    runner._memcpy_h2d = fail
+    with pytest.raises(RuntimeError, match='table copy failed'):
+        runner._ensure_snapshots(state)
+    assert freed == [4096] and not runner.allocator.total_bytes
+    assert 'gdp_table' not in state and state['gdp'][1] == (100, 200, 0, 0)
+    tables = []
+    runner._memcpy_h2d = lambda ptr, rows: tables.append(rows.tolist())
+    runner._ensure_snapshots(state)
+    runner._ensure_snapshots(state)
+    assert tables == [[list(row) for row in state['gdp'].values()]]
+    assert state['gdp_table'] == 4096
+    assert state['gdp'][1][3] + 8 * 2 * 8 * 16 * 4 == state['gdp'][3][2]
+    assert state['gdp'][3][3] + 8 * 2 * 8 * 16 * 4 == 4096 + runner.allocator.total_bytes
+
+
 class Runtime:
     def __init__(self):
         self.live = set()
