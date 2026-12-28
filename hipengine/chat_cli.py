@@ -24,6 +24,7 @@ from urllib.request import Request, urlopen
 
 from hipengine.chat_bash import Bash, Calls, MAX_CALLS
 
+_APPROVAL_PROMPT = "Bash approval [y/a/N] + Enter: "
 _REQUEST_ERRORS = (HTTPError, URLError, OSError, RuntimeError, ValueError)
 _THINK_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
@@ -683,6 +684,10 @@ def _run_plain(settings: _Settings, server: str, model: str, input_stream, outpu
     def write(text):
         print(text, file=output_stream, flush=True)
 
+    def approve():
+        print(_APPROVAL_PROMPT, end="", file=output_stream, flush=True)
+        return input_stream.readline()
+
     def render(turn, events):
         print("assistant> ", end="", file=output_stream, flush=True)
         try:
@@ -736,7 +741,7 @@ def _run_plain(settings: _Settings, server: str, model: str, input_stream, outpu
         else:
             convo.pending = None
             convo.turns.append({"role": "user", "content": prompt})
-        convo.respond(server, model, render, write, input_stream.readline)
+        convo.respond(server, model, render, write, approve)
 
 
 def _plain_command(name, rest, settings, convo, server, model, output_stream) -> None:
@@ -1657,7 +1662,13 @@ class _RichChat:
             self.note(f"! {note}", "hip.warn")
 
     def respond(self) -> None:
-        self.convo.respond(self.server, self.model, self._render_reply, self.note, self.read_line)
+        from rich.text import Text
+
+        def approve():
+            # Keep permission decisions out of the chat editor and its history.
+            return self.console.input(Text("  " + _APPROVAL_PROMPT, style="bold hip.warn"))
+
+        self.convo.respond(self.server, self.model, self._render_reply, self.note, approve)
 
     def _render_reply(self, turn, events) -> None:
         from rich.live import Live

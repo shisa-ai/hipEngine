@@ -60,17 +60,22 @@ def test_approve_all_then_revoke_and_retry(monkeypatch, rich):
     args = chat_cli.build_parser().parse_args(["--model", "local", "--plain"])
     if rich:
         pytest.importorskip("rich")
+        approvals = iter(["a", "n"])
+        prompts = iter(["one", "two", "/retry", "/tools ask", "three", "/quit"])
+        monkeypatch.setattr("builtins.input", lambda: next(approvals))
         chat = chat_cli._RichChat(
             chat_cli._make_console(out),
             "http://local",
             "local",
             chat_cli._Settings(args),
-            read_line=lambda: next(inputs).strip(),
+            read_line=lambda: next(prompts),
         )
         chat.loop()
     else:
         chat_cli.run(args, input_stream=inputs, output_stream=out)
     assert out.getvalue().count("Approve all") == 2
+    assert out.getvalue().count("Bash approval [y/a/N] + Enter:") == 2
+    assert "Bash denied" in out.getvalue()
     assert requests[0]["tools"][0]["function"]["name"] == "bash"
     for index, result in [(1, "first"), (3, "second"), (4, "second"), (6, "denied")]:
         assistant, tool = requests[index]["messages"][-2:]

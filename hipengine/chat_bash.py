@@ -205,6 +205,7 @@ class Bash:
                 self.mode = "auto"
                 write("Bash approved for this chat. Use /tools ask to revoke.")
             elif answer not in ("y", "yes"):
+                write("Bash denied. Command not run.")
                 return "User denied execution. Do not retry."
         if self.mode not in ("ask", "auto"):
             raise ValueError("Bash is disabled")
