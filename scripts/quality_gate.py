@@ -383,6 +383,7 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
 
     from hipengine import LLM
     from hipengine.generation import register_builtin_generators, resolve_text_generator
+    from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
     from hipengine.llm import _factory_capacity_kwargs
 
     register_builtin_generators()
@@ -405,9 +406,18 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
         resolution.factory or factory, max_sequence_length=max_sequence_length,
         resident_capacity=1, kv_storage=kv_storage))
     loaded = getattr(resolution.factory or factory, "__name__", "generator factory")
-    if kv_storage is not None and "kv_storage" not in kwargs:
-        raise GateError(f"{loaded} takes no K/V storage; the gate cannot compare it")
     generator = resolution.construct_generator(factory, **kwargs)
+    effective_kv = getattr(generator, "kv_storage", None)
+    if isinstance(generator, Qwen35GGUFBringupGenerator):
+        # Qwen takes its K/V format as LLM passes it: a policy bound before the session.
+        if kv_storage is not None:
+            generator.request_kv_policy_hint = (
+                kv_storage, "fp16", "per_token_head")
+        generator._prepare_kv_policy(None)
+        effective_kv = "/".join(generator._prepared_kv_signature)
+    elif kv_storage is not None and "kv_storage" not in kwargs:
+        _close(generator)
+        raise GateError(f"{loaded} takes no K/V storage; the gate cannot compare it")
     identity = {
         "requested_profile": profile,
         "profile": resolution.profile.value,
@@ -418,7 +428,7 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
         "model": plugin.name,
         "backend": concrete_backend,
         "quant": concrete_quant,
-        "kv_storage": getattr(generator, "kv_storage", None),
+        "kv_storage": effective_kv,
     }
     return generator, identity
 
