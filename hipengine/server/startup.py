@@ -195,12 +195,25 @@ def _parse_visible_devices(value: str | None) -> list[str]:
 
 def _prepared_context_tokens(engine: Any) -> int | None:
     session = _resident_session_for_engine(engine)
-    if session is None:
-        return None
-    value = getattr(session, "max_sequence_length", None)
-    if value is None:
-        return None
-    return max(1, int(value))
+    if session is not None:
+        value = getattr(session, "max_sequence_length", None)
+        if value is not None:
+            return max(1, int(value))
+    # Generators that own their context publish it either as the serving
+    # ``max_sequence_length`` (SessionTextGenerator) or as ``context_length``
+    # when they size it themselves from free memory and the checkpoint limit.
+    # The resident session above wins: a generator's ``context_length`` can be
+    # the model maximum while the pinned serving context is smaller.
+    generator = getattr(engine, "_text_generator", None)
+    for owner in (generator, getattr(generator, "_resident_model_runner", None)):
+        if owner is None:
+            continue
+        value = getattr(owner, "max_sequence_length", None)
+        if value is None:
+            value = getattr(owner, "context_length", None)
+        if value is not None:
+            return max(1, int(value))
+    return None
 
 
 def _format_bytes(value: int) -> str:
