@@ -601,21 +601,32 @@ Do not apply a chunk-only override: capacity 5000 with chunk64 requires 79 parti
 live4096 plan’s 64. Cover that mismatch in regression tests. Retire capacity-derived chunking only
 after wrapper counts and all partial-buffer allocations agree.
 
-### R0132 — Bound native MTP verification by capacity on gfx1151
+### R0132-MOE-PREFIX — Draft after a cached prompt on MoE
+
+Owner: `hipengine/generation/qwen35_gguf_moe_mtp2.py`.
+
+Scope: `begin_prompt_streaming`, `finish_prompt_streaming`; the draft checkpoints that
+`hipengine/generation/qwen35_gguf_mtp2.py` keeps for dense models.
+
+A MoE request that reuses a cached prompt has no draft state for the reused rows. An explicit MTP
+request then decodes plainly for its whole length. Only the diagnostics say so
+(`prompt_stream_incomplete_k0`, plan reason `no_provider`). Seen on gfx1151 with Qwen3.6-35B-A3B at
+300 and 60,000 tokens; with the prefix cache off, the same requests draft.
+
+Done when: a request that reuses a cached prompt drafts, checked by its cycle count through
+`LLM.generate_detailed()`, or an explicit request fails with the missing capability named.
+
+### R0132-MOE-LONG — MoE MTP is slow at long context on gfx1151
 
 Owner: `hipengine/runtime/gguf_native_spec_cycle.py`.
 
-Scope: `native_target_context_limit`; `GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS` in
-`hipengine/kernels/hip_gfx1151/policy_gguf.py`.
+Scope: `run_qwen35_gguf_native_mtp_cycle` on MoE.
 
-gfx1100 declares `{"dense", "moe"}`, so the allocated session capacity is its only limit. gfx1151
-declares nothing and keeps a fixed limit of 65,544 positions. By the code, a dense Qwen request
-that ends beyond it verifies on the `serial_exact` path; this has not been measured.
+Qwen3.6-35B-A3B, 60,000-token prompt and 128 new tokens, one run: about 16 s after the prompt with
+MTP (52 cycles, 75 of 103 drafts accepted), about 3 s without. At 300 tokens both take about 2.2 s.
+Automatic requests do not use MTP here, so only explicit ones are slow.
 
-Done when: gfx1151 declares both kinds, and the fixed limits on both backends are gone or apply only
-to routes that need them. Run the native-context and native-cycle unit tests, the native-context
-state and logit gate, and public MTP generation on both sides of 65,544 positions and at one
-unrelated length, with the verify route recorded and rollback checked.
+Done when: the stage that grows with context is found and fixed, or the cost is shown to be inherent.
 
 ### R0139 — Replace file-type policy predicates with actual operand contracts
 
