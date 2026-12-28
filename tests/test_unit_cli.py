@@ -20,7 +20,7 @@ def test_cli_version_returns_success(capsys) -> None:
     assert capsys.readouterr().out.strip()
 
 
-def test_cli_serve_forwards_to_server_main(monkeypatch) -> None:
+def test_cli_worker_forwards_to_server_main(monkeypatch) -> None:
     import hipengine.server.__main__ as server_main
 
     seen = {}
@@ -31,7 +31,7 @@ def test_cli_serve_forwards_to_server_main(monkeypatch) -> None:
 
     monkeypatch.setattr(server_main, "main", fake_main)
 
-    assert cli.main(["serve", "--model", "fake-model", "--port", "9000"]) == 7
+    assert cli.main(["worker", "--model", "fake-model", "--port", "9000"]) == 7
     assert seen["argv"] == ["--model", "fake-model", "--port", "9000"]
 
 

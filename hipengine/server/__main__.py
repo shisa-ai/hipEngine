@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import signal
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -499,6 +503,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8000, help="Bind port")
+    # Set by the router (hipengine/router/worker.py), which owns this process.
+    parser.add_argument("--uds", help=argparse.SUPPRESS)
+    parser.add_argument("--supervisor-status", help=argparse.SUPPRESS)
     parser.add_argument("--log-level", default="info", help="uvicorn log level")
     parser.add_argument(
         "--log-color",
@@ -514,8 +521,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _exit_with_supervisor(grace_seconds: float) -> None:
+    """Stop this process once its supervisor is gone, however that happened.
+
+    The supervisor holds the other end of stdin and never writes to it, so end of
+    file means it exited. A worker that outlived it would keep its GPU memory
+    with nothing left to serve or stop it.
+    """
+
+    def watch() -> None:
+        while os.read(0, 4096):
+            pass
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(grace_seconds + 10.0)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="supervisor-watch", daemon=True).start()
+
+
+def _report_failure(path: str, failure: BaseException) -> None:
+    """Tell the supervisor why this worker never started serving."""
+
+    message = str(failure) or type(failure).__name__
+    payload = {"message": message, "guidance": getattr(failure, "guidance", None)}
+    Path(path).write_text(json.dumps(payload), encoding="utf-8")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.supervisor_status is None:
+        return _run(args)
+    _exit_with_supervisor(args.shutdown_grace_seconds)
+    try:
+        return _run(args)
+    except Exception as exc:
+        _report_failure(args.supervisor_status, exc)
+        raise
+
+
+def _run(args: argparse.Namespace) -> int:
     config = ServerConfig(
         model=args.model,
         backend=args.backend,
@@ -591,6 +635,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         app,
         host=args.host,
         port=args.port,
+        uds=args.uds,
+        # Only the router can reach the socket, and it names the real client.
+        forwarded_allow_ips=None if args.uds is None else "*",
         log_level=args.log_level,
         log_config=build_log_config(mode=args.log_color),
     )
@@ -599,6 +646,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         server.run()
     finally:
         clear_ready_file(ready_file_path)
+        failure = getattr(app.state, "hipengine_startup_failure", None)
+        if args.supervisor_status is not None and failure is not None:
+            _report_failure(args.supervisor_status, failure)
     if not server.started:
         raise SystemExit(3)
     return 0

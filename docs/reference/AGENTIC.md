@@ -2891,7 +2891,10 @@ Exit gates:
 
 Current code reality:
 
-- `/v1/models` remains single-model, but each OpenAI-compatible model entry now
+- `hipengine serve` routes to one worker process per model, with one model per
+  GPU, loading, draining and unloading at run time
+  ([API](../API.md#several-models)). Two models cannot share a GPU.
+- `/v1/models` lists every model of the router. Each OpenAI-compatible model entry
   includes a `hipengine` extension with backend/quant/path, loaded state,
   resident-context support, context defaults, KV policy/capacity estimate when
   available, a compact capability summary, a capabilities URL for the detailed

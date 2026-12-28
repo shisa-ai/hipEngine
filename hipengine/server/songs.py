@@ -157,6 +157,7 @@ def _song_generation_capability(config: ServerConfig, *, engine: Any | None) -> 
         checkpoints["decoder_source"] = "hugging_face_cache"
     return {
         "enabled": True,
+        "surfaces": list(surfaces),
         "endpoint": "/v1/audio/songs",
         "response_formats": ["wav", "json"],
         "loaded": bool(generator is not None and getattr(generator, "loaded", False)),

@@ -19,6 +19,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from urllib.parse import quote
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -246,6 +247,12 @@ def _resolve_model(server: str, requested: str | None) -> str:
     models = payload.get("data")
     if not isinstance(models, list) or not models or not isinstance(models[0], dict):
         raise RuntimeError("server returned no served models; pass --model explicitly")
+    if len(models) > 1:
+        loaded = [m for m in models if (m.get("hipengine") or {}).get("loaded")]
+        if len(loaded) != 1:
+            names = ", ".join(str(m.get("id")) for m in models)
+            raise RuntimeError(f"the server has several models; choose one with --model ({names})")
+        models = loaded
     model = models[0].get("id")
     if not isinstance(model, str) or not model:
         raise RuntimeError("server returned an invalid model id")
@@ -278,9 +285,15 @@ def _status_fields(ready: dict) -> dict:
     }
 
 
+def _get_ready(server: str, model: str) -> dict:
+    """The model's own readiness: a server with several models has one for each."""
+
+    return _get_json(f"{server.rstrip('/')}/ready?model={quote(model, safe='')}")
+
+
 def _print_status(server: str, model: str, *, output_stream=None) -> None:
     output_stream = sys.stdout if output_stream is None else output_stream
-    fields = _status_fields(_get_json(f"{server.rstrip('/')}/ready"))
+    fields = _status_fields(_get_ready(server, model))
     budget = fields["pool_budget"]
     print(
         f"[{model}] "
@@ -293,11 +306,11 @@ def _print_status(server: str, model: str, *, output_stream=None) -> None:
     )
 
 
-def _max_context(server: str) -> int | None:
+def _max_context(server: str, model: str) -> int | None:
     """The server's effective context limit in tokens, or None when unavailable."""
 
     try:
-        context = _status_fields(_get_json(f"{server.rstrip('/')}/ready"))["context"]
+        context = _status_fields(_get_ready(server, model))["context"]
     except _REQUEST_ERRORS:
         return None
     return context if isinstance(context, int) and not isinstance(context, bool) else None
@@ -575,9 +588,9 @@ def _usage_note(usage: _Usage) -> str | None:
     return f"{usage.unreported} {noun} reported no token usage (stopped or failed)"
 
 
-def _print_usage(convo: _Conversation, server: str, *, output_stream=None) -> None:
+def _print_usage(convo: _Conversation, server: str, model: str, *, output_stream=None) -> None:
     output_stream = sys.stdout if output_stream is None else output_stream
-    rows = _usage_rows(convo, _max_context(server))
+    rows = _usage_rows(convo, _max_context(server, model))
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
         print(f"{label:<{width}}  {value}", file=output_stream)
@@ -764,7 +777,7 @@ def _plain_command(name, rest, settings, convo, server, model, output_stream) ->
         except _REQUEST_ERRORS as exc:
             print(f"status unavailable: {exc}", file=sys.stderr)
     elif name == "/usage":
-        _print_usage(convo, server, output_stream=output_stream)
+        _print_usage(convo, server, model, output_stream=output_stream)
     elif name == "/bench":
         _plain_bench(rest, settings, server, model, output_stream)
     else:
@@ -1463,7 +1476,7 @@ class _RichChat:
         grid.add_column()
         grid.add_row("model", Text(self.model, style="bold"))
         try:
-            fields = _status_fields(_get_json(f"{self.server}/ready"))
+            fields = _status_fields(_get_ready(self.server, self.model))
         except _REQUEST_ERRORS as exc:
             grid.add_row(
                 "server",
@@ -1548,7 +1561,7 @@ class _RichChat:
         table = Table.grid(padding=(0, 3))
         table.add_column(style="hip.label", justify="right")
         table.add_column()
-        for label, value in _usage_rows(self.convo, _max_context(self.server)):
+        for label, value in _usage_rows(self.convo, _max_context(self.server, self.model)):
             table.add_row(label, Text(value, style=_USAGE_STYLES.get(label, "")))
         note = _usage_note(self.convo.usage)
         if note:

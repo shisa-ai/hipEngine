@@ -905,6 +905,8 @@ def test_capabilities_endpoint_reports_manifest_and_auth(monkeypatch) -> None:
         "engine_busy",
         "model_unavailable",
         "routing_failed",
+        "model_not_loaded",
+        "model_load_failed",
     ):
         assert code in errors_by_code
     assert errors_by_code["engine_busy"]["emitted"] is True
@@ -914,7 +916,7 @@ def test_capabilities_endpoint_reports_manifest_and_auth(monkeypatch) -> None:
     assert errors_by_code["continuation_expired"]["status_code"] == 410
     assert errors_by_code["routing_failed"]["status_code"] == 502
     assert errors_by_code["routing_failed"]["retryable"] is True
-    assert errors_by_code["routing_failed"]["emitted"] is False
+    assert errors_by_code["routing_failed"]["emitted"] is True
     assert errors_by_code["invalid_tool_call"]["emitted"] is True
     assert "finish_details.reason" in errors_by_code["invalid_tool_call"]["description"]
     assert "structured-output result" in errors_by_code["schema_violation"]["description"]
