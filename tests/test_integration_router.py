@@ -450,3 +450,20 @@ def test_the_port_is_reserved_while_the_first_model_loads(start, root) -> None:
     (root / "ready").unlink(missing_ok=True)
     again = start("--model", "/m/one", port=router.port).wait_ready()
     assert again.json("GET", "/v1/models")[0] == 200
+
+
+def test_models_can_be_added_and_removed_while_the_first_ones_load(start, root, capsys) -> None:
+    (root / "models.toml").write_text(
+        '[[models]]\nmodel = "/m/slowload"\nname = "a"\ngpu = 0\n'
+        '[[models]]\nmodel = "/m/c"\nname = "c"\nload = false\n'
+    )
+    router = start("--config", str(root / "models.toml"), gpus=2)
+    _until(lambda: "load slowload" in router.journal.read_text())
+    assert router.manage("add", "/m/b", "--served-model-name", "b") == 0
+    assert router.manage("remove", "c") == 0
+    assert not (root / "ready").exists(), "the first model must still be loading"
+    router.wait_ready()
+    assert {n: (m["state"], m["gpu"]) for n, m in router.ps(capsys).items()} == {
+        "a": ("ready", 0), "b": ("ready", 1),
+    }
+    assert router.chat("b")[0] == 200

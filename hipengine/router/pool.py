@@ -467,7 +467,9 @@ class ModelPool:
             if not self.closing:
                 raise
         else:
-            self.models = {spec.name: self.models[spec.name] for spec in specs}
+            # List them as given. Commands may have added or removed others meanwhile.
+            given = {s.name: self.models[s.name] for s in specs if s.name in self.models}
+            self.models = given | self.models
 
     async def _unload_idle(self, limit: float) -> None:
         while not self.closing:

@@ -334,7 +334,8 @@ def _outcome(command: str, reply: Mapping[str, Any]) -> str:
     name = reply["name"]
     model = next((model for model in reply["models"] if model["name"] == name), None)
     if command in ("add", "load"):
-        assert model is not None
+        if model is None:
+            return f"{name} was loaded, and removed by another command"
         if model["state"] != "ready":
             return f"{name} is listed; its first request loads it"
         return f"{name} is ready on GPU {model['gpu']}"
