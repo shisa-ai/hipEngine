@@ -9,8 +9,6 @@ Clean-room: arXiv:2609.36173, no vendored reference code.
 """
 from __future__ import annotations
 
-import os
-
 import numpy as np
 
 from hipengine.core.hip import HipRuntime, get_hip_runtime
@@ -102,17 +100,16 @@ class DSpineNativeDrafter(DFlash2NativeDrafter):
         # BF16 WMMA dense GEMMs read weights at ~57-184 GB/s); the row-tiled Q8
         # WMMA prefill reads ~half the bytes and is up to 6x faster on the wide
         # FFN projections. Quantize gate/up/down/o (the wins); v stays BF16 (Q8
-        # is slower at out_features=1024). Rollback: HIPENGINE_DSPINE_DRAFTER_Q8=0.
+        # is slower at out_features=1024).
         self._q8_tiles: dict[str, int] = {}
-        if os.environ.get("HIPENGINE_DSPINE_DRAFTER_Q8", "1") != "0":
-            for layer in range(self.num_layers):
-                for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
-                               "mlp.down_proj.weight", "self_attn.o_proj.weight"):
-                    name = f"layers.{layer}.{suffix}"
-                    tiles = _quantize_q8_0_tiles(weights[name])
-                    tb = _buf(tiles.nbytes)
-                    self._staged_h2d(tb.ptr, tiles)
-                    self._q8_tiles[name] = tb.ptr
+        for layer in range(self.num_layers):
+            for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
+                           "mlp.down_proj.weight", "self_attn.o_proj.weight"):
+                name = f"layers.{layer}.{suffix}"
+                tiles = _quantize_q8_0_tiles(weights[name])
+                tb = _buf(tiles.nbytes)
+                self._staged_h2d(tb.ptr, tiles)
+                self._q8_tiles[name] = tb.ptr
         self._rope_max = self.max_context_len + self.block_size + 2
         cos, sin = _dflash2_rope_tables(self._rope_max, self.rope_theta, self.head_dim)
         cb = _buf(cos.nbytes); self._staged_h2d(cb.ptr, cos); self.cos_table = cb.ptr

@@ -14,8 +14,6 @@ driver.
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -163,6 +161,7 @@ class DFlash2NativeDrafter:
         runtime: HipRuntime | None = None,
         max_context_len: int = 4096,
         threads: int = 128,
+        quantize_weights: bool = True,
     ) -> None:
         if not config.is_dflash2:
             raise ValueError(f"config is not a DFlash2 drafter: {config.architecture!r}")
@@ -224,20 +223,22 @@ class DFlash2NativeDrafter:
 
         from hipengine.kernels.hip_gfx1100.quant import loom_draft
 
-        use_q8 = os.environ.get('HIPENGINE_DFLASH2_DRAFTER_Q8', '1') != '0'
         self._raw_q8: dict[str, int] = {}
-        self._loom_draft = loom_draft.prepare(self.runtime) if use_q8 and 1 <= self.block_size <= 8 else None
+        self._loom_draft = (
+            loom_draft.prepare(self.runtime)
+            if quantize_weights and 1 <= self.block_size <= 8 else None
+        )
         if self._loom_draft:
             self._epoch = _upload('__epoch', np.array([self.block_size, 1, self.block_size], np.int32))
 
         # The forward is bandwidth-bound, so gate/up/down are Q4_K where the
         # exact row-tiled kernels take the block, else Q8_0 like o_proj; v + conv
         # projections stay BF16 (Q8 is slower at small out_features).
-        # Rollback to BF16: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
+        # quantize_weights=False keeps every weight BF16, as a numerical reference.
         self._q8_tiles: dict[str, int] = {}
         self._q4_mlp: dict[int, tuple[int, int, int]] = {}
         quantized: set[str] = set()
-        if use_q8 and not self._loom_draft and q4_mlp_supported(
+        if quantize_weights and not self._loom_draft and q4_mlp_supported(
             self.block_size, self.hidden_size, int(config.intermediate_size)
         ):
             for layer in range(self.num_layers):
@@ -246,7 +247,7 @@ class DFlash2NativeDrafter:
                     self._q4_mlp[layer] = tuple(
                         _upload(name, _quantize_q4_k_tiles(weights[name])).ptr for name in names)
                     quantized.update(names)
-        if use_q8:
+        if quantize_weights:
             for layer in range(self.num_layers):
                 for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
                                "mlp.down_proj.weight", "self_attn.o_proj.weight"):

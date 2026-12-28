@@ -78,9 +78,6 @@ SELECTED_PAIR_MIN_ROWS_CAPABILITY = "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS"
 PAIR_POLICY_ENV = "HIPENGINE_GGUF_Q8_T16_PAIR_ROWTILE"
 PAIR_COL8_ENV = "HIPENGINE_GGUF_Q8_T16_PAIR_COL8"
 ROUTE_PROFILE_Q4_SELECTED_PAIR = "q4_selected_pair_candidate"
-SELECTED_PAIR_ENV = "HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE"
-SELECTED_DOWN_PAIR_ENV = "HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE"
-SELECTED_Q6_DOWN_PAIR_ENV = "HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE"
 ROUTER_COOP_ENV = "HIPENGINE_GGUF_ROUTER_F32W_COOP"
 ROUTER_PERSISTENT_ENV = "HIPENGINE_GGUF_ROUTER_F32W_PERSISTENT_COUNTER"
 _router_candidate_enabled = False
@@ -99,12 +96,11 @@ SELECTED_PAIR_SCOPED_POLICY = {
     "pair": "session/package floor",
     "down": "session/package floor",
     "q6_down": "session/package floor",
-    "environment_overrides": "ignored within candidate scope; unchanged in process",
 }
 
 
 def selected_pair_diagnostic_metadata(route_profile: str) -> dict[str, object] | None:
-    """Describe effective scoped selection separately from ambient env values."""
+    """Describe the scoped pair selection of the candidate arm."""
     return (dict(SELECTED_PAIR_SCOPED_POLICY)
             if route_profile == ROUTE_PROFILE_Q4_SELECTED_PAIR else None)
 
@@ -313,7 +309,7 @@ def _pair_package_policy() -> Iterator[None]:
 
 @contextlib.contextmanager
 def _q4_selected_pair_package_policy() -> Iterator[None]:
-    """Evaluate package pair floors without process-global pair overrides."""
+    """Evaluate the candidate with the package pair floors in force."""
     from hipengine.runtime.qwen35_gguf_runner import selected_pair_diagnostic
 
     keys = (POLICY_ENV, PAIR_POLICY_ENV, PAIR_COL8_ENV)
@@ -976,9 +972,6 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
             POLICY_ENV: "unset: current package default",
             ROUTER_COOP_ENV: "unset: current package default",
             ROUTER_PERSISTENT_ENV: "unset: current package default",
-            SELECTED_PAIR_ENV: os.environ.get(SELECTED_PAIR_ENV),
-            SELECTED_DOWN_PAIR_ENV: os.environ.get(SELECTED_DOWN_PAIR_ENV),
-            SELECTED_Q6_DOWN_PAIR_ENV: os.environ.get(SELECTED_Q6_DOWN_PAIR_ENV),
         }
         if route_profile == ROUTE_PROFILE_Q4_SELECTED_PAIR
         else {

@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 from contextlib import contextmanager
 from contextvars import ContextVar
-import os
 from typing import Iterator, Mapping
 
 from hipengine.kernels.backends import backend_package_capability, load_backend_kernel_package
@@ -20,25 +19,18 @@ SOURCE_QUANT_FP16 = "fp16"
 F16_WEIGHT = "fp16_weight"
 _PREFILL_MODES = frozenset({"auto", "gemv", "tiled", "wmma_comp_swa"})
 _PREFILL_STRATEGY: ContextVar[str] = ContextVar("f16_prefill_strategy", default="auto")
-_ENV_DECODE_MODE = "HIPENGINE_LAGUNA_F16_DECODE"
 _DECODE_MODES = frozenset({"auto", "fixedk", "gemv", "onebarrier"})
-_DECODE_STRATEGY: ContextVar[str | None] = ContextVar("f16_decode_strategy", default=None)
+_DECODE_STRATEGY: ContextVar[str] = ContextVar("f16_decode_strategy", default="auto")
 
 
 def current_f16_decode_strategy() -> str:
-    selected = _DECODE_STRATEGY.get()
-    if selected is not None:
-        return selected
-    mode = os.environ.get(_ENV_DECODE_MODE, "auto").strip().lower() or "auto"
-    if mode not in _DECODE_MODES:
-        expected = ", ".join(sorted(_DECODE_MODES))
-        raise ValueError(f"{_ENV_DECODE_MODE} must be one of: {expected}")
-    return mode
+    """Return the current diagnostic strategy; production defaults to auto."""
+    return _DECODE_STRATEGY.get()
 
 
 @contextmanager
 def f16_decode_strategy(mode: str) -> Iterator[None]:
-    """Select a decode comparison in this context, overriding the legacy env."""
+    """Select a source-F16 decode comparison in this execution context only."""
     selected = str(mode).strip().lower() or "auto"
     if selected not in _DECODE_MODES:
         expected = ", ".join(sorted(_DECODE_MODES))

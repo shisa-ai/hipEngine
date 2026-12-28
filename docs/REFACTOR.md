@@ -52,22 +52,6 @@ Remove the env selector together with the W8-only trunk loader. Validation:
 --max-sequence-length 20480`, the committed 18-prompt task battery, and the
 gfx1151 `scripts/nemochonk_bench.py` AR/MTP parity run.
 
-### R0536 — Retire the NemoChonk packed-draft-head rollback lever
-
-Owner: `hipengine/generation/nemochonk.py`.
-
-Scope: `resolve_lowp_draft_head_bits`, `_ensure_mtp_runner`,
-`ensure_lowp_lm_head` and the `HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD` rollback
-lever. The production path uses a packed G32 Q4 draft LM head for MTP; the
-target verifier keeps the exact target head, so only MTP proposal cost and
-acceptance change.
-
-Done when: the packed draft head is the only draft head selected by the
-production profile and the W8 draft-head copy is deleted, or the packed head
-is rejected and the W8 copy is restored. Validation: the gfx1151
-`scripts/nemochonk_bench.py --mtp-depths 1,2,3 --mtp-adaptive` AR/MTP token
-parity run and the resident capacity-8 MTP parity tests.
-
 ### R0534 — Remove the campaign output comparison switches
 
 Owner: `scripts/qwen4exp_halo_box_campaign_ab.py`.
@@ -168,8 +152,7 @@ R0340. Still in the code:
   `q6_compact_activation`, `q6_half_row_activation`, `q6_skip_padded_activation`, `integer_wmma`,
   `wmma_hoist_activation`.
 - Diagnostic-only builds of the sliding-window value tail.
-- The per-field cached-attention constructor inputs that `LagunaCachedPrefillPolicy` replaces, and
-  `HIPENGINE_LAGUNA_F16_DECODE`, which `f16_decode_strategy(...)` replaces.
+- The per-field cached-attention constructor inputs that `LagunaCachedPrefillPolicy` replaces.
 
 **Decision needed:** keep or delete two diagnostic families, the older gfx1100 grouped-IQ variants
 (R0258) and full-score long attention (R0264). `prefill_long_attention_hipblaslt` also turns on
@@ -267,75 +250,6 @@ exercise public p512 generation and eager/graph decode, trace pair/residual
 selection, compare against registered scalar/singleton/add controls, and verify
 cleanup. See the cumulative-prefill worklog entries for migration evidence.
 This remaining backend dependency does not restrict runtime admission.
-
-### R0523 — DSpine drafter Q8_0 quantization rollback control
-
-Owner: `hipengine/runtime/dspine.py`.
-
-Scope: `HIPENGINE_DSPINE_DRAFTER_Q8` (default on); the BF16 fallback branch in
-`DFlash2NativeDrafter._dense_proj` and the per-layer Q8_0 tile upload in
-`DSpineNativeDrafter.__init__`.
-
-The DSpine forward is bandwidth-bound; quantizing gate/up/down/o to Q8_0 T16
-tiles and running the row-tiled Q8 WMMA prefill cuts the forward 44.8->17.4 ms
-(2.57x) and the matched full-mtpbench decode 12.43->14.05 tok/s (+13%), AR-exact,
-acceptance preserved (0.513->0.520). v_proj stays BF16 (the Q8 kernel is slower
-at out_features=1024). The control defaults on (production behavior) and exists
-only as a drafter-precision rollback lever.
-
-Done when: the Q8 drafter path is the validated default across admitted DSpine
-configurations and a precision rollback is no longer required, or the control is
-folded into a general drafter-quantization setting if extended to DFlash2/EAGLE.
-**Clearing action:** run `scripts/qwen38_dspine_baseline.py --candidate-budget 5
---gpu-refine --reps 3 --max-new-tokens 25` with the control unset, confirm
-AR-exact output and acceptance, then remove the env read and the BF16 fallback
-branch.
-
-### R0524 — DFlash2 drafter Q8_0 quantization rollback control
-
-Owner: `hipengine/speculative/dflash2_native.py`.
-
-Scope: `HIPENGINE_DFLASH2_DRAFTER_Q8` (default on); the BF16 fallback branch in
-`DFlash2NativeDrafter._dense_proj` and the per-layer Q4_K and Q8_0 tile uploads
-in `DFlash2NativeDrafter.__init__`. Since 2026-12-23 gate/up/down are Q4_K where
-the row-tiled kernels take the block; the same control reverts them.
-
-Companion to R0523 (DSpine). Quantizing gate/up/down/o to Q8_0 T16 tiles and
-running the row-tiled Q8 WMMA prefill lifts the matched full-mtpbench DFlash2 B3
-decode 9.89->10.83 tok/s (+9.5%), AR-exact, acceptance unchanged (2.319). v and
-the conv projections stay BF16 (Q8 is slower at small out_features). The control
-defaults on (production behavior) and exists only as a drafter-precision
-rollback lever.
-
-Done when: the Q8 drafter path is the validated default across admitted DFlash2
-configurations and a precision rollback is no longer required, or the control is
-folded into a general drafter-quantization setting.
-**Clearing action:** run `scripts/qwen38_dflash2_baseline.py --block-size 3
---reps 3 --max-new-tokens 25` with the control unset, confirm AR-exact output and
-acceptance, then remove the env read and the BF16 fallback branch.
-
-### R0525 — EAGLE-4 drafter Q8_0 quantization rollback control
-
-Owner: `hipengine/runtime/eagle4.py`.
-
-Scope: `HIPENGINE_EAGLE4_DRAFTER_Q8` (default on); the BF16 fallback branch in
-`DFlash2NativeDrafter._dense_proj` and the Q8_0 tile upload in
-`EAGLE4NativeDrafter.__init__`.
-
-Companion to R0523/R0524. Quantizing the bf16 FFN/attention projections (gate/
-up/down/o/v) + fc to Q8_0 T16 tiles cuts the device-resident draft chain (n2)
-13.23->8.46 ms (1.56x) and the matched full-mtpbench EAGLE-4 n2 decode
-16.33->17.99 tok/s (+10.2%), AR-exact, acceptance unchanged (0.650). q/k and the
-full-V efficient head stay f32/BF16; the small efficient-head down_proj (out=128)
-stays BF16. The control defaults on (production behavior) and exists only as a
-drafter-precision rollback lever.
-
-Done when: the Q8 drafter path is the validated default across admitted EAGLE-4
-configurations and a precision rollback is no longer required, or the control is
-folded into a general drafter-quantization setting.
-**Clearing action:** run `scripts/qwen38_eagle4_baseline.py --n-draft 2 --reps 3
---max-new-tokens 25` with the control unset, confirm AR-exact output and
-acceptance, then remove the env read and the BF16 fallback branch.
 
 ### R0530 — Buffered MoE NextN prompt priming
 
@@ -462,51 +376,6 @@ rather than trusting that field. Run the graph-policy nodes in
 `tests/test_unit_generation_qwen35_paro.py` and `tests/test_unit_qwen35_resident_batch_layout.py`,
 then exercise public `LLM.generate()` with the repaired route confirmed and allocations drained.
 Evaluate capture-inclusive wall separately before an automatic performance choice.
-
-### R0281-SELECTED-PAIR — Selected-MoE pair-reuse control retirement
-
-Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
-
-Scope: `HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE`, `HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE`,
-`HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE`.
-
-Done when: migrate all on/off diagnostic callers to explicit scoped policy before removing
-the compatibility environment readers. `selected_pair_diagnostic(pair=..., down=...,
-q6_down=...)` overrides selection within one context; an unspecified field uses its
-request-local package floor. The batch-route gate now uses that scope without modifying
-these environment values and reports scoped policy separately from ambient metadata.
-Preserve per-lane fallback kernels, backend defaults and the separate request-local
-small-row scope.
-The packed-width scopes are context-local. On the W7900, public production generation
-on Qwen3.6-35B-A3B-UD-Q4_K_M at request widths 3, 7, 8 and 9 matched greedy tokens
-with package defaults, forced on and forced off, and returned tracked allocations to
-baseline. Direct callable tracing confirmed Q4 gate/up at physical width eight and
-Q6 down with the explicit opt-in. This model has no Q5_K down experts; the Q5_K leaf
-passed primitive parity, but a public Q5_K trace needs a compatible checkpoint.
-
-**Clearing action:** run `tests/test_unit_qwen35_gguf_compact_moe_gemv_routing.py`
-and `tests/test_unit_execution_profile_gguf_batch_route_gate.py` with reader removal;
-migrate the gate metadata and `docs/ENVS.md` together. Preserve the remaining
-model-backed Q5_K check and the gfx1151 callable, neighbor-width, parity and cleanup
-matrix before removing any shared reader.
-
-### R0375/R0376 — gfx1151 pack8 comparison-control ownership
-
-Owner: `hipengine/runtime/gguf_linear.py`.
-
-Scope: `HIPENGINE_GGUF_Q4_PACK8_WMMA_BULK`, `HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL`.
-
-**Decision needed:** migrate active cumulative/threshold/probe consumers to explicit diagnostic
-policy before deleting either environment control. Keep tile8x8, singleton WMMA and unfused SiLU as
-low-level numerical references. Do not change backend admission or arithmetic as a side effect of
-retiring comparison controls; broader shape selection is a separate capability task.
-
-Done when: run `uv run pytest tests/test_unit_qwen35_08b_threshold_environment.py
-tests/test_unit_qwen35_08b_cumulative_semantic.py tests/test_unit_qwen35_08b_threshold_artifact.py
-tests/test_unit_gguf_linear_dispatch.py`, then exercise the migrated policies through the cumulative
-packet and public `LLM.generate()` on HIP. Check current/older-role engagement, single/paired/fused
-dispatch, 511/512/513 and unrelated lengths, full logits/state, repeated role order and cleanup
-before removing the env readers.
 
 ### R0459 — Decide the row-split GDN routes
 

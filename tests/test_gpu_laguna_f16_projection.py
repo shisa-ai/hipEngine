@@ -455,7 +455,6 @@ def test_laguna_f16_projection_runtime_uses_gfx1151_fixedk_decode(
 ) -> None:
     from hipengine.runtime import f16_weight_linear as dispatch
 
-    monkeypatch.delenv("HIPENGINE_LAGUNA_F16_DECODE", raising=False)
     calls = []
 
     def fake_resolve(key):
@@ -500,28 +499,15 @@ def test_laguna_f16_projection_runtime_uses_gfx1151_fixedk_decode(
     assert [key.layer for key in calls] == ["linear", "linear_triple"]
 
 
-def test_laguna_f16_projection_runtime_can_force_fixedk_decode(
-    monkeypatch,
-) -> None:
-    from hipengine.runtime.f16_weight_linear import _decode_strategy
+def test_laguna_f16_projection_runtime_can_force_fixedk_decode() -> None:
+    from hipengine.runtime.f16_weight_linear import _decode_strategy, f16_decode_strategy
 
-    monkeypatch.setenv("HIPENGINE_LAGUNA_F16_DECODE", "fixedk")
-    assert (
-        _decode_strategy(
-            rows=1,
-            activation_dtype="bf16",
-            backend="hip_gfx1151",
+    with f16_decode_strategy("fixedk"):
+        assert (
+            _decode_strategy(rows=1, activation_dtype="bf16", backend="hip_gfx1151")
+            == "fixedk_onebarrier"
         )
-        == "fixedk_onebarrier"
-    )
-    assert (
-        _decode_strategy(
-            rows=2,
-            activation_dtype="bf16",
-            backend="hip_gfx1151",
-        )
-        is None
-    )
+        assert _decode_strategy(rows=2, activation_dtype="bf16", backend="hip_gfx1151") is None
 
 
 @pytest.mark.parametrize("q_heads", [48, 72])

@@ -9666,9 +9666,6 @@ _GGUF_FUSED_MOE_FFN_ENV = "HIPENGINE_GGUF_FUSED_MOE_FFN"
 _GGUF_HOST_TOKEN_EMBEDDING_ENV = "HIPENGINE_GGUF_HOST_TOKEN_EMBEDDING"
 _GGUF_Q4K_SELECTED_DUAL_DP4A_ENV = "HIPENGINE_GGUF_Q4K_SELECTED_DUAL_DP4A"
 _GGUF_T16_SELECTED_DP4A_ENV = "HIPENGINE_GGUF_T16_SELECTED_DP4A"
-_GGUF_T16_SELECTED_PAIRREUSE_ENV = "HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE"
-_GGUF_T16_SELECTED_DOWN_PAIRREUSE_ENV = "HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE"
-_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE_ENV = "HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE"
 _gguf_t16_selected_pairreuse_min_rows_session = ContextVar[int | None](
     "gguf_t16_selected_pairreuse_min_rows", default=None,
 )
@@ -11288,9 +11285,6 @@ def _gguf_t16_selected_pairreuse_enabled() -> bool:
     if diagnostic is not None:
         return (diagnostic[0] if diagnostic[0] is not None else
                 (_gguf_t16_selected_pairreuse_min_rows_session.get() or 0) > 0)
-    raw = os.environ.get(_GGUF_T16_SELECTED_PAIRREUSE_ENV, "")
-    if raw:
-        return _env_flag(_GGUF_T16_SELECTED_PAIRREUSE_ENV, False)
     min_rows = _gguf_t16_selected_pairreuse_min_rows_session.get()
     return min_rows is not None and min_rows > 0
 
@@ -11313,9 +11307,6 @@ def _gguf_t16_selected_down_pairreuse_enabled() -> bool:
     if diagnostic is not None:
         return (diagnostic[1] if diagnostic[1] is not None else
                 (_gguf_t16_selected_down_pairreuse_min_rows_session.get() or 0) > 0)
-    raw = os.environ.get(_GGUF_T16_SELECTED_DOWN_PAIRREUSE_ENV, "")
-    if raw:
-        return _env_flag(_GGUF_T16_SELECTED_DOWN_PAIRREUSE_ENV, False)
     min_rows = _gguf_t16_selected_down_pairreuse_min_rows_session.get()
     return min_rows is not None and min_rows > 0
 
@@ -11429,9 +11420,6 @@ def _gguf_t16_selected_q6_down_pairreuse_enabled() -> bool:
     if diagnostic is not None:
         return (diagnostic[2] if diagnostic[2] is not None else
                 (_gguf_t16_selected_q6_down_pairreuse_min_rows_session.get() or 0) > 0)
-    raw = os.environ.get(_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE_ENV, "")
-    if raw:
-        return _env_flag(_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE_ENV, False)
     min_rows = _gguf_t16_selected_q6_down_pairreuse_min_rows_session.get()
     return min_rows is not None and min_rows > 0
 

@@ -66,7 +66,6 @@ from hipengine.runtime.nemochonk_device import (
     NemochonkMTPBatchSegment,
     NemochonkMTPDeviceRunner,
     NemochonkSlot,
-    resolve_lowp_draft_head_bits,
     resolve_lowp_trunk_enabled,
 )
 from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
@@ -751,13 +750,13 @@ class NemochonkGenerator:
             )
         )
         try:
-            draft_bits = resolve_lowp_draft_head_bits()
-            lowp_draft_supported = (
+            # Only proposals read this head; the target checks them with its own.
+            packed_draft_supported = (
                 self.spec.vocab_size % 32 == 0
                 and self.spec.hidden_size % 128 == 0
             )
-            if draft_bits is not None and lowp_draft_supported:
-                bits, codes, scales = self._weights.ensure_lowp_lm_head(draft_bits)
+            if packed_draft_supported:
+                bits, codes, scales = self._weights.ensure_lowp_lm_head(4)
                 mtp_runner.enable_lowp_lm_head(bits, codes, scales)
             else:
                 w8_weight, w8_scale = self._weights.ensure_w8_lm_head()

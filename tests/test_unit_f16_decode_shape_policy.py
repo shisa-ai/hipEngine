@@ -16,7 +16,6 @@ from hipengine.kernels.hip_gfx1100.linear import laguna_f16_projection as primit
 ])
 @pytest.mark.parametrize("triple", [False, True])
 def test_auto_decode_runs_declared_shape_or_generic_reference(monkeypatch, width, threads, expected, triple):
-    monkeypatch.delenv("HIPENGINE_LAGUNA_F16_DECODE", raising=False)
     monkeypatch.setattr(dispatch, "backend_package_capability", lambda backend, name, default: name in {
         "LAGUNA_F16_DECODE_FIXEDK", "LAGUNA_F16_DECODE_ONEBARRIER",
     })
@@ -76,12 +75,12 @@ def test_auto_decode_runs_declared_shape_or_generic_reference(monkeypatch, width
     ("fixedk", 3072, 64, "decode GEMV compatibility threads must be 256"),
     ("onebarrier", 256, 64, "decode GEMV compatibility threads must be 256"),
 ])
-def test_explicit_decode_requests_keep_named_capability_errors(monkeypatch, mode, width, threads, error):
-    monkeypatch.setenv("HIPENGINE_LAGUNA_F16_DECODE", mode)
-    strategy = dispatch._decode_strategy(
-        rows=1, activation_dtype="bf16", backend="hip_gfx1151",
-        in_features=width, threads=threads,
-    )
+def test_explicit_decode_requests_keep_named_capability_errors(mode, width, threads, error):
+    with dispatch.f16_decode_strategy(mode):
+        strategy = dispatch._decode_strategy(
+            rows=1, activation_dtype="bf16", backend="hip_gfx1151",
+            in_features=width, threads=threads,
+        )
     expected = "fixedk_onebarrier" if mode == "fixedk" else mode
     assert strategy == expected
     launch = (
@@ -93,15 +92,14 @@ def test_explicit_decode_requests_keep_named_capability_errors(monkeypatch, mode
 
 
 @pytest.mark.parametrize("rows,dtype", [(1, "f32"), (2, "bf16"), (17, "bf16")])
-def test_decode_shape_policy_does_not_capture_prefill_or_f32(monkeypatch, rows, dtype):
-    monkeypatch.setenv("HIPENGINE_LAGUNA_F16_DECODE", "fixedk")
-    assert dispatch._decode_strategy(
-        rows=rows, activation_dtype=dtype, backend="hip_gfx1151", in_features=256,
-    ) is None
+def test_decode_shape_policy_does_not_capture_prefill_or_f32(rows, dtype):
+    with dispatch.f16_decode_strategy("fixedk"):
+        assert dispatch._decode_strategy(
+            rows=rows, activation_dtype=dtype, backend="hip_gfx1151", in_features=256,
+        ) is None
 
 
 def test_auto_decode_does_not_borrow_peer_capabilities(monkeypatch):
-    monkeypatch.delenv("HIPENGINE_LAGUNA_F16_DECODE", raising=False)
     monkeypatch.setattr(dispatch, "backend_package_capability", lambda *a: False)
     assert dispatch._decode_strategy(
         rows=1, activation_dtype="bf16", backend="hip_gfx1100", in_features=3072,
@@ -111,18 +109,18 @@ def test_auto_decode_does_not_borrow_peer_capabilities(monkeypatch):
 def test_decode_diagnostic_scope_restores_nested_error_and_context(monkeypatch):
     from contextvars import Context
 
-    monkeypatch.setenv('HIPENGINE_LAGUNA_F16_DECODE', 'fixedk')
-    assert dispatch.current_f16_decode_strategy() == 'fixedk'
+    monkeypatch.setenv('HIPENGINE_LAGUNA_F16_DECODE', 'fixedk')  # retired: must have no effect
+    assert dispatch.current_f16_decode_strategy() == 'auto'
     with dispatch.f16_decode_strategy('gemv'):
         assert dispatch.current_f16_decode_strategy() == 'gemv'
-        assert Context().run(dispatch.current_f16_decode_strategy) == 'fixedk'
+        assert Context().run(dispatch.current_f16_decode_strategy) == 'auto'
         with pytest.raises(RuntimeError):
             with dispatch.f16_decode_strategy('onebarrier'):
                 assert dispatch.current_f16_decode_strategy() == 'onebarrier'
                 raise RuntimeError('stop')
         assert dispatch.current_f16_decode_strategy() == 'gemv'
-    assert dispatch.current_f16_decode_strategy() == 'fixedk'
+    assert dispatch.current_f16_decode_strategy() == 'auto'
     with pytest.raises(ValueError, match='F16 decode strategy'):
         with dispatch.f16_decode_strategy('unknown'):
             pass
-    assert dispatch.current_f16_decode_strategy() == 'fixedk'
+    assert dispatch.current_f16_decode_strategy() == 'auto'

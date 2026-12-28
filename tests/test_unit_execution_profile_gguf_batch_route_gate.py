@@ -53,7 +53,6 @@ def test_selected_pair_metadata_names_effective_scope_without_env_claims():
         'pair': 'session/package floor',
         'down': 'session/package floor',
         'q6_down': 'session/package floor',
-        'environment_overrides': 'ignored within candidate scope; unchanged in process',
     }
     metadata['pair'] = 'modified copy'
     assert gate.SELECTED_PAIR_SCOPED_POLICY['pair'] == 'session/package floor'
@@ -134,9 +133,6 @@ def test_selected_pair_package_policy_clears_overrides_and_restores(
         gate.POLICY_ENV,
         gate.PAIR_POLICY_ENV,
         gate.PAIR_COL8_ENV,
-        gate.SELECTED_PAIR_ENV,
-        gate.SELECTED_DOWN_PAIR_ENV,
-        gate.SELECTED_Q6_DOWN_PAIR_ENV,
     )
     previous = {key: str(index % 2) for index, key in enumerate(keys)}
     for key, value in previous.items():
@@ -145,10 +141,7 @@ def test_selected_pair_package_policy_clears_overrides_and_restores(
     def exercise() -> None:
         with gate._candidate_route_policy(gate.ROUTE_PROFILE_Q4_SELECTED_PAIR):
             from hipengine.runtime import qwen35_gguf_runner as runner
-            assert all(key not in os.environ for key in keys[:3])
-            assert {key: os.environ[key] for key in keys[3:]} == {
-                key: previous[key] for key in keys[3:]
-            }
+            assert all(key not in os.environ for key in keys)
             with runner._gguf_t16_selected_pairreuse_min_rows_scope(8):
                 assert runner._gguf_t16_selected_pairreuse_enabled() is True
             assert runner._gguf_t16_selected_down_pairreuse_enabled() is False

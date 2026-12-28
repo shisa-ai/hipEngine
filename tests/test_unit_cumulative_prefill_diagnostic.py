@@ -5,20 +5,16 @@ from hipengine.runtime import gguf_linear as linear
 
 
 @pytest.mark.parametrize('field,index', [('pack8_bulk', 3), ('pack8_pair', 4)])
-def test_pack8_scope_overrides_legacy_and_restores(monkeypatch, field, index):
-    name = ('HIPENGINE_GGUF_Q4_PACK8_WMMA_BULK' if index == 3
-            else 'HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL')
-    monkeypatch.setenv(name, '0')
-    assert not linear._cumulative_prefill_enabled(index)
+def test_pack8_scope_restores_after_an_error(field, index):
+    assert linear._cumulative_prefill_enabled(index)
     with pytest.raises(RuntimeError):
-        with linear.cumulative_prefill_diagnostic(**{field: True}):
-            assert linear._cumulative_prefill_enabled(index)
+        with linear.cumulative_prefill_diagnostic(**{field: False}):
+            assert not linear._cumulative_prefill_enabled(index)
             if index == 3:
-                assert linear._q4_pack8_wmma_bulk_raw() == '1'
+                assert linear._q4_pack8_wmma_bulk_raw() == '0'
             raise RuntimeError('restore')
-    assert not linear._cumulative_prefill_enabled(index)
-    if index == 3:
-        assert linear._q4_pack8_wmma_bulk_raw() == '0'
+    assert linear._cumulative_prefill_enabled(index)
+    assert linear._q4_pack8_wmma_bulk_raw() == '1'
 
 
 def test_cumulative_diagnostic_restores_nested_fields_on_exception():
@@ -37,11 +33,13 @@ def test_cumulative_diagnostic_restores_nested_fields_on_exception():
     (0, 'HIPENGINE_GGUF_DENSE_WMMA_BULK'),
     (1, 'HIPENGINE_GGUF_DENSE_WMMA_RESIDUAL'),
     (2, 'HIPENGINE_GGUF_Q8_T16_DUAL_WMMA_PREFILL'),
+    (3, 'HIPENGINE_GGUF_Q4_PACK8_WMMA_BULK'),
+    (4, 'HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL'),
 ])
 def test_cumulative_diagnostic_ignores_retired_environment(monkeypatch, index, name):
     monkeypatch.setenv(name, '0')
     assert linear._cumulative_prefill_enabled(index)
-    fields = ('dense_bulk', 'dense_residual', 'q8_pair')
+    fields = ('dense_bulk', 'dense_residual', 'q8_pair', 'pack8_bulk', 'pack8_pair')
     with linear.cumulative_prefill_diagnostic(**{fields[index]: False}):
         assert not linear._cumulative_prefill_enabled(index)
     assert linear._cumulative_prefill_enabled(index)

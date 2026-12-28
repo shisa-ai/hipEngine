@@ -146,11 +146,12 @@ def _oracle_weights(weights, runtime):
     return weights if loom_draft.prepare(runtime) else _q4_rounded(weights)
 
 
-def _build_native(weights, rng):
+def _build_native(weights, rng, quantize_weights=True):
     from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 
     config = _make_config()
-    return DFlash2NativeDrafter(config, weights, max_context_len=64)
+    return DFlash2NativeDrafter(
+        config, weights, max_context_len=64, quantize_weights=quantize_weights)
 
 
 def test_dflash2_native_forward_deterministic(_runtime):
@@ -209,7 +210,7 @@ def test_dflash2_native_forward_bf16_tolerance(_runtime):
     assert err.max() <= 0.20 * ref_max, f"max abs err {err.max():.3f} vs 0.20*rmax {0.20*ref_max:.3f}"
 
 
-def test_q4_feed_forward_matches_the_dequantized_weights(_runtime, monkeypatch):
+def test_q4_feed_forward_matches_the_dequantized_weights(_runtime):
     """One packed FFN layer computes what BF16 computes on the same rounded weights."""
     from hipengine.speculative.dflash2_native import _to_bf16_bits, _from_bf16_bits
 
@@ -221,9 +222,9 @@ def test_q4_feed_forward_matches_the_dequantized_weights(_runtime, monkeypatch):
     context = _to_bf16_bits(rng.standard_normal((CTX, HIDDEN), dtype=np.float32) * 0.02)
     noise = _to_bf16_bits(rng.standard_normal((BS, HIDDEN), dtype=np.float32) * 0.02)
 
-    def run(drafter_weights):
+    def run(drafter_weights, quantize_weights=True):
         layers = {}
-        with _build_native(drafter_weights, rng) as native:
+        with _build_native(drafter_weights, rng, quantize_weights) as native:
             def keep(layer, ptr):
                 native.runtime.device_synchronize()
                 layers[layer] = _from_bf16_bits(native._d2h(ptr, (BS, HIDDEN), np.uint16))
@@ -237,8 +238,7 @@ def test_q4_feed_forward_matches_the_dequantized_weights(_runtime, monkeypatch):
         pytest.skip("this device drafts through the prepared raw-Q8 module")
     assert q4_layers == set(range(N_LAYERS))
     assert not any(".mlp." in name for name in resident), "packed weights keep no BF16 copy"
-    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
-    dense, q4_layers, _ = run(_q4_rounded(weights))
+    dense, q4_layers, _ = run(_q4_rounded(weights), quantize_weights=False)
     assert not q4_layers
     error = np.linalg.norm(packed - dense) / np.linalg.norm(dense)
     assert error <= 8e-3, error
@@ -309,12 +309,11 @@ def _make_small_weights(rng: np.random.default_rng) -> dict[str, np.ndarray]:
     return w
 
 
-def test_dflash2_native_sliding_window_ring_matches_full_context(_runtime, monkeypatch):
+def test_dflash2_native_sliding_window_ring_matches_full_context(_runtime):
     """A compacted windowed draft KV produces the full-context draft rows."""
     from hipengine.speculative.dflash2_drafter import DFlash2NumpyDrafter
     from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
 
-    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
     rng = np.random.default_rng(4040)
     config = _make_small_config()
     weights = _make_small_weights(rng)
@@ -388,12 +387,11 @@ def test_dflash2_native_forward_select_matches_numpy(_runtime):
     assert path.tolist() == expected.tolist()
 
 
-def test_dflash2_native_skip_to_matches_full_context(_runtime, monkeypatch):
+def test_dflash2_native_skip_to_matches_full_context(_runtime):
     """Skipping pre-window context rows produces the same draft block as keeping them."""
     from hipengine.speculative.dflash2_drafter import DFlash2NumpyDrafter
     from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
 
-    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
     rng = np.random.default_rng(5050)
     config = _make_small_config()
     weights = _make_small_weights(rng)

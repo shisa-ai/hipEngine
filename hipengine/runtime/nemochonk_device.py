@@ -360,24 +360,6 @@ def resolve_lowp_trunk_enabled() -> bool:
     )
 
 
-def resolve_lowp_draft_head_bits() -> int | None:
-    """Resolve the packed draft-LM-head bit width, or None to keep W8."""
-
-    raw = os.environ.get(
-        "HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD", "4"
-    ).strip().lower()
-    if raw in {"", "0", "off", "false", "no"}:
-        return None
-    if raw in {"1", "on", "true", "yes", "auto", "4"}:
-        return 4
-    if raw in {"5", "6"}:
-        return int(raw)
-    raise ValueError(
-        "HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD must be off/4/5/6; "
-        f"got {raw!r}"
-    )
-
-
 def _memcpy_async_or_sync(
     runtime: Any,
     dst: int,
