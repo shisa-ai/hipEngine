@@ -28,6 +28,8 @@ from hipengine.generation.engine_loop import (
     EngineLoopEvent,
     GenerationAdmissionRejected,
     GenerationSubmission,
+    SubmissionReclaimFailed,
+    reclaiming,
     stop_safe_chunks,
 )
 from hipengine.generation.finish import visible_tokens
@@ -427,7 +429,7 @@ class EngineService:
         """Nonblocking lifetime status; never queues behind model work."""
         alive = self._thread.is_alive()
         return {
-            "accepting_requests": alive and not self._closing and not self._closed and self._failure is None,
+            "accepting_requests": alive and not self._stopped,
             "driver_alive": alive,
             "closing": self._closing,
             "closed": self._closed,
@@ -465,11 +467,25 @@ class EngineService:
             "unhealthy": None,
         }
 
+    @property
+    def _stopped(self) -> bool:
+        """No new command is taken: the service is closing, closed or has failed."""
+
+        return self._closing or self._closed or self._unhealthy is not None
+
     def _record_unhealthy(self, error: BaseException) -> None:
-        """Remember why a fatal driver failure closed the service."""
+        """Remember why a fatal driver failure closed the service.
+
+        Do this before any caller hears of the failure: one that then checks health, or
+        retries, must find the service stopped.
+        """
 
         if self._unhealthy is not None:
             return
+        # Name the fault, not its containment wrapper: a device or driver failure is
+        # reported through ``GenerationExecutionFailed``, and a readiness probe that only
+        # saw the wrapper could not tell a RuntimeError from a HIP fault.
+        self._failure = getattr(error, "cause_type", None) or type(error).__name__
         location: str | None = None
         cause: BaseException | None = error
         deepest: BaseException | None = error
@@ -1049,7 +1065,7 @@ class EngineService:
 
     def _enqueue(self, command: _ServiceCommand) -> None:
         with self._lifecycle_lock:
-            if self._closing or self._closed:
+            if self._stopped:
                 raise self._closed_service_error()
             self._put_command(command)
 
@@ -1085,7 +1101,7 @@ class EngineService:
         frontend = self._frontend_controls.get(method_name)
         if frontend is not None:
             with self._lifecycle_lock:
-                if self._closing or self._closed:
+                if self._stopped:
                     raise self._closed_service_error()
             return frontend(*args, **kwargs)
         if threading.get_ident() == self._driver_thread_id:
@@ -1145,11 +1161,6 @@ class EngineService:
                     time.sleep(self._idle_wait_seconds)
         except BaseException as exc:
             driver_error = exc
-            # Name the fault, not its containment wrapper: a device or driver
-            # failure is reported through ``GenerationExecutionFailed``, and a
-            # readiness probe that only saw the wrapper could not tell a
-            # RuntimeError from a HIP fault.
-            self._failure = getattr(exc, "cause_type", None) or type(exc).__name__
             import os
             import sys
             import traceback
@@ -1167,8 +1178,7 @@ class EngineService:
             # Commands queued behind a failed tick or a shutdown must resolve;
             # there will be no next owner to admit or reject them.
             self._fail_pending_commands(driver_error or RuntimeError("engine service is closed"))
-            for state in tuple(self._states_by_service_id.values()):
-                self._cancel_state(state, reason="shutdown")
+            self._fail_all()
             closer = getattr(self._driver, "close", None)
             close_error: BaseException | None = None
             if callable(closer):
@@ -1251,28 +1261,17 @@ class EngineService:
         )
 
     def _rollback_admissions(self, states, owned) -> None:
-        """Reclaim returned submissions even if binding never completed.
+        """Reclaim returned submissions even if binding never completed."""
 
-        A reclamation failure is reported on the child's terminal; like an
-        explicit-cancel reclaim error, it does not close the service.
-        """
-        seen = set()
-        for submission in owned:
-            if id(submission) in seen:
-                continue
-            seen.add(id(submission))
-            reclaim_error: BaseException | None = None
-            try:
-                self._reclaim_submission(submission, reason="parent_submit_error")
-            except BaseException as exc:
-                reclaim_error = exc
+        for submission in {id(item): item for item in owned}.values():
+            self._reclaim_submission(submission, reason="parent_submit_error")
             for state in states:
                 if (state.submission is submission
                         and self._states_by_service_id.get(state.service_request_id) is state):
                     details = FinishDetails(reason="cancelled", cancelled=True)
                     self._publish_terminal(
                         state, generation_output=None, finish_details=details,
-                        error=reclaim_error or GenerationCancelled(details),
+                        error=GenerationCancelled(details),
                     )
 
     def _release_held_commands(self) -> None:
@@ -1311,6 +1310,11 @@ class EngineService:
         self._active_command_response = command.response
         try:
             return self._process_command_inner(command)
+        except BaseException as exc:
+            # A command answers for its own errors. One that escapes ends the driver.
+            self._record_unhealthy(exc)
+            command.response.finish(error=exc)
+            raise
         finally:
             self._active_command_kind = None
             self._active_command_method = None
@@ -1467,6 +1471,8 @@ class EngineService:
                 else:
                     for state in states:
                         self._admit_child_state(state, owned)
+            except SubmissionReclaimFailed:
+                raise
             except BaseException as exc:
                 self._rollback_admissions(states, owned)
                 command.response.finish(error=exc)
@@ -1487,6 +1493,8 @@ class EngineService:
             try:
                 method = getattr(self._driver, str(command.method_name))
                 value = method(*command.args, **dict(command.kwargs))
+            except SubmissionReclaimFailed:
+                raise
             except BaseException as exc:
                 command.response.finish(error=exc)
             else:
@@ -1634,6 +1642,8 @@ class EngineService:
                         generation_output=generation_output,
                         finish_details=finish_details,
                     )
+                except SubmissionReclaimFailed:
+                    raise  # Releasing it again could look like a success.
                 except BaseException as exc:
                     self._cancel_state(state, reason="completion_error", error=exc)
                 continue
@@ -1718,18 +1728,19 @@ class EngineService:
         )
 
     def _reclaim_submission(self, submission: GenerationSubmission, *, reason: str) -> None:
-        """Have the driver release one submission.
+        """Have the driver release one submission, or stop the service.
+
+        Only a normal return says the driver holds nothing more for it. Any failure is
+        raised as ``SubmissionReclaimFailed``, which nothing on the driver thread may
+        handle but its shutdown: serving on could give a new request what this one holds.
 
         The driver knows three reasons and refuses any other, so the service's own are
         translated here.
         """
 
         driver_reason = reason if reason in {"cancel", "disconnect", "timeout"} else "cancel"
-        abort = getattr(self._driver, "abort_submission", None)
-        if not callable(abort):
-            abort = getattr(self._driver, "cancel_submission", None)
-        if callable(abort):
-            abort(submission, reason=driver_reason)
+        with reclaiming(submission.request_ids, submission.work_kind):
+            self._driver.abort_submission(submission, reason=driver_reason)
 
     def _cancel_state(
         self,
@@ -1738,17 +1749,12 @@ class EngineService:
         reason: str,
         error: BaseException | None = None,
     ) -> None:
+        """Release one child, then answer it."""
+
         if state.terminal:
             return
-        submission = state.submission
-        reclaim_error: BaseException | None = None
-        if submission is not None:
-            try:
-                self._reclaim_submission(submission, reason=reason)
-            except BaseException as exc:  # publish terminal even if reclaim reports a bug
-                reclaim_error = exc
-        if error is None and reclaim_error is not None:
-            error = reclaim_error
+        if state.submission is not None:
+            self._reclaim_submission(state.submission, reason=reason)
         if error is None:
             if reason == "timeout":
                 details = FinishDetails(reason="deadline_exceeded", deadline_exceeded=True)
@@ -1820,9 +1826,22 @@ class EngineService:
                 self._cancel_state(state, reason="driver_error", error=error)
             command.response.finish(error=error)
 
-    def _fail_all(self, error: BaseException) -> None:
+    def _fail_all(self, error: BaseException | None = None) -> None:
+        """Answer every child left when the driver stops, as cancelled if nothing failed.
+
+        ``driver.close`` follows and takes back whatever is still held, so a release that
+        fails here is told to its own child and keeps no other waiting.
+        """
+
+        reason = "shutdown" if error is None else "driver_error"
         for state in tuple(self._states_by_service_id.values()):
-            self._cancel_state(state, reason="driver_error", error=error)
+            try:
+                self._cancel_state(state, reason=reason, error=error)
+            except SubmissionReclaimFailed as exc:
+                self._publish_terminal(
+                    state, generation_output=None, finish_details=FinishDetails(reason="error"),
+                    error=error or exc,
+                )
 
 
 def _ended_details(request: GenerationRequest) -> FinishDetails | None:

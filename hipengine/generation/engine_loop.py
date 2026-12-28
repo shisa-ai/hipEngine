@@ -291,6 +291,39 @@ class GenerationExecutionFailed(RuntimeError):
         }
 
 
+class SubmissionReclaimFailed(GenerationExecutionFailed):
+    """A submission could not be released, so nobody knows what is still held for it.
+
+    Unlike its parent this is never contained: the engine service stops, and closing
+    the driver takes back the rest. A second attempt that succeeds proves nothing,
+    because the first may have forgotten what it failed to release.
+    """
+
+    def __init__(
+        self, request_ids: Sequence[int], work_kind: str, error: BaseException,
+    ) -> None:
+        super().__init__(
+            phase="reclaim",
+            request_ids=request_ids,
+            work_kind=work_kind,
+            mutation="unknown",
+            reason=f"{type(error).__name__}: {error}",
+            error=error,
+        )
+
+
+@contextmanager
+def reclaiming(request_ids: Sequence[int], work_kind: str) -> Iterator[None]:
+    """Release these requests inside, and report any failure as the fatal kind."""
+
+    try:
+        yield
+    except SubmissionReclaimFailed:
+        raise
+    except BaseException as exc:
+        raise SubmissionReclaimFailed(request_ids, work_kind, exc) from exc
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionFailure:
     """Post-recovery containment scope returned by ``contain_execution_failure``.
@@ -725,8 +758,8 @@ class SubmitPollTextGenerator:
             try:
                 for request in normalized:
                     admitted.append(self.submit_speculative_detailed(request))
-            except BaseException as error:
-                self._rollback_speculative_admissions(admitted, error)
+            except BaseException:
+                self._rollback_speculative_admissions(admitted, self.abort_submission)
                 raise
             return tuple(admitted)
         if (any(request.grammar is not None for request in normalized)
@@ -746,14 +779,10 @@ class SubmitPollTextGenerator:
                         staged_submissions.append(
                             self._submit_staged_speculative_detailed_locked(request)
                         )
-                except BaseException as error:
-                    for submission in staged_submissions:
-                        try:
-                            self._abort_submission_locked(submission, reason="cancel")
-                        except BaseException as cleanup_error:
-                            error.add_note(
-                                f"staged speculative admission rollback failed: {cleanup_error!r}"
-                            )
+                except BaseException:
+                    self._rollback_speculative_admissions(
+                        staged_submissions, self._abort_submission_locked
+                    )
                     raise
                 submissions = tuple(staged_submissions)
                 if submissions:
@@ -768,8 +797,8 @@ class SubmitPollTextGenerator:
             try:
                 for request in normalized:
                     admitted.append(self.submit_speculative_detailed(request))
-            except BaseException as error:
-                self._rollback_speculative_admissions(admitted, error)
+            except BaseException:
+                self._rollback_speculative_admissions(admitted, self.abort_submission)
                 raise
             return tuple(admitted)
         with self._submission_priority.submission(self._loop_lock):
@@ -835,13 +864,22 @@ class SubmitPollTextGenerator:
     def _rollback_speculative_admissions(
         self,
         submissions: Sequence[GenerationSubmission],
-        error: BaseException,
+        abort: Callable[..., None],
     ) -> None:
+        """Release the children admitted before one was refused.
+
+        Each is tried. A failed release replaces the refusal, which would otherwise say
+        that nothing was left behind.
+        """
+
+        failed: SubmissionReclaimFailed | None = None
         for submission in submissions:
             try:
-                self.abort_submission(submission, reason="parent_submit_error")
-            except BaseException as cleanup_error:
-                error.add_note(f"speculative admission rollback failed: {cleanup_error!r}")
+                abort(submission, reason="cancel")
+            except SubmissionReclaimFailed as exc:
+                failed = failed or exc
+        if failed is not None:
+            raise failed
 
     def submit_speculative_detailed(
         self,
@@ -1007,9 +1045,8 @@ class SubmitPollTextGenerator:
                 timing_observer((request_id,), (tokenize_ms,))
         except Exception:
             if request_id is not None:
-                self._loop.cancel(request_id)
-                self._loop.release_completed(request_id)
-                self._runner.discard((request_id,))
+                with reclaiming((request_id,), WorkKind.VERIFY_CHAIN.value):
+                    self._release_rows_locked((request_id,))
             raise
         assert request_id is not None
         submission = GenerationSubmission(
@@ -1189,10 +1226,8 @@ class SubmitPollTextGenerator:
             if callable(timing_observer):
                 timing_observer(request_ids, tokenize_ms)
         except Exception:
-            for request_id in request_ids:
-                self._loop.cancel(request_id)
-                self._loop.release_completed(request_id)
-            self._runner.discard(request_ids)
+            with reclaiming(request_ids, "decode"):
+                self._release_rows_locked(request_ids)
             raise
         submission = GenerationSubmission(
             request_ids=tuple(request_ids),
@@ -1266,10 +1301,7 @@ class SubmitPollTextGenerator:
                                 request_ids=(request_id,), token_id=int(token_id), stream_chunk=chunk,
                             ))
                 except Exception as exc:
-                    try:
-                        child.close(reason="error")
-                    except Exception:
-                        pass
+                    self._close_generic_child(request_id, child, reason="error")
                     generic_events.append(EngineLoopEvent(
                         kind="failed", request_id=request_id,
                         request_ids=(request_id,), error=exc,
@@ -1278,15 +1310,8 @@ class SubmitPollTextGenerator:
                     if output is None:
                         self._generic_speculative_children[request_id] = child
                     else:
-                        try:
-                            child.close(reason="completed")
-                        except Exception as exc:
-                            generic_events.append(EngineLoopEvent(
-                                kind="failed", request_id=request_id,
-                                request_ids=(request_id,), error=exc,
-                            ))
-                        else:
-                            self._speculative_outputs_by_request[request_id] = output
+                        self._close_generic_child(request_id, child, reason="completed")
+                        self._speculative_outputs_by_request[request_id] = output
             for event in generic_events:
                 if event.kind != "failed":
                     continue
@@ -1425,9 +1450,10 @@ class SubmitPollTextGenerator:
                     self._unregister_stream_state_locked(state)
                     self._abort_submission_locked(submission, reason=reason)
                 else:
-                    for request_id in submission.request_ids:
-                        self._loop.cancel(int(request_id), reason=reason)
-                        self._loop.release_completed(int(request_id))
+                    with reclaiming(submission.request_ids, submission.work_kind):
+                        for request_id in submission.request_ids:
+                            self._loop.cancel(int(request_id), reason=reason)
+                            self._loop.release_completed(int(request_id))
                     self._unregister_submission_cancellation_locked(submission)
             token = submission.request.cancellation_token
             acknowledge = getattr(token, "acknowledge_cancel", None)
@@ -1474,7 +1500,11 @@ class SubmitPollTextGenerator:
         *,
         reason: str = "cancel",
     ) -> None:
-        """Synchronously reclaim one child submission on the sole driver thread."""
+        """Synchronously reclaim one child submission on the sole driver thread.
+
+        Returning means nothing is held for it any more; otherwise this raises
+        ``SubmissionReclaimFailed``.
+        """
 
         with self._loop_lock:
             self._abort_submission_locked(submission, reason=str(reason))
@@ -1739,15 +1769,30 @@ class SubmitPollTextGenerator:
                     child = self._generic_speculative_children.pop(request_id, None)
                     self._speculative_outputs_by_request.pop(request_id, None)
                     if child is not None:
-                        child.close(reason=reason)
+                        self._close_generic_child(request_id, child, reason=reason)
             finally:
                 self._unregister_submission_cancellation_locked(submission)
             return
-        for request_id in submission.request_ids:
+        with reclaiming(submission.request_ids, submission.work_kind):
+            self._release_rows_locked(submission.request_ids, reason=reason)
+        self._unregister_submission_cancellation_locked(submission)
+
+    def _release_rows_locked(self, request_ids: Sequence[int], *, reason: str = "cancel") -> None:
+        """Take rows out of the scheduler and the model runner, with any output."""
+
+        for request_id in request_ids:
             self._loop.cancel(request_id, reason=reason)
             self._loop.release_completed(request_id)
-        self._runner.discard(submission.request_ids)
-        self._unregister_submission_cancellation_locked(submission)
+        self._runner.discard(request_ids)
+
+    @staticmethod
+    def _close_generic_child(
+        request_id: int, child: BoundedGenericSpeculativeChild, *, reason: str,
+    ) -> None:
+        """Close one child. It may hold a pooled session, so a failure is not its own."""
+
+        with reclaiming((request_id,), WorkKind.VERIFY_CHAIN.value):
+            child.close(reason=reason)
 
     def close(self) -> None:
         """Force-reclaim any remaining rows and release long-lived resources."""
@@ -3751,6 +3796,7 @@ __all__ = [
     "EngineLoopRunner",
     "PREFILL_DECODE_POLICIES",
     "ResidentEngineLoop",
+    "SubmissionReclaimFailed",
     "SubmitPollTextGenerator",
     "add_engine_loop_config_args",
     "engine_loop_config_from_args",

@@ -26,6 +26,7 @@ from hipengine.dispatch import WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.engine_loop import (
     ResidentEngineLoop,
+    SubmissionReclaimFailed,
     SubmitPollTextGenerator,
 )
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
@@ -511,7 +512,7 @@ def test_legacy_speculative_batch_rolls_back_prior_admissions_on_failure(monkeyp
     try:
         with pytest.raises(RuntimeError, match="second child admission failed"):
             driver.submit_speculative_many_detailed(requests)
-        assert retired == [(admitted, "parent_submit_error")]
+        assert retired == [(admitted, "cancel")]
     finally:
         driver.close()
 
@@ -545,16 +546,15 @@ def test_speculative_batch_rollback_drains_peers_when_retirement_raises(monkeypa
     def abort(submission, *, reason):
         retired.append((submission, reason))
         if submission is admitted[0]:
-            raise RuntimeError("first child retirement failed")
+            raise SubmissionReclaimFailed((0,), "verify_chain", OSError("first child retirement failed"))
 
     monkeypatch.setattr(driver, "submit_speculative_detailed", submit)
     monkeypatch.setattr(driver, "abort_submission", abort)
     try:
-        with pytest.raises(RuntimeError, match="third child admission failed") as caught:
+        with pytest.raises(SubmissionReclaimFailed, match="first child retirement failed") as caught:
             driver.submit_speculative_many_detailed(requests)
-        assert caught.value is failure
-        assert retired == [(child, "parent_submit_error") for child in admitted]
-        assert any("first child retirement failed" in note for note in failure.__notes__)
+        assert caught.value.__context__ is failure  # The refusal it replaces is still traceable.
+        assert retired == [(child, "cancel") for child in admitted]
     finally:
         driver.close()
 
@@ -576,16 +576,15 @@ def test_staged_speculative_batch_rollback_drains_after_retirement_failure(monke
     def abort(submission, *, reason):
         retired.append((submission, reason))
         if submission is admitted[0]:
-            raise RuntimeError("staged retirement failed")
+            raise SubmissionReclaimFailed((0,), "verify_chain", OSError("staged retirement failed"))
 
     monkeypatch.setattr(driver, "_submit_staged_speculative_detailed_locked", submit)
     monkeypatch.setattr(driver, "_abort_submission_locked", abort)
     try:
-        with pytest.raises(RuntimeError, match="third staged admission failed") as caught:
+        with pytest.raises(SubmissionReclaimFailed, match="staged retirement failed") as caught:
             driver.submit_speculative_many_detailed((_request(),) * 3)
-        assert caught.value is failure
+        assert caught.value.__context__ is failure
         assert retired == [(child, "cancel") for child in admitted]
-        assert any("staged retirement failed" in note for note in failure.__notes__)
     finally:
         driver.close()
 

@@ -217,7 +217,7 @@ had to correct.
 | --- | --- | --- |
 | Model/load | Materialized weights, shared provider uploads, selected implementations | Generator/runtime shutdown after their borrowers |
 | Resident execution | Prepared scratch, slot views, reusable graph buckets, dense pool backing | Resident owner teardown; not necessarily every request completion |
-| Request | Lease, logical position, compact retention state, sampling history | Completion, cancellation or contained failure reclaims only that request |
+| Request | Lease, logical position, compact retention state, sampling history | Completion, cancellation or contained failure reclaims only that request. If the reclaim itself fails (`SubmissionReclaimFailed`), the engine service stops: nobody knows what is still held |
 | Work item | Transient prefill/verification buffers and resource claims | Completion or failure of the work that acquired them |
 | Transaction | Provisional target/provider state, append journals and selected-row state | Accepted commit or rollback; publication follows successful state operations |
 | Prefix cache | Detached snapshots, sliding windows, referenced immutable pages or owned compact payloads | Cache eviction/pressure/close, independently of the source request. [One owner](campaigns/refactor/PREFIX-OWNERSHIP.md#the-life-of-a-stored-state) from allocation to release |

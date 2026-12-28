@@ -115,6 +115,7 @@ class FeatureDraftChild:
         self._steps = None
         self._between_steps = False  # target and draft state are committed and idle
         self._closed = False
+        self._close_error = None
         self._events = []
         self._ids = []
         self._pending = []
@@ -260,36 +261,46 @@ class FeatureDraftChild:
     def close(self, *, reason):
         with self.provider._lock:
             if self._closed:
+                # ``advance`` closes after an error, then the engine does and must hear of it.
+                if self._close_error is not None:
+                    raise self._close_error
                 return
             self._closed = True
             try:
-                if self._steps is not None:
-                    self._steps.close()
+                self._release(reason)
+            except BaseException as exc:
+                self._close_error = exc
+                raise
+
+    def _release(self, reason):
+        try:
+            if self._steps is not None:
+                self._steps.close()
+        finally:
+            try:
+                if self._scope is not None:
+                    scope, self._scope = self._scope, None
+                    # A client that went away between steps does not cost the
+                    # next request its session and prefix.
+                    if reason == "completed" or (
+                            self._between_steps and reason not in {"error", "shutdown"}):
+                        try:
+                            scope.__exit__(None, None, None)
+                        except BaseException:
+                            reason = "error"
+                            raise
+                    else:
+                        scope.__exit__(GeneratorExit, GeneratorExit(), None)
             finally:
                 try:
-                    if self._scope is not None:
-                        scope, self._scope = self._scope, None
-                        # A client that went away between steps does not cost the
-                        # next request its session and prefix.
-                        if reason == "completed" or (
-                                self._between_steps and reason not in {"error", "shutdown"}):
-                            try:
-                                scope.__exit__(None, None, None)
-                            except BaseException:
-                                reason = "error"
-                                raise
+                    if self.native is not None:
+                        native, self.native = self.native, None
+                        # An abandoned request stops between cycles and the next one
+                        # resets the draft state; only a failure makes it suspect.
+                        if (reason not in {"error", "shutdown"} and not self.provider._closed
+                                and self.provider._native is None):
+                            self.provider._native = native
                         else:
-                            scope.__exit__(GeneratorExit, GeneratorExit(), None)
+                            native.close()
                 finally:
-                    try:
-                        if self.native is not None:
-                            native, self.native = self.native, None
-                            # An abandoned request stops between cycles and the next one
-                            # resets the draft state; only a failure makes it suspect.
-                            if (reason not in {"error", "shutdown"} and not self.provider._closed
-                                    and self.provider._native is None):
-                                self.provider._native = native
-                            else:
-                                native.close()
-                    finally:
-                        self.provider._active_children.discard(self)
+                    self.provider._active_children.discard(self)

@@ -189,6 +189,25 @@ def test_cancellation_seen_by_the_child_keeps_the_loaded_drafter(provider_case):
     assert obj._native is native and ("draft_close",) not in calls
 
 
+def test_a_child_that_failed_to_close_itself_says_so_when_closed_again(provider_case):
+    """``advance`` closes on an error, and only the driver's own close tells the engine."""
+    obj, _, _ = provider_case
+
+    def failing_step(*args):
+        raise ValueError("step failed")
+        yield
+
+    def failing_close():
+        raise OSError("drafter close failed")
+
+    obj._cycle_steps, obj._native.close = failing_step, failing_close
+    child = obj.create_child(req())
+    for call in (child.advance, lambda: child.close(reason="error")):
+        with pytest.raises(OSError, match="drafter close failed"):
+            call()
+    assert child not in obj._active_children
+
+
 _FEATURE_PROVIDERS = [
     ("qwen35_gguf_eagle4", "Qwen35EAGLE4TextProvider", "eagle4"),
     ("qwen35_gguf_dspine", "Qwen35DSpineTextProvider", "dspine"),

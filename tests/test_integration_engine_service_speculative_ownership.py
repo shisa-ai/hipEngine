@@ -26,6 +26,7 @@ from hipengine.generation import (
     GenerationRequest,
     GenerationStreamChunk,
     GenerationSubmission,
+    SubmissionReclaimFailed,
     SubmitPollTextGenerator,
 )
 
@@ -689,6 +690,9 @@ def test_generic_only_real_adapter_retires_paused_child(terminal) -> None:
         handle = service.submit_speculative_child(request)
         if terminal == "shutdown":
             service.close()
+        elif terminal == "close_error":
+            with pytest.raises(SubmissionReclaimFailed, match="child close failed"):
+                handle.cancel()
         elif terminal != "deadline":
             assert handle.cancel()
         with pytest.raises((GenerationCancelled, RuntimeError, TimeoutError)):
@@ -696,7 +700,9 @@ def test_generic_only_real_adapter_retires_paused_child(terminal) -> None:
         assert len(retired) == 1
         assert not adapter._generic_speculative_children
         assert not adapter._submissions_by_request
-        if terminal != "shutdown":
+        if terminal == "close_error":
+            assert service.health()["status"] == "unhealthy"
+        elif terminal != "shutdown":
             assert not service.closed
     finally:
         service.close()
