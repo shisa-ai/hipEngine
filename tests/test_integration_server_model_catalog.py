@@ -82,3 +82,32 @@ def test_jouzu_catalog_endpoint_withholds_a_lazy_model() -> None:
         "loaded": False,
         "reason": "model_not_loaded",
     }
+    assert payload["scope"]["complete"] is False
+
+
+def test_jouzu_catalog_resolves_prepared_context_under_auto_max_context() -> None:
+    class _PreparedFakeLLM(_LoadedFakeLLM):
+        _session = type("_Session", (), {"max_sequence_length": 131072})()
+
+    app = create_app(
+        ServerConfig(
+            model="/models/fake",
+            served_model_name="fake-model",
+            api_key="secret",
+            eager_load=False,
+            max_context_tokens=None,
+        ),
+        llm=_PreparedFakeLLM(),
+    )
+    client = TestClient(app)
+
+    payload = client.get(
+        "/v1/jouzu/model-catalog",
+        headers={"Authorization": "Bearer secret"},
+    ).json()
+
+    assert payload["scope"]["complete"] is True
+    assert payload["modelOfferings"][0]["limits"] == {
+        "contextWindow": 131072,
+        "maxOutputTokens": 4096,
+    }

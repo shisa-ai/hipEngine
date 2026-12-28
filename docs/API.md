@@ -2272,7 +2272,13 @@ After adding or changing the source, refresh it from Settings / Catalogs or with
 currently loaded text model. Models that declare only a non-text generation
 surface are not advertised as chat-completions models. With `--no-eager-load`,
 the catalog contains no offering until the model is loaded; this avoids guessing
-its modalities or reasoning levels from lazy-startup fallbacks.
+its modalities or reasoning levels from lazy-startup fallbacks. When the
+offering is withheld (lazy, not ready, non-text surface, or unknown context), the
+snapshot declares `scope.complete: false` so Jouzu retires a previously active
+offering instead of quarantining an empty complete catalog. Each emitted
+snapshot has a unique `revision` and a monotonically advancing `sequence`, so a
+loaded → withheld → loaded transition never reuses a revision with different
+content.
 
 For pi, prefer `compat.thinkingFormat: "qwen"` with `reasoning: true` if you want
 pi's thinking toggle to send `enable_thinking`; keep `supportsReasoningEffort`

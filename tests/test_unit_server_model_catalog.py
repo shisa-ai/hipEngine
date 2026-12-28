@@ -187,14 +187,18 @@ def test_catalog_advertises_text_and_song_model_from_real_capability_shape() -> 
     assert len(payload["modelOfferings"]) == 1
 
 
-def test_catalog_leaves_unknown_context_limits_unknown() -> None:
+def test_catalog_withholds_an_offering_with_unknown_context_limits() -> None:
     capabilities = _capabilities()
     capabilities["context"]["configured_max_context_tokens"] = None
     capabilities["context"]["effective_max_context_tokens"] = None
 
-    offering = _build(capabilities)["modelOfferings"][0]
+    payload = _build(capabilities)
 
-    assert "limits" not in offering
+    # Jouzu requires numeric contextWindow and maxOutputTokens to register a new
+    # gateway offering, so an offering without limits must not be published.
+    assert payload["modelOfferings"] == []
+    assert payload["scope"]["complete"] is False
+    assert payload["extensions"]["hipengine"]["reason"] == "context_unknown"
 
 
 def test_catalog_uses_the_bounded_chat_default_as_its_output_ceiling() -> None:
@@ -242,12 +246,13 @@ def test_publisher_does_not_publish_an_unloaded_model_as_a_loaded_offering(
     publisher = ModelCatalogPublisher(
         ServerConfig(model="/models/fake", served_model_name="other-model"),
         SimpleNamespace(hipengine_llm=None),
-        object(),
+        SimpleNamespace(effective_max_tokens=lambda engine: None),
     )
 
     payload = publisher.payload()
 
     assert payload["modelOfferings"] == []
+    assert payload["scope"]["complete"] is False
     assert payload["extensions"]["hipengine"]["loaded"] is False
 
 
@@ -264,10 +269,12 @@ def test_publisher_does_not_publish_an_engine_while_startup_is_not_ready(
             hipengine_llm=object(),
             hipengine_readiness=SimpleNamespace(model_loaded=True, status="starting"),
         ),
-        object(),
+        SimpleNamespace(effective_max_tokens=lambda engine: None),
     )
 
-    assert publisher.payload()["modelOfferings"] == []
+    payload = publisher.payload()
+    assert payload["modelOfferings"] == []
+    assert payload["scope"]["complete"] is False
 
 
 def test_publisher_reuses_snapshot_and_advances_revision_when_capabilities_change(
@@ -278,10 +285,11 @@ def test_publisher_reuses_snapshot_and_advances_revision_when_capabilities_chang
         "hipengine.server.model_catalog.capabilities_payload",
         lambda config, state, context: deepcopy(current),
     )
+    state = SimpleNamespace(hipengine_llm=object())
     publisher = ModelCatalogPublisher(
         ServerConfig(model="/models/fake", served_model_name="other-model"),
-        SimpleNamespace(hipengine_llm=object()),
-        object(),
+        state,
+        SimpleNamespace(effective_max_tokens=lambda engine: None),
     )
 
     first = publisher.payload()
@@ -295,3 +303,54 @@ def test_publisher_reuses_snapshot_and_advances_revision_when_capabilities_chang
     assert second["modelOfferings"][0]["limits"]["contextWindow"] == 131072
     assert second["revision"] != first["revision"]
     assert int(second["sequence"]) > int(first["sequence"])
+
+
+def test_publisher_advances_revision_across_a_withheld_loaded_cycle(monkeypatch) -> None:
+    current = _capabilities()
+    monkeypatch.setattr(
+        "hipengine.server.model_catalog.capabilities_payload",
+        lambda config, state, context: deepcopy(current),
+    )
+    state = SimpleNamespace(hipengine_llm=object())
+    publisher = ModelCatalogPublisher(
+        ServerConfig(model="/models/fake", served_model_name="other-model"),
+        state,
+        SimpleNamespace(effective_max_tokens=lambda engine: None),
+    )
+
+    first = publisher.payload()
+    state.hipengine_llm = None
+    withheld = publisher.payload()
+    state.hipengine_llm = object()
+    reloaded = publisher.payload()
+
+    # Jouzu rejects a reused revision whose document digest changed.
+    assert first["modelOfferings"][0]["modelId"] == reloaded["modelOfferings"][0]["modelId"]
+    assert first["revision"] != reloaded["revision"]
+    assert withheld["revision"] not in {first["revision"], reloaded["revision"]}
+    assert int(first["sequence"]) < int(withheld["sequence"]) < int(reloaded["sequence"])
+    assert first["scope"]["complete"] is True
+    assert withheld["scope"]["complete"] is False
+
+
+def test_publisher_resolves_prepared_context_for_auto_max_context(monkeypatch) -> None:
+    capabilities = _capabilities()
+    capabilities["context"]["configured_max_context_tokens"] = None
+    capabilities["context"]["effective_max_context_tokens"] = None
+    monkeypatch.setattr(
+        "hipengine.server.model_catalog.capabilities_payload",
+        lambda config, state, context: deepcopy(capabilities),
+    )
+    publisher = ModelCatalogPublisher(
+        ServerConfig(model="/models/fake", served_model_name="other-model"),
+        SimpleNamespace(hipengine_llm=object()),
+        SimpleNamespace(effective_max_tokens=lambda engine: 131072),
+    )
+
+    payload = publisher.payload()
+
+    assert payload["scope"]["complete"] is True
+    assert payload["modelOfferings"][0]["limits"] == {
+        "contextWindow": 131072,
+        "maxOutputTokens": 4096,
+    }

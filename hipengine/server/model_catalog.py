@@ -164,36 +164,46 @@ def build_model_catalog(
     levels, default_level, reasoning = _thinking_levels(capabilities)
 
     offerings: list[dict[str, Any]] = []
+    withheld_reason: str | None = None if loaded else "model_not_loaded"
+    limits: dict[str, int] = {}
     if loaded and text_surface and features.get("chat_completions", True):
-        modalities = ["text"]
-        multimodal = features.get("multimodal", {})
-        if multimodal.get("available") and "image_url" in multimodal.get("content_parts", ()):
-            modalities.append("image")
-        offering_capabilities = ["text"]
-        if features.get("streaming", False):
-            offering_capabilities.append("streaming")
-        if features.get("tools", {}).get("enabled", False):
-            offering_capabilities.append("tool_calling")
-        if reasoning:
-            offering_capabilities.append("reasoning")
-        offering: dict[str, Any] = {
-            "id": f"{_PROVIDER_ID}/{model_id}",
-            "providerId": _PROVIDER_ID,
-            "modelId": model_id,
-            "name": model_id,
-            "routeIds": [_ROUTE_ID],
-            "compatibilityProfileIds": [_PROFILE_ID],
-            "api": _API,
-            "modalities": modalities,
-            "capabilities": offering_capabilities,
-            "supportedThinkingLevels": levels,
-        }
         limits = _context_limits(config, capabilities)
         if limits:
-            offering["limits"] = limits
-        if default_level is not None:
-            offering["defaultThinkingLevel"] = default_level
-        offerings.append(offering)
+            modalities = ["text"]
+            multimodal = features.get("multimodal", {})
+            if multimodal.get("available") and "image_url" in multimodal.get("content_parts", ()):
+                modalities.append("image")
+            offering_capabilities = ["text"]
+            if features.get("streaming", False):
+                offering_capabilities.append("streaming")
+            if features.get("tools", {}).get("enabled", False):
+                offering_capabilities.append("tool_calling")
+            if reasoning:
+                offering_capabilities.append("reasoning")
+            offering: dict[str, Any] = {
+                "id": f"{_PROVIDER_ID}/{model_id}",
+                "providerId": _PROVIDER_ID,
+                "modelId": model_id,
+                "name": model_id,
+                "routeIds": [_ROUTE_ID],
+                "compatibilityProfileIds": [_PROFILE_ID],
+                "api": _API,
+                "modalities": modalities,
+                "capabilities": offering_capabilities,
+                "supportedThinkingLevels": levels,
+                "limits": limits,
+            }
+            if default_level is not None:
+                offering["defaultThinkingLevel"] = default_level
+            offerings.append(offering)
+        else:
+            # Jouzu cannot register a new gateway offering without context and
+            # output limits, so withhold it rather than emit an incomplete one.
+            withheld_reason = "context_unknown"
+    elif loaded:
+        withheld_reason = (
+            "non_text_surface" if not text_surface else "chat_completions_unavailable"
+        )
 
     return {
         "$schema": "https://jouzu.ai/schemas/model-catalog/v1.json",
@@ -206,7 +216,10 @@ def build_model_catalog(
         "generatedAt": generated_at,
         "source": {"id": _PROVIDER_ID, "type": "authenticated_gateway"},
         "scope": {
-            "complete": True,
+            # Jouzu quarantines a complete catalog that replaces a non-empty one
+            # with no offerings.  Declare incomplete while the single offering is
+            # withheld so stale models are retired instead of left active.
+            "complete": bool(offerings),
             "accountScoped": False,
             "includes": [
                 "providers",
@@ -240,7 +253,7 @@ def build_model_catalog(
             "hipengine": {
                 "capabilities_url": "/v1/hipengine/capabilities",
                 "loaded": loaded,
-                **({} if loaded else {"reason": "model_not_loaded"}),
+                **({} if withheld_reason is None else {"reason": withheld_reason}),
             }
         },
     }
@@ -266,12 +279,24 @@ class ModelCatalogPublisher:
 
     def payload(self) -> dict[str, Any]:
         capabilities = capabilities_payload(self._config, self._state, self._context)
+        engine = getattr(self._state, "hipengine_llm", None)
         readiness = getattr(self._state, "hipengine_readiness", None)
         loaded = (
-            getattr(self._state, "hipengine_llm", None) is not None
+            engine is not None
             and bool(getattr(readiness, "model_loaded", True))
             and getattr(readiness, "status", "ready") == "ready"
         )
+        # capabilities_payload reads the cached effective context, which is still
+        # unset under the default --max-context-tokens auto until a request
+        # prepares the resident session.  Ask the context owner for the prepared
+        # length so the catalog can register the offering on a fresh server.
+        if loaded:
+            effective_context = self._context.effective_max_tokens(engine)
+            if effective_context is not None:
+                context = dict(capabilities.get("context") or {})
+                if context.get("effective_max_context_tokens") is None:
+                    context["effective_max_context_tokens"] = effective_context
+                capabilities["context"] = context
         semantic = build_model_catalog(
             self._config,
             capabilities,
@@ -295,8 +320,10 @@ class ModelCatalogPublisher:
                 .isoformat(timespec="milliseconds")
                 .replace("+00:00", "Z")
             )
+            # Include the sequence so a later snapshot with the same semantic
+            # content but a different digest never reuses an earlier revision.
             revision = hashlib.sha256(
-                f"{self._instance_id}:{fingerprint}".encode("ascii")
+                f"{self._instance_id}:{sequence}:{fingerprint}".encode("ascii")
             ).hexdigest()
             payload = build_model_catalog(
                 self._config,
