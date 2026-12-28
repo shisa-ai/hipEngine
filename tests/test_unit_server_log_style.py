@@ -353,6 +353,7 @@ def test_build_log_config_keeps_uvicorn_defaults_and_does_not_mutate_them() -> N
     assert config["formatters"]["access"]["()"] == "uvicorn.logging.AccessFormatter"
     assert config["handlers"]["default"]["stream"] == "ext://sys.stderr"
     assert config["loggers"]["uvicorn"]["handlers"] == ["default"]
+    assert config["loggers"]["hipengine.residency"]["handlers"] == ["default"]
 
 
 def test_build_log_config_accepts_a_mode_and_styles_a_tee_style_stream() -> None:

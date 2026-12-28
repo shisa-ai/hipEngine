@@ -11,6 +11,7 @@ indexer and KV caches follow the checkpoint FP8 flags unless overridden.
 from __future__ import annotations
 
 import ctypes
+import logging
 import mmap
 import os
 import time
@@ -22,7 +23,9 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
-from hipengine.runtime.nemochonk_residency import ExpertResidency, host_expert_budget
+from hipengine.runtime.nemochonk_residency import (
+    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, plan_runtime,
+)
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
@@ -902,7 +905,16 @@ class NemochonkDeviceWeights:
         progress: bool = False,
         use_w8_trunk: bool = False,
         use_lowp_trunk: bool = False,
+        context_length: int | None = None,
+        state_slots: int = 1,
+        kv_pool_bytes: int = 4 << 30,
+        prefix_contexts: int = 0,
     ) -> None:
+        self.runtime_plan: RuntimePlan | None = None
+        self._context_length = context_length
+        self._state_slots = state_slots
+        self._kv_pool_bytes = kv_pool_bytes
+        self._prefix_contexts = prefix_contexts
         self.spec = spec
         self.index = index
         self.target_arch = target_arch
@@ -1242,9 +1254,14 @@ class NemochonkDeviceWeights:
             # Two 4-bit projections with one byte of scale per 32 elements.
             bank = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim * 17 // 16
             free, _ = self.runtime.mem_get_info()
-            # Leave room for repacking, target and draft workspaces, KV and the
-            # optional draft vocabulary projection. Bound prefill when spilling.
             reserve = max(2 * bank, 11 << 29)
+            if self._context_length is not None:
+                self.runtime_plan = _plan_resident_state(
+                    spec, context=self._context_length, slots=self._state_slots,
+                    pool_bytes=self._kv_pool_bytes, prefix_contexts=self._prefix_contexts,
+                    bank_bytes=bank, spare=free - len(blocks) * bank - embed_bytes,
+                )
+                reserve = self.runtime_plan.reserve
             # A prompt token reads one embedding row, so when the experts and the
             # table do not both fit, the table is the cheaper one to keep in RAM.
             embed_mapped = free - reserve < len(blocks) * bank + embed_bytes
@@ -1258,6 +1275,13 @@ class NemochonkDeviceWeights:
                     f"b{b}", expert_entries.get(b, {}), f"block {b}", mapped=b in self.residency.cold
                 )
             self.residency.enable(self)
+            logging.getLogger('hipengine.residency').info(
+                'NemoChonk: %d/%d expert banks on host (%.2f GiB), embedding=%s, '
+                '%d GPU expert slots (%.2f GiB), runtime reserve=%.2f GiB',
+                len(self.residency.cold), len(blocks), len(self.residency.cold) * bank / 2**30,
+                'host' if embed_mapped else 'GPU', self.residency.slots,
+                self.residency.slots * bank / spec.num_experts / 2**30, reserve / 2**30,
+            )
         if embed.dtype != "BF16":
             raise NemochonkDeviceError(f"{embed.name} expected BF16, checkpoint has {embed.dtype}")
         if embed_mapped:
@@ -1782,6 +1806,48 @@ def _resolve_fp8_flags(
 
 
 
+_SNAPSHOT_TOKENS = 8
+
+
+def _kv_bytes(spec: NemochonkSpec, indexer: bool, kv: bool, *, draft: bool = False) -> int:
+    """Bytes per token including the scales allocated by add_layer."""
+    size = 2 * spec.kv_width * (1 if kv else 2)
+    if kv:
+        size += 2 * _fp8_kv_block_count(spec.kv_width) * 4
+    width = spec.mtp.dsa_head_dim if draft else spec.index_head_dim
+    index = width + 4 if indexer else width * 2
+    if draft:
+        return size + index
+    layers = [block for block in spec.blocks if not block.is_gdp]
+    return max(1, len(layers) * size + sum(block.has_indexer for block in layers) * index)
+
+
+def _gdp_sizes(spec: NemochonkSpec) -> tuple[int, int]:
+    return ((spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2,
+            spec.gdp_v_heads * spec.gdp_v_head_dim * spec.gdp_qk_head_dim * 4)
+
+
+def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, bank_bytes, spare):
+    flags = _resolve_fp8_flags(spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, None, None)
+    target = _kv_bytes(spec, *flags)
+    draft = 0
+    if spec.mtp is not None:
+        mtp = spec.mtp
+        flags = _resolve_fp8_flags(mtp.dsa_fp8_indexer, mtp.dsa_fp8_kv_cache, None, None)
+        draft = _kv_bytes(spec, *flags, draft=True)
+    layers = sum(block.is_gdp for block in spec.blocks)
+    per_layer = sum(_gdp_sizes(spec))
+    if draft:
+        per_layer = per_layer * (1 + _SNAPSHOT_TOKENS) + 4 * 8
+    pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
+    tables = (4 * pages + 8) * (2 if draft else 1)
+    return plan_runtime(
+        context=context, slots=slots, target_page=target * KV_PAGE_SIZE,
+        draft_page=draft * KV_PAGE_SIZE, state_bytes=slots * (layers * per_layer + tables),
+        pool_bytes=pool_bytes, prefix_contexts=prefix_contexts, bank_bytes=bank_bytes, spare=spare,
+    )
+
+
 @dataclass(slots=True)
 class _PagedKVLayer:
     key: int
@@ -2196,7 +2262,7 @@ class NemochonkDeviceRunner:
         fp8_indexer: bool | None = None,
         fp8_kv_cache: bool | None = None,
         state_slots: int = 1,
-        kv_page_size: int = 16,
+        kv_page_size: int = KV_PAGE_SIZE,
         kv_pool_pages: int | None = None,
         kv_pool_bytes: int | None = None,
         kv_pool_contexts: int | None = None,
@@ -2267,8 +2333,20 @@ class NemochonkDeviceRunner:
         # busy (hipFree synchronizes and was draining ~0.5 s at 16K tokens).
         self._lowp_retired: list[int] = []
         self._decode_batch_active = False
-        self._allocate_workspace()
-        self._allocate_state()
+        try:
+            self._allocate_workspace()
+            workspace = self.allocator.total_bytes
+            self._allocate_state()
+        except BaseException:
+            self.close()
+            raise
+        kv = self.kv_store.pool_pages * self.kv_page_size * self._kv_bytes_per_token()
+        logging.getLogger('hipengine.residency').info(
+            'NemoChonk GPU: weights including expert pool=%.2f GiB, workspace=%.2f GiB, '
+            'target KV=%.2f GiB, recurrent state and page tables=%.2f MiB (%d slots)',
+            weights.allocator.total_bytes / 2**30, workspace / 2**30, kv / 2**30,
+            (self.allocator.total_bytes - workspace - kv) / 2**20, self.state_slots,
+        )
 
     # -- allocation --------------------------------------------------------
     def _alloc_bf16(self, name: str, count: int) -> int:
@@ -2442,46 +2520,40 @@ class NemochonkDeviceRunner:
             if not block.is_gdp:
                 state["mqa"][block.index] = block.index
                 continue
-            conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
-            state_bytes = (
-                spec.gdp_v_heads
-                * spec.gdp_v_head_dim
-                * spec.gdp_qk_head_dim
-                * 4
-            )
+            conv_bytes, state_bytes = _gdp_sizes(spec)
             conv_history = self.allocator.alloc(conv_bytes, zero=True)
             gdp_state = self.allocator.alloc(state_bytes, zero=True)
-            conv_snap = self.allocator.alloc(
-                self.max_snapshot_tokens * conv_bytes, zero=True
-            )
-            state_snap = self.allocator.alloc(
-                self.max_snapshot_tokens * state_bytes, zero=True
-            )
-            state["gdp"][block.index] = (
-                conv_history,
-                gdp_state,
-                conv_snap,
-                state_snap,
-            )
-        table = np.array(list(state["gdp"].values()), dtype=np.uint64)
-        if table.size and self.max_snapshot_tokens:
-            state["gdp_table"] = self.allocator.alloc(table.nbytes)
-            self._memcpy_h2d(state["gdp_table"], table)
+            state["gdp"][block.index] = (conv_history, gdp_state, 0, 0)
         return state
+
+    def _ensure_snapshots(self, state: dict[str, Any]) -> None:
+        """Allocate rollback storage on the first speculative write to this slot."""
+        layers = state['gdp']
+        if not layers or 'gdp_table' in state:
+            return
+        conv, recurrent = _gdp_sizes(self.spec)
+        stride = self.max_snapshot_tokens * (conv + recurrent)
+        table_bytes = len(layers) * 4 * 8
+        # The kernels overwrite each saved row before it can be restored.
+        base = self.allocator.alloc(table_bytes + len(layers) * stride)
+        try:
+            entries = {}
+            for i, (block, (history, current, _, _)) in enumerate(layers.items()):
+                start = base + table_bytes + i * stride
+                entries[block] = (history, current, start, start + self.max_snapshot_tokens * conv)
+            self._memcpy_h2d(base, np.array(list(entries.values()), dtype=np.uint64))
+        except BaseException:
+            self.allocator.free(base)
+            raise
+        state.update(gdp=entries, gdp_table=base)
 
     def _kv_bytes_per_token(self) -> int:
         """Bytes of one position over all layers, as laid out by ``_NemochonkPagedKVStore.add_layer``."""
-        spec = self.spec
-        size = 2 * spec.kv_width * (1 if self.fp8_kv_cache else 2)
-        if self.fp8_kv_cache:
-            size += 2 * _fp8_kv_block_count(spec.kv_width) * 4
-        index = spec.index_head_dim + 4 if self.fp8_indexer else spec.index_head_dim * 2
-        layers = [block for block in spec.blocks if not block.is_gdp]
-        return max(1, len(layers) * size + sum(block.has_indexer for block in layers) * index)
+        return _kv_bytes(self.spec, self.fp8_indexer, self.fp8_kv_cache)
 
     def _allocate_state(self) -> None:
         # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
-        self.max_snapshot_tokens = 8 if self.spec.mtp is not None else 0
+        self.max_snapshot_tokens = _SNAPSHOT_TOKENS if self.spec.mtp is not None else 0
         max_pages = (
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
@@ -2524,13 +2596,7 @@ class NemochonkDeviceRunner:
         spec = self.spec
         state = self._state_slots[int(slot)]
         entries: list[tuple[int, int]] = []
-        conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
-        state_bytes = (
-            spec.gdp_v_heads
-            * spec.gdp_v_head_dim
-            * spec.gdp_qk_head_dim
-            * 4
-        )
+        conv_bytes, state_bytes = _gdp_sizes(spec)
         for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
             entries.append((conv_history, conv_bytes))
             entries.append((gdp_state, state_bytes))
@@ -2579,19 +2645,15 @@ class NemochonkDeviceRunner:
         spec = self.spec
         accepted = int(accepted_tokens)
         state = self._state_slots[int(slot)]
-        conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
-        state_bytes = (
-            spec.gdp_v_heads
-            * spec.gdp_v_head_dim
-            * spec.gdp_qk_head_dim
-            * 4
-        )
+        conv_bytes, state_bytes = _gdp_sizes(spec)
         if accepted > self.max_snapshot_tokens:
             raise ValueError(
                 f"accepted_tokens {accepted} exceeds snapshot capacity "
                 f"{self.max_snapshot_tokens}"
             )
         layers = state["gdp"].values()
+        if accepted > 0 and layers and 'gdp_table' not in state:
+            raise ValueError('no GDP snapshots saved for this slot')
         if accepted > 0 and layers and not (conv_bytes % 16 or state_bytes % 16):
             # One launch for all layers instead of two copies for each.
             self.glue.gdp_restore(state["gdp_table"], len(layers), accepted - 1, conv_bytes, state_bytes)
@@ -3725,6 +3787,8 @@ class NemochonkDeviceRunner:
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
+        if save_snapshots:
+            self._ensure_snapshots(self.state)
         if self.kv_store.layers:
             self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
@@ -4410,6 +4474,9 @@ class NemochonkDeviceRunner:
                     "logit_segment_indices supports at most "
                     f"{self.MAX_LOGIT_ROWS} rows"
                 )
+        if save_snapshots:
+            for slot, *_ in parsed:
+                self._ensure_snapshots(self._state_slots[slot])
         if self.kv_store.layers:
             for slot, _ids, start_pos, rows, _row_offset in parsed:
                 self.kv_store.prepare_write(slot, start_pos, rows)
@@ -4966,7 +5033,7 @@ class NemochonkMTPDeviceRunner:
         fp8_indexer: bool | None = None,
         fp8_kv_cache: bool | None = None,
         state_slots: int = 1,
-        kv_page_size: int = 16,
+        kv_page_size: int = KV_PAGE_SIZE,
         kv_pool_pages: int | None = None,
     ) -> None:
         self.spec = spec
