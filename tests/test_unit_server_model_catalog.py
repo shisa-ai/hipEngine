@@ -132,6 +132,61 @@ def test_catalog_does_not_advertise_a_non_text_surface_as_chat() -> None:
     assert payload["modelOfferings"] == []
 
 
+def test_catalog_withholds_song_only_model_from_real_capability_shape() -> None:
+    # Regression: the song-enabled branch of _song_generation_capability used
+    # to omit "surfaces", so the catalog defaulted to text and advertised a
+    # song-only model (e.g. YuE2) as a chat model.
+    from types import SimpleNamespace
+
+    from hipengine.server.songs import _song_generation_capability
+
+    config = ServerConfig(
+        model="/models/fake",
+        served_model_name="other-model",
+        max_context_tokens=250000,
+    )
+    capabilities = _capabilities()
+    capabilities["song_generation"] = _song_generation_capability(
+        config, engine=SimpleNamespace(generation_surfaces=("song",))
+    )
+
+    payload = build_model_catalog(
+        config,
+        capabilities,
+        generated_at="2026-01-01T00:00:00Z",
+        sequence="1",
+        revision="song-only",
+    )
+
+    assert payload["modelOfferings"] == []
+
+
+def test_catalog_advertises_text_and_song_model_from_real_capability_shape() -> None:
+    from types import SimpleNamespace
+
+    from hipengine.server.songs import _song_generation_capability
+
+    config = ServerConfig(
+        model="/models/fake",
+        served_model_name="other-model",
+        max_context_tokens=250000,
+    )
+    capabilities = _capabilities()
+    capabilities["song_generation"] = _song_generation_capability(
+        config, engine=SimpleNamespace(generation_surfaces=("text", "song"))
+    )
+
+    payload = build_model_catalog(
+        config,
+        capabilities,
+        generated_at="2026-01-01T00:00:00Z",
+        sequence="1",
+        revision="text-and-song",
+    )
+
+    assert len(payload["modelOfferings"]) == 1
+
+
 def test_catalog_leaves_unknown_context_limits_unknown() -> None:
     capabilities = _capabilities()
     capabilities["context"]["configured_max_context_tokens"] = None
