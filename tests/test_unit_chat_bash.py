@@ -70,11 +70,21 @@ def test_approve_all_then_revoke_and_retry(monkeypatch, rich):
             chat_cli._Settings(args),
             read_line=lambda: next(prompts),
         )
+        notes = []
+        note = chat.note
+
+        def record_note(text, style="hip.dim"):
+            notes.append((text, style))
+            note(text, style)
+
+        monkeypatch.setattr(chat, "note", record_note)
         chat.loop()
+        assert ("Run once [y] / Approve all for this chat [a] / Deny [N]?", "hip.warn") in notes
     else:
         chat_cli.run(args, input_stream=inputs, output_stream=out)
     assert out.getvalue().count("Approve all") == 2
-    assert out.getvalue().count("Bash approval [y/a/N] + Enter:") == 2
+    assert "Output goes to" not in out.getvalue()
+    assert out.getvalue().count("SYSTEM · Bash approval [y/a/N] + Enter:") == 2
     assert "Bash denied" in out.getvalue()
     assert requests[0]["tools"][0]["function"]["name"] == "bash"
     for index, result in [(1, "first"), (3, "second"), (4, "second"), (6, "denied")]:

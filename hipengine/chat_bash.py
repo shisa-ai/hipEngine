@@ -194,9 +194,6 @@ class Bash:
         # Escape terminal controls, bidi overrides and embedded newlines.
         write("Local Bash: " + repr(command))
         if self.mode == "ask":
-            write(
-                "Run once [y] / Approve all for this chat [a] / Deny [N]? Output goes to the server."
-            )
             try:
                 answer = read().strip().lower()
             except EOFError:

@@ -24,7 +24,8 @@ from urllib.request import Request, urlopen
 
 from hipengine.chat_bash import Bash, Calls, MAX_CALLS
 
-_APPROVAL_PROMPT = "Bash approval [y/a/N] + Enter: "
+_APPROVAL_CHOICES = "Run once [y] / Approve all for this chat [a] / Deny [N]?"
+_APPROVAL_PROMPT = "SYSTEM · Bash approval [y/a/N] + Enter: "
 _REQUEST_ERRORS = (HTTPError, URLError, OSError, RuntimeError, ValueError)
 _THINK_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
@@ -55,6 +56,7 @@ _THEME = {
     "hip.hit": "bold #7fe0b0",
     "hip.miss": "bold #ff8a75",
     "hip.warn": "#ffaf5f",
+    "hip.approval": "bold #ffaf5f",
     "hip.err": "bold #ff5f5f",
     "hip.border": "#4e4e4e",
     # /bench metric columns: prompt-side, cache-served, output-side, latency.
@@ -685,6 +687,7 @@ def _run_plain(settings: _Settings, server: str, model: str, input_stream, outpu
         print(text, file=output_stream, flush=True)
 
     def approve():
+        write(_APPROVAL_CHOICES)
         print(_APPROVAL_PROMPT, end="", file=output_stream, flush=True)
         return input_stream.readline()
 
@@ -1665,8 +1668,9 @@ class _RichChat:
         from rich.text import Text
 
         def approve():
+            self.note(_APPROVAL_CHOICES, "hip.warn")
             # Keep permission decisions out of the chat editor and its history.
-            return self.console.input(Text("  " + _APPROVAL_PROMPT, style="bold hip.warn"))
+            return self.console.input(Text("  " + _APPROVAL_PROMPT, style="hip.approval"))
 
         self.convo.respond(self.server, self.model, self._render_reply, self.note, approve)
 
