@@ -23,6 +23,17 @@ unnamed batches.
 
 ## Outstanding work
 
+### R0537 — Keep chat permission controls explicit
+
+Owner: `hipengine/chat_cli.py`.
+
+Scope: `--no-tools` and `--yes` control whether a model can run local Bash
+commands. They are user permissions, not inference tuning switches.
+
+Done when: remove these options only if local execution is removed or replaced
+by equivalent startup permissions. Verify interactive consent, revocation and
+piped input with `uv run pytest tests/test_unit_chat_bash.py`.
+
 ### R0535 — Retire the NemoChonk packed-trunk rollback lever
 
 Owner: `hipengine/runtime/nemochonk_device.py`.

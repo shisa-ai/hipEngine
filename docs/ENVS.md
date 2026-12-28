@@ -1163,6 +1163,7 @@ harnesses read them but do not own them.
 | `HIP_DEVICE_LIB_PATH`, `HIP_PATH`, `ROCM_PATH`, `HIP_TARGET_ARCHS`, `HIP_OFFLOAD_ARCH`, `HSA_OVERRIDE_GFX_VERSION` | hipcc/ROCm toolchain and harness wrappers | Standard ROCm toolchain inputs echoed by the TheRock wrappers and cache-key probes. |
 | `XDG_CACHE_HOME` | GGUF sidecar cache | Overrides the default `~/.cache` root for `HIPENGINE_GGUF_SIDECAR_CACHE`. |
 | `XDG_STATE_HOME` | server state | Overrides the default `~/.local/state` root for resident server state. |
+| `LOCALAPPDATA`, `ProgramFiles`, `ProgramW6432`, `ProgramFiles(x86)` | Windows chat client | `hipengine chat` looks for Git Bash in standard installation directories before searching `PATH`. `SystemRoot` locates `taskkill.exe` for command cancellation. |
 | `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `HF_TOKEN` | HuggingFace loaders and comparison harnesses | Standard HuggingFace cache/token inputs for hub downloads. |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS` | CPU math libraries | Thread caps used by the CPU-reference and analysis harnesses. |
 | `PYTORCH_ROCM_ARCH`, `PYTORCH_ENABLE_MPS_FALLBACK` | torch bridge / quant-quality scripts | Standard torch inputs used by the optional torch-side comparison scripts. |
