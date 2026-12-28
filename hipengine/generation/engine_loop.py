@@ -1486,8 +1486,9 @@ class SubmitPollTextGenerator:
                 missing = self._runner.missing_outputs(submission.request_ids)
                 raise RuntimeError(f"submitted generation is incomplete; missing request_ids={missing}")
             outputs = self._runner.take_outputs(submission.request_ids)
-            for request_id in submission.request_ids:
-                self._loop.release_completed(request_id)
+            with reclaiming(submission.request_ids, submission.work_kind):
+                for request_id in submission.request_ids:
+                    self._loop.release_completed(request_id)
             finalize_batch = getattr(self._runner, "finalize_batch", None)
             if callable(finalize_batch):
                 finalize_batch(submission.request, submission.request_ids, outputs)
