@@ -2234,52 +2234,6 @@ The capabilities manifest exposes enforcement under
 `hard_close_token_forcing`, `soft_close_bias`, `eos_suppression`,
 `diagnostic_close_token_lowering`, and `diagnostic_initial_state`.
 
-### Jouzu model catalog
-
-`GET /v1/jouzu/model-catalog` publishes a Jouzu model-catalog v1 snapshot for
-the model currently loaded by this server. It uses the same bearer authentication
-as the other API endpoints and returns
-`application/vnd.jouzu.model-catalog+json; version=1`. The offering is derived
-from `/v1/hipengine/capabilities`, including the effective context, input
-modalities, tools, and reasoning levels; it does not use a model-name allowlist.
-`maxOutputTokens` uses the bounded `--chat-default-max-tokens` value (or a
-4,096-token fallback for `auto`), capped by the context window, because Jouzu
-uses that field as its default output budget and request ceiling.
-
-This is metadata discovery, not multi-model loading. Restart hipEngine with a
-different `--model` to serve a different checkpoint, then refresh the Jouzu
-catalog. A running server does not switch its resident model when the catalog
-changes.
-
-To let Jouzu create a route without a local `models.json` provider entry, add a
-custom catalog source with:
-
-- URL `http://127.0.0.1:8000/v1/jouzu/model-catalog` (or the corresponding
-  host and port).
-- Bearer authentication using the same API key configured on hipEngine. For
-  example, start hipEngine with `--api-key "$HIPENGINE_API_KEY"` and make that
-  variable available to Jouzu as well.
-- The source URL must end in `/v1/jouzu/model-catalog`; Jouzu uses that route to
-  derive the OpenAI-compatible `/v1` inference base URL.
-
-The published document declares `source.type: "authenticated_gateway"`, so
-Jouzu requires bearer authentication for this gateway route. An unauthenticated
-source is treated as an ordinary metadata catalog and can only update a provider
-that is already configured in `models.json`.
-
-After adding or changing the source, refresh it from Settings / Catalogs or with
-`Ctrl+Shift+R` in the Models view. The catalog contains one offering for the
-currently loaded text model. Models that declare only a non-text generation
-surface are not advertised as chat-completions models. With `--no-eager-load`,
-the catalog contains no offering until the model is loaded; this avoids guessing
-its modalities or reasoning levels from lazy-startup fallbacks. When the
-offering is withheld (lazy, not ready, non-text surface, or unknown context), the
-snapshot declares `scope.complete: false` so Jouzu retires a previously active
-offering instead of quarantining an empty complete catalog. Each emitted
-snapshot has a unique `revision` and a monotonically advancing `sequence`, so a
-loaded → withheld → loaded transition never reuses a revision with different
-content.
-
 For pi, prefer `compat.thinkingFormat: "qwen"` with `reasoning: true` if you want
 pi's thinking toggle to send `enable_thinking`; keep `supportsReasoningEffort`
 set to `false` if you only want the Qwen flag and not OpenAI
@@ -2329,6 +2283,59 @@ payload and final `data: [DONE]`. The
 `--reasoning-smoke` check sends `enable_thinking=true`, requires a non-empty
 parsed `message.reasoning_content`, and fails if raw `<think>` markup leaks into
 assistant text fields.
+
+### Jouzu model catalog
+
+`GET /v1/jouzu/model-catalog` publishes a Jouzu model-catalog v1 snapshot for
+the model currently loaded by this server. It uses the same bearer authentication
+as the other API endpoints and returns
+`application/vnd.jouzu.model-catalog+json; version=1`. The offering is derived
+from `/v1/hipengine/capabilities`, including the effective context, input
+modalities, tools, and reasoning levels; it does not use a model-name allowlist.
+`maxOutputTokens` equals the context window, because the server has no lower
+output ceiling: `--chat-default-max-tokens` only applies to requests that omit a
+limit. Jouzu trims the value to the room each prompt leaves. A model that declares
+no reasoning controls is published as non-reasoning, and an on/off model defaults
+to `high`, the budget the server gives a plain "on". Images are advertised only
+when the model accepts them in streamed requests with tools.
+
+`catalogId` is derived from the server's hostname and port, so several hipEngine
+servers can be Jouzu sources at once. It survives restarts, but changes if the
+hostname or port does; run containers with a fixed `--hostname`.
+
+This is metadata discovery, not multi-model loading. Restart hipEngine with a
+different `--model` to serve a different checkpoint, then refresh the Jouzu
+catalog. A running server does not switch its resident model when the catalog
+changes.
+
+To let Jouzu create a route without a local `models.json` provider entry, add a
+custom catalog source with:
+
+- URL `http://127.0.0.1:8000/v1/jouzu/model-catalog` (or the corresponding
+  host and port).
+- Bearer authentication using the same API key configured on hipEngine. For
+  example, start hipEngine with `--api-key "$HIPENGINE_API_KEY"` and make that
+  variable available to Jouzu as well.
+- The source URL must end in `/v1/jouzu/model-catalog`; Jouzu uses that route to
+  derive the OpenAI-compatible `/v1` inference base URL.
+
+The published document declares `source.type: "authenticated_gateway"`, so
+Jouzu requires bearer authentication for this gateway route. An unauthenticated
+source is treated as an ordinary metadata catalog and can only update a provider
+that is already configured in `models.json`.
+
+After adding or changing the source, refresh it from Settings / Catalogs or with
+`Ctrl+Shift+R` in the Models view. The catalog contains one offering for the
+currently loaded text model. Models that declare only a non-text generation
+surface are not advertised as chat-completions models. With `--no-eager-load`,
+the catalog contains no offering until the model is loaded; this avoids guessing
+its modalities or reasoning levels from lazy-startup fallbacks. When the
+offering is withheld (lazy, not ready, non-text surface, or unknown context), the
+snapshot declares `scope.complete: false` so Jouzu retires a previously active
+offering instead of quarantining an empty complete catalog. Each emitted
+snapshot has a unique `revision` and a monotonically advancing `sequence`, so a
+loaded → withheld → loaded transition never reuses a revision with different
+content.
 
 ### Local-agent config validation
 

@@ -611,11 +611,15 @@ def create_app(
             )
 
     @app.get("/v1/jouzu/model-catalog")
-    async def jouzu_model_catalog(_auth: None = Depends(require_auth)) -> Response:
+    async def jouzu_model_catalog(
+        raw_request: Request, _auth: None = Depends(require_auth)
+    ) -> Response:
         """Publish the loaded model using Jouzu's catalog contract."""
 
+        # The socket's own address, not the client-supplied Host header.
+        server = raw_request.scope.get("server")
         try:
-            payload = model_catalog.payload()
+            payload = model_catalog.payload(port=None if server is None else server[1])
         except ResidentPreparationError as exc:
             raise _resident_prepare_http_error(exc) from exc
         except OpenAIHTTPError:

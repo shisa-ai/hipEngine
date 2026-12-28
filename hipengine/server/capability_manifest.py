@@ -59,8 +59,7 @@ def capabilities_payload(
     chat_tool_parser = getattr(chat_protocol_target, "chat_tool_parser", None)
     stream_logprobs = _engine_supports_stream_logprobs(engine)
     configured_context = context.configured_max_tokens()
-    cached_context = getattr(state, "hipengine_effective_max_context_tokens", None)
-    effective_context = configured_context if configured_context is not None else cached_context
+    effective_context = context.effective_max_tokens(engine)
     gguf_native_candidate = Path(str(config.model)).suffix.lower() == ".gguf"
     native_gpu_capability = {
         "enabled": _env_flag(
@@ -126,7 +125,7 @@ def capabilities_payload(
         },
         "context": {
             "configured_max_context_tokens": configured_context,
-            "effective_max_context_tokens": None if effective_context is None else int(effective_context),
+            "effective_max_context_tokens": effective_context,
             "chat_default_max_tokens": config.chat_default_max_tokens,
             "chat_default_mode": "auto" if config.chat_default_max_tokens is None else "bounded",
             "overflow_policy_field": "session.context_overflow_policy",

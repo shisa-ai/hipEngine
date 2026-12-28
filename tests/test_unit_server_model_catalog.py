@@ -1,112 +1,79 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from types import SimpleNamespace
 
+import pytest
+
+from hipengine.chat.reasoning import ReasoningControlSpec
+from hipengine.server.api import create_app
 from hipengine.server.config import ServerConfig
-from hipengine.server.model_catalog import ModelCatalogPublisher, build_model_catalog
+from hipengine.server.model_catalog import ModelCatalogPublisher, catalog_id
+from hipengine.server.resident_context import ResidentContext
+
+_ALL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 
-def _capabilities() -> dict:
-    return {
-        "model": {"id": "other-model"},
-        "context": {
-            "configured_max_context_tokens": 250000,
-            "effective_max_context_tokens": 250000,
-            "chat_default_max_tokens": 4096,
-        },
-        "features": {
-            "streaming": True,
-            "tools": {"enabled": True},
-            "multimodal": {
-                "available": True,
-                "content_parts": ["text", "image_url"],
-            },
-            "reasoning_controls": {
-                "enabled": True,
-                "model": {
-                    "native_levels": ["low", "high", "max"],
-                    "standard_levels": [
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max",
-                    ],
-                    "standard_resolution": {
-                        "minimal": "low",
-                        "low": "low",
-                        "medium": "high",
-                        "high": "high",
-                        "xhigh": "max",
-                        "max": "max",
-                        "off": "unsupported",
-                    },
-                    "supports_off": False,
-                    "default": "high",
-                    "default_level": "high",
-                },
-            },
-        },
-        "song_generation": {"surfaces": ["text"]},
-    }
+class _Engine:
+    """A served model as the capability manifest sees one."""
+
+    def __init__(self, spec: ReasoningControlSpec | None = None, **attributes) -> None:
+        self.reasoning_control_spec = lambda: spec
+        for name, value in attributes.items():
+            setattr(self, name, value)
 
 
-def _build(capabilities: dict | None = None) -> dict:
-    return build_model_catalog(
-        ServerConfig(
-            model="/models/fake",
-            served_model_name="other-model",
-            max_context_tokens=250000,
-        ),
-        capabilities or _capabilities(),
-        generated_at="2026-01-01T00:00:00Z",
-        sequence="1",
-        revision="revision-1",
+def _publisher(engine, *, readiness=None, **config) -> ModelCatalogPublisher:
+    """The publisher over the real manifest and context owner, not a stubbed one."""
+
+    config = ServerConfig(
+        **{
+            "model": "/models/fake",
+            "served_model_name": "other-model",
+            "max_context_tokens": 250000,
+            "eager_load": False,
+            **config,
+        }
     )
+    state = create_app(config, llm=engine).state
+    if readiness is not None:
+        state.hipengine_readiness = readiness
+    return ModelCatalogPublisher(config, state, ResidentContext(config, state))
+
+
+def _payload(engine, **options) -> dict:
+    return _publisher(engine, **options).payload(port=8000)
+
+
+def _offering(engine, **options) -> dict:
+    (offering,) = _payload(engine, **options)["modelOfferings"]
+    return offering
+
+
+def _withheld_reason(payload: dict) -> str:
+    assert payload["modelOfferings"] == []
+    # Jouzu quarantines an empty catalog that claims to be complete.
+    assert payload["scope"]["complete"] is False
+    return payload["extensions"]["hipengine"]["reason"]
 
 
 def test_catalog_projects_model_capabilities_without_model_name_gates() -> None:
-    payload = _build()
+    spec = ReasoningControlSpec(
+        native_levels=("low", "high", "max"), supports_off=False, default_level="high"
+    )
+    payload = _payload(_Engine(spec))
 
     assert payload["format"] == "jouzu.model-catalog"
     assert payload["schemaVersion"] == "1.0"
     assert payload["source"] == {"id": "hipengine", "type": "authenticated_gateway"}
-    assert payload["scope"] == {
-        "complete": True,
-        "accountScoped": False,
-        "includes": [
-            "providers",
-            "routes",
-            "modelOfferings",
-            "compatibilityProfiles",
-        ],
-    }
-    assert len(payload["modelOfferings"]) == 1
-    offering = payload["modelOfferings"][0]
+    assert payload["scope"]["complete"] is True
+    assert "reason" not in payload["extensions"]["hipengine"]
+    (offering,) = payload["modelOfferings"]
     assert offering["providerId"] == "hipengine"
     assert offering["modelId"] == "other-model"
     assert offering["api"] == "openai-chat-completions"
-    assert offering["limits"] == {
-        "contextWindow": 250000,
-        "maxOutputTokens": 4096,
-    }
-    assert offering["modalities"] == ["text", "image"]
-    assert offering["capabilities"] == [
-        "text",
-        "streaming",
-        "tool_calling",
-        "reasoning",
-    ]
-    assert offering["supportedThinkingLevels"] == [
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
+    assert offering["modalities"] == ["text"]
+    assert offering["capabilities"] == ["text", "streaming", "tool_calling", "reasoning"]
+    assert offering["supportedThinkingLevels"] == _ALL_EFFORTS
     assert offering["defaultThinkingLevel"] == "high"
 
     profile = payload["compatibilityProfiles"][0]
@@ -123,234 +90,104 @@ def test_catalog_projects_model_capabilities_without_model_name_gates() -> None:
     }
 
 
-def test_catalog_does_not_advertise_a_non_text_surface_as_chat() -> None:
-    capabilities = _capabilities()
-    capabilities["song_generation"]["surfaces"] = ["song"]
-
-    payload = _build(capabilities)
-
-    assert payload["modelOfferings"] == []
-
-
-def test_catalog_withholds_song_only_model_from_real_capability_shape() -> None:
-    # Regression: the song-enabled branch of _song_generation_capability used
-    # to omit "surfaces", so the catalog defaulted to text and advertised a
-    # song-only model (e.g. YuE2) as a chat model.
-    from types import SimpleNamespace
-
-    from hipengine.server.songs import _song_generation_capability
-
-    config = ServerConfig(
-        model="/models/fake",
-        served_model_name="other-model",
-        max_context_tokens=250000,
-    )
-    capabilities = _capabilities()
-    capabilities["song_generation"] = _song_generation_capability(
-        config, engine=SimpleNamespace(generation_surfaces=("song",))
-    )
-
-    payload = build_model_catalog(
-        config,
-        capabilities,
-        generated_at="2026-01-01T00:00:00Z",
-        sequence="1",
-        revision="song-only",
-    )
-
-    assert payload["modelOfferings"] == []
-
-
-def test_catalog_advertises_text_and_song_model_from_real_capability_shape() -> None:
-    from types import SimpleNamespace
-
-    from hipengine.server.songs import _song_generation_capability
-
-    config = ServerConfig(
-        model="/models/fake",
-        served_model_name="other-model",
-        max_context_tokens=250000,
-    )
-    capabilities = _capabilities()
-    capabilities["song_generation"] = _song_generation_capability(
-        config, engine=SimpleNamespace(generation_surfaces=("text", "song"))
-    )
-
-    payload = build_model_catalog(
-        config,
-        capabilities,
-        generated_at="2026-01-01T00:00:00Z",
-        sequence="1",
-        revision="text-and-song",
-    )
-
-    assert len(payload["modelOfferings"]) == 1
-
-
-def test_catalog_withholds_an_offering_with_unknown_context_limits() -> None:
-    capabilities = _capabilities()
-    capabilities["context"]["configured_max_context_tokens"] = None
-    capabilities["context"]["effective_max_context_tokens"] = None
-
-    payload = _build(capabilities)
-
-    # Jouzu requires numeric contextWindow and maxOutputTokens to register a new
-    # gateway offering, so an offering without limits must not be published.
-    assert payload["modelOfferings"] == []
-    assert payload["scope"]["complete"] is False
-    assert payload["extensions"]["hipengine"]["reason"] == "context_unknown"
-
-
-def test_catalog_uses_the_bounded_chat_default_as_its_output_ceiling() -> None:
-    payload = build_model_catalog(
-        ServerConfig(
-            model="/models/fake",
-            served_model_name="other-model",
-            chat_default_max_tokens=8192,
+@pytest.mark.parametrize(
+    ("spec", "levels", "default"),
+    [
+        # On/off models: "on" means the server's own "high" budget, not the
+        # smallest level.
+        (ReasoningControlSpec(default_enabled=True), ["off", *_ALL_EFFORTS], "high"),
+        (ReasoningControlSpec(default_enabled=False), ["off", *_ALL_EFFORTS], "off"),
+        (ReasoningControlSpec(default_enabled=None), ["off", *_ALL_EFFORTS], None),
+        # Only levels the model accepts are advertised.
+        (
+            ReasoningControlSpec(
+                native_levels=("low", "xhigh"), default_level="xhigh", round_standard_levels=False
+            ),
+            ["off", "low", "xhigh"],
+            "xhigh",
         ),
-        _capabilities(),
-        generated_at="2026-01-01T00:00:00Z",
-        sequence="1",
-        revision="bounded-output",
-    )
+        (None, ["off"], "off"),
+    ],
+)
+def test_catalog_thinking_levels_follow_the_declared_controls(spec, levels, default) -> None:
+    offering = _offering(_Engine(spec))
 
-    assert payload["modelOfferings"][0]["limits"]["maxOutputTokens"] == 8192
-
-
-def test_catalog_auto_output_budget_is_bounded_by_context() -> None:
-    capabilities = _capabilities()
-    capabilities["context"]["effective_max_context_tokens"] = 2048
-
-    payload = build_model_catalog(
-        ServerConfig(
-            model="/models/fake",
-            served_model_name="other-model",
-            chat_default_max_tokens=None,
-        ),
-        capabilities,
-        generated_at="2026-01-01T00:00:00Z",
-        sequence="1",
-        revision="auto-output",
-    )
-
-    assert payload["modelOfferings"][0]["limits"]["maxOutputTokens"] == 2048
+    assert offering["supportedThinkingLevels"] == levels
+    assert offering.get("defaultThinkingLevel") == default
+    # Jouzu rejects the whole catalog when these two disagree.
+    assert ("reasoning" in offering["capabilities"]) is (levels != ["off"])
 
 
-def test_publisher_does_not_publish_an_unloaded_model_as_a_loaded_offering(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(
-        "hipengine.server.model_catalog.capabilities_payload",
-        lambda config, state, context: _capabilities(),
-    )
-    publisher = ModelCatalogPublisher(
-        ServerConfig(model="/models/fake", served_model_name="other-model"),
-        SimpleNamespace(hipengine_llm=None),
-        SimpleNamespace(effective_max_tokens=lambda engine: None),
-    )
+def test_catalog_advertises_images_only_where_an_agent_request_can_carry_them() -> None:
+    legacy = _Engine(supports_vision=True)
+    conversational = _Engine(supports_vision=True, expand_prompt_images=lambda ids, images: None)
 
-    payload = publisher.payload()
+    assert _offering(legacy)["modalities"] == ["text"]
+    assert _offering(conversational)["modalities"] == ["text", "image"]
 
-    assert payload["modelOfferings"] == []
-    assert payload["scope"]["complete"] is False
+
+@pytest.mark.parametrize("chat_default", [None, 4096])
+def test_catalog_output_limit_is_the_context_not_the_omitted_limit_default(chat_default) -> None:
+    offering = _offering(_Engine(), chat_default_max_tokens=chat_default)
+
+    assert offering["limits"] == {"contextWindow": 250000, "maxOutputTokens": 250000}
+
+
+def test_catalog_withholds_a_song_only_model_but_not_a_text_and_song_model() -> None:
+    song_only = _payload(_Engine(generation_surfaces=("song",)))
+    assert _withheld_reason(song_only) == "non_text_surface"
+
+    assert _offering(_Engine(generation_surfaces=("text", "song")))["modelId"] == "other-model"
+
+
+def test_catalog_resolves_the_prepared_context_under_auto() -> None:
+    unprepared = _payload(_Engine(), max_context_tokens=None)
+    assert _withheld_reason(unprepared) == "context_unknown"
+
+    prepared = _Engine(_session=SimpleNamespace(max_sequence_length=131072))
+    assert _offering(prepared, max_context_tokens=None)["limits"]["contextWindow"] == 131072
+
+
+@pytest.mark.parametrize(
+    ("engine", "readiness"),
+    [
+        (None, None),
+        (_Engine(), SimpleNamespace(model_loaded=True, status="starting")),
+        # The engine exists but has not built the generator that knows the
+        # model's reasoning controls and image inputs.
+        (_Engine(_text_generator=None), None),
+    ],
+)
+def test_catalog_withholds_a_model_that_is_not_loaded(engine, readiness) -> None:
+    payload = _payload(engine, readiness=readiness)
+
+    assert _withheld_reason(payload) == "model_not_loaded"
     assert payload["extensions"]["hipengine"]["loaded"] is False
 
 
-def test_publisher_does_not_publish_an_engine_while_startup_is_not_ready(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(
-        "hipengine.server.model_catalog.capabilities_payload",
-        lambda config, state, context: _capabilities(),
-    )
-    publisher = ModelCatalogPublisher(
-        ServerConfig(model="/models/fake", served_model_name="other-model"),
-        SimpleNamespace(
-            hipengine_llm=object(),
-            hipengine_readiness=SimpleNamespace(model_loaded=True, status="starting"),
-        ),
-        SimpleNamespace(effective_max_tokens=lambda engine: None),
-    )
-
-    payload = publisher.payload()
-    assert payload["modelOfferings"] == []
-    assert payload["scope"]["complete"] is False
+def test_catalog_id_separates_servers_and_survives_restarts(monkeypatch) -> None:
+    # Jouzu loads no catalog at all when two sources share an ID but not a revision.
+    monkeypatch.setattr("socket.gethostname", lambda: "first-host")
+    first = catalog_id(8000)
+    assert catalog_id(8000) == first
+    assert "first-host" not in first
+    assert catalog_id(8001) != first
+    monkeypatch.setattr("socket.gethostname", lambda: "second-host")
+    assert catalog_id(8000) != first
 
 
-def test_publisher_reuses_snapshot_and_advances_revision_when_capabilities_change(
-    monkeypatch,
-) -> None:
-    current = _capabilities()
-    monkeypatch.setattr(
-        "hipengine.server.model_catalog.capabilities_payload",
-        lambda config, state, context: deepcopy(current),
-    )
-    state = SimpleNamespace(hipengine_llm=object())
-    publisher = ModelCatalogPublisher(
-        ServerConfig(model="/models/fake", served_model_name="other-model"),
-        state,
-        SimpleNamespace(effective_max_tokens=lambda engine: None),
-    )
+def test_publisher_advances_the_revision_only_when_the_snapshot_changes() -> None:
+    engine = _Engine()
+    publisher = _publisher(engine)
 
-    first = publisher.payload()
-    assert publisher.payload() == first
+    first = publisher.payload(port=8000)
+    assert publisher.payload(port=8000) == first
+    publisher._state.hipengine_llm = None
+    withheld = publisher.payload(port=8000)
+    publisher._state.hipengine_llm = engine
+    reloaded = publisher.payload(port=8000)
 
-    current["model"]["id"] = "replacement-model"
-    current["context"]["effective_max_context_tokens"] = 131072
-    second = publisher.payload()
-
-    assert second["modelOfferings"][0]["modelId"] == "replacement-model"
-    assert second["modelOfferings"][0]["limits"]["contextWindow"] == 131072
-    assert second["revision"] != first["revision"]
-    assert int(second["sequence"]) > int(first["sequence"])
-
-
-def test_publisher_advances_revision_across_a_withheld_loaded_cycle(monkeypatch) -> None:
-    current = _capabilities()
-    monkeypatch.setattr(
-        "hipengine.server.model_catalog.capabilities_payload",
-        lambda config, state, context: deepcopy(current),
-    )
-    state = SimpleNamespace(hipengine_llm=object())
-    publisher = ModelCatalogPublisher(
-        ServerConfig(model="/models/fake", served_model_name="other-model"),
-        state,
-        SimpleNamespace(effective_max_tokens=lambda engine: None),
-    )
-
-    first = publisher.payload()
-    state.hipengine_llm = None
-    withheld = publisher.payload()
-    state.hipengine_llm = object()
-    reloaded = publisher.payload()
-
+    assert first["modelOfferings"] == reloaded["modelOfferings"] != withheld["modelOfferings"]
     # Jouzu rejects a reused revision whose document digest changed.
-    assert first["modelOfferings"][0]["modelId"] == reloaded["modelOfferings"][0]["modelId"]
-    assert first["revision"] != reloaded["revision"]
-    assert withheld["revision"] not in {first["revision"], reloaded["revision"]}
+    assert len({first["revision"], withheld["revision"], reloaded["revision"]}) == 3
     assert int(first["sequence"]) < int(withheld["sequence"]) < int(reloaded["sequence"])
-    assert first["scope"]["complete"] is True
-    assert withheld["scope"]["complete"] is False
-
-
-def test_publisher_resolves_prepared_context_for_auto_max_context(monkeypatch) -> None:
-    capabilities = _capabilities()
-    capabilities["context"]["configured_max_context_tokens"] = None
-    capabilities["context"]["effective_max_context_tokens"] = None
-    monkeypatch.setattr(
-        "hipengine.server.model_catalog.capabilities_payload",
-        lambda config, state, context: deepcopy(capabilities),
-    )
-    publisher = ModelCatalogPublisher(
-        ServerConfig(model="/models/fake", served_model_name="other-model"),
-        SimpleNamespace(hipengine_llm=object()),
-        SimpleNamespace(effective_max_tokens=lambda engine: 131072),
-    )
-
-    payload = publisher.payload()
-
-    assert payload["scope"]["complete"] is True
-    assert payload["modelOfferings"][0]["limits"] == {
-        "contextWindow": 131072,
-        "maxOutputTokens": 4096,
-    }

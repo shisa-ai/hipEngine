@@ -107,7 +107,26 @@ def test_jouzu_catalog_resolves_prepared_context_under_auto_max_context() -> Non
     ).json()
 
     assert payload["scope"]["complete"] is True
+    capabilities = client.get(
+        "/v1/hipengine/capabilities",
+        headers={"Authorization": "Bearer secret"},
+    ).json()
+    assert capabilities["context"]["effective_max_context_tokens"] == 131072
     assert payload["modelOfferings"][0]["limits"] == {
         "contextWindow": 131072,
-        "maxOutputTokens": 4096,
+        "maxOutputTokens": 131072,
     }
+
+
+def test_jouzu_catalog_id_follows_the_bound_port_not_the_host_header() -> None:
+    app = create_app(
+        ServerConfig(model="/models/fake", served_model_name="fake-model", eager_load=False),
+        llm=_LoadedFakeLLM(),
+    )
+
+    def served_id(port: int, **headers: str) -> str:
+        client = TestClient(app, base_url=f"http://127.0.0.1:{port}")
+        return client.get("/v1/jouzu/model-catalog", headers=headers).json()["catalogId"]
+
+    assert served_id(8000) == served_id(8000, host="spoofed:9999")
+    assert served_id(8000) != served_id(8001)
