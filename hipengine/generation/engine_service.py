@@ -358,12 +358,15 @@ class EngineService:
         self._canonical_token_events = bool(
             getattr(driver, "canonical_token_events", True)
         )
-        self._commands: queue.Queue[_ServiceCommand] = queue.Queue(maxsize=queue_size)
+        # Unbounded, so that a cancellation or shutdown always gets in. Generation is
+        # limited by the count below.
+        self._commands: queue.SimpleQueue[_ServiceCommand] = queue.SimpleQueue()
         # Driver thread only: a command that needs the engine idle, and the
         # submissions that arrived behind it and must not overtake it.
         self._held: deque[_ServiceCommand] = deque()
         # Generation commands admitted but not yet run or dropped, wherever they
         # wait. Moving one from the queue to the held list must not free its place.
+        self._generation_capacity = queue_size
         self._waiting_generations = 0
         self._waiting_lock = threading.Lock()
         self._stream_queue_max_chunks = configured_stream_bound
@@ -996,8 +999,9 @@ class EngineService:
                 response = None
             else:
                 response = _CommandResponse()
-                self._put_command(_ServiceCommand("shutdown", response))
+                # First, so that nothing queued ahead of the shutdown starts generating.
                 self._closing = True
+                self._put_command(_ServiceCommand("shutdown", response))
                 thread = self._thread
         if response is not None:
             response.result()
@@ -1072,25 +1076,19 @@ class EngineService:
     def _put_command(self, command: _ServiceCommand) -> None:
         # Only generation reserves a place: a cancellation, metrics read or
         # shutdown must still reach a driver that holds waiting work.
-        with self._waiting_lock:
-            waiting = self._waiting_generations
-            admitted = not command.generates or waiting < self._commands.maxsize
-            if admitted and command.generates:
+        if command.generates:
+            with self._waiting_lock:
+                waiting = self._waiting_generations
+                if waiting >= self._generation_capacity:
+                    raise GenerationAdmissionRejected(
+                        "engine service command queue is full",
+                        resource="engine_command_queue",
+                        requested_units=1,
+                        current_units=waiting,
+                        capacity_units=self._generation_capacity,
+                    )
                 self._waiting_generations += 1
-        if admitted:
-            try:
-                self._commands.put_nowait(command)
-                return
-            except queue.Full:
-                waiting = self._commands.qsize()
-                self._stopped_waiting(command)
-        raise GenerationAdmissionRejected(
-            "engine service command queue is full",
-            resource="engine_command_queue",
-            requested_units=1,
-            current_units=waiting,
-            capacity_units=self._commands.maxsize,
-        )
+        self._commands.put(command)
 
     def _stopped_waiting(self, command: _ServiceCommand) -> None:
         if command.generates:
@@ -1177,7 +1175,7 @@ class EngineService:
                 self._closing = True
             # Commands queued behind a failed tick or a shutdown must resolve;
             # there will be no next owner to admit or reject them.
-            self._fail_pending_commands(driver_error or RuntimeError("engine service is closed"))
+            self._fail_pending_commands(driver_error or self._closed_service_error())
             self._fail_all()
             closer = getattr(self._driver, "close", None)
             close_error: BaseException | None = None
@@ -1298,6 +1296,9 @@ class EngineService:
     def _run_command(self, command: _ServiceCommand) -> _CommandResponse | None:
         self._stopped_waiting(command)
         if not command.response.claim():
+            return None
+        if command.generates and self._closing:
+            command.response.finish(error=self._closed_service_error())
             return None
         if command.needs_idle_engine:
             ended = next(filter(None, map(_ended_details, command.requests)), None)

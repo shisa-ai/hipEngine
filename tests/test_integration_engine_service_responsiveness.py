@@ -8,11 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from hipengine.generation import (
-    EngineService, EngineServiceClosed,
+    EngineService, EngineServiceClosed, GenerationAdmissionRejected,
     GenerationCancellationToken, GenerationCancelled,
 )
 from tests.test_integration_generation_engine_service import (
-    _BlockingTickDriver, _FakeSoleDriver, _request,
+    _BlockingTickDriver, _FakeSoleDriver, _request, _wait_for,
 )
 
 
@@ -152,3 +152,43 @@ def test_partial_binding_failure_reclaims_bound_and_unbound_submissions(monkeypa
         assert service.submit_child(_request('retry:1')).result(2).text
     finally:
         service.close()
+
+
+@pytest.mark.parametrize('waiting', ['text', 'image'])
+def test_a_full_queue_still_takes_a_cancellation_and_a_shutdown(waiting):
+    """Refusing these would refuse the only way out of being full."""
+    class Driver(_BlockingTickDriver):
+        def generate_multimodal_detailed(self, prompt, image, request):
+            raise AssertionError('started after the service began to close')
+
+    driver = Driver()
+    service = EngineService(driver, command_queue_size=1)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            running = service.submit_child(_request('running:4'))
+            assert driver.tick_entered.wait(2)
+            queued = (pool.submit(service.submit_child, _request('queued:4')) if waiting == 'text'
+                      else pool.submit(service.generate_multimodal_detailed, 'queued', None, _request('queued')))
+            _wait_for(lambda: service._commands.qsize() == 1)
+            with pytest.raises(GenerationAdmissionRejected) as full:
+                service.submit_child(_request('refused:4'))
+            assert (full.value.current_units, full.value.capacity_units) == (1, 1)
+
+            cancelling = pool.submit(running.cancel)
+            _wait_for(lambda: service._commands.qsize() == 2)
+            closing = pool.submit(service.close)
+            _wait_for(lambda: service.service_health()['closing'])
+            assert not cancelling.done() and not closing.done()  # Both wait for the tick.
+            driver.tick_release.set()
+
+            cancelling.result(2)  # Not refused.
+            with pytest.raises(GenerationCancelled):
+                running.result(2)
+            with pytest.raises(EngineServiceClosed):
+                queued.result(2)
+            closing.result(2)
+        finally:
+            driver.tick_release.set()
+            service.close()
+    assert driver.closed and not service._thread.is_alive()
+    assert driver.submitted_prompt_groups == [('running:4',)]
