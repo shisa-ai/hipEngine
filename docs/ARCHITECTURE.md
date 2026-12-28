@@ -176,7 +176,7 @@ To find an owner:
 | When does it run, and how does it end early? | `generation_service.py` (admission, route, submission), `batcher.py`, `request_control.py`, `engine_calls.py` |
 | How is chat output read, streamed and stored? | `chat_answer.py`, `chat_stream.py`, `chat_context.py`, `chat_sessions.py`, `continuation_handles.py` |
 | How does a response fail or end? | `failure_reporting.py`, `generation_stream.py`, `error_payloads.py` |
-| How does the model load and become ready? | `model_startup.py`, `resident_context.py` |
+| How does the model load and become ready? | `model_startup.py`, `resident_context.py`, `load_progress.py` |
 | What does the client get back? | `buffered_response.py`, `sse.py`, `tool_results.py`, `logprob_payloads.py`, `usage.py` |
 | What does the server report about itself? | `capability_manifest.py`, `capability_report.py`, `metrics_collection.py`, `startup.py`, `request_log.py`, `replay.py`, `diagnostics.py` |
 

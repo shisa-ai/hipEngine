@@ -6847,7 +6847,11 @@ def _validate_laguna_dflash_accept_payload(
         raise ValueError("Laguna DFlash packed accept payload must contain seven fields")
     accepted = 0
     draft_count = len(tokens) - 1
-    limit = draft_count if remaining_decode is None else min(draft_count, remaining_decode)
+    # The last visible slot belongs to the target's own token, as in the kernel.
+    limit = (
+        draft_count if remaining_decode is None
+        else min(draft_count, max(0, remaining_decode - 1))
+    )
     while accepted < limit and tokens[accepted + 1] == target_top1[accepted]:
         accepted += 1
     expected_next = (

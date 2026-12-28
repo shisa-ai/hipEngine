@@ -518,6 +518,26 @@ def test_automatic_capacity_resolves_the_published_kv_hint(
     assert getattr(generator, "_pending_sizing_kv_signature", None) is None
 
 
+@pytest.mark.parametrize("requested", [300, 8_192, None])
+def test_tail_four_kv_gets_a_context_estimate(monkeypatch, requested) -> None:
+    """Without one, an unpinned session silently holds only 256 tokens."""
+
+    def estimate(signature):
+        generator = _capacity_generator(monkeypatch, free_gib=30.0)
+        generator._prepared_kv_signature = signature
+        return generator._resident_capacity_estimate(
+            generator._get_shared_runner(), max_batch_size=1,
+            defer_kv_allocation=False, requested_context_tokens=requested,
+        )
+
+    tail = estimate(("int8_per_token_head", "tail4_hadamard_group32", "fp16", "hadamard_group32"))
+    bf16 = estimate(("bf16", "uniform", "fp16", "per_token_head"))
+    assert tail is not None
+    assert tail.allocatable_context_tokens > 256
+    # Only four layers are INT8; the others cost what they do in BF16.
+    assert bf16.page_bytes / 2 < tail.page_bytes < bf16.page_bytes
+
+
 def test_refused_packed_decode_workspace_falls_back_to_row_decode() -> None:
     """A pool refusal for the packed decode workspace must not fail requests.
 

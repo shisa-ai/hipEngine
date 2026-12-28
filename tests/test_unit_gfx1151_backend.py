@@ -4337,7 +4337,11 @@ def test_gfx1151_capability_ledger_covers_gfx1100_only_live_reads() -> None:
     ledger_names = set(
         re.findall(r"^\| `(GGUF_[A-Z0-9_]+)` ", ledger_text, re.MULTILINE)
     )
-    admitted = {"GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS"}
+    # Ledger names gfx1151 has declared since.
+    admitted = {
+        "GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS",
+        "GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS",
+    }
     # R0220 retired these two gfx1100 solution-policy names: the source-F16 K16
     # consumer owns its FP32 accumulator and never loads or version-queries a
     # rocBLAS build, so neither name is a live read any more. The ledger keeps

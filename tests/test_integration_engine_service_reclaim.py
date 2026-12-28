@@ -192,6 +192,20 @@ def test_a_request_that_cannot_be_released_stops_the_engine(engine, end) -> None
     assert runner.closed
 
 
+def test_release_failure_after_consuming_output_stops_the_engine(engine, monkeypatch) -> None:
+    service, driver, _runner = engine
+    release = driver._loop.release_completed
+
+    def fail_after_removal(request_id):
+        if release(request_id) is not None:
+            raise OSError("completion release failed")
+
+    monkeypatch.setattr(driver._loop, "release_completed", fail_after_removal)
+    with pytest.raises(SubmissionReclaimFailed, match="completion release failed"):
+        service.generate_detailed(_request(1))
+    _assert_stopped(service, cause="OSError")
+
+
 def test_the_first_failed_release_is_final() -> None:
     """The second attempt finds the row already forgotten, which proves nothing."""
 

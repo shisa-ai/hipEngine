@@ -95,6 +95,10 @@ def test_dense_ffn_capability_ignores_unfamiliar_quant_stamps_and_admits_moe():
     session.runner.weights.geometry = QWEN35_MOE_H2048_E256_GEOMETRY
     assert resolve() == 65536
     session.backend = "hip_gfx1151"
+    for capacity in (4096, 65544, 65545, 131072):
+        session.scratch.max_positions = capacity
+        assert resolve() == capacity
+    session.kv_storage_dtype = DType.FP16
     assert resolve() == 65544
 
 

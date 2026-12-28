@@ -240,10 +240,10 @@ def test_moe_adapter_capability_is_c1_k2_at_the_declared_ceiling() -> None:
 def test_moe_capability_ceiling_is_declared_capability_and_session_capacity() -> None:
     """The advertised ceiling is the smaller of the declared bound and the session."""
 
-    # gfx1151 declares 65544, so a 2048-position session is the binding bound.
+    # gfx1151 is bounded by the session it allocates.
     wide = _context_only_adapter(backend="hip_gfx1151", session_rows=2048)
     assert _capability_for(wide, 6).max_context_tokens == 2048
-    # A short session binds even where the backend declares a long ceiling.
+    # A shorter session is a lower bound.
     short = _context_only_adapter(backend="hip_gfx1151", session_rows=512)
     assert _capability_for(short, 6).max_context_tokens == 512
     # gfx1100 declares 95, so the session does not raise it.
@@ -277,7 +277,7 @@ def test_moe_capability_ceiling_does_not_subtract_the_candidate_budget() -> None
         ("hip_gfx1100", 2048, 96, False),
         ("hip_gfx1100", 2048, 1025, False),
         ("hip_gfx1100", 2048, 1500, False),
-        # gfx1151 declares 65544, so a 2048-position session admits all of them.
+        # gfx1151 is bounded by the session, here 2048 positions.
         ("hip_gfx1151", 2048, 37, True),
         ("hip_gfx1151", 2048, 92, True),
         ("hip_gfx1151", 2048, 93, True),

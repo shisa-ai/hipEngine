@@ -24,6 +24,7 @@ from hipengine.server.config import (
 from hipengine.server.engine_probes import _configured_provider_is_loaded, _engine_supports_speculative_mtp
 from hipengine.server.error_payloads import _resident_prepare_guidance
 from hipengine.server.generation_service import GenerationService
+from hipengine.server.load_progress import model_weight_bytes
 from hipengine.server.metrics_collection import _engine_service_health
 from hipengine.server.prompt_tokens import _count_tokens_for_admission
 from hipengine.server.ready_file import clear_ready_file, publish_ready_file
@@ -233,11 +234,7 @@ class ModelStartup:
 
     async def _create_engine(self) -> Any:
         started = time.perf_counter()
-        model_size = None
-        try:
-            model_size = Path(self.config.model).stat().st_size
-        except OSError:
-            pass
+        model_size = model_weight_bytes(self.config.model)
         _LOGGER.info(
             "MODEL_LOAD: loading model=%s size=%s backend=%s quant=%s",
             self.config.model,

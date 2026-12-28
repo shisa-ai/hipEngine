@@ -2708,6 +2708,15 @@ class Qwen35GGUFBringupGenerator:
         )
 
         def _layer_indices(max_positions: int) -> tuple[int, ...]:
+            if storage_layout != "uniform":
+                # The layout fixes which layers stay BF16, as in the session.
+                layer_storage = resolve_kv_policy(
+                    storage_layout
+                ).create_policy().full_attention_storage_dtype
+                return tuple(
+                    index for index in range(full_attention_layers)
+                    if layer_storage(index, full_attention_layers) == DType.BF16
+                )
             if qualified:
                 return ()
             return _gguf_int8_bf16_full_attention_layer_indices(
@@ -2776,7 +2785,7 @@ class Qwen35GGUFBringupGenerator:
                 **{key: value for key, value in route_terms.items() if not key.startswith("_")},
             )
         except Exception as exc:  # noqa: BLE001 - best-effort sizing probe
-            _LOGGER.debug("GGUF automatic context sizing unavailable: %s", exc)
+            _LOGGER.warning("GGUF automatic context sizing unavailable: %s", exc)
             return None
         if (
             mtp_sized

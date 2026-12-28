@@ -613,7 +613,6 @@ def test_physical_c8_t16_pairreuse_uses_backend_scope_and_env_rollback(
         "ffn_up_exps", "gguf_q4_k_t16_v1", 13, experts=256, out_features=512, in_features=2048
     )
     calls: list[str] = []
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", raising=False)
     monkeypatch.setattr(
         qgr,
         "gguf_q4_k_t16_selected_dual_pairreuse_gemv_bf16_bf16_out",
@@ -644,8 +643,10 @@ def test_physical_c8_t16_pairreuse_uses_backend_scope_and_env_rollback(
             160,
             **kwargs,
         )
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_pairreuse_min_rows_scope(8):
+    with (
+        qgr.selected_pair_diagnostic(pair=False),
+        qgr._gguf_t16_selected_pairreuse_min_rows_scope(8),
+    ):
         assert qgr._launch_selected_raw_gguf_moe_pair(
             gate,
             up,
@@ -656,8 +657,10 @@ def test_physical_c8_t16_pairreuse_uses_backend_scope_and_env_rollback(
             **kwargs,
         )
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", "1")
-    with qgr._gguf_t16_selected_pairreuse_min_rows_scope(0):
+    with (
+        qgr.selected_pair_diagnostic(pair=True),
+        qgr._gguf_t16_selected_pairreuse_min_rows_scope(0),
+    ):
         assert qgr._launch_selected_raw_gguf_moe_pair(
             gate, up, 100, 130, 150, 160, **kwargs
         )
@@ -697,7 +700,6 @@ def test_physical_c2_t16_pairreuse_is_request_scoped(
         in_features=2048,
     )
     calls: list[str] = []
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", raising=False)
     monkeypatch.setattr(
         qgr,
         "gguf_q4_k_t16_selected_dual_pairreuse_gemv_bf16_bf16_out",
@@ -1032,15 +1034,18 @@ def test_physical_c8_t16_selected_down_pairreuse_env_routes_and_rolls_back(
         runtime=object(),
     )
 
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE", raising=False)
     with qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8):
+    with (
+        qgr.selected_pair_diagnostic(down=False),
+        qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8),
+    ):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE", "1")
-    with qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(0):
+    with (
+        qgr.selected_pair_diagnostic(down=True),
+        qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(0),
+    ):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
 
     assert calls == [expected, "baseline", expected]
@@ -1080,15 +1085,18 @@ def test_physical_c8_q6_selected_down_pairreuse_scope_and_rollback(
         runtime=object(),
     )
 
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE", raising=False)
     with qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8):
+    with (
+        qgr.selected_pair_diagnostic(q6_down=False),
+        qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8),
+    ):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE", "1")
-    with qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(0):
+    with (
+        qgr.selected_pair_diagnostic(q6_down=True),
+        qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(0),
+    ):
         qgr._launch_selected_raw_gguf_moe_linear(down, 100, 130, 150, **kwargs)
 
     assert calls == [expected, "baseline", expected]
@@ -1717,7 +1725,7 @@ def test_gfx1100_q6_selected_down_pairreuse_floor_stays_rejected(
 ) -> None:
     """W7900 Q6-down pairreuse (audit packet D3): until independently
     qualified, the Q6 down-pairreuse route stays off — floor 0 keeps the
-    per-row down owner, and the env remains the only diagnostic override."""
+    per-row down owner, and the scoped diagnostic is the only override."""
 
     min_rows = int(
         backend_package_capability(
@@ -1728,7 +1736,6 @@ def test_gfx1100_q6_selected_down_pairreuse_floor_stays_rejected(
     )
     assert min_rows == 0
 
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE", raising=False)
 
     def admits(x_rows: int, rows: int) -> bool:
         # Mirror the packed-decode selected-down admission exactly.
@@ -1743,8 +1750,10 @@ def test_gfx1100_q6_selected_down_pairreuse_floor_stays_rejected(
     with qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8):
         assert admits(64, 64)
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_Q6_DOWN_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8):
+    with (
+        qgr.selected_pair_diagnostic(q6_down=False),
+        qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8),
+    ):
         assert not admits(64, 64)
 
 
@@ -1765,7 +1774,6 @@ def test_gfx1100_q5_selected_down_pairreuse_floor_stays_rejected(
     )
     assert min_rows == 0
 
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE", raising=False)
 
     def admits(x_rows: int, rows: int) -> bool:
         # Mirror the packed-decode selected-down admission exactly.
@@ -1780,8 +1788,10 @@ def test_gfx1100_q5_selected_down_pairreuse_floor_stays_rejected(
     with qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8):
         assert admits(64, 64)
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_DOWN_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8):
+    with (
+        qgr.selected_pair_diagnostic(down=False),
+        qgr._gguf_t16_selected_down_pairreuse_min_rows_scope(8),
+    ):
         assert not admits(64, 64)
 
 
@@ -1790,7 +1800,7 @@ def test_gfx1100_q4_selected_pairreuse_floor_admits_c8_only(
 ) -> None:
     """W7900 selected pairreuse retention (audit packet D1): the package
     floor enables the exact Q4 dual pairreuse owner at physical c8 without
-    any env override; explicit env 0 still rolls back, and the geometry gate
+    any override; an explicit diagnostic still turns it off, and the geometry gate
     keeps non-c8 shapes on the per-row dual owner."""
 
     min_rows = int(
@@ -1802,7 +1812,6 @@ def test_gfx1100_q4_selected_pairreuse_floor_admits_c8_only(
     )
     assert min_rows == 8
 
-    monkeypatch.delenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", raising=False)
 
     def admits(x_rows: int, rows: int) -> bool:
         # Mirror the packed-decode selected-dual admission exactly.
@@ -1819,6 +1828,8 @@ def test_gfx1100_q4_selected_pairreuse_floor_admits_c8_only(
     with qgr._gguf_t16_selected_pairreuse_min_rows_scope(0):
         assert not admits(8, 64)
 
-    monkeypatch.setenv("HIPENGINE_GGUF_T16_SELECTED_PAIRREUSE", "0")
-    with qgr._gguf_t16_selected_pairreuse_min_rows_scope(min_rows):
+    with (
+        qgr.selected_pair_diagnostic(pair=False),
+        qgr._gguf_t16_selected_pairreuse_min_rows_scope(min_rows),
+    ):
         assert not admits(8, 64)

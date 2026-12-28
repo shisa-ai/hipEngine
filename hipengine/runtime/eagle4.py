@@ -16,8 +16,6 @@ round-trips). A dynamic tree is a speed follow-up.
 """
 from __future__ import annotations
 
-import os
-
 import numpy as np
 
 from hipengine.core.hip import HipRuntime, get_hip_runtime
@@ -96,22 +94,20 @@ class EAGLE4NativeDrafter(DFlash2NativeDrafter):
         # Q8_0 drafter-weight quantization (bandwidth-bound draft chain). Quantize
         # the bf16 FFN/attention projections + fc; q/k and the full-V efficient
         # head stay f32/BF16, and the small efficient-head down_proj (out=128)
-        # stays BF16 (Q8 is slower at small out_features). Rollback:
-        # HIPENGINE_EAGLE4_DRAFTER_Q8=0.
+        # stays BF16 (Q8 is slower at small out_features).
         self._q8_tiles: dict[str, int] = {}
-        if os.environ.get("HIPENGINE_EAGLE4_DRAFTER_Q8", "1") != "0":
-            for name in ("layers.0.self_attn.v_proj.weight",
-                         "layers.0.self_attn.o_proj.weight",
-                         "layers.0.mlp.gate_proj.weight",
-                         "layers.0.mlp.up_proj.weight",
-                         "layers.0.mlp.down_proj.weight",
-                         "fc.weight"):
-                if name not in weights:
-                    continue
-                tiles = _quantize_q8_0_tiles(weights[name])
-                tb = _buf(tiles.nbytes)
-                self._staged_h2d(tb.ptr, tiles)
-                self._q8_tiles[name] = tb.ptr
+        for name in ("layers.0.self_attn.v_proj.weight",
+                     "layers.0.self_attn.o_proj.weight",
+                     "layers.0.mlp.gate_proj.weight",
+                     "layers.0.mlp.up_proj.weight",
+                     "layers.0.mlp.down_proj.weight",
+                     "fc.weight"):
+            if name not in weights:
+                continue
+            tiles = _quantize_q8_0_tiles(weights[name])
+            tb = _buf(tiles.nbytes)
+            self._staged_h2d(tb.ptr, tiles)
+            self._q8_tiles[name] = tb.ptr
         T = self.max_seq
         # Prefill runs the Q/K/V projection over the whole prompt (Tp rows); the
         # FFN + efficient head only ever run on the decode batch (T rows), so the

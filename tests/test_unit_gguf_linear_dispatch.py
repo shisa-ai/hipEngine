@@ -5413,20 +5413,17 @@ def test_gfx1151_pack8_dual_wmma_silu_is_shape_scoped_and_registered(
                 out_features=3584,
                 backend="hip_gfx1100",
             )
-            monkeypatch.setenv(
-                "HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL",
-                "0",
-            )
-            assert not launch_gguf_linear_pair_silu(
-                weight_a,
-                weight_b,
-                x_ptr=100,
-                out_ptr=200,
-                rows=512,
-                in_features=1024,
-                out_features=3584,
-                backend="hip_gfx1151",
-            )
+            with gguf_linear_module.cumulative_prefill_diagnostic(pack8_pair=False):
+                assert not launch_gguf_linear_pair_silu(
+                    weight_a,
+                    weight_b,
+                    x_ptr=100,
+                    out_ptr=200,
+                    rows=512,
+                    in_features=1024,
+                    out_features=3584,
+                    backend="hip_gfx1151",
+                )
     finally:
         register(key, original, replace=True)
 
@@ -7956,8 +7953,7 @@ def test_w7900_q4_k_t16_ffn_pair_silu_scope_pins_the_rows33_floor(
             # Measured 2026-08-30: with wmma_prefill_session(False) the owner is still
             # selected at rows 512, so this t16 owner has no per-request opt-out (the
             # q4_pack8_dual_wmma_silu_prefill_session and the
-            # HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL kill-switch gate the pack8
-            # owner). Rows and shape are therefore the only scope controls, which is
+            # cumulative_prefill_diagnostic(pack8_pair=...) scope gate the pack8 owner). Rows and shape are therefore the only scope controls, which is
             # exactly why this test pins both.
     finally:
         register(key, original, replace=True)

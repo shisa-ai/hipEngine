@@ -2347,13 +2347,7 @@ def cumulative_prefill_diagnostic(
 
 def _cumulative_prefill_enabled(index: int) -> bool:
     override = _cumulative_prefill_override.get()[index]
-    if override is not None:
-        return override
-    legacy = {
-        3: "HIPENGINE_GGUF_Q4_PACK8_WMMA_BULK",
-        4: "HIPENGINE_GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL",
-    }.get(index)
-    return legacy is None or os.environ.get(legacy, "1") != "0"
+    return override is None or override
 
 
 @contextlib.contextmanager

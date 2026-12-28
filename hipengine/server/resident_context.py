@@ -3,25 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import signal
-import sys
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused
 from hipengine.server.config import ServerConfig, _LOGGER
 from hipengine.server.error_payloads import _resident_prepare_guidance
+from hipengine.server.load_progress import ModelLoadProgress
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 from hipengine.server.startup import (
     _device_memory_snapshot,
     _log_effective_mtp_config,
     _log_kv_capacity_summary,
     _prepared_context_tokens,
-    _show_model_load_progress,
 )
 
 
@@ -96,12 +93,7 @@ class ResidentContext:
         if not callable(preparer):
             return self.effective_max_tokens(engine)
         prepare_started = time.perf_counter()
-        prepare_memory_start = _device_memory_snapshot()
-        model_size = None
-        try:
-            model_size = Path(self.config.model).stat().st_size
-        except OSError:
-            pass
+        progress = ModelLoadProgress(self.config.model, start_memory=_device_memory_snapshot())
         prepare_task: asyncio.Task | None = None
         previous_sigint = None
         try:
@@ -125,16 +117,9 @@ class ResidentContext:
                 signal.signal(signal.SIGINT, interrupt_startup)
             while not prepare_task.done():
                 try:
-                    await asyncio.wait_for(asyncio.shield(prepare_task), timeout=10.0)
+                    await asyncio.wait_for(asyncio.shield(prepare_task), timeout=progress.interval)
                 except asyncio.TimeoutError:
-                    live_memory = _device_memory_snapshot()
-                    _show_model_load_progress(
-                        self.config.model,
-                        model_size=model_size,
-                        start_memory=prepare_memory_start,
-                        live_memory=live_memory,
-                        interactive=sys.stderr.isatty() and "NO_COLOR" not in os.environ,
-                    )
+                    progress.update(_device_memory_snapshot())
             prepared_result = await prepare_task
         except asyncio.CancelledError:
             if prepare_task is not None and not prepare_task.done():
@@ -186,8 +171,7 @@ class ResidentContext:
         finally:
             if previous_sigint is not None:
                 signal.signal(signal.SIGINT, previous_sigint)
-            if prepare_memory_start is not None and sys.stderr.isatty():
-                print(file=sys.stderr)
+            progress.finish()
         if prepared_result is not None:
             self.state.hipengine_effective_max_context_tokens = max(1, int(prepared_result))
         else:
