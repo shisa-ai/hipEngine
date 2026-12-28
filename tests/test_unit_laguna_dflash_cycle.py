@@ -14,6 +14,7 @@ from hipengine.runtime.laguna_gguf_runner import (
     LagunaGGUFResidentSession,
     LagunaVerifierRowsResult,
 )
+from hipengine.speculative.interfaces import DraftBatch, TargetVerifyBatch
 from hipengine.speculative.laguna_dflash import (
     LagunaDFlashDraftResult,
     LagunaDFlashResidentCycle,
@@ -52,7 +53,7 @@ def test_laguna_dflash_accept_payload_covers_reject_partial_full_and_budget() ->
         positions=positions,
         target_top1=(20, 30, 77),
         remaining_decode=1,
-        payload=(1, 1, 20, 6, -1, 0, 2),
+        payload=(0, 0, 10, 5, 20, 0, 1),
     )
     with pytest.raises(RuntimeError, match="GPU accept summary"):
         validate(
@@ -62,6 +63,31 @@ def test_laguna_dflash_accept_payload_covers_reject_partial_full_and_budget() ->
             remaining_decode=None,
             payload=(2, 2, 30, 7, 77, 1, 3),
         )
+
+
+@pytest.mark.parametrize("remaining", [None, 0, 1, 2, 3, 4, 9])
+@pytest.mark.parametrize("matching", [0, 1, 2, 3])
+def test_laguna_accept_check_follows_the_shared_accept_rule(remaining, matching) -> None:
+    drafts = (20, 30, 40)
+    batch = TargetVerifyBatch.from_draft(
+        DraftBatch(
+            request_ids=(0,), candidate_tokens=drafts, parent_positions=(5, 6, 7),
+            draft_depths=(1, 2, 3), row_to_request=(0, 0, 0), tree_parents=(-1, 0, 1),
+            active_mask=(True,) * 3, mode="verify_chain",
+        ),
+        root_tokens=(10,), root_positions=(5,),
+    )
+    top1 = (*drafts[:matching], *(90 + row for row in range(4 - matching)))
+    shared = batch.accept_from_top1(
+        top1, remaining_decode=None if remaining is None else (remaining,))
+    accepted = row = shared.accepted_counts[0]  # a single chain: row N holds draft N
+    next_token = shared.next_tokens[0]
+    runner_module._validate_laguna_dflash_accept_payload(
+        tokens=batch.tokens, positions=batch.positions, target_top1=top1,
+        remaining_decode=remaining,
+        payload=(accepted, row, batch.tokens[row], batch.positions[row],
+                 -1 if next_token is None else next_token, int(accepted == 3), accepted + 1),
+    )
 
 
 class _FakeKV:
