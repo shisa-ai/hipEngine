@@ -22,11 +22,14 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from hipengine.chat_bash import Bash, Calls, MAX_CALLS
+
 _REQUEST_ERRORS = (HTTPError, URLError, OSError, RuntimeError, ValueError)
 _THINK_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 _COMMANDS = (
     ("/help", "show commands"),
+    ("/tools [ask|auto|off]", "show or change local Bash approval for this chat"),
     ("/status", "show model, context, and KV pool"),
     ("/usage", "show messages, turns, and token counts"),
     ("/bench [in] [out]", "measure prefill, decode, and cache reuse; default 512 in, 32 out"),
@@ -84,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         help="Model id sent to the server; defaults to the first served model.",
+    )
+    tools = parser.add_mutually_exclusive_group()
+    tools.add_argument("--no-tools", action="store_true", help="Disable local Bash (interactive default: ask).")
+    tools.add_argument(
+        "--yes", action="store_true",
+        help="Run all local Bash commands without asking and send output to the server, even with piped input.",
     )
     parser.add_argument("--system", help="Optional system message.")
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -165,6 +174,7 @@ class _Settings:
         self.set_think(str(getattr(args, "think", "default") or "default"))
         self.show_thinking = bool(getattr(args, "show_thinking", False))
         self.system: str | None = args.system or None
+        self.tools = Bash(args)
 
     def set_think(self, mode: str) -> str:
         _think_fields(mode)  # validate
@@ -186,6 +196,8 @@ class _Settings:
         """Apply a settings command; return a message, or None if not a settings command."""
 
         rest = rest.strip()
+        if name == "/tools":
+            return self.tools.configure(rest.lower())
         if name in _SAMPLING:
             field, cast = _SAMPLING[name]
             if not rest:
@@ -292,7 +304,7 @@ def _stream_events(
     server: str,
     *,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict],
     fields: dict,
 ) -> Iterator[tuple[str, object]]:
     """Yield deltas, ``("usage", dict)``, and ``("meta", dict)`` server metadata.
@@ -318,6 +330,7 @@ def _stream_events(
         headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         method="POST",
     )
+    calls = Calls()
     with urlopen(request, timeout=None) as response:
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -325,8 +338,12 @@ def _stream_events(
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                if calls.parts:
+                    yield "calls", calls.complete()
                 return
             payload = json.loads(data)
+            if payload.get("error"):
+                raise ValueError(str(payload['error']))
             usage = payload.get("usage")
             if isinstance(usage, dict):
                 yield "usage", usage
@@ -341,13 +358,18 @@ def _stream_events(
                 yield "meta", choice_meta
             delta = choices[0].get("delta", {})
             if not isinstance(delta, dict):
-                continue
+                raise ValueError("invalid chat delta")
+            if delta.get("tool_calls") and not fields.get("tools"):
+                raise ValueError("server returned unrequested tool calls")
+            calls.add(choices[0])
             reasoning = delta.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning:
                 yield "reasoning", reasoning
             text = delta.get("content")
             if isinstance(text, str) and text:
                 yield "content", text
+    if calls.parts:
+        raise ValueError("stream ended before tool calls completed")
 
 
 def _http_error_text(exc: Exception) -> str:
@@ -438,14 +460,56 @@ class _Conversation:
 
     def __init__(self, settings: _Settings) -> None:
         self.settings = settings
-        self.turns: list[dict[str, str]] = []
+        self.turns: list[dict] = []
         self.pending: str | None = None
         self.usage = _Usage()
 
-    def messages(self) -> list[dict[str, str]]:
+    def messages(self) -> list[dict]:
         system = self.settings.system
         head = [{"role": "system", "content": system}] if system else []
         return head + self.turns
+
+    def respond(self, server, model, render, write, read) -> None:
+        tools = self.settings.tools
+        remaining = MAX_CALLS
+        while True:
+            fields = self.settings.request_fields()
+            if tools.mode != "off" and remaining:
+                fields["tools"] = [tools.schema()]
+            events = _stream_events(server, model=model, messages=self.messages(), fields=fields)
+            turn = _Turn(self.settings)
+            render(turn, events)
+            answer = "".join(turn.content)
+            if not turn.calls:
+                if answer:
+                    self.turns.append({"role": "assistant", "content": answer})
+                else:
+                    self.abandon()
+                return
+            if len(turn.calls) > remaining:
+                write("Bash call limit reached; batch not executed.")
+                self.abandon()
+                return
+            # Publish a complete batch even if Ctrl-C cancels a command. Retry
+            # resumes after the results rather than replaying side effects.
+            results = []
+            cancelled = False
+            for call in turn.calls:
+                result = "Cancelled by user. Do not retry."
+                if not cancelled:
+                    try:
+                        result = tools.invoke(call, write, read)
+                    except KeyboardInterrupt:
+                        cancelled = True
+                results.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            self.turns.append({"role": "assistant", "content": answer, "tool_calls": turn.calls})
+            self.turns.extend(results)
+            if cancelled:
+                write("Stopped. Use /retry to continue from the tool results.")
+                return
+            remaining -= len(results)
+            if not remaining:
+                write("Bash call limit reached; requesting a final answer without tools.")
 
     def begin_retry(self) -> bool:
         if self.turns and self.turns[-1]["role"] == "assistant":
@@ -453,7 +517,7 @@ class _Conversation:
         elif self.pending is not None:
             self.turns.append({"role": "user", "content": self.pending})
         self.pending = None
-        return bool(self.turns) and self.turns[-1]["role"] == "user"
+        return bool(self.turns) and self.turns[-1]["role"] in {"user", "tool"}
 
     def abandon(self) -> None:
         """Drop an unanswered user turn, keeping it available for /retry."""
@@ -475,7 +539,7 @@ def _usage_rows(convo: _Conversation, max_context: int | None = None) -> list[tu
     """Return ``(label, value)`` rows for /usage; shared by the rich and plain clients."""
 
     usage = convo.usage
-    turns = sum(1 for message in convo.turns if message["role"] == "assistant")
+    turns = sum(1 for message in convo.turns if message["role"] == "assistant" and not message.get("tool_calls"))
     rows = [
         ("messages", f"{_plural(len(convo.messages()), 'message')}  ·  {_plural(turns, 'turn')}"),
         ("in", f"{usage.prompt_tokens:,} tokens"),
@@ -531,6 +595,9 @@ def run(args: argparse.Namespace, *, input_stream=None, output_stream=None) -> i
     except ValueError as exc:
         print(f"hipengine chat: {exc}", file=sys.stderr)
         return 2
+    settings.tools.interactive = _is_tty(input_stream) and _is_tty(output_stream)
+    if not settings.tools.interactive and settings.tools.mode == "ask":
+        settings.tools.mode = "off"
     console = None
     if not getattr(args, "plain", False) and _is_tty(input_stream) and _is_tty(output_stream):
         console = _make_console(output_stream)
@@ -612,6 +679,30 @@ def _render_markdown_plain(text: str, output_stream) -> None:
 
 def _run_plain(settings: _Settings, server: str, model: str, input_stream, output_stream) -> int:
     convo = _Conversation(settings)
+
+    def write(text):
+        print(text, file=output_stream, flush=True)
+
+    def render(turn, events):
+        print("assistant> ", end="", file=output_stream, flush=True)
+        try:
+            for kind, value in events:
+                turn.add(kind, value)
+                if kind == "reasoning" and settings.show_thinking:
+                    print(value, end="", file=output_stream, flush=True)
+        except KeyboardInterrupt:
+            turn.calls = []
+            write("\n[stopped]")
+        except _REQUEST_ERRORS as exc:
+            turn.calls = []
+            turn.content.clear()
+            print(f"\nrequest failed: {_http_error_text(exc)}", file=sys.stderr)
+        convo.usage.add(turn.usage, cached_tokens=turn.cached_tokens())
+        write("")
+        if turn.content:
+            _render_markdown_plain("".join(turn.content), output_stream)
+
+    write(settings.tools.configure(""))
     print("Type /help for commands. Ctrl-C, Ctrl-D, or /quit exits.", file=output_stream)
     if _is_tty(output_stream) and _make_console(output_stream) is None:
         print("Tip: pip install 'hipengine[chat]' for the rich terminal UI.", file=output_stream)
@@ -643,42 +734,9 @@ def _run_plain(settings: _Settings, server: str, model: str, input_stream, outpu
         elif not prompt.strip():
             continue
         else:
+            convo.pending = None
             convo.turns.append({"role": "user", "content": prompt})
-        print("assistant> ", end="", file=output_stream, flush=True)
-        answer_parts: list[str] = []
-        usage: dict | None = None
-        cached_tokens: int | None = None
-        failure: Exception | None = None
-        try:
-            for kind, text in _stream_events(
-                server, model=model, messages=convo.messages(), fields=settings.request_fields()
-            ):
-                if kind == "content":
-                    answer_parts.append(str(text))
-                elif kind == "usage":
-                    usage = text if isinstance(text, dict) else None
-                elif kind == "meta" and isinstance(text, dict):
-                    cached = _meta_cached_tokens(text)
-                    if cached is not None:
-                        cached_tokens = cached
-                elif kind == "reasoning" and settings.show_thinking:
-                    print(text, end="", file=output_stream, flush=True)
-        except KeyboardInterrupt:
-            print("\n[stopped]", file=output_stream)
-        except (HTTPError, URLError, OSError, ValueError) as exc:
-            failure = exc
-        convo.usage.add(usage, cached_tokens=cached_tokens)
-        if failure is not None:
-            print(f"\nrequest failed: {_http_error_text(failure)}", file=sys.stderr)
-            convo.abandon()
-            continue
-        print(file=output_stream)
-        answer = "".join(answer_parts)
-        if not answer:
-            convo.abandon()
-            continue
-        _render_markdown_plain(answer, output_stream)
-        convo.turns.append({"role": "assistant", "content": answer})
+        convo.respond(server, model, render, write, input_stream.readline)
 
 
 def _plain_command(name, rest, settings, convo, server, model, output_stream) -> None:
@@ -832,6 +890,7 @@ class _Turn:
 
     def __init__(self, settings: _Settings) -> None:
         self.settings = settings
+        self.calls: list[dict] = []
         self.content: list[str] = []
         self.reasoning: list[str] = []
         self.usage: dict | None = None
@@ -843,6 +902,9 @@ class _Turn:
         self.deltas = 0
 
     def add(self, kind: str, value: object) -> None:
+        if kind == "calls":
+            self.calls = value
+            return
         if kind == "usage":
             self.usage = value if isinstance(value, dict) else None
             return
@@ -1427,6 +1489,7 @@ class _RichChat:
             else:
                 grid.add_row("kv pool", f"{_gib(current)} / automatic")
         grid.add_row("reasoning", Text.assemble(self.settings.think, ("  ·  /think to change", "hip.dim")))
+        grid.add_row("tools", Text(self.settings.tools.configure("")))
         system = self.settings.system
         if system:
             grid.add_row("system", Text(system if len(system) <= 60 else system[:57] + "…", style="hip.dim"))
@@ -1594,6 +1657,9 @@ class _RichChat:
             self.note(f"! {note}", "hip.warn")
 
     def respond(self) -> None:
+        self.convo.respond(self.server, self.model, self._render_reply, self.note, self.read_line)
+
+    def _render_reply(self, turn, events) -> None:
         from rich.live import Live
         from rich.markdown import Markdown
         from rich.padding import Padding
@@ -1601,21 +1667,17 @@ class _RichChat:
 
         console = self.console
         console.print(Text.assemble(("◆ ", "hip.accent"), (self.model, "hip.label")))
-        turn = _Turn(self.settings)
         error: Exception | None = None
         interrupted = False
         with _quiet_tty(), Live(turn, console=console, transient=True, refresh_per_second=15):
             try:
-                for kind, value in _stream_events(
-                    self.server,
-                    model=self.model,
-                    messages=self.convo.messages(),
-                    fields=self.settings.request_fields(),
-                ):
+                for kind, value in events:
                     turn.add(kind, value)
             except KeyboardInterrupt:
+                turn.calls = []
                 interrupted = True
-            except (HTTPError, URLError, OSError, ValueError) as exc:
+            except _REQUEST_ERRORS as exc:
+                turn.calls = []
                 error = exc
         turn.finished = time.perf_counter()
         self.convo.usage.add(turn.usage, cached_tokens=turn.cached_tokens())
@@ -1631,9 +1693,6 @@ class _RichChat:
         answer = "".join(turn.content)
         if answer:
             console.print(Padding(Markdown(answer, code_theme="monokai"), (0, 0, 0, 2)))
-            self.convo.turns.append({"role": "assistant", "content": answer})
-        else:
-            self.convo.abandon()
 
         self.last_stats, self.last_rate = self._stats(turn)
         if error is not None:

@@ -1807,6 +1807,25 @@ full, and deleting a session frees capacity.
 
 ### Tool calling
 
+Interactive `hipengine chat` offers one tool, `bash`. Commands run **on the
+client**, with your permissions, in a fresh shell in the directory where you
+started chat. The client sends stdout, stderr and exit status to the server.
+Use Bash on Linux or macOS, or install Git for Windows for Git Bash. If Bash
+is unavailable, chat starts without tools.
+
+At the first command, enter `y` to run it once, `a` to approve all commands
+for this chat, or press Enter to deny. `/tools ask` restores confirmation,
+`/tools off` disables Bash, and `/tools` shows the current setting. Approval
+lasts until you change it or exit, including across `/clear`. Use `--no-tools`
+to start without Bash. Piped input or redirected output disables tools unless
+`--yes` explicitly approves all commands. Only use `--yes` or `/tools auto`
+if you trust the server and the conversation: commands are not sandboxed.
+
+The client allows up to 12 calls per turn, waits up to 60 seconds per command
+and returns at most 16 KiB from each output stream. Ctrl-C cancels a running
+command. `/retry` continues from recorded tool results rather than replaying
+the commands.
+
 `POST /v1/chat/completions` accepts OpenAI-style `tools`, `tool_choice`, and
 `parallel_tool_calls` for local-agent clients such as pi. The format on the
 model side depends on the checkpoint. [NemoChonk](#nemochonk-on-strix-halo)
