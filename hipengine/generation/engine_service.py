@@ -1256,9 +1256,6 @@ class EngineService:
         A reclamation failure is reported on the child's terminal; like an
         explicit-cancel reclaim error, it does not close the service.
         """
-        abort = getattr(self._driver, "abort_submission", None)
-        if not callable(abort):
-            abort = getattr(self._driver, "cancel_submission", None)
         seen = set()
         for submission in owned:
             if id(submission) in seen:
@@ -1266,8 +1263,7 @@ class EngineService:
             seen.add(id(submission))
             reclaim_error: BaseException | None = None
             try:
-                if callable(abort):
-                    abort(submission, reason="parent_submit_error")
+                self._reclaim_submission(submission, reason="parent_submit_error")
             except BaseException as exc:
                 reclaim_error = exc
             for state in states:
@@ -1721,6 +1717,20 @@ class EngineService:
             generated_token_ids=tail.token_ids,
         )
 
+    def _reclaim_submission(self, submission: GenerationSubmission, *, reason: str) -> None:
+        """Have the driver release one submission.
+
+        The driver knows three reasons and refuses any other, so the service's own are
+        translated here.
+        """
+
+        driver_reason = reason if reason in {"cancel", "disconnect", "timeout"} else "cancel"
+        abort = getattr(self._driver, "abort_submission", None)
+        if not callable(abort):
+            abort = getattr(self._driver, "cancel_submission", None)
+        if callable(abort):
+            abort(submission, reason=driver_reason)
+
     def _cancel_state(
         self,
         state: _ChildState,
@@ -1733,15 +1743,8 @@ class EngineService:
         submission = state.submission
         reclaim_error: BaseException | None = None
         if submission is not None:
-            driver_reason = reason if reason in {"cancel", "disconnect", "timeout"} else "cancel"
             try:
-                abort = getattr(self._driver, "abort_submission", None)
-                if callable(abort):
-                    abort(submission, reason=driver_reason)
-                else:
-                    cancel = getattr(self._driver, "cancel_submission", None)
-                    if callable(cancel):
-                        cancel(submission, reason=driver_reason)
+                self._reclaim_submission(submission, reason=reason)
             except BaseException as exc:  # publish terminal even if reclaim reports a bug
                 reclaim_error = exc
         if error is None and reclaim_error is not None:
