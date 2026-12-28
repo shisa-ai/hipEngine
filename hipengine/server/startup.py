@@ -689,43 +689,6 @@ def _dms_output_limit_text(engine: Any, context: Any) -> str:
     )
 
 
-def _show_model_load_progress(
-    model: str,
-    *,
-    model_size: int | None,
-    start_memory: Mapping[str, Any] | None,
-    live_memory: Mapping[str, Any] | None,
-    interactive: bool,
-) -> None:
-    """Show an approximate VRAM-backed model-load progress indicator."""
-
-    if live_memory is None:
-        _LOGGER.info("MODEL_LOAD: preparing model=%s (GPU usage unavailable)", model)
-        return
-    used = int(live_memory.get("used_bytes", 0) or 0)
-    start_used = 0 if start_memory is None else int(start_memory.get("used_bytes", 0) or 0)
-    delta = max(0, used - start_used)
-    total = int(live_memory.get("total_bytes", 0) or 0)
-    if model_size and model_size > 0:
-        ratio = min(1.0, delta / model_size)
-        filled = int(ratio * 28)
-        bar = "#" * filled + "-" * (28 - filled)
-        text = (
-            f"MODEL_LOAD: [{bar}] {ratio * 100:5.1f}% "
-            f"approx {_format_bytes(delta)}/{_format_bytes(model_size)} "
-            f"VRAM {_format_bytes(used)}/{_format_bytes(total)}"
-        )
-    else:
-        text = (
-            f"MODEL_LOAD: preparing model={model} "
-            f"VRAM {_format_bytes(used)}/{_format_bytes(total)}"
-        )
-    if interactive:
-        print(f"\r{text}", end="", file=sys.stderr, flush=True)
-    else:
-        _LOGGER.info("%s", text)
-
-
 def _startup_free_memory_guard(
     *,
     memory: Mapping[str, Any] | None,
