@@ -67,8 +67,8 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
         assert select(gate, gate, 2, 2048, 512) is None
     finally:
         runner.AR_CAPTURE.reset(token)
-    scope = runner._GDN_STATE_ROWS_CAPTURE
-    token = scope.set({})
+    scope = runner._SMALL_BLOCK
+    token = scope.set(True)
     try:
         for rows in (2, 3, 4):
             assert callable(select(gate, gate, rows, 2048, 512))
@@ -87,8 +87,8 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
 def test_verify_combine_requires_grouped_eight_way_rows_and_registered_backend():
     select = qwen4_exp_runner._verify_combine_kernel
     assert select('hip_gfx1100', 3, 8) is None
-    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
-    token = scope.set({})
+    scope = qwen4_exp_runner._SMALL_BLOCK
+    token = scope.set(True)
     try:
         for rows in (1, 2, 3, 4, 5, 8):
             assert callable(select('hip_gfx1100', rows, 8))
@@ -103,8 +103,8 @@ def test_compact_map_requires_one_wave_and_one_tile_per_expert():
     select = qwen4_exp_runner._verify_map_kernel
     args = ('hip_gfx1100', 256)
     assert select(*args, 4, 32) is None
-    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
-    token = scope.set({})
+    scope = qwen4_exp_runner._SMALL_BLOCK
+    token = scope.set(True)
     try:
         for rows, lanes in ((2, 16), (3, 24), (4, 32), (16, 32)):
             assert callable(select(*args, rows, lanes))

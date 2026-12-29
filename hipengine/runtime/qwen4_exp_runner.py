@@ -4218,6 +4218,34 @@ def _run_qwen4_exp_gr_norm_down(
 
 _VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
 _VERIFY_Q5K_GATE = contextvars.ContextVar('verify_q5k_gate', default=False)
+_SMALL_BLOCK = contextvars.ContextVar('small_block', default=False)
+SMALL_BLOCK_ROWS = range(2, 9)
+
+
+@contextlib.contextmanager
+def small_block_kernels(owner: Any, rows: int, *, check: bool = False, rounded_gate: bool = False):
+    """Run this pass with the kernels that were made for 2 to 8 rows.
+
+    Each of them computes a row by itself, so it does not matter whether the rows are successive tokens
+    of one request or one token of each of several. The owner's plan decides about the ones that round
+    differently. ``check`` keeps them on for a draft check of any size, up to each kernel's own limit.
+    ``rounded_gate`` admits the Q5_K gate that skips the exact repair, for up to four rows.
+    """
+
+    small = check or rows in SMALL_BLOCK_ROWS
+    narrow = 2 <= rows <= 4
+    values = (
+        (_SMALL_BLOCK, small),
+        (_VERIFY_GR_DECODE_ROWS, small and bool(getattr(owner, 'verify_gr_decode_rows', False))),
+        (_VERIFY_Q5K_GATE, narrow and rounded_gate and bool(getattr(owner, 'verify_q5k_gate', False))),
+        (_LOOM_VERIFY, owner if narrow and getattr(owner, 'loom_q8_enabled', False) else None),
+    )
+    tokens = [(variable, variable.set(value)) for variable, value in values]
+    try:
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            variable.reset(token)
 
 
 def _qwen4_exp_gr_small_m_wmma_route(
@@ -7508,7 +7536,7 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     supported = (rows == 1 and AR_CAPTURE.get()) or (
-        2 <= rows <= 8 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
+        rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
     if not supported or (hidden, ffn) != (2048, 512):
         return None
     if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
@@ -7547,7 +7575,7 @@ def _verify_replay_kernel(backend: str):
 
 
 def _verify_combine_kernel(backend: str, rows: int, top_k: int):
-    if top_k != 8 or not 1 <= rows <= 8 or _GDN_STATE_ROWS_CAPTURE.get() is None:
+    if top_k != 8 or not 1 <= rows <= 8 or not _SMALL_BLOCK.get():
         return None
     key = KernelKey(backend, 'weighted_lanes_sum+shared_gate_combine', 'bf16', 'top8')
     if not is_registered(key):
@@ -7560,7 +7588,7 @@ def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     # `rows` lanes. Each projection must cover that bound in one tile.
     if not (experts == 256 and 1 <= rows <= 16 and 1 <= compact <= 32):
         return None
-    if _GDN_STATE_ROWS_CAPTURE.get() is None:
+    if not _SMALL_BLOCK.get():
         return None
     key = KernelKey(backend, "moe_group_compact", "generic", VERIFY_MAP_VARIANT)
     if not is_registered(key):
@@ -13038,21 +13066,11 @@ class Qwen4ExpGGUFResidentModelRunner:
             # reduction without changing ordinary short prompt appends.
             # DFlash2's mixed-feature schedule lost two code tasks with the
             # rounded Q5_K gate. Keep the exact repair path for those rows.
-            verify_gate = (self.verify_q5k_gate and not self.mixed_taps
-                           and 2 <= len(input_token_ids) <= 4)
-            loom_verify = (getattr(self, 'loom_q8_enabled', False)
-                           and 2 <= len(input_token_ids) <= 4)
-            token = _VERIFY_GR_DECODE_ROWS.set(self.verify_gr_decode_rows)
-            gate_token = _VERIFY_Q5K_GATE.set(verify_gate)
-            loom_token = _LOOM_VERIFY.set(self if loom_verify else None)
-            try:
+            with small_block_kernels(self, len(input_token_ids), check=True,
+                                     rounded_gate=not self.mixed_taps):
                 return self._verify_state_rows(
                     input_token_ids, capture_logits=capture_logits
                 )
-            finally:
-                _LOOM_VERIFY.reset(loom_token)
-                _VERIFY_Q5K_GATE.reset(gate_token)
-                _VERIFY_GR_DECODE_ROWS.reset(token)
 
     def _verify_state_rows(
         self,

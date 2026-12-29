@@ -145,6 +145,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     resolve_q8_selected_down,
     resolve_q51_iu8_exact,
     resolve_q5k_iu8_exact,
+    small_block_kernels,
     resolve_q4_iu8_prefill,
     resolve_q4_iu8_layers,
     resolve_q4_iu8_planes,
@@ -1214,6 +1215,10 @@ class Qwen4ExpGGUFBatchRunner:
     q4_iu8_exact_enabled: bool | None = None
     q51_iu8_exact_enabled: bool | None = None
     q5k_iu8_exact_enabled: bool | None = None
+    # The plan's decisions about the kernels for 2 to 8 rows, see ``small_block_kernels``.
+    verify_gr_decode_rows: bool = False
+    verify_q5k_gate: bool = False
+    loom_q8_enabled: bool = False
 
     def __init__(
         self,
@@ -2252,6 +2257,9 @@ class Qwen4ExpGGUFBatchRunner:
             resolve_q5k_iu8_exact(self),
             resolve_q5k_iu8_risk_mult(self),
             resolve_q51_iu8_risk_mult(self),
+            # The kernels of a small block. The output head bakes the second one in too.
+            bool(getattr(self, 'loom_q8_enabled', False)),
+            bool(getattr(self, 'verify_gr_decode_rows', False)),
         )
 
     def step(
@@ -2310,14 +2318,15 @@ class Qwen4ExpGGUFBatchRunner:
         # would append and advance on top of a half-applied step.
         try:
             with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
-                return self._execute_step(
-                    plan,
-                    tokens,
-                    owner_plans=owner_plans,
-                    embedding_kernel=embedding_kernel,
-                    token_weight=token_weight,
-                    capture_logits=capture_logits,
-                )
+                with small_block_kernels(self, plan.rows):
+                    return self._execute_step(
+                        plan,
+                        tokens,
+                        owner_plans=owner_plans,
+                        embedding_kernel=embedding_kernel,
+                        token_weight=token_weight,
+                        capture_logits=capture_logits,
+                    )
         except BaseException:
             self._poisoned.update(plan.slots)
             raise
@@ -2766,7 +2775,7 @@ class Qwen4ExpGGUFBatchRunner:
                 (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
             ),
             stream=stream,
-            key=("head", rows, residual_ptr),
+            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows)),
         )
 
     def _finish_step(self, plan, position_host, capture_logits) -> Qwen4ExpBatchDecodeResult:
@@ -3029,6 +3038,9 @@ class Qwen4ExpGGUFBatchRunner:
         if self._graphs is not None:
             self._graphs.close()
             self._graphs = None
+        if getattr(self, '_loom_verify', None) is not None:
+            self._loom_verify.close()
+            self._loom_verify = None
         # Pop only after a successful free/close, so a raising owner stays
         # reachable and a retry closes the remainder exactly once.
         while self._owned:

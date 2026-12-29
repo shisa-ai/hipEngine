@@ -753,7 +753,23 @@ def make_qwen4_exp_ar_batch_runner(
     # unbound parent, so the carrier forwards the published value as-is.
     batch.q8_down_variant = getattr(generator, "q8_down_variant", None)
     batch.q8_selected_down_enabled = getattr(generator, 'q8_selected_down_enabled', None)
+    # Whatever else the plan decided and the batch runner knows by name. A choice missing here is not an
+    # error anywhere: the batch just runs the slower parent. Several exact expert kernels were lost so.
+    for name in _PLAN_FIELDS:
+        if hasattr(generator, name):
+            setattr(batch, name, getattr(generator, name))
     return batch
+
+
+#: The plan's decisions that ``make_qwen4_exp_ar_batch_runner`` hands over unchanged.
+_PLAN_FIELDS = (
+    "gr_dpp_reduction", "gr_wave_scale", "loom_q8_enabled",
+    "q4_bundle_prefill", "q4_iu8_exact_enabled", "q4_iu8_layers", "q4_iu8_planes",
+    "q4_iu8_prefill_enabled", "q4_iu8_risk_mult", "q4_pair_prefill",
+    "q51_iu8_exact_enabled", "q51_iu8_risk_mult", "q51_pair_prefill",
+    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult",
+    "verify_gr_decode_rows", "verify_q5k_gate",
+)
 
 
 __all__ = [
