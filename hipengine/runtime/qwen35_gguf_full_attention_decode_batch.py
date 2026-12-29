@@ -37,6 +37,9 @@ from hipengine.runtime.gguf_linear import (
 from hipengine.runtime.qwen35_gguf_layer_attn import AttentionGeometry
 from hipengine.runtime.qwen35_gguf_timing import _mark_sync_stage
 
+# From this many tokens on, BF16 attention splits the keys and needs a workspace with a row per query.
+SPLIT_ATTENTION_MIN_CONTEXT = 1024
+
 
 @dataclass(frozen=True)
 class DecodeBatchAttentionViews:
@@ -453,7 +456,7 @@ def run_full_attention_decode_batch_attn_rows(
             runtime=runtime,
         )
         attention_route = "kv_live_spans_int8_batch"
-    elif max_context_len < 1024:
+    elif max_context_len < SPLIT_ATTENTION_MIN_CONTEXT:
         context_batch = selectors.paged_attn_context_batch()
         if not callable(context_batch):  # pragma: no cover - registry resolve is fail-closed
             raise RuntimeError("paged context-batch attention kernel is unavailable")

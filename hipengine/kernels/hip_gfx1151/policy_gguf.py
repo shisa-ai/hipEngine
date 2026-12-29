@@ -872,16 +872,16 @@ GGUF_T16_TARGET_VERIFIER_ROWTILE_SHAPES_BY_QUANT = {
     ),
 }
 # Physical target rows above the native rowtile limit must be admitted
-# separately. Keep this bounded to observed C3 K2/K3 R9/R12 cells; C4+ and
-# arbitrary verifier widths retain their prior owners even when the shape is
-# listed. C3/K1 R6 already fits the exact native Q5/Q6 rowtile scope.
+# separately. Requests that check different numbers of drafts together make
+# every count up to 16 (2026-12-30, whole check on a Radeon 8060S: 10 rows
+# 255 -> 184 ms, 13 rows 258 -> 197). Wider groups retain their prior owners.
 GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT = {
-    "gguf_q5_k_t16_v1": frozenset({9, 12}),
+    "gguf_q5_k_t16_v1": frozenset({9, 10, 11, 12, 13, 14, 15}),
     # M1 measured the R20-R32 chunk classes under the single-group wide cycle;
     # they stay unengaged at the certified width-4 default and return when a
     # profile re-lists a bound >= 5.
-    "gguf_q6_k_t16_v1": frozenset({9, 12, 16}),
-    "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 12, 16}),
+    "gguf_q6_k_t16_v1": frozenset({9, 10, 11, 12, 13, 14, 15, 16}),
+    "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 10, 11, 12, 13, 14, 15, 16}),
 }
 # E2 standard-Q6 true-R12: exact one-sweep col8 wins its actual K5120/N10240
 # target shape. Planar K5120/N1024 and K17408/N5120 lose their all-shape leaf
@@ -1139,8 +1139,11 @@ GGUF_Q6_DENSE_INTEGER_MMQ_PREFILL_POLICY = {
 # rowtiles for C2/K3 R8 and bounded C3/K1-K3 R6/R9/R12 physical targets on
 # actual shapes. Narrow K5120/N1024 is excluded because the historical broad
 # native-verify divergence localized there; strict small-M/shared-B WMMA
-# remains the manifest fallback.
-GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS = frozenset({6, 8, 9, 12})
+# remains the manifest fallback. The other counts below 16 came with checks
+# of different depth per request: 2 to 5 rows take 95 to 105 ms instead of 150
+# to 158 for the whole 27B check, 13 to 15 take 197 to 204 instead of 260. At 16
+# the shared-B WMMA owner is faster (191 against 206).
+GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS = frozenset(range(2, 16))
 # Successor C6/K1 screen: one exact two-wave R12 gate/up owner replaces the
 # R8+R4 rowtile chain. R16 regresses and deliberately remains absent.
 GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_PAIR_VARIANTS = {

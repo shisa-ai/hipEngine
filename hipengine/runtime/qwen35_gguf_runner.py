@@ -71,6 +71,7 @@ from hipengine.runtime.qwen35_gguf_timing import (
 )
 from hipengine.runtime.qwen35_gguf_verify_layer_stack import (
     VerifyFullAttentionLayer,
+    VerifyLayerCapture,
     VerifyLayer,
     VerifyLayerStackGeometry,
     VerifyLayerStackHidden,
@@ -535,6 +536,7 @@ from hipengine.runtime.prefill_flight_recorder import (
 from hipengine.runtime import qwen35_gguf_layer_attn as _layer_attn
 from hipengine.runtime import qwen35_gguf_full_attention_bulk as _bulk_attn
 from hipengine.runtime import qwen35_gguf_full_attention_decode_batch as _decode_batch_attn
+from hipengine.runtime.qwen35_gguf_full_attention_decode_batch import SPLIT_ATTENTION_MIN_CONTEXT
 from hipengine.runtime import qwen35_gguf_layer_ffn as _layer_ffn
 
 # ---------------------------------------------------------------------------
@@ -1562,6 +1564,7 @@ class Qwen35GGUFBlockVerifyResult:
     pre_output_norm_hidden: np.ndarray | None = None
     layer_output_hidden: dict[int, np.ndarray] | None = None
     layer_output_hidden_device: dict[int, int] | None = None
+    layer_output_device_dtype: str = "fp32"  # ``bf16`` from a check of several requests.
     layer_boundary_hidden: dict[int, dict[str, np.ndarray]] | None = None
     lm_head_logits_f32: np.ndarray | None = None
     # Device rows, readable until the session's next LM-head write. None when the
@@ -21022,6 +21025,7 @@ class Qwen35GGUFResidentSession:
         device_result: bool = False,
         capture_prefill_gdn: bool | None = None,
         verify_f32_residual: bool | None = None,
+        capture_layer_output_hidden: Sequence[int] = (),
     ) -> list[Qwen35GGUFBlockVerifyResult] | list[Qwen35GGUFPackedVerifyDeviceResult]:
         """Run one packed target-verifier pass for multiple resident sessions.
 
@@ -21044,6 +21048,11 @@ class Qwen35GGUFResidentSession:
         keeps this session's frozen owner decision. The packed verifier requires
         the no-copy producer, so a route that reaches it states that requirement
         explicitly rather than wrapping the call in an environment write.
+
+        ``capture_layer_output_hidden`` names layers whose output rows a feature
+        drafter reads. Every result points at its own BF16 rows on the device,
+        which last until this session's next check. A job with ``require_logits``
+        makes the logits rows readable, also until then.
         """
 
         capture_prefill_gdn = self._capture_prefill_gdn_for_call(capture_prefill_gdn)
@@ -21088,6 +21097,9 @@ class Qwen35GGUFResidentSession:
             raise NotImplementedError("packed target verifier can defer scatter only for captured/deferred rows")
         if bool(device_result) and not defer_state_scatter:
             raise ValueError("packed device results require deferred state scatter")
+        if bool(device_result) and capture_layer_output_hidden:
+            raise NotImplementedError("packed device results do not carry layer outputs")
+        require_logits = any(bool(job.get("require_logits", False)) for job in job_list)
 
         slot_blocks: list[_GGUFPackedVerifySlotBlock] = []
         for job in job_list:
@@ -21166,7 +21178,8 @@ class Qwen35GGUFResidentSession:
                 "packed target verifier requires a shared direct INT8 decode leaf "
                 "at this group width"
             )
-        slot_capacity = max(1024, max_live_count)
+        # In steps, so that a longer context does not replace the workspace in every check.
+        slot_capacity = _packed_ar_slot_capacity(max_live_count)
         layout = _build_gguf_packed_verify_layout(slot_blocks, slot_capacity=slot_capacity)
         direct_linear_state = self._direct_resident_verify_linear_state(job_list)
         if direct_linear_state is not None:
@@ -21207,6 +21220,11 @@ class Qwen35GGUFResidentSession:
         self._ensure_verify_block_buffers(rows, runtime=runtime)
         if capture_linear_state_rows:
             self._ensure_verify_linear_state_row_buffers(rows, runtime=runtime)
+        layer_captures = (
+            self._packed_layer_captures(capture_layer_output_hidden, rows, runtime=runtime, stream=stream)
+            if capture_layer_output_hidden
+            else ()
+        )
         add_stage("packed_verify_setup", setup_start)
         sync_state_start = time.perf_counter()
         self._sync_packed_verify_initial_state(
@@ -21229,8 +21247,8 @@ class Qwen35GGUFResidentSession:
             ),
             retained_decode_kernel=verifier_retained_decode_kernel,
         )
-        # The retained INT8 leaf splits the key span across a row-sized workspace;
-        # BF16 keeps the context-batch decoder and needs none.
+        # The retained INT8 leaf splits the key span across a row-sized workspace.
+        # So does the BF16 owner of long contexts; the one for short ones needs none.
         packed_split_workspace = (
             self._ensure_packed_ar_attention_workspace(
                 rows=rows,
@@ -21238,6 +21256,7 @@ class Qwen35GGUFResidentSession:
                 runtime=runtime,
             )
             if verifier_retained_decode_kernel is not None
+            or int(layout.max_live_count) >= SPLIT_ATTENTION_MIN_CONTEXT
             else None
         )
         _stage_gguf_packed_verify_token_ids(
@@ -21306,6 +21325,7 @@ class Qwen35GGUFResidentSession:
                         capture_linear_state_rows=capture_linear_state_rows,
                         capture_prefill_gdn=capture_prefill_gdn,
                         defer_linear_state_commit=defer_linear_state_commit,
+                        layer_captures=layer_captures,
                         stream=stream,
                     ),
                     stage_timings=stage_timings,
@@ -21353,7 +21373,7 @@ class Qwen35GGUFResidentSession:
                         rows,
                         activation_dtype=GGUF_ACTIVATION_BF16,
                         stream=stream,
-                        require_logits=any(bool(job.get("require_logits", False)) for job in job_list),
+                        require_logits=require_logits,
                     )
                     token_host = None
                 else:
@@ -21362,6 +21382,7 @@ class Qwen35GGUFResidentSession:
                         rows,
                         activation_dtype=GGUF_ACTIVATION_BF16,
                         stream=stream,
+                        **({"require_logits": True} if require_logits else {}),
                     )
                 add_stage("packed_verify_lm_head_sample", sample_start)
                 capture_root = os.environ.get(
@@ -21415,6 +21436,11 @@ class Qwen35GGUFResidentSession:
                     final_linear_state_committed=not defer_linear_state_commit,
                     defer_state_scatter=defer_state_scatter,
                 )
+                if layer_captures or require_logits:
+                    results = [
+                        self._with_shared_rows(block, int(first), layer_captures, require_logits)
+                        for block, first in zip(results, layout.cu_seqlens)
+                    ]
                 add_stage("packed_verify_scatter_outputs", scatter_start)
                 sync_start = time.perf_counter()
                 if stream:
@@ -21424,6 +21450,37 @@ class Qwen35GGUFResidentSession:
                 add_stage("packed_verify_final_sync", sync_start)
         stage_timings["packed_verify_total"] = (time.perf_counter() - total_start) * 1000.0
         return results
+
+    def _packed_layer_captures(self, layers: Sequence[int], rows: int, *, runtime, stream: int):
+        """One copy per layer into this session's rows for layer outputs."""
+
+        nbytes = rows * int(self.runner.hidden_size) * DType.BF16.itemsize
+        store = self._state_storage().layer_rows
+        store.ensure(layers, rows=rows, row_bytes=nbytes // rows, memory=StateMemory(runtime, malloc, free))
+
+        def copy_to(target):
+            return lambda out_ptr: runtime.memcpy_async(
+                target.ptr, out_ptr, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+
+        return tuple(
+            VerifyLayerCapture(layer_id=layer, copy_rows=copy_to(store.buffers[layer]))
+            for layer in sorted({int(layer) for layer in layers})
+        )
+
+    def _with_shared_rows(self, block, first: int, layer_captures, logits: bool):
+        """One request's result, pointed at its rows in what the whole check produced."""
+
+        store = self._state_storage().layer_rows
+        rows = {
+            capture.layer_id: int(store.buffers[capture.layer_id].ptr) + first * store.row_bytes
+            for capture in layer_captures
+        }
+        return replace(
+            block,
+            layer_output_hidden_device=rows or None,
+            layer_output_device_dtype="bf16",
+            logits=VerifiedLogits.of_latest_write(self, block.token_ids, first=first) if logits else None,
+        )
 
     def _linear_rows_operation(self, prefill_gdn_capture: bool):
         """Bind this verifier pass's capture mode to the linear-row owner."""
@@ -21450,6 +21507,7 @@ class Qwen35GGUFResidentSession:
         capture_prefill_gdn: bool,
         defer_linear_state_commit: bool,
         stream: int,
+        layer_captures: tuple[VerifyLayerCapture, ...] = (),
     ) -> VerifyLayerStackPlan:
         """Resolve every packed-verifier layer binding before execution.
 
@@ -21555,6 +21613,7 @@ class Qwen35GGUFResidentSession:
                 second_ptr=self._prefill_hidden_b.ptr,
             ),
             bindings=tuple(bindings),
+            captures=layer_captures,
         )
 
     def _eager_native_row_views(
@@ -26053,7 +26112,7 @@ class Qwen35GGUFResidentSession:
                 max_context_len=int(layout.max_live_count),
                 runtime=runtime,
             )
-            if int(layout.max_live_count) >= 1024
+            if int(layout.max_live_count) >= SPLIT_ATTENTION_MIN_CONTEXT
             else None
         )
         self._sync_packed_decode_initial_state(
@@ -26316,7 +26375,7 @@ class Qwen35GGUFResidentSession:
                 max_context_len=int(layout.max_live_count),
                 runtime=runtime,
             )
-            if int(layout.max_live_count) >= 1024
+            if int(layout.max_live_count) >= SPLIT_ATTENTION_MIN_CONTEXT
             or (retained_decode_kernel is not None and rows > 1)
             else None
         )
@@ -29764,12 +29823,14 @@ class Qwen35GGUFResidentSession:
         *,
         activation_dtype: str = GGUF_ACTIVATION_BF16,
         stream: int = 0,
+        require_logits: bool = False,
     ) -> np.ndarray:
         self._enqueue_target_block_rows_from_hidden(
             hidden_ptr,
             rows,
             activation_dtype=activation_dtype,
             stream=stream,
+            require_logits=require_logits,
         )
         return self._read_target_block_row_tokens(rows, stream=stream)
 
@@ -30483,6 +30544,7 @@ class Qwen35GGUFResidentSession:
         state.initial.close(memory)
         state.linear_rows.close(memory)
         state.block.close(memory)
+        state.layer_rows.close(memory)
         state.head.close(memory)
         state.copy_tables.close(memory)
 

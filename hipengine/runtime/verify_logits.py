@@ -22,11 +22,12 @@ class VerifiedLogits:
     session: Any
     token_ids: tuple[int, ...]
     write: int
+    first: int = 0  # Where the block's rows begin, in a check of several requests.
 
     @classmethod
-    def of_latest_write(cls, session: Any, token_ids) -> "VerifiedLogits":
+    def of_latest_write(cls, session: Any, token_ids, *, first: int = 0) -> "VerifiedLogits":
         return cls(session, tuple(int(token) for token in token_ids),
-                   session._state_storage().head.writes)
+                   session._state_storage().head.writes, int(first))
 
     def read(self, row: int, *, runtime: Any) -> np.ndarray:
         """Copy one FP32 row to the host."""
@@ -40,7 +41,7 @@ class VerifiedLogits:
         logits = np.empty(int(session.runner.vocab_size), dtype=np.float32)
         copy_device_to_host(
             host_array_ptr(logits),
-            DeviceBuffer(int(head.logits.ptr) + row * logits.nbytes, logits.nbytes),
+            DeviceBuffer(int(head.logits.ptr) + (self.first + row) * logits.nbytes, logits.nbytes),
             logits.nbytes, runtime=runtime)
         # Catches a writer that bypassed the storage.
         if logits[self.token_ids[row]] != logits.max():

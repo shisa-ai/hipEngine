@@ -202,7 +202,9 @@ def test_packed_verifier_requires_logits_when_any_job_samples():
     assert len(calls) == 1
     keyword = next((kw for kw in calls[0].keywords if kw.arg == "require_logits"), None)
     assert keyword is not None, "sampling must not use the fused greedy-only LM head"
-    expression = ast.Expression(keyword.value)
+    assigned = next(node.value for node in ast.walk(tree)
+                    if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == ast.unparse(keyword.value))
+    expression = ast.Expression(assigned)
     for jobs, expected in (
         ([{}], False), ([{"require_logits": True}], True),
         ([{}, {"require_logits": True}], True),

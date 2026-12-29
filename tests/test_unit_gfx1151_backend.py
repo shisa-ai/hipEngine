@@ -728,13 +728,11 @@ def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
 
 def test_gfx1151_target_verifier_admits_scoped_rowtile_rows_and_shapes() -> None:
     assert _capability("GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT") == {
-        "gguf_q5_k_t16_v1": frozenset({9, 12}),
-        "gguf_q6_k_t16_v1": frozenset({9, 12, 16}),
-        "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 12, 16}),
+        "gguf_q5_k_t16_v1": frozenset(range(9, 16)),
+        "gguf_q6_k_t16_v1": frozenset(range(9, 17)),
+        "gguf_q6_k_t16_qmicro_planar_v1": frozenset(range(9, 17)),
     }
-    assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS") == frozenset(
-        {6, 8, 9, 12}
-    )
+    assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS") == frozenset(range(2, 16))
     assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_SHAPES") == frozenset(
         {
             (5_120, 6_144),

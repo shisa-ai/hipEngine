@@ -28,7 +28,7 @@ import importlib
 import inspect
 import json
 from contextlib import nullcontext
-from dataclasses import FrozenInstanceError, dataclass, fields
+from dataclasses import FrozenInstanceError, dataclass, fields, replace
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -148,6 +148,7 @@ def test_owner_records_are_frozen_explicit_and_keyword_bounded() -> None:
         "geometry",
         "hidden",
         "bindings",
+        "captures",
     ]
     for record in (
         owner.VerifyOrdinaryLinearLayer,
@@ -435,6 +436,82 @@ def test_owner_calls_each_named_operation_with_explicit_fixed_arguments() -> Non
         owner.LINEAR_ATTENTION_STAGE,
         owner.FULL_ATTENTION_STAGE,
     ]
+
+
+def test_owner_copies_the_output_of_a_captured_layer_before_the_next_one_runs() -> None:
+    owner = _owner()
+    ops = _Ops()
+    seen = []
+    plan = _plan(owner, layer_types=(LINEAR_ATTENTION, FULL_ATTENTION, LINEAR_ATTENTION), ops=ops)
+    plan = replace(plan, captures=tuple(
+        owner.VerifyLayerCapture(layer_id=layer, copy_rows=lambda ptr, layer=layer: seen.append((layer, ptr, len(ops.calls))))
+        for layer in (0, 1)
+    ))
+    owner.run_verify_layer_stack(plan, stage_timings={})
+    assert seen == [(0, 0xB0, 1), (1, 0xA0, 2)]  # The output of the layer that has just run.
+
+    with pytest.raises(ValueError, match="names a layer"):
+        owner.run_verify_layer_stack(
+            replace(plan, captures=(owner.VerifyLayerCapture(layer_id=3, copy_rows=seen.append),)),
+            stage_timings={},
+        )
+
+
+def test_each_request_reads_its_own_layer_rows_and_logits(monkeypatch) -> None:
+    """Two requests with 2 and 4 rows: captured rows and logits begin where each one's rows do."""
+
+    trace = {"ops": [], "gpu_marks": [], "output_norm_hidden": None}
+    runtime = _FakeEventRuntime()
+    session, job = _make_packed_session(
+        monkeypatch, runtime, kv_dtype=DType.BF16, rows=6, capture_linear_state_rows=True, timing=False, trace=trace)
+    copies = []
+    runtime.memcpy_async = lambda dst, src, nbytes, *rest: copies.append((dst, src, nbytes))
+    monkeypatch.setattr(gguf_runner, "malloc", lambda nbytes, *, runtime: _Buffer(f"{nbytes}", 0x10000))
+    monkeypatch.setattr(gguf_runner, "free", lambda buffer, *, runtime: None)
+    asked = []
+    session._sample_target_block_rows_from_hidden = MethodType(
+        lambda self, *args, **kwargs: asked.append(kwargs.get("require_logits")) or np.arange(6), session)
+    session._scatter_packed_verify_outputs = MethodType(
+        lambda self, jobs, layout, state, hidden, tokens, **kwargs: [
+            gguf_runner.Qwen35GGUFBlockVerifyResult(
+                input_token_ids=list(range(end - start)), token_ids=[int(t) for t in tokens[start:end]],
+                hidden_seeds=np.zeros((end - start, 8), np.float32), start_position=0)
+            for start, end in zip(layout.cu_seqlens, layout.cu_seqlens[1:])
+        ], session)
+    jobs = [dict(job, input_token_ids=(1, 2)), dict(job, input_token_ids=(3, 4, 5, 6), require_logits=True)]
+
+    first, second = session.verify_target_blocks_batch(jobs, capture_layer_output_hidden=(1, 2))
+
+    row = 8 * 2  # hidden size, BF16
+    assert (0x10000, 0xA0, 6 * row) in copies and (0x10000, 0xB0, 6 * row) in copies
+    assert first.layer_output_hidden_device == {1: 0x10000, 2: 0x10000}
+    assert second.layer_output_hidden_device == {1: 0x10000 + 2 * row, 2: 0x10000 + 2 * row}
+    assert first.layer_output_device_dtype == second.layer_output_device_dtype == "bf16"
+    assert asked == [True] and (first.logits.first, second.logits.first) == (0, 2)
+
+
+def test_a_long_context_keeps_its_workspace_and_splits_its_attention(monkeypatch) -> None:
+    """BF16 used to get no split workspace from 1,024 tokens on, and a new K/V workspace in every check."""
+
+    trace = {"ops": [], "gpu_marks": [], "output_norm_hidden": None}
+    session, job = _make_packed_session(
+        monkeypatch, _FakeEventRuntime(), kv_dtype=DType.BF16, rows=6,
+        capture_linear_state_rows=True, timing=False, trace=trace)
+    capacities = []
+    ensure = session._ensure_packed_verify_workspace
+    session._ensure_packed_verify_workspace = lambda **kwargs: (
+        capacities.append(kwargs["max_sequence_length"]) or ensure(**kwargs))
+
+    def attention_workspaces(position):
+        session._position = position
+        trace["ops"].clear()
+        session.verify_target_blocks_batch([job])
+        return {op["split_workspace"] for op in trace["ops"] if op["op"] == "full_attention"}
+
+    assert attention_workspaces(1017) == {None}  # 1,023 tokens with its six rows.
+    assert attention_workspaces(1018) == {"split_workspace"}
+    assert attention_workspaces(1100) == attention_workspaces(1104) == {"split_workspace"}
+    assert capacities[0] == 1024 and capacities[2] == capacities[3] == 1280
 
 
 def test_owner_calls_the_moe_c2_operation_with_its_fixed_arguments() -> None:

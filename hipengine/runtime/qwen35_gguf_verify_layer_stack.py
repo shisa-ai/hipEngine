@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Callable, Protocol, Sequence
 
 from hipengine.loading.qwen35_gguf import FULL_ATTENTION, LINEAR_ATTENTION
 
@@ -172,12 +172,21 @@ VerifyLayer = (
 
 
 @dataclass(frozen=True)
+class VerifyLayerCapture:
+    """Keep one layer's output rows, which the layer after next overwrites."""
+
+    layer_id: int
+    copy_rows: Callable[[int], None]
+
+
+@dataclass(frozen=True)
 class VerifyLayerStackPlan:
     """The complete immutable layer-stack input for one packed pass."""
 
     geometry: VerifyLayerStackGeometry
     hidden: VerifyLayerStackHidden
     bindings: tuple[VerifyLayer, ...]
+    captures: tuple[VerifyLayerCapture, ...] = ()
 
 
 def _validate_plan(plan: VerifyLayerStackPlan) -> None:
@@ -195,6 +204,8 @@ def _validate_plan(plan: VerifyLayerStackPlan) -> None:
     hidden = plan.hidden
     if hidden.first_ptr <= 0 or hidden.second_ptr <= 0:
         raise ValueError("packed verifier hidden ping-pong requires valid pointers")
+    if not all(0 <= int(capture.layer_id) < len(layer_types) for capture in plan.captures):
+        raise ValueError("packed verifier capture names a layer that the stack does not have")
     # Prefill lifetime planning may alias these endpoints for an in-place
     # verifier route. Preserve the supplied views instead of imposing a new
     # allocation contract at this execution boundary.
@@ -324,6 +335,9 @@ def run_verify_layer_stack(
     for binding in plan.bindings:
         layer_start = time.perf_counter()
         _run_layer(binding, src_ptr, dst_ptr, gpu_stage_recorder)
+        for capture in plan.captures:
+            if capture.layer_id == binding.layer_id:
+                capture.copy_rows(dst_ptr)
         if isinstance(binding, VerifyFullAttentionLayer):
             if gpu_stage_recorder is not None:
                 gpu_stage_recorder.mark(FULL_ATTENTION_GPU_STAGE)
