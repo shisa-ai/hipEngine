@@ -71,9 +71,13 @@ def test_draft_only_borrows_compatible_verifier_buffers(monkeypatch, m, k, n, un
     assert integer.called is expected and exact.called is not expected
 
 
-@pytest.mark.parametrize('rows,k,selected', [(8, 256, False), (15, 256, False), (16, 256, True),
-                                             (17, 256, False), (16, 272, False)])
-def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, selected):
+@pytest.mark.parametrize('rows,k,n,variant', [
+    (1, 256, 128, None), (7, 256, 128, None), (8, 256, 128, None), (15, 256, 128, None),
+    (16, 256, 128, 'wmma16_split_k_bf16_out'), (16, 6656, 1664, 'wmma16_split_k_bf16_out'),
+    (16, 288, 128, 'prefill_wmma32x64_bf16_out'), (16, 256, 129, 'prefill_wmma32x64_bf16_out'),
+    (17, 256, 128, None), (16, 272, 128, None), (33, 256, 128, None), (4096, 256, 128, None),
+])
+def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, n, variant):
     from hipengine.runtime import muse_glimmer_dflash as draft
 
     register_builtin_generators()
@@ -84,12 +88,14 @@ def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, selected):
     small, fallback = Mock(), Mock()
     monkeypatch.setattr(draft, 'resolve', Mock(return_value=small))
     monkeypatch.setattr(draft, 'launch_gguf_linear', fallback)
-    d._linear_bf16_dense(1, 'conv', 2, rows, k, 128, verifier=Mock())
-    assert small.called is selected and fallback.called is not selected
-    if selected:
-        small.assert_called_once_with(1, 9, 2, rows, k, 128, runtime=d.runtime)
-    d._linear_bf16_dense(1, 'conv', 2, rows, k, 128)
-    assert fallback.called
+    d._linear_bf16_dense(1, 'conv', 2, rows, k, n, verifier=Mock())
+    assert small.called == bool(variant) and fallback.called != bool(variant)
+    if variant:
+        assert draft.resolve.call_args.kwargs['variant'] == variant
+        small.assert_called_once_with(1, 9, 2, rows, k, n, runtime=d.runtime)
+    fallback.reset_mock()
+    d._linear_bf16_dense(1, 'conv', 2, rows, k, n)
+    fallback.assert_called_once()
 
 
 @pytest.mark.parametrize('extra,uniform,used', [(-1, True, False), (0, True, True),

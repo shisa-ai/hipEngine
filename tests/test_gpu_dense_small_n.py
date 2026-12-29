@@ -1,4 +1,4 @@
-"""GPU correctness tests for the 2-8 row BF16 WMMA projection owner."""
+"""GPU correctness tests for small BF16 WMMA projections."""
 
 from __future__ import annotations
 
@@ -200,6 +200,40 @@ def test_small_n_rejects_unsupported_geometry(library) -> None:
         dense_small_n_bf16_bf16_out(1, 1, 1, 4, 2559, 512, library=library)
     with pytest.raises(ValueError, match="multiple of 16"):
         dense_small_n_bf16_bf16_out(1, 1, 1, 4, 2560, 511, library=library)
+
+
+@pytest.mark.parametrize('k,n', [(64, 16), (960, 32), (1024, 48), (1088, 64), (6656, 1664)])
+def test_dense_16_split_k_matches_fp64_and_repeats(hip_test_target_arch, library, k, n):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('gfx1100 full-tile projection')
+    from contextlib import ExitStack
+    from hipengine.kernels.registry import resolve
+
+    project = resolve(backend='hip_gfx1100', layer='dense_gemv', quant='bf16',
+                      variant='wmma16_split_k_bf16_out')
+    rng = np.random.default_rng(47 + n)
+    x = _f32_to_bf16_u16(rng.standard_normal((16, k)))
+    weight = _f32_to_bf16_u16(rng.standard_normal((n, k)))
+    expected = _bf16_u16_to_f32(x).astype(np.float64) @ _bf16_u16_to_f32(weight).astype(np.float64).T
+    with ExitStack() as stack:
+        def upload(a):
+            buf = _upload(a)
+            stack.callback(free, buf)
+            return buf
+
+        a, b = upload(x), upload(weight)
+        results = []
+        for fill in (0, 0xffff):
+            bits = np.full((16, n), fill, np.uint16)
+            out = upload(bits)
+            project(a.ptr, b.ptr, out.ptr, 16, k, n, library=library)
+            copy_device_to_host(host_array_ptr(bits), out, bits.nbytes)
+            results.append(bits)
+    np.testing.assert_array_equal(*results)
+    actual = _bf16_u16_to_f32(bits)
+    error = _rel_l2(actual, expected)
+    print(k, n, 'rel_l2', error, 'max_abs', np.abs(actual - expected).max())
+    assert np.isfinite(actual).all() and error <= 8e-3
 
 
 def test_small_n_build_plan_is_dry_runable() -> None:

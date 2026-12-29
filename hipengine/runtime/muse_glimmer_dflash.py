@@ -34,6 +34,7 @@ from hipengine.core.memory import (
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.cpu_reference.muse_glimmer_dflash import MuseGlimmerDFlashConfig
 from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, bf16_to_f32_logits, f32_to_bf16
+from hipengine.kernels.hip_gfx1100.linear.dense_small_n import DENSE_16_VARIANT
 from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
     dflash2_grouped_conv_f32base,
     dflash2_selector,
@@ -222,12 +223,15 @@ class MuseGlimmerDFlashDrafter:
         """Use the small BF16 tile for full fast draft blocks."""
         weight = self._weight(name)
         if verifier is not None and rows == 16 and inf % 32 == 0:
-            variant = 'prefill_wmma32x64_bf16_out'
             quant = weight.spec.quant_key
-            if is_registered(KernelKey(self.backend, 'dense_gemv', quant, variant)):
-                project = resolve(backend=self.backend, layer='dense_gemv', quant=quant, variant=variant)
-                project(x, weight.allocation().tensor.ptr, out, rows, inf, outf, runtime=self.runtime)
-                return
+            variants = ('prefill_wmma32x64_bf16_out',)
+            if inf % 64 == 0 and outf % 16 == 0:
+                variants = (DENSE_16_VARIANT, *variants)
+            for variant in variants:
+                if is_registered(KernelKey(self.backend, 'dense_gemv', quant, variant)):
+                    project = resolve(backend=self.backend, layer='dense_gemv', quant=quant, variant=variant)
+                    project(x, weight.allocation().tensor.ptr, out, rows, inf, outf, runtime=self.runtime)
+                    return
         launch_gguf_linear(
             weight, x, out, rows, inf, outf,
             activation_dtype="bf16", output_dtype="bf16",
