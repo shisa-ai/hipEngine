@@ -40,6 +40,11 @@ def project_t16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime
     _project('uniform_t16_project_f32', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
+def project_t16_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Write rounded BF16 rows directly after the FP32 split reduction."""
+    _project('uniform_t16_project_bf16', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+
+
 def _project(symbol, words, scratch, tiles, out, rows, hidden, outputs, stream, runtime):
     workspace_bytes(rows, hidden)
     if (outputs <= 0 or outputs % 16 or rows * outputs >= 2**31
@@ -49,7 +54,8 @@ def _project(symbol, words, scratch, tiles, out, rows, hidden, outputs, stream, 
     (runtime or get_hip_runtime()).check(int(fn(scratch, tiles, out, rows, hidden, outputs, stream)))
 
 
-RESIDENT_VARIANT = 'uniform_int8_f32'
-register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16, replace=True)
+RESIDENT_VARIANT = 'uniform_int8_bf16'
+register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
+register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', 'gguf_q4_k_uniform', 'group_int8'), prepare, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_uniform', 'wmma_int8_f32'), project, replace=True)

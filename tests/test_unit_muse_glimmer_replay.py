@@ -31,7 +31,7 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
         selection, = plan.manifest['selections']
         assert selection['scope'] == 'dflash_uniform_verify'
         assert selection['selected_variant'] == (
-            'uniform_int8_f32' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
+            'uniform_int8_bf16' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
 
 
 def test_uniform_verifier_rejects_oversized_eager_blocks_before_launch():
@@ -59,7 +59,7 @@ def test_draft_only_borrows_compatible_verifier_buffers(monkeypatch, m, k, n, un
     d = object.__new__(draft.MuseGlimmerDFlashDrafter)
     d.runtime, d.backend = Mock(), 'hip_gfx1100'
     d._weights = {'proj': SimpleNamespace(spec=SimpleNamespace(uniform_t16=uniform))}
-    verifier = UniformVerifier(Mock(), Mock(), 11, 12, 16, 512, 128)
+    verifier = UniformVerifier(Mock(), Mock(), 11, 16, 512, 128)
     integer, exact = Mock(), Mock()
     monkeypatch.setattr(UniformVerifier, 'linear', integer)
     monkeypatch.setattr(draft, 'launch_gguf_linear_exact_rows', exact)
@@ -78,7 +78,7 @@ def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkey
     prep, project, cast, exact = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(module, 'launch_gguf_linear_exact_rows', exact)
     monkeypatch.setattr('hipengine.kernels.hip_gfx1100.convert.cast.f32_to_bf16', cast)
-    session._int8_verify = module.UniformVerifier(prep, project, 123, 456, 32, 256, 16)
+    session._int8_verify = module.UniformVerifier(prep, project, 123, 32, 256, 16)
     def weight(uniform, ptr):
         return SimpleNamespace(spec=MuseGlimmerWeightSpec('gguf_q4_k_t16_v1', 'gguf_q4_k_t16_v1', uniform),
                                allocation=lambda name: SimpleNamespace(tensor=SimpleNamespace(ptr=ptr)))
@@ -88,7 +88,8 @@ def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkey
     assert prep.call_count == 2  # Same scratch address, new activations in the next group.
     assert [c.args[1] for c in project.call_args_list] == [11, 13, 11, 13]
     assert all(c.kwargs['stream'] == 42 for c in project.call_args_list)
-    assert [c.args[1] for c in cast.call_args_list] == [21, 23, 21, 23]
+    cast.assert_not_called()
+    assert [c.args[2] for c in project.call_args_list] == [21, 23, 21, 23]
     assert exact.call_count == 2 and exact.call_args.args[0] is items[1][0]
 
 

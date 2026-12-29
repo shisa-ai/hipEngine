@@ -39,10 +39,10 @@ __global__ void prepare_groups(const uint16_t* x, signed char* a, int* sums,
 // Each wave owns disjoint 256-value groups. As in muse_fractional_q4,
 // issue all operand loads before the dependent WMMA chain. Binding the
 // launch size keeps both variants out of private memory on gfx1100.
-template<int Splits, int Pairs, bool Resident>
+template<int Splits, int Pairs, bool Resident, typename Out>
 __global__ __launch_bounds__(Splits * 32, 1)
 void uniform_project(const signed char* a, const int* sums, const float* scales,
-                     const unsigned* weights, float* y, int m, int k, int n) {
+                     const unsigned* weights, Out* y, int m, int k, int n) {
     const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32;
     const int tile = blockIdx.x, first = blockIdx.y * 16;
     const int row = first + col, groups = k / 256;
@@ -126,13 +126,19 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             float total = 0;
             #pragma unroll
             for (int i = 0; i < Splits; ++i) total += partial[i][j][lane];
-            y[r * n + tile * 16 + col] = total;
+            if constexpr (sizeof(Out) == 2) {
+                // Match convert/cast.hip's round-to-nearest-even after reduction.
+                const unsigned bits = __float_as_uint(total);
+                y[r * n + tile * 16 + col] = (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
+            } else {
+                y[r * n + tile * 16 + col] = total;
+            }
         }
     }
 }
 
-template<int Splits, bool Resident = false>
-void launch(const signed char* a, const unsigned* w, float* out,
+template<int Splits, bool Resident = false, typename Out = float>
+void launch(const signed char* a, const unsigned* w, Out* out,
             int m, int k, int n, hipStream_t stream) {
     const auto sums = reinterpret_cast<const int*>(a + m * k);
     const auto scales = reinterpret_cast<const float*>(sums + m * (k / 256));
@@ -154,6 +160,13 @@ extern "C" int uniform_prepare(const uint16_t* x, signed char* a, int m, int k, 
 
 extern "C" int uniform_t16_project_f32(const signed char* a, const unsigned* w, float* out,
                                        int m, int k, int n, hipStream_t stream) {
+    if (n <= 1024) launch<16, true>(a, w, out, m, k, n, stream);
+    else launch<8, true>(a, w, out, m, k, n, stream);
+    return hipGetLastError();
+}
+
+extern "C" int uniform_t16_project_bf16(const signed char* a, const unsigned* w, uint16_t* out,
+                                        int m, int k, int n, hipStream_t stream) {
     if (n <= 1024) launch<16, true>(a, w, out, m, k, n, stream);
     else launch<8, true>(a, w, out, m, k, n, stream);
     return hipGetLastError();

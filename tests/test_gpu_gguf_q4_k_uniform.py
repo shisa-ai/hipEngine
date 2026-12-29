@@ -17,7 +17,7 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
     from hipengine.loading.materialize import float_array_to_bf16_bits
     from hipengine.quant.gguf import _dequant_q4_k_blocks
     from hipengine.quant.gguf_q4_k import _pack_q4_k_scale_min, repack_gguf_q4_k_tile16
-    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import project_t16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import project_t16, project_t16_bf16
     from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
 
     rt = get_hip_runtime()
@@ -64,6 +64,11 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
         project_t16(scratch.ptr, resident.ptr, out.ptr, rows, k, n, runtime=rt)
         copy_device_to_host(again.ctypes.data, out, runtime=rt)
         np.testing.assert_array_equal(again, actual)
+        rounded = np.full(actual.shape, 0xffff, np.uint16)
+        direct = upload(rounded)
+        project_t16_bf16(scratch.ptr, resident.ptr, direct.ptr, rows, k, n, runtime=rt)
+        copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
+        np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
     diff = actual - expected
     error = np.linalg.norm(diff) / np.linalg.norm(expected)
     print(rows, k, n, 'rel_l2', error, 'max_abs', np.abs(diff).max())

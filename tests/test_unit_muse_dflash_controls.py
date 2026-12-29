@@ -17,7 +17,7 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
 
     session = Mock(_decode_poisoned=False)
     session.uniform_verification.return_value = nullcontext()
-    target = Mock(uniform_verify_variant='uniform_int8_f32', _lock=nullcontext())
+    target = Mock(uniform_verify_variant='uniform_int8_bf16', _lock=nullcontext())
     target.tokenize.return_value = (1, 2, 3)
     target._ensure_session.return_value = session
     provider = MuseGlimmerDFlashTextProvider(target, NS(provider='dflash', draft_model='draft', candidate_budget=7))
@@ -38,7 +38,7 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
 
 @pytest.mark.parametrize('block, supported', [(8, False), (15, False), (16, True), (32, True)])
 def test_fast_tree_needs_a_full_tile_and_automatic_budget(block, supported):
-    provider = MuseGlimmerDFlashTextProvider(NS(uniform_verify_variant='uniform_int8_f32'),
+    provider = MuseGlimmerDFlashTextProvider(NS(uniform_verify_variant='uniform_int8_bf16'),
                                            NS(provider='dflash', draft_model='draft', candidate_budget=7))
     provider._dcfg = NS(block_size=block, selector_top_k=16, target_layers=(0,))
     assert provider.capabilities()['tree_supported'] is supported

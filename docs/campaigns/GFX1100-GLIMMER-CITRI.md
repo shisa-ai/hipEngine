@@ -74,7 +74,7 @@ Both arms also passed four greedy smoke checks with fifteen proposals: a JSON ob
 
 ### Single-layout verifier
 
-On gfx1100, `execution_profile="fast"` selects `uniform_int8_f32` for greedy DFlash. The loader checks the existing T16 scale and minimum planes. Eligible projections share activation preparation within each group and read the original tiles directly. Other projections keep their decode kernels. `production` and `strict` preserve exact verification. Requests with logit processing or sampling still use target draws. Fast greedy verification keeps only prompt KV for reuse.
+On gfx1100, `execution_profile="fast"` selects `uniform_int8_bf16` for greedy DFlash. The loader checks the existing T16 scale and minimum planes. Eligible projections share activation preparation within each group and read the original tiles directly. Other projections keep their decode kernels. `production` and `strict` preserve exact verification. Requests with logit processing or sampling still use target draws. Fast greedy verification keeps only prompt KV for reuse.
 
 On the W7900, `LLM.generate_speculative_detailed` ran the four canonical prompts with the same target and draft as above, context 4,096, prefix cache off, temperature zero, EOS ignored, 129 outputs. After one warm pass per profile, three passes in separate processes gave the following totals. Decode excludes the first token. These are sequential profile runs, not a paired estimate of the kernel alone.
 
@@ -87,9 +87,22 @@ All fast sequences matched the two-layout INT8 prototype. At the same fixed dept
 
 `hipengine.core.memory.memory_stats()` recorded the same load peak for both profiles: 19,206,126,528 bytes including 15,325,260,288 bytes in 417 uniform target matrices. Each had only a `tiles` allocation. The request peak difference was 25.29 MiB. Both returned to zero tracked bytes after close. These counters exclude driver and library allocations and do not establish XTX capacity.
 
-**The canonical speedup did not generalize.** Alternating the two verifier policies in one loaded session on ten held-out prompts from `laguna-target-ar-code-general-ja-heldout` and `mtpbench-code-repetition` gave 64.012 seconds for production versus 67.850 for fast (63.11 vs 59.36 decode tokens/s). After warmup, fast lost on six prompts and matched production IDs on 6/30 runs. Keep production as the default. The profiler confirmed 30,024 direct T16 projection launches and no duplicate-layout projections on the canonical code warmup and replay.
+**The initial chain's canonical speedup did not generalize.** Alternating the two verifier policies in one loaded session on ten held-out prompts from `laguna-target-ar-code-general-ja-heldout` and `mtpbench-code-repetition` gave 64.012 seconds for production versus 67.850 for fast (63.11 vs 59.36 decode tokens/s). After warmup, fast lost on six prompts and matched production IDs on 6/30 runs. Keep production as the default. The profiler confirmed 30,024 direct T16 projection launches and no duplicate-layout projections on the canonical code warmup and replay.
 
 The integrated verifier passed `scripts.quality_gate.evaluate` on 10,335 gold tokens, including retrieval: mean change +0.000028 nats/token against exact verification, 16/16 numbers recovered by both arms and no deterministic replay mismatches on the repeated subset. Both policies passed the four smoke checks above. These results do not imply identical greedy sequences.
+
+### Fast tree and projection follow-up
+
+The W7900 comparisons below used the same four canonical and ten held-out prompts, alternating arms for three passes after warmup. Each change preserved all 42 fast outputs, not necessarily ordinary greedy outputs. Times cover all requests, including prompt processing. Each row has its own paired control.
+
+| Change | Total wall, seconds | Decision |
+| --- | ---: | --- |
+| [Use 15 tree nodes instead of a chain](../../benchmarks/experiments/2026-12-29-glimmer-int8tree-pcbWUqlIiJO0.md) | 91.328 → 77.794 | Keep. The tree needed fewer rounds on every prompt. |
+| [Calibrate odds as in Citri](../../benchmarks/experiments/2026-12-29-glimmer-odds-9pv9Hr7xi4qH.md) | 77.558 → 78.522 | Reject. Both workloads slowed down. |
+| [Adapt draft depth without reducing tree size](../../benchmarks/experiments/2026-12-29-glimmer-treedepth-3n2ch9s2ViWs.md) | 77.753 → 75.080 | Keep. Cheaper rounds paid for the extra forwards. |
+| [Share INT8 scratch with the drafter](../../benchmarks/experiments/2026-12-29-glimmer-draft8-EL6X9pRgA6my.md) | 74.887 → 72.090 | Keep. Prompt injection stays unchanged. |
+| [Vector loads with lane exchange](../../benchmarks/experiments/2026-12-29-glimmer-vec-LRoVzQHvnZT2.md) | 72.229 → 72.379 | Reject. All three passes slowed down. |
+| [Store BF16 after FP32 reduction](../../benchmarks/experiments/2026-12-29-glimmer-fuse-che4Uo132JIO.md) | 72.161 → 68.816 | Keep. The verifier no longer allocates a temporary FP32 result. |
 
 ### Where the time went
 

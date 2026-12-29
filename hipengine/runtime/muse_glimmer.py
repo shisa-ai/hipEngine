@@ -110,12 +110,11 @@ class _SessionScratch:
 
 @dataclass(frozen=True)
 class UniformVerifier:
-    """One stream-ordered activation workspace and FP32 output, never weights."""
+    """One stream-ordered activation workspace; callers own BF16 outputs."""
 
     prepare: Callable
     project: Callable
     work: int
-    output: int
     max_rows: int
     max_k: int
     max_n: int
@@ -125,13 +124,10 @@ class UniformVerifier:
                 and k <= self.max_k and n <= self.max_n)
 
     def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
-        from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16
-
         if not prepared:
             self.prepare(x, self.work, rows, k, stream=stream, runtime=runtime)
-        self.project(self.work, weight.allocation('tiles').tensor.ptr, self.output,
+        self.project(self.work, weight.allocation('tiles').tensor.ptr, out,
                      rows, k, n, stream=stream, runtime=runtime)
-        f32_to_bf16(self.output, out, rows * n, stream=stream, runtime=runtime)
 
 
 class MuseGlimmerResidentSession:
@@ -195,9 +191,11 @@ class MuseGlimmerResidentSession:
     @contextmanager
     def uniform_verification(self, variant: str):
         """Scope changed arithmetic to a single locked draft request."""
-        from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, workspace_bytes
 
         self._require_open()
+        if variant != RESIDENT_VARIANT:
+            raise ValueError(f'expected BF16 verifier variant {RESIDENT_VARIANT}, got {variant}')
         if self._int8_verify is not None:
             raise RuntimeError('nested Glimmer verification')
         if self._uniform_workspace is None:
@@ -215,10 +213,8 @@ class MuseGlimmerResidentSession:
             k = (width + 255) // 256 * 256
             n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
-            scratch = self._scratch.alloc(work_bytes + self._MAX_VERIFY_ROWS * n * 4, self.runtime)
-            self._uniform_workspace = UniformVerifier(
-                prepare, project, scratch.ptr, scratch.ptr + work_bytes, self._MAX_VERIFY_ROWS, k, n,
-            )
+            scratch = self._scratch.alloc(work_bytes, self.runtime)
+            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n)
         self._int8_verify = self._uniform_workspace
         try:
             yield
