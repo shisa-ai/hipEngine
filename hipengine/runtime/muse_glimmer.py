@@ -1073,10 +1073,10 @@ class MuseGlimmerResidentSession:
         logits, taps = self.verify_with_taps([int(token_id)], tap_layers)
         return logits[0], taps
 
-    def can_verify_tree(self, tap_layers) -> bool:
+    def can_verify_tree(self, tap_layers, rows: int = 8) -> bool:
         """The graph owns a fixed tap layout shared by all verification widths."""
         layout = getattr(self, '_vg_tap_layers', None)
-        return (self.prefill_chunk >= 8 and self._images is None
+        return (min(self.prefill_chunk, self._MAX_VERIFY_ROWS) >= rows and self._images is None
                 and not getattr(self, '_verify_graph_failed', False)
                 and (layout is None or layout == tuple(tap_layers)))
 

@@ -23,7 +23,7 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
     provider = MuseGlimmerDFlashTextProvider(target, NS(provider='dflash', draft_model='draft', candidate_budget=7))
     caps = provider.capabilities()
     assert caps['execution_path'] == 'muse_glimmer_dflash_uniform_int8'
-    assert not caps['tree_supported'] and not caps['adaptive_depth']
+    assert caps['tree_supported'] and not caps['adaptive_depth']
     assert caps['candidate_budget'] == 15
     provider._drafter = Mock()
     provider._drafter_tokens = (1, 2, 3)
@@ -34,6 +34,16 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
     session.reset.assert_called_once()
     provider._drafter.reset.assert_called_once()
     assert not provider._drafter_tokens
+
+
+@pytest.mark.parametrize('block, supported', [(8, False), (15, False), (16, True), (32, True)])
+def test_fast_tree_needs_a_full_tile_and_automatic_budget(block, supported):
+    provider = MuseGlimmerDFlashTextProvider(NS(uniform_verify_variant='uniform_int8_f32'),
+                                           NS(provider='dflash', draft_model='draft', candidate_budget=7))
+    provider._dcfg = NS(block_size=block, selector_top_k=16, target_layers=(0,))
+    assert provider.capabilities()['tree_supported'] is supported
+    provider.adaptive_depth = False
+    assert not provider.capabilities()['tree_supported']
 
 
 def _prepare(**fields):

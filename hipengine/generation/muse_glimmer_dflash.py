@@ -277,10 +277,10 @@ class MuseGlimmerDFlashTextProvider:
             drafter.reset()
         self._drafter_tokens = np.asarray(tokens, dtype=np.int64).copy()
 
-    def _supports_tree(self) -> bool:
+    def _supports_tree(self, rows: int) -> bool:
         cfg = self._dcfg
         return self.adaptive_depth and (cfg is None or (
-            cfg.selector_top_k > 1 and cfg.block_size >= 8 and 1 <= len(cfg.target_layers) <= 5))
+            cfg.selector_top_k > 1 and cfg.block_size >= rows and 1 <= len(cfg.target_layers) <= 5))
 
     def _budget(self, integer: bool) -> int:
         # One integer tile covers a pending root plus 15 proposals.
@@ -290,7 +290,7 @@ class MuseGlimmerDFlashTextProvider:
 
     def capabilities(self) -> dict[str, Any]:
         integer = bool(getattr(self.target, 'uniform_verify_variant', None))
-        tree = not integer and self._supports_tree()
+        tree = self._supports_tree(16 if integer else 8)
         return {
             "provider": self.provider_name,
             "attachment_mode": "independent",
@@ -440,16 +440,20 @@ class MuseGlimmerDFlashTextProvider:
                 draft_ids = list(copied)
                 self.counters.lookup_forwards += 1
             else:
-                use_edges = (not integer and not processed and pending_root is not None and self._supports_tree()
-                             and n_draft <= 7 and room >= 8 and session.can_verify_tree(tap_layers))
-                width = 7 if use_edges else n_draft
+                # INT8 already pays for a full tile. Spend unused depth on
+                # siblings rather than applying the exact kernel's row cost.
+                rows = 16 if integer else 8
+                use_edges = (not processed and pending_root is not None and room >= rows
+                             and (n_draft == 15 if integer else n_draft <= 7)
+                             and self._supports_tree(rows) and session.can_verify_tree(tap_layers, rows))
+                width = rows - 1 if use_edges else n_draft
                 block = np.asarray([last_committed] + [dcfg.mask_token_id] * width, dtype=np.int64)
                 if use_edges:
                     from hipengine.speculative.dflash2_tree import proposal_tree
 
                     ids, scores = drafter.draft_block_edges(block)
                     tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
-                                         budget=width, calibrated=True)
+                                         budget=width, calibrated=not integer)
                     draft_ids = list(tree.tokens[1:])
                     n_draft = len(draft_ids)
                     if tree.parent_rows == tuple(range(-1, n_draft)):

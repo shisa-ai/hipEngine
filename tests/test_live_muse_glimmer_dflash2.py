@@ -366,10 +366,20 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert 'uniform_int8' in first.telemetry.decode_state.execution_path
         assert tuple(session.history) == ids
         assert session._int8_verify is None
-        assert any('uniform_int8' in key for key in session._verify_graph_exec)
+        provider = gen._speculative_provider
+        assert provider.counters.tree_forwards > 0
+        assert any(key[0] == 16 and key[-2:] == ('uniform_int8', 'tree')
+                   for key in session._verify_graph_exec)
         assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
         repeated, = llm.generate_speculative_detailed([ids], params)
         assert first.generated_token_ids == repeated.generated_token_ids
+        provider.adaptive_depth = False
+        provider.candidate_budget = 15
+        trees = provider.counters.tree_forwards
+        chain, = llm.generate_speculative_detailed([ids], params)
+        assert chain.generated_token_ids == first.generated_token_ids
+        assert provider.counters.tree_forwards == trees
+        provider.adaptive_depth = True
         resumed, = llm.generate_detailed([ids], params)
         assert resumed.generated_token_ids == ordinary.generated_token_ids
         sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
