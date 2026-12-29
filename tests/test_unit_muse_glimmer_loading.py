@@ -300,6 +300,25 @@ def test_weight_owner_releases_each_tensor_allocation(owner, fail_upload):
     assert runtime.live == set()
 
 
+def test_generator_does_not_free_weights_if_the_session_cannot_retire():
+    import threading
+    from unittest.mock import Mock
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    gen = object.__new__(MuseGlimmerGGUFGenerator)
+    gen._lock = threading.RLock()
+    gen._closed = False
+    loaded = gen._loaded = Mock()
+    gen._session = Mock()
+    gen._session.close.side_effect = RuntimeError('unretired submission')
+    gen._speculative_provider = gen._vision_runner = None
+    gen._reuse = Mock()
+    with pytest.raises(RuntimeError, match='unretired'):
+        gen.close()
+    loaded.free.assert_not_called()
+    gen._reuse.close.assert_called_once()
+
+
 def test_session_close_releases_graph_resources_before_backing_storage(monkeypatch):
     from types import SimpleNamespace
 
@@ -318,7 +337,10 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session._graph_exec = SimpleNamespace(close=lambda: events.append(('submission', 3)))
     session._pending_graph = 0
     session._graph_context = SimpleNamespace(close=lambda: events.append(('context', None)))
-    session._verify_graph_exec = {(2, ()): 4, (3, ()): 5}
+    session._verify_graph_exec = {
+        (2, ()): SimpleNamespace(close=lambda: events.append(('verify', 4))),
+        (3, ()): SimpleNamespace(close=lambda: events.append(('verify', 5))),
+    }
     session._prefill_fullgemm_workspace = SimpleNamespace(
         close=lambda: events.append(("workspace", None)),
     )
@@ -332,8 +354,7 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session.close()  # Idempotent.
     assert events == [
         ("stream_synchronize", 1), ("stream_synchronize", 2),
-        ('submission', 3), ('context', None),
-        ("graph_exec_destroy", 4), ("graph_exec_destroy", 5),
+        ('submission', 3), ('verify', 4), ('verify', 5), ('context', None),
         ("stream_destroy", 1), ("stream_destroy", 2),
         ("free", "_g_staging"), ("free", "_vg_inputs"),
         ("free", "_vg_tap_buf"), ("free", "_vg_logits_buf"), ("workspace", None),

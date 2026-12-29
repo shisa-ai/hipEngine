@@ -24,6 +24,13 @@ after generation. Ordinary generation and requests that require target sampling
 or logit processing keep their usual arithmetic. See the
 [W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md).
 
+The 16-row INT8 tree starts on a HIP graph. After 256 launches of that graph,
+hipEngine tries to replay it as a retained GPU command buffer (`pm4`). This
+keeps the setup cost off short sessions. A successful switch keeps one queue
+across attention mode changes. Chains still use HIP. Check per-request
+launch counts and any fallback in `telemetry.diagnostics['verify_graph']`.
+Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph` to keep HIP replay.
+
 ## Reasoning controls
 
 The embedded template reads `reasoning_effort` (also bound as

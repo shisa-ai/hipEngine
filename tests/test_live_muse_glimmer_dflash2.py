@@ -407,6 +407,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
     if hip_test_target_arch != 'gfx1100' or not TARGET.exists() or not DRAFT.exists():
         pytest.skip('requires gfx1100 and local Glimmer 1.5 target and draft')
+    monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
     with closing(LLM(str(TARGET), backend='hip_gfx1100', execution_profile='fast',
                      speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
         assert llm.resolved_execution_profile == 'fast'
@@ -466,16 +467,29 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert pair.generated_token_ids == first.generated_token_ids[:2]
         assert provider.counters.draft_forwards == drafts
         assert tuple(session.history) == ids and drafter.context_length == len(ids)
-        assert any(key[0] == 16 and key[-2:] == ('uniform_int8', 'tree')
-                   for key in session._verify_graph_exec)
+        key = (16, tuple(drafter.config.target_layers), 'uniform_int8', 'tree')
+        cold = session._verify_graph_exec[key]
+        assert cold.name == 'hipgraph' and session._graph_context is None
+        assert cold.launches == provider.counters.tree_forwards
+        assert first.telemetry.diagnostics['verify_graph']['launches']['hipgraph'] >= cold.launches
+        # Exercise the same promotion at the next request, without hundreds of warmup rounds.
+        monkeypatch.setattr(session, '_TREE_WARMUP', cold.launches)
         assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
         repeated, = llm.generate_speculative_detailed([ids], params)
         assert first.generated_token_ids == repeated.generated_token_ids
+        native = session._verify_graph_exec[key]
+        stats = repeated.telemetry.diagnostics['verify_graph']
+        assert cold.closed and not session._pending_tree
+        assert native.name == 'pm4' and not stats['fallback']
+        assert stats['launches']['pm4'] == native.launches == native.launch_attempts == cold.launches
+        context = session._graph_context
+        assert context.children == 1 and native.context_owner is context
         provider.adaptive_depth = False
         provider.candidate_budget = 15
         trees = provider.counters.tree_forwards
         chain, = llm.generate_speculative_detailed([ids], params)
         assert chain.generated_token_ids == first.generated_token_ids
+        assert chain.telemetry.diagnostics['verify_graph']['launches']['pm4'] == 0
         assert provider.counters.tree_forwards == trees
         provider.adaptive_depth = True
         resumed, = llm.generate_detailed([ids], params)
@@ -488,6 +502,8 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert ar.generated_token_ids == spec.generated_token_ids
         assert 'target_draws' in spec.telemetry.decode_state.execution_path
         assert not injections and not features
+        assert native.launches == cold.launches
+    assert native.closed and context.closed and not context.children
 
 
 def test_public_llm_surface_uses_dflash2_provider() -> None:

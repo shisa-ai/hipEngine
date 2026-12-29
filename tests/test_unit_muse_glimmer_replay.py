@@ -28,6 +28,7 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
     assert resolve_default_execution_profile(**identity).value == 'production'
     for profile in ('strict', 'production', 'fast'):
         plan = resolve_runtime_profile(**identity, profile=profile)
+        assert plan.manifest['graph_policy'] == ('pm4_tree16' if profile == 'fast' else 'hipgraph')
         choices = {item['scope']: item for item in plan.manifest['selections']}
         assert set(choices) == {'dflash_uniform_verify', 'dflash_t16_verify'}
         selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
@@ -307,6 +308,172 @@ def test_hip_instantiate_failure_releases_capture_and_records_eager_fallback(mon
     assert s._graph_failed and s._graph_fallback == 'capture not supported'
     assert not s._pending_graph and s._ensure_decode_graph(33) is None
     s.runtime.graph_destroy.assert_called_once_with(17)
+
+
+def _tree_session(monkeypatch, override=None):
+    s = _session(monkeypatch, override=override, policy='hipgraph')
+    s.backend = 'hip_gfx1100'
+    s._configure_decode_graph('pm4_tree16')
+    s._int8_verify = Mock()
+    s._closed = s._exact_multirow = False
+    s._images = None
+    s.max_context = 4096
+    s.prefill_chunk = 1024
+    s.config = SimpleNamespace(n_embd=256)
+    s._vg_stream = 3
+    s._vg_tap_buf = object()
+    s._vg_tap_layers = (0,)
+    s._ensure_vg_inputs = s._vg_stage_inputs = s._verify_graph_body = Mock()
+    s.runtime.stream_end_capture.return_value = 31
+    return s
+
+
+@pytest.mark.parametrize('override,integer,tree,rows,expected', [
+    ('pm4', True, True, 16, 'pm4'), ('aql', True, True, 16, 'aql'),
+    ('hipgraph', True, True, 16, 'hipgraph'), ('pm4', False, True, 16, 'hipgraph'),
+    ('pm4', True, False, 16, 'hipgraph'), ('pm4', True, True, 15, 'hipgraph'),
+    ('pm4', True, True, 17, 'hipgraph'), ('pm4', True, True, 8, 'hipgraph'),
+])
+def test_fast_transport_only_binds_full_integer_trees(monkeypatch, override, integer, tree, rows, expected):
+    s = _tree_session(monkeypatch, override)
+    if not integer:
+        s._int8_verify = None
+    ctx = Mock()
+    ctx.instantiate.return_value = SimpleNamespace(name=expected)
+    factory = Mock(return_value=ctx)
+    monkeypatch.setattr(transport, 'create_graph_submission_context', factory)
+    graph = s._ensure_verify_graph(rows, (0,), tree=tree)
+    assert s._transport == 'hipgraph' and graph.name == expected
+    assert factory.called == (expected != 'hipgraph')
+    if factory.called:
+        request, selected = ctx.instantiate.call_args.args
+        assert (request.graph, request.capture_stream, selected) == (31, 3, expected)
+    assert s._ensure_verify_graph(rows, (0,), tree=tree) is graph
+    s.runtime.graph_destroy.assert_called_once_with(31)
+
+
+def test_tree_upgrade_keeps_cold_hip_and_owns_one_queue_through_recapture(monkeypatch):
+    s = _tree_session(monkeypatch)
+    factory = Mock()
+    first, second = Mock(), Mock()
+    factory.return_value.instantiate.side_effect = [first, second]
+    monkeypatch.setattr(transport, 'create_graph_submission_context', factory)
+    tree = s._ensure_verify_graph(16, (0,), tree=True)
+    assert tree.name == 'hipgraph' and not factory.called
+    for launches in (1, 255):
+        tree.launches = launches
+        assert s._ensure_verify_graph(16, (0,), tree=True) is tree
+        assert not factory.called and not s.runtime.graph_destroy.called
+    tree.launches = 256
+    s.runtime.stream_end_capture.return_value = 32
+    chain = s._ensure_verify_graph(16, (0,))
+    assert chain.name == 'hipgraph' and not factory.called
+    s.runtime.graph_destroy.assert_called_once_with(32)
+    assert s._ensure_verify_graph(16, (0,), tree=True) is first
+    assert tree.closed and not chain.closed and s.runtime.graph_destroy.call_args.args == (31,)
+    assert s.runtime.stream_end_capture.call_count == 2
+    s._length = 2049
+    s._cross_attn_split_threshold()
+    assert chain.closed and not s._verify_graph_exec
+    first.close.assert_called_once()
+    factory.return_value.close.assert_not_called()
+    s.runtime.stream_end_capture.return_value = 33
+    assert s._ensure_verify_graph(16, (0,), tree=True) is second
+    factory.assert_called_once()
+    assert factory.return_value.instantiate.call_count == 2
+
+
+def test_cold_tree_releases_unspent_capture_on_mode_change(monkeypatch):
+    s = _tree_session(monkeypatch)
+    graph = s._ensure_verify_graph(16, (0,), tree=True)
+    s._length = 2049
+    s._cross_attn_split_threshold()
+    s.runtime.graph_destroy.assert_called_once_with(31)
+    assert graph.closed and not s._verify_graph_exec and s._graph_context is None
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_tree_inspection_fallback_is_recorded_only_for_automatic_selection(monkeypatch, explicit):
+    s = _tree_session(monkeypatch, 'pm4' if explicit else None)
+    ctx = Mock()
+    ctx.instantiate.side_effect = Pm4InspectionError('private scratch')
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=ctx))
+    if explicit:
+        with pytest.raises(Pm4InspectionError, match='private scratch'):
+            s._ensure_verify_graph(16, (0,), tree=True)
+        assert not s._verify_graph_exec and not s.runtime.graph_instantiate.called
+        assert s.can_verify_tree((0,), 16)  # no silent chain on the next request
+    else:
+        graph = s._ensure_verify_graph(16, (0,), tree=True)
+        graph.launches = 300
+        for _ in range(2):
+            assert s._ensure_verify_graph(16, (0,), tree=True) is graph
+        assert not graph.closed
+        assert s.verify_graph_stats(s.verify_launches)['fallback'] == 'private scratch'
+    ctx.instantiate.assert_called_once()
+    s.runtime.graph_destroy.assert_called_once_with(31)
+
+
+def test_automatic_cold_capture_failure_disables_tree_with_reason(monkeypatch):
+    s = _tree_session(monkeypatch)
+    s.runtime.graph_instantiate.side_effect = RuntimeError('capture unavailable')
+    assert s._ensure_verify_graph(16, (0,), tree=True) is None
+    assert not s.can_verify_tree((0,), 16) and not s._pending_tree
+    assert s.verify_graph_stats(s.verify_launches)['fallback'] == 'capture unavailable'
+    s.runtime.graph_destroy.assert_called_once_with(31)
+
+
+def test_failed_upgrade_releases_new_child_and_poisons_retirement(monkeypatch):
+    s = _tree_session(monkeypatch)
+    ctx = Mock()
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=ctx))
+    cold = s._ensure_verify_graph(16, (0,), tree=True)
+    cold.launches = 256
+    s.runtime.graph_exec_destroy.side_effect = RuntimeError('retirement failed')
+    with pytest.raises(RuntimeError, match='retirement failed'):
+        s._ensure_verify_graph(16, (0,), tree=True)
+    ctx.instantiate.return_value.close.assert_called_once()
+    s.runtime.graph_destroy.assert_called_once_with(31)
+    assert not s._pending_tree and list(s._verify_graph_exec.values()) == [cold]
+    with pytest.raises(RuntimeError, match='close'):
+        s.reset()
+
+
+def test_tree_retirement_failure_prevents_reuse_after_mode_change(monkeypatch):
+    s = _tree_session(monkeypatch, 'pm4')
+    ctx = Mock()
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=ctx))
+    graph = s._ensure_verify_graph(16, (0,), tree=True)
+    graph.close.side_effect = RuntimeError('retirement failed')
+    s._length = 2049
+    with pytest.raises(RuntimeError, match='retirement failed'):
+        s._cross_attn_split_threshold()
+    ctx.close.assert_not_called()
+    assert list(s._verify_graph_exec.values()) == [graph] and s._attn_split_cfg == (64, 16)
+    with pytest.raises(RuntimeError, match='close'):
+        s.reset()
+
+
+def test_failed_native_tree_launch_never_retries_or_advances_counters(monkeypatch):
+    from hipengine.speculative.dflash2_tree import proposal_tree
+
+    s = _tree_session(monkeypatch, 'pm4')
+    s.config = SimpleNamespace(n_layers=1, n_embd=128, vocab_size=256, kv_dim=128)
+    s._tree_cache = SimpleNamespace(ptr=1)
+    s._vg_paths_host = np.zeros(16 * 17, np.int32)
+    ctx = Mock()
+    graph = ctx.instantiate.return_value
+    graph.launch.side_effect = RuntimeError('submission not retired')
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=ctx))
+    tree = proposal_tree(np.arange(16)[None, :], np.zeros((1, 16, 16)), anchor=99,
+                         position=s.length, budget=15)
+    with pytest.raises(RuntimeError, match='not retired'):
+        s.verify_tree_greedy(tree, (0,), SimpleNamespace(nbytes=4096, ptr=3))
+    graph.launch.assert_called_once_with(3)
+    s.runtime.graph_launch.assert_not_called()
+    assert not any(s.verify_launches.values()) and s.length == 1024
+    with pytest.raises(RuntimeError, match='close'):
+        s.reset()
 
 
 def test_unknown_transport_is_not_a_policy(monkeypatch):

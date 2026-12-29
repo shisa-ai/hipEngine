@@ -62,6 +62,7 @@ from hipengine.runtime.gguf_linear import (
 )
 
 if TYPE_CHECKING:
+    from hipengine.core.pm4.transport import GraphSubmission, HipGraphSubmission
     from hipengine.generation.prompt_images import ImageRows
 
 #: Prefill chunk bound for the bring-up scratch sizing. 1024
@@ -407,14 +408,10 @@ class MuseGlimmerResidentSession:
         for stream in streams:
             rt.stream_synchronize(stream)
         self._release_decode_graph()
+        self._release_verify_graphs()
         if self._graph_context is not None:
             self._graph_context.close()
             self._graph_context = None
-        cache = getattr(self, "_verify_graph_exec", None)
-        if cache:
-            for graph_exec in cache.values():
-                rt.graph_exec_destroy(graph_exec)
-            cache.clear()
         for stream in streams:
             rt.stream_destroy(stream)
         self._graph_stream = self._vg_stream = 0
@@ -519,29 +516,33 @@ class MuseGlimmerResidentSession:
                 else cfg[1])
         if cfg[1] == self._DECODE_ATTN_BLOCKS or want == cfg[1]:
             return
+        try:
+            self._release_decode_graph()
+            self._release_verify_graphs()
+        except BaseException:
+            self._decode_poisoned = True
+            raise
         self._attn_split_cfg = (self._DECODE_ATTN_SPLIT_KEYS, self._DECODE_ATTN_BLOCKS)
-        rt = self.runtime
-        self._release_decode_graph()
-        self._graph_failed = False
-        self._graph_fallback = None
-        cache = getattr(self, "_verify_graph_exec", None)
-        if cache:
-            for g in cache.values():
-                rt.graph_exec_destroy(g)
-            cache.clear()
-        self._verify_graph_failed = False
+        self._graph_failed = self._verify_graph_failed = False
+        self._graph_fallback = self._verify_graph_fallback = None
 
     def _configure_decode_graph(self, policy: str) -> None:
         from hipengine.core.pm4.transport import (
             resolve_submission_transport_factory, select_submission_transport,
         )
 
-        if policy not in ('hipgraph', 'pm4_min32'):
+        if policy not in ('hipgraph', 'pm4_min32', 'pm4_tree16'):
             raise ValueError(f'unknown Muse Glimmer graph policy {policy!r}')
-        self._auto_native = policy == 'pm4_min32' and 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
-        self._transport = ('hipgraph' if policy == 'hipgraph' else
-                           select_submission_transport(default_transport='pm4'))
-        resolve_submission_transport_factory(self.backend, self._transport)
+        automatic = 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
+        selected = ('hipgraph' if policy == 'hipgraph' else
+                    select_submission_transport(default_transport='pm4'))
+        resolve_submission_transport_factory(self.backend, selected)
+        self._transport = selected if policy == 'pm4_min32' else 'hipgraph'
+        self._auto_native = automatic and policy == 'pm4_min32'
+        self._tree_transport = selected if policy == 'pm4_tree16' else 'hipgraph'
+        self._auto_tree = automatic and policy == 'pm4_tree16'
+        self._verify_graph_fallback = None
+        self.verify_launches = dict(hipgraph=0, pm4=0, aql=0)
         self._graph_context = self._graph_exec = None
         self._graph_failed = False
         self._pending_graph = 0
@@ -570,6 +571,16 @@ class MuseGlimmerResidentSession:
             remaining = min(remaining, self._ATTN_SHORT_THRESHOLD + 1 - self._length)
         return remaining >= 32
 
+    def _native_submission(self, graph: int, stream: int, selected: str):
+        from hipengine.core.pm4 import transport
+
+        options = dict(runtime=self.runtime, backend=self.backend,
+                       gfx_arch=hip_target_arch_for_backend(self.backend), transport=selected)
+        if self._graph_context is None:
+            self._graph_context = transport.create_graph_submission_context(**options)
+        return transport.create_graph_submission(
+            **options, graph=graph, stream=stream, submission_context=self._graph_context)
+
     def _bind_decode_graph(self, graph: int, remaining: int) -> None:
         """Consume a capture or upgrade an existing HIP executable without recapture."""
         from hipengine.core.pm4 import transport
@@ -584,12 +595,7 @@ class MuseGlimmerResidentSession:
             native = self._want_native(remaining)
             if native:
                 try:
-                    if self._graph_context is None:
-                        self._graph_context = transport.create_graph_submission_context(
-                            **options, transport=self._transport)
-                    submission = transport.create_graph_submission(
-                        **options, **capture, transport=self._transport,
-                        submission_context=self._graph_context)
+                    submission = self._native_submission(graph, self._graph_stream, self._transport)
                 except (Pm4InspectionError, NativePm4Error, OSError, CalledProcessError) as error:
                     if not self._auto_native:
                         raise
@@ -792,11 +798,72 @@ class MuseGlimmerResidentSession:
         self._length = pos + 1
         return self._logits_host.copy()
 
-    # -- HIP graph verify --------------------------------------------------
+    # -- graph verify ------------------------------------------------------
+    # On W7900 initial lowering cost 82 ms against 0.325 ms saved per tree.
+    # Don't charge short-lived sessions for a second executable. There is one
+    # eligible width and tap layout; keep its source only until upgrade/eviction.
+    _TREE_WARMUP = 256
+    _pending_tree: tuple[HipGraphSubmission, int] | None = None
+
+    def verify_graph_stats(self, before: dict[str, int]) -> dict:
+        return {'launches': {k: v - before[k] for k, v in self.verify_launches.items()},
+                'fallback': self._verify_graph_fallback}
+
+    def _release_verify_graphs(self) -> None:
+        cache = getattr(self, '_verify_graph_exec', {})
+        for key in tuple(cache):
+            cache[key].close()
+            del cache[key]
+        if self._pending_tree is not None:
+            self.runtime.graph_destroy(self._pending_tree[1])
+            self._pending_tree = None
+
+    def _bind_verify_graph(self, key: tuple, graph: int, *, native: bool) -> GraphSubmission:
+        """Consume a capture, keeping a usable HIP executable until its replacement binds."""
+        from hipengine.core.pm4 import transport
+        from hipengine.core.pm4.errors import Pm4InspectionError
+        from hipengine.core.pm4.native import NativePm4Error
+
+        cache = self._verify_graph_exec
+        previous = cache.get(key)
+        defer = native and self._auto_tree and previous is None and self._graph_context is None
+        retain = False
+        try:
+            if native and not defer:
+                try:
+                    submission = self._native_submission(graph, self._vg_stream, self._tree_transport)
+                except (Pm4InspectionError, NativePm4Error, OSError, CalledProcessError) as error:
+                    if not self._auto_tree:
+                        raise
+                    self._verify_graph_fallback = str(error)
+                    if previous is not None:
+                        return previous
+                else:
+                    if previous is not None:
+                        try:
+                            previous.close()
+                        except BaseException:
+                            self._decode_poisoned = True
+                            submission.close()
+                            raise
+                    cache[key] = submission
+                    return submission
+            submission = transport.create_graph_submission(
+                runtime=self.runtime, backend=self.backend, gfx_arch=hip_target_arch_for_backend(self.backend),
+                graph=graph, stream=self._vg_stream, transport='hipgraph')
+            cache[key] = submission
+            if defer:
+                self._pending_tree = submission, graph
+                retain = True
+            return submission
+        finally:
+            if not retain:
+                self.runtime.graph_destroy(graph)
+
     def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False):
         """Capture block verification by arithmetic and row count; replay
         removes the per-cycle host dispatch bubble (~740 eager launches, ~7 ms).
-        Returns the exec handle or None (eager verify remains the fallback).
+        Returns an owned submission or None (eager verify remains the fallback).
         Chains and trees use separate graphs per (tokens, tap_layers).
         Positions, live extent and ancestor rows are staged before replay;
         different trees of the same width share a graph.
@@ -811,7 +878,12 @@ class MuseGlimmerResidentSession:
         if cache is None:
             cache = self._verify_graph_exec = {}
         if key in cache:
-            return cache[key]
+            submission = cache[key]
+            pending = self._pending_tree
+            if pending is not None and pending[0] is submission and pending[0].launches >= self._TREE_WARMUP:
+                self._pending_tree = None
+                return self._bind_verify_graph(key, pending[1], native=True)
+            return submission
         if getattr(self, "_verify_graph_failed", False):
             return None
         if not 2 <= tokens <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
@@ -820,6 +892,8 @@ class MuseGlimmerResidentSession:
         # a different one takes the eager path rather than re-laying it out.
         if getattr(self, "_vg_tap_layers", None) is not None and key[1] != self._vg_tap_layers:
             return None
+        native = (tree and tokens == 16 and self._int8_verify is not None
+                  and self._tree_transport != 'hipgraph')
         rt = self.runtime
         prev_exact = getattr(self, "_exact_multirow", False)
         try:
@@ -853,13 +927,11 @@ class MuseGlimmerResidentSession:
                 raise
             if not graph:
                 raise RuntimeError("verify graph capture produced no graph")
-            try:
-                exec_handle = rt.graph_instantiate(graph)
-            finally:
-                rt.graph_destroy(graph)
-            cache[key] = exec_handle
-            return exec_handle
-        except Exception:
+            return self._bind_verify_graph(key, graph, native=native)
+        except Exception as error:
+            if native and not self._auto_tree:
+                raise  # An explicit transport error must not disable or downgrade later trees.
+            self._verify_graph_fallback = str(error)
             self._verify_graph_failed = True
             return None
         finally:
@@ -991,7 +1063,7 @@ class MuseGlimmerResidentSession:
             **kw,
         )
 
-    def _verify_with_taps_graph(self, graph_exec: int, ids: np.ndarray,
+    def _verify_with_taps_graph(self, graph_exec: GraphSubmission, ids: np.ndarray,
                                 tap_layers: Sequence[int], *, greedy: bool = False,
                                 tap_destination: DeviceBuffer | None = None,
                                 positions=None,
@@ -1005,7 +1077,8 @@ class MuseGlimmerResidentSession:
         if tap_destination is not None and tap_destination.nbytes < n_taps * tokens * hidden * 2:
             raise ValueError("draft tap destination is too small")
         self._vg_stage_inputs(ids, pos, tokens, positions)
-        rt.graph_launch(graph_exec, self._vg_stream)
+        graph_exec.launch(self._vg_stream)
+        self.verify_launches[graph_exec.name] += 1
         result = self._vg_logits_buf
         if greedy:
             from hipengine.kernels.hip_gfx1100.linear.lm_head import (

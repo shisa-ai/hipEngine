@@ -435,12 +435,16 @@ class MuseGlimmerGGUFGenerator:
             if self._closed:
                 return
             self._closed = True
-            # Last to first, and a step that fails does not keep the others from running.
+            # Weights are graph pointees. If retirement fails, do not free
+            # them, even though unrelated owners still need to close.
+            def close_target(session, loaded):
+                if session is not None:
+                    session.close()
+                if loaded is not None:
+                    loaded.free()
+
             with ExitStack() as steps:
-                if self._loaded is not None:
-                    steps.callback(self._loaded.free)
-                if self._session is not None:
-                    steps.callback(self._session.close)
+                steps.callback(close_target, self._session, self._loaded)
                 steps.callback(self._reuse.close)
                 if self._vision_runner is not None:
                     steps.callback(self._vision_runner.close)
@@ -655,7 +659,7 @@ class MuseGlimmerGGUFGenerator:
 
 def prefix_cache_telemetry(
     *, mode: str, prompt_tokens: int, generated_tokens: int, reused_tokens: int,
-    execution_path: str, decode_graph: dict | None = None,
+    execution_path: str, decode_graph: dict | None = None, verify_graph: dict | None = None,
 ) -> GenerationTelemetry:
     """Per-request prefix-cache block (``usage.prompt_tokens_details.cached_tokens``)."""
 
@@ -669,6 +673,7 @@ def prefix_cache_telemetry(
         event="generation_complete",
         diagnostics={
             **({'decode_graph': decode_graph} if decode_graph is not None else {}),
+            **({'verify_graph': verify_graph} if verify_graph is not None else {}),
             "prefix_cache": prefix_cache_diagnostics(
                 mode=mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
                 source_kind="resident_session"),
@@ -787,7 +792,7 @@ def register_muse_glimmer_profiles() -> None:
                                  fallback, registry_quant=UNIFORM_WMMA),
                 VariantSelection('linear', 'dflash_t16_verify', exact, fallback, registry_quant=quant),
             ),
-            kv_policy='contiguous_bf16', graph_policy='hipgraph',
+            kv_policy='contiguous_bf16', graph_policy='pm4_tree16' if fast else 'hipgraph',
             factory=make_muse_glimmer_gguf_generator_gfx1100, binder=bind_fast if fast else None,
         ))
     identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)

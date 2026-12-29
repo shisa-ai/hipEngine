@@ -342,6 +342,7 @@ class MuseGlimmerDFlashTextProvider:
         tap_layers = dcfg.target_layers
         verifier = getattr(session, '_int8_verify', None)
         integer = verifier is not None
+        before = session.verify_launches.copy() if integer else None
         draft_options = {'verifier': verifier} if integer else {}
         depth_controller = AdaptiveDepthController(
             enabled=self.adaptive_depth and not integer,
@@ -590,6 +591,7 @@ class MuseGlimmerDFlashTextProvider:
             telemetry=prefix_cache_telemetry(
                 mode=self.target.prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
+                verify_graph=session.verify_graph_stats(before) if integer else None,
                 execution_path=(_INT8_PATH if integer else
                                 _PROCESSED_PATH if processed else MUSE_GLIMMER_DFLASH_EXECUTION_PATH),
             ),
