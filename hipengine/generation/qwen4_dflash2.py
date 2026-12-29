@@ -8,9 +8,11 @@ import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.kernels.backends import hip_target_arch_for_backend
+from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 from hipengine.core.memory import free, malloc
 from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DENSE_VARIANT
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
@@ -18,10 +20,11 @@ from hipengine.speculative.registry import SpeculativeProviderKey, register_spec
 
 # What a cycle costs before its first verified row, in units of one more row.
 # RX 7900 XTX, UD-IQ3_XXS: 12.0 to 17.8 ms for 2 to 8 rows, and 4 ms of drafting.
-FIXED_ROWS = 14.0
+# Radeon 8060S, UD-Q4_K_XL: 24 to 40 ms and 7 ms; 5, 7, 10 and 14 were tried there.
+FIXED_ROWS = {'gfx1100': 14.0, 'gfx1151': 7.0}
 
 
-def chain_length(scores, limit):
+def chain_length(scores, limit, fixed_rows=FIXED_ROWS['gfx1100']):
     """How many drafted tokens to verify for the most output per unit of time.
 
     ``scores`` holds the selector's logits, one row per position. The softmax
@@ -33,7 +36,7 @@ def chain_length(scores, limit):
         return limit
     reach = np.cumprod(1.0 / np.exp(scores - scores.max(axis=1, keepdims=True)).sum(axis=1))
     lengths = np.arange(1, len(scores) + 1)
-    return int(lengths[np.argmax((1.0 + np.cumsum(reach)) / (FIXED_ROWS + lengths + 1.0))])
+    return int(lengths[np.argmax((1.0 + np.cumsum(reach)) / (fixed_rows + lengths + 1.0))])
 
 
 class MixedTaps(dict):
@@ -55,6 +58,8 @@ class Qwen4DFlash2Draft:
 
     def __init__(self, target, path, *, adaptive=False):
         self.adaptive = adaptive  # Whether a chain may be shorter than asked for.
+        arch = hip_target_arch_for_backend(target.backend)
+        self.fixed_rows = FIXED_ROWS.get(arch, FIXED_ROWS['gfx1100'])
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
         from hipengine.kernels.hip_gfx1100.quant.loom_q6 import draft_head_factory
 
@@ -75,6 +80,9 @@ class Qwen4DFlash2Draft:
                               variant='lookup_bf16_out')
         self.linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
                               variant='rowtile_bf16_f32_out')
+        # The same scores, from whole-word reads of the weight that all rows share. FP32 rows only.
+        self.wide_linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
+                                   variant=WINDOW_DENSE_VARIANT, missing='none')
         with ExitStack() as stack:
             def alloc(size):
                 buf = malloc(size, runtime=rt)
@@ -88,11 +96,12 @@ class Qwen4DFlash2Draft:
             self.concat = alloc(self.capacity * cfg.target_hidden_concat_size * 2)
             self.fc = alloc(self.capacity * 2048 * 2)
             self.ids = alloc(self.tokens.nbytes)
+            self.wide = alloc(7 * 2048 * 4)
             self.loom_head = None
             factory = draft_head_factory(target.backend, head.spec.quant_key, cfg.vocab_size)
             if factory is not None:
                 self.loom_head = stack.enter_context(factory(
-                    arch=hip_target_arch_for_backend(target.backend), runtime=rt))
+                    arch=arch, runtime=rt))
                 self.pad = alloc(16 * 2048 * 2)
                 rt.memset(self.pad.ptr, 0, self.pad.nbytes)
             self.resources = stack.pop_all()
@@ -197,15 +206,21 @@ class Qwen4DFlash2Draft:
         self.lookup(self.ids.ptr, self.embedding, m.block_hidden_a.ptr, 8, 2048, m.vocab_size,
                     runtime=self.runtime)
         hidden = m.forward_device(self.positions)
-        if self.loom_head is None:
+        if self.loom_head is None and self.wide_linear is not None:
+            bf16_to_f32(hidden, self.wide.ptr, 7 * 2048, runtime=self.runtime)
+            self.wide_linear(self.wide.ptr, self.head, m.logits.ptr, 7, 2048, m.vocab_size, runtime=self.runtime)
+        elif self.loom_head is None:
             self.linear(hidden, self.head, m.logits.ptr, 7, 2048, m.vocab_size, runtime=self.runtime)
         else:
             m._d2d(self.pad.ptr, hidden, 7 * 2048 * 2)
             self.loom_head.launch(self.pad.ptr, self.head, m.logits.ptr, 7)
         path, scores = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32))
         if self.adaptive:
-            draft_n_max = chain_length(scores, draft_n_max)
+            draft_n_max = chain_length(scores, draft_n_max, self.fixed_rows)
         return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
+
+    def read_checked_tokens(self, tokens, target_hidden_rows, previous_hidden):
+        """Nothing to do after copied drafts: ``trim`` reads what the target's check left in the taps."""
 
     def close(self):
         self.resources.close()
@@ -267,8 +282,9 @@ class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
             target.mixed_taps = previous
 
 
-register_speculative_provider(
-    SpeculativeProviderKey(Qwen4DFlash2Provider.provider_name, 'qwen4_exp_gguf',
-                           'hip_gfx1100', QWEN4_35B_A3B_QUANT),
-    Qwen4DFlash2Provider, candidate_budget=7,
-)
+for _backend in ('hip_gfx1100', 'hip_gfx1151'):
+    register_speculative_provider(
+        SpeculativeProviderKey(Qwen4DFlash2Provider.provider_name, 'qwen4_exp_gguf',
+                               _backend, QWEN4_35B_A3B_QUANT),
+        Qwen4DFlash2Provider, candidate_budget=7,
+    )

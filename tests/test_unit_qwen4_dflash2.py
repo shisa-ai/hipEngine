@@ -89,6 +89,9 @@ def test_a_confident_draft_is_verified_whole_and_a_doubtful_one_is_cut():
     assert chain_length(_scores(0.95, 0.95, 0.1, 0.99, 0.99, 0.99, 0.99), 7) == 2
     # One token always goes along: a cycle verifies at least two rows.
     assert chain_length(_scores(*[0.0667] * 7), 7) == 1
+    # Where a check costs less beside one more row, an unsure draft is left out sooner.
+    unsure = _scores(0.9, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6)
+    assert chain_length(unsure, 7, 2.0) < chain_length(unsure, 7, 14.0)
 
 
 def test_scores_that_are_not_finite_do_not_choose():

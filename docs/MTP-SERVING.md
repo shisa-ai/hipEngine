@@ -26,7 +26,7 @@ does not make an arbitrary target and draft checkpoint compatible.
 | `dflash2` | [Qwen3.8-27B `Q4_K_M` GGUF](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) with its DFlash2 drafter on `hip_gfx1151`. Serves ordinary requests by default, one at a time. |
 | `dspark` | [Inkling 2 Mini GGUF](model-cards/MODEL-INKLING2-MINI.md), both AMD backends. Keep verification non-streaming. |
 | `dspine`, `eagle4` | Qwen3.5 `Q4_K_M` GGUF on `hip_gfx1151`, with a compatible feature drafter for greedy generation. |
-| `qwen4_exp_dflash2` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md#artifact) with a matching DFlash2 GGUF on `hip_gfx1100` only. |
+| `qwen4_exp_dflash2` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md#artifact) with a matching DFlash2 GGUF, on both AMD backends. Used without options where the target has no MTP head. |
 | `qwen4_exp_mtp` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) with an explicit matching head. Do not infer a speedup from the presence of the head. |
 
 See the [server examples](API.md) for configuration and request bodies. The

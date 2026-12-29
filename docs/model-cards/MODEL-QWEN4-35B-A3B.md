@@ -23,15 +23,21 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
   up experts, Q6_K / Q5_K down experts, Q8_0 dense weights, IQ4_NL token
   embedding, Q6_K output head
 - shard 2: the n-gram table only (`per_layer_token_embd.weight`, IQ4_NL)
-- optional: a Q8 MTP head or, on `gfx1100`, a matching DFlash2 GGUF
+- optional: a Q8 MTP head or a matching DFlash2 GGUF
 - optional: a BF16 vision encoder (untested for this model)
 
 An MTP head in the repository's `MTP` folder, or beside the target, is loaded
-without options. To draft with DFlash2 on `gfx1100`, pass its file as `draft_model`
+without options. To draft with DFlash2, pass its file as `draft_model`
 to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
 `SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
 `gfx1151` also drafts greedy requests that do not ask for it, while they run alone;
 on `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
+
+On a Radeon 8060S (`gfx1151`) with UD-Q4_K_XL, DFlash2 decodes nine short prompts at
+89.7 tok/s against 84.3 for the MTP head: faster on code, math, JSON and quoting,
+slower on a story. Answers about a 5,300-token document start 0.4 to 0.6 s sooner and
+then decode about 10 % slower
+([measurements](../../benchmarks/experiments/2026-12-29-qwen4-dflash2-gfx1151-t4Lq9WcVx2Ns.md)).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of

@@ -149,7 +149,7 @@ def headers(monkeypatch):
         lambda infos, *, layout: SimpleNamespace(passed=infos[0].path.name.startswith("mtp-ok")))
 
 
-def test_a_shipped_block_drafter_is_used_on_gfx1100_without_a_head(tmp_path, headers) -> None:
+def test_a_shipped_block_drafter_is_used_without_a_head(tmp_path, headers) -> None:
     shard_dir = _target(tmp_path)
     head = _touch(shard_dir.parent / "MTP" / "mtp-ok.gguf")
     block = _touch(shard_dir.parent / "MTP" / "dflash-model.gguf")
@@ -167,4 +167,4 @@ def test_a_shipped_block_drafter_is_used_on_gfx1100_without_a_head(tmp_path, hea
     assert owner("hip_gfx1100", draft_model=str(head)) == ("qwen4_exp_mtp", str(head))
     head.unlink()
     assert owner("hip_gfx1100") == ("qwen4_exp_dflash2", str(block.resolve()))
-    assert owner("hip_gfx1151") == (None, None)
+    assert owner("hip_gfx1151") == ("qwen4_exp_dflash2", str(block.resolve()))
