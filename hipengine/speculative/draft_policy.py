@@ -64,6 +64,8 @@ class CopyDrafts:
         self._prompt = tuple(int(token) for token in prompt_ids)
         self._least = SAMPLED_MIN_MATCH if sampled else MIN_MATCH
         self._seen = 0
+        self._offered = 0  # Tokens of the last proposal.
+        self._counts = dict.fromkeys(("calls", "hit_cycles", "proposed_tokens", "accepted_tokens"), 0)
 
     def propose(
         self, generated: Sequence[int], limit: int, *, first: int | None = None, sure: bool = False,
@@ -75,8 +77,14 @@ class CopyDrafts:
         a short match, for a drafter that would have to run first to say what it thinks.
         """
 
+        copied = self._propose(generated, limit, first, sure)
+        self._offered = len(copied)
+        return copied
+
+    def _propose(self, generated: Sequence[int], limit: int, first: int | None, sure: bool) -> tuple[int, ...]:
         if limit < 1 or len(generated) < self._least:
             return ()
+        self._counts["calls"] += 1
         if not self._seen:
             self._lookup.propose((*self._prompt, int(generated[0])), limit)
             self._prompt, self._seen = (), 1
@@ -89,13 +97,24 @@ class CopyDrafts:
             return ()
         return copied if len(copied) <= UNSURE_COPY else self._lookup.propose_extension((), UNSURE_COPY)
 
-    def observe(self, accepted: int) -> None:
-        """Say how many of the proposed tokens were right, if any were proposed and checked."""
+    def observe(self, accepted: int, checked: int | None = None) -> None:
+        """Say how many of the proposed tokens were right, of the first ``checked`` or of all.
 
-        self._lookup.observe(accepted)
+        Only a proposal that was checked is reported. One that the drafter did not use is
+        not, so the counters leave it out.
+        """
+
+        checked = self._offered if checked is None else int(checked)
+        self._lookup.observe(accepted, checked)
+        self._offered = 0
+        if checked:
+            for name, count in (("hit_cycles", 1), ("proposed_tokens", checked), ("accepted_tokens", int(accepted))):
+                self._counts[name] += count
 
     def diagnostics(self) -> dict[str, Any]:
-        return self._lookup.diagnostics()
+        """``calls`` that searched, and the copies that were really checked: cycles, tokens and right ones."""
+
+        return {**self._lookup.diagnostics(), **self._counts}
 
 
 __all__ = ["COPIED_DRAFTS", "ChainPolicy", "CopyDrafts", "top_probability"]

@@ -312,6 +312,20 @@ def test_copied_drafts_skip_the_draft_layer_until_the_target_has_checked_them(mo
     assert len(policies) == 2
 
 
+def test_draft_time_is_only_that_of_cycles_that_drafted(monkeypatch):
+    from hipengine.generation import qwen4_exp_mtp
+
+    offers = iter([(), (13, 14)])
+    monkeypatch.setattr(qwen4_exp_mtp, 'CopyDrafts', lambda *_, **__: SimpleNamespace(
+        propose=lambda generated, limit: next(offers, ()), observe=lambda accepted: None, diagnostics=dict))
+    draft = _DraftRunner()
+    draft.read_checked_tokens = lambda tokens, rows, before: draft.trim(draft.position + len(tokens))
+    provider, _, _ = _provider(draft=draft, runner=_BatchedTargetRunner((10, 11, 12, 13, 14, 15, 16)))
+    steps, result = _drain(provider.iter_generate((1, 2), _request(max_tokens=6)))
+    assert draft.propose_calls == 1 and [len(step.cycle.candidates) for step in steps[1:]] == [2, 2]
+    assert result.telemetry.diagnostics["phase_census"]["draft_stages_ms"] == draft.last_proposal_stage_timings_ms != {}
+
+
 def test_a_cycle_without_a_draft_worth_a_check_is_a_plain_step():
     draft = _DraftRunner()
     draft.gives_probabilities = True

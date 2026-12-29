@@ -64,6 +64,34 @@ def test_a_drafter_that_did_not_run_yet_copies_only_after_a_long_match():
     assert CopyDrafts(prompt).propose(prompt[:30], 7, sure=True) == tuple(prompt[30:37])
 
 
+def test_only_copies_that_were_checked_are_counted():
+    prompt = tuple(range(100, 200))
+
+    def counts(drafts):
+        return tuple(drafts.diagnostics()[name] for name in ("calls", "hit_cycles", "proposed_tokens", "accepted_tokens"))
+
+    # Seven tokens are found after a short match, and four are offered.
+    drafts = CopyDrafts(prompt)
+    assert len(drafts.propose(prompt[:14], 7)) == UNSURE_COPY and counts(drafts) == (1, 0, 0, 0)
+    drafts.observe(3)
+    assert counts(drafts) == (1, 1, UNSURE_COPY, 3)
+    # None are offered where the drafter disagrees, or has not run.
+    drafts = CopyDrafts(prompt)
+    assert drafts.propose(prompt[:14], 7, first=7) == () == drafts.propose(prompt[:15], 7, sure=True)
+    assert counts(drafts) == (2, 0, 0, 0)
+    # The drafter leaves one offer and shortens the next two, one of them to nothing.
+    drafts = CopyDrafts(prompt)
+    assert len(drafts.propose(prompt[:30], 7)) == 7 == len(drafts.propose(prompt[:31], 7))
+    drafts.observe(3, checked=3)
+    assert counts(drafts) == (2, 1, 3, 3)
+    drafts.propose(prompt[:35], 7)
+    drafts.observe(0, checked=0)
+    assert counts(drafts) == (3, 1, 3, 3)
+    drafts.propose(prompt[:36], 7)
+    with pytest.raises(ValueError):
+        drafts.observe(3, checked=2)
+
+
 def test_probability_of_the_best_token_from_the_best_score_of_every_block():
     from hipengine.speculative.draft_policy import top_probability
 

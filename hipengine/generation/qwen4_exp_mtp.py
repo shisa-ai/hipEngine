@@ -472,9 +472,10 @@ class Qwen4ExpMTPTextProvider:
                 compact_output=True,
             )
             record_phase("proposal", proposal_started)
-            for name, elapsed_ms in getattr(
+            # The drafter does not run for a copy, and its last timings are of an earlier cycle.
+            for name, elapsed_ms in ({} if copied else getattr(
                 draft_runner, "last_proposal_stage_timings_ms", {}
-            ).items():
+            )).items():
                 phase_ms[name] = phase_ms.get(name, 0.0) + float(elapsed_ms)
             candidates = proposal.candidates
             accepted = 0

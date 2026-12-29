@@ -248,7 +248,7 @@ class DFlash2Cycle:
         self.copies = copies
         self.tap_layers = [int(layer) for layer in native.config.target_layer_ids]
         self.root: int | None = None
-        self.accepted = self.proposed = self.cycles = self.copy_cycles = 0
+        self.accepted = self.proposed = self.cycles = self.copy_cycles = self.draft_forwards = 0
         self.graph_cycles = self.shared_checks = self.logits_rows = 0
         self.elapsed = 0.0
         self.stage_s = dict.fromkeys(STAGES, 0.0)
@@ -263,7 +263,7 @@ class DFlash2Cycle:
         count = len(self.control.output_ids)
         return {
             "output_ids": list(self.control.output_ids), "elapsed_s": self.elapsed, "finished": finished,
-            "draft_forwards": self.cycles - self.copy_cycles, "graph_verify_cycles": self.graph_cycles,
+            "draft_forwards": self.draft_forwards, "graph_verify_cycles": self.graph_cycles,
             "mean_acceptance": self.accepted / self.proposed if self.proposed else 0.0,
             "accepted_per_draft": self.accepted / self.cycles if self.cycles else 0.0,
             "copy_cycles": self.copy_cycles,
@@ -297,6 +297,7 @@ class DFlash2Cycle:
         else:
             if self._ids_buf is None:
                 self._ids_buf = malloc(int(self.native.block_size) * 8, runtime=self.runtime)
+            self.draft_forwards += 1
             drafts = _propose(
                 self.session, self.native, self._ids_buf, self.root, self.runtime,
                 common_tokens([*self._recent, *self.control.output_ids], self.native.vocab_size)).first(self.most)
@@ -355,8 +356,8 @@ class DFlash2Cycle:
         self.stage_s["append"] += ended - appending
         self.elapsed += ended - started
         if drafts.copied:
-            self.copies.observe(k)
-            self.copy_cycles += 1
+            self.copies.observe(k, len(tokens))
+            self.copy_cycles += bool(tokens)
         self.accepted += k
         self.proposed += len(tokens)
         self.cycles += 1

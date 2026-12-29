@@ -425,7 +425,7 @@ def test_copied_drafts_leave_the_drafter_and_the_reply_as_they_should_be(monkeyp
             offers.append(len(copied))
             return tuple(copied)
 
-        def observe(self, accepted):
+        def observe(self, accepted, checked):
             assert accepted in (2, offers[-1], offers[-1] - 1)
 
     monkeypatch.setattr("hipengine.speculative.draft_policy.CopyDrafts", Copies)
