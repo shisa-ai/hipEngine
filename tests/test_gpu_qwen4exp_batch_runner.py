@@ -1430,6 +1430,11 @@ def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_mode
 
     batch = _batch(two_qsa_model, slots=3, check_rows=12)
     try:
+        # Graphs are recorded per row count, so what the experts' kernels write to must fit all of them at once.
+        for scratch in (batch.gdn_scratch.moe, batch.qsa_scratch.moe):
+            kept = scratch.group_risk_count, scratch.group_risk_indices
+            assert scratch.ensure_group_risk_buffers(
+                compact_rows=12 * fixture.TOP_K, out_features_total=max(fixture.HIDDEN, 2 * fixture.FFN)) == kept
         owners = [batch.admit(slot) for slot in range(3)]
         chains = {0: [3, 9, 27], 1: [4, 16, 7, 28], 2: [5]}
         together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)

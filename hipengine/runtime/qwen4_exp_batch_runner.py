@@ -1467,6 +1467,10 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self.qsa_scratch = qsa_scratch
         self._owned.append(qsa_scratch)
+        for layer_scratch in (gdn_scratch, qsa_scratch):
+            layer_scratch.moe.keep_risk_buffers(
+                rows=self.row_capacity, top_k=cfg.expert_used_count, hidden=cfg.hidden_size,
+                ffn=cfg.expert_feed_forward_length)
         if self._ple_layers:
             ple_scratch = Qwen4ExpPLEScratch.allocate(
                 rows=self.row_capacity,

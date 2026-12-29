@@ -2393,6 +2393,7 @@ class Qwen4ExpMoEScratch:
     group_risk_count: DeviceBuffer | None = None
     group_risk_indices: DeviceBuffer | None = None
     risk_generation: int = 0
+    risk_buffers_stay: bool = False
 
     @classmethod
     def allocate(
@@ -2512,6 +2513,8 @@ class Qwen4ExpMoEScratch:
             or self.group_risk_indices is None
             or self.group_risk_indices.nbytes < capacity * DType.INT32.itemsize
         ):
+            if self.risk_buffers_stay:
+                raise RuntimeError("Qwen4Exp MoE risk buffers cannot grow: recorded launches point to them")
             if self.group_risk_indices is not None:
                 free(self.group_risk_indices, runtime=self.runtime)
             if self.group_risk_count is not None:
@@ -2522,6 +2525,17 @@ class Qwen4ExpMoEScratch:
             self.group_risk_indices = malloc(
                 capacity * DType.INT32.itemsize, runtime=self.runtime)
         return self.group_risk_count, self.group_risk_indices
+
+    def keep_risk_buffers(self, *, rows: int, top_k: int, hidden: int, ffn: int) -> None:
+        """Allocate them for all ``rows`` now, so that they never move.
+
+        For an owner that records its launches at several row counts. A graph keeps the address it was
+        recorded with, and growing frees that.
+        """
+
+        self.ensure_group_risk_buffers(
+            compact_rows=int(rows) * int(top_k), out_features_total=max(int(hidden), 2 * int(ffn)))
+        self.risk_buffers_stay = True
 
 
 @dataclass(frozen=True)
