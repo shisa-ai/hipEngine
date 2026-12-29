@@ -173,7 +173,7 @@ def test_a_run_reports_what_it_cost(service, tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(speed, "SAMPLE_S", 0.02)
     service.answer = slow
-    assert _cli(service, tmp_path / "run") == 0
+    assert _cli(service, tmp_path / "run", "--concurrency", "4") == 0
     cost = json.loads((tmp_path / "run" / "summary.json").read_text())["speed"]
     assert (cost["prompt_tokens"], cost["cached_tokens"]) == (20, 8)
     assert (cost["completion_tokens"], cost["accepted_draft_tokens"]) == (28, 12)
