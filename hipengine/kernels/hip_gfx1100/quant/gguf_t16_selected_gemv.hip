@@ -3032,9 +3032,9 @@ void q4_k_t16_dense_single_local32_residual_gemv_kernel(
 
 // Exact compact-T16 small-B rowtile. The local32 arithmetic stays identical
 // to q4_k_t16_dense_single_local32_gemv_kernel, but each decoded weight is
-// reused across verifier rows 2-4 while every row retains its own ordered FMA
+// reused across verifier rows 2-8 while every row retains its own ordered FMA
 // stream and wave32 reduction tree.
-template <typename scalar_t, int ROW_TILE, int kTileCols>
+template <typename scalar_t, int ROW_TILE, int kTileCols, bool PackedLoad = false>
 __device__ __forceinline__ void q4_k_t16_dense_rowtile_accumulate(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ tiles,
@@ -3102,7 +3102,14 @@ __device__ __forceinline__ void q4_k_t16_dense_rowtile_accumulate(
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int k_in_block = k_lane_base + j;
-      const int lane32 = k_in_block & 31;
+      // Each wave in the two-wave tile owns four consecutive, aligned bytes.
+      const uint8_t* group = tile + Q4_T16_Q_OFFSET +
+          k_in_block * (T16_COLS / 2) + col_base / 2;
+      uint32_t word = 0;
+      if constexpr (PackedLoad) {
+        static_assert(kTileCols == 8);
+        word = *reinterpret_cast<const uint32_t*>(group);
+      }
       float weight[kTileCols];
 #pragma unroll
       for (int local_pair = 0;
@@ -3110,12 +3117,9 @@ __device__ __forceinline__ void q4_k_t16_dense_rowtile_accumulate(
            ++local_pair) {
         const int local_col0 = local_pair * 2;
         const int local_col1 = local_col0 + 1;
-        const int col0 = col_base + local_col0;
-        const int q_index =
-            Q4_T16_Q_OFFSET +
-            (sb * Q4_SUBBLOCK + lane32) * (T16_COLS / 2) +
-            (col0 >> 1);
-        const uint8_t packed = tile[q_index];
+        const uint8_t packed = PackedLoad
+            ? static_cast<uint8_t>(word >> (8 * local_pair))
+            : group[local_pair];
         weight[local_col0] =
             static_cast<float>(packed & 0x0Fu) *
                     scale[local_col0] -
@@ -3351,7 +3355,7 @@ void q4_k_t16_dense_rowtile16_w2_gemv_kernel(
   const int lane = threadIdx.x & 31;
   const int64_t out_group = blockIdx.x * 2 + wave;
   float acc[ROW_TILE][kTileCols];
-  q4_k_t16_dense_rowtile_accumulate<scalar_t, ROW_TILE, kTileCols>(
+  q4_k_t16_dense_rowtile_accumulate<scalar_t, ROW_TILE, kTileCols, true>(
       x, tiles, lane, in_features, out_group, acc);
 
 #pragma unroll
@@ -8089,7 +8093,7 @@ int launch_q4_dense_rowtile16_w2(
     int64_t out_features,
     hipStream_t stream) {
   if (!x || !tiles || !out ||
-      (rows != 2 && rows != 3 && rows != 4 && rows != 6 && rows != 8) ||
+      rows < 2 || rows > 8 ||
       in_features <= 0 || (in_features % QK_K) != 0 ||
       out_features <= 0 || (out_features % T16_COLS) != 0) {
     return hipErrorInvalidValue;
@@ -8109,7 +8113,9 @@ int launch_q4_dense_rowtile16_w2(
     Q4_T16_DENSE_ROWTILE16_W2_CASE(2);
     Q4_T16_DENSE_ROWTILE16_W2_CASE(3);
     Q4_T16_DENSE_ROWTILE16_W2_CASE(4);
+    Q4_T16_DENSE_ROWTILE16_W2_CASE(5);
     Q4_T16_DENSE_ROWTILE16_W2_CASE(6);
+    Q4_T16_DENSE_ROWTILE16_W2_CASE(7);
     Q4_T16_DENSE_ROWTILE16_W2_CASE(8);
     default:
       return hipErrorInvalidValue;

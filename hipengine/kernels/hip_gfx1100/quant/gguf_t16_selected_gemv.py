@@ -1437,6 +1437,22 @@ def gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu_bf16_b
         )
 
 
+def gguf_q4_k_t16_verify_bf16_bf16_out(
+    x_ptr: int, tiles_ptr: int, out_ptr: int, rows: int,
+    in_features: int, out_features: int, **kwargs,
+) -> None:
+    """Keep the decode reduction tree while varying work per block on gfx1100."""
+    # Narrow projections need more independent blocks. For wide projections
+    # pair adjacent waves once enough rows reuse each decoded weight.
+    if out_features <= 1024:
+        launch = gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out
+    elif rows >= 4:
+        launch = gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out
+    else:
+        launch = gguf_q4_k_t16_dense_rowtile_bf16_bf16_out
+    launch(x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, **kwargs)
+
+
 def gguf_q4_k_t16_dense_rowtile_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -1495,8 +1511,6 @@ def gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out(
     """Launch the exact two-wave 16-column geometry."""
 
     _check_dense_q4_t16_rowtile_shape(rows, in_features, out_features, max_rows=8)
-    if rows not in {2, 3, 4, 6, 8}:
-        raise ValueError("dense Q4 T16 rowtile16-w2 requires rows in {2,3,4,6,8}")
     lib = library or _t16_selected_gemv_library()
     rt = runtime or get_hip_runtime()
     fn = getattr(lib, _Q4_DENSE_ROWTILE16_W2_BF16)
@@ -5000,7 +5014,7 @@ def register_gguf_t16_selected_gemv_kernels(*, replace: bool = True) -> None:
             "gguf_q4_k_t16_v1",
             "dense_rowtile_gemv_bf16_bf16_out",
         ),
-        gguf_q4_k_t16_dense_rowtile_bf16_bf16_out,
+        gguf_q4_k_t16_verify_bf16_bf16_out,
         replace=replace,
     )
     register(
@@ -5719,6 +5733,7 @@ __all__ = [
     "gguf_q4_k_t16_dense_dual_interleaved_tile2_local32_silu_bf16_bf16_out",
     "gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out",
     "gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out",
+    "gguf_q4_k_t16_verify_bf16_bf16_out",
     "gguf_q4_k_t16_dense_rowtile_bf16_bf16_out",
     "gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out",
     "gguf_q4_k_t16_dense_rowtile16_w2_grouped_rows6_bf16_bf16_out",
