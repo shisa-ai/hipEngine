@@ -409,7 +409,15 @@ class MuseGlimmerDFlashTextProvider:
 
         decode_started = time.perf_counter()
         self.last_prefill_seconds = decode_started - started
-        while len(generated) < request.max_tokens:
+        if integer:
+            # Prefill already selected this token. Its KV belongs to row zero
+            # of the first verification, just like later correction tokens.
+            raise_if_generation_stop_requested(request)
+            generated.append(first)
+            self.counters.committed += 1
+            pending_root = last_committed = first
+            _stop_check(first)
+        while finish_reason != "stop" and len(generated) < request.max_tokens:
             raise_if_generation_stop_requested(request)
             cycle_start = time.perf_counter()
             root_rows = 1 if pending_root is not None else 0

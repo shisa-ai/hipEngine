@@ -390,6 +390,15 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert session._int8_verify is None
         provider = gen._speculative_provider
         assert provider.counters.tree_forwards > 0
+        drafts = provider.counters.draft_forwards
+        seed = first.generated_token_ids[0]
+        for limit, stops, reason in ((1, (), 'length'), (8, (seed,), 'stop')):
+            short, = llm.generate_speculative_detailed([ids], SamplingParams(
+                temperature=0, max_tokens=limit, ignore_eos=True, stop_token_ids=stops))
+            assert tuple(short.generated_token_ids) == (seed,)
+            assert short.finish_details.reason == reason
+            assert provider.counters.draft_forwards == drafts
+            assert tuple(session.history) == ids
         assert any(key[0] == 16 and key[-2:] == ('uniform_int8', 'tree')
                    for key in session._verify_graph_exec)
         assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
