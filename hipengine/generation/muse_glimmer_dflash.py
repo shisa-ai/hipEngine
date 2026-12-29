@@ -424,6 +424,18 @@ class MuseGlimmerDFlashTextProvider:
             # Reserve one slot for the correction/bonus. A full draft may no
             # longer fit even though the request fits the target context.
             room = session.max_context - length - root_rows
+            if (integer and room >= 16 and len(generated) + 1 == request.max_tokens
+                    and self._supports_tree(16) and session.can_verify_tree(tap_layers, 16)):
+                # Only the root's causal prediction is visible. Reuse the full
+                # chain graph; the fast cleanup below discards all padded KV.
+                picks, _ = session.verify_greedy_with_taps(
+                    [pending_root] * 16, tap_layers, tap_destination=drafter.tap_destination,
+                )
+                self.counters.target_forwards += 1
+                self.counters.committed += 1
+                generated.append(int(picks[0]))
+                _stop_check(generated[-1])
+                break
             if room == 1:
                 if pending_root is not None:
                     verify = session.verify_with_taps if processed else session.verify_greedy_with_taps

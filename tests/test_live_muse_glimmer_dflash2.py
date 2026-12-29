@@ -399,6 +399,11 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             assert short.finish_details.reason == reason
             assert provider.counters.draft_forwards == drafts
             assert tuple(session.history) == ids
+        pair, = llm.generate_speculative_detailed([ids], SamplingParams(
+            temperature=0, max_tokens=2, ignore_eos=True))
+        assert pair.generated_token_ids == first.generated_token_ids[:2]
+        assert provider.counters.draft_forwards == drafts
+        assert tuple(session.history) == ids and drafter.context_length == len(ids)
         assert any(key[0] == 16 and key[-2:] == ('uniform_int8', 'tree')
                    for key in session._verify_graph_exec)
         assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
