@@ -87,6 +87,63 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
     assert np.isfinite(actual).all() and error <= 1e-5
 
 
+@pytest.mark.parametrize('k,widths', [
+    (256, (16, 32)), (512, (1040, 1056)), (6656, (1024, 1008, 16)),
+    (6656, (1056, 256, 256, 1056)), (6656, (1040, 1024, 1040)), (6656, (2048, 2048)),
+])
+def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('gfx1100 compact verifier')
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, malloc
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import (
+        prepare, project_bf16, project_group_bf16, workspace_bytes,
+    )
+    from hipengine.loading.materialize import float_array_to_bf16_bits
+
+    rng = np.random.default_rng(k + sum(widths))
+    x = float_array_to_bf16_bits(rng.standard_normal((16, k)).astype(np.float32))
+    rows = (x.astype(np.uint32) << 16).view(np.float32).reshape(16, -1, 256)
+    scales = np.abs(rows).max(axis=2, keepdims=True) / np.float32(127)
+    quantized = (np.rint(rows / scales).astype(np.float64) * scales).reshape(16, k)
+    with ExitStack() as stack:
+        def upload(a):
+            buf = malloc(a.nbytes)
+            stack.callback(free, buf)
+            copy_host_array_to_device(buf, a)
+            return buf
+
+        scratch = upload(np.zeros(workspace_bytes(16, k), np.uint8))
+        prepare(upload(x).ptr, scratch.ptr, 16, k)
+        segments, checks = [], []
+        for n in widths:
+            tiles = rng.integers(256, size=(n // 16, k // 256, 2176), dtype=np.uint8)
+            factors = tiles[..., :128].view(np.float32).reshape(n // 16, k // 256, 2, 16)
+            factors[:] = rng.uniform(.001, .02, factors.shape)
+            packed = tiles[..., 128:].reshape(n // 16, k // 256, 32, 16, 4)
+            codes = np.stack((packed & 15, packed >> 4), axis=3).transpose(0, 4, 1, 2, 3, 5)
+            scale, minimum = factors.transpose(2, 0, 3, 1)
+            weights = codes.reshape(n, k // 256, 256) * scale.reshape(n, -1, 1) - minimum.reshape(n, -1, 1)
+            reference = quantized @ weights.reshape(n, k).astype(np.float64).T
+            w, y = upload(tiles), upload(np.zeros((16, n), np.uint16))
+            project_bf16(scratch.ptr, w.ptr, y.ptr, 16, k, n)
+            baseline = np.empty((16, n), np.uint16)
+            copy_device_to_host(baseline.ctypes.data, y)
+            segments.append((w.ptr, y.ptr, n))
+            checks.append((y, baseline, reference))
+        for poison in (0xffff, 0):
+            for y, baseline, _ in checks:
+                copy_host_array_to_device(y, np.full_like(baseline, poison))
+            project_group_bf16(scratch.ptr, segments, 16, k)
+            for y, baseline, reference in checks:
+                got = np.empty_like(baseline)
+                copy_device_to_host(got.ctypes.data, y)
+                np.testing.assert_array_equal(got, baseline)
+                delta = (got.astype(np.uint32) << 16).view(np.float32) - reference
+                error = np.linalg.norm(delta) / np.linalg.norm(reference)
+                print(k, got.shape, 'rel_l2', error, 'max_abs', np.abs(delta).max())
+                assert np.isfinite(delta).all() and error <= 8e-3
+
+
 def _check_dense_consumers(a, resident, compact, rows, k, n, x, weights, upload, rt):
     """The fast model also runs ordinary decode, exact sampling and prompt prefill."""
     from hipengine.core.memory import copy_device_to_host

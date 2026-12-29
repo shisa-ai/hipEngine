@@ -52,6 +52,24 @@ def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtim
     _project('uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
+def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=None):
+    """Project two to four compact matrices sharing a prepared 16-row input."""
+    count = len(segments)
+    if rows != 16 or not 2 <= count <= 4:
+        raise ValueError('expected 16 rows and two to four projections')
+    for _, _, n in segments:
+        _validate_projection(544, rows, hidden, n)
+    tiles, outs, widths = zip(*segments)
+    if min(widths) <= 1024 and any(n > 1024 and n % 32 for n in widths):
+        # A mixed group pairs wide tiles. Never pad past the final column.
+        for w, y, n in segments:
+            project_bf16(scratch, w, y, rows, hidden, n, stream=stream, runtime=runtime)
+        return
+    fn = signed_kernel_fn(_library(), 'uniform_group_bf16', (_P, _P, _P, _P, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(scratch, (_P * count)(*tiles), (_P * count)(*outs),
+                                               (_I * count)(*widths), count, hidden, stream)))
+
+
 def exact(x, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None, library=None):
     if not 1 <= rows <= 8:
         raise ValueError('expected one to eight exact projection rows')
@@ -87,6 +105,7 @@ for variant, kernel in (
     ('t16_wmma_prefill_fp16_in_bf16_out', partial(prefill, half_input=True)),
 ):
     register(KernelKey('hip_gfx1100', 'linear', UNIFORM_WMMA, variant), kernel, replace=True)
+register(KernelKey('hip_gfx1100', 'linear_group', UNIFORM_WMMA, RESIDENT_VARIANT), project_group_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'group_int8'), prepare, replace=True)

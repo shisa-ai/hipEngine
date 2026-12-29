@@ -118,6 +118,7 @@ class UniformVerifier:
     max_rows: int
     max_k: int
     max_n: int
+    project_group: Callable | None = None
 
     def fits(self, weight, rows, k, n):
         return (weight.spec.uniform_t16 and rows <= self.max_rows
@@ -214,7 +215,11 @@ class MuseGlimmerResidentSession:
             n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
             scratch = self._scratch.alloc(work_bytes, self.runtime)
-            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n)
+            quant = eligible[0].spec.quant_key
+            group = None
+            if is_registered(KernelKey(self.backend, 'linear_group', quant, variant)):
+                group = resolve(backend=self.backend, layer='linear_group', quant=quant, variant=variant)
+            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n, group)
         self._int8_verify = self._uniform_workspace
         try:
             yield
@@ -1644,6 +1649,12 @@ class MuseGlimmerResidentSession:
 
     def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
         verifier = self._int8_verify if self._exact_multirow else None
+        if (verifier is not None and verifier.project_group is not None and rows == 16
+                and 2 <= len(items) <= 4 and all(w.spec.uniform_t16 for w, _, _ in items)):
+            segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
+            verifier.prepare(x_ptr, verifier.work, rows, in_features, **kw)
+            verifier.project_group(verifier.work, segments, rows, in_features, **kw)
+            return
         prepared = False
         for weight, out_ptr, n in items:
             if verifier is not None and weight.spec.uniform_t16:

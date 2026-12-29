@@ -138,6 +138,35 @@ def test_draft_preparation_is_local_to_matching_projection_group(monkeypatch):
     assert fallback.call_count == 2
 
 
+@pytest.mark.parametrize('rows,count,enabled', [
+    (1, 4, False), (15, 4, False), (16, 1, False), (16, 2, True),
+    (16, 3, True), (16, 4, True), (16, 5, False), (17, 2, False), (32, 2, False),
+])
+def test_uniform_verifier_groups_full_tiles_only(rows, count, enabled):
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    s = object.__new__(Session)
+    s._exact_multirow = True
+    s.backend = 'hip_gfx1100'
+    prep, project, group = Mock(), Mock(), Mock()
+    s._int8_verify = UniformVerifier(prep, project, 123, 32, 256, 4096, group)
+    items = []
+    for i in range(count):
+        w = Mock()
+        w.spec.uniform_t16 = True
+        w.allocation.return_value.tensor.ptr = 11 + i
+        items.append((w, 21 + i, 16 << i))
+    kw = {'stream': 42, 'runtime': Mock()}
+    s._block_linears(7, 256, items, rows=rows, kw=kw)
+    prep.assert_called_once_with(7, 123, rows, 256, **kw)
+    if enabled:
+        group.assert_called_once_with(123, [(11 + i, 21 + i, 16 << i) for i in range(count)], rows, 256, **kw)
+        project.assert_not_called()
+    else:
+        group.assert_not_called()
+        assert project.call_count == count
+
+
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
     from hipengine.runtime import muse_glimmer as module
     from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec
@@ -149,13 +178,15 @@ def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkey
     prep, project, cast, exact = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(module, 'launch_gguf_linear_exact_rows', exact)
     monkeypatch.setattr('hipengine.kernels.hip_gfx1100.convert.cast.f32_to_bf16', cast)
-    session._int8_verify = module.UniformVerifier(prep, project, 123, 32, 256, 16)
+    group = Mock()
+    session._int8_verify = module.UniformVerifier(prep, project, 123, 32, 256, 16, group)
     def weight(uniform, ptr):
         return SimpleNamespace(spec=MuseGlimmerWeightSpec('gguf_q4_k_t16_v1', 'gguf_q4_k_t16_v1', uniform),
                                allocation=lambda name: SimpleNamespace(tensor=SimpleNamespace(ptr=ptr)))
     items = [(weight(True, 11), 21, 16), (weight(False, 12), 22, 16), (weight(True, 13), 23, 16)]
     for _ in range(2):
         session._block_linears(7, 256, items, rows=16, kw={'stream': 42, 'runtime': session.runtime})
+    group.assert_not_called()
     assert prep.call_count == 2  # Same scratch address, new activations in the next group.
     assert [c.args[1] for c in project.call_args_list] == [11, 13, 11, 13]
     assert all(c.kwargs['stream'] == 42 for c in project.call_args_list)

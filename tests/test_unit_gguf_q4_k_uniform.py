@@ -103,6 +103,20 @@ def test_uniform_integer_kernel_registration_and_index_limits():
             quant.uniform_q4_k_project(0, 0, 0, 16, 256, outputs)
 
 
+def test_grouped_integer_projection_validates_all_segments_before_launch():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, project_group_bf16
+    from hipengine.kernels.registry import resolve
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    assert resolve(backend='hip_gfx1100', layer='linear_group', quant=UNIFORM_WMMA,
+                   variant=RESIDENT_VARIANT) is project_group_bf16
+    for m, k, widths in [(15, 256, [16, 16]), (17, 256, [16, 16]), (16, 257, [16, 16]),
+                         (16, 256, [16]), (16, 256, [16] * 5), (16, 256, [16, 0]),
+                         (16, 256, [16, 32, 17]), (16, 256, [16, 16, 32, 1 << 30])]:
+        with pytest.raises(ValueError):
+            project_group_bf16(1, [(2, 3, n) for n in widths], m, k)
+
+
 def test_compact_exact_and_prefill_guard_their_launch_shapes():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import exact, prefill
 
