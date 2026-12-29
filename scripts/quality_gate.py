@@ -536,6 +536,12 @@ def _force_session(generator: Any, prompt: Sequence[int], gold: Sequence[int]) -
 
 def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[GoldItem]
                  ) -> tuple[list[dict[str, Any]], dict[str, list[list[int]]]]:
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    # Muse has no reasoning-off mode. Use the lowest supported effort for
+    # both arms, without changing how a caller's explicit off request behaves.
+    controls = ({'reasoning_strength': 'low'} if isinstance(generator, MuseGlimmerGGUFGenerator)
+                else {'enable_thinking': False})
     inkling = _inkling_session_api(generator)
     if not inkling and not callable(getattr(generator, 'render_chat_prompt', None)):
         raise GateError(f"{type(generator).__name__} has no render_chat_prompt")
@@ -547,7 +553,7 @@ def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[G
     encoded, spans = [], {}
     for item in (*gold, *retrieval):
         text = (_inkling_prompt(item.messages) if inkling else
-                generator.render_chat_prompt(list(item.messages), enable_thinking=False))
+                generator.render_chat_prompt(list(item.messages), **controls))
         prompt = encode(text)
         if item.is_retrieval:
             gold_ids, spans[item.id] = retrieval_gold_tokens(encode, item.answers)
