@@ -1599,6 +1599,11 @@ def register_dense_gemv_kernels(*, replace: bool = True) -> None:
             replace=replace,
         )
     register(
+        KernelKey("hip_gfx1100", "dense_gemv", "bf16", "prefill_wmma32x64_bf16_out"),
+        dense_prefill_bf16_wmma_bf16_out,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "dense_gemv", "bf16", "f32_out"),
         dense_gemv_bf16_f32_out,
         replace=replace,

@@ -67,6 +67,27 @@ def test_draft_only_borrows_compatible_verifier_buffers(monkeypatch, m, k, n, un
     assert integer.called is expected and exact.called is not expected
 
 
+@pytest.mark.parametrize('rows,k,selected', [(8, 256, False), (15, 256, False), (16, 256, True),
+                                             (17, 256, False), (16, 272, False)])
+def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, selected):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+
+    register_builtin_generators()
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.runtime, d.backend = Mock(), 'hip_gfx1100'
+    d._weights = {'conv': SimpleNamespace(spec=SimpleNamespace(quant_key='bf16'),
+                                          allocation=lambda: SimpleNamespace(tensor=SimpleNamespace(ptr=9)))}
+    small, fallback = Mock(), Mock()
+    monkeypatch.setattr(draft, 'resolve', Mock(return_value=small))
+    monkeypatch.setattr(draft, 'launch_gguf_linear', fallback)
+    d._linear_bf16_dense(1, 'conv', 2, rows, k, 128, verifier=Mock())
+    assert small.called is selected and fallback.called is not selected
+    if selected:
+        small.assert_called_once_with(1, 9, 2, rows, k, 128, runtime=d.runtime)
+    d._linear_bf16_dense(1, 'conv', 2, rows, k, 128)
+    assert fallback.called
+
+
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
     from hipengine.runtime import muse_glimmer as module
     from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec

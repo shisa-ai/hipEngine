@@ -214,12 +214,20 @@ class MuseGlimmerDFlashDrafter:
         return self._weights[name].allocation().tensor.ptr
 
     def _linear_bf16_dense(
-        self, x: int, name: str, out: int, rows: int, inf: int, outf: int
+        self, x: int, name: str, out: int, rows: int, inf: int, outf: int, *,
+        verifier: UniformVerifier | None = None,
     ) -> None:
-        """Dense BF16 projection (DFlash2 conv_proj); prefill tile amortizes rows."""
-
+        """Use the small BF16 tile for full fast draft blocks."""
+        weight = self._weight(name)
+        if verifier is not None and rows == 16 and inf % 32 == 0:
+            variant = 'prefill_wmma32x64_bf16_out'
+            quant = weight.spec.quant_key
+            if is_registered(KernelKey(self.backend, 'dense_gemv', quant, variant)):
+                project = resolve(backend=self.backend, layer='dense_gemv', quant=quant, variant=variant)
+                project(x, weight.allocation().tensor.ptr, out, rows, inf, outf, runtime=self.runtime)
+                return
         launch_gguf_linear(
-            self._weight(name), x, out, rows, inf, outf,
+            weight, x, out, rows, inf, outf,
             activation_dtype="bf16", output_dtype="bf16",
             backend=self.backend, runtime=self.runtime,
             use_wmma_prefill=True,
@@ -515,7 +523,7 @@ class MuseGlimmerDFlashDrafter:
             if use_conv:
                 self._linear_bf16_dense(
                     self.normed.ptr, p + "attn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features,
+                    self.conv_dyn.ptr, tokens, h, self._conv_features, verifier=verifier,
                 )
                 dflash2_grouped_conv_f32base(
                     self.normed.ptr, self.conv_dyn.ptr,
@@ -575,7 +583,7 @@ class MuseGlimmerDFlashDrafter:
             if use_conv:
                 self._linear_bf16_dense(
                     self.normed.ptr, p + "ffn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features,
+                    self.conv_dyn.ptr, tokens, h, self._conv_features, verifier=verifier,
                 )
                 dflash2_grouped_conv_f32base(
                     self.normed.ptr, self.conv_dyn.ptr,
