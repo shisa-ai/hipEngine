@@ -229,6 +229,16 @@ class DFlash2NativeDrafter:
         self._staging_nbytes = staging_bytes
 
         self._bufs: list = []
+        try:
+            self._allocate(weights, quantize_weights=quantize_weights, own_context=own_context)
+        except BaseException:
+            self._release()  # Nobody else could: a caller that makes room and tries again gets a new drafter.
+            raise
+
+    def _allocate(self, weights: dict[str, np.ndarray], *, quantize_weights: bool, own_context: bool) -> None:
+        """Put the weights and everything a draft writes on the device."""
+
+        config = self.config
 
         def _buf(nbytes: int):
             b = malloc(nbytes, runtime=self.runtime)
@@ -363,16 +373,16 @@ class DFlash2NativeDrafter:
 
     def _ensure_append_scratch(self) -> None:
         """Allocate what appending target rows needs. Only a drafter that holds weights does it."""
-        if self._ctx_k_proj is None:
-            self._ctx_k_proj = malloc(
-                self._context_chunk * self.kv_features * 4, runtime=self.runtime)
-            self._bufs.append(self._ctx_k_proj)
-        if self._tap_concat is None and getattr(self.config, "target_hidden_concat_size", None):
-            rows, width = self._tap_rows, int(self.config.target_hidden_concat_size)
-            self._tap_concat = malloc(rows * width * 2, runtime=self.runtime)
-            self._bufs.append(self._tap_concat)
-            self._tap_fc = malloc(rows * self.hidden_size * 2, runtime=self.runtime)
-            self._bufs.append(self._tap_fc)
+        sizes = {"_ctx_k_proj": self._context_chunk * self.kv_features * 4}
+        if width := getattr(self.config, "target_hidden_concat_size", None):
+            sizes["_tap_concat"] = self._tap_rows * int(width) * 2
+            sizes["_tap_fc"] = self._tap_rows * self.hidden_size * 2
+        for name, nbytes in sizes.items():
+            # Each by itself: if one does not fit, the next try goes on from there.
+            if getattr(self, name) is None:
+                buffer = malloc(nbytes, runtime=self.runtime)
+                self._bufs.append(buffer)
+                setattr(self, name, buffer)
 
     @property
     def _tap_rows(self) -> int:
@@ -380,13 +390,17 @@ class DFlash2NativeDrafter:
 
     def _upload_rope(self, positions: int) -> list[int]:
         """The addresses of new tables. Older ones stay until the drafter closes: another request may read them."""
-        tables = []
-        for table in _dflash2_rope_tables(positions, self.rope_theta, self.head_dim):
-            buffer = malloc(table.nbytes, runtime=self.runtime)
-            self._bufs.append(buffer)
-            self._staged_h2d(buffer.ptr, table)
-            tables.append(buffer.ptr)
-        return tables
+        buffers = []
+        try:
+            for table in _dflash2_rope_tables(positions, self.rope_theta, self.head_dim):
+                buffers.append(malloc(table.nbytes, runtime=self.runtime))
+                self._staged_h2d(buffers[-1].ptr, table)
+        except BaseException:
+            for buffer in buffers:
+                free(buffer, runtime=self.runtime)
+            raise
+        self._bufs += buffers
+        return [buffer.ptr for buffer in buffers]
 
     def grow_context(self, max_context_len: int) -> bool:
         """Extend the position range in place when the window's K/V geometry allows it.

@@ -358,7 +358,9 @@ def test_the_session_for_shared_checks_gives_its_workspace_back(tmp_path):
     def scope(**kwargs):
         calls.append(kwargs)
         try:
-            yield NS(release_idle_packed_workspace=lambda: calls.append("released")), False
+            yield NS(
+                runtime="runtime", release_idle_packed_workspace=lambda: calls.append("released"),
+                _free_verify_linear_state_row_buffers=lambda *, runtime: calls.append(("rows", runtime))), False
         except RuntimeError:
             calls.append("closed")
             raise
@@ -367,7 +369,7 @@ def test_the_session_for_shared_checks_gives_its_workspace_back(tmp_path):
     provider = Qwen35DFlash2TextProvider(target, NS(provider="dflash2", draft_model=tmp_path, candidate_budget=7))
     with provider._checking_session():
         assert calls == [dict(shared_runner="runner", pool_name="dflash2_checks", max_sequence_length=1024)]
-    assert calls[1:] == ["released"]
+    assert calls[1:] == ["released", ("rows", "runtime")]
     with pytest.raises(RuntimeError), provider._checking_session():
         raise RuntimeError("the check failed")
-    assert calls[3:] == ["closed"]  # Its state is unknown, so nothing is kept.
+    assert calls[4:] == ["closed"]  # Its state is unknown, so nothing is kept.

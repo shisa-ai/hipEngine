@@ -41,11 +41,13 @@ class _Weights:
 
     def __init__(self, monkeypatch, room=10**9):
         self.live, self.next, self.room = {}, 1000, room
+        self.fail_in = 0  # The how manieth allocation from now on fails.
         monkeypatch.setattr(native_module, "malloc", self.malloc)
         monkeypatch.setattr(native_module, "free", lambda buffer, *, runtime: self.live.pop(buffer.ptr))
 
     def malloc(self, nbytes, *, runtime):
-        if nbytes + sum(self.live.values()) > self.room:
+        self.fail_in -= 1
+        if nbytes + sum(self.live.values()) > self.room or self.fail_in == 0:
             raise MemoryError("no room")
         self.next += 1
         self.live[self.next] = nbytes
@@ -111,6 +113,63 @@ def test_a_context_that_does_not_fit_leaves_nothing_behind(monkeypatch):
     with pytest.raises(MemoryError):
         lender.for_another_request()
     assert memory.live == held and lender._lent == 0
+
+
+def test_whichever_allocation_for_a_request_fails_the_next_try_is_complete(monkeypatch):
+    memory = _Weights(monkeypatch)
+    wanted = ("_ctx_k_proj", "_tap_concat", "_tap_fc")
+    for failing in range(1, 100):
+        lender = memory.lender()
+        memory.fail_in = failing
+        try:
+            lender.for_another_request()
+        except MemoryError:
+            memory.fail_in = 0
+            assert lender._lent == 0
+            other = lender.for_another_request()
+            assert all(getattr(other, name).ptr in memory.live for name in wanted)
+            other.close(), lender.close()
+            assert not memory.live
+        else:
+            break
+    assert failing == len(wanted) + 2 * lender.num_layers + 1
+
+
+def test_longer_tables_that_do_not_fit_leave_the_old_ones(monkeypatch):
+    memory = _Weights(monkeypatch)
+    lender = memory.lender()
+    for failing in (1, 2):
+        held, tables = dict(memory.live), (lender.cos_table, lender.sin_table)
+        memory.fail_in = failing
+        with pytest.raises(MemoryError):
+            lender.grow_context(9000)
+        assert memory.live == held and (lender.cos_table, lender.sin_table) == tables
+    assert lender.grow_context(9000) and lender.cos_table != tables[0]
+
+
+def test_a_drafter_that_cannot_be_loaded_gives_everything_back(monkeypatch):
+    memory = _Weights(monkeypatch)
+    monkeypatch.setattr(native_module, "build_dflash2", lambda **kwargs: None)
+    monkeypatch.setattr(native_module, "build_dflash_drafter", lambda **kwargs: None)
+    monkeypatch.setattr(DFlash2NativeDrafter, "_staged_h2d", lambda self, ptr, array: None)
+    config = SimpleNamespace(
+        is_dflash2=True, hidden_size=8, num_hidden_layers=2, intermediate_size=16, head_dim=4,
+        num_attention_heads=2, num_key_value_heads=1, conv_group_size=2, block_size=8, selector_rank=2,
+        selector_top_k=2, sliding_windows=(16,), rope_theta=1e4, rms_norm_eps=1e-6, vocab_size=32)
+    weights = {f"layers.{layer}.self_attn.k_proj.weight": np.zeros((4, 8), np.float32) for layer in range(2)}
+
+    def load():
+        return DFlash2NativeDrafter(
+            config, weights, runtime=SimpleNamespace(), max_context_len=64, quantize_weights=False)
+
+    load().close()
+    needed = memory.next - 1000
+    assert not memory.live and needed > 20
+    for failing in range(1, needed + 1):
+        memory.fail_in = failing
+        with pytest.raises(MemoryError):
+            load()
+        assert not memory.live
 
 
 def test_kv_capacity_is_window_bounded():

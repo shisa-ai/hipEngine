@@ -210,8 +210,9 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
                 shared_runner=self.target._get_shared_runner(), pool_name=f"{self.provider_name}_checks",
                 max_sequence_length=self._checking_context) as (session, _reused):
             yield session
-            # Some 130 MB per row for the recurrent state behind it. The pool keeps the rest of the session.
             session.release_idle_packed_workspace()
+            # The recurrent state behind each row that was checked: 4.9 GB for 32 rows of the 27B.
+            session._free_verify_linear_state_row_buffers(runtime=session.runtime)
 
     def _check_costs(self) -> CheckCosts:
         backend = getattr(self.target, "backend", None)
