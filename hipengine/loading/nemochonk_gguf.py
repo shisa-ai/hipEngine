@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from hipengine.loading.gguf import GGUFTensorInfo, discover_gguf_files, scan_gguf
-from hipengine.loading.nemochonk import NemochonkHostWeights, bf16_bits_to_float32, expected_nemochonk_tensors
-from hipengine.models.nemochonk import NemochonkCapabilityMiss, NemochonkSpec, parse_nemochonk_spec
+from hipengine.loading.gguf import GGUFModelInfo, GGUFTensorInfo, discover_gguf_files, scan_gguf
+from hipengine.loading.nemochonk import (
+    NemochonkHostWeights, bf16_bits_to_float32, expected_nemochonk_mtp_tensors, expected_nemochonk_tensors)
+from hipengine.models.nemochonk import (
+    NemochonkCapabilityMiss, NemochonkMTPConfig, NemochonkSpec, parse_nemochonk_spec)
 from hipengine.quant.gguf import dequantize_gguf_data, numpy_storage_dtype
 from hipengine.quant.gguf_ternary import rotate_input
 
@@ -177,6 +179,71 @@ def gguf_tensor_names(spec: NemochonkSpec) -> dict[str, str]:
     return names
 
 
+MTP_ARCHITECTURE = "nemochonk"
+_MTP_LAYER = "mtp.layers.0."
+_MTP = {"mtp.linear.weight": "nextn.eh_proj.weight", "mtp.norm_e.weight": "nextn.enorm.weight",
+        "mtp.norm_h.weight": "nextn.hnorm.weight", "mtp.norm.weight": "nextn.shared_head_norm.weight",
+        _MTP_LAYER + "input_layernorm.weight": "attn_norm.weight",
+        _MTP_LAYER + "post_attention_layernorm.weight": "ffn_norm.weight",
+        **{f"{_MTP_LAYER}self_attn.{a}": b for a, b in _MQA.items()},
+        **{f"{_MTP_LAYER}self_attn.indexer.{a}": f"indexer.{b}" for a, b in _INDEXER.items()},
+        **{f"{_MTP_LAYER}mlp.{a}": b for a, b in _MOE.items() if "shortcut" not in a},
+        _MTP_LAYER + "mlp.routed_expert_down_proj.weight": "ffn_latent_down.weight",
+        _MTP_LAYER + "mlp.routed_expert_up_proj.weight": "ffn_latent_up.weight",
+        **{f"{_MTP_LAYER}mlp.experts.{a}.weight": f"ffn_{b}_exps.weight" for a, b in EXPERT_STACKS.items()}}
+_MTP_SHORTCUT = {_MTP_LAYER + "mlp.shortcut_norm.weight": _MOE["shortcut_norm.weight"]}
+
+
+def mtp_head_from_gguf(info: GGUFModelInfo, spec: NemochonkSpec) -> tuple[NemochonkMTPConfig, dict[str, str]]:
+    """Settings and tensor names of a draft head that is a GGUF of its own, made for the model of ``spec``.
+
+    Such a file is the block after the model's last one. Its header does not hold the draft depth,
+    how the inputs are normalized, or which caches are FP8: they are those of Mistral's checkpoints.
+    """
+
+    def get(key: str) -> Any:
+        try:
+            return info.metadata[f"{MTP_ARCHITECTURE}.{key}"]
+        except KeyError:
+            raise NemochonkCapabilityMiss(f"the draft head has no {MTP_ARCHITECTURE}.{key}") from None
+
+    if info.architecture != MTP_ARCHITECTURE or int(get("nextn_predict_layers")) != 1:
+        raise NemochonkCapabilityMiss(f"{info.path.name} is not a one-layer NemoChonk draft head")
+    if not get("expert_weights_norm") or int(get("expert_gating_func")) != 2:
+        raise NemochonkCapabilityMiss("only normalized sigmoid expert weights are implemented")
+    ours = {"block_count": len(spec.blocks) + 1, "expert_used_count": spec.num_experts_per_tok,
+            "attention.head_count": spec.num_attention_heads, "router_bias_space": spec.router_bias_space}
+    for key, value in ours.items():
+        if get(key) != value:
+            raise NemochonkCapabilityMiss(f"the draft head has {key} {get(key)!r}, the model needs {value!r}")
+    if not np.isclose(get("expert_weights_scale"), spec.routed_scale, rtol=1e-6):
+        raise NemochonkCapabilityMiss("the draft head scales its experts differently from the model")
+    prefix = f"blk.{len(spec.blocks)}."
+    found = {tensor.name: tensor for tensor in info.tensors}
+    shortcut = all(prefix + name in found for name in _MTP_SHORTCUT.values())
+    names = {ours: prefix + theirs for ours, theirs in (_MTP | (_MTP_SHORTCUT if shortcut else {})).items()}
+    if found.keys() != set(names.values()):
+        raise NemochonkCapabilityMiss(
+            f"tensors that do not fit a draft head: {sorted(found.keys() ^ set(names.values()))[:4]}")
+    config = NemochonkMTPConfig(
+        n_layers=1, depth=3, is_moe=True, shortcut_moe=shortcut, norm_strategy="megatron",
+        dsa_topk=int(get("attention.indexer.top_k")), dsa_n_heads=int(get("attention.indexer.head_count")),
+        dsa_head_dim=int(get("attention.indexer.key_length")),
+        dsa_norm_eps=float(get("attention.layer_norm_epsilon")), dsa_fp8_indexer=True, dsa_fp8_kv_cache=False,
+        dsa_q_amax_floor=1e-10, dsa_k_amax_floor=1e-10, dsa_fp8_kv_cache_scale_floor=0.0)
+    for name, (kind, shape) in expected_nemochonk_mtp_tensors(replace(spec, mtp=config)).items():
+        if kind == "mxfp4_scale":
+            continue  # Inside the blocks of its weights.
+        tensor = found[names[name]]
+        if kind == "mxfp4":
+            shape = (*shape[:-1], shape[-1] * 2)
+        types = {"mxfp4": {"MXFP4"}, "bf16": {"BF16"}}.get(kind, {"BF16", "F32"})
+        if tensor.shape != tuple(shape) or tensor.ggml_type_name not in types:
+            raise NemochonkCapabilityMiss(
+                f"{tensor.name} is {tensor.ggml_type_name} {tensor.shape}, expected {sorted(types)} {tuple(shape)}")
+    return config, names
+
+
 class NemochonkGGUFWeights(NemochonkHostWeights):
     """Host access to a (sharded) GGUF under the runtime names.
 
@@ -187,6 +254,8 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
 
     def __init__(self, path: str | Path) -> None:
         shards = [scan_gguf(p) for p in discover_gguf_files(path)]
+        # A draft head may be in the same folder.
+        shards = [shard for shard in shards if shard.architecture == ARCHITECTURE] or shards
         count = int(shards[0].metadata.get("split.count", 1) or 1)
         suffix = f"-00001-of-{count:05d}.gguf"
         if len(shards) == 1 and count > 1 and shards[0].path.name.endswith(suffix):
@@ -195,7 +264,7 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
             stem = first.name.removesuffix(suffix)
             others = [first.with_name(f"{stem}-{i:05d}-of-{count:05d}.gguf") for i in range(2, count + 1)]
             shards += [scan_gguf(p) for p in others if p.is_file()]
-        self.metadata = shards[0].metadata
+        self.path, self.metadata = shards[0].path, shards[0].metadata
         numbers = [int(shard.metadata.get("split.no", 0)) for shard in shards]
         if numbers != list(range(count)):
             raise NemochonkCapabilityMiss(f"the GGUF has {count} shards, found numbers {numbers}")
@@ -231,6 +300,31 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
             found = self.tensors[name][1].shape
             if int(np.prod(found)) != int(np.prod(shape)) or found[-1] != shape[-1]:
                 raise NemochonkCapabilityMiss(f"{name} has shape {found}, expected {shape}")
+
+    def find_mtp_head(self) -> Path | None:
+        """The draft head GGUF next to the model or in a nearby folder whose name mentions MTP."""
+        from hipengine.loading.qwen4_exp_mtp_gguf import discover_qwen4_exp_mtp_sidecar
+
+        def fits(info: GGUFModelInfo) -> bool:
+            try:
+                mtp_head_from_gguf(info, self.spec)
+            except NemochonkCapabilityMiss:
+                return False
+            return True
+
+        return discover_qwen4_exp_mtp_sidecar(self.path, accept=fits)
+
+    def file_bytes(self) -> int:
+        """Size of the files the weights come from."""
+        return sum(path.stat().st_size for path in {path for path, _ in self.tensors.values()})
+
+    def add_mtp_head(self, path: str | Path) -> None:
+        """Take the draft head from its own GGUF."""
+        info = scan_gguf(path)
+        config, names = mtp_head_from_gguf(info, self.spec)
+        self.spec = replace(self.spec, mtp=config)
+        self.names.update(names)
+        self.tensors.update({tensor.name: (info.path, tensor) for tensor in info.tensors})
 
     def expert_shape(self, projection: str) -> tuple[int, int]:
         latent, inner = self.spec.expert_latent_dim, self.spec.expert_hidden_dim
@@ -291,6 +385,8 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
         return a_log(values) if name.endswith(".A_log") else values
 
     def expert_matrix(self, block: int | str, projection: str, expert: int) -> np.ndarray:
+        if str(block).startswith("mtp."):
+            return self._float32(self.names[f"{block}.mlp.experts.{projection}.weight"], expert)
         in_high, rows = self.expert_tiers(int(block), projection)
         if not 0 <= expert < len(rows):
             raise IndexError(f"expert {expert} out of range for block {block} {projection}")
@@ -300,5 +396,5 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
         return self._float32(weight, row) * row_scale[:, None]
 
 
-__all__ = ["ARCHITECTURE", "EXPERT_STACKS", "InputRotations", "NemochonkGGUFWeights", "a_log", "gguf_params",
-           "gguf_tensor_names", "nemochonk_spec_from_gguf", "split_expert_tiers"]
+__all__ = ["ARCHITECTURE", "EXPERT_STACKS", "InputRotations", "MTP_ARCHITECTURE", "NemochonkGGUFWeights", "a_log",
+           "gguf_params", "gguf_tensor_names", "mtp_head_from_gguf", "nemochonk_spec_from_gguf", "split_expert_tiers"]

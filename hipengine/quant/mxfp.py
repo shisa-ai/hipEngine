@@ -149,6 +149,21 @@ def decode_mxfp4_expert(weights: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return values.reshape(weights.shape[0], weights.shape[1] * 2).astype(np.float32)
 
 
+def split_gguf_mxfp4(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Packed weights and scales, as ``decode_mxfp4_expert`` reads them, of GGUF rows of 17-byte blocks.
+
+    A GGUF block is its scale, then values 0-15 in the low nibbles and 16-31 in the high ones.
+    """
+
+    blocks = np.asarray(blocks, dtype=np.uint8)
+    blocks = blocks.reshape(*blocks.shape[:-1], -1, 17)
+    pairs = np.ascontiguousarray(blocks[..., 1:]).view("<u2")
+    first = (pairs & 0x0F) | ((pairs >> 4) & 0xF0)
+    second = ((pairs >> 4) & 0x0F) | ((pairs >> 8) & 0xF0)
+    packed = np.concatenate((first, second), axis=-1).astype(np.uint8)
+    return packed.reshape(*blocks.shape[:-2], -1), np.ascontiguousarray(blocks[..., 0])
+
+
 def decode_mxfp8_expert(weights: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """Decode E4M3 ``[rows, cols]`` with E8M0 ``[rows, cols/32]`` scales."""
 
@@ -177,5 +192,6 @@ __all__ = [
     "quantize_e4m3_blocks",
     "quantize_e4m3_dequant_blocks",
     "quantize_e4m3_rows",
+    "split_gguf_mxfp4",
     "ue8m0_scale_from_amax",
 ]

@@ -487,10 +487,15 @@ class NemochonkGenerator:
         blocks = [block for block in self.spec.blocks if not block.is_gdp]
         per_token = 2 * (len(blocks) * 2 * self.spec.kv_width
                          + sum(block.has_indexer for block in blocks) * self.spec.index_head_dim)
+        if self.spec.mtp is not None:  # Its one layer keeps the same.
+            per_token += 2 * (2 * self.spec.kv_width + self.spec.mtp.dsa_head_dim)
         return default_context_length(
-            self.spec.max_position_embeddings, per_token, weight_file_bytes(self.model_path),
+            self.spec.max_position_embeddings, per_token, self._weight_bytes(),
             at_least=DEFAULT_CONTEXT_LENGTH,
         )
+
+    def _weight_bytes(self) -> int:
+        return weight_file_bytes(self.model_path)
 
     def _validate_context(self, tokens: int) -> int:
         context = int(tokens)
@@ -740,6 +745,10 @@ class NemochonkGenerator:
         weights = self._ensure_weights()
         if kv_pool_pages is None and weights.runtime_plan is not None:
             kv_pool_pages = weights.runtime_plan.draft_pages
+        if kv_pool_pages is None:  # A page of the draft head always goes with one of the target.
+            resident = self._resident_model_runner
+            target = self._runner if resident is None else resident._device_runner
+            kv_pool_pages = None if target is None else target.kv_store.pool_pages
         mtp_runner = self._reuse.with_room(
             lambda: NemochonkMTPDeviceRunner(
                 self.spec,
@@ -1065,7 +1074,7 @@ class NemochonkGenerator:
             done = emit(root_token)
             if not done:
                 root = len(prompt_ids) - 1
-                mtp_runner.draft_prior_ptr = int(logits_ptr) if logits_ptr else 0
+                mtp_runner.set_draft_prior(runner.row_scores(logits_ptr, 0))
                 stats["mtp_forwards"] += 1
                 draft_logits_ptr, draft_hidden_ptr = mtp_runner.forward_device(
                     [root_token],
@@ -1169,6 +1178,7 @@ class NemochonkGenerator:
                         exact_arithmetic=True,
                         argmax_only=True,
                     )
+                    target_scores = logits_ptr
                     target_ids = runner.argmax_logits(logits_ptr, batch_rows)
                     accepted_drafts = 0
                     stopped = False
@@ -1207,12 +1217,7 @@ class NemochonkGenerator:
                         runner.position = n + accepted
                         trim_pos = n + accepted - 1
                         mtp_runner.trim(trim_pos)
-                        if runner._lm_head_screen_enabled:
-                            mtp_runner.draft_prior_ptr = int(
-                                runner.ws["screen_coarse"]
-                            ) + (accepted - 1) * spec.vocab_size * 4
-                        else:
-                            mtp_runner.draft_prior_ptr = 0
+                        mtp_runner.set_draft_prior(runner.row_scores(target_scores, accepted - 1))
                         stats["mtp_forwards"] += 1
                         logits_ptr, hidden_base = mtp_runner.forward_device(
                             [correction],
@@ -1236,12 +1241,7 @@ class NemochonkGenerator:
                     trim_pos = mtp_runner.position
                     mtp_runner.trim(trim_pos)
                     last_draft = candidates[-1]
-                    if runner._lm_head_screen_enabled:
-                        mtp_runner.draft_prior_ptr = int(
-                            runner.ws["screen_coarse"]
-                        ) + (batch_rows - 1) * spec.vocab_size * 4
-                    else:
-                        mtp_runner.draft_prior_ptr = 0
+                    mtp_runner.set_draft_prior(runner.row_scores(target_scores, batch_rows - 1))
                     stats["mtp_forwards"] += 1
                     logits_ptr, hidden_base = mtp_runner.forward_device(
                         [last_draft, bonus],
@@ -2409,6 +2409,7 @@ class NemochonkResidentModelRunner:
         row: _NemochonkResidentRow,
         device: NemochonkDeviceRunner,
         root_token: int,
+        scores_ptr: int,
     ) -> None:
         mtp_runner = self._mtp_runner
         if mtp_runner is None:
@@ -2429,6 +2430,7 @@ class NemochonkResidentModelRunner:
                 "NemoChonk MTP prefill did not reach the root token position"
             )
         slot = int(row.slot)
+        mtp_runner.set_draft_prior(scores_ptr, slot=slot)
         row.mtp_stats["mtp_forwards"] = int(
             row.mtp_stats.get("mtp_forwards", 0)
         ) + 1
@@ -2699,6 +2701,7 @@ class NemochonkResidentModelRunner:
                     row.position = int(start_pos) + accepted
                     trim_pos = int(start_pos) + accepted - 1
                     mtp_runner.trim(trim_pos, slot=slot)
+                    mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + accepted - 1), slot=slot)
                     stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
                     pending_mtp_updates.append(
                         (
@@ -2739,6 +2742,7 @@ class NemochonkResidentModelRunner:
                 row.position = int(start_pos) + batch_rows
                 trim_pos = mtp_runner.position_for(slot)
                 mtp_runner.trim(trim_pos, slot=slot)
+                mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + batch_rows - 1), slot=slot)
                 stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
                 last_draft = int(candidates[-1])
                 pending_mtp_updates.append(
@@ -2924,7 +2928,10 @@ class NemochonkResidentModelRunner:
                         row_count=len(selected_indices),
                     )
                     if row.speculative:
-                        self._prime_speculative_row(row, device, root_token)
+                        self._prime_speculative_row(
+                            row, device, root_token,
+                            device.row_scores(logits_ptr, selected_output_index[batch_index]),
+                        )
                 raise_if_generation_deadline_expired(row.lifetime or row.request)
 
     @staticmethod
@@ -3227,6 +3234,9 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
             )
         self.model_path = Path(self.model_path).expanduser().resolve()
         self._host = NemochonkGGUFWeights(self.model_path)
+        draft_head = self._host.find_mtp_head()
+        if draft_head is not None:
+            self._host.add_mtp_head(draft_head)
         self.spec = self._host.spec
         self.tokenizer = TekkenTokenizer.from_gguf_metadata(self._host.metadata)
         if self.tokenizer.vocab_size != self.spec.vocab_size:
@@ -3235,7 +3245,14 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
             )
 
     def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
-        return NemochonkTernaryDeviceWeights(self._host, target_arch=target_arch)
+        return NemochonkTernaryDeviceWeights(
+            self._host, target_arch=target_arch, use_lowp_trunk=resolve_lowp_trunk_enabled())
+
+    def _weight_bytes(self) -> int:
+        size = self._host.file_bytes()
+        if self.spec.mtp is not None:  # Drafting has a 4-bit copy of the output head, with scales.
+            size += self.spec.vocab_size * self.spec.hidden_size * 9 // 16
+        return size
 
 
 def _make_generator(

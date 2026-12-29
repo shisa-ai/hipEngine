@@ -1216,7 +1216,8 @@ class NemochonkDeviceWeights:
             upload_f32(f"{indexer}.k_norm.bias", "mtp.idx_k_norm_b")
             mlp = f"{mp}.mlp"
             if mtp.is_moe:
-                upload_f32(f"{mlp}.shortcut_norm.weight", "mtp.shortcut_norm")
+                if mtp.shortcut_moe:
+                    upload_f32(f"{mlp}.shortcut_norm.weight", "mtp.shortcut_norm")
                 upload_bf16(f"{mlp}.gate.weight", "mtp.gate_w")
                 upload_f32(f"{mlp}.router_biases", "mtp.router_bias")
                 upload_bf16(f"{mlp}.routed_expert_down_proj.weight", "mtp.routed_down")
@@ -1364,28 +1365,24 @@ class NemochonkDeviceWeights:
 
         glue = NemochonkGlue(self.target_arch, stream=0, runtime=self.runtime)
         for projection in ("w1", "w2"):
-            rows, cols, weight_bytes, scale_cols, scale_bytes, weight_ptr, scale_ptr, _ = (
-                layouts[projection]
-            )
-            allocate = self.residency.mapped if mapped else self.allocator.alloc
-            packed_weight = allocate(count * weight_bytes)
-            packed_scale = allocate(count * scale_bytes)
-            glue.repack_mxfp4_weights(
-                weight_ptr,
-                scale_ptr,
-                packed_weight,
-                packed_scale,
-                count,
-                rows,
-                cols * 2,
-            )
-            self.runtime.stream_synchronize(0)
-            self.allocator.free(weight_ptr)
-            self.allocator.free(scale_ptr)
-            self.ptrs[f"{key_prefix}.expert_{projection}"] = packed_weight
-            self.sizes[f"{key_prefix}.expert_{projection}"] = count * weight_bytes
-            self.ptrs[f"{key_prefix}.expert_{projection}_scale"] = packed_scale
-            self.sizes[f"{key_prefix}.expert_{projection}_scale"] = count * scale_bytes
+            rows, cols = layouts[projection][:2]
+            self._repack_expert_bank(glue, f"{key_prefix}.expert_{projection}", count, rows, cols, mapped=mapped)
+
+    def _repack_expert_bank(
+        self, glue: Any, key: str, count: int, rows: int, cols: int, *, mapped: bool = False
+    ) -> None:
+        """Replace the uploaded row-major bank ``key`` (``cols`` bytes a row) with its strip-major form."""
+        weight_ptr, scale_ptr = self.ptrs[key], self.ptrs[f"{key}_scale"]
+        weight_bytes, scale_bytes = count * rows * cols, count * rows * (cols // 16)
+        allocate = self.residency.mapped if mapped else self.allocator.alloc
+        packed_weight = allocate(weight_bytes)
+        packed_scale = allocate(scale_bytes)
+        glue.repack_mxfp4_weights(weight_ptr, scale_ptr, packed_weight, packed_scale, count, rows, cols * 2)
+        self.runtime.stream_synchronize(0)
+        self.allocator.free(weight_ptr)
+        self.allocator.free(scale_ptr)
+        self.ptrs[key], self.sizes[key] = packed_weight, weight_bytes
+        self.ptrs[f"{key}_scale"], self.sizes[f"{key}_scale"] = packed_scale, scale_bytes
 
     def _shutdown_quant_pool(self) -> None:
         pool = self._quant_pool
@@ -1655,6 +1652,21 @@ class NemochonkDeviceWeights:
         self._w8_lm_head = (weight_ptr, scale_ptr)
         return self._w8_lm_head
 
+    def _lm_head_chunks(self, step: int) -> Iterator[tuple[int, np.ndarray]]:
+        """The output head's BF16 bits, ``step`` rows at a time."""
+
+        info, shape = self._lm_head_info, (int(self.spec.vocab_size), int(self.spec.hidden_size))
+        if info is None or info.dtype != "BF16" or _tensor_shape(info) != shape:
+            raise NemochonkDeviceError("the draft LM head requires a BF16 lm_head.weight source")
+        vocab, stride = shape[0], shape[1] * 2
+        reader = _ShardReader()
+        try:
+            for start in range(0, vocab, step):
+                raw = reader.read_chunk(info, start * stride, min(step, vocab - start) * stride)
+                yield start, np.frombuffer(raw, dtype=np.uint16).reshape(-1, shape[1])
+        finally:
+            reader.close()
+
     def ensure_lowp_lm_head(
         self, bits: int = 4, *, chunk_rows: int = 4096
     ) -> tuple[int, int, int]:
@@ -1665,13 +1677,8 @@ class NemochonkDeviceWeights:
         if int(bits) not in (4, 5, 6):
             raise ValueError("lowp LM head bits must be 4, 5, or 6")
         spec = self.spec
-        info = self._lm_head_info
         vocab = int(spec.vocab_size)
         hidden = int(spec.hidden_size)
-        if info is None or info.dtype != "BF16" or tuple(_tensor_shape(info)) != (vocab, hidden):
-            raise NemochonkDeviceError(
-                "lowp draft LM head requires a BF16 lm_head.weight source"
-            )
         if vocab % 32 != 0 or hidden % 128 != 0:
             raise NemochonkDeviceError(
                 "lowp draft LM head requires vocab%32==0 and hidden%128==0"
@@ -1690,12 +1697,9 @@ class NemochonkDeviceWeights:
         staging_ptr = self._alloc(
             "lm_head_lowp_staging", stage_rows * hidden * 2
         )
-        reader = _ShardReader()
         try:
-            for start in range(0, vocab, chunk_rows):
-                rows = min(chunk_rows, vocab - start)
-                raw = reader.read_chunk(info, start * hidden * 2, rows * hidden * 2)
-                chunk = np.frombuffer(raw, dtype=np.uint16).reshape(rows, hidden)
+            for start, chunk in self._lm_head_chunks(chunk_rows):
+                rows = len(chunk)
                 self.runtime.memcpy(
                     staging_ptr,
                     chunk.ctypes.data,
@@ -1721,7 +1725,6 @@ class NemochonkDeviceWeights:
                     library=build_nemochonk_lowp(self.target_arch),
                 )
         finally:
-            reader.close()
             self.allocator.free(staging_ptr)
         self.lowp_lm_head_seconds = time.perf_counter() - started
         self._lowp_lm_head = (int(bits), codes_ptr, scales_ptr)
@@ -3671,6 +3674,11 @@ class NemochonkDeviceRunner:
             self.spec.vocab_size,
         )
 
+    def row_scores(self, logits_ptr: int, row: int) -> int:
+        """FP32 scores of one row of the last pass: its logits, or the greedy screen's estimate of them."""
+        scores = self.ws["screen_coarse"] if logits_ptr == self.ws["argmax_ids"] else logits_ptr
+        return int(scores) + int(row) * self.spec.vocab_size * 4
+
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:
             return []
@@ -5055,7 +5063,8 @@ class NemochonkMTPDeviceRunner:
         self.ws: dict[str, int] = {}
         self.draft_w8_head: tuple[int, int, int] | None = None
         self.draft_lowp_head: tuple[int, int, int] | None = None
-        self.draft_prior_ptr: int = 0
+        self._draft_priors: int = 0
+        self._draft_prior_slots: set[int] = set()
         self._draft_band_prefix: int = 0
         self._draft_band_tail_count: int = 0
         self._draft_band_prefix_logits: int = 0
@@ -5116,7 +5125,7 @@ class NemochonkMTPDeviceRunner:
         if int(weight_ptr) <= 0 or int(scale_ptr) <= 0:
             raise ValueError("lowp draft head pointers must be non-zero")
         self.draft_lowp_head = (int(bits), int(weight_ptr), int(scale_ptr))
-        self.draft_prior_ptr = 0
+        self._draft_prior_slots.clear()
         self._draft_band_prefix = 0
         self._draft_band_tail_count = 0
         vocab = int(self.spec.vocab_size)
@@ -5142,35 +5151,47 @@ class NemochonkMTPDeviceRunner:
                 8 * tail_count * 4
             )
             self._draft_band_values = self.allocator.alloc(8 * 4)
+            self._draft_priors = self.allocator.alloc(self.state_slots * vocab * 4)
 
-    def _draft_lowp_argmax(self, hidden_ptr: int, rows: int) -> None:
+    def set_draft_prior(self, scores_ptr: int, *, slot: int = 0) -> None:
+        """Keep the target's scores for the last token of ``slot``. They pick the rows its drafts score."""
+
+        if self._draft_band_prefix:
+            size = int(self.spec.vocab_size) * 4
+            _memcpy_async_or_sync(
+                self.runtime, self._draft_priors + int(slot) * size, int(scores_ptr), size,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+            self._draft_prior_slots.add(int(slot))
+
+    def _draft_lowp_argmax(self, hidden_ptr: int, slots: Sequence[int]) -> None:
+        """Draft tokens of the rows at ``hidden_ptr``, one for each of ``slots``."""
+
         assert self.draft_lowp_head is not None
         bits, codes, scales = self.draft_lowp_head
         vocab = int(self.spec.vocab_size)
         hidden = int(self.spec.hidden_size)
-        if (
-            self.draft_prior_ptr
-            and self._draft_band_prefix > 0
-            and rows <= 8
-        ):
-            nemochonk_lowp_draft_argmax(
-                hidden_ptr,
-                codes,
-                scales,
-                self.draft_prior_ptr,
-                rows,
-                hidden,
-                vocab,
-                prefix=self._draft_band_prefix,
-                tail_count=self._draft_band_tail_count,
-                prefix_logits_ptr=self._draft_band_prefix_logits,
-                tail_ids_ptr=self._draft_band_tail_ids,
-                tail_scores_ptr=self._draft_band_tail_scores,
-                out_ids_ptr=self.ws["argmax_ids"],
-                out_values_ptr=self._draft_band_values,
-                runtime=self.runtime,
-                library=build_nemochonk_lowp(self.weights.target_arch),
-            )
+        rows = len(slots)
+        if self._draft_prior_slots.issuperset(slots):
+            for row, slot in enumerate(slots):
+                nemochonk_lowp_draft_argmax(
+                    hidden_ptr + row * hidden * 2,
+                    codes,
+                    scales,
+                    self._draft_priors + int(slot) * vocab * 4,
+                    1,
+                    hidden,
+                    vocab,
+                    prefix=self._draft_band_prefix,
+                    tail_count=self._draft_band_tail_count,
+                    prefix_logits_ptr=self._draft_band_prefix_logits,
+                    tail_ids_ptr=self._draft_band_tail_ids,
+                    tail_scores_ptr=self._draft_band_tail_scores,
+                    out_ids_ptr=self.ws["argmax_ids"] + row * 4,
+                    out_values_ptr=self._draft_band_values,
+                    runtime=self.runtime,
+                    library=build_nemochonk_lowp(self.weights.target_arch),
+                )
             return
         nemochonk_lowp_gemv(
             hidden_ptr,
@@ -5322,6 +5343,7 @@ class NemochonkMTPDeviceRunner:
         if slot < 0 or slot >= self.state_slots:
             raise ValueError(f"MTP state slot {slot} is outside 0..{self.state_slots - 1}")
         self.kv_store.reset_slot(slot)
+        self._draft_prior_slots.discard(slot)
         self._positions[slot] = 0
         if slot == 0:
             self.position = 0
@@ -5442,6 +5464,8 @@ class NemochonkMTPDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        if self.weights.packed_logits(x, weight, out, rows):
+            return
         lowp = self.weights.lowp_for(weight)
         if lowp is not None and rows <= 8 and in_features % 128 == 0:
             bits, codes, scales = lowp
@@ -5953,13 +5977,7 @@ class NemochonkMTPDeviceRunner:
             _upload_token_ids(
                 self.runtime, self.ws["ids"], self._ids_host, all_ids
             )
-            self.glue.embed(
-                w.ptr("embed"),
-                self.ws["ids"],
-                self.ws["embed"],
-                total_tokens,
-                hidden,
-            )
+            w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
             if mtp.norm_strategy == "megatron":
                 self.glue.rms_norm(
                     self.ws["embed"],
@@ -6389,7 +6407,7 @@ class NemochonkMTPDeviceRunner:
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                 )
             if self.draft_lowp_head is not None and not force_logits:
-                self._draft_lowp_argmax(self.ws["target_hidden"], len(parsed))
+                self._draft_lowp_argmax(self.ws["target_hidden"], [item[0] for item in parsed])
                 return self.ws["argmax_ids"], hidden_ptr
             if self.draft_w8_head is not None and not force_logits:
                 weight_ptr, scale_ptr, threads = self.draft_w8_head
@@ -6478,9 +6496,7 @@ class NemochonkMTPDeviceRunner:
             self.kv_store.set_live_count(slot, start_pos + tokens)
         ids = _validate_token_ids(token_ids, spec.vocab_size)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
-        self.glue.embed(
-            w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
-        )
+        w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if mtp.norm_strategy == "megatron":
             self.glue.rms_norm(
                 self.ws["embed"], w.ptr("mtp.norm_e"), self.ws["norm_e"],
@@ -6780,7 +6796,7 @@ class NemochonkMTPDeviceRunner:
                 self._draft_lowp_argmax(
                     self.ws["final_hidden"]
                     + (tokens - 1) * spec.hidden_size * 2,
-                    1,
+                    (slot,),
                 )
                 return self.ws["argmax_ids"], hidden_ptr
             if self.draft_w8_head is not None and not force_logits:
@@ -6824,14 +6840,11 @@ class NemochonkMTPDeviceRunner:
             output = np.empty((tokens, spec.vocab_size), dtype=np.float32)
             for offset in range(0, tokens, 8):
                 rows = min(8, tokens - offset)
-                self.glue.gemv_bf16_f32_multirow(
-                    self.ws["final_hidden"] + offset * spec.hidden_size * 2,
-                    lm_head,
-                    self.ws["logits"],
-                    rows,
-                    spec.hidden_size,
-                    spec.vocab_size,
-                )
+                x = self.ws["final_hidden"] + offset * spec.hidden_size * 2
+                if not w.packed_logits(x, lm_head, self.ws["logits"], rows):
+                    self.glue.gemv_bf16_f32_multirow(
+                        x, lm_head, self.ws["logits"], rows, spec.hidden_size, spec.vocab_size
+                    )
                 host_rows = self._logits_multi_host[:rows]
                 self._memcpy_d2h(host_rows, self.ws["logits"])
                 output[offset : offset + rows] = host_rows

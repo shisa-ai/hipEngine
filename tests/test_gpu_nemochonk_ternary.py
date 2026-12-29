@@ -4,7 +4,7 @@ import pytest
 
 from hipengine.loading.nemochonk_gguf import NemochonkGGUFWeights
 from hipengine.runtime.nemochonk_reference import NemochonkReference
-from tests._nemochonk_gguf_tiny import write_tiny_nemochonk_gguf
+from tests._nemochonk_gguf_tiny import write_tiny_mtp_gguf, write_tiny_nemochonk_gguf
 from tests._rocm_guard import hip_runtime_available
 
 pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
@@ -138,3 +138,84 @@ def test_packed_embedding_equals_the_unpacked_rows(case):
     found = (found.astype("<u4") << 16).view("<f4")
     assert "embed.q6_k" in weights.ptrs
     np.testing.assert_allclose(found, expected, rtol=2**-8)
+
+
+@pytest.mark.parametrize("lowp,shortcut", [(False, False), (False, True), (True, False)])
+def test_draft_head_follows_the_reference(tmp_path, lowp, shortcut):
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from hipengine.runtime.nemochonk_reference import round_bf16
+    from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
+
+    class Host(NemochonkGGUFWeights):
+        """The device looks embeddings up as BF16."""
+
+        def __getitem__(self, name):
+            value = super().__getitem__(name)
+            return round_bf16(value) if name == "model.embed_tokens.weight" else value
+
+    settings = dict(expert_used_count=16, attention__indexer__top_k=2048)  # No near ties to tip.
+    host = Host(write_tiny_nemochonk_gguf(tmp_path / "m", **settings))
+    host.add_mtp_head(write_tiny_mtp_gguf(tmp_path / "head.gguf", shortcut=shortcut, model=settings))
+    tokens = TOKENS[:20]
+    hidden = round_bf16(np.random.default_rng(1).standard_normal((20, 512)).astype("f4"))
+    ref = NemochonkReference(host.spec, host, capacity=64).mtp_forward(tokens, hidden)
+    weights = NemochonkTernaryDeviceWeights(host, use_lowp_trunk=lowp)
+    runner = NemochonkMTPDeviceRunner(host.spec, weights, context_length=64)
+    try:
+        assert (weights.lowp_for(weights.ptr("mtp.qkv")) is not None) == lowp
+        whole = runner.forward(tokens, hidden, all_logits=True)
+        runner.reset()
+        steps = np.concatenate([runner.forward([t], h[None]) for t, h in zip(tokens, hidden, strict=True)])
+    finally:
+        runner.close()
+        weights.free()
+    # The first token attends to itself only. Later ones have BF16 rounding in their attention.
+    # The 4-bit matrices are for a few rows at a time.
+    for y, first, others in ((whole, 1e-5, 0.02), (steps, *((0.3, 0.3) if lowp else (1e-5, 0.02)))):
+        error = np.linalg.norm(y - ref, axis=-1) / np.linalg.norm(ref, axis=-1)
+        assert error[0] < first and error.max() < others
+
+
+def test_each_request_drafts_with_its_own_scores(tmp_path):
+    """The short list of a draft holds the first 4096 tokens and the best of each 32 others by its slot's scores."""
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.runtime.nemochonk_device import NemochonkMTPBatchSegment, NemochonkMTPDeviceRunner
+    from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
+
+    vocab, slots = 16384, (2, 0)
+    host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m", vocab_size=vocab))
+    host.add_mtp_head(write_tiny_mtp_gguf(tmp_path / "head.gguf", model=dict(vocab_size=vocab)))
+    weights = NemochonkTernaryDeviceWeights(host, use_lowp_trunk=True)
+    runner = NemochonkMTPDeviceRunner(host.spec, weights, context_length=64, state_slots=3)
+    rng, rt = np.random.default_rng(2), weights.runtime
+    hidden = (rng.standard_normal((2, 512)).astype("<f4").view("<u4") >> 16).astype("<u2")
+    priors = rng.standard_normal((2, vocab)).astype("<f4")
+    held = [rt.malloc(hidden.nbytes), rt.malloc(priors.nbytes)]
+
+    def draft():
+        for slot in slots:
+            runner.trim(0, slot=slot)
+        segments = [NemochonkMTPBatchSegment(slot, (5 + i,), held[0] + i * 1024, 0) for i, slot in enumerate(slots)]
+        return runner.argmax_logits(runner.forward_batch_device(segments)[0], 2)
+
+    try:
+        runner.enable_lowp_lm_head(*weights.ensure_lowp_lm_head(4))
+        for ptr, value in zip(held, (hidden, priors), strict=True):
+            rt.memcpy(ptr, value.ctypes.data, value.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        everything = draft()
+        scores = np.empty_like(priors)
+        rt.memcpy(scores.ctypes.data, runner.ws["logits"], scores.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        assert everything == scores.argmax(-1).tolist()
+        for i, slot in enumerate(slots):
+            runner.set_draft_prior(held[1] + i * vocab * 4, slot=slot)
+        best = priors[:, 4096:].reshape(2, -1, 32).argmax(-1) + np.arange(4096, vocab, 32)
+        short = [np.concatenate((np.arange(4096), ids)) for ids in best]
+        expected = [int(ids[scores[i][ids].argmax()]) for i, ids in enumerate(short)]
+        assert draft() == expected and expected != everything
+        runner.reset_slot(0)
+        assert draft() == everything
+    finally:
+        for ptr in held:
+            rt.free(ptr)
+        runner.close()
+        weights.free()

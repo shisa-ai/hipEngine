@@ -314,7 +314,6 @@ def expected_nemochonk_mtp_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, 
         shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
         plan.update(
             {
-                "mtp.layers.0.mlp.shortcut_norm.weight": ("f32", (hidden,)),
                 "mtp.layers.0.mlp.gate.weight": ("bf16", (spec.num_experts, hidden)),
                 "mtp.layers.0.mlp.router_biases": ("f32", (spec.num_experts,)),
                 "mtp.layers.0.mlp.routed_expert_down_proj.weight": ("bf16", (latent, hidden)),
@@ -346,6 +345,8 @@ def expected_nemochonk_mtp_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, 
                 ),
             }
         )
+        if mtp.shortcut_moe:
+            plan["mtp.layers.0.mlp.shortcut_norm.weight"] = ("f32", (hidden,))
     else:
         inter = spec.intermediate_size
         plan.update(

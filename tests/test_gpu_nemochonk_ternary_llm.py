@@ -4,7 +4,7 @@ from contextlib import closing
 import pytest
 
 from hipengine import LLM, SamplingParams
-from tests._nemochonk_gguf_tiny import write_tiny_nemochonk_gguf
+from tests._nemochonk_gguf_tiny import write_tiny_mtp_gguf, write_tiny_nemochonk_gguf
 from tests._rocm_guard import hip_runtime_available
 
 pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
@@ -50,3 +50,50 @@ def test_chat_over_http(model):
     assert usage[0]["completion_tokens"] == 6
     assert replies[0].json()["choices"] == replies[1].json()["choices"]
     assert usage[2]["prompt_tokens"] == usage[0]["prompt_tokens"] - 1  # "low" is a byte shorter than "high"
+
+
+@pytest.fixture(scope="module")
+def drafting_model(tmp_path_factory):
+    folder = write_tiny_nemochonk_gguf(tmp_path_factory.mktemp("nemochonk") / "model")
+    write_tiny_mtp_gguf(folder.parent / "tiny-MTP" / "head.gguf")
+    return folder
+
+
+def test_drafting_keeps_the_answer(drafting_model):
+    prompts = ["hello there", "a longer prompt, 12345 " * 8]
+    with closing(LLM(str(drafting_model))) as llm:
+        runs = [llm.generate_detailed(prompts, SamplingParams(temperature=0, max_tokens=24, ignore_eos=True,
+                                                              speculative_mtp=mtp)) for mtp in (False, True)]
+    assert [o.generated_token_ids for o in runs[0]] == [o.generated_token_ids for o in runs[1]]
+    assert all(o.telemetry.diagnostics["specdec2_mtp2"]["generated_draft_tokens"] > 0 for o in runs[1])
+
+
+def test_a_draft_head_in_the_model_folder_is_used(tmp_path):
+    folder = write_tiny_nemochonk_gguf(tmp_path / "model")
+    write_tiny_mtp_gguf(folder / "a-head.gguf")
+    with closing(LLM(str(folder))) as llm:
+        output, = llm.generate_detailed(["hi"], SamplingParams(temperature=0, max_tokens=4, ignore_eos=True,
+                                                               speculative_mtp=True))
+    assert output.telemetry.diagnostics["specdec2_mtp2"]["cycles"] > 0
+
+
+def test_drafting_without_a_draft_head_is_refused(model):
+    with closing(LLM(str(model))) as llm, pytest.raises((LookupError, NotImplementedError)):
+        llm.generate(["x"], SamplingParams(max_tokens=2, speculative_mtp=True))
+
+
+def test_served_drafting_keeps_the_answer(drafting_model):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from hipengine.server import ServerConfig, create_app
+
+    app = create_app(ServerConfig(model=str(drafting_model), served_model_name="tiny", max_context_tokens=1024))
+    body = {"model": "tiny", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20, "temperature": 0,
+            "ignore_eos": True}
+    with TestClient(app) as client:
+        replies = [client.post("/v1/chat/completions", json=body | {"speculative_mtp": mtp}) for mtp in (False, True)]
+    assert [r.status_code for r in replies] == [200, 200], replies[1].text
+    plain, drafted = (r.json() for r in replies)
+    assert plain["choices"][0]["message"] == drafted["choices"][0]["message"]
+    assert "specdec2_mtp2" in str(drafted)
