@@ -177,12 +177,12 @@ def test_draft_head_follows_the_reference(tmp_path, lowp, shortcut):
 
 
 def test_each_request_drafts_with_its_own_scores(tmp_path):
-    """The short list of a draft holds the first 4096 tokens and the best of each 32 others by its slot's scores."""
+    """The short list of a draft holds the first 65536 tokens and the best of each 32 others by its slot's scores."""
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.runtime.nemochonk_device import NemochonkMTPBatchSegment, NemochonkMTPDeviceRunner
     from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
 
-    vocab, slots = 16384, (2, 0)
+    vocab, first, slots = 131072, 65536, (2, 0)
     host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m", vocab_size=vocab))
     host.add_mtp_head(write_tiny_mtp_gguf(tmp_path / "head.gguf", model=dict(vocab_size=vocab)))
     weights = NemochonkTernaryDeviceWeights(host, use_lowp_trunk=True)
@@ -200,16 +200,17 @@ def test_each_request_drafts_with_its_own_scores(tmp_path):
 
     try:
         runner.enable_lowp_lm_head(*weights.ensure_lowp_lm_head(4))
-        for ptr, value in zip(held, (hidden, priors), strict=True):
-            rt.memcpy(ptr, value.ctypes.data, value.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        rt.memcpy(held[0], hidden.ctypes.data, hidden.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
         everything = draft()
+        priors[range(2), everything] = -9  # A winner past the first ones is not on the list.
+        rt.memcpy(held[1], priors.ctypes.data, priors.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
         scores = np.empty_like(priors)
         rt.memcpy(scores.ctypes.data, runner.ws["logits"], scores.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
         assert everything == scores.argmax(-1).tolist()
         for i, slot in enumerate(slots):
             runner.set_draft_prior(held[1] + i * vocab * 4, slot=slot)
-        best = priors[:, 4096:].reshape(2, -1, 32).argmax(-1) + np.arange(4096, vocab, 32)
-        short = [np.concatenate((np.arange(4096), ids)) for ids in best]
+        best = priors[:, first:].reshape(2, -1, 32).argmax(-1) + np.arange(first, vocab, 32)
+        short = [np.concatenate((np.arange(first), ids)) for ids in best]
         expected = [int(ids[scores[i][ids].argmax()]) for i, ids in enumerate(short)]
         assert draft() == expected and expected != everything
         runner.reset_slot(0)
