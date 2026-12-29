@@ -11,9 +11,10 @@ import numpy as np
 
 from hipengine.loading.gguf import GGUFModelInfo, GGUFTensorInfo, discover_gguf_files, scan_gguf
 from hipengine.loading.nemochonk import (
-    NemochonkHostWeights, bf16_bits_to_float32, expected_nemochonk_mtp_tensors, expected_nemochonk_tensors)
+    NemochonkHostWeights, bf16_bits_to_float32, expected_nemochonk_mtp_tensors, expected_nemochonk_tensors,
+    expected_nemochonk_vision_tensors)
 from hipengine.models.nemochonk import (
-    NemochonkCapabilityMiss, NemochonkMTPConfig, NemochonkSpec, parse_nemochonk_spec)
+    NemochonkCapabilityMiss, NemochonkMTPConfig, NemochonkSpec, NemochonkVisionConfig, parse_nemochonk_spec)
 from hipengine.quant.gguf import dequantize_gguf_data, numpy_storage_dtype
 from hipengine.quant.gguf_ternary import rotate_input
 
@@ -244,6 +245,66 @@ def mtp_head_from_gguf(info: GGUFModelInfo, spec: NemochonkSpec) -> tuple[Nemoch
     return config, names
 
 
+_VISION = {"vision_encoder.patch_conv.weight": "v.patch_embd.weight", "vision_encoder.ln_pre.weight": "v.pre_ln.weight",
+           "pre_mm_projector_norm.weight": "mm.input_norm.weight",
+           "patch_merger.merging_layer.weight": "mm.patch_merger.weight",
+           "vision_language_adapter.w_in.weight": "mm.1.weight", "vision_language_adapter.w_out.weight": "mm.2.weight"}
+_VISION_LAYER = {"attention_norm": "ln1", "ffn_norm": "ln2", "attention.wq": "attn_q", "attention.wk": "attn_k",
+                 "attention.wv": "attn_v", "attention.wo": "attn_out", "feed_forward.w1": "ffn_gate",
+                 "feed_forward.w2": "ffn_down", "feed_forward.w3": "ffn_up"}
+
+
+def vision_from_gguf(
+    info: GGUFModelInfo, spec: NemochonkSpec, tokens: list[str]
+) -> tuple[NemochonkVisionConfig, dict[str, str]]:
+    """Settings and tensor names of a vision tower (mmproj GGUF) for the model of ``spec`` with ``tokens``."""
+
+    def get(key: str) -> Any:
+        try:
+            return info.metadata[f"clip.{key}"]
+        except KeyError:
+            raise NemochonkCapabilityMiss(f"the vision tower has no clip.{key}") from None
+
+    if info.architecture != "clip" or info.metadata.get("clip.projector_type") != "pixtral":
+        raise NemochonkCapabilityMiss(f"{info.path.name} is not a Pixtral vision tower")
+    if get("vision.projection_dim") != spec.hidden_size:
+        raise NemochonkCapabilityMiss(
+            f"the vision tower is for hidden size {get('vision.projection_dim')}, the model has {spec.hidden_size}")
+    from hipengine.generation.nemochonk_multimodal import PIXTRAL_MEAN, PIXTRAL_STD
+    fixed = {"use_silu": True, "vision.attention.layer_norm_epsilon": 1e-5, "vision.image_mean": PIXTRAL_MEAN,
+             "vision.image_std": PIXTRAL_STD}
+    for key, value in fixed.items():
+        if not np.allclose(get(key), value, rtol=1e-5, atol=0):
+            raise NemochonkCapabilityMiss(f"unsupported clip.{key}: {get(key)!r}")
+    ids = {}
+    for field, token in (("image", "[IMG]"), ("image_break", "[IMG_BREAK]"), ("image_end", "[IMG_END]")):
+        if token not in tokens:
+            raise NemochonkCapabilityMiss(f"the tokenizer has no {token}")
+        ids[f"{field}_token_id"] = tokens.index(token)
+    size = int(get("vision.image_size"))
+    # A tower of these files is Mistral's: its projector has no bias, a norm first and the approximate GELU.
+    config = NemochonkVisionConfig(
+        hidden_size=int(get("vision.embedding_length")), num_hidden_layers=int(get("vision.block_count")),
+        num_attention_heads=int(get("vision.attention.head_count")),
+        intermediate_size=int(get("vision.feed_forward_length")), patch_size=int(get("vision.patch_size")),
+        spatial_merge_size=int(get("vision.spatial_merge_size")), image_size=size, max_image_size=size, num_channels=3,
+        rope_theta=float(get("rope.freq_base")), mm_projector_id="patch_merge", adapter_bias=False,
+        add_pre_mm_projector_layer_norm=True, projector_gelu_tanh_approximate=True, **ids)
+    names = _VISION | {
+        f"vision_encoder.transformer.layers.{layer}.{ours}.weight": f"v.blk.{layer}.{theirs}.weight"
+        for layer in range(config.num_hidden_layers) for ours, theirs in _VISION_LAYER.items()}
+    found = {tensor.name: tensor for tensor in info.tensors}
+    shapes = expected_nemochonk_vision_tensors(config) | {
+        "vision_language_adapter.w_in.weight": (spec.hidden_size, config.hidden_size),
+        "vision_language_adapter.w_out.weight": (spec.hidden_size, spec.hidden_size)}
+    for name, shape in shapes.items():
+        tensor = found.get(names[name])
+        if tensor is None or tensor.shape != tuple(shape) or tensor.ggml_type_name not in ("BF16", "F32"):
+            have = "is missing" if tensor is None else f"is {tensor.ggml_type_name} {tensor.shape}"
+            raise NemochonkCapabilityMiss(f"{names[name]} {have}, expected BF16 or F32 {tuple(shape)}")
+    return config, names
+
+
 class NemochonkGGUFWeights(NemochonkHostWeights):
     """Host access to a (sharded) GGUF under the runtime names.
 
@@ -301,18 +362,27 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
             if int(np.prod(found)) != int(np.prod(shape)) or found[-1] != shape[-1]:
                 raise NemochonkCapabilityMiss(f"{name} has shape {found}, expected {shape}")
 
-    def find_mtp_head(self) -> Path | None:
-        """The draft head GGUF next to the model or in a nearby folder whose name mentions MTP."""
+    def _find(self, read, *folders: str) -> Path | None:
+        """The first GGUF ``read`` accepts, next to the model or in a nearby folder whose name has one of ``folders``."""
         from hipengine.loading.qwen4_exp_mtp_gguf import discover_qwen4_exp_mtp_sidecar
 
         def fits(info: GGUFModelInfo) -> bool:
             try:
-                mtp_head_from_gguf(info, self.spec)
+                read(info)
             except NemochonkCapabilityMiss:
                 return False
             return True
 
-        return discover_qwen4_exp_mtp_sidecar(self.path, accept=fits)
+        return discover_qwen4_exp_mtp_sidecar(self.path, accept=fits, folders=folders)
+
+    def find_mtp_head(self) -> Path | None:
+        return self._find(lambda info: mtp_head_from_gguf(info, self.spec), "mtp")
+
+    def find_vision_tower(self) -> Path | None:
+        return self._find(self._vision, "mmproj", "vision", "mtp")
+
+    def _vision(self, info: GGUFModelInfo) -> tuple[NemochonkVisionConfig, dict[str, str]]:
+        return vision_from_gguf(info, self.spec, list(self.metadata.get("tokenizer.ggml.tokens", ())))
 
     def file_bytes(self) -> int:
         """Size of the files the weights come from."""
@@ -322,9 +392,23 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
         """Take the draft head from its own GGUF."""
         info = scan_gguf(path)
         config, names = mtp_head_from_gguf(info, self.spec)
-        self.spec = replace(self.spec, mtp=config)
+        self._add(info, names, mtp=config)
+
+    def add_vision_tower(self, path: str | Path) -> None:
+        """Take the vision tower from its own GGUF."""
+        info = scan_gguf(path)
+        config, names = self._vision(info)
+        self._vision_names = names
+        self._add(info, names, vision=config, vision_declared=True)
+
+    def _add(self, info: GGUFModelInfo, names: Mapping[str, str], **settings: Any) -> None:
+        self.spec = replace(self.spec, **settings)
         self.names.update(names)
         self.tensors.update({tensor.name: (info.path, tensor) for tensor in info.tensors})
+
+    def vision_weights(self) -> dict[str, np.ndarray]:
+        """The vision tower's tensors as stored: FP32, or uint16 bits of BF16."""
+        return {ours: self.storage(theirs) for ours, theirs in self._vision_names.items()}
 
     def expert_shape(self, projection: str) -> tuple[int, int]:
         latent, inner = self.spec.expert_latent_dim, self.spec.expert_hidden_dim
@@ -397,4 +481,5 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
 
 
 __all__ = ["ARCHITECTURE", "EXPERT_STACKS", "InputRotations", "MTP_ARCHITECTURE", "NemochonkGGUFWeights", "a_log",
-           "gguf_params", "gguf_tensor_names", "mtp_head_from_gguf", "nemochonk_spec_from_gguf", "split_expert_tiers"]
+           "gguf_params", "gguf_tensor_names", "mtp_head_from_gguf", "nemochonk_spec_from_gguf", "split_expert_tiers",
+           "vision_from_gguf"]

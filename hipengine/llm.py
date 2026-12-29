@@ -2216,7 +2216,11 @@ def _resolve_model_metadata(model: str) -> tuple[Any, Any, str]:
     model_path = resolve_model_path(model)
     if _looks_like_gguf_path(model_path):
         gguf_files = discover_gguf_files(model_path)
-        index = load_gguf_index(gguf_files[0])
+        # A folder may also hold the model's vision tower, whose architecture is "clip".
+        indexes = (load_gguf_index(path) for path in gguf_files)
+        index = next((index for index in indexes if index.architecture != "clip"), None)
+        if index is None:
+            index = load_gguf_index(gguf_files[0])
         plugin = resolve_model(index.architecture or "")
         return index, plugin, str(model_path if len(gguf_files) > 1 else index.path)
     index = load_weight_index(model)

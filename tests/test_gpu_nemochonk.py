@@ -5592,8 +5592,9 @@ def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.nda
     return adapted @ weights["vision_language_adapter.w_out.weight"].T
 
 
+@pytest.mark.parametrize("bf16", [False, True])
 @pytest.mark.parametrize("shape", [(8, 8), (8, 4)])
-def test_vision_runner_matches_numpy_reference(shape: tuple[int, int]):
+def test_vision_runner_matches_numpy_reference(shape: tuple[int, int], bf16: bool, monkeypatch):
     from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
     from hipengine.models.nemochonk import NemochonkVisionConfig
     from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
@@ -5642,6 +5643,11 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int]):
         weights[f"{p}.feed_forward.w3.weight"] = rand(inter, h)
         weights[f"{p}.feed_forward.w2.weight"] = rand(h, inter)
 
+    stored = weights
+    if bf16:
+        stored = {name: (value.view(np.uint32) >> 16).astype(np.uint16) for name, value in weights.items()}
+        weights = {name: (bits.astype(np.uint32) << 16).view(np.float32) for name, bits in stored.items()}
+        monkeypatch.setattr("hipengine.runtime.nemochonk_vision._FFN_ROWS", 5)
     image = rng.integers(0, 256, (*shape, 3), dtype=np.uint8)
     preprocessed = preprocess_nemochonk_image(image, config)
     reference = _vision_reference(
@@ -5654,7 +5660,7 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int]):
     runner = NemochonkVisionRunner(
         backend="hip_gfx1151",
         config=config,
-        weights=weights,
+        weights=stored,
         text_hidden_size=text_hidden,
     )
     try:

@@ -7,10 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
-from hipengine.loading.nemochonk import expected_nemochonk_mtp_tensors, expected_nemochonk_tensors
+from hipengine.loading.nemochonk import (
+    expected_nemochonk_mtp_tensors, expected_nemochonk_tensors, expected_nemochonk_vision_tensors)
 from hipengine.loading.nemochonk_gguf import (
-    _MTP, _MTP_SHORTCUT, EXPERT_STACKS, gguf_tensor_names, nemochonk_spec_from_gguf)
-from hipengine.models.nemochonk import NemochonkMTPConfig
+    _MTP, _MTP_SHORTCUT, _VISION, _VISION_LAYER, EXPERT_STACKS, gguf_tensor_names, nemochonk_spec_from_gguf)
+from hipengine.generation.nemochonk_multimodal import PIXTRAL_MEAN, PIXTRAL_STD
+from hipengine.models.nemochonk import NemochonkMTPConfig, NemochonkVisionConfig
 from hipengine.quant.gguf import quant_layout
 from hipengine.tokenization.gguf import bytes_to_unicode
 
@@ -42,7 +44,7 @@ def tiny_tokenizer() -> dict:
     """256 control tokens and the 256 bytes."""
     names = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
              "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[ARGS]",
-             "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+             "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG_BREAK]", "[IMG_END]"]
     names += [f"<SPECIAL_{i}>" for i in range(len(names), 256)]
     prefix = "tokenizer.ggml."
     return {prefix + "model": "gpt2", prefix + "pre": "tekken-num3", prefix + "bos_token_id": 1,
@@ -222,4 +224,33 @@ def write_tiny_mtp_gguf(path: Path, *, seed: int = 5, shortcut: bool = False, dr
                          value.tobytes() if plain else (value.view("<u4") >> 16).astype("<u2").tobytes())
     tensors.pop(drop, None)
     write_gguf(path, {"general.architecture": "nemochonk", **{f"nemochonk.{k}": v for k, v in metadata.items()}}, tensors)
+    return path
+
+
+def write_tiny_vision_gguf(path: Path, *, seed: int = 9, drop: str | None = None, **settings) -> Path:
+    """A vision tower for ``write_tiny_nemochonk_gguf`` in a file of its own."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    config = NemochonkVisionConfig(32, 2, 4, 48, 2, 2, 16, 16, 3, 10000.0, 10, 20, 21, "patch_merge", True, False, True)
+    metadata = {
+        "projector_type": "pixtral", "use_silu": True, "rope.freq_base": config.rope_theta,
+        "vision.projection_dim": 512, "vision.image_size": config.image_size, "vision.patch_size": config.patch_size,
+        "vision.embedding_length": config.hidden_size, "vision.feed_forward_length": config.intermediate_size,
+        "vision.block_count": config.num_hidden_layers, "vision.attention.head_count": config.num_attention_heads,
+        "vision.attention.layer_norm_epsilon": 1e-5, "vision.spatial_merge_size": config.spatial_merge_size,
+        "vision.image_mean": [float(v) for v in PIXTRAL_MEAN], "vision.image_std": [float(v) for v in PIXTRAL_STD],
+    } | {k.replace("__", "."): v for k, v in settings.items()}
+    names = _VISION | {f"vision_encoder.transformer.layers.{layer}.{a}.weight": f"v.blk.{layer}.{b}.weight"
+                       for layer in range(config.num_hidden_layers) for a, b in _VISION_LAYER.items()}
+    shapes = expected_nemochonk_vision_tensors(config) | {
+        "vision_language_adapter.w_in.weight": (512, config.hidden_size),
+        "vision_language_adapter.w_out.weight": (512, 512)}
+    tensors = {}
+    for ours, shape in shapes.items():
+        width = int(np.prod(shape[1:]))
+        value = rng.normal(0, width ** -0.5, shape) if len(shape) > 1 else rng.uniform(0.7, 1.3, shape)
+        bits = (value.astype("<f4").view("<u4") >> 16).astype("<u2")
+        tensors[names[ours]] = (BF16, tuple(reversed(shape)), bits.tobytes())
+    tensors.pop(drop, None)
+    write_gguf(path, {"general.architecture": "clip", **{f"clip.{k}": v for k, v in metadata.items()}}, tensors)
     return path

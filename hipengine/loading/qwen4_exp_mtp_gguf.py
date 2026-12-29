@@ -638,12 +638,12 @@ def is_qwen4_dflash2(info) -> bool:
 
 
 def discover_qwen4_exp_mtp_sidecar(
-    model_path: str | Path, *, accept: Callable[[Any], bool] = _is_mtp_head,
+    model_path: str | Path, *, accept: Callable[[Any], bool] = _is_mtp_head, folders: tuple[str, ...] = ("mtp",),
 ) -> Path | None:
     """Find the MTP head GGUF that ships beside a Qwen4Exp target artifact.
 
     ``accept`` decides from a file's header, so it can look for another kind of
-    drafter in the same places.
+    file in the same places. ``folders`` are what the names of nearby folders mention.
 
     The target GGUF omits the NextN block, so the head is a separate file.
     Candidates are searched nearest first: the target's own directory and its
@@ -669,7 +669,7 @@ def discover_qwen4_exp_mtp_sidecar(
         try:
             return sorted(
                 child for child in root.iterdir()
-                if child.is_dir() and "mtp" in child.name.lower()
+                if child.is_dir() and any(part in child.name.lower() for part in folders)
             )
         except OSError:
             return []

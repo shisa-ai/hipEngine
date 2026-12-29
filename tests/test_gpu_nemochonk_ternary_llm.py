@@ -4,7 +4,7 @@ from contextlib import closing
 import pytest
 
 from hipengine import LLM, SamplingParams
-from tests._nemochonk_gguf_tiny import write_tiny_mtp_gguf, write_tiny_nemochonk_gguf
+from tests._nemochonk_gguf_tiny import write_tiny_mtp_gguf, write_tiny_nemochonk_gguf, write_tiny_vision_gguf
 from tests._rocm_guard import hip_runtime_available
 
 pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
@@ -97,3 +97,35 @@ def test_served_drafting_keeps_the_answer(drafting_model):
     plain, drafted = (r.json() for r in replies)
     assert plain["choices"][0]["message"] == drafted["choices"][0]["message"]
     assert "specdec2_mtp2" in str(drafted)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_served_images_change_the_answer(tmp_path, named):
+    pytest.importorskip("fastapi")
+    import base64
+    import io
+
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from hipengine.server import ServerConfig, create_app
+
+    folder = write_tiny_nemochonk_gguf(tmp_path / "model")
+    tower = write_tiny_vision_gguf(tmp_path / ("elsewhere/a.gguf" if named else "model/mmproj.gguf"))
+    app = create_app(ServerConfig(model=str(folder), served_model_name="tiny", max_context_tokens=1024,
+                                  vision_model=str(tower) if named else None))
+
+    def ask(client, color):
+        buffer = io.BytesIO()
+        Image.new("RGB", (16, 12), color).save(buffer, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "hi"}]
+        reply = client.post("/v1/chat/completions", json={
+            "model": "tiny", "messages": [{"role": "user", "content": content}], "max_tokens": 12, "temperature": 0,
+            "ignore_eos": True, "logprobs": True})
+        assert reply.status_code == 200, reply.text
+        return [item["logprob"] for item in reply.json()["choices"][0]["logprobs"]["content"]]
+
+    with TestClient(app) as client:
+        red, blue, again = (ask(client, color) for color in ("red", "blue", "red"))
+    assert red == again and red != blue

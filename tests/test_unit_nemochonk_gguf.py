@@ -12,7 +12,8 @@ from hipengine.quant.gguf_ternary import rotate_input
 from hipengine.quant.mxfp import decode_mxfp4_expert, split_gguf_mxfp4
 from hipengine.runtime.nemochonk_reference import NemochonkReference
 from hipengine.tokenization.nemochonk import TekkenTokenizer, TekkenTokenizerError
-from tests._nemochonk_gguf_tiny import tiny_tokenizer, write_tiny_mtp_gguf, write_tiny_nemochonk_gguf
+from tests._nemochonk_gguf_tiny import (
+    tiny_tokenizer, write_tiny_mtp_gguf, write_tiny_nemochonk_gguf, write_tiny_vision_gguf)
 from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
 PATTERN = "M-M-M*E" + "MEMEM*E" * 6 + "MEMEMEM*E" + "MEMEM*E" * 4 + "MEM-M-"
@@ -232,3 +233,31 @@ def test_draft_heads_of_other_models_are_ignored(tmp_path, change):
     assert host.find_mtp_head() is None
     with pytest.raises(NemochonkCapabilityMiss):
         host.add_mtp_head(path)
+
+
+@pytest.mark.parametrize("place", ["model/mmproj.gguf", "tiny-mmproj/tower.gguf", "tiny-MTP/tower.gguf"])
+def test_vision_tower_is_found_near_the_model(tmp_path, place):
+    model = write_tiny_nemochonk_gguf(tmp_path / "model")
+    path = write_tiny_vision_gguf(tmp_path / place)
+    write_tiny_mtp_gguf(path.with_name("head.gguf") if "MTP" in place else tmp_path / "tiny-MTP" / "head.gguf")
+    host = NemochonkGGUFWeights(model)
+    assert host.spec.vision is None and host.find_vision_tower() == path
+    host.add_mtp_head(host.find_mtp_head())
+    host.add_vision_tower(path)
+    vision = host.spec.vision
+    assert host.spec.mtp is not None and (vision.hidden_size, vision.max_image_size) == (32, 16)
+    assert (vision.image_token_id, vision.image_break_token_id, vision.image_end_token_id) == (10, 20, 21)
+    weights = host.vision_weights()
+    assert weights["vision_encoder.patch_conv.weight"].shape == (32, 3, 2, 2)
+    assert all(value.dtype == np.uint16 for value in weights.values())
+
+
+@pytest.mark.parametrize("change", [
+    {"projector_type": "gemma3"}, {"vision__projection_dim": 1024}, {"use_silu": False},
+    {"vision__image_mean": [0.5, 0.5, 0.5]}, {"vision__feed_forward_length": 64}, {"drop": "mm.2.weight"}])
+def test_vision_towers_of_other_models_are_ignored(tmp_path, change):
+    host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "model"))
+    path = write_tiny_vision_gguf(tmp_path / "model" / "tower.gguf", **change)
+    assert host.find_vision_tower() is None
+    with pytest.raises(NemochonkCapabilityMiss):
+        host.add_vision_tower(path)

@@ -787,10 +787,16 @@ class NemochonkGenerator:
         from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
 
         runner = self._reuse.with_room(
-            lambda: NemochonkVisionRunner(self.weight_index, self.spec, backend=self.backend)
+            lambda: NemochonkVisionRunner(
+                self.weight_index, self.spec, backend=self.backend, weights=self._vision_weights()
+            )
         )
         self._vision_runner = runner
         return runner
+
+    def _vision_weights(self) -> dict[str, np.ndarray] | None:
+        """The vision tower's tensors if they are not in ``weight_index``."""
+        return None
 
     def close(self) -> None:
         with self._lock:
@@ -3223,8 +3229,13 @@ class NemochonkResidentModelRunner:
 
 @dataclass
 class NemochonkTernaryGenerator(NemochonkGenerator):
-    """NemoChonk text generator on the packed weights of a ternary GGUF."""
+    """NemoChonk generator on the packed weights of a ternary GGUF.
 
+    A draft head and a vision tower are files of their own. They are found next to
+    the model or in a folder near it; ``vision_model_path`` names the tower.
+    """
+
+    vision_model_path: str | Path | None = None
     _host: NemochonkGGUFWeights = field(init=False, repr=False)
 
     def _open_checkpoint(self) -> None:
@@ -3237,6 +3248,9 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
         draft_head = self._host.find_mtp_head()
         if draft_head is not None:
             self._host.add_mtp_head(draft_head)
+        vision_tower = self.vision_model_path or self._host.find_vision_tower()
+        if vision_tower is not None:
+            self._host.add_vision_tower(vision_tower)
         self.spec = self._host.spec
         self.tokenizer = TekkenTokenizer.from_gguf_metadata(self._host.metadata)
         if self.tokenizer.vocab_size != self.spec.vocab_size:
@@ -3247,6 +3261,9 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
     def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
         return NemochonkTernaryDeviceWeights(
             self._host, target_arch=target_arch, use_lowp_trunk=resolve_lowp_trunk_enabled())
+
+    def _vision_weights(self) -> dict[str, np.ndarray]:
+        return self._host.vision_weights()
 
     def _weight_bytes(self) -> int:
         size = self._host.file_bytes()
@@ -3264,6 +3281,7 @@ def _make_generator(
     max_sequence_length: int | None = None,
     execution_profile: str | None = None,
     generator_type: type[NemochonkGenerator] = NemochonkGenerator,
+    **settings: Any,
 ) -> NemochonkGenerator:
     generator = generator_type(
         model_path=model_path,
@@ -3271,6 +3289,7 @@ def _make_generator(
         model_plugin=model_plugin,
         backend=backend,
         execution_profile=execution_profile,
+        **settings,
     )
     if max_sequence_length is not None:
         generator.declare_max_sequence_length(int(max_sequence_length))

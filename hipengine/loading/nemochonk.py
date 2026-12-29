@@ -250,14 +250,11 @@ def plan_nemochonk_vision_tensors(
 
 
 def read_nemochonk_vision_tensor(info: TensorInfo) -> np.ndarray:
-    """Read one vision tensor as contiguous float32."""
+    """Read one vision tensor as contiguous float32, or as uint16 bits if it is stored as BF16."""
 
     payload = read_tensor_storage_bytes(info)
     if info.dtype == "BF16":
-        bits = np.frombuffer(payload, dtype=np.uint16)
-        return np.ascontiguousarray(
-            bf16_bits_to_float32(bits).reshape(info.shape), dtype=np.float32
-        )
+        return np.frombuffer(payload, dtype=np.uint16).reshape(info.shape)
     if info.dtype == "F32":
         return np.ascontiguousarray(
             np.frombuffer(payload, dtype=np.float32).reshape(info.shape), dtype=np.float32
