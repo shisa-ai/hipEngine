@@ -147,15 +147,16 @@ def judge(task: Task, item: Item, reply: Reply) -> Verdict:
 
 
 def rescore(tasks: Iterable[Task], records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Judge stored replies again, without the server."""
+    """Judge stored replies again, without the server. A withdrawn item keeps its verdict."""
 
     items = {(task.name, item.id): (task, item) for task in tasks for item in task.load()}
     result = []
     for record in records:
-        if record["reply"] is not None and record["verdict"]["reason"] != REFUSED:
+        asked = items.get((record["task"], record["id"]))
+        if asked and record["reply"] is not None and record["verdict"]["reason"] != REFUSED:
             calls = tuple(ToolCall(**call) for call in record["reply"]["tool_calls"])
             reply = Reply(**{**record["reply"], "tool_calls": calls})
-            record = {**record, "verdict": asdict(judge(*items[record["task"], record["id"]], reply))}
+            record = {**record, "verdict": asdict(judge(*asked, reply))}
         result.append(dict(record))
     return result
 

@@ -15,7 +15,7 @@ def _files(*names: str) -> tuple[Path, ...]:
 
 
 TASKS = {task.name: task for task in (
-    Task("tools", _files("tools-v1", "tools-followup-v1"), tool_calls.score),
+    Task("tools", _files("tools-v2", "tools-followup-v1"), tool_calls.score),
     Task("code", _files("code-v1"), code_answers.score, code_answers.preflight),
     Task("math", _files("math-v1", "math-fresh-v1"), math_answers.score),
     Task("instructions", _files("instructions-v1", "instructions-ja-v1"), instructions.score),

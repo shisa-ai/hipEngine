@@ -14,7 +14,7 @@ from hipengine.benchmark.evals.code_answers import find_function
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, ToolCall, Verdict
 from scripts import build_fresh_math
-from scripts.build_eval_data import reference_calls
+from scripts.build_eval_data import _one_call_would_do, reference_calls
 
 TOOL = {"type": "function", "function": {"name": "book", "parameters": {
     "type": "object", "required": ["city", "nights"],
@@ -216,6 +216,17 @@ def test_no_tool_definition_contradicts_itself():
                 assert all(tool_calls.has_type(value, node["type"]) for value in node.get("enum", ())), item.id
 
 
+def test_no_tool_item_wants_calls_that_one_call_could_make():
+    movies = [{"find": {"city": ["Oslo"], "movie": [[name]], "time": [[time]]}} for name, time in (("A", "5"), ("B", "7"))]
+    parameters = {"properties": {"city": {"type": "string"}, "movie": {"type": "array"}, "time": {"type": "array"}}}
+    item = {"tools": [{"function": {"name": "find", "parameters": parameters}}], "check": {"calls": movies}}
+    assert _one_call_would_do(item)
+    movies[1]["find"]["city"] = ["Rome"]
+    assert not _one_call_would_do(item)
+    assert not [item.id for item in TASKS["tools"].load() if _one_call_would_do(
+        {"tools": item.tools, "check": item.check})]
+
+
 def test_reasoning_settings_reach_the_request():
     item = _item({}, tools=())
     off = runner.Settings("m", ("math",)).body(item)
@@ -254,6 +265,14 @@ def test_cost_counts_overlaps_once_and_skips_pauses():
     assert "20%" in speed.table({"all": cost}) and "40%" in speed.table({"all": cost})
     empty = speed.table({"none": speed.measure([])})
     assert "-" in empty and speed.measure(rows)["energy_wh"] is None
+
+
+def test_scoring_again_keeps_the_verdict_of_a_withdrawn_item():
+    item = next(iter(TASKS["math"].load()))
+    record = {"task": "math", "id": item.id, "reply": asdict(Reply(content="#### -1")), "error": None,
+              "verdict": asdict(Verdict(True))}
+    again, withdrawn = runner.rescore([TASKS["math"]], [record, {**record, "id": "gone"}])
+    assert not again["verdict"]["passed"] and withdrawn["verdict"]["passed"]
 
 
 def test_truncated_replies_count_as_losses():
