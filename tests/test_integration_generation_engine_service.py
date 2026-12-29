@@ -356,6 +356,25 @@ def test_activity_snapshot_samples_each_field_once() -> None:
     assert "driver_alive=yes" in snapshot
 
 
+def test_engine_service_scratch_probe_is_optional_but_driver_errors_propagate() -> None:
+    driver = _FakeSoleDriver()
+    service = EngineService(driver, command_queue_size=8, idle_wait_seconds=0.001)
+    calls = []
+
+    def probe(*, max_prompt_tokens):
+        calls.append((threading.get_ident(), max_prompt_tokens))
+        raise AttributeError("missing workspace")
+
+    try:
+        assert service.prepare_request_scratch(max_prompt_tokens=512) is None
+        driver.prepare_request_scratch = probe
+        with pytest.raises(AttributeError, match="missing workspace"):
+            service.prepare_request_scratch(max_prompt_tokens=512)
+        assert calls == [(service.driver_thread_id, 512)]
+    finally:
+        service.close()
+
+
 def test_engine_service_serializes_idle_reconfiguration_on_driver_thread() -> None:
     driver = _FakeSoleDriver()
     service = EngineService(driver, command_queue_size=8, idle_wait_seconds=0.001)

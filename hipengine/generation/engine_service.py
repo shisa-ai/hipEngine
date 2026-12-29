@@ -794,6 +794,10 @@ class EngineService:
         return self._control("prepare", **kwargs)
 
     def prepare_request_scratch(self, **kwargs: Any) -> Any:
+        # Match LLM's optional hook contract. A failure inside an implemented
+        # probe must still reach startup, including an AttributeError.
+        if not callable(getattr(self._driver, "prepare_request_scratch", None)):
+            return None
         return self._control("prepare_request_scratch", **kwargs)
 
     def reconfigure_engine_loop(self, config: Any) -> None:
