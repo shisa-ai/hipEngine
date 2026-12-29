@@ -29,7 +29,7 @@ python3 scripts/model_evals.py compare --candidate ~/eval-runs/production --refe
 - `--tasks tools` runs a part. `--limit 4` is a smoke test, not a gate result.
 - Reasoning is off by default, which keeps answers short. `--reasoning low`
   (or `medium`, `high`, `default`) raises the cap to 16,384 tokens per answer.
-  A model that cannot switch reasoning off refuses the request; use `default`.
+  A model that cannot switch reasoning off refuses to start; use `default`.
 - Requests are greedy and name nothing else, so the server's own defaults,
   drafting included, are what gets tested. `--extra-body` adds request fields.
 - The same command continues an interrupted run and sends failed items again.
@@ -48,6 +48,8 @@ prompts or caps.
   stop is how broken arithmetic usually shows.
 - `unparsed_tool_call` means tool syntax arrived as text: look at the server's
   parser or the chat template before the model.
+- `refused` means the server would not serve that request, for example because it
+  cannot turn a tool's schema into a grammar. The record holds its message.
 - Each failure has a short reason, and `records.jsonl` keeps the full reply.
   After fixing a scorer, `score --output DIR` judges the stored replies again.
 - Greedy answers can flip on rounding alone. Read the `lost` items before

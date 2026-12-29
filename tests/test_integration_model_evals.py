@@ -41,9 +41,11 @@ def service():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            with server.lock:
-                server.bodies.append(body)
-            status, message, finish = server.answer(body)
+            probe = body["messages"][0]["content"] == runner.PROBE.messages[0]["content"]
+            status, message, finish = server.answer_probe if probe else server.answer(body)
+            if not probe:
+                with server.lock:
+                    server.bodies.append(body)
             self._send(status, {"choices": [{"message": message, "finish_reason": finish}],
                                 "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
 
@@ -53,6 +55,7 @@ def service():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.bodies, server.lock, server.profile = [], threading.Lock(), "production"
     server.answer = lambda body: (200, {"content": "#### 1"}, "stop")
+    server.answer_probe = (200, {"content": "OK"}, "stop")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -101,11 +104,24 @@ def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path
     assert len(runner.load_records(tmp_path / "run")) == 4
 
 
-def test_a_refused_request_stops_the_run(service, tmp_path, capsys):
-    service.answer = lambda body: (400, {}, "")
-    assert _cli(service, tmp_path / "run", "--concurrency", "1") == 2
-    assert "refused" in capsys.readouterr().err
-    assert len(service.bodies) < 4 and runner.load_records(tmp_path / "run") == []
+@pytest.mark.parametrize("status, message", [(400, "refused"), (404, "refused"), (500, "HTTP 500")])
+def test_settings_the_server_cannot_serve_stop_before_the_first_item(service, tmp_path, capsys, status, message):
+    service.answer_probe = (status, {}, "")
+    assert _cli(service, tmp_path / "run") == 2
+    assert message in capsys.readouterr().err
+    assert service.bodies == [] and not (tmp_path / "run").exists()
+
+
+def test_a_refused_item_is_a_failure_of_that_item(service, tmp_path, capsys):
+    refused = runner.spaced(TASKS["math"].load(), 4)[0].messages[0]["content"]
+    service.answer = lambda body: ((400, {}, "") if body["messages"][0]["content"] == refused
+                                   else _answer_correctly(body))
+    assert _cli(service, tmp_path / "run") == 0
+    assert "3 of 4  (1 refused)" in capsys.readouterr().out
+    service.bodies.clear()
+    assert _cli(service, tmp_path / "run") == 0 and service.bodies == []
+    assert model_evals.main(["score", "--output", str(tmp_path / "run")]) == 0
+    assert "3 of 4  (1 refused)" in capsys.readouterr().out
 
 
 def test_a_directory_is_never_reused_for_something_else(service, tmp_path):

@@ -161,6 +161,20 @@ def test_every_committed_item_can_be_asked_and_scored():
             assert task.score(item, reply).passed, item.id
 
 
+def test_no_tool_definition_contradicts_itself():
+    """Servers that compile tool schemas into a grammar refuse these."""
+
+    def nodes(schema):
+        yield schema
+        for child in (*schema.get("properties", {}).values(), *filter(None, [schema.get("items")])):
+            yield from nodes(child)
+
+    for item in TASKS["tools"].load():
+        for tool in item.tools:
+            for node in nodes(tool["function"]["parameters"]):
+                assert all(tool_calls.has_type(value, node["type"]) for value in node.get("enum", ())), item.id
+
+
 def test_reasoning_settings_reach_the_request():
     item = _item({}, tools=())
     off = runner.Settings("m", ("math",)).body(item)

@@ -15,12 +15,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-from hipengine.benchmark.evals.client import ChatClient, RequestFailed
+from hipengine.benchmark.evals.client import ChatClient, RequestFailed, RequestRefused
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, Task, ToolCall, Verdict, read_jsonl
 
+REFUSED = "refused"
 REASONING_LEVELS = ("off", "default", "low", "medium", "high")
 #: Room for reasoning plus the answer. Items name the room the answer needs.
 REASONING_MAX_TOKENS = 16384
+#: Sent before the items, so that a wrong name, key or setting stops the run.
+PROBE = Item("probe", "", ({"role": "user", "content": "Reply with OK."},), 16, {})
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,12 @@ def run(settings: Settings, tasks: Iterable[Task], client: ChatClient, output: P
             "data_sha256": {task.name: task.data_sha256() for task in tasks},
             # Two profiles are often served under one name; one run holds one of them.
             "server": client.identity()}
+    try:
+        client.chat({**settings.body(PROBE), "max_tokens": PROBE.max_tokens})
+    except RequestRefused as exc:
+        raise EvalError(f"the server refused a plain request with these settings: {exc}") from exc
+    except RequestFailed as exc:
+        raise EvalError(f"the server cannot answer a plain request: {exc}") from exc
     records = _open_run(output, meta, details)
     pending = [(task, item) for task in tasks for item in spaced(task.load(), settings.limit)
                if (task.name, item.id) not in records]
@@ -109,6 +118,9 @@ def _record(task: Task, item: Item, settings: Settings, client: ChatClient) -> d
         reply = client.chat(body)
     except RequestFailed as exc:
         return {**record, "error": str(exc)}
+    except RequestRefused as exc:
+        # Another engine may serve this item, so it counts.
+        return {**record, "reply": asdict(Reply()), "verdict": asdict(Verdict(False, REFUSED, str(exc)))}
     return {**record, "reply": asdict(reply), "verdict": asdict(judge(task, item, reply))}
 
 
@@ -126,7 +138,7 @@ def rescore(tasks: Iterable[Task], records: Iterable[Mapping[str, Any]]) -> list
     items = {(task.name, item.id): (task, item) for task in tasks for item in task.load()}
     result = []
     for record in records:
-        if record["reply"] is not None:
+        if record["reply"] is not None and record["verdict"]["reason"] != REFUSED:
             calls = tuple(ToolCall(**call) for call in record["reply"]["tool_calls"])
             reply = Reply(**{**record["reply"], "tool_calls": calls})
             record = {**record, "verdict": asdict(judge(*items[record["task"], record["id"]], reply))}

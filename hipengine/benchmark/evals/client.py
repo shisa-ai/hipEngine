@@ -15,6 +15,10 @@ class RequestFailed(RuntimeError):
     """The server broke or was unreachable. The item can be tried again."""
 
 
+class RequestRefused(RuntimeError):
+    """The server will not serve this request. Trying again changes nothing."""
+
+
 class ChatClient:
     """Any OpenAI-compatible server: hipEngine, llama.cpp, Gufo."""
 
@@ -39,8 +43,7 @@ class ChatClient:
         except error.HTTPError as exc:
             text = exc.read().decode(errors="replace")[:1000]
             if 400 <= exc.code < 500 and exc.code not in (408, 429):
-                # Every further item would be refused for the same reason.
-                raise EvalError(f"the server refused the request (HTTP {exc.code}): {text}") from exc
+                raise RequestRefused(f"HTTP {exc.code}: {text}") from exc
             raise RequestFailed(f"HTTP {exc.code}: {text}") from exc
         except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
             raise RequestFailed(f"{type(exc).__name__}: {exc}") from exc

@@ -71,14 +71,14 @@ def _call_failure(actual: ToolCall, name: str, accepted: Mapping[str, Sequence[A
         if key not in accepted or key not in schema["properties"]:
             return Verdict(False, "unexpected_argument", f"{name}: {key}")
         expected_type = schema["properties"][key]["type"]
-        if not _has_type(value, expected_type) and not any(type(value) is type(v) for v in accepted[key] if v != ""):
+        if not has_type(value, expected_type) and not any(type(value) is type(v) for v in accepted[key] if v != ""):
             return Verdict(False, "wrong_type", f"{name}: {key}={value!r} is not {expected_type}")
         if not any(_matches(value, option) for option in accepted[key]):
             return Verdict(False, "wrong_value", f"{name}: {key}={value!r}, accepted {accepted[key]!r}")
     return None
 
 
-def _has_type(value: Any, name: str) -> bool:
+def has_type(value: Any, name: str) -> bool:
     if isinstance(value, bool):
         return name == "boolean"
     return isinstance(value, _TYPES[name])

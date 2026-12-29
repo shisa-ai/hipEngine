@@ -94,16 +94,25 @@ def reference_calls(check: Mapping[str, Any]) -> tuple[ToolCall, ...]:
                  for call in check["calls"] for name, arguments in call.items())
 
 
+def _coherent(schema: Mapping[str, Any]) -> bool:
+    """Whether every listed value has the declared type. Some upstream booleans list strings."""
+
+    children = [*schema.get("properties", {}).values(), *([schema["items"]] if "items" in schema else [])]
+    return (all(tool_calls.has_type(value, schema["type"]) for value in schema.get("enum", ()))
+            and all(map(_coherent, children)))
+
+
 def _tool_row_usable(row: Mapping[str, Any]) -> bool:
     try:
         item = _bfcl_item(row)
         names = [tool["function"]["name"] for tool in item["tools"]]
         # A few upstream answers do not satisfy their own schema.
-        reply = Reply(tool_calls=reference_calls(item["check"]))
+        reply = Reply(content="No tool fits.", tool_calls=reference_calls(item["check"]))
         scored = tool_calls.score(Item(**{**item, "tools": tuple(item["tools"])}), reply)
+        coherent = all(_coherent(tool["function"]["parameters"]) for tool in item["tools"])
     except (KeyError, TypeError, StopIteration):
         return False
-    return (scored.passed and len(set(names)) == len(names) and len(json.dumps(item["tools"])) < 20_000
+    return (scored.passed and coherent and len(set(names)) == len(names) and len(json.dumps(item["tools"])) < 20_000
             and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names))
 
 
