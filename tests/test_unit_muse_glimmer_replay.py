@@ -222,6 +222,47 @@ def test_uniform_verifier_groups_full_tiles_only(rows, count, enabled):
         assert project.call_count == count
 
 
+@pytest.mark.parametrize('rows,width,uniform,registered,fused', [
+    (15, 19968, True, True, False), (16, 19968, True, True, True), (17, 19968, True, True, False),
+    (16, 1008, True, True, False), (16, 1024, True, True, False), (16, 1040, True, True, True),
+    (16, 2048, False, True, False), (16, 2048, True, False, False),
+])
+def test_verify_swiglu_owns_the_product_only_for_full_uniform_pairs(
+    monkeypatch, rows, width, uniform, registered, fused,
+):
+    from hipengine.kernels.hip_gfx1100.attention import muse_glimmer_decode_attention as mod
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    monkeypatch.setattr(mod, 'muse_glimmer_add_rmsnorm_rmsnorm', Mock())
+
+    s = object.__new__(Session)
+    s.config = SimpleNamespace(n_embd=256, n_ff=width, post_norm_eps=1e-6, rms_eps=1e-5)
+    s.normed, s.ff_gate, s.ff_up, s.ff_act = [SimpleNamespace(ptr=i) for i in range(1, 5)]
+    s._exact_multirow = True
+    s.backend, s._linear = 'hip_gfx1100', Mock()
+    weights = {}
+    for name, ptr in [('ffn_gate.weight', 21), ('ffn_up.weight', 22)]:
+        w = weights[name] = Mock()
+        w.allocation.return_value.tensor.ptr = ptr
+        w.spec.uniform_t16 = name == 'ffn_gate.weight' or uniform
+    s.loaded = SimpleNamespace(weight=weights.__getitem__)
+    swiglu = Mock()
+    v = s._int8_verify = UniformVerifier(Mock(), Mock(), 123, 32, 256, 19968, Mock(),
+                                        project_swiglu=swiglu if registered else None)
+    kw = dict(runtime=Mock(), stream=35)
+    product = s._ffn_linears('', rows, kw, boundary=(5, 6, 7, 8, 9))
+    v.prepare.assert_called_once_with(1, 123, rows, 256, **kw)
+    assert product == (s.ff_act.ptr if fused else None)
+    if fused:
+        swiglu.assert_called_once_with(123, 21, 22, 4, 16, 256, width, **kw)
+        v.project_group.assert_not_called()
+        v.project.assert_not_called()
+    else:
+        swiglu.assert_not_called()
+        assert v.project_group.call_count * 2 + v.project.call_count + s._linear.call_count == 2
+    assert s._linear.called is not uniform
+
+
 @pytest.mark.parametrize('rows,k,uniform,registered,fused', [
     (1, 256, True, True, True), (16, 19968, True, True, True), (17, 256, True, True, False),
     (7, 256, False, True, False), (16, 512, True, False, False), (3, 20224, True, True, False),

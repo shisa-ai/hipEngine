@@ -122,6 +122,22 @@ def test_uniform_producers_validate_before_launch():
             norm(1, 2, 3, 4, out, 6, 16, k, 1e-5, 1e-6)
 
 
+def test_swiglu_projection_validates_before_launch():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, project_swiglu_bf16
+    from hipengine.kernels.registry import resolve
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    assert resolve(backend='hip_gfx1100', layer='linear_swiglu', quant=UNIFORM_WMMA,
+                   variant=RESIDENT_VARIANT) is project_swiglu_bf16
+    for m, k, n in [(15, 256, 1040), (17, 256, 1040), (16, 257, 1040), (16, 256, 1024),
+                    (16, 256, 1032), (16, 256, 1 << 30), (16, 1 << 20, 1 << 20)]:
+        with pytest.raises(ValueError):
+            project_swiglu_bf16(1, 2, 3, 4, m, k, n)
+    for out in (1, 2, 3):
+        with pytest.raises(ValueError):
+            project_swiglu_bf16(1, 2, 3, out, 16, 6656, 19968)
+
+
 def test_grouped_integer_projection_validates_all_segments_before_launch():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, project_group_bf16
     from hipengine.kernels.registry import resolve

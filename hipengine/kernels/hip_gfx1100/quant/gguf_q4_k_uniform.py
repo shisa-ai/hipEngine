@@ -91,6 +91,15 @@ def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtim
     _project(_library, 'uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
+def project_swiglu_bf16(scratch, gate, up, out, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Project two wide matrices and write only their rounded SwiGLU product."""
+    _validate_projection(544, rows, hidden, outputs)
+    if rows != 16 or outputs <= 1024 or out in (scratch, gate, up):
+        raise ValueError('expected 16 rows, wide projections and a separate product buffer')
+    fn = signed_kernel_fn(_library(), 'uniform_swiglu_bf16', (_P, _P, _P, _P, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(scratch, gate, up, out, hidden, outputs, stream)))
+
+
 def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=None):
     """Project two to four compact matrices sharing a prepared 16-row input."""
     count = len(segments)
@@ -147,6 +156,7 @@ for variant, kernel in (
 ):
     register(KernelKey('hip_gfx1100', 'linear', UNIFORM_WMMA, variant), kernel, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_group', UNIFORM_WMMA, RESIDENT_VARIANT), project_group_bf16, replace=True)
+register(KernelKey('hip_gfx1100', 'linear_swiglu', UNIFORM_WMMA, RESIDENT_VARIANT), project_swiglu_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'group_int8'), prepare, replace=True)

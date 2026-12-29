@@ -122,6 +122,7 @@ class UniformVerifier:
     project_group: Callable | None = None
     prepare_silu: Callable | None = None
     prepare_norm: Callable | None = None
+    project_swiglu: Callable | None = None
 
     def fits(self, weight, rows, k, n):
         return (weight.spec.uniform_t16 and rows <= self.max_rows
@@ -238,6 +239,7 @@ class MuseGlimmerResidentSession:
                 project_group=optional('linear_group', variant),
                 prepare_silu=optional('quantize', 'silu_group_int8'),
                 prepare_norm=optional('quantize', 'norm_group_int8'),
+                project_swiglu=optional('linear_swiglu', variant),
             )
         self._int8_verify = self._uniform_workspace
         try:
@@ -1701,17 +1703,20 @@ class MuseGlimmerResidentSession:
         """Consume each boundary in place. Two residual adds leave the next tap in src."""
         cfg = self.config
         p = f'blk.{layer}.'
-        self._ffn_linears(p, rows, kw, boundary=(
+        product = self._ffn_linears(p, rows, kw, boundary=(
             self.attn_proj.ptr, src.ptr, self.loaded.ptr(p + 'post_attention_norm.weight'),
             self.loaded.ptr(p + 'ffn_norm.weight'), dst.ptr,
         ))
         down = self.loaded.weight(p + 'ffn_down.weight')
         verifier = self._int8_verify
-        if verifier is None or not verifier.silu_down(
-            down, self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd, **kw,
-        ):
-            silu_mul_separate_out_bf16(self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, rows, cfg.n_ff, **kw)
-            self._linear(down, self.ff_act.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd,
+        if product is None:
+            if verifier is None or not verifier.silu_down(
+                down, self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd, **kw,
+            ):
+                product = self.ff_act.ptr
+                silu_mul_separate_out_bf16(self.ff_gate.ptr, self.ff_up.ptr, product, rows, cfg.n_ff, **kw)
+        if product is not None:
+            self._linear(down, product, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd,
                          backend=self.backend, **kw)
         last = layer + 1 == cfg.n_layers
         following = f'blk.{layer + 1}.'
@@ -1734,12 +1739,13 @@ class MuseGlimmerResidentSession:
 
     def _ffn_linears(self, prefix, rows, kw, *, boundary=None):
         cfg = self.config
-        self._block_linears(self.normed.ptr, cfg.n_embd, (
+        return self._block_linears(self.normed.ptr, cfg.n_embd, (
             (self.loaded.weight(prefix + "ffn_gate.weight"), self.ff_gate.ptr, cfg.n_ff),
             (self.loaded.weight(prefix + "ffn_up.weight"), self.ff_up.ptr, cfg.n_ff),
-        ), rows=rows, kw=kw, boundary=boundary)
+        ), rows=rows, kw=kw, boundary=boundary, swiglu_out=self.ff_act.ptr if boundary is not None else None)
 
-    def _block_linears(self, x_ptr, in_features, items, *, rows, kw, boundary=None):
+    def _block_linears(self, x_ptr, in_features, items, *, rows, kw, boundary=None, swiglu_out=None):
+        """Return the product pointer only when gate and up were not materialized."""
         verifier = self._int8_verify if self._exact_multirow else None
         uniform = verifier is not None and all(verifier.fits(w, rows, in_features, n) for w, _, n in items)
         prepared = False
@@ -1757,10 +1763,18 @@ class MuseGlimmerResidentSession:
                 )
                 muse_glimmer_add_rmsnorm_rmsnorm(*boundary, x_ptr, rows=rows, hidden_size=in_features,
                                                  post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw)
-        if uniform and verifier.project_group is not None and rows == 16 and 2 <= len(items) <= 4:
+        # Narrow projections reduce sixteen partials, not the eight used by the fused kernel.
+        full = uniform and rows == 16
+        swiglu = (full and swiglu_out is not None and verifier.project_swiglu is not None
+                  and len(items) == 2 and items[0][2] == items[1][2] > 1024)
+        if swiglu or (full and verifier.project_group is not None and 2 <= len(items) <= 4):
             segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
             if not prepared:
                 verifier.prepare(x_ptr, verifier.work, rows, in_features, **kw)
+            if swiglu:
+                (gate, _, width), (up, _, _) = segments
+                verifier.project_swiglu(verifier.work, gate, up, swiglu_out, rows, in_features, width, **kw)
+                return swiglu_out
             verifier.project_group(verifier.work, segments, rows, in_features, **kw)
             return
         for weight, out_ptr, n in items:

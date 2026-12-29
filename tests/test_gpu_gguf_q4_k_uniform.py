@@ -92,6 +92,7 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
 @pytest.mark.parametrize('k,widths', [
     (256, (16, 32)), (512, (1040, 1056)), (6656, (1024, 1008, 16)),
     (6656, (1056, 256, 256, 1056)), (6656, (1040, 1024, 1040)), (6656, (2048, 2048)),
+    (256, (1040, 1040)), (2304, (1280, 1280)), (6912, (1536, 1536)),
 ])
 def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths):
     if hip_test_target_arch != 'gfx1100':
@@ -144,6 +145,39 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
                 error = np.linalg.norm(delta) / np.linalg.norm(reference)
                 print(k, got.shape, 'rel_l2', error, 'max_abs', np.abs(delta).max())
                 assert np.isfinite(delta).all() and error <= 8e-3
+        if len(widths) == 2 and widths[0] == widths[1] and widths[0] > 1024:
+            _check_swiglu(scratch.ptr, segments, checks, k, upload)
+
+
+def _check_swiglu(scratch, segments, checks, k, upload):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device
+    from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import project_swiglu_bf16
+
+    (gate, g, n), (up, u, _) = segments
+    expected = np.empty((16, n), np.uint16)
+    product = upload(expected)
+    silu_mul_separate_out_bf16(g, u, product.ptr, 16, n)
+    copy_device_to_host(expected.ctypes.data, product)
+    a, b = [check[2] for check in checks]
+    reference = a / (1.0 + np.exp(-a)) * b
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    try:
+        for poison in (0xffff, 0):
+            copy_host_array_to_device(product, np.full_like(expected, poison))
+            project_swiglu_bf16(scratch, gate, up, product.ptr, 16, k, n, stream=stream, runtime=rt)
+            rt.stream_synchronize(stream)
+            got = np.empty_like(expected)
+            copy_device_to_host(got.ctypes.data, product)
+            np.testing.assert_array_equal(got, expected)
+            delta = (got.astype(np.uint32) << 16).view(np.float32) - reference
+            error = np.linalg.norm(delta) / np.linalg.norm(reference)
+            print('swiglu', k, n, 'rel_l2', error, 'max_abs', np.abs(delta).max())
+            assert np.isfinite(delta).all() and error <= 8e-3
+    finally:
+        rt.stream_destroy(stream)
 
 
 def _check_dense_consumers(a, resident, compact, rows, k, n, x, weights, upload, rt):

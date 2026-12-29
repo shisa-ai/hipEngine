@@ -201,6 +201,16 @@ The [normalization kernel](../../benchmarks/experiments/2026-12-29-glimmer-norm-
 
 On 39 matched requests, hipEngine reached **129.68 decode tokens/s** (183.97 canonical, 114.65 held-out) versus Citri's 145.19. It took 45.873 s versus 41.887 s. The remaining 3.987 s breaks down into 3.930 s for slower rounds, 0.181 s for six extra rounds and a 0.124 s advantage outside decode. This comparison uses equal lengths, not equal generated text.
 
+### Pair the gate and up projections
+
+**Two aligned tiles won all three full passes.** [Citri's 8+8 tile and hipEngine's 16+16 alternative](../../benchmarks/experiments/2026-12-29-glimmer-swiglu-tiles-YINpgdFQxfYC.md) both write one BF16 product instead of two separate matrices. The 8+8 schedule led in the warm HIP code trace, 11.300 vs 11.342 ms per round including quantization. But generation with retained PM4 trees took 46.941 s for 8+8 and 46.763 s for 16+16, against 47.323 s for the old path. All schedules reproduced the 42 output sequences and 1,185 rounds.
+
+[Writing INT8 directly](../../benchmarks/experiments/2026-12-29-glimmer-swiglu-stats-WebASWRL1twF.md) removed 52 more dispatches but took 47.184 s. Each workgroup had to own all 256 values for one scale, leaving only 78 blocks per layer. Keeping the quantizer separate lets the paired projection use 1,248 blocks. Publishing partial maxima for the quantizer did not improve on the 8+8 tile alone.
+
+[The integrated 16+16 projection](../../benchmarks/experiments/2026-12-29-glimmer-swiglu-tiles-YINpgdFQxfYC.md) won all six paired passes: 47.462 → 46.858 s, then 47.466 → 46.866 s with the order reversed. The warm code trace measured 11.310 ms per round including quantization. Narrow projections, mixed weights and partial tiles retain the separate gate and up outputs. Gold scores, retrieval and both sets of output IDs were unchanged.
+
+The default fast run took 46.821 s. On the 39 matched requests it reached **131.56 decode tokens/s** (186.75 canonical, 116.29 held-out), taking 45.318 s versus Citri's 41.887 s. Slower rounds account for 3.382 s of the 3.431 s gap. The attention output projections still took 1.724 ms per code round, or an estimated 437 GB/s of weight payload versus 646 GB/s for the down projections.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

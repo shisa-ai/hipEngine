@@ -31,13 +31,13 @@ union WaveStorage {
 
 // Each wave owns disjoint 256-value groups. Issue all operand loads
 // before the dependent WMMA chain, as in muse_fractional_q4.
-template<int Splits, int Pairs, bool Resident, bool Full, typename Out>
-__device__ __forceinline__ void uniform_tile(
+template<int Splits, int Pairs, bool Resident, bool Full>
+__device__ __forceinline__ void uniform_partials(
     const signed char* a, const int* sums, const float* scales,
-    const unsigned* weights, Out* y, int m, int k, int n, int tile,
+    const unsigned* weights, int m, int k, int tile, int first,
     WaveStorage<Pairs, Resident>* storage) {
     const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32 % Splits;
-    const int first = blockIdx.y * 16, row = first + col, groups = k / 256;
+    const int row = first + col, groups = k / 256;
     float result[Pairs] = {};
     for (int g = wave; g < groups; g += Splits) {
         const auto w = weights + (tile * groups + g) * (Resident ? 592 : 544);
@@ -120,6 +120,22 @@ __device__ __forceinline__ void uniform_tile(
     #pragma unroll
     for (int j = 0; j < Pairs; ++j) storage[wave].partial[j][lane] = result[j];
     __syncthreads();
+}
+
+__device__ __forceinline__ uint16_t round_bf16(float value) {
+    // Match convert/cast.hip's round-to-nearest-even after reduction.
+    const unsigned bits = __float_as_uint(value);
+    return (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
+}
+
+template<int Splits, int Pairs, bool Resident, bool Full, typename Out>
+__device__ __forceinline__ void uniform_tile(
+    const signed char* a, const int* sums, const float* scales,
+    const unsigned* weights, Out* y, int m, int k, int n, int tile,
+    WaveStorage<Pairs, Resident>* storage) {
+    const int first = blockIdx.y * 16;
+    uniform_partials<Splits, Pairs, Resident, Full>(a, sums, scales, weights, m, k, tile, first, storage);
+    const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32 % Splits;
     for (int j = wave; j < Pairs; j += Splits) {
         const int r = first + 2 * j + lane / 16;
         if (Full || r < m) {
@@ -127,9 +143,7 @@ __device__ __forceinline__ void uniform_tile(
             #pragma unroll
             for (int i = 0; i < Splits; ++i) total += storage[i].partial[j][lane];
             if constexpr (sizeof(Out) == 2) {
-                // Match convert/cast.hip's round-to-nearest-even after reduction.
-                const unsigned bits = __float_as_uint(total);
-                y[r * n + tile * 16 + col] = (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
+                y[r * n + tile * 16 + col] = round_bf16(total);
             } else {
                 y[r * n + tile * 16 + col] = total;
             }
@@ -143,6 +157,33 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
                      const unsigned* weights, Out* y, int m, int k, int n) {
     __shared__ __align__(16) WaveStorage<Pairs, Resident> storage[Splits];
     uniform_tile<Splits, Pairs, Resident, Full>(a, sums, scales, weights, y, m, k, n, blockIdx.x, storage);
+}
+
+// Pair whole aligned tiles instead of interleaving half a tile from each
+// matrix. All sixteen waves reach the same barrier in uniform_partials.
+__global__ __launch_bounds__(512, 1)
+void uniform_project_swiglu(const signed char* a, const unsigned* gate, const unsigned* up,
+                             uint16_t* product, int k, int n) {
+    __shared__ WaveStorage<8, false> storage[2][8];
+    const auto sums = reinterpret_cast<const int*>(a + 16 * k);
+    const auto scales = reinterpret_cast<const float*>(sums + 16 * (k / 256));
+    const int half = threadIdx.x / 256;
+    // Hoist the tile base to keep the group loop within 144 vector registers.
+    const auto weights = (half ? up : gate) + blockIdx.x * (k / 256) * 544;
+    uniform_partials<8, 8, false, true>(a, sums, scales, weights, 16, k, 0, 0, storage[half]);
+    if (half) return;
+    const int row = threadIdx.x / 16, col = threadIdx.x % 16;
+    const int lane = col + 16 * (row % 2);
+    float g = 0.f, u = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        g += storage[0][i].partial[row / 2][lane];
+        u += storage[1][i].partial[row / 2][lane];
+    }
+    // Preserve both projection roundings before the BF16 SwiGLU product.
+    g = __uint_as_float(unsigned(round_bf16(g)) << 16);
+    u = __uint_as_float(unsigned(round_bf16(u)) << 16);
+    product[row * n + blockIdx.x * 16 + col] = round_bf16(g * (1.f / (1.f + expf(-g))) * u);
 }
 
 struct Segment {
@@ -206,6 +247,12 @@ extern "C" int uniform_t16_project_bf16(const signed char* a, const unsigned* w,
                                         int m, int k, int n, hipStream_t stream) {
     if (n <= 1024) launch<16, true>(a, w, out, m, k, n, stream);
     else launch<8, true>(a, w, out, m, k, n, stream);
+    return hipGetLastError();
+}
+
+extern "C" int uniform_swiglu_bf16(const signed char* a, const unsigned* gate, const unsigned* up,
+                                    uint16_t* product, int k, int n, hipStream_t stream) {
+    uniform_project_swiglu<<<n / 16, 512, 0, stream>>>(a, gate, up, product, k, n);
     return hipGetLastError();
 }
 

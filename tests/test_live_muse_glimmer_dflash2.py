@@ -422,6 +422,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
         ids = tuple(gen.tokenize(PROMPT))
         ordinary, = llm.generate_detailed([ids], params)
+        from dataclasses import replace
         from hipengine.runtime.muse_glimmer import UniformVerifier
 
         drafter = gen._speculative_provider._ensure_drafter()
@@ -447,6 +448,17 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             return used
 
         monkeypatch.setattr(UniformVerifier, 'silu_down', track_down)
+        with session.uniform_verification(gen.uniform_verify_variant):
+            swiglu = session._int8_verify.project_swiglu
+
+        def track_swiglu(work, gate, up, product, rows, k, n, **kwargs):
+            assert work == session._uniform_workspace.work
+            assert (product, rows, k, n) == (session.ff_act.ptr, 16, session.config.n_embd, session.config.n_ff)
+            fused.add('project')
+            return swiglu(work, gate, up, product, rows, k, n, **kwargs)
+
+        traced = replace(session._uniform_workspace, project_swiglu=track_swiglu)
+        monkeypatch.setattr(session, '_uniform_workspace', traced)
 
         def track(self, weight, x, *args, **kwargs):
             if x == drafter._inj_feat.ptr:
@@ -460,7 +472,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
-        assert fused == {'target', 'draft'}
+        assert {'project', 'draft'} <= fused
         assert features and all(0 < rows <= 16 for rows in features)
         # Only rounds with another draft ahead need generated features.
         assert sum(features) < len(first.generated_token_ids) - 1
@@ -524,8 +536,6 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         # Bypass the graph cache for the unfused oracle so it cannot
         # accidentally replay the very graph under test.
-        from dataclasses import replace
-
         import numpy as np
 
         session.reset()
@@ -537,7 +547,8 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             with session.uniform_verification(gen.uniform_verify_variant):
                 actual = session.verify_with_taps(block, taps)
                 session.truncate(len(ids))
-                session._int8_verify = replace(session._int8_verify, prepare_norm=None, prepare_silu=None)
+                session._int8_verify = replace(session._int8_verify, prepare_norm=None, prepare_silu=None,
+                                               project_swiglu=None)
                 expected = session._forward_block(block, position_offset=len(ids), tap_layers=taps,
                                                   all_logits=True, exact_multirow=True)
                 session.truncate(len(ids))
@@ -546,6 +557,9 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             assert stats['launches'] == {'hipgraph': int(width > 1), 'pm4': 0, 'aql': 0}
             for a, b in zip(actual, expected, strict=True):
                 np.testing.assert_array_equal(a, b)
+        # Tail rows still use the rounded SiLU producer. The full-width
+        # graph may have been captured by the earlier chain request.
+        assert 'target' in fused and 'draft' not in fused
     assert native.closed and context.closed and not context.children
 
 
