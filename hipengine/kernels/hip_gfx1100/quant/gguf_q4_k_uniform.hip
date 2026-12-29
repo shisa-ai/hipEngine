@@ -48,7 +48,11 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
     const int row = first + col, groups = k / 256;
     // In the shared decode/prefill layout each byte pairs adjacent outputs.
     // Transpose four K rows at a time, retaining both outputs until WMMA.
-    __shared__ __align__(16) unsigned slab[Resident ? Splits : 1][Resident ? 512 : 1];
+    union WaveStorage {
+        unsigned slab[Resident ? 512 : 1];
+        float partial[Pairs][32];
+    };
+    __shared__ __align__(16) WaveStorage storage[Splits];
     float result[Pairs] = {};
     for (int g = wave; g < groups; g += Splits) {
         const auto w = weights + (tile * groups + g) * (Resident ? 592 : 544);
@@ -93,7 +97,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
                 const unsigned hi01 = __builtin_amdgcn_perm(a1, a0, 0x07030602);
                 const unsigned lo23 = __builtin_amdgcn_perm(a3, a2, 0x05010400);
                 const unsigned hi23 = __builtin_amdgcn_perm(a3, a2, 0x07030602);
-                auto dst = slab[wave] + panel * 128 + lane * 4;
+                auto dst = storage[wave].slab + panel * 128 + lane * 4;
                 dst[0] = __builtin_amdgcn_perm(lo23, lo01, 0x05040100);
                 dst[1] = __builtin_amdgcn_perm(lo23, lo01, 0x07060302);
                 dst[2] = __builtin_amdgcn_perm(hi23, hi01, 0x05040100);
@@ -107,7 +111,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             constexpr unsigned mask = 0x0f0f0f0f;
             I4 b;
             if constexpr (Resident) {
-                const auto src = slab[wave] + j * 32 + (col / 8) * 4 + (col / 2) % 4;
+                const auto src = storage[wave].slab + j * 32 + (col / 8) * 4 + (col / 2) % 4;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) b[i] = (src[i * 8] >> (4 * (col % 2))) & mask;
             } else {
@@ -126,16 +130,17 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             }
         }
     }
-    __shared__ float partial[Splits][Pairs][32];
+    // A wave only overwrites its own transpose after all lanes finish reading.
+    if constexpr (Resident) __builtin_amdgcn_wave_barrier();
     #pragma unroll
-    for (int j = 0; j < Pairs; ++j) partial[wave][j][lane] = result[j];
+    for (int j = 0; j < Pairs; ++j) storage[wave].partial[j][lane] = result[j];
     __syncthreads();
     for (int j = wave; j < Pairs; j += Splits) {
         const int r = first + 2 * j + lane / 16;
         if (Full || r < m) {
             float total = 0;
             #pragma unroll
-            for (int i = 0; i < Splits; ++i) total += partial[i][j][lane];
+            for (int i = 0; i < Splits; ++i) total += storage[i].partial[j][lane];
             if constexpr (sizeof(Out) == 2) {
                 // Match convert/cast.hip's round-to-nearest-even after reduction.
                 const unsigned bits = __float_as_uint(total);
