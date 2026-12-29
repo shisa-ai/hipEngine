@@ -60,21 +60,21 @@ void uniform_exact(const uint16_t* __restrict__ x, const unsigned* __restrict__ 
     }
 }
 
-// One half-workgroup decodes 16 columns of a K256 slab. Keep the padded
-// stride and K16 accumulation order of the ordinary shared-B prefill owner.
-template<int Tiles, int Rows, bool HalfInput>
-__global__ __launch_bounds__(256, 1)
+// Four waves decode 16 columns of a K256 slab. Keep the padded stride
+// and K16 accumulation order of the ordinary shared-B prefill owner.
+template<int Tiles, int Rows, bool HalfInput, int Waves = 8>
+__global__ __launch_bounds__(Waves * 32, 1)
 void uniform_prefill(const uint16_t* __restrict__ x, const unsigned* __restrict__ tiles,
                      uint16_t* __restrict__ out, int m, int k, int n) {
     constexpr int stride = 272;
     __shared__ __align__(1024) _Float16 slab[Tiles * 16 * stride];
     const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32;
-    const int row = (blockIdx.y * 8 + wave) * Rows * 16;
+    const int row = (blockIdx.y * Waves + wave) * Rows * 16;
     F8 acc[Tiles][Rows] = {};
     for (int g = 0; g < k / 256; ++g) {
         #pragma unroll
-        for (int pair = 0; pair < Tiles; pair += 2) {
-            const int t = pair + threadIdx.x / 128;
+        for (int first = 0; first < Tiles; first += Waves / 4) {
+            const int t = first + threadIdx.x / 128;
             if (t >= Tiles) continue;
             const int strip = min(int(blockIdx.x) * Tiles + t, n / 16 - 1);
             const auto w = tiles + (strip * (k / 256) + g) * 544;
@@ -151,6 +151,10 @@ extern "C" int uniform_matrix_prefill(const uint16_t* x, const unsigned* w, uint
     #define PREFILL(T, R, H) uniform_prefill<T, R, H><<<dim3((n + 16*T - 1) / (16*T), \
         (m + 128*R - 1) / (128*R)), 256, 0, stream>>>(x, w, y, m, k, n)
     if (!half_input) PREFILL(4, 1, false);
+    // Short tails expose more parallel work with narrower slabs. Once
+    // four waves consume each strip, share activation loads across two.
+    else if (m <= 48) uniform_prefill<1, 1, true, 4><<<n / 16, 128, 0, stream>>>(x, w, y, m, k, n);
+    else if (m <= 64) PREFILL(2, 1, true);
     else if (n <= 1024) PREFILL(3, 1, true);
     else if (m <= 128) PREFILL(4, 1, true);
     else if (n <= 4096) PREFILL(6, 2, true);
