@@ -1,9 +1,9 @@
 """Lossless Q4_K tiles for matrices with one coefficient pair per 256 weights.
 
-The reversible 16-output tile keeps T16's two FP16 planes, one byte per output for
-scale and minimum respectively, then T16's K-major nibble pairs. The
-coefficients may vary between blocks, even within one tile. No effective
-factor is rounded at pack time.
+The reversible T16 tile keeps the original FP16 bases, coefficient bytes and
+K-major nibble pairs. The matrix-ready strip stores exact products and pairs
+codes four K values apart. Coefficients may vary between blocks. Neither
+layout rounds effective factors at pack time.
 """
 
 import numpy as np
@@ -19,7 +19,8 @@ from hipengine.quant.gguf_q4_k import (
 )
 from hipengine.quant.gguf_repack import Q4_K_T16_SHAPE
 
-UNIFORM_WMMA = 'gguf_q4_k_uniform'
+UNIFORM_WMMA = 'gguf_q4_k_uniform_20_v1'
+_WMMA_MAIN_BYTES = 64 + 2048  # One factor word and 32 code words per output.
 Q_OFFSET = 96
 TILE_BYTES = Q_OFFSET + GGUF_Q4_K_TILE16_BLOCK_BYTES - GGUF_Q4_K_TILE16_Q_OFFSET
 
@@ -44,13 +45,34 @@ def try_pack_uniform_t16(raw: np.ndarray) -> np.ndarray | None:
 
 
 def try_pack_uniform_wmma(raw: np.ndarray) -> np.ndarray | None:
-    """Pack FP32 factors and nibble pairs for 16-column INT8 matrix operands.
+    """Pack 16-column strips, or return None if any block needs ordinary T16.
 
-    Each word contains eight consecutive codes of one output, with its first
-    four codes in the low nibbles. Two masks and a shift recover the two
-    four-byte operands. FP16 times a six-bit coefficient is exact in FP32.
+    Each group starts with 16 pairs of low factor words, then 32 rows of
+    nibble pairs (K and K+4). The strip ends with one byte per output and
+    group for the two high nibbles. Keep each group and strip 64-byte aligned.
     """
     return _pack_uniform(raw, matrix=True)
+
+
+def wmma_strip_bytes(groups: int) -> int:
+    return groups * _WMMA_MAIN_BYTES + (groups + 3) // 4 * 64
+
+
+def _pack_products(cols, sc, mn, main, high) -> bool:
+    # A half times a six-bit integer has at most 17 significant bits. Check
+    # the low seven bits and the 16-exponent window before dropping anything.
+    # 0xfffff represents +0; signed zero and any outlier keep T16 instead.
+    low = main[..., :64].view('<u2').reshape(*main.shape[:-1], 16, 2)
+    bases = cols[..., :4].view('<f2').astype(np.float32)
+    for i, (coeff, bias) in enumerate(((sc, 0x38000000), (mn, 0x38800000))):
+        product = (bases[..., i] * (coeff & 63)).transpose(0, 2, 1).view('<u4')
+        delta = product - np.uint32(bias)
+        if np.any((product != 0) & ((delta >= (0xfffff << 7)) | ((delta & 127) != 0))):
+            return False
+        bits = np.where(product == 0, np.uint32(0xfffff), delta >> 7)
+        low[..., i] = bits & 0xffff
+        high |= ((bits >> 16) << (4 * i)).astype(np.uint8)
+    return True
 
 
 def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
@@ -59,8 +81,14 @@ def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
     experts, outputs, width = Q4_K_T16_SHAPE.validate(raw.shape)
     groups = width // GGUF_Q4_K_BLOCK_BYTES
     blocks = raw.reshape(-1, 16, groups, GGUF_Q4_K_BLOCK_BYTES)
-    tile_bytes = 128 + 2048 if matrix else TILE_BYTES
-    tiles = np.empty((len(blocks), groups, tile_bytes), np.uint8)
+    if matrix:
+        strips = np.empty((len(blocks), wmma_strip_bytes(groups)), np.uint8)
+        end = groups * _WMMA_MAIN_BYTES
+        tiles = strips[:, :end].reshape(len(blocks), groups, _WMMA_MAIN_BYTES)
+        strips[:, end:] = 0
+        high = strips[:, end:end + groups * 16].reshape(len(blocks), groups, 16)
+    else:
+        tiles = np.empty((len(blocks), groups, TILE_BYTES), np.uint8)
     # Bound scratch independently of vocabulary size. For a uniform block
     # each four-byte plane repeats a single byte. The first two planes also
     # encode bits 4:5 of the last four coefficients in their top two bits.
@@ -78,14 +106,12 @@ def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
                 np.all(low == ((sc & 15) | (mn << 4)))):
             return None
         if matrix:
-            factors = dst[..., :128].view('<f4')
-            d = cols[..., :4].view('<f2').astype(np.float32)
-            factors[..., :16] = (d[..., 0] * (sc & 63)).transpose(0, 2, 1)
-            factors[..., 16:] = (d[..., 1] * (mn & 63)).transpose(0, 2, 1)
+            if not _pack_products(cols, sc, mn, dst, high[start:start + 64]):
+                return None
             # GGUF pairs K and K+32. Re-pair K and K+4 a word at a time,
             # writing straight into the interleaved tile, not a second layout.
             pairs = cols[..., 16:].view('<u4').reshape(len(cols), 16, groups, 4, 4, 2)
-            words = dst[..., 128:].view('<u4').reshape(
+            words = dst[..., 64:].view('<u4').reshape(
                 len(cols), groups, 4, 2, 4, 16).transpose(0, 5, 1, 2, 3, 4)
             mask = np.uint32(0x0f0f0f0f)
             a, b = pairs[..., 0], pairs[..., 1]
@@ -100,7 +126,9 @@ def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
         dst[..., 80:96] = mn.transpose(0, 2, 1) & 63
         _write_q4_k_tile16_q_region(dst, cols, experts=len(cols), blocks_per_row=groups,
                                     column_major=False, q_offset=Q_OFFSET)
-    return tiles.reshape(experts, outputs // 16, groups, tile_bytes)
+    if matrix:
+        return strips.reshape(experts, outputs // 16, -1)
+    return tiles.reshape(experts, outputs // 16, groups, TILE_BYTES)
 
 
 def unpack_uniform_t16(tiles: np.ndarray) -> np.ndarray:

@@ -30,9 +30,12 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
         plan = resolve_runtime_profile(**identity, profile=profile)
         assert plan.manifest['graph_policy'] == ('pm4_tree16' if profile == 'fast' else 'hipgraph')
         choices = {item['scope']: item for item in plan.manifest['selections']}
-        assert set(choices) == {'dflash_uniform_verify', 'dflash_t16_verify'}
+        assert set(choices) == {'dflash_uniform_verify', 'dflash_uniform_t16_verify', 'dflash_t16_verify'}
         selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
-        assert selection['registry_quant'] == 'gguf_q4_k_uniform'
+        assert selection['registry_quant'] == 'gguf_q4_k_uniform_20_v1'
+        wide = choices['dflash_uniform_t16_verify']
+        assert wide['registry_quant'] == standard['registry_quant']
+        assert wide['selected_variant'] == selection['selected_variant']
         assert standard['registry_quant'] == 'gguf_q4_k_t16_v1'
         assert standard['selected_variant'] == 'dense_rowtile_gemv_bf16_bf16_out'
         assert selection['selected_variant'] == (
@@ -327,6 +330,58 @@ def test_verify_residual_preserves_bf16_for_mixed_consumers(monkeypatch, k, rows
         assert all(c.args[0] == 123 and c.kwargs == kw for c in v.project.call_args_list)
     else:
         assert v.project_group.call_args.args[0] == 123 and v.project_group.call_args.kwargs == kw
+
+
+@pytest.mark.parametrize('first_wide', [False, True])
+def test_uniform_wide_products_use_t16_int8_without_mixing_readers(monkeypatch, first_wide):
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_uniform as kernel
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+    from hipengine.runtime import muse_glimmer as module
+    from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
+
+    s = object.__new__(Session)
+    s._closed, s._exact_multirow, s.backend, s.runtime = False, True, 'hip_gfx1100', Mock()
+    s._scratch = Mock()
+    s._scratch.alloc.return_value.ptr = 123
+    s.config = SimpleNamespace(n_embd=256, qkv_dim=512, n_ff=2048, kv_dim=128, vocab_size=4096)
+    compact, wide = Mock(), Mock()
+    calls = {UNIFORM_WMMA: compact, 'gguf_q4_k_t16_v1': wide}
+    actual = module.resolve
+    monkeypatch.setattr(module, 'resolve', lambda **kw: calls[kw['quant']] if kw['layer'] == 'linear'
+                        else actual(**kw))
+    weights = []
+    for ptr, quant in enumerate(calls, 11):
+        w = Mock()
+        w.spec.uniform_t16, w.spec.quant_key = True, quant
+        w.allocation.return_value.tensor.ptr = ptr
+        weights.append(w)
+    if first_wide:
+        weights.reverse()
+    s.loaded = SimpleNamespace(compact_uniform=True, weights=dict(enumerate(weights)), weight=lambda _: weights[0])
+    kw = dict(runtime=s.runtime, stream=7)
+    with s.uniform_verification(kernel.RESIDENT_VARIANT):
+        from dataclasses import replace
+
+        v = s._int8_verify = replace(s._int8_verify, prepare=Mock(), prepare_silu=Mock(),
+                                    project_swiglu=Mock(), project_group=Mock())
+        assert v.project is compact
+        items = [(w, 21 + i, 2048) for i, w in enumerate(weights)]
+        assert s._block_linears(7, 256, items, rows=16, kw=kw, swiglu_out=31) is None
+        v.prepare.assert_called_once_with(7, 123, 16, 256, **kw)
+        v.project_group.assert_not_called()
+        v.project_swiglu.assert_not_called()
+        for w, out, n in items:
+            calls[w.spec.quant_key].assert_called_once_with(123, w.allocation('tiles').tensor.ptr,
+                                                          out, 16, 256, n, **kw)
+        large = weights[0 if first_wide else 1]
+        assert v.silu_down(large, 1, 2, 3, 16, 2048, 256, **kw)
+        wide.assert_called_with(123, 12, 3, 16, 2048, 256, **kw)
+        d = object.__new__(MuseGlimmerDFlashDrafter)
+        d.runtime, d._weights = s.runtime, {'fc.weight': large}
+        d._inj_feat, d._inj_hidden = SimpleNamespace(ptr=1), SimpleNamespace(ptr=2)
+        d._inj_normed = SimpleNamespace(ptr=4, nbytes=32768)
+        d._inject_features(4, 3328, 256, v)
+        wide.assert_called_with(4, 12, 2, 4, 3328, 256, stream=0, runtime=s.runtime)
 
 
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):

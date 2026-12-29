@@ -49,7 +49,7 @@ def test_invalid_raw_geometry_is_not_a_mixed_weight(shape):
         try_pack_uniform_t16(np.zeros(shape, np.uint8))
 
 
-@pytest.mark.parametrize('outputs, groups', [(16, 1), (32, 3), (1040, 26)])
+@pytest.mark.parametrize('outputs, groups', [(16, 1), (32, 3), (32, 4), (32, 5), (1040, 26), (16, 130)])
 def test_uniform_matrix_operands_match_gguf(outputs, groups):
     from hipengine.quant.gguf import _dequant_q4_k_blocks
     from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
@@ -57,12 +57,20 @@ def test_uniform_matrix_operands_match_gguf(outputs, groups):
     raw = uniform_raw(2, outputs, groups)
     blocks = raw.reshape(-1, 144)
     rng = np.random.default_rng(11)
-    blocks[:, :4] = rng.uniform(1e-5, .2, (len(blocks), 2)).astype('<f2').view('u1')
+    blocks[:, :4] = rng.uniform(.0001, .03, (len(blocks), 2)).astype('<f2').view('u1')
     tiles = try_pack_uniform_wmma(raw)
-    assert tiles.shape == (2, outputs // 16, groups, 2176)
+    assert tiles.shape == (2, outputs // 16, groups * 2112 + (groups + 3) // 4 * 64)
     assert tiles.flags.c_contiguous
-    factors = tiles[..., :128].view('<f4')
-    words = tiles[..., 128:].reshape(*tiles.shape[:-1], 32, 16, 4)
+    main = tiles[..., :groups * 2112].reshape(2, outputs // 16, groups, 2112)
+    tail = tiles[..., groups * 2112:]
+    assert not tail[..., groups * 16:].any()
+    high = tail[..., :groups * 16].reshape(*main.shape[:-1], 16).astype('<u4')
+    low = main[..., :64].view('<u2').reshape(*main.shape[:-1], 16, 2).astype('<u4')
+    encoded = low | (np.stack((high & 15, high >> 4), axis=-1) << 16)
+    bits = (encoded << 7) + np.array([0x38000000, 0x38800000], dtype='<u4')
+    bits[encoded == 0xfffff] = 0
+    factors = bits.view('<f4').swapaxes(-1, -2).reshape(*main.shape[:-1], 32)
+    words = main[..., 64:].reshape(*main.shape[:-1], 32, 16, 4)
     codes = np.stack((words & 15, words >> 4), axis=-2).transpose(0, 1, 4, 2, 3, 5, 6)
     scale, minimum = (plane.transpose(0, 1, 3, 2).reshape(-1, 1)
                       for plane in np.split(factors, 2, axis=-1))
@@ -70,6 +78,21 @@ def test_uniform_matrix_operands_match_gguf(outputs, groups):
     np.testing.assert_array_equal(actual, _dequant_q4_k_blocks(blocks).reshape(-1, 256))
     blocks[-1, 15] ^= 1
     assert try_pack_uniform_wmma(raw) is None
+
+
+@pytest.mark.parametrize('scale, minimum, fits', [
+    (0., 0., True), (2**-15, 2**-14, True), (.125, 2., True), (1.999, 3.998, True),
+    (2**-16, .25, False), (.125, 2**-15, False), (2., 1., False), (1., 4., False),
+    (-.125, .25, False), (.5, -0., False), (np.inf, 1., False), (1., np.nan, False),
+])
+def test_compact_factor_range_applies_to_the_entire_weight(scale, minimum, fits):
+    from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
+
+    raw = np.zeros((1, 1040, 144), np.uint8)
+    raw[0, -1, :4] = np.array([scale, minimum], dtype='<f2').view('u1')
+    raw[0, -1, 4:16] = _pack_q4_k_scale_min(*(np.ones(8, np.uint8) for _ in range(2)))
+    assert (try_pack_uniform_wmma(raw) is not None) is fits
+    assert is_uniform_t16(repack_gguf_q4_k_tile16(raw).tiles)
 
 
 def test_uniform_matrix_operands_accept_read_only_strided_rows():
@@ -90,7 +113,7 @@ def test_uniform_integer_kernel_registration_and_index_limits():
 
     for layer, variant, fn in [('linear', 'wmma_int8_f32', quant.uniform_q4_k_project),
                                ('quantize', 'group_int8', quant.uniform_q4_k_prepare)]:
-        assert resolve(backend='hip_gfx1100', layer=layer, quant='gguf_q4_k_uniform', variant=variant) is fn
+        assert resolve(backend='hip_gfx1100', layer=layer, quant='gguf_q4_k_uniform_20_v1', variant=variant) is fn
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
 
     assert workspace_bytes(16, 512) == 16 * (512 + 16)

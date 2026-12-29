@@ -426,7 +426,7 @@ class MuseGlimmerDFlashDrafter:
 
             weight = self._weight('fc.weight')
             if weight.spec.uniform_t16 and workspace_bytes(tokens, width) <= self._inj_normed.nbytes:
-                local = UniformVerifier(verifier.prepare, verifier.project, self._inj_normed.ptr,
+                local = UniformVerifier(verifier.prepare, verifier.project_for(weight), self._inj_normed.ptr,
                                         tokens, width, h)
                 local.linear(weight, self._inj_feat.ptr, self._inj_hidden.ptr, tokens, width, h,
                              runtime=self.runtime)

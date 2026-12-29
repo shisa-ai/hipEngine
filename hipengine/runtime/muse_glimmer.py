@@ -123,6 +123,15 @@ class UniformVerifier:
     prepare_silu: Callable | None = None
     prepare_norm: Callable | None = None
     project_swiglu: Callable | None = None
+    project_key: KernelKey | None = None
+
+    def project_for(self, weight):
+        """The workspace is shared; a weight's byte order selects its reader."""
+        key = self.project_key
+        if key is None or key.quant == weight.spec.quant_key:
+            return self.project
+        return resolve(backend=key.backend, layer=key.layer, quant=weight.spec.quant_key,
+                       variant=key.variant)
 
     def fits(self, weight, rows, k, n):
         return (weight.spec.uniform_t16 and rows <= self.max_rows
@@ -133,15 +142,15 @@ class UniformVerifier:
         if self.prepare_silu is None or not self.fits(weight, rows, k, n):
             return False
         self.prepare_silu(gate, up, self.work, rows, k, stream=stream, runtime=runtime)
-        self.project(self.work, weight.allocation('tiles').tensor.ptr, out,
-                     rows, k, n, stream=stream, runtime=runtime)
+        self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
+                                 rows, k, n, stream=stream, runtime=runtime)
         return True
 
     def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
         if not prepared:
             self.prepare(x, self.work, rows, k, stream=stream, runtime=runtime)
-        self.project(self.work, weight.allocation('tiles').tensor.ptr, out,
-                     rows, k, n, stream=stream, runtime=runtime)
+        self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
+                                 rows, k, n, stream=stream, runtime=runtime)
 
 
 class MuseGlimmerResidentSession:
@@ -206,6 +215,7 @@ class MuseGlimmerResidentSession:
     def uniform_verification(self, variant: str):
         """Scope changed arithmetic to a single locked draft request."""
         from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, workspace_bytes
+        from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
         self._require_open()
         if variant != RESIDENT_VARIANT:
@@ -216,9 +226,11 @@ class MuseGlimmerResidentSession:
             eligible = [w for w in self.loaded.weights.values() if w.spec.uniform_t16]
             if not eligible:
                 raise NotImplementedError('INT8 Glimmer verification needs uniform Q4_K T16 projections')
-            project = resolve(backend=self.backend, layer='linear', quant=eligible[0].spec.quant_key,
-                              variant=variant)
-            prepare = resolve(backend=self.backend, layer='quantize', quant='gguf_q4_k_uniform',
+            # The first weight may be a T16 outlier, even if every other
+            # projection (including the draft) uses the compact layout.
+            quant = UNIFORM_WMMA if self.loaded.compact_uniform else eligible[0].spec.quant_key
+            project = resolve(backend=self.backend, layer='linear', quant=quant, variant=variant)
+            prepare = resolve(backend=self.backend, layer='quantize', quant=UNIFORM_WMMA,
                               variant='group_int8')
             cfg = self.config
             width = max(cfg.n_embd, cfg.qkv_dim, cfg.n_ff, cfg.kv_dim)
@@ -228,7 +240,7 @@ class MuseGlimmerResidentSession:
             n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
             scratch = self._scratch.alloc(work_bytes, self.runtime)
-            quant = eligible[0].spec.quant_key
+
             def optional(layer, name):
                 if is_registered(KernelKey(self.backend, layer, quant, name)):
                     return resolve(backend=self.backend, layer=layer, quant=quant, variant=name)
@@ -240,6 +252,7 @@ class MuseGlimmerResidentSession:
                 prepare_silu=optional('quantize', 'silu_group_int8'),
                 prepare_norm=optional('quantize', 'norm_group_int8'),
                 project_swiglu=optional('linear_swiglu', variant),
+                project_key=KernelKey(self.backend, 'linear', quant, variant),
             )
         self._int8_verify = self._uniform_workspace
         try:
@@ -1764,7 +1777,8 @@ class MuseGlimmerResidentSession:
                 muse_glimmer_add_rmsnorm_rmsnorm(*boundary, x_ptr, rows=rows, hidden_size=in_features,
                                                  post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw)
         # Narrow projections reduce sixteen partials, not the eight used by the fused kernel.
-        full = uniform and rows == 16
+        full = (uniform and rows == 16
+                and all(verifier.project_for(w) is verifier.project for w, _, _ in items))
         swiglu = (full and swiglu_out is not None and verifier.project_swiglu is not None
                   and len(items) == 2 and items[0][2] == items[1][2] > 1024)
         if swiglu or (full and verifier.project_group is not None and 2 <= len(items) <= 4):

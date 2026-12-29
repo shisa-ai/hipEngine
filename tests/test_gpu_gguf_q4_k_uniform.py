@@ -6,7 +6,8 @@ import pytest
 
 
 @pytest.mark.parametrize('rows,k,n', [
-    (1, 256, 16), (2, 19968, 256), (7, 768, 1040), (8, 512, 1024), (9, 6656, 256),
+    (1, 256, 16), (1, 6656, 256), (1, 1280, 144), (2, 19968, 256),
+    (7, 768, 1040), (8, 512, 1024), (9, 6656, 256),
     (3, 512, 64), (4, 33280, 128), (5, 768, 144), (6, 768, 144), (16, 33280, 1056),
     (16, 6656, 256), (16, 19968, 1056), (16, 4096, 1040),
     (39, 6656, 256), (47, 512, 1040), (48, 768, 144), (49, 512, 1040),
@@ -102,6 +103,9 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
         prepare, project_bf16, project_group_bf16, workspace_bytes,
     )
     from hipengine.loading.materialize import float_array_to_bf16_bits
+    from hipengine.quant.gguf import _dequant_q4_k_blocks
+    from hipengine.quant.gguf_q4_k import _pack_q4_k_scale_min
+    from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
 
     rng = np.random.default_rng(k + sum(widths))
     x = float_array_to_bf16_bits(rng.standard_normal((16, k)).astype(np.float32))
@@ -119,13 +123,12 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
         prepare(upload(x).ptr, scratch.ptr, 16, k)
         segments, checks = [], []
         for n in widths:
-            tiles = rng.integers(256, size=(n // 16, k // 256, 2176), dtype=np.uint8)
-            factors = tiles[..., :128].view(np.float32).reshape(n // 16, k // 256, 2, 16)
-            factors[:] = rng.uniform(.001, .02, factors.shape)
-            packed = tiles[..., 128:].reshape(n // 16, k // 256, 32, 16, 4)
-            codes = np.stack((packed & 15, packed >> 4), axis=3).transpose(0, 4, 1, 2, 3, 5)
-            scale, minimum = factors.transpose(2, 0, 3, 1)
-            weights = codes.reshape(n, k // 256, 256) * scale.reshape(n, -1, 1) - minimum.reshape(n, -1, 1)
+            raw = rng.integers(256, size=(n, k // 256, 144), dtype=np.uint8)
+            raw[..., :4] = rng.uniform(.0001, .0004, (n, k // 256, 2)).astype('<f2').view('u1')
+            raw[..., 4:16] = _pack_q4_k_scale_min(*(
+                rng.integers(64, size=(n, k // 256, 1), dtype=np.uint8).repeat(8, -1) for _ in range(2)))
+            tiles = try_pack_uniform_wmma(raw.reshape(1, n, -1))
+            weights = _dequant_q4_k_blocks(raw.reshape(-1, 144))
             reference = quantized @ weights.reshape(n, k).astype(np.float64).T
             w, y = upload(tiles), upload(np.zeros((16, n), np.uint16))
             project_bf16(scratch.ptr, w.ptr, y.ptr, 16, k, n)

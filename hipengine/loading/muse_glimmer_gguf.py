@@ -180,7 +180,8 @@ def upload_glimmer_tensor(
     """Upload one tensor in its production resident layout.
 
     Q4_K shares one tile layout across decode, verify and prefill. The compact
-    variant requires uniform scales and minima per block. ``row_perm`` reorders output
+    variant requires uniform coefficients and exactly encodable products.
+    ``row_perm`` reorders output
     rows before packing (the NORM->NEOX RoPE transform) — a pure byte/row
     gather, no requantization.
     """
@@ -211,8 +212,10 @@ def upload_glimmer_tensor(
             spec = MuseGlimmerWeightSpec(UNIFORM_WMMA, UNIFORM_WMMA, uniform_t16=True)
         else:
             tiles = repack_gguf_q4_k_tile16(rows).tiles
+            # A uniform matrix can exceed the compact exponent window. It
+            # still supports INT8 verification through the T16 reader.
             spec = MuseGlimmerWeightSpec(LAYOUT_GGUF_Q4_K_T16, LAYOUT_GGUF_Q4_K_T16,
-                                         uniform_t16=not compact_uniform and is_uniform_t16(tiles))
+                                         uniform_t16=is_uniform_t16(tiles))
         allocs["tiles"] = load_host_array_to_device_as_dtype(
             name + ".tiles", tiles, DType.INT8, source_dtype="I8", runtime=runtime,
         )
@@ -253,8 +256,8 @@ class MuseGlimmerLoadedWeights:
     backend: str
     weights: Mapping[str, MuseGlimmerDeviceWeight]
     _map: DeviceWeightMap
-    # The draft borrows the target's projection kernel and must pack all
-    # eligible matrices in the same order, even when some use a fallback.
+    # Request compact storage for both models. Each matrix keeps the key
+    # for the layout actually uploaded, including any T16 fallback.
     compact_uniform: bool = False
 
     def weight(self, name: str) -> GGUFDeviceWeight:

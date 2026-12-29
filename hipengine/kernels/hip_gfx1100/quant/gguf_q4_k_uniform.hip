@@ -1,5 +1,4 @@
-// Uniform GGUF Q4_K: two FP32 factors and 32 four-byte words per column.
-// The layout is [N/16, K/256, 34, 16]. Activations have one symmetric
+// Uniform GGUF Q4_K: one strip per 16 outputs. Activations have one symmetric
 // INT8 scale and one integer sum per 256 values, shared across projections.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -39,8 +38,9 @@ __device__ __forceinline__ void uniform_partials(
     const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32 % Splits;
     const int row = first + col, groups = k / 256;
     float result[Pairs] = {};
+    const auto strip = weights + tile * (Resident ? groups * 592 : uniform_strip_words(groups));
     for (int g = wave; g < groups; g += Splits) {
-        const auto w = weights + (tile * groups + g) * (Resident ? 592 : 544);
+        const auto w = strip + g * (Resident ? 592 : uniform_group_words);
         float scale, minimum;
         if constexpr (Resident) {
             const auto d = reinterpret_cast<const _Float16*>(w);
@@ -48,8 +48,7 @@ __device__ __forceinline__ void uniform_partials(
             scale = float(d[col]) * meta[64 + col];
             minimum = float(d[16 + col]) * meta[192 + col];
         } else {
-            scale = __uint_as_float(w[col]);
-            minimum = __uint_as_float(w[16 + col]);
+            uniform_products(strip, w, groups, g, col, scale, minimum);
         }
         I4 x[16] = {};
         unsigned packed[32];
@@ -59,8 +58,8 @@ __device__ __forceinline__ void uniform_partials(
             if constexpr (Resident) {
                 packed[j] = w[80 + (j / 4) * 128 + (lane / 2) * 8 + lane % 2 + (j % 4) * 2];
             } else {
-                packed[2 * j] = w[16 * (2 + j * 2) + col];
-                packed[2 * j + 1] = w[16 * (3 + j * 2) + col];
+                packed[2 * j] = w[16 * (1 + j * 2) + col];
+                packed[2 * j + 1] = w[16 * (2 + j * 2) + col];
             }
         }
         float factor;
@@ -168,8 +167,8 @@ void uniform_project_swiglu(const signed char* a, const unsigned* gate, const un
     const auto sums = reinterpret_cast<const int*>(a + 16 * k);
     const auto scales = reinterpret_cast<const float*>(sums + 16 * (k / 256));
     const int half = threadIdx.x / 256;
-    // Hoist the tile base to keep the group loop within 144 vector registers.
-    const auto weights = (half ? up : gate) + blockIdx.x * (k / 256) * 544;
+    // Hoist the strip base out of the group loop to limit register pressure.
+    const auto weights = (half ? up : gate) + blockIdx.x * uniform_strip_words(k / 256);
     uniform_partials<8, 8, false, true>(a, sums, scales, weights, 16, k, 0, 0, storage[half]);
     if (half) return;
     const int row = threadIdx.x / 16, col = threadIdx.x % 16;

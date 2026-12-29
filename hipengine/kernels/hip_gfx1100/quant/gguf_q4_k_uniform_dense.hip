@@ -1,7 +1,7 @@
 // Non-INT8 consumers of the same matrix-ready Q4_K tiles as the fast verifier.
-// Two 16-column FP32 planes, then 32 groups of 16 words (eight weights per word).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "gguf_q4_k_uniform.h"
 
 namespace {
 using F8 = float __attribute__((ext_vector_type(8)));
@@ -21,25 +21,42 @@ __device__ inline float unpack(unsigned q, int i, float scale, float minimum) {
     return float((q >> shift) & 15) * scale - minimum;
 }
 
+// One row benefits from four waves per strip. Multiple rows amortize
+// each weight read across more outputs with two waves per strip.
+template<int Rows> constexpr int exact_threads = Rows == 1 ? 128 : 64;
+
 // Preserve the ordinary T16 decode reduction: each lane consumes eight
 // consecutive K values in increasing order, then reduce across wave32.
 template<int Rows>
-__global__ __launch_bounds__(64, 1)
+__global__ __launch_bounds__(exact_threads<Rows>, 1)
 void uniform_exact(const uint16_t* __restrict__ x, const unsigned* __restrict__ tiles,
                    uint16_t* __restrict__ out, int k, int n) {
-    const int lane = threadIdx.x % 32, first = (threadIdx.x / 32) * 8;
-    float acc[Rows][8] = {};
+    constexpr int columns = 16 * 32 / exact_threads<Rows>;
+    const int lane = threadIdx.x % 32, first = (threadIdx.x / 32) * columns;
+    float acc[Rows][columns] = {};
+    const auto strip = tiles + blockIdx.x * uniform_strip_words(k / 256);
     for (int g = 0; g < k / 256; ++g) {
-        const auto w = tiles + (blockIdx.x * (k / 256) + g) * 544;
+        const auto w = strip + g * uniform_group_words;
         U8 a[Rows];
         #pragma unroll
         for (int r = 0; r < Rows; ++r)
             a[r] = *reinterpret_cast<const U8*>(x + r * k + g * 256 + lane * 8);
+        // Decode one factor pair per lane. The first lanes broadcast
+        // the factors for the wave's columns, preserving every FP32 bit.
+        float sc, mn;
+        uniform_products(strip, w, k / 256, g, first + lane % columns, sc, mn);
+        using Words = unsigned __attribute__((ext_vector_type(4)));
+        const auto codes = reinterpret_cast<const Words*>(w + 16 + lane * 16 + first);
+        Words words[columns / 4];
         #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int col = first + c;
-            const unsigned q = w[32 + lane * 16 + col];
-            const float scale = __uint_as_float(w[col]), minimum = __uint_as_float(w[16 + col]);
+        for (int j = 0; j < columns / 4; ++j) words[j] = codes[j];
+        // Issue both vector loads before the longer multirow FMA chain.
+        if constexpr (Rows > 1) __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int c = 0; c < columns; ++c) {
+            const unsigned q = words[c / 4][c % 4];
+            const float scale = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(sc), c));
+            const float minimum = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(mn), c));
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float v = unpack(q, i, scale, minimum);
@@ -51,7 +68,7 @@ void uniform_exact(const uint16_t* __restrict__ x, const unsigned* __restrict__ 
     #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < columns; ++c) {
             float v = acc[r][c];
             #pragma unroll
             for (int d = 16; d; d >>= 1) v += __shfl_down(v, d, 32);
@@ -77,12 +94,14 @@ void uniform_prefill(const uint16_t* __restrict__ x, const unsigned* __restrict_
             const int t = first + threadIdx.x / 128;
             if (t >= Tiles) continue;
             const int strip = min(int(blockIdx.x) * Tiles + t, n / 16 - 1);
-            const auto w = tiles + (strip * (k / 256) + g) * 544;
+            const auto base = tiles + strip * uniform_strip_words(k / 256);
+            const auto w = base + g * uniform_group_words;
             const int panel = (threadIdx.x / 16) % 8;
-            const float scale = __uint_as_float(w[col]), minimum = __uint_as_float(w[16 + col]);
+            float scale, minimum;
+            uniform_products(base, w, k / 256, g, col, scale, minimum);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const unsigned q = w[32 + (panel * 4 + i) * 16 + col];
+                const unsigned q = w[16 + (panel * 4 + i) * 16 + col];
                 H8 h;
                 #pragma unroll
                 for (int l = 0; l < 8; ++l) h[l] = _Float16(unpack(q, l, scale, minimum));
@@ -136,7 +155,7 @@ void uniform_prefill(const uint16_t* __restrict__ x, const unsigned* __restrict_
 
 extern "C" int uniform_matrix_exact(const uint16_t* x, const unsigned* w, uint16_t* y,
                                     int m, int k, int n, hipStream_t stream) {
-    #define ROWS(M) case M: uniform_exact<M><<<n / 16, 64, 0, stream>>>(x, w, y, k, n); break
+    #define ROWS(M) case M: uniform_exact<M><<<n / 16, exact_threads<M>, 0, stream>>>(x, w, y, k, n); break
     switch (m) {
         ROWS(1); ROWS(2); ROWS(3); ROWS(4);
         ROWS(5); ROWS(6); ROWS(7); ROWS(8);

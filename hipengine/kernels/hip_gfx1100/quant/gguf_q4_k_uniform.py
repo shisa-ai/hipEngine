@@ -8,7 +8,7 @@ from hipengine.core.build import build_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
-from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA, wmma_strip_bytes
 
 _P, _I = ctypes.c_void_p, ctypes.c_int
 
@@ -32,7 +32,7 @@ def _dense_library():
     # Short FP16 slabs run faster within one compute unit (-mcumode).
     return build_hip(sources=[Path(__file__).with_name('gguf_q4_k_uniform_dense.hip')],
                      family='gguf_q4_k_uniform_dense', profile='decode',
-                     output_name='gguf_q4_k_uniform_dense.so', load=True)
+                     output_name='gguf_q4_k_uniform_dense.so', load=True, extra_flags=uniform_group_flags())
 
 
 def workspace_bytes(rows, hidden):
@@ -73,27 +73,29 @@ def prepare_norm(branch, residual, post, pre, out, scratch, rows, hidden, post_e
 
 def project(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Use prepared activations and try_pack_uniform_wmma tiles; write FP32 rows."""
-    _project(_library, 'uniform_project_f32', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_project_f32', scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_t16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Read standard row-major T16 tiles certified by is_uniform_t16 at upload."""
-    _project(_library, 'uniform_t16_project_f32', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_t16_project_f32', scratch, tiles, out, rows, hidden, outputs, stream, runtime,
+             t16=True)
 
 
 def project_t16_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Write rounded BF16 rows directly after the FP32 split reduction."""
-    _project(_library, 'uniform_t16_project_bf16', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_t16_project_bf16', scratch, tiles, out, rows, hidden, outputs, stream, runtime,
+             t16=True)
 
 
 def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Read matrix-ready tiles directly with the same split and rounding as T16."""
-    _project(_library, 'uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_project_bf16', scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_swiglu_bf16(scratch, gate, up, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Project two wide matrices and write only their rounded SwiGLU product."""
-    _validate_projection(544, rows, hidden, outputs)
+    _validate_projection(rows, hidden, outputs)
     if rows != 16 or outputs <= 1024 or out in (scratch, gate, up):
         raise ValueError('expected 16 rows, wide projections and a separate product buffer')
     fn = signed_kernel_fn(_library(), 'uniform_swiglu_bf16', (_P, _P, _P, _P, _I, _I, _P), _I)
@@ -106,7 +108,7 @@ def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=Non
     if rows != 16 or not 2 <= count <= 4:
         raise ValueError('expected 16 rows and two to four projections')
     for _, _, n in segments:
-        _validate_projection(544, rows, hidden, n)
+        _validate_projection(rows, hidden, n)
     tiles, outs, widths = zip(*segments)
     if min(widths) <= 1024 and any(n > 1024 and n % 32 for n in widths):
         # A mixed group pairs wide tiles. Never pad past the final column.
@@ -121,26 +123,28 @@ def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=Non
 def exact(x, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None, library=None):
     if not 1 <= rows <= 8:
         raise ValueError('expected one to eight exact projection rows')
-    _project(_dense_library, 'uniform_matrix_exact', 544, x, tiles, out, rows, hidden, outputs,
+    _project(_dense_library, 'uniform_matrix_exact', x, tiles, out, rows, hidden, outputs,
              stream, runtime, library)
 
 
 def prefill(x, tiles, out, rows, hidden, outputs, *, half_input=False, stream=0, runtime=None, library=None):
-    _validate_projection(544, rows, hidden, outputs)
+    _validate_projection(rows, hidden, outputs)
     fn = signed_kernel_fn(library or _dense_library(), 'uniform_matrix_prefill',
                           (_P, _P, _P, _I, _I, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, int(half_input), stream)))
 
 
-def _validate_projection(words, rows, hidden, outputs):
+def _validate_projection(rows, hidden, outputs, *, t16=False):
     workspace_bytes(rows, hidden)
+    groups = hidden // 256
+    strip_words = 592 * groups if t16 else wmma_strip_bytes(groups) // 4
     if (outputs <= 0 or outputs % 16 or rows * outputs >= 2**31
-            or (outputs // 16) * (hidden // 256) * words >= 2**31):
+            or (outputs // 16) * strip_words >= 2**31):
         raise ValueError('expected 16-aligned outputs and signed 32-bit tile and result indices')
 
 
-def _project(load, symbol, words, x, tiles, out, rows, hidden, outputs, stream, runtime, library=None):
-    _validate_projection(words, rows, hidden, outputs)
+def _project(load, symbol, x, tiles, out, rows, hidden, outputs, stream, runtime, library=None, *, t16=False):
+    _validate_projection(rows, hidden, outputs, t16=t16)
     fn = signed_kernel_fn(library or load(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, stream)))
 

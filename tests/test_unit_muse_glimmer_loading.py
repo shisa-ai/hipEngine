@@ -201,8 +201,10 @@ def test_compact_layout_requires_attached_integer_draft(monkeypatch, draft, fast
     assert load.call_count == 1 and load.call_args.kwargs['compact_uniform'] is compact
 
 
-@pytest.mark.parametrize('compact, mixed', [(True, False), (True, True), (False, False)])
-def test_uniform_upload_selects_one_compatible_layout(monkeypatch, compact, mixed):
+@pytest.mark.parametrize('compact, mixed, wide', [
+    (True, False, False), (True, True, False), (False, False, False), (True, False, True),
+])
+def test_uniform_upload_selects_one_compatible_layout(monkeypatch, compact, mixed, wide):
     from hipengine.loading import muse_glimmer_gguf as loader
     from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16
     from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA, try_pack_uniform_wmma
@@ -211,6 +213,11 @@ def test_uniform_upload_selects_one_compatible_layout(monkeypatch, compact, mixe
     raw[:, :, 16:] = np.arange(32, dtype=np.uint8)[:, None, None]
     if mixed:
         raw[-1, -1, 15] = 1
+    if wide:
+        from hipengine.quant.gguf_q4_k import _pack_q4_k_scale_min
+
+        raw[-1, -1, :4] = np.array([.5, .125], dtype='<f2').view('u1')
+        raw[-1, -1, 4:16] = _pack_q4_k_scale_min(*(np.full(8, 35, np.uint8) for _ in range(2)))
     raw = raw.reshape(32, -1)
     perm = norm_to_neox_row_permutation(2, 16)
     uploads = []
@@ -227,7 +234,7 @@ def test_uniform_upload_selects_one_compatible_layout(monkeypatch, compact, mixe
     assert len(uploads) == 1 and set(allocations) == {'tiles'}
     assert weight.spec.uniform_t16 is not mixed
     expected = raw[perm][None]
-    if compact and not mixed:
+    if compact and not mixed and not wide:
         assert weight.spec.layout == weight.spec.quant_key == UNIFORM_WMMA
         np.testing.assert_array_equal(uploads[0], try_pack_uniform_wmma(expected))
     else:

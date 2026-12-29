@@ -211,6 +211,26 @@ On 39 matched requests, hipEngine reached **129.68 decode tokens/s** (183.97 can
 
 The default fast run took 46.821 s. On the 39 matched requests it reached **131.56 decode tokens/s** (186.75 canonical, 116.29 held-out), taking 45.318 s versus Citri's 41.887 s. Slower rounds account for 3.382 s of the 3.431 s gap. The attention output projections still took 1.724 ms per code round, or an estimated 437 GB/s of weight payload versus 646 GB/s for the down projections.
 
+### Output projections and exact weight factors
+
+[Changing the attention output split](../../benchmarks/experiments/2026-12-29-glimmer-output-splits-CIYM36Q6RSeF.md) failed on all six alternatives. Reducing the number of waves to two or four slowed the kernel. Sixteen waves cut target output projection time from 1.724 to 1.668 ms per code round, but changed the reduction order and cost 42 extra rounds over the full set. Pairing tiles and unrolling the loop kept the outputs but lost time. Keep eight waves.
+
+[Half-precision scale and minimum products](../../benchmarks/experiments/2026-12-29-glimmer-fp16-product-vZ636xGyPZ1U.md) saved 0.493 ms per code round in target projections. They passed the gold and task checks, but changed ordinary output with the drafter attached. Fast verification needed 1,293 instead of 1,185 rounds, so generation took 49.650 instead of 46.823 s. [Keeping the original GGUF bases and coefficients](../../benchmarks/experiments/2026-12-29-glimmer-base-aux-qzEM0MIRAC5c.md) avoided rounding and cut wall time from 46.812 to 46.604 s.
+
+[Storing each exact product in 20 bits](../../benchmarks/experiments/2026-12-29-glimmer-exact20-1kWXGJMIp60T.md) saved 333,903,616 bytes across 417 target and 36 draft matrices. A half times a six-bit coefficient needs at most 17 significant bits. The loader checks both products before packing: 16 fraction bits and a four-bit biased exponent, with one code reserved for positive zero. A matrix with any outlier keeps its T16 tiles. Uniform T16 still runs INT8 verification, but never shares a grouped launch with a compact matrix. Forcing eight target and seven draft matrices onto T16 reproduced the expected output on the four canonical prompts in both fast passes and the ordinary pass.
+
+The compact layout won all six alternating passes, 46.854 → 46.368 s and 46.926 → 46.317 s in reverse order. All 42 outputs and 1,185 rounds matched in each comparison. These timings include prefill, not model loading. The code trace measured 21.914 ms in target projections, down from 22.352 ms. Gold scores and all four task results were unchanged.
+
+After integrating the exact readers below, the fast run took 46.224 s for all 42 requests. On [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine reached **133.45 decode tokens/s** (189.34 canonical, 117.97 held-out), taking 44.739 s versus Citri's 41.887 s. Rounds averaged 32.641 ms against 30.160 ms. The six extra rounds cost 0.181 s at Citri's rate, offset by 0.172 s saved outside decode. Slower rounds account for 2.843 s of the 2.852 s wall gap. On held-out requests alone hipEngine used fewer rounds, 897 versus 900.
+
+### Ordinary and exact verification with a drafter attached
+
+The first compact reader slowed ordinary decode on the same resident weights. [Sharing decoded factors across a wave](../../benchmarks/experiments/2026-12-29-glimmer-product-reader-NaOaUBsi5DGJ.md) fixed it. One row was fastest with four columns per wave. For two to eight rows, eight columns won when the kernel issued both vector loads before evaluating the dot products. All four variants matched the T16 reader bit for bit.
+
+With separate FP32 and compact sessions, ordinary `LLM.generate_detailed` took 49.177 versus 46.674 s for 12 requests (three warm passes over the four canonical prompts). Decode rose from 34.84 to **36.90 tokens/s**. The compact reader won every pass. A separate code trace confirmed 417 one-row projections per step, averaging 21.544 ms in total. These results apply to a `fast` load with the drafter attached, not an ordinary-only load.
+
+The exact verification control on those same weights took 91.438 s versus 97.497 s before compaction (median pass 30.476 versus 32.502 s). All 42 exact sequences and 1,680 verification rounds matched. The fast and exact controls each reproduced their own outputs, not each other's.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
