@@ -538,6 +538,30 @@ def test_a_rejected_draft_does_not_break_the_greedy_sequence() -> None:
         )
 
 
+@pytest.mark.parametrize("wrong_at", [0, 2, None])
+def test_adapter_keeps_the_seed_and_uses_the_row_that_predicted_the_bonus(wrong_at):
+    from hipengine.runtime.gemma4_speculative import Gemma4SpeculativeAdapter
+
+    rows = []
+
+    class RecordingDrafter(_FakeDrafter):
+        def draft(self, token, *, hidden_row=-1):
+            rows.append(hidden_row)
+            return super().draft(token, hidden_row=hidden_row)
+
+    runner = _FakeRunner()
+    seed = int(np.argmax(runner.forward(_PROMPT)))
+    adapter = Gemma4SpeculativeAdapter(runner, RecordingDrafter(runner, wrong_at=wrong_at))
+    output = [seed]
+    for _ in range(3):
+        cycle = adapter.run_cycle(output[-1])
+        output.extend([*cycle.accepted, cycle.bonus])
+        assert runner.position == len(_PROMPT) + len(output) - 1
+        assert output == _greedy_reference(len(_PROMPT), len(output))
+    assert rows == [-1, *(cycle.agreed for cycle in adapter.cycles[:-1])]
+    assert runner.verification_calls == [False, True, True, True]
+
+
 def test_each_cycle_forwards_one_row_per_drafted_token_plus_the_seed() -> None:
     """The verify's row count is the acceptance loop's whole premise."""
 
