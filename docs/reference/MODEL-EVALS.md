@@ -72,6 +72,21 @@ takes about 10 to 30 minutes for a 35B MoE.
    lost items you read, the host, and anything else that used the GPU meanwhile.
    Stop your server.
 
+### Different models
+
+- **Reasoning:** some models cannot switch it off, so use `--reasoning low` for
+  all of them. A model without a `low` level takes its nearest one. The output
+  tokens per passed answer show what the reasoning costs.
+- **Slow models:** `--limit 15` asks 15 evenly spaced items per task, always the
+  same ones. `show` counts only the items that every run has, so a full run of a
+  fast model and a limited run of a slow one can stand side by side.
+- **Drafting:** some models draft only on request:
+  `--extra-body '{"speculative_mtp": true}'`. The model card says so.
+- **Vision:** give each model its vision file if it needs one, or `show` leaves
+  the task out for all.
+- **No `strict`:** some formats have no `strict` profile. The model card names
+  the reference to use.
+
 ### Options
 
 - `--tasks tools` runs a part. `--limit 4` is a smoke test, not a gate result.

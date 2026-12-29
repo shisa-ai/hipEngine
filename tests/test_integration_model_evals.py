@@ -194,14 +194,15 @@ def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
     capsys.readouterr()
     assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "bad")]) == 0
     out = capsys.readouterr().out
-    assert "bad: fake, production" in out and "different items" not in out
+    assert "bad: fake, production" in out and "that every run has" not in out
     row = next(line for line in out.splitlines() if line.startswith("math"))
     assert row.split() == ["math", "4/4", "0/4"]
     assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "fewer")]) == 0
-    assert "different items" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "cover the 2 items" in out and ["math", "2/2", "0/2"] in [line.split() for line in out.splitlines()]
     assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "more")]) == 0
     out = capsys.readouterr().out
-    assert "left out of `all` and the cost: code" in out and "different items" not in out
+    assert "cover the 4 items" in out and "code" not in out
     assert next(line for line in out.splitlines() if line.startswith("all")).split() == ["all", "4/4", "0/4"]
     assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "code")]) == 2
     assert model_evals.main(["show", str(tmp_path / "missing")]) == 2

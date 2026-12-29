@@ -117,27 +117,29 @@ def _compare(args: argparse.Namespace) -> int:
 
 
 def _show(args: argparse.Namespace) -> int:
-    loaded = {path.name: (runner.load_records(path), runner.load_power(path)) for path in args.runs}
-    if len(loaded) < len(args.runs) or not all(records for records, _ in loaded.values()):
+    loaded = {path.name: runner.load_records(path) for path in args.runs}
+    if len(loaded) < len(args.runs) or not all(loaded.values()):
         raise EvalError("every run needs its own directory name and at least one record")
-    summaries = {name: report.summarize(*run) for name, run in loaded.items()}
-    tasks = dict.fromkeys(name for summary in summaries.values() for name in summary["tasks"])
-    shared = [name for name in tasks if all(name in summary["tasks"] for summary in summaries.values())]
+    meta = {path.name: json.loads((path / "run.json").read_text(encoding="utf-8")) for path in args.runs}
+    # A slow model may have done fewer items or no vision. Count what every run has.
+    shared = set.intersection(*({(r["task"], r["id"]) for r in records} for records in loaded.values()))
     if not shared:
-        raise EvalError("the runs have no task in common")
-    common = {name: ([r for r in records if r["task"] in shared], power) for name, (records, power) in loaded.items()}
-    asked = {name: {(r["task"], r["id"]): r["request_sha256"] for r in records} for name, (records, _) in common.items()}
-    for path in args.runs:
-        print(f"{path.name}: {_describe(json.loads((path / 'run.json').read_text(encoding='utf-8')))}")
-    if any(items != next(iter(asked.values())) for items in asked.values()):
-        print("the runs hold different items: the counts cannot be compared")
-    if len(shared) < len(tasks):
-        print(f"not in every run, so left out of `all` and the cost: {', '.join(t for t in tasks if t not in shared)}")
-    passed = {name: [f"{task['passed']}/{task['items']}" if (task := s["tasks"].get(name)) else "-"
-                     for s in summaries.values()] for name in tasks}
-    passed["all"] = [f"{sum(s['tasks'][t]['passed'] for t in shared)}/{sum(s['tasks'][t]['items'] for t in shared)}"
-                     for s in summaries.values()]
-    print("\n" + speed.table({name: speed.measure(*run) for name, run in common.items()}, passed))
+        raise EvalError("the runs have no item in common")
+    summaries = {path.name: report.summarize([r for r in loaded[path.name] if (r["task"], r["id"]) in shared],
+                                             runner.load_power(path)) for path in args.runs}
+    for name, run in meta.items():
+        print(f"{name}: {_describe(run)}, reasoning {run['settings']['reasoning']}, "
+              f"{len(loaded[name])} items, {run['settings']['concurrency']} at once")
+    if any(len(records) > len(shared) for records in loaded.values()):
+        print(f"counts and cost cover the {len(shared)} items that every run has")
+    for task in dict.fromkeys(task for task, _ in shared):
+        if len({run["data_sha256"][task] for run in meta.values()}) > 1:
+            print(f"{task}: the runs used different versions of the items")
+    tasks = next(iter(summaries.values()))["tasks"]
+    counts = {name: [f"{s['tasks'][name]['passed']}/{s['tasks'][name]['items']}" for s in summaries.values()]
+              for name in tasks}
+    counts["all"] = [f"{sum(task['passed'] for task in s['tasks'].values())}/{len(shared)}" for s in summaries.values()]
+    print("\n" + speed.table({name: summary["speed"] for name, summary in summaries.items()}, counts))
     return 0
 
 
