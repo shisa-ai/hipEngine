@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from hipengine.speculative.prompt_lookup import MIN_MATCH, SAMPLED_MIN_MATCH, PromptLookup
 
 
@@ -30,10 +32,24 @@ class ChainPolicy:
         return chain >= self.check
 
 
+def top_probability(maxima: Any) -> float:
+    """The probability of the best token, from the best score of every block of the vocabulary.
+
+    The blocks' other scores are left out, so it is a slight overestimate. An argmax that
+    works in blocks leaves these scores behind, so no pass over the vocabulary is needed.
+    """
+
+    scores = np.asarray(maxima, dtype=np.float64)
+    return float(1.0 / np.exp(scores - scores.max()).sum())
+
+
 # Copies after a match of this length were right in 81 of 83 checks of seven tokens
 # (NemoChonk Nano). Shorter ones were often wrong, above all where the drafter disagreed.
 SURE_MATCH = 24
 UNSURE_COPY = 4
+
+# Most tokens that one check copies: with the token before them they fill the eight rows of a target check.
+COPIED_DRAFTS = 7
 
 
 class CopyDrafts:
@@ -82,4 +98,4 @@ class CopyDrafts:
         return self._lookup.diagnostics()
 
 
-__all__ = ["ChainPolicy", "CopyDrafts"]
+__all__ = ["COPIED_DRAFTS", "ChainPolicy", "CopyDrafts", "top_probability"]

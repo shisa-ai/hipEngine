@@ -269,38 +269,76 @@ def test_subset_head_includes_committed_k0_tokens_before_the_next_proposal():
     steps.close()
 
 
-def test_prompt_lookup_candidates_are_target_verified_and_observed_after_commit(monkeypatch):
-    from hipengine.speculative import prompt_lookup
+def test_copied_drafts_skip_the_draft_layer_until_the_target_has_checked_them(monkeypatch):
+    from hipengine.generation import qwen4_exp_mtp
     policies = []
-    class Lookup:
-        def __init__(self, **kwargs):
-            self.observed = []
-            self.histories = []
+
+    class Copies:
+        def __init__(self, prompt, **kwargs):
+            self.prompt, self.observed, self.seen = tuple(prompt), [], []
             policies.append(self)
-        def propose(self, committed, budget, *, require_full=False):
-            assert require_full
-            self.histories.append(tuple(committed))
-            return (11, 98) if len(self.histories) == 1 else (13, 14)
+
+        def propose(self, generated, limit):
+            self.seen.append((tuple(generated), limit))
+            return (11, 98) if len(self.seen) == 1 else (13, 14)
+
         def observe(self, accepted):
             self.observed.append(accepted)
+
         def diagnostics(self):
             return {'accepted': self.observed}
-    monkeypatch.setattr(prompt_lookup, 'PromptLookup', Lookup)
+
+    monkeypatch.setattr(qwen4_exp_mtp, 'CopyDrafts', Copies)
     draft = _DraftRunner()
-    def copied(*, candidates, **kwargs):
-        draft.position += len(candidates)
-        return tuple(SimpleNamespace(token_id=t) for t in candidates)
-    draft.propose_lookup_chain = copied
-    provider, target, _ = _provider(draft=draft)
-    _, result = _drain(provider.iter_generate((1, 2), _request()))
-    assert draft.propose_calls == 0
-    assert policies[0].observed == [1, 2]
-    assert policies[0].histories == [(1, 2, 10), (1, 2, 10, 11, 12)]
+    read = []
+
+    def read_checked_tokens(tokens, rows, before):
+        assert len(rows) == len(tokens)
+        read.append((tuple(tokens), float(before[0])))
+        draft.position += len(tokens)
+
+    draft.read_checked_tokens = read_checked_tokens
+    provider, target, _ = _provider(draft=draft, runner=_BatchedTargetRunner((10, 11, 12, 13, 14, 15, 16)))
+    _, result = _drain(provider.iter_generate((1, 2), _request(max_tokens=6)))
+    assert draft.propose_calls == 0 and not draft.forward_calls
+    # The first check takes one copy and corrects the other; the second takes both and one more token.
+    assert read == [((10, 11), 2.0), ((12, 13, 14), 12.0)]
+    assert policies[0].prompt == (1, 2)
+    assert [seen for seen, _ in policies[0].seen] == [(10,), (10, 11, 12)]
     assert result.telemetry.diagnostics['prompt_lookup'] == {'accepted': [1, 2]}
     assert draft.position == target.runner.position
-    _drain(provider.iter_generate((6, 7), _request()))
+    _drain(provider.iter_generate((6, 7), _request(max_tokens=6)))
     assert len(policies) == 2
-    assert policies[1].histories[0] == (6, 7, 10)
+
+
+def test_a_cycle_without_a_draft_worth_a_check_is_a_plain_step():
+    draft = _DraftRunner()
+    draft.gives_probabilities = True
+    asked = []
+
+    def propose_chain(*, start_token, target_hidden_seed, draft_n_max, compact_output, policy=None):
+        asked.append((draft_n_max, policy is not None))
+        draft.position += 1  # It reads the root token, whatever it thinks of its draft.
+        return ()
+
+    draft.propose_chain = propose_chain
+    provider, target, _ = _provider(draft=draft, runner=_BatchedTargetRunner())
+    provider.target_generator.speculative_candidate_budget_is_default = True
+    steps, result = _drain(provider.iter_generate((1, 2), _request()))
+    # The last token has no room for a further one, so nothing is left to decide there.
+    assert [policy for _, policy in asked] == [True] * (len(asked) - 1) + [False]
+    assert max(depth for depth, _ in asked) > provider.candidate_budget
+    assert target.runner.verify_calls == 0 and target.runner.step_calls
+    assert [step.cycle.candidates for step in steps[1:]][0] == ()
+    assert tuple(result.generated_token_ids) == (10, 11, 12, 13, 14)
+    assert draft.position == target.runner.position
+
+
+def test_an_explicit_depth_is_not_left_to_the_drafter():
+    provider, _, _ = _provider(runner=_BatchedTargetRunner())
+    assert provider.max_drafts == provider.candidate_budget
+    provider.target_generator.speculative_candidate_budget_is_default = True
+    assert provider.max_drafts == 7
 
 
 def test_iter_generate_is_lazy_until_the_first_step() -> None:

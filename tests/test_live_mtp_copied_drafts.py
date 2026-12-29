@@ -69,3 +69,58 @@ def test_copied_drafts_keep_the_tokens_and_the_draft_layer(model, monkeypatch):
         assert not failures
     finally:
         llm.close()
+
+
+QWEN4 = [Path(path) for path in os.environ.get(
+    "HIPENGINE_TEST_COPY_QWEN4_MODELS",
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL,"
+    "/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL",
+).split(",")]
+
+
+@pytest.mark.parametrize("model", QWEN4, ids=lambda path: path.parent.name)
+def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch):
+    """The layer reads a checked copy in one pass, and has to end up as if it had read token by token."""
+    if not model.exists():
+        pytest.skip(f"{model} is not here")
+    from hipengine import LLM, SamplingParams
+    from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner as Draft
+
+    read, copied = Draft.read_checked_tokens, []
+
+    def last_row(draft):
+        out = np.empty(draft.config.residual_width, np.uint16)
+        copy_device_to_host(host_array_ptr(out), draft.last_hidden, out.nbytes, runtime=draft.runtime)
+        return (out.astype(np.uint32) << 16).view(np.float32)
+
+    def compared(self, tokens, rows, before):
+        start = self.position
+        for index, token in enumerate(tokens):
+            self.forward(token, before if index == 0 else rows[index - 1], capture_logits=False,
+                         capture_hidden_seed=False, capture_token_id=False, run_head=False)
+        serial = last_row(self)
+        self.trim(start)
+        read(self, tokens, rows, before)
+        batch = last_row(self)
+        assert self.position == start + len(tokens)
+        assert np.linalg.norm(batch - serial) <= 0.05 * np.linalg.norm(serial)
+        copied.append(len(tokens))
+
+    from hipengine.core.memory import copy_device_to_host, host_array_ptr
+    llm = LLM(str(model), max_sequence_length=4096, max_active_requests=1)
+    try:
+        prompt = llm._get_text_generator().render_chat_prompt(
+            [{"role": "user", "content": f"Repeat this list word for word, nothing else.\n\n{LINES}"}],
+            enable_thinking=False)
+        for temperature in (0.0, 0.7):
+            answers = []
+            for speculative in (True, False):
+                monkeypatch.setattr(Draft, "read_checked_tokens", compared)
+                copied.clear()
+                output, = llm.generate_detailed([prompt], SamplingParams(
+                    temperature=temperature, seed=3, max_tokens=128, ignore_eos=True, speculative_mtp=speculative))
+                answers.append(output.generated_token_ids)
+                assert not speculative or temperature or len(copied) >= 8 and max(copied) == 8
+            assert temperature or answers[0] == answers[1]
+    finally:
+        llm.close()

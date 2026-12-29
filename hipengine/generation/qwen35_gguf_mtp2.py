@@ -58,7 +58,7 @@ from hipengine.generation.speculative_failure import (
     CycleRecovery,
     _PhysicalTargetCommitError,
 )
-from hipengine.speculative.draft_policy import CopyDrafts
+from hipengine.speculative.draft_policy import COPIED_DRAFTS, CopyDrafts
 from hipengine.speculative.accounting import (
     PRIMING_SOURCE_ABSENT,
     PRIMING_SOURCE_BUFFERED,
@@ -167,9 +167,6 @@ CONFIDENT_CHAIN_PROBABILITY = 0.6
 _GRAPH_IS_OUTDATED = frozenset((
     "target_graph_not_cached", "target_graph_configuration_miss", "target_graph_context_bucket_miss",
     "target_graph_binding_generation_miss"))
-# A lone request copies this many tokens from earlier text that goes on as its answer does.
-COPIED_DRAFTS = 7
-
 
 def _free_depth(generator: Any) -> bool:
     """Whether a cycle may choose its own depth, up to what the native graph checks."""

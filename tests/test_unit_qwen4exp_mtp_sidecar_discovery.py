@@ -64,6 +64,20 @@ def test_nearest_location_wins_and_invalid_files_are_skipped(tmp_path, contract)
     assert QWEN4_EXP_GGUF.resolve_speculative_mtp_draft_model(str(shard_dir)) == near.resolve()
 
 
+def test_a_head_of_another_width_belongs_to_another_model(tmp_path, contract, monkeypatch) -> None:
+    def load(path):
+        wide = "wide" in Path(path).name
+        return SimpleNamespace(path=Path(path), metadata={
+            "general.architecture": "qwen4exp", "qwen4exp.embedding_length": 4096 if wide else 2048})
+
+    monkeypatch.setattr(gguf, "load_gguf_index", load)
+    shard_dir = _target(tmp_path)
+    _touch(shard_dir / "mtp-ok-wide.gguf")
+    assert QWEN4_EXP_GGUF.resolve_speculative_mtp_draft_model(str(shard_dir)) is None
+    head = _touch(tmp_path / "Other-MTP" / "mtp-ok-own.gguf")
+    assert QWEN4_EXP_GGUF.resolve_speculative_mtp_draft_model(str(shard_dir)) == head.resolve()
+
+
 def test_no_valid_head_is_not_an_error(tmp_path, contract) -> None:
     shard_dir = _target(tmp_path)
     _touch(tmp_path / "Other-MTP" / "mtp-broken.gguf")

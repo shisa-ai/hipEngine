@@ -11,6 +11,7 @@ from typing import Any, Generator
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state, held_tokens, visible_tokens
 from hipengine.generation.qwen4_exp_mtp_stages import (
+    Qwen4ExpMTPProposal,
     consume_proposal_rows,
     prepare_proposal,
     verify_proposal_rows,
@@ -43,6 +44,7 @@ from hipengine.speculative.accounting import (
     record_speculative_outputs,
     speculative_output_accounting,
 )
+from hipengine.speculative.draft_policy import COPIED_DRAFTS, ChainPolicy, CopyDrafts
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -57,6 +59,10 @@ _DEFAULT_CANDIDATE_BUDGET = 4
 # planner of its own: the caller's per-step budget is the plan, and zero means
 # a target-only step, so that is the reason the accounting block reports.
 _K0_STEP_REASON = "scheduler_k0"
+
+
+# How deep a lone request drafts at the default depth.
+_CHAIN = ChainPolicy(draft_on=0.6, check=0.4)
 
 
 @dataclass(frozen=True)
@@ -156,6 +162,13 @@ class Qwen4ExpMTPTextProvider:
                 raise
         self.draft = draft_runner
 
+    @property
+    def max_drafts(self) -> int:
+        """Most drafts of one check. At the default depth, copied text may be longer than a drafted chain."""
+
+        free = getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
+        return max(self.candidate_budget, COPIED_DRAFTS) if free else self.candidate_budget
+
     def begin_draft_vocabulary(self, draft_runner) -> None:
         begin = getattr(draft_runner, "begin_draft_vocabulary", None)
         if not callable(begin):
@@ -180,7 +193,7 @@ class Qwen4ExpMTPTextProvider:
             "attachment_mode": "model_attached",
             "supported_modes": ["verify_chain"],
             # The verify forwards the sampled token plus every draft.
-            "max_verifier_rows": self.candidate_budget + 1,
+            "max_verifier_rows": self.max_drafts + 1,
             "transaction_mode": "serial_exact_target_verify",
             "strict_fallback": "target_ar",
             "candidate_budget": self.candidate_budget,
@@ -336,11 +349,9 @@ class Qwen4ExpMTPTextProvider:
         self.begin_draft_vocabulary(draft_runner)
         committed_history = list(token_ids)
         committed_generated = 0
-        from hipengine.speculative.prompt_lookup import PromptLookup
-        prompt_lookup = PromptLookup(
-            sampled=request.temperature > 0,
-            shadow_tokenizer=self.target_generator.tokenizer,
-        )
+        copies = CopyDrafts(
+            token_ids, sampled=request.temperature > 0, tokenizer=self.target_generator.tokenizer)
+        can_copy = callable(getattr(draft_runner, "read_checked_tokens", None))
         generated: list[int] = [select(result)]
         root_token = generated[0]
         root_hidden = result.hidden_seed
@@ -369,6 +380,9 @@ class Qwen4ExpMTPTextProvider:
             step_start = len(generated)
             raise_if_generation_deadline_expired(request)
             remaining = request.max_tokens - len(generated)
+            most = self.max_drafts
+            if isinstance(next_budget, tuple):
+                next_budget, most = next_budget
             selected_budget = self.candidate_budget if next_budget is None else int(next_budget)
             if not 0 <= selected_budget <= self.candidate_budget:
                 raise ValueError("scheduler candidate budget exceeds provider bounds")
@@ -425,17 +439,25 @@ class Qwen4ExpMTPTextProvider:
             prepare_vocab = getattr(draft_runner, "prepare_draft_vocabulary", None)
             if callable(prepare_vocab):
                 prepare_vocab(committed_history, anchor=root_token)
-            lookup_candidates = (
-                prompt_lookup.propose(committed_history, budget, require_full=True)
-                if callable(getattr(draft_runner, "propose_lookup_chain", None)) else ()
-            )
-            proposal = prepare_proposal(
+            copied = copies.propose(generated, min(most, remaining - 1)) if can_copy and bonus_row else ()
+            if len(copied) < budget:
+                copied = ()
+            if copied and int(draft_runner.position) != start_position:
+                raise RuntimeError("Qwen4Exp target/draft cursors diverged before a copy")
+            # At the default depth the drafter stops where its own probabilities say so.
+            policy = _CHAIN if (
+                most > self.candidate_budget and bonus_row and getattr(draft_runner, "gives_probabilities", False)
+            ) else None
+            if policy is not None:
+                budget = min(policy.max_drafts, most, remaining - 1)
+            root_before = root_hidden
+            proposal = Qwen4ExpMTPProposal(start_position, root_token, copied) if copied else prepare_proposal(
                 draft_runner,
-                lookup_candidates=lookup_candidates,
                 start_position=start_position,
                 root_token=root_token,
                 target_hidden_seed=root_hidden,
                 draft_n_max=budget,
+                policy=policy,
                 # Device-resident deterministic proposals, the same explicit
                 # contract mixed resident serving uses: the draft returns token
                 # ids only. The target still scores the full vocabulary and owns
@@ -452,6 +474,16 @@ class Qwen4ExpMTPTextProvider:
             accepted = 0
             mismatch: int | None = None
             serial_candidates = candidates
+            if not candidates:
+                # Not even the first draft was worth a check. The drafter has read the root token.
+                verify_started = time.perf_counter()
+                verified = target_runner.step(root_token, capture_hidden_seed=True, **capture_kwargs)
+                record_phase("target_verify", verify_started)
+                if verified.hidden_seed is None:
+                    raise RuntimeError("Qwen4Exp target verify row has no hidden seed")
+                root_hidden, root_token = verified.hidden_seed, select(verified)
+                generated.append(root_token)
+                finish = _token_finish(request, generated, grammar, default_eos)
             if bonus_row and candidates:
                 # Rows [root, c1 .. cn] score every candidate: row i's target
                 # token checks candidate i, the first mismatch ends the cycle
@@ -476,7 +508,11 @@ class Qwen4ExpMTPTextProvider:
                     ),
                 )
                 target_runner.commit_target_block_rows(acceptance.consumed_rows)
-                if acceptance.consumed_rows == rows.rows and not getattr(self, 'uses_mixed_taps', False):
+                if copied:
+                    taken = acceptance.consumed_rows
+                    draft_runner.read_checked_tokens(
+                        (proposal.root_token, *copied)[:taken], rows.hidden_seeds[:taken], root_before)
+                elif acceptance.consumed_rows == rows.rows and not getattr(self, 'uses_mixed_taps', False):
                     # Every draft matched and the bonus row was committed: the
                     # draft has consumed root .. c(n-1), so it also takes cn,
                     # with the target's hidden row that produced it.
@@ -516,8 +552,8 @@ class Qwen4ExpMTPTextProvider:
             trim_started = time.perf_counter()
             draft_runner.trim(int(target_runner.position))
             record_phase("draft_commit_or_rollback", trim_started)
-            if lookup_candidates:
-                prompt_lookup.observe(accepted)
+            if copied:
+                copies.observe(accepted)
             cycles.append(
                 Qwen4ExpMTPCycle(
                     start_position=start_position,
@@ -572,7 +608,7 @@ class Qwen4ExpMTPTextProvider:
             "sampling_algorithm": (
                 "target_draw_match_deterministic_draft" if controlled else "raw_argmax_match"
             ),
-            "prompt_lookup": prompt_lookup.diagnostics(),
+            "prompt_lookup": copies.diagnostics(),
             "draft_rollback": "cursor_trim",
             "draft_vocabulary": (
                 draft_runner.draft_vocabulary_diagnostics()

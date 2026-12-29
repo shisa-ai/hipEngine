@@ -166,6 +166,9 @@ class Qwen4ExpServingMTP:
         if self._demotion_wanted(row):
             return None  # decode_batch returns this automatic row to the batch.
         depth = row.mtp_next_depth or row.mtp_budget
+        provider = self.generator._speculative_provider
+        # A request bounded below the default depth keeps its bound.
+        most = provider.max_drafts if row.mtp_budget == provider.candidate_budget else depth
         return SpeculativeCapability(
             capability_key="qwen4exp:request-owned-mtp:c1",
             target_key="qwen4_exp_gguf", provider_key=getattr(
@@ -175,9 +178,9 @@ class Qwen4ExpServingMTP:
             kv_backend_key="bf16", attachment=ProviderAttachment.TARGET_ATTACHED,
             catchup_mode=ProviderCatchupMode.TARGET_OUTPUT,
             supported_modes=("verify_chain",), supported_sampling_modes=("greedy", "processed"),
-            max_requests=1, max_candidates_per_request=depth,
-            max_frontier_rows=depth + 1, proposal_widths=(1,),
-            target_row_buckets=tuple(range(1, depth + 2)),
+            max_requests=1, max_candidates_per_request=depth, max_adaptive_candidates=most,
+            max_frontier_rows=most + 1, proposal_widths=(1,),
+            target_row_buckets=tuple(range(1, most + 2)),
             target_transaction_mode=SpecTransactionMode.REVERSIBLE_JOURNAL,
             provider_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
             graph_supported=False, eager_supported=True,
@@ -313,7 +316,7 @@ class Qwen4ExpServingMTP:
                 )
             self._check_request_live(row)
             progress = (next(row.mtp_steps) if not row.generated_ids
-                        else row.mtp_steps.send(budget))
+                        else row.mtp_steps.send(budget if plan is None else (budget, plan.max_candidate_counts[0])))
             terminal = None
             if progress.finished:
                 try:
@@ -328,8 +331,10 @@ class Qwen4ExpServingMTP:
             if plan is not None:
                 cycle = progress.cycle
                 proposed = 0 if cycle is None else len(cycle.candidates)
-                shorter = getattr(draft, 'adaptive', False)
-                if (cycle is None or not (proposed == budget or (shorter and 0 < proposed < budget))
+                free = plan.max_candidate_counts[0] > budget  # The drafter may choose no draft at all.
+                shorter = free or getattr(draft, 'adaptive', False)
+                copied = budget < proposed <= plan.max_candidate_counts[0]
+                if (cycle is None or not (proposed == budget or copied or (shorter and (free or proposed) and proposed < budget))
                         or not 0 <= cycle.accepted <= len(progress.token_ids)
                         or len(progress.token_ids) - cycle.accepted > 1):
                     raise RuntimeError("Flash-Next MTP step differs from the planned cycle")

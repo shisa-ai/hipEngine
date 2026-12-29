@@ -67,3 +67,27 @@ def test_lookup_stage_rejects_over_budget_before_advancing():
                          target_hidden_seed=np.zeros(4), draft_n_max=1,
                          lookup_candidates=(11,12))
     assert not r.calls
+
+
+@pytest.mark.parametrize(('probabilities', 'kept', 'read'), [
+    ((.9, .9, .9, .9), 4, 4),  # As deep as allowed.
+    ((.9, .6, .9, .9), 2, 2),  # Worth a check, but nothing further.
+    ((.9, .3, .9, .9), 1, 1),  # Dropped, and with it what the layer read for it.
+    ((.2, .9, .9, .9), 0, 1),  # No draft; the root token has been read.
+])
+def test_a_depth_policy_stops_the_chain_by_its_probability(monkeypatch, probabilities, kept, read):
+    from hipengine.runtime import qwen4_exp_mtp
+    from hipengine.speculative.draft_policy import ChainPolicy
+
+    monkeypatch.setattr(qwen4_exp_mtp, 'copy_device_to_host', lambda *a, **k: None)
+    r = runner()
+    forward = r.forward
+    r.forward = lambda *a, **k: (forward(*a, **k), SimpleNamespace(token_id=-1, hidden_seed=None))[1]
+    r._buffers = [SimpleNamespace(ptr=1, nbytes=7 * 8)] * 12
+    r.runtime = SimpleNamespace(memcpy=lambda *a: None)
+    r.trim = lambda position: setattr(r, 'position', position)
+    left = iter(probabilities)
+    r._draft_probability = lambda: next(left)
+    drafts = r.propose_chain(start_token=7, target_hidden_seed=np.zeros(4), draft_n_max=4, compact_output=True,
+                             policy=ChainPolicy(draft_on=.6, check=.4))
+    assert (len(drafts), r.position - 10) == (kept, read)

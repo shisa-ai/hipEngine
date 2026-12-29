@@ -1,4 +1,6 @@
 """Shared rules for how deep to draft and when to copy."""
+import pytest
+
 from hipengine.speculative.draft_policy import SURE_MATCH, UNSURE_COPY, ChainPolicy, CopyDrafts
 
 
@@ -60,3 +62,11 @@ def test_a_drafter_that_did_not_run_yet_copies_only_after_a_long_match():
     prompt = list(range(100, 160))
     assert CopyDrafts(prompt).propose(prompt[:15], 7, sure=True) == ()
     assert CopyDrafts(prompt).propose(prompt[:30], 7, sure=True) == tuple(prompt[30:37])
+
+
+def test_probability_of_the_best_token_from_the_best_score_of_every_block():
+    from hipengine.speculative.draft_policy import top_probability
+
+    assert top_probability([5.0]) == 1.0
+    assert top_probability([1.0, 1.0]) == pytest.approx(0.5)
+    assert top_probability([1000.0, 0.0, -float("inf")]) == pytest.approx(1.0)
