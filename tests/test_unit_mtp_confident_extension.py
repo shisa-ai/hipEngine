@@ -153,7 +153,9 @@ def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra, dm
     adapter = mtp2.Qwen35GGUFMTP2Adapter(
         SimpleNamespace(generator=generator, capacity=1), enabled=True,
         target_verify_mode="native", candidate_budget=budget)
-    assert adapter.max_singleton_drafts == budget + extra
+    assert adapter.confident_extra_drafts == extra
+    # Copies need more rows than an extended chain.
+    assert adapter.max_singleton_drafts == (7 if default and not dms else budget)
 
 
 @pytest.mark.parametrize(("counts", "most", "rows"), [
@@ -165,3 +167,71 @@ def test_claims_reserve_the_deepest_admitted_chain(counts, most, rows):
     claims = adapter.component_claims(_plan(counts, most=most))
     assert claims["target"].units_by_pool() == {"gguf_mtp2.target_rows": rows[0]}
     assert claims["provider"].units_by_pool() == {"gguf_mtp2.provider_rows": rows[1]}
+
+
+def test_a_longer_graph_follows_the_context():
+    """A graph of another context bucket is captured again, and a place that fits none is skipped."""
+    from hipengine.runtime.gguf_native_spec_cycle import NativeSpecTargetGraphUnsupportedError
+
+    for reason in ("target_graph_configuration_miss", "target_graph_context_bucket_miss"):
+        assert _extend(0.9, reasons=[reason]) == (5, [("capture", 6), ("read",), ("extend", 77, 2)])
+    state = SimpleNamespace(request_id=0, verifier=_Verifier(["target_graph_context_bucket_miss"]))
+
+    def refuse(ids, **kwargs):
+        raise NativeSpecTargetGraphUnsupportedError("target_graph_context_bucket_miss")
+
+    target = SimpleNamespace(prepare_native_spec_target_graph=refuse)
+    assert not mtp2.Qwen35GGUFMTP2Adapter._checks_depth(state, target, 5, root_token=1, remaining_decode=9)
+
+
+def _copies(generated, *, limit=7, most=7, reasons=(), sampled=False):
+    """What a request copies whose prompt holds 40 tokens that its answer repeats."""
+    adapter = object.__new__(mtp2.Qwen35GGUFMTP2Adapter)
+    adapter.candidate_budget, adapter.copied_drafts, adapter.generator = 3, most, SimpleNamespace()
+    made = []
+    executor = SimpleNamespace(copy_device_proposal=lambda *args: made.append(args) or "proposal")
+    verifier = _Verifier(reasons)
+    ready = verifier.device_proposal_ready
+    verifier.device_proposal_ready = lambda budget, *, remaining_decode, sampled=False: ready(
+        budget, remaining_decode=remaining_decode)
+    state = SimpleNamespace(request_id=4, verifier=verifier, provider=SimpleNamespace(executor=executor),
+                            copies=None, copied=(9,))
+    row = SimpleNamespace(prompt_ids=tuple(range(100, 140)), slot=SimpleNamespace(generated_ids=list(generated)))
+    proposal = adapter._copied_proposal(
+        state, row, SimpleNamespace(position=70), max_drafts=limit, remaining_decode=50, sampled=sampled)
+    return proposal, state.copied, made
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_a_sure_repeat_is_copied_without_the_draft_layer(sampled):
+    copied = tuple(range(130, 137))
+    assert _copies(range(100, 130), sampled=sampled) == ("proposal", copied, [(4, 129, 70, copied)])
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"generated": range(100, 115)},                      # 15 matching tokens are not sure enough
+    {"generated": range(200, 230)},                      # nothing to copy
+    {"generated": range(100, 130), "most": 0},           # a depth the operator set
+    {"generated": range(100, 130), "limit": 3},          # the plan was cut short
+    {"generated": range(100, 130), "reasons": ["remaining_decode"]},
+])
+def test_other_cycles_draft_as_before(kwargs):
+    assert _copies(kwargs.pop("generated"), **kwargs) == (None, (), [])
+
+
+def test_copies_and_extensions_need_the_default_depth_and_the_paged_cache():
+    free = SimpleNamespace(speculative_candidate_budget_is_default=True)
+    assert mtp2.copied_drafts(free) == 7 and mtp2.confident_extra_drafts(free, 3) == 2
+    for bound in (SimpleNamespace(), SimpleNamespace(speculative_candidate_budget_is_default=True, dms_metadata_path="x")):
+        assert mtp2.copied_drafts(bound) == 0 == mtp2.confident_extra_drafts(bound, 3)
+
+
+def test_the_hidden_rows_of_a_check_are_those_of_the_route_that_ran():
+    from hipengine.runtime.qwen35_gguf_mtp import Qwen35GGUFTransactionalVerifier as Verifier
+
+    verifier = SimpleNamespace(journal=SimpleNamespace(hidden_rows_tensor=lambda rows: ("journal", rows)))
+    graph = SimpleNamespace(native_device_accept_commit=True,
+                            device_state_commit_buffers=SimpleNamespace(hidden_taps_src="graph"))
+    eager = SimpleNamespace(native_device_accept_commit=False, batch=SimpleNamespace(rows=8))
+    assert Verifier.checked_hidden_rows(verifier, graph) == "graph"
+    assert Verifier.checked_hidden_rows(verifier, eager) == ("journal", 8)

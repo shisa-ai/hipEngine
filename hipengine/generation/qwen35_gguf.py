@@ -3180,7 +3180,8 @@ class Qwen35GGUFBringupGenerator:
         width = max(w for w in (1, 2, 8) if w <= capacity)
         budget = self._mtp_candidate_budget()
         extra = _qwen35_gguf_mtp2_module.confident_extra_drafts(self, budget)
-        return width, max(width * (budget + 1), budget + extra + 1)
+        copied = _qwen35_gguf_mtp2_module.copied_drafts(self)
+        return width, max(width * (budget + 1), budget + extra + 1, copied + 1)
 
     def _capacity_route_terms(
         self,
@@ -7302,6 +7303,8 @@ class _GGUFResidentLoopRow:
     mtp2_accept_pass_ms: list[float] = field(default_factory=list)
     mtp2_provider_update_pass_ms: list[float] = field(default_factory=list)
     mtp2_candidate_device_handoffs: int = 0
+    mtp2_copied_drafts: int = 0
+    mtp2_copied_accepted: int = 0
     mtp2_candidate_d2h_after_target: int = 0
     mtp2_device_chain_oracle_trace: list[dict[str, Any]] = field(default_factory=list)
     mtp2_device_accept_calls: int = 0
@@ -13215,6 +13218,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "specdec2_mtp2_provider_update_pass_ms": list(
                 row.mtp2_provider_update_pass_ms
             ),
+            "specdec2_mtp2_copied_drafts": row.mtp2_copied_drafts,
+            "specdec2_mtp2_copied_accepted": row.mtp2_copied_accepted,
             "specdec2_mtp2_candidate_device_handoffs": int(
                 row.mtp2_candidate_device_handoffs
             ),

@@ -49,11 +49,14 @@ class CopyDrafts:
         self._least = SAMPLED_MIN_MATCH if sampled else MIN_MATCH
         self._seen = 0
 
-    def propose(self, generated: Sequence[int], limit: int, *, first: int | None = None) -> tuple[int, ...]:
+    def propose(
+        self, generated: Sequence[int], limit: int, *, first: int | None = None, sure: bool = False,
+    ) -> tuple[int, ...]:
         """Up to ``limit`` tokens to follow ``generated``, which holds every committed token of the answer.
 
         ``first`` is the drafter's own next token, if it is known already. A copy after a
-        short match has to begin with it, and is short too.
+        short match has to begin with it, and is short too. With ``sure`` there is none after
+        a short match, for a drafter that would have to run first to say what it thinks.
         """
 
         if limit < 1 or len(generated) < self._least:
@@ -66,7 +69,7 @@ class CopyDrafts:
         match = self._lookup.last_match
         if not copied or match is None or match.length >= SURE_MATCH:
             return copied
-        if first is not None and copied[0] != int(first):
+        if sure or first is not None and copied[0] != int(first):
             return ()
         return copied if len(copied) <= UNSURE_COPY else self._lookup.propose_extension((), UNSURE_COPY)
 

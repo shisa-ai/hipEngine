@@ -1413,8 +1413,12 @@ class Qwen35GGUFTransactionalVerifier:
         candidate_budget: int,
         *,
         remaining_decode: int | None = None,
+        sampled: bool = False,
     ) -> bool:
-        """Report cached target eligibility before launching any proposal work."""
+        """Report cached target eligibility before launching any proposal work.
+
+        ``sampled`` asks for the graph that accepts with the native sampler.
+        """
 
         self.last_device_proposal_fallback_reason = None
         budget = int(candidate_budget)
@@ -1438,7 +1442,7 @@ class Qwen35GGUFTransactionalVerifier:
             return False
         from hipengine.runtime.gguf_native_spec_cycle import native_target_attention_mode
 
-        graph = native_target_graph_alias(self.target, budget, device_accept=True)
+        graph = native_target_graph_alias(self.target, budget, device_accept=True, sampled=sampled)
         if graph is None:
             self.last_device_proposal_fallback_reason = "target_graph_not_cached"
             return False
@@ -1460,6 +1464,7 @@ class Qwen35GGUFTransactionalVerifier:
             capture_pre_output_norm_hidden=True,
             defer_linear_state_commit=True,
             device_accept_commit=True,
+            **({"sampled_accept": True} if sampled else {}),
         )
         self.last_device_proposal_fallback_reason = reason
         if reason is not None:
@@ -1971,6 +1976,17 @@ class Qwen35GGUFTransactionalVerifier:
             hidden_taps_src=self.journal.hidden_rows_tensor(prepared.batch.rows),
             hidden_taps_dst=hidden_dst,
         )
+
+    def checked_hidden_rows(self, prepared: Qwen35GGUFPreparedVerify) -> Tensor:
+        """The target's BF16 row for every checked token, before the output norm.
+
+        A graph that also commits keeps them in its own memory, and the journal never sees them.
+        """
+
+        if prepared.native_device_accept_commit:
+            assert prepared.device_state_commit_buffers is not None
+            return prepared.device_state_commit_buffers.hidden_taps_src
+        return self.journal.hidden_rows_tensor(prepared.batch.rows)
 
     def rollback(self, prepared: Qwen35GGUFPreparedVerify, *, stream: int = 0) -> None:
         self._require_open(prepared)

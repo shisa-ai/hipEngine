@@ -54,3 +54,9 @@ def test_limits_and_text_without_repeats():
     assert _answers(prompt, tuple(range(300, 360))) == {}
     # Sampled answers need a longer match.
     assert min(_answers(prompt, prompt[:80], sampled=True)) >= SURE_MATCH
+
+
+def test_a_drafter_that_did_not_run_yet_copies_only_after_a_long_match():
+    prompt = list(range(100, 160))
+    assert CopyDrafts(prompt).propose(prompt[:15], 7, sure=True) == ()
+    assert CopyDrafts(prompt).propose(prompt[:30], 7, sure=True) == tuple(prompt[30:37])

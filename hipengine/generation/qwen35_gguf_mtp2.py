@@ -58,6 +58,7 @@ from hipengine.generation.speculative_failure import (
     CycleRecovery,
     _PhysicalTargetCommitError,
 )
+from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.speculative.accounting import (
     PRIMING_SOURCE_ABSENT,
     PRIMING_SOURCE_BUFFERED,
@@ -162,13 +163,31 @@ CONFIDENT_EXTRA_DRAFTS = 2
 CONFIDENT_CHAIN_PROBABILITY = 0.6
 
 
+# The longer graphs are missing at first, and each serves one context bucket.
+_GRAPH_IS_FOR_ANOTHER_CONTEXT = frozenset((
+    "target_graph_not_cached", "target_graph_configuration_miss", "target_graph_context_bucket_miss"))
+# A lone greedy request copies this many tokens from earlier text that goes on as its answer does.
+COPIED_DRAFTS = 7
+
+
+def _free_depth(generator: Any) -> bool:
+    """Whether a cycle may choose its own depth, up to what the native graph checks."""
+
+    # Compact DMS verifies serially; its journal cannot use more rows.
+    return bool(getattr(generator, "speculative_candidate_budget_is_default", False)
+                and getattr(generator, "dms_metadata_path", None) is None)
+
+
+def copied_drafts(generator: Any) -> int:
+    """Most tokens that one cycle copies and checks without the draft layer."""
+
+    return COPIED_DRAFTS if _free_depth(generator) else 0
+
+
 def confident_extra_drafts(generator: Any, budget: int) -> int:
     """Extra rows reachable only by the default native-graph proposal."""
 
-    if not getattr(generator, "speculative_candidate_budget_is_default", False):
-        return 0
-    # Compact DMS verifies serially; its journal cannot use the extension.
-    if getattr(generator, "dms_metadata_path", None) is not None:
+    if not _free_depth(generator):
         return 0
     return CONFIDENT_EXTRA_DRAFTS if budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH else 0
 
@@ -338,6 +357,8 @@ class _MTP2RequestState:
     proposal_device_batch: Qwen35GGUFNextNBatchDeviceProposal | None = None
     sampled_accept_plan: "_DeviceSampledAcceptPlan | None" = None
     device_chain_prepare_error: str | None = None
+    copies: CopyDrafts | None = None
+    copied: tuple[int, ...] = ()  # The drafts of this cycle, if they are copies.
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,6 +863,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         self.candidate_budget = int(candidate_budget)
         # An operator's depth is exact; only the default may grow.
         self.confident_extra_drafts = confident_extra_drafts(self.generator, self.candidate_budget)
+        self.copied_drafts = copied_drafts(self.generator)
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"
@@ -961,7 +983,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
     def max_singleton_drafts(self) -> int:
         """Most drafts one cycle of a lone request may verify."""
 
-        return self.candidate_budget + int(getattr(self, "confident_extra_drafts", 0))
+        return max(self.candidate_budget + int(getattr(self, "confident_extra_drafts", 0)),
+                   int(getattr(self, "copied_drafts", 0)))
 
     def _physical_request_capacity(self) -> int:
         """Return the widest physical group this owner may form."""
@@ -2650,7 +2673,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         if (
             len(semantics) == 1
             and max_candidate_count == self.candidate_budget
-            and not self._sampled_route_request(semantics[0].request_id)
         ):
             # A request bounded below the default depth keeps its bound.
             max_adaptive = self.max_singleton_drafts
@@ -2962,7 +2984,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
 
         physical_max_requests = self._max_physical_requests()
         shape = (
-            physical_max_requests,
+            max(physical_max_requests, int(getattr(self, "copied_drafts", 0)) + 1),
             int(hidden_size),
         )
         if shape[1] <= 0:
@@ -3349,6 +3371,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             device_draft = None
             device_proposal = None
             sampled_device_plan = None
+            copied: tuple[int, ...] = ()
             if len(ids) == 1 and states[0].verifier is not None:
                 verifier = states[0].verifier
                 remaining_by_id = {
@@ -3358,14 +3381,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 device_ready = getattr(verifier, "device_proposal_ready", None)
                 launch_device = getattr(
                     states[0].provider, "launch_device_proposal", None
-                )
-                target_device_ready = bool(
-                    self._target_graph_supported(targets[0])
-                    and callable(device_ready)
-                    and device_ready(
-                        budgets[0],
-                        remaining_decode=remaining_by_id[ids[0]],
-                    )
                 )
                 sampled_route = self._sampled_route_request(ids[0])
                 sampled_device_state = None
@@ -3377,8 +3392,36 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                     )
                     if sampled_device_plan is not None:
                         sampled_device_state = sampled_device_plan
+                target_device_ready = bool(
+                    self._target_graph_supported(targets[0])
+                    and callable(device_ready)
+                    and (not sampled_route or sampled_device_state is not None)
+                    and self._checks_depth(
+                        states[0],
+                        targets[0],
+                        budgets[0],
+                        root_token=int(context.root_tokens[0]),
+                        remaining_decode=remaining_by_id[ids[0]],
+                        sampled=sampled_route,
+                        capture=budgets[0] == self.candidate_budget,
+                    )
+                )
+                if target_device_ready:
+                    device_proposal = self._copied_proposal(
+                        states[0],
+                        rows[0],
+                        targets[0],
+                        max_drafts=plan.max_candidate_counts[0],
+                        remaining_decode=remaining_by_id[ids[0]],
+                        sampled=sampled_route,
+                    )
+                    if device_proposal is not None:
+                        copied = states[0].copied
+                        budgets = (len(copied),)
+                        if sampled_device_plan is not None:
+                            sampled_device_plan = replace(sampled_device_plan, rows=len(copied) + 1)
                 if (
-                    (not sampled_route or sampled_device_state is not None)
+                    not copied
                     and target_device_ready
                     and callable(launch_device)
                 ):
@@ -3546,6 +3589,82 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             provider_metadata=draft_metadata,
         )
 
+    def _copied_proposal(
+        self,
+        state: _MTP2RequestState,
+        row: Any,
+        target: Any,
+        *,
+        max_drafts: int,
+        remaining_decode: int,
+        sampled: bool = False,
+    ) -> Any | None:
+        """Drafts copied from earlier text of the request, if it surely goes on the same way."""
+
+        state.copied = ()
+        limit = min(int(getattr(self, "copied_drafts", 0)), int(max_drafts))
+        copy = getattr(state.provider.executor, "copy_device_proposal", None)
+        # Fewer copies than planned drafts gain nothing.
+        if limit <= self.candidate_budget or not callable(copy):
+            return None
+        if state.copies is None:
+            state.copies = CopyDrafts(row.prompt_ids, sampled=sampled, tokenizer=getattr(self.generator, "tokenizer", None))
+        generated = tuple(int(token) for token in row.slot.generated_ids)
+        tokens = state.copies.propose(generated, limit, sure=True)
+        if len(tokens) < limit or not self._checks_depth(
+            state, target, limit, root_token=generated[-1], remaining_decode=remaining_decode, sampled=sampled
+        ):
+            return None
+        proposal = copy(state.request_id, generated[-1], int(target.position), tokens)
+        if proposal is not None:
+            state.copied = tokens
+        return proposal
+
+    @staticmethod
+    def _checks_depth(
+        state: _MTP2RequestState, target: Any, budget: int, *, root_token: int, remaining_decode: int,
+        sampled: bool = False, capture: bool = True,
+    ) -> bool:
+        """Whether the native graph can check this many drafts now. It is captured once per context bucket."""
+
+        verifier, accept = state.verifier, {"sampled": True} if sampled else {}
+        if verifier.device_proposal_ready(budget, remaining_decode=remaining_decode, **accept):
+            return True
+        if not capture or verifier.last_device_proposal_fallback_reason not in _GRAPH_IS_FOR_ANOTHER_CONTEXT:
+            return False
+        from hipengine.runtime.gguf_native_spec_cycle import NativeSpecTargetGraphUnsupportedError
+
+        try:
+            target.prepare_native_spec_target_graph(
+                (int(root_token), *((0,) * budget)), request_id=state.request_id, capture_prefill_gdn=True,
+                **({"sampled_accept": True} if sampled else {}))
+        except NativeSpecTargetGraphUnsupportedError:
+            return False  # Not at this position, for example across the end of a context bucket.
+        return bool(verifier.device_proposal_ready(budget, remaining_decode=remaining_decode, **accept))
+
+    def _read_copied_tokens(self, state: _MTP2RequestState, target: Any, prepared: Any, *, accepted_count: int) -> None:
+        """Let the draft layer read the root and the accepted copies, with the target's rows of this check."""
+
+        context, accepted = state.proposal_context, int(accepted_count)
+        if context is None or not 0 <= accepted <= len(state.copied):
+            raise RuntimeError("GGUF MTP2 lost the context of its copied drafts")
+        hidden_size = int(state.provider.executor.hidden_size)
+        row_nbytes = hidden_size * DType.BF16.itemsize
+        _proposal, rows = self._cycle_hidden_tensors(target.runtime, hidden_size=hidden_size)
+        target.runtime.memcpy(rows.ptr, context.target_hidden.ptr, row_nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+        if accepted:
+            gguf_rmsnorm_bf16_f32_weight(
+                state.verifier.checked_hidden_rows(prepared).ptr,
+                target.runner.weights.root("output_norm").allocation().tensor.ptr,
+                rows.ptr + row_nbytes,
+                rows=accepted,
+                hidden_size=hidden_size,
+                eps=target.runner.weights.config.rms_norm_eps,
+                runtime=target.runtime,
+            )
+        state.provider.executor.read_checked_tokens(
+            state.request_id, (int(context.root_tokens[0]), *state.copied[:accepted]), int(context.root_positions[0]), rows)
+
     def _extend_confident_proposal(
         self,
         state: _MTP2RequestState,
@@ -3567,17 +3686,10 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         # The planner admits the longer chain, or not: it knows the room left.
         if not extra or budget > int(max_drafts):
             return proposal
-        verifier = state.verifier
-        if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
-            if verifier.last_device_proposal_fallback_reason != "target_graph_not_cached":
-                return proposal
-            target.prepare_native_spec_target_graph(
-                (int(proposal.root_token), *((0,) * budget)),
-                request_id=state.request_id,
-                capture_prefill_gdn=True,
-            )
-            if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
-                return proposal
+        if not self._checks_depth(
+            state, target, budget, root_token=proposal.root_token, remaining_decode=remaining_decode
+        ):
+            return proposal
         executor = state.provider.executor
         last_token, probability = executor.read_proposal_confidence(proposal)
         if probability < CONFIDENT_CHAIN_PROBABILITY:
@@ -3868,7 +3980,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 remaining_decode=remaining,
             )
             provider_update_started = time.perf_counter()
-            if device_proposal is None:
+            if state.copied:
+                self._read_copied_tokens(state, target, prepared, accepted_count=accepted)
+            elif device_proposal is None:
                 self._repair_provider_state(
                     state,
                     accepted_count=accepted,
@@ -4013,6 +4127,11 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 output_position=committed_position,
                 plan_reason=plan.reasons[plan_index],
             )
+            if state.copied:
+                state.copies.observe(accepted)
+                row.mtp2_copied_drafts += len(state.copied)
+                row.mtp2_copied_accepted += accepted
+                state.copied = ()
             row.mtp2_proposal_ms += float(state.last_proposal_seconds) * 1000.0
             row.mtp2_target_ms += float(target_seconds) * 1000.0
             row.mtp2_target_pass_ms.append(float(target_seconds) * 1000.0)

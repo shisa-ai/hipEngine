@@ -30046,7 +30046,9 @@ class Qwen35GGUFResidentSession:
         session's other graphs. Those are captured again before returning.
         """
 
-        from hipengine.runtime.gguf_native_spec_cycle import native_target_attention_mode
+        from hipengine.runtime.gguf_native_spec_cycle import (
+            _native_target_graph_cache, _native_target_graph_context_limit, native_target_attention_mode,
+        )
 
         tokens = tuple(int(token) for token in input_token_ids)
         capture_prefill_gdn = self._capture_prefill_gdn_for_call(capture_prefill_gdn)
@@ -30056,6 +30058,12 @@ class Qwen35GGUFResidentSession:
         existing = native_target_graph_alias(
             self, budget, device_accept=True, sampled=sampled_accept,
         )
+        # A graph serves one context bucket. One of another bucket stays cached for a later request.
+        limit = _native_target_graph_context_limit(self, rows=budget + 1)
+        if existing is not None and limit is not None and int(existing.context_limit) != limit:
+            existing = _native_target_graph_cache(self).get((budget, True, limit, bool(sampled_accept)))
+            if existing is not None:
+                set_native_target_graph_alias(self, budget, existing, device_accept=True, sampled=sampled_accept)
         if existing is not None and not bool(getattr(existing, "closed", False)):
             compatible = getattr(existing, "compatible_with", None)
             if callable(compatible) and compatible(

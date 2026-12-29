@@ -831,6 +831,8 @@ class Qwen35GGUFNextNExecutor:
         # Handles from a failed capture whose release the runtime refused. They
         # are retried by ``close`` and reported by ``proposal_graph_cleanup``.
         self._proposal_graph_partials: list[_Qwen35GGUFNextNProposalGraph] = []
+        self._copied_proposal: _Qwen35GGUFNextNProposalGraph | None = None  # Only a stream and an event.
+        self._copied_results_host = np.zeros((_NEXTN_TOP1_RESULT_CAPACITY,), dtype=_NEXTN_TOP1_RESULT_DTYPE)
         self._proposal_graph_runtime_library: object | None = None
         self._proposal_graph_captures = 0
         self._proposal_graph_replays = 0
@@ -2631,6 +2633,46 @@ class Qwen35GGUFNextNExecutor:
                 proposal.hidden_rows.ptr, (budget, self.hidden_size), DType.BF16, Device("hip", 0)),
         )
 
+    def copy_device_proposal(
+        self, request_id: int, root_token: int, position: int, tokens: Sequence[int],
+    ) -> Qwen35GGUFNextNDeviceProposal | None:
+        """A proposal of tokens that are known already. The draft layer does not run, and so it reads nothing.
+
+        It has no hidden rows. ``read_checked_tokens`` gives the layer what was accepted.
+        """
+
+        if self._proposal_results is None or int(position) + len(tokens) > int(self.scratch.max_positions):
+            return None
+        if self._copied_proposal is None:
+            stream = self.runtime.stream_create()
+            self._copied_proposal = handles = _Qwen35GGUFNextNProposalGraph(
+                slot=0, budget=0, stream=int(stream), graph=0, graph_exec=0, completion_event=0)
+            handles.completion_event = int(self.runtime.event_create(flags=2))
+        handles, slot = self._copied_proposal, self._slot(request_id)
+        # The previous copy has been checked, so nothing reads this array any more.
+        rows = self._copied_results_host[:len(tokens)]
+        rows["token"], rows["value"] = tokens, 0.0
+        result_ptr = self._proposal_results.ptr + slot * _NEXTN_TOP1_RESULT_CAPACITY * _NEXTN_TOP1_RESULT_NBYTES
+        self.runtime.memcpy_async(
+            result_ptr, host_array_ptr(rows), rows.nbytes, HipMemcpyKind.HOST_TO_DEVICE, handles.stream)
+        self.runtime.event_record(handles.completion_event, handles.stream)
+        return Qwen35GGUFNextNDeviceProposal(
+            request_id=int(request_id), root_token=int(root_token), root_position=int(position), budget=len(tokens),
+            result_ptr=int(result_ptr), result_nbytes=rows.nbytes, completion_event=handles.completion_event,
+            stream=handles.stream,
+            final_hidden=Tensor.from_handle(
+                self._final_hidden_buf.ptr + slot * self.hidden_size * DType.BF16.itemsize,
+                (1, self.hidden_size), DType.BF16, Device("hip", 0)),
+        )
+
+    def read_checked_tokens(self, request_id: int, tokens: Sequence[int], position: int, hidden_rows: Tensor) -> None:
+        """Read tokens in one pass, each with the target's output-normalized row before it."""
+
+        self.enqueue_prompt_rows(
+            request_id, tuple(tokens), position_start=int(position), target_hidden_base_ptr=int(hidden_rows.ptr),
+            hidden_stride_bytes=self.hidden_size * DType.BF16.itemsize)
+        self.finish_prompt_priming(request_id, synchronize=True)
+
     def materialize_device_proposal(
         self,
         proposal: Qwen35GGUFNextNDeviceProposal,
@@ -3754,6 +3796,8 @@ class Qwen35GGUFNextNExecutor:
             self._raise_cleanup_failures(failures)
             return
         self.closed = True
+        if self._copied_proposal is not None:
+            self._proposal_graph_partials.append(self._copied_proposal)
         failures: list[BaseException] = self._retry_proposal_graph_partials()
         # Every cached chain is released even if one release fails; the cache
         # retains the handles and its true failure count.
