@@ -633,7 +633,7 @@ reply. Send tool results back with the matching `tool_call_id`.
 - **Images:** any message can hold them; see
   [Images in a conversation](#images-in-a-conversation). The first image loads
   Pixtral.
-- **Drafting:** set `"speculative_mtp": true` on eligible text requests to
+- **Drafting:** set `"speculative_mtp": true` on eligible requests to
   use the built-in draft head. For grammar constraints, JSON close forcing
   or logprobs, use ordinary decoding (`"speculative_mtp": false`).
 - **Capacity:** the default context is the model's 1,048,576 tokens or
@@ -643,8 +643,8 @@ reply. Send tool results back with the matching `tool_call_id`.
   long-context retrieval tests from short generation checks.
 
 The ternary GGUF of [NemoChonk Flash 422B](model-cards/MODEL-NEMOCHONK-FLASH.md)
-is served the same way, from the directory that holds its shards. It has no
-image input or draft head.
+is served the same way, from the directory that holds its shards. Separate
+files [add drafting and images](model-cards/MODEL-NEMOCHONK-FLASH.md#drafting-and-images).
 
 ### Hy4 Flash text inference
 
@@ -987,7 +987,7 @@ ignore comments. A buffered response cannot do this; stream long requests.
 
 ### Images in a conversation
 
-Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano read images
+Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano and Flash read images
 in any message, as many as fit the context. Such requests are ordinary chat
 requests: streaming, tools, structured output, `n`, logprobs and sessions work as
 they do for text. An agent can return a screenshot after a tool call and send the

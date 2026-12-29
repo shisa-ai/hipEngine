@@ -1,0 +1,1 @@
+2026-12-29 | NemoChonk Flash 422B ternary + BF16/MXFP4 MTP file / gfx1151, `balanced` power profile | MTP depth | Adaptive depth (3 or 1) instead of the fixed 3 that `LLM` publishes | Four prompts, 64 tokens, order 3 A A 3: 10.99 tok/s against 11.72. On two others 12.83 against 12.33 and 12.29 against 12.45 | Greedy tokens identical | Reject: keep 3 | 2dd4dbf49

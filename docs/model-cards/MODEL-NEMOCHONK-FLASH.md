@@ -24,6 +24,49 @@ finally:
 `hipengine serve --model <directory>` serves it to up to eight requests at once.
 Read the `LICENSE.md` that comes with the model before offering it to others.
 
+## Drafting and images
+
+The ternary GGUF has neither a draft head nor a vision tower. Both come as
+separate files, made by others from Mistral's checkpoint:
+
+| File | Size | Adds |
+| --- | ---: | --- |
+| [MTP](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) (BF16, experts MXFP4) | 6.5 GB | up to three drafts per step |
+| [mmproj](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF), BF16 | 3.4 GB | images in any message |
+
+Put them in the model's folder, or in a folder beside it whose name says `MTP` or
+`mmproj`. They are found by their contents. `--vision-model` names a vision
+file elsewhere. Drafting runs for requests that ask for it with
+`"speculative_mtp": true` (`SamplingParams(speculative_mtp=True)`), also for
+prompts with images. Greedy output was the same with and without it in every run.
+
+For one user at the longest context that fits:
+
+```bash
+hipengine serve --model /models/gguf/TernaryNet-T-NemoChonk-Flash-422B \
+  --max-context-tokens 262144 --max-active-requests 1
+```
+
+Measured 2026-12-29 at `548022531` on the same machine in its `balanced` power
+profile. The GPU ran at 1.0 to 1.4 GHz and 35 W, so these rates are lower than
+those under [Speed](#speed) and compare only with each other:
+
+| One request, greedy | Plain | Three drafts |
+| --- | ---: | ---: |
+| Decode, six prompts, 128 tokens each | about 8.6 tok/s | 13.05 tok/s |
+| 160 tokens about a page image, whole request | 17.7 s | 11.4 s |
+| 128 tokens after 250,067 stored ones, whole request | 19.7 s | 15.4 s |
+| Reading 8,192 tokens | 255 tok/s | 237 tok/s |
+| Reading 4,096 tokens after 250,067 | 133 tok/s | 116 tok/s |
+
+The plain decode rate comes from other runs of the same session. 1.66 of 3 drafts
+are accepted per step. Images take 0.8 s at 560x448 and 2.7 s at 896x896.
+
+That server uses 114.4 GiB with the draft head and 117.7 GiB after the first image.
+A prompt of 250,067 tokens took it to 119.98 of the 120 GiB, left 0.9 GiB of
+system memory and took 23.5 minutes to read. A fact placed 40% into it was
+found. Close other programs before running at this size.
+
 ## What stays in memory
 
 | Part | Format | Notes |
@@ -93,8 +136,8 @@ No task battery has been run on this checkpoint.
 
 ## Limits
 
-- **Longest real prompt tested:** 44,848 tokens. The model is published for 1M.
+- **Longest real prompt tested:** 250,067 tokens, once. The model is published for 1M.
 - **Streaming:** chat replies with `logprobs` arrive in one piece when they are
   complete. Without it, reasoning, text and tool arguments arrive as generated.
-- **Images and drafting:** the GGUF has no vision tower or draft head.
+- **Images:** tested on one drawing and one rendered page. No visual benchmark has been run.
 - **Hardware:** `gfx1151` only.
