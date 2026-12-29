@@ -74,15 +74,12 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
                 packed[2 * j + 1] = w[16 * (3 + j * 2) + col];
             }
         }
-        float factors[Pairs];
-        int offsets[Pairs];
+        float factor;
+        int offset;
         if constexpr (Full) {
-            #pragma unroll
-            for (int j = 0; j < Pairs; ++j) {
-                const int i = (first + 2 * j + lane / 16) * groups + g;
-                factors[j] = scales[i];
-                offsets[j] = sums[i];
-            }
+            const int i = (first + col) * groups + g;
+            factor = scales[i];
+            offset = sums[i];
         }
         __builtin_amdgcn_sched_barrier(0);
         if constexpr (Resident) {
@@ -124,7 +121,8 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             const int r = first + 2 * j + lane / 16;
             if (Full || r < m) {
                 const int i = r * groups + g;
-                result[j] += (Full ? factors[j] : scales[i]) * (scale * float(dot[j]) - minimum * (Full ? offsets[j] : sums[i]));
+                result[j] += (Full ? __shfl(factor, 2 * j + lane / 16, 16) : scales[i]) *
+                             (scale * float(dot[j]) - minimum * (Full ? __shfl(offset, 2 * j + lane / 16, 16) : sums[i]));
             }
         }
     }
