@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
-    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, plan_runtime,
+    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -1829,7 +1829,8 @@ def _gdp_sizes(spec: NemochonkSpec) -> tuple[int, int]:
             spec.gdp_v_heads * spec.gdp_v_head_dim * spec.gdp_qk_head_dim * 4)
 
 
-def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, bank_bytes, spare):
+def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int]:
+    """Target and draft bytes per page, and recurrent bytes per slot including rollback."""
     flags = _resolve_fp8_flags(spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, None, None)
     target = _kv_bytes(spec, *flags)
     draft = 0
@@ -1841,11 +1842,16 @@ def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, b
     per_layer = sum(_gdp_sizes(spec))
     if draft:
         per_layer = per_layer * (1 + _SNAPSHOT_TOKENS) + 4 * 8
+    return target * KV_PAGE_SIZE, draft * KV_PAGE_SIZE, layers * per_layer
+
+
+def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, bank_bytes, spare):
+    target, draft, recurrent = _resident_state_bytes(spec)
     pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
     tables = (4 * pages + 8) * (2 if draft else 1)
     return plan_runtime(
-        context=context, slots=slots, target_page=target * KV_PAGE_SIZE,
-        draft_page=draft * KV_PAGE_SIZE, state_bytes=slots * (layers * per_layer + tables),
+        context=context, slots=slots, target_page=target,
+        draft_page=draft, state_bytes=slots * (recurrent + tables),
         pool_bytes=pool_bytes, prefix_contexts=prefix_contexts, bank_bytes=bank_bytes, spare=spare,
     )
 
@@ -2566,7 +2572,7 @@ class NemochonkDeviceRunner:
         )
         if self.kv_pool_bytes is not None:
             page_bytes = self.kv_page_size * self._kv_bytes_per_token()
-            pool_pages = min(pool_pages, max(max_pages, self.kv_pool_bytes // page_bytes))
+            pool_pages = pool_page_count(max_pages, pool_pages, self.kv_pool_bytes, page_bytes)
         self.kv_store = _NemochonkPagedKVStore(
             self.allocator,
             self.runtime,
