@@ -6865,11 +6865,56 @@ class NemochonkMTPDeviceRunner:
         return logits
 
 
+class PromptHiddenRows:
+    """The target's hidden rows of a prompt: those of the latest pass and the one before them.
+
+    A draft head one token behind the target has only these left to read, and a stored prompt keeps the last.
+    ``ptr`` holds ``rows`` rows: one more than the largest pass.
+    """
+
+    def __init__(self, runtime: Any, ptr: int, row_bytes: int, rows: int) -> None:
+        self.runtime, self.ptr, self.row_bytes, self.rows = runtime, int(ptr), int(row_bytes), int(rows)
+        self._first: int | None = None
+
+    def row(self, index: int) -> int:
+        """Address of the row of token ``index``. The first one asked for is that of a restored prompt."""
+
+        if self._first is None:
+            self._first = int(index)
+        at = int(index) - self._first
+        if not 0 <= at < self.rows:
+            raise IndexError(f"hidden row {index} is not among the {self.rows} from {self._first}")
+        return self.ptr + at * self.row_bytes
+
+    def write(self, start: int, tokens: int) -> int:
+        """Where the next pass, over ``tokens`` from ``start``, puts its rows."""
+
+        before = max(0, int(start) - 1)
+        if start and self._first is not None and self._first != before:
+            _memcpy_async_or_sync(
+                self.runtime, self.ptr, self.row(before), self.row_bytes, HipMemcpyKind.DEVICE_TO_DEVICE
+            )
+        self._first = before
+        self.row(start + tokens - 1)
+        return self.row(start)
+
+
+class _LastHiddenRow(CopiedArrays):
+    """The row a draft head reads next, which exists only at the end of a pass."""
+
+    def __init__(self, rows: PromptHiddenRows) -> None:
+        self.runtime, self.late, self.kind = rows.runtime, True, ("hidden", (rows.row_bytes,))
+        self.arrays = lambda end: [(rows.row(end - 1), rows.row_bytes)]
+
+    def size(self, start: int, end: int) -> int:
+        return self.kind[1][0]
+
+
 class NemochonkSlot:
     """One state slot, as prompt reuse sees it. See ``PromptSession`` in ``kvcache/prompt_reuse.py``.
 
     ``step`` is the number of prompt tokens between two positions where the state can be stored.
-    A drafting request passes the draft head and the target's hidden rows of its prompt.
+    A drafting request passes the draft head and the target's hidden rows it reads.
     """
 
     stays = False  # The next request clears the slot.
@@ -6882,11 +6927,11 @@ class NemochonkSlot:
         *,
         step: int,
         draft: NemochonkMTPDeviceRunner | None = None,
-        hidden_ptr: int = 0,
+        hidden: PromptHiddenRows | None = None,
     ) -> None:
         self.runtime, self.device, self.slot = device.runtime, device, int(slot)
         self.kv_pages, self.prefill_rows = (device.kv_store, self.slot), int(step)
-        self.draft, self.hidden_ptr = draft, int(hidden_ptr)
+        self.draft, self.hidden = draft, hidden
 
     def other_state(self) -> list[StatePart]:
         parts: list[StatePart] = [
@@ -6895,10 +6940,9 @@ class NemochonkSlot:
         if self.draft is not None:
             # It reads token n together with the hidden row of token n - 1. So it is one token behind,
             # and of the target's rows it still needs only the last.
-            row = self.device.spec.hidden_size * 2
             parts += [
                 SharedPages(self.draft.kv_store, self.slot, behind=1, late=True),
-                CopiedArrays(self.runtime, "hidden", lambda end: [(self.hidden_ptr + (end - 1) * row, row)], late=True),
+                _LastHiddenRow(self.hidden),
             ]
         return parts
 
@@ -6923,4 +6967,5 @@ __all__ = [
     "NemochonkDeviceWeights",
     "NemochonkMTPDeviceRunner",
     "NemochonkSlot",
+    "PromptHiddenRows",
 ]

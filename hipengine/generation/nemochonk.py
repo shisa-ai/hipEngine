@@ -66,6 +66,7 @@ from hipengine.runtime.nemochonk_device import (
     NemochonkMTPBatchSegment,
     NemochonkMTPDeviceRunner,
     NemochonkSlot,
+    PromptHiddenRows,
     resolve_lowp_trunk_enabled,
 )
 from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
@@ -971,7 +972,7 @@ class NemochonkGenerator:
     def _draft_head_reads(
         mtp_runner: NemochonkMTPDeviceRunner,
         prompt_ids: Sequence[int],
-        hidden_ptr: int,
+        hidden: PromptHiddenRows,
         start: int,
         end: int,
         stats: dict[str, Any],
@@ -980,12 +981,11 @@ class NemochonkGenerator:
     ) -> None:
         """Take the draft head from ``start`` to ``end``. It reads token n + 1 with the target's hidden row n."""
 
-        row = mtp_runner.spec.hidden_size * 2
         for at in range(start, end, mtp_runner.max_tokens):
             stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
             mtp_runner.forward_device(
                 tuple(int(token) for token in prompt_ids[at + 1 : min(end, at + mtp_runner.max_tokens) + 1]),
-                target_hidden_ptr=hidden_ptr + at * row,
+                target_hidden_ptr=hidden.row(at),
                 start_pos=at,
                 compute_logits=False,
                 return_hidden=False,
@@ -997,22 +997,21 @@ class NemochonkGenerator:
         runner: NemochonkDeviceRunner,
         mtp_runner: NemochonkMTPDeviceRunner,
         prompt_ids: Sequence[int],
-        hidden_ptr: int,
+        hidden: PromptHiddenRows,
         stats: dict[str, Any],
     ) -> tuple[PromptRun, int]:
         """Read the prompt, with the draft head one token behind the target. Returns the target's logits."""
 
-        row = self.spec.hidden_size * 2
         slot = NemochonkSlot(
-            runner, step=min(_PREFILL_STEP, runner.max_tokens), draft=mtp_runner, hidden_ptr=hidden_ptr
+            runner, step=min(_PREFILL_STEP, runner.max_tokens), draft=mtp_runner, hidden=hidden
         )
 
         def forward(part: Sequence[int], last: bool) -> int:
             at = runner.position
-            logits_ptr, _ = runner.forward_device(part, compute_logits=last, hidden_dst=hidden_ptr + at * row)
+            logits_ptr, _ = runner.forward_device(part, compute_logits=last, hidden_dst=hidden.write(at, len(part)))
             # Before the state is stored, which has to have both.
             self._draft_head_reads(
-                mtp_runner, prompt_ids, hidden_ptr, mtp_runner.position, runner.position - 1, stats
+                mtp_runner, prompt_ids, hidden, mtp_runner.position, runner.position - 1, stats
             )
             return logits_ptr
 
@@ -1071,9 +1070,10 @@ class NemochonkGenerator:
             ended = answer_end(request, generated, self.tokenizer.eos_id, phase="decode")
             return ended is not None
 
-        prefill_hidden = self._reuse.with_room(lambda: runner.runtime.malloc(len(prompt_ids) * hidden * 2))
+        prefill_rows = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
+        prefill_hidden = prefill_rows.ptr
         try:
-            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, prefill_hidden, stats)
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, prefill_rows, stats)
             suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
             root_token = runner.argmax_logits(logits_ptr, 1)[0]
             state.observe(root_token)
@@ -1084,7 +1084,7 @@ class NemochonkGenerator:
                 stats["mtp_forwards"] += 1
                 draft_logits_ptr, draft_hidden_ptr = mtp_runner.forward_device(
                     [root_token],
-                    target_hidden_ptr=prefill_hidden + root * hidden * 2,
+                    target_hidden_ptr=prefill_rows.row(root),
                     start_pos=root,
                     compute_logits=True,
                     return_hidden=True,
@@ -1346,10 +1346,9 @@ class NemochonkGenerator:
             return ended is not None
 
         suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
-        row_bytes = spec.hidden_size * 2
-        hidden_ptr = self._reuse.with_room(lambda: runner.runtime.malloc(len(prompt_ids) * row_bytes))
+        hidden_rows = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
         try:
-            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, hidden_ptr, stats)
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, hidden_rows, stats)
             root_token = select(runner.copy_logits_row(logits_ptr, 0, 1))
             done = emit(root_token)
             if not done:
@@ -1358,7 +1357,7 @@ class NemochonkGenerator:
                 stats["mtp_forwards"] += 1
                 step_logits, step_hidden = mtp_runner.forward(
                     [root_token],
-                    target_hidden_ptr=hidden_ptr + root * row_bytes,
+                    target_hidden_ptr=hidden_rows.row(root),
                     start_pos=root,
                     compute_logits=True,
                     return_hidden=True,
@@ -1366,7 +1365,7 @@ class NemochonkGenerator:
                 draft_logits = np.asarray(step_logits[-1], dtype=np.float32)
                 draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
         finally:
-            runner.runtime.free(hidden_ptr)
+            runner.runtime.free(hidden_rows.ptr)
         if not done:
             depth_controller = _mtp_depth_controller(self, mtp)
             stats["requested_budget"] = depth_controller.max_depth
@@ -1850,6 +1849,15 @@ class NemochonkGenerator:
             )
 
 
+def _prompt_hidden_rows(
+    generator: NemochonkGenerator, device: NemochonkDeviceRunner, tokens: int, allocate: Callable[[int], int]
+) -> PromptHiddenRows:
+    """Room for the target's hidden rows of the latest pass over a prompt of ``tokens``."""
+
+    row, rows = device.spec.hidden_size * 2, min(tokens, int(device.max_tokens) + 1)
+    return PromptHiddenRows(device.runtime, generator._reuse.with_room(lambda: allocate(rows * row)), row, rows)
+
+
 @dataclass(slots=True)
 class _NemochonkResidentRow:
     request_id: int
@@ -1879,7 +1887,7 @@ class _NemochonkResidentRow:
     mtp_ready: bool = False
     draft_next_token: int | None = None
     draft_hidden_buf: int = 0
-    prompt_hidden_ptr: int = 0
+    prompt_hidden: PromptHiddenRows | None = None  # Until the first draft.
     mtp_prefill_count: int = 0
     mtp_prefill_initialized: bool = False
     mtp_fallback_transitioned: bool = False
@@ -2252,12 +2260,7 @@ class NemochonkResidentModelRunner:
         row.mtp_ready = False
         row.draft_next_token = None
         row.draft_hidden_buf = 0
-        if row.prompt_hidden_ptr:
-            try:
-                device.allocator.free(row.prompt_hidden_ptr)
-            except KeyError:
-                pass
-            row.prompt_hidden_ptr = 0
+        self._free_prompt_hidden(row, device)
         if row.speculative and self._mtp_runner is not None:
             self._mtp_runner.reset_slot(slot)
         row.sampling = self.generator._row_sampling_state(
@@ -2271,18 +2274,26 @@ class NemochonkResidentModelRunner:
         if row is not None:
             self._release_slot(row)
 
+    @staticmethod
+    def _free_prompt_hidden(row: _NemochonkResidentRow, device: NemochonkDeviceRunner) -> None:
+        rows, row.prompt_hidden = row.prompt_hidden, None
+        if rows is not None:
+            try:
+                device.allocator.free(rows.ptr)
+            except KeyError:
+                pass
+
     def _release_slot(self, row: _NemochonkResidentRow) -> None:
         if row.reading is not None:
             row.reading.close()
         if self._device_runner is not None:
-            for name in ("prompt_hidden_ptr", "draft_hidden_buf"):
-                ptr = int(getattr(row, name))
-                if ptr:
-                    try:
-                        self._device_runner.allocator.free(ptr)
-                    except KeyError:
-                        pass
-                    setattr(row, name, 0)
+            self._free_prompt_hidden(row, self._device_runner)
+            if row.draft_hidden_buf:
+                try:
+                    self._device_runner.allocator.free(int(row.draft_hidden_buf))
+                except KeyError:
+                    pass
+                row.draft_hidden_buf = 0
         row.draft_next_token = None
         if row.slot is None:
             return
@@ -2354,7 +2365,7 @@ class NemochonkResidentModelRunner:
             row.slot,
             step=self._prefill_step(device),
             draft=self._mtp_runner if row.speculative else None,
-            hidden_ptr=row.prompt_hidden_ptr,
+            hidden=row.prompt_hidden,
         )
         row.reading = self.generator._reuse.begin(
             slot, row.prompt_ids, None if row.images is None else row.images.tags
@@ -2391,7 +2402,7 @@ class NemochonkResidentModelRunner:
         *,
         up_to: int,
     ) -> None:
-        if not row.speculative or not row.prompt_hidden_ptr:
+        if not row.speculative or row.prompt_hidden is None:
             return
         if int(row.request.max_tokens) == 0:
             return
@@ -2405,7 +2416,7 @@ class NemochonkResidentModelRunner:
             return
         self._ensure_speculative_mtp_initialized(row, mtp_runner)
         self.generator._draft_head_reads(
-            mtp_runner, row.prompt_ids, row.prompt_hidden_ptr, row.mtp_prefill_count, desired, row.mtp_stats,
+            mtp_runner, row.prompt_ids, row.prompt_hidden, row.mtp_prefill_count, desired, row.mtp_stats,
             slot=int(row.slot),
         )
         row.mtp_prefill_count = desired
@@ -2424,7 +2435,7 @@ class NemochonkResidentModelRunner:
             raise RuntimeError("NemoChonk speculative row has no slot")
         spec = self.generator.spec
         hidden = spec.hidden_size
-        if not row.prompt_hidden_ptr:
+        if row.prompt_hidden is None:
             raise RuntimeError("NemoChonk speculative prefill lost its hidden buffer")
         self._advance_speculative_mtp_prefill(
             row, device, up_to=len(row.prompt_ids)
@@ -2442,7 +2453,7 @@ class NemochonkResidentModelRunner:
         ) + 1
         logits_ptr, hidden_ptr = mtp_runner.forward_device(
             (int(root_token),),
-            target_hidden_ptr=row.prompt_hidden_ptr + root_pos * hidden * 2,
+            target_hidden_ptr=row.prompt_hidden.row(root_pos),
             start_pos=root_pos,
             compute_logits=True,
             return_hidden=True,
@@ -2455,11 +2466,7 @@ class NemochonkResidentModelRunner:
         if not row.draft_hidden_buf:
             row.draft_hidden_buf = device.allocator.alloc(hidden * 2)
         mtp_runner.copy_hidden_row(row.draft_hidden_buf, int(hidden_ptr))
-        try:
-            device.allocator.free(row.prompt_hidden_ptr)
-        except KeyError:
-            pass
-        row.prompt_hidden_ptr = 0
+        self._free_prompt_hidden(row, device)
         row.pending = deque([int(root_token)])
         row.verify_root = int(root_token)
         row.draft_next_token = draft_next_token
@@ -2831,12 +2838,11 @@ class NemochonkResidentModelRunner:
                 continue
             if (
                 row.speculative
-                and row.prompt_hidden_ptr == 0
+                and row.prompt_hidden is None
                 and int(row.request.max_tokens) > 0
             ):
-                hidden_bytes = len(row.prompt_ids) * device.spec.hidden_size * 2
-                row.prompt_hidden_ptr = self.generator._reuse.with_room(
-                    lambda: device.allocator.alloc(hidden_bytes)
+                row.prompt_hidden = _prompt_hidden_rows(
+                    self.generator, device, len(row.prompt_ids), device.allocator.alloc
                 )
             starts = row.prefill_tokens_seen == 0
             row.prefill_tokens_seen += len(chunk)
@@ -2866,7 +2872,7 @@ class NemochonkResidentModelRunner:
                 pack_limit = limit
                 part = row.prompt_ids[row.position : row.position + take]
                 hidden_dst = (
-                    row.prompt_hidden_ptr + int(row.position) * hidden * 2
+                    row.prompt_hidden.write(int(row.position), take)
                     if row.speculative
                     else 0
                 )
