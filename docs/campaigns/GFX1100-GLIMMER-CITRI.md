@@ -167,6 +167,32 @@ Sharing [one activation tile across gate and up](../../benchmarks/experiments/20
 
 **Round time accounts for 4.853 s of the remaining 5.136 s gap to unpatched Citri.** The integrated run took 48.461 s across 42 requests. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 47.023 s at 125.78 decode tokens/s (178.29 canonical, 111.22 held-out). Its 1,155 rounds averaged 34.362 ms against 1,140 at 30.160 ms for Citri. Charging the 15 extra rounds at Citri's rate adds 0.452 s. Time outside decode offsets 0.169 s. This is an accounting breakdown, not a projected speedup. Outputs differ.
 
+### What still costs time at `044f4dd9f1`
+
+**Slower rounds do not identify the cause.** A warm `rocprofv3 --kernel-trace` of the 512-token code prompt on the W7900 counted 30 rounds. Split the trace at draft and target embeddings, and count work from `dspine_concat_taps` to the next draft separately. The target's output projection had the lowest effective weight throughput, but the much larger gate/up projection left more absolute time above the bandwidth limit.
+
+| Work | GPU busy ms/round | Dispatches/round |
+| --- | ---: | ---: |
+| Target projections, including head | 22.733 | 209 |
+| Other target work | 3.608 | 531.1 |
+| Draft, including shared head | 5.062 | 160 |
+| Inject generated features and update state | 0.492 | 43.1 |
+| Total | 31.896 | 943.2 |
+
+The profiled HIP graph took 37.337 ms per round from the first to the last dispatch. The **unprofiled** code comparison averaged 35.162 ms per round with 28 PM4 tree launches and two HIP graph launches per request. Subtracting busy time on one transport from wall time on the other does not measure dispatch overhead. Measure each fusion through generation.
+
+- **Draft:** non-causal attention took 0.840 ms per round. At four query heads per KV head, the one-token kernel fills only four of 16 matrix rows. [Removing scratch spills and padding shared memory](../../benchmarks/experiments/2026-12-29-glimmer-draft-registers-u1e7XjPfLRFJ.md) saved less than the timing floor.
+- **Producers:** 209 target `prepare_groups` launches cost 0.472 ms; 52 separate SiLU products cost 0.226 ms. The draft added 21 preparations. [Citri's normalization](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/blob/0fba51e8126c7398ae5e3ded122c99764e31600a/shaders/muse_norm_scalar.comp) uses a scale per token. hipEngine needs one scale and sum per 256 values. [Citri's paired gate/up tile](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/blob/0fba51e8126c7398ae5e3ded122c99764e31600a/shaders/muse_verify_int8.comp#L31-L37) computes eight channels of each matrix in the same tile, unlike the earlier two-tile experiment.
+- **Weights:** divide compact payload by measured kernel time, not by round time. Output projection: 1.717 ms at 439 GB/s, down: 5.760 ms at 637 GB/s, gate/up: 11.428 ms at 643 GB/s. Matching down's rate would save an estimated 0.536 ms on output projection. These rates assume one read per weight, not measured DRAM traffic. Storing two half factors instead of two floats would remove 2.94% of weight bytes but change the arithmetic of every reader of that layout.
+
+### Split-key draft attention
+
+[Fill a matrix tile with four draft tokens and four query heads each](../../benchmarks/experiments/2026-12-29-glimmer-draft-splits-mE9ewKrx0u8l.md), then divide the keys among up to 32 waves. Packing alone cut draft attention from 0.840 to 0.774 ms per code round. Splitting every 16 keys cut it to 0.186 ms including the merge, which reuses the drafter's idle logits buffer. Splitting every 32 keys was faster in the trace (0.139 ms) but needed nine more rounds on canonical prompts. All three variants returned the original fast output IDs.
+
+The 16-key schedule won eight of nine timing passes. In the fresh reverse-order comparison, wall time fell from 48.460 to 48.036 s. Faster rounds saved 0.222 s and six fewer rounds saved 0.206 s, partly offset by time outside decode. At the full draft window, a 2,176-token code prompt plus 65 outputs took 35.208 ms per round versus 36.509 for the padded single-token fallback. Both took eight rounds.
+
+On the 39 equal-length requests, the integrated fast path reached **127.52 decode tokens/s** (181.34 canonical, 112.66 held-out). Wall time was 46.494 s versus Citri's 41.887 s. Of the 4.608 s difference, 4.584 s came from round time. This is a separate integrated run, excluding only the Rust copy prompt. The timing decision above includes all samples from the four-arm trial.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
@@ -174,7 +200,7 @@ Sharing [one activation tile across gate and up](../../benchmarks/experiments/20
 3. Append rows from `benchmarks/prompts/laguna-target-ar-code-general-ja-heldout.jsonl` and `benchmarks/prompts/mtpbench-code-repetition.jsonl` in file order where `id` starts with `heldout_` or `split` is `heldout`. Tokenize only `messages[0].content`, with the same special-token setting. The 14 inputs total 2,495 tokens. `token_ids_sha256` from the same script on the concatenated IDs gives `f1101efbdf189e78dde5e97c91cd8babf1d1d117739a6d0d83c762ca30d43852`.
 4. Call `LLM.generate_speculative_detailed` on one ID sequence at a time with `SamplingParams(max_tokens=129, temperature=0, ignore_eos=True)`. Warm the full set once, then time three passes. In paired runs alternate which arm goes first on each input and reverse that order each pass. Sum wall seconds around the API calls. Divide total output transitions by the sum of the provider's `last_decode_seconds` for decode rate. Count target rounds from the change in `counters.target_forwards` minus the prefill. Require repeatable IDs per arm and inspect `telemetry.diagnostics['verify_graph']` for launch counts and fallback. Drop the Rust copy case **only** for cross-engine comparisons.
 
-### Where the time went
+### Earlier eight-row results
 
 `rocprofv3 --kernel-trace` on a fixed eight-row tree, canonical code warmup plus replay, recorded 4,765.55 ms of summed dispatch time. The two-wave Q4 row kernel accounted for 2,905.80 ms and Q4 prefill for 1,083.18 ms. These include capture and warmup; they are not per-request wall times. Selector projection took 43.74 ms, the transition lattice 1.15 ms and path compaction 0.47 ms. Prompt attention took 12.57 ms. The next large opportunity is weight traffic, not eliminating path compaction.
 

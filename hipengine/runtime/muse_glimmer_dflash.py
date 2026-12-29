@@ -604,6 +604,8 @@ class MuseGlimmerDFlashDrafter:
                 v_cache.ptr + key_start * row_bytes, self.attn_out.ptr,
                 n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, keys=span,
                 tokens=tokens, window=window, scale=float(d) ** -0.5, runtime=rt,
+                # The head writes all live logits after the last attention merge.
+                partials=self.logits_f32,
             )
             linear(self.attn_out.ptr, p + "attn_output.weight", self.proj.ptr, tokens, q_dim, h)
             if use_conv:
