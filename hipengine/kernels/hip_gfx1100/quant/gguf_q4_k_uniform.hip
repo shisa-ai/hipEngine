@@ -48,7 +48,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
     const int row = first + col, groups = k / 256;
     // In the shared decode/prefill layout each byte pairs adjacent outputs.
     // Transpose four K rows at a time, retaining both outputs until WMMA.
-    __shared__ unsigned slab[Resident ? Splits : 1][Resident ? 512 : 1];
+    __shared__ __align__(16) unsigned slab[Resident ? Splits : 1][Resident ? 512 : 1];
     float result[Pairs] = {};
     for (int g = wave; g < groups; g += Splits) {
         const auto w = weights + (tile * groups + g) * (Resident ? 592 : 544);
@@ -86,11 +86,11 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
                 const unsigned hi01 = __builtin_amdgcn_perm(a1, a0, 0x07030602);
                 const unsigned lo23 = __builtin_amdgcn_perm(a3, a2, 0x05010400);
                 const unsigned hi23 = __builtin_amdgcn_perm(a3, a2, 0x07030602);
-                auto dst = slab[wave] + panel * 128 + (lane / 8) * 32 + (lane % 2) * 16 + (lane / 2) % 4;
+                auto dst = slab[wave] + panel * 128 + lane * 4;
                 dst[0] = __builtin_amdgcn_perm(lo23, lo01, 0x05040100);
-                dst[4] = __builtin_amdgcn_perm(lo23, lo01, 0x07060302);
-                dst[8] = __builtin_amdgcn_perm(hi23, hi01, 0x05040100);
-                dst[12] = __builtin_amdgcn_perm(hi23, hi01, 0x07060302);
+                dst[1] = __builtin_amdgcn_perm(lo23, lo01, 0x07060302);
+                dst[2] = __builtin_amdgcn_perm(hi23, hi01, 0x05040100);
+                dst[3] = __builtin_amdgcn_perm(hi23, hi01, 0x07060302);
             }
             __builtin_amdgcn_wave_barrier();
         }
@@ -100,9 +100,9 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             constexpr unsigned mask = 0x0f0f0f0f;
             I4 b;
             if constexpr (Resident) {
-                const auto src = slab[wave] + j * 32 + (col / 2) * 4;
+                const auto src = slab[wave] + j * 32 + (col / 8) * 4 + (col / 2) % 4;
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) b[i] = (src[i] >> (4 * (col % 2))) & mask;
+                for (int i = 0; i < 4; ++i) b[i] = (src[i * 8] >> (4 * (col % 2))) & mask;
             } else {
                 const unsigned u = packed[2 * j], v = packed[2 * j + 1];
                 b = I4{int(u & mask), int((u >> 4) & mask), int(v & mask), int((v >> 4) & mask)};
