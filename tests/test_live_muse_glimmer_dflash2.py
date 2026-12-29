@@ -100,10 +100,27 @@ def test_selector_edges_reconstruct_greedy_path_without_logits(generator, monkey
     draft = provider._ensure_drafter()
     anchor = int(gen._ensure_session().history[-1])
     monkeypatch.setattr(draft, '_copy_logits', lambda *_: pytest.fail('full vocabulary download'))
+    from hipengine.runtime import muse_glimmer_dflash as runtime
+
+    downloads = []
+    download = runtime.copy_device_to_host
+
+    def track(dst, src, **kwargs):
+        downloads.append(src.ptr)
+        return download(dst, src, **kwargs)
+
+    monkeypatch.setattr(runtime, 'copy_device_to_host', track)
+    previous = None
     for width in (1, 7, draft.config.block_size - 1):
         block = np.asarray([anchor] + [draft.config.mask_token_id] * width, dtype=np.int64)
         expected = draft.draft_block_ids(block)
+        downloads.clear()
         ids, scores = draft.draft_block_edges(block)
+        assert downloads == [draft.topk_ids.ptr]
+        if previous is not None:
+            for old, snapshot in previous:
+                np.testing.assert_array_equal(old, snapshot)
+        previous = [(a, a.copy()) for a in (ids, scores)]
         k = draft.config.selector_top_k
         assert ids.shape == (width, k) and scores.shape == (width, k, k)
         assert np.isfinite(scores).all()

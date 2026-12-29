@@ -153,13 +153,16 @@ class MuseGlimmerDFlashDrafter:
                 selector_rows = b - 1
                 top_k = cfg.selector_top_k
                 rank = cfg.selector_rank
-                self.topk_ids = self._alloc(selector_rows * top_k * 4)
+                # One owned allocation. Tree scores follow the live IDs so a
+                # short block never downloads stale rows from a longer block.
+                id_bytes = selector_rows * top_k * 4
+                edges = self._alloc(id_bytes * (1 + top_k))
+                self.topk_ids = DeviceBuffer(edges.ptr, id_bytes)
                 self.topk_vals = self._alloc(selector_rows * top_k * 4)
                 self.selector_h = self._alloc(selector_rows * rank * 4)
                 self.selector_path = self._alloc(selector_rows * 4)
-                # The walk needs one predecessor; the tree reuses this scratch
-                # for all predecessor/successor pairs after projection.
-                self.selector_scores = self._alloc(selector_rows * top_k * top_k * 4)
+                # Chain walks keep their score scratch past the full ID range.
+                self.selector_scores = DeviceBuffer(edges.ptr + id_bytes, id_bytes * top_k)
                 self._path_host = np.empty(selector_rows, dtype=np.int32)
             else:
                 self.topk_ids = self.topk_vals = self.selector_h = None
@@ -752,15 +755,15 @@ class MuseGlimmerDFlashDrafter:
         tokens = self._draft_forward(block, verifier=verifier)
         self._run_selector(tokens, walk=False)
         rows = tokens - 1
+        count = rows * k
         transition(self.selector_h.ptr, self.topk_ids.ptr, self.topk_vals.ptr,
                    self.token_ids.ptr, self._ptr('selector_predecessor.weight'),
-                   self._ptr('selector_successor.weight'), self.selector_scores.ptr,
+                   self._ptr('selector_successor.weight'), self.topk_ids.ptr + count * 4,
                    rows, self.config.selector_rank, k, runtime=self.runtime)
-        ids = np.empty((rows, k), dtype=np.int32)
-        scores = np.empty((rows, k, k), dtype=np.float32)
-        for dst, src in ((ids, self.topk_ids), (scores, self.selector_scores)):
-            copy_device_to_host(dst.ctypes.data, DeviceBuffer(src.ptr, dst.nbytes), runtime=self.runtime)
-        return ids, scores
+        edges = np.empty(count * (1 + k), dtype=np.int32)
+        copy_device_to_host(edges.ctypes.data, DeviceBuffer(self.topk_ids.ptr, edges.nbytes),
+                            runtime=self.runtime)
+        return edges[:count].reshape(rows, k), edges[count:].view(np.float32).reshape(rows, k, k)
 
     def draft_block(self, token_ids: np.ndarray) -> np.ndarray:
         """Run [anchor, MASK...] at the context edge; return [block, vocab] logits.
