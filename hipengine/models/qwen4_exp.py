@@ -21,6 +21,12 @@ QWEN4_EXP_UD_Q4_K_XL = "gguf_ud_q4_k_xl"
 QWEN4_35B_A3B_UD_Q4_K_XL = "gguf_qwen4_35b_a3b_ud_q4_k_xl"
 
 
+#: Backends where DFlash2 is the faster drafter for Qwen4-35B. On gfx1151 it was 12 %
+#: faster than the MTP head on short prompts, 5 to 8 % at 1,000 to 3,000 tokens and level
+#: at 8,000. On a W7900 the head was faster on 9 of 10 prompts.
+_BLOCK_DRAFT_FIRST = frozenset({"hip_gfx1151"})
+
+
 @dataclass(frozen=True)
 class Qwen4ExpGGUFModel:
     """Frozen architecture contract for the Qwen3.8-Flash-Next text target.
@@ -226,17 +232,17 @@ class Qwen4ExpGGUFModel:
         return discover_qwen4_exp_mtp_sidecar(model_path)
 
     def resolve_block_draft(self, model_path: str, *, backend: str):
-        """Find a DFlash2 drafter shipped beside the target, for a load without an MTP head.
-
-        The head is the default where both exist: with UD-Q4_K_XL on a W7900 it
-        was faster on 9 of 10 prompts. On gfx1151 DFlash2 was 11 % faster over nine
-        short prompts and 10 % slower on answers about a long document.
-        """
+        """Find a DFlash2 drafter shipped beside the target."""
 
         from hipengine.loading.qwen4_exp_mtp_gguf import (
             discover_qwen4_exp_mtp_sidecar, is_qwen4_dflash2)
 
-        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2)
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2, folders=("mtp", "dflash"))
+
+    def prefers_block_draft(self, backend: str) -> bool:
+        """Whether DFlash2 comes before the MTP head where both files exist."""
+
+        return backend in _BLOCK_DRAFT_FIRST
 
     def speculative_provider_for(self, draft_model: str) -> str:
         """The provider that runs this draft file, by what the file is."""

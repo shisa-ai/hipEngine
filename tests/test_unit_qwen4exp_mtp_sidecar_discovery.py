@@ -149,7 +149,7 @@ def headers(monkeypatch):
         lambda infos, *, layout: SimpleNamespace(passed=infos[0].path.name.startswith("mtp-ok")))
 
 
-def test_a_shipped_block_drafter_is_used_without_a_head(tmp_path, headers) -> None:
+def test_a_shipped_block_drafter_is_used_where_it_is_faster_or_alone(tmp_path, headers) -> None:
     shard_dir = _target(tmp_path)
     head = _touch(shard_dir.parent / "MTP" / "mtp-ok.gguf")
     block = _touch(shard_dir.parent / "MTP" / "dflash-model.gguf")
@@ -160,11 +160,18 @@ def test_a_shipped_block_drafter_is_used_without_a_head(tmp_path, headers) -> No
             speculative_mtp_serving=None, backend=backend), **options})
 
     assert owner("hip_gfx1100") == ("qwen4_exp_mtp", str(head.resolve()))
-    assert owner("hip_gfx1151") == ("qwen4_exp_mtp", str(head.resolve()))
+    assert owner("hip_gfx1151") == ("qwen4_exp_dflash2", str(block.resolve()))
+    assert owner("hip_gfx1151", speculative_mtp_serving="off") == (None, None)
     assert owner("hip_gfx1100", speculative_mtp_serving="off") == (None, None)
     # A named file brings its own provider.
-    assert owner("hip_gfx1151", draft_model=str(block)) == ("qwen4_exp_dflash2", str(block))
+    assert owner("hip_gfx1151", draft_model=str(head)) == ("qwen4_exp_mtp", str(head))
     assert owner("hip_gfx1100", draft_model=str(head)) == ("qwen4_exp_mtp", str(head))
     head.unlink()
     assert owner("hip_gfx1100") == ("qwen4_exp_dflash2", str(block.resolve()))
+    assert owner("hip_gfx1151") == ("qwen4_exp_dflash2", str(block.resolve()))
+    # A folder of its own is found like one named MTP.
+    head = _touch(shard_dir.parent / "MTP" / "mtp-ok.gguf")
+    block.unlink()
+    assert owner("hip_gfx1151") == ("qwen4_exp_mtp", str(head.resolve()))
+    block = _touch(shard_dir.parent.parent / "DFlash2" / "dflash-model.gguf")
     assert owner("hip_gfx1151") == ("qwen4_exp_dflash2", str(block.resolve()))
