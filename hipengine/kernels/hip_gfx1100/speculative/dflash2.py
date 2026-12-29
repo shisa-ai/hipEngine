@@ -329,6 +329,31 @@ def dflash2_selector(
         runtime.check(int(err))
 
 
+def dflash2_transition_scores(
+    h_ptr: int, ids_ptr: int, vals_ptr: int, anchor_ptr: int,
+    predecessor_ptr: int, successor_ptr: int, scores_ptr: int,
+    rows: int, rank: int, top_k: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Score all top-k edges using the selector's projected hidden scratch.
+
+    Output is FP32 [rows, predecessor, successor]. Row zero uses the anchor
+    for every predecessor. IDs must be valid indices into both BF16 tables.
+    """
+    if not 0 < rows <= 2**31 - 1 or not 0 < rank <= DFLASH2_SELECTOR_MAX_RANK:
+        raise ValueError('invalid selector lattice rows or rank')
+    if not 0 < top_k <= DFLASH2_SELECTOR_MAX_TOP_K:
+        raise ValueError('invalid selector lattice top_k')
+    lib = library or build_dflash2(load=True)
+    fn = lib.hipengine_dflash2_transition_scores
+    fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    err = fn(h_ptr, ids_ptr, vals_ptr, anchor_ptr, predecessor_ptr, successor_ptr,
+             scores_ptr, rows, rank, top_k, stream)
+    if err != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(err)
+
+
 def dflash2_sliding_attention_f32_bf16(
     query_f32_ptr: int,
     key_f32_ptr: int,
@@ -430,6 +455,11 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         replace=replace,
     )
     register(
+        KernelKey("hip_gfx1100", "dflash2_selector", "bf16", "transition_scores"),
+        dflash2_transition_scores,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "dflash2_top16_rows", "fp32"),
         dflash2_top16_rows,
         replace=replace,
@@ -445,6 +475,7 @@ __all__ = [
     "dflash2_grouped_conv",
     "dflash2_grouped_conv_f32base",
     "dflash2_selector",
+    "dflash2_transition_scores",
     "dflash2_top16_rows",
     "plan_dflash2_build",
     "register_dflash2_kernels",

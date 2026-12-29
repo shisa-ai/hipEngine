@@ -1,0 +1,46 @@
+"""Compile the likeliest reachable DFlash2 edges into a target verification batch."""
+
+import heapq
+
+import numpy as np
+
+from hipengine.speculative.generic import TreeDraftRequest, compile_tree_draft
+from hipengine.speculative.interfaces import TargetVerifyBatch
+
+
+def proposal_tree(ids: np.ndarray, scores: np.ndarray, *, anchor: int, position: int,
+                  budget: int) -> TargetVerifyBatch:
+    """Select a prefix-closed tree from one request's conditional logits.
+
+    ``scores[d,p,c]`` conditions column c on predecessor column p, not on
+    the ordinal of a node in the flattened tree. All root edges use p=0.
+    The priority is cumulative log probability; break ties by parent and
+    selector column so replay is independent of wall-clock timing.
+    """
+    if ids.ndim != 2 or scores.shape != (*ids.shape, ids.shape[1]):
+        raise ValueError('expected [depth, k] IDs and [depth, k, k] scores')
+    depth, k = ids.shape
+    if budget < 1 or not depth or not k or not np.isfinite(scores).all():
+        raise ValueError('expected finite scores, nonempty candidates and a positive budget')
+    if not np.issubdtype(ids.dtype, np.integer) or np.any(ids < 0):
+        raise ValueError('expected nonnegative integer candidate IDs')
+    if np.any(np.diff(np.sort(ids, axis=1), axis=1) == 0):
+        raise ValueError('duplicate token within one candidate row')
+    logits = scores.astype(np.float64)
+    logits -= logits.max(axis=2, keepdims=True)
+    costs = np.log(np.exp(logits).sum(axis=2, keepdims=True)) - logits
+    frontier = [(float(cost), -1, col, 0) for col, cost in enumerate(costs[0, 0])]
+    heapq.heapify(frontier)
+    tokens, parents = [], []
+    for index in range(budget):
+        if not frontier:
+            raise ValueError('budget exceeds available paths in the draft block')
+        cost, parent, col, level = heapq.heappop(frontier)
+        tokens.append(int(ids[level, col]))
+        parents.append(parent)
+        if index + 1 < budget and level + 1 < depth:
+            for child, delta in enumerate(costs[level + 1, col]):
+                heapq.heappush(frontier, (cost + float(delta), index, child, level + 1))
+    request = TreeDraftRequest(0, position, tuple(tokens), tuple(parents))
+    draft = compile_tree_draft([request], max_verifier_rows=budget, resident_slots={0: 0}, cycle_id=0)
+    return TargetVerifyBatch.from_draft(draft, root_tokens=(anchor,), root_positions=(position,))

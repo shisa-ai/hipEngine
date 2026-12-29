@@ -156,7 +156,9 @@ class MuseGlimmerDFlashDrafter:
                 self.topk_vals = self._alloc(selector_rows * top_k * 4)
                 self.selector_h = self._alloc(selector_rows * rank * 4)
                 self.selector_path = self._alloc(selector_rows * 4)
-                self.selector_scores = self._alloc(selector_rows * top_k * 4)
+                # The walk needs one predecessor; the tree reuses this scratch
+                # for all predecessor/successor pairs after projection.
+                self.selector_scores = self._alloc(selector_rows * top_k * top_k * 4)
                 self.anchor_id = self._alloc(4)
                 self._anchor_host = np.empty(1, dtype=np.int32)
                 self._path_host = np.empty(selector_rows, dtype=np.int32)
@@ -656,7 +658,7 @@ class MuseGlimmerDFlashDrafter:
         )
         return np.ascontiguousarray(self._logits_host[:tokens], dtype=np.float32)
 
-    def _selector_ids(self, tokens: int, anchor_id: int) -> np.ndarray:
+    def _run_selector(self, tokens: int, anchor_id: int) -> None:
         cfg, rt = self.config, self.runtime
         rows = tokens - 1
         top_k = cfg.selector_top_k
@@ -677,11 +679,36 @@ class MuseGlimmerDFlashDrafter:
             self.selector_h.ptr, self.selector_path.ptr, self.selector_scores.ptr,
             rows, h, cfg.selector_rank, top_k, self.vocab_size, runtime=rt,
         )
+
+    def _selector_ids(self, tokens: int, anchor_id: int) -> np.ndarray:
+        self._run_selector(tokens, anchor_id)
+        rows, rt = tokens - 1, self.runtime
         copy_device_to_host(
             self._path_host.ctypes.data,
             DeviceBuffer(self.selector_path.ptr, rows * 4), runtime=rt,
         )
         return self._path_host[:rows].astype(np.int64, copy=True)
+
+    def draft_block_edges(self, token_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return request-owned top-k IDs and conditional scores, excluding the anchor."""
+        k = self.config.selector_top_k
+        if not k:
+            raise ValueError('draft edges require a DFlash2 selector')
+        transition = resolve(backend=self.backend, layer='dflash2_selector', quant='bf16',
+                             variant='transition_scores')
+        block = np.asarray(token_ids, dtype=np.int64)
+        tokens = self._draft_forward(block)
+        self._run_selector(tokens, int(block[0]))
+        rows = tokens - 1
+        transition(self.selector_h.ptr, self.topk_ids.ptr, self.topk_vals.ptr,
+                   self.anchor_id.ptr, self._ptr('selector_predecessor.weight'),
+                   self._ptr('selector_successor.weight'), self.selector_scores.ptr,
+                   rows, self.config.selector_rank, k, runtime=self.runtime)
+        ids = np.empty((rows, k), dtype=np.int32)
+        scores = np.empty((rows, k, k), dtype=np.float32)
+        for dst, src in ((ids, self.topk_ids), (scores, self.selector_scores)):
+            copy_device_to_host(dst.ctypes.data, DeviceBuffer(src.ptr, dst.nbytes), runtime=self.runtime)
+        return ids, scores
 
     def draft_block(self, token_ids: np.ndarray) -> np.ndarray:
         """Run [anchor, MASK...] at the context edge; return [block, vocab] logits.

@@ -90,6 +90,27 @@ def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
     )
 
 
+def test_selector_edges_reconstruct_greedy_path_without_logits(generator, monkeypatch):
+    import numpy as np
+
+    gen, provider = generator
+    gen.generate_speculative_detailed(_request(PROMPT))
+    draft = provider._ensure_drafter()
+    anchor = int(gen._ensure_session().history[-1])
+    monkeypatch.setattr(draft, '_copy_logits', lambda *_: pytest.fail('full vocabulary download'))
+    for width in (1, 7, draft.config.block_size - 1):
+        block = np.asarray([anchor] + [draft.config.mask_token_id] * width, dtype=np.int64)
+        expected = draft.draft_block_ids(block)
+        ids, scores = draft.draft_block_edges(block)
+        k = draft.config.selector_top_k
+        assert ids.shape == (width, k) and scores.shape == (width, k, k)
+        assert np.isfinite(scores).all()
+        parent = 0
+        for row, token in enumerate(expected):
+            parent = int(scores[row, parent].argmax())
+            assert ids[row, parent] == token
+
+
 @pytest.mark.parametrize("width", [1, 2, 5, 8, 16])
 def test_greedy_verify_matches_logits_after_rejected_suffix(generator, width):
     import numpy as np

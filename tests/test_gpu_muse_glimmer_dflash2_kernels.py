@@ -206,5 +206,32 @@ def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab):
         np.testing.assert_array_equal(got_path, oracle.path[0].astype(np.int32))
         scale = max(float(np.max(np.abs(oracle.scores[0]))), 1.0)
         np.testing.assert_allclose(got_scores, oracle.scores[0], atol=2e-3 * scale, rtol=2e-3)
+
+        # Check every predecessor, not just the single walked path. The first
+        # position conditions every column on the same external anchor.
+        from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_transition_scores
+
+        for k in (1, 7, top_k):
+            ids = np.ascontiguousarray(got_ids[:, :k])
+            vals = np.ascontiguousarray(got_vals[:, :k])
+            ids_buf = _upload(_runtime, bufs, ids)
+            vals_buf = _upload(_runtime, bufs, vals)
+            lattice = _upload(_runtime, bufs, np.full((rows, k, k), np.nan, np.float32))
+            dflash2_transition_scores(
+                h_dev.ptr, ids_buf.ptr, vals_buf.ptr, anchor_dev.ptr, prev_dev.ptr,
+                next_dev.ptr, lattice.ptr, rows, rank, k, library=_dflash2_lib, runtime=_runtime,
+            )
+            got = _download(_runtime, lattice, (rows, k, k), np.float32)
+            h = _download(_runtime, h_dev, (rows, rank), np.float32).astype(np.float64)
+            predecessors = np.vstack([np.full((1, k), anchor), ids[:-1]])
+            a = _from_bf16_bits(prev_bf)[predecessors].astype(np.float64)
+            b = _from_bf16_bits(next_bf)[ids].astype(np.float64)
+            ref = vals[:, None, :] + (a * h[:, None, :]) @ b.transpose(0, 2, 1)
+            assert np.isfinite(got).all()
+            assert np.linalg.norm(got - ref) <= 1e-5 * np.linalg.norm(ref)
+            if k == top_k:
+                for i in range(rows):
+                    parent = 0 if not i else np.flatnonzero(ids[i-1] == got_path[i-1])[0]
+                    np.testing.assert_array_equal(got[i, parent], got_scores[i])
     finally:
         _free_all(_runtime, bufs)

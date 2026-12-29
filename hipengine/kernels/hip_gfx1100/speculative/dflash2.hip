@@ -308,6 +308,28 @@ __global__ void dflash2_selector_proj_kernel(
   h_out[row * rank + idx] = acc;
 }
 
+// The greedy walk and the full lattice must score a given edge identically.
+__device__ inline float transition_score(
+    const float* h, float unary, const uint16_t* a, const uint16_t* b, int rank) {
+  for (int r = 0; r < rank; ++r) {
+    unary += bf16_bits_to_float(a[r]) * h[r] * bf16_bits_to_float(b[r]);
+  }
+  return unary;
+}
+
+__global__ void dflash2_transition_scores_kernel(
+    const float* h, const int32_t* ids, const float* vals, const int32_t* anchor,
+    const uint16_t* a, const uint16_t* b, float* scores, int rank, int k) {
+  const int edge = threadIdx.x;
+  if (edge >= k * k) return;
+  const int64_t row = blockIdx.x;
+  const int64_t next = row * k + edge % k;
+  const int64_t prev = row ? ids[(row - 1) * k + edge / k] : anchor[0];
+  scores[row * k * k + edge] = transition_score(
+      h + row * rank, vals[next], a + prev * rank,
+      b + static_cast<int64_t>(ids[next]) * rank, rank);
+}
+
 __global__ void dflash2_selector_walk_kernel(
     const float* __restrict__ h,
     const int32_t* __restrict__ cand_ids,
@@ -334,10 +356,7 @@ __global__ void dflash2_selector_walk_kernel(
       id = ids[k];
       const uint16_t* arow = codebook_a + static_cast<int64_t>(predecessor) * rank;
       const uint16_t* brow = codebook_b + static_cast<int64_t>(id) * rank;
-      acc = vals[k];
-      for (int r = 0; r < rank; ++r) {
-        acc += bf16_bits_to_float(arow[r]) * hrow[r] * bf16_bits_to_float(brow[r]);
-      }
+      acc = transition_score(hrow, vals[k], arow, brow, rank);
       scores[t * top_k + k] = acc;
     }
     // All lanes participate, including when the candidate table is ragged.
@@ -592,6 +611,17 @@ extern "C" int hipengine_dflash2_top16_rows(
                      shared, stream,
                      logits, out_ids, out_values, rows, vocab_size, top_k);
   return 0;
+}
+
+extern "C" int hipengine_dflash2_transition_scores(
+    const float* h, const int32_t* ids, const float* vals, const int32_t* anchor,
+    const uint16_t* a, const uint16_t* b, float* scores, int rows, int rank, int k,
+    hipStream_t stream) {
+  if (!h || !ids || !vals || !anchor || !a || !b || !scores ||
+      rows <= 0 || rank <= 0 || rank > 256 || k <= 0 || k > 16) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(dflash2_transition_scores_kernel, dim3(rows), dim3(k * k),
+                     0, stream, h, ids, vals, anchor, a, b, scores, rank, k);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_dflash2_selector(
