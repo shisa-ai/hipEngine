@@ -160,12 +160,10 @@ class MuseGlimmerDFlashDrafter:
                 # The walk needs one predecessor; the tree reuses this scratch
                 # for all predecessor/successor pairs after projection.
                 self.selector_scores = self._alloc(selector_rows * top_k * top_k * 4)
-                self.anchor_id = self._alloc(4)
-                self._anchor_host = np.empty(1, dtype=np.int32)
                 self._path_host = np.empty(selector_rows, dtype=np.int32)
             else:
                 self.topk_ids = self.topk_vals = self.selector_h = None
-                self.selector_path = self.selector_scores = self.anchor_id = None
+                self.selector_path = self.selector_scores = None
             # Dedicated large-chunk injection scratch (see _INJECT_CHUNK).
             ic = min(self._INJECT_CHUNK, self.max_context)
             self._inj_feat = self._alloc(ic * len(cfg.target_layers) * h * 2)
@@ -712,7 +710,7 @@ class MuseGlimmerDFlashDrafter:
         )
         return np.ascontiguousarray(self._logits_host[:tokens], dtype=np.float32)
 
-    def _run_selector(self, tokens: int, anchor_id: int) -> None:
+    def _run_selector(self, tokens: int, *, walk: bool) -> None:
         cfg, rt = self.config, self.runtime
         rows = tokens - 1
         top_k = cfg.selector_top_k
@@ -723,19 +721,19 @@ class MuseGlimmerDFlashDrafter:
             logits_row1, self.topk_ids.ptr, self.topk_vals.ptr,
             rows, self.vocab_size, top_k, runtime=rt,
         )
-        self._anchor_host[0] = int(anchor_id)
-        copy_host_array_to_device(self.anchor_id, self._anchor_host, runtime=rt)
+        # The first int32 on little-endian HIP is the low word of the
+        # int64 anchor already uploaded by _draft_forward.
         dflash2_selector(
             hidden_row1, self._ptr("selector_hidden.weight"),
-            self.topk_ids.ptr, self.topk_vals.ptr, self.anchor_id.ptr,
+            self.topk_ids.ptr, self.topk_vals.ptr, self.token_ids.ptr,
             self._ptr("selector_predecessor.weight"),
             self._ptr("selector_successor.weight"),
-            self.selector_h.ptr, self.selector_path.ptr, self.selector_scores.ptr,
+            self.selector_h.ptr, self.selector_path.ptr if walk else 0, self.selector_scores.ptr,
             rows, h, cfg.selector_rank, top_k, self.vocab_size, runtime=rt,
         )
 
-    def _selector_ids(self, tokens: int, anchor_id: int) -> np.ndarray:
-        self._run_selector(tokens, anchor_id)
+    def _selector_ids(self, tokens: int) -> np.ndarray:
+        self._run_selector(tokens, walk=True)
         rows, rt = tokens - 1, self.runtime
         copy_device_to_host(
             self._path_host.ctypes.data,
@@ -752,10 +750,10 @@ class MuseGlimmerDFlashDrafter:
                              variant='transition_scores')
         block = np.asarray(token_ids, dtype=np.int64)
         tokens = self._draft_forward(block, verifier=verifier)
-        self._run_selector(tokens, int(block[0]))
+        self._run_selector(tokens, walk=False)
         rows = tokens - 1
         transition(self.selector_h.ptr, self.topk_ids.ptr, self.topk_vals.ptr,
-                   self.anchor_id.ptr, self._ptr('selector_predecessor.weight'),
+                   self.token_ids.ptr, self._ptr('selector_predecessor.weight'),
                    self._ptr('selector_successor.weight'), self.selector_scores.ptr,
                    rows, self.config.selector_rank, k, runtime=self.runtime)
         ids = np.empty((rows, k), dtype=np.int32)
@@ -785,7 +783,7 @@ class MuseGlimmerDFlashDrafter:
         ids = np.asarray(token_ids, dtype=np.int64)
         tokens = self._draft_forward(ids, verifier=verifier)
         if cfg.selector_top_k > 0:
-            path = self._selector_ids(tokens, int(ids[0]))
+            path = self._selector_ids(tokens)
             return [int(token) for token in path]
         logits = self._copy_logits(tokens)
         return [int(np.argmax(logits[i])) for i in range(1, tokens)]
@@ -798,7 +796,7 @@ class MuseGlimmerDFlashDrafter:
         tokens = self._draft_forward(ids)
         logits = self._copy_logits(tokens)
         if cfg.selector_top_k > 0:
-            return logits, self._selector_ids(tokens, int(ids[0]))
+            return logits, self._selector_ids(tokens)
         return logits, np.argmax(logits[1:], axis=1).astype(np.int64)
 
 

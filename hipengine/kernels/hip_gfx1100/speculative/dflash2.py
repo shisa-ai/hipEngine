@@ -275,7 +275,8 @@ def dflash2_selector(
     ``hidden`` is ``(rows, hidden_size)`` BF16; ``cand_ids``/``cand_vals`` are
     ``(rows, top_k)``; ``anchor_ids`` is ``(1,)``; codebooks are
     ``(vocab_size, rank)`` BF16.  ``path`` is ``(rows,)`` i32; ``scores`` is
-    ``(rows, top_k)`` f32.
+    ``(rows, top_k)`` f32. A null path requests only the hidden projection
+    in ``h_scratch`` and leaves scores untouched.
     """
     if rows <= 0:
         raise ValueError("selector rows must be positive")

@@ -212,6 +212,18 @@ def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab, hid
         scale = max(float(np.max(np.abs(oracle.scores[0]))), 1.0)
         np.testing.assert_allclose(got_scores, oracle.scores[0], atol=2e-3 * scale, rtol=2e-3)
 
+        # Tree scoring needs the projection but not the greedy walk. The
+        # anchor is the low word of the already uploaded int64 block.
+        anchor_dev = _upload(_runtime, bufs, np.asarray([anchor, 0], dtype=np.int64))
+        _runtime.memset(h_dev.ptr, 0, rows * rank * 4)
+        dflash2_selector(
+            hidden_dev.ptr, proj_dev.ptr, ids_dev.ptr, vals_dev.ptr, anchor_dev.ptr,
+            prev_dev.ptr, next_dev.ptr, h_dev.ptr, 0, 0,
+            rows, hidden_size, rank, top_k, vocab,
+            library=_dflash2_lib, runtime=_runtime,
+        )
+        np.testing.assert_array_equal(_download(_runtime, h_dev, (rows, rank), np.float32), projected)
+
         # Check every predecessor, not just the single walked path. The first
         # position conditions every column on the same external anchor.
         from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_transition_scores

@@ -648,6 +648,7 @@ extern "C" int hipengine_dflash2_selector(
                      dim3(32),
                      0, stream,
                      hidden, hidden_projection, h_scratch, rows, hidden_size, rank);
+  if (!path) return 0;  // Tree verification scores every predecessor separately.
   hipLaunchKernelGGL(dflash2_selector_walk_kernel,
                      dim3(1), dim3(32), 0, stream,
                      h_scratch, cand_ids, cand_vals, anchor_ids, codebook_a, codebook_b,
