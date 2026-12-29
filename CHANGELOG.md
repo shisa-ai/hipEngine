@@ -6,6 +6,49 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.13.1 - 2026-12-29
+
+This release serves several models behind one port, and fixes crashes with Qwen3.8 DSpine and
+Laguna DFlash drafting.
+
+Tested on Radeon 8060S (`gfx1151`). The NemoChonk fix was tested on Radeon Pro W7900 (`gfx1100`).
+
+### New
+
+- **[Several models](docs/API.md#several-models):** `hipengine serve` loads, unloads and switches models on one port, one model per GPU
+- **[Bash in `hipengine chat`](docs/API.md#tool-calling):** runs commands on your computer after you approve them
+- **[Jouzu](docs/API.md#jouzu-model-catalog):** `/v1/jouzu/model-catalog` lists the served models and their limits
+- **Qwen3.8-27B on 8060S:** INT8 K/V cache with `--kv-storage int8_per_token_head`
+
+### Faster
+
+- **Qwen3.8-27B MTP on 8060S:** 320 tokens after a 65,400-token prompt, prompt included: 55.4 → 35.4 s
+- **Qwen3.6-35B-A3B MTP on 8060S:** 128 tokens after a 60,000-token prompt, prompt excluded: 15.9 → 3.4 s
+
+### Fixed
+
+- **Qwen3.8 DSpine:** drafting crashed in v0.13.0
+- **Laguna DFlash:** requests crashed at their token limit in v0.13.0
+- **Qwen3.6-35B-A3B MTP:** no drafting after a cached prompt with one request slot
+- **Qwen3.6-35B-A3B MTP on 8060S:** requests past 65,544 tokens failed
+- **Qwen3.8-27B tail-four INT8 K/V:** context was 256 tokens unless set
+- **NemoChonk:** out of memory at long context when experts filled the GPU
+- **Server:** a full queue refused cancellations and shutdown
+- **Server:** request slots leaked when part of a request was refused
+- **Server:** Ctrl-C and SIGTERM exit cleanly, also while a request streams
+- **Model loading:** progress bar showed 100% from the start for sharded models
+
+### Changed
+
+- **`hipengine serve`:** runs each model in its own process; `hipengine worker` is the single-process server
+- **Rollback variables:** eleven finished ones are [no longer read](docs/ENVS.md)
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.13.1
+```
+
 ## v0.13.0 - 2026-12-28
 
 This release completes the engine refactor started in v0.12.0. Models now share code for
