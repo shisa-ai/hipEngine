@@ -39,7 +39,7 @@ __global__ void prepare_groups(const uint16_t* x, signed char* a, int* sums,
 // Each wave owns disjoint 256-value groups. As in muse_fractional_q4,
 // issue all operand loads before the dependent WMMA chain. Binding the
 // launch size keeps both variants out of private memory on gfx1100.
-template<int Splits, int Pairs, bool Resident, typename Out>
+template<int Splits, int Pairs, bool Resident, bool Full = false, typename Out = float>
 __global__ __launch_bounds__(Splits * 32, 1)
 void uniform_project(const signed char* a, const int* sums, const float* scales,
                      const unsigned* weights, Out* y, int m, int k, int n) {
@@ -66,7 +66,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
         unsigned packed[32];
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            if (row < m) x[j] = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
+            if (Full || row < m) x[j] = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
             if constexpr (Resident) {
                 packed[j] = w[80 + (j / 4) * 128 + (lane / 2) * 8 + lane % 2 + (j % 4) * 2];
             } else {
@@ -112,7 +112,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
         #pragma unroll
         for (int j = 0; j < Pairs; ++j) {
             const int r = first + 2 * j + lane / 16;
-            if (r < m) {
+            if (Full || r < m) {
                 const int i = r * groups + g;
                 result[j] += scales[i] * (scale * float(dot[j]) - minimum * sums[i]);
             }
@@ -124,7 +124,7 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
     __syncthreads();
     for (int j = wave; j < Pairs; j += Splits) {
         const int r = first + 2 * j + lane / 16;
-        if (r < m) {
+        if (Full || r < m) {
             float total = 0;
             #pragma unroll
             for (int i = 0; i < Splits; ++i) total += partial[i][j][lane];
@@ -145,7 +145,9 @@ void launch(const signed char* a, const unsigned* w, Out* out,
     const auto sums = reinterpret_cast<const int*>(a + m * k);
     const auto scales = reinterpret_cast<const float*>(sums + m * (k / 256));
     const dim3 grid(n / 16, (m + 15) / 16);
-    if (m <= 8)
+    if (Resident && m == 16)
+        uniform_project<Splits, 8, Resident, true><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
+    else if (m <= 8)
         uniform_project<Splits, 4, Resident><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
     else
         uniform_project<Splits, 8, Resident><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
