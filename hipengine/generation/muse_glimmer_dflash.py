@@ -9,7 +9,8 @@ token, and roll both KV caches back to the committed length. Output is
 bit-identical to true greedy AR by construction (the exactness gate); the
 drafter only changes how many tokens each target forward commits.
 
-Bring-up scope: greedy (temperature <= 0), one request, chain proposals.
+Greedy, one request. Adaptive selectors can verify branches; fixed budgets,
+lookup hits and short tails keep contiguous chain verification.
 Sampled speculative acceptance is a named refusal until its rejection-sampling
 gate lands.
 """
@@ -49,6 +50,7 @@ MUSE_GLIMMER_DFLASH_EXECUTION_PATH = "muse_glimmer_dflash_block16_greedy"
 class _CycleCounters:
     target_forwards: int = 0
     draft_forwards: int = 0
+    tree_forwards: int = 0
     lookup_forwards: int = 0
     lookup_accepted: int = 0
     proposed: int = 0
@@ -271,12 +273,18 @@ class MuseGlimmerDFlashTextProvider:
             drafter.reset()
         self._drafter_tokens = np.asarray(tokens, dtype=np.int64).copy()
 
+    def _supports_tree(self) -> bool:
+        cfg = self._dcfg
+        return self.adaptive_depth and (cfg is None or (
+            cfg.selector_top_k > 1 and cfg.block_size >= 8 and 1 <= len(cfg.target_layers) <= 5))
+
     def capabilities(self) -> dict[str, Any]:
+        tree = self._supports_tree()
         return {
             "provider": self.provider_name,
             "attachment_mode": "independent",
-            "supported_modes": ["verify_chain"],
-            "tree_supported": False,
+            "supported_modes": ["verify_chain", "verify_tree"] if tree else ["verify_chain"],
+            "tree_supported": tree,
             "transaction_mode": "kv_truncate",
             "resource_ownership": "provider draft weights/KV; target session shared",
             "policy": "explicit_attach",
@@ -403,15 +411,27 @@ class MuseGlimmerDFlashTextProvider:
                     indexed = 1
                 copied = lookup.propose_extension(generated[indexed:], n_draft, require_full=True)
                 indexed = len(generated)
+            tree = None
             if copied:
                 draft_ids = list(copied)
                 self.counters.lookup_forwards += 1
             else:
-                block = np.asarray(
-                    [last_committed] + [dcfg.mask_token_id] * n_draft,
-                    dtype=np.int64,
-                )
-                draft_ids = drafter.draft_block_ids(block)
+                use_edges = (pending_root is not None and self._supports_tree()
+                             and n_draft <= 7 and room >= 8 and session.can_verify_tree(tap_layers))
+                width = 7 if use_edges else n_draft
+                block = np.asarray([last_committed] + [dcfg.mask_token_id] * width, dtype=np.int64)
+                if use_edges:
+                    from hipengine.speculative.dflash2_tree import proposal_tree
+
+                    ids, scores = drafter.draft_block_edges(block)
+                    tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
+                                         budget=width, calibrated=True)
+                    draft_ids = list(tree.tokens[1:])
+                    n_draft = len(draft_ids)
+                    if tree.parent_rows == tuple(range(-1, n_draft)):
+                        tree = None  # No siblings: use the shared chain kernel.
+                else:
+                    draft_ids = drafter.draft_block_ids(block)
                 self.counters.draft_forwards += 1
             if len(draft_ids) != n_draft:
                 raise RuntimeError(
@@ -422,20 +442,27 @@ class MuseGlimmerDFlashTextProvider:
             # Verify the deferred root (if any) plus the draft block in one
             # forward. Row 0 of a pending-root verify writes the root's KV and
             # yields its argmax (the prediction that accepts draft_ids[0]).
-            verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
-            vargmax, vtaps = session.verify_greedy_with_taps(
-                verify_ids, tap_layers, tap_destination=drafter.tap_destination,
-            )
-            self.counters.target_forwards += 1
-            if pending_root is None:
-                predictors = [prev_argmax] + [int(v) for v in vargmax[:-1]]
-                draft_base = length
+            if tree is not None:
+                result = session.verify_tree_greedy(tree, tap_layers, drafter.tap_destination)
+                self.counters.tree_forwards += 1
+                accepted_ids = list(result.accepted_tokens[0])
+                corrected = int(result.next_tokens[0])
+                vtaps = None
             else:
-                predictors = [int(v) for v in vargmax[:-1]]
-                draft_base = length + 1
-            accepted = 0
-            while accepted < len(draft_ids) and draft_ids[accepted] == predictors[accepted]:
-                accepted += 1
+                verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
+                vargmax, vtaps = session.verify_greedy_with_taps(
+                    verify_ids, tap_layers, tap_destination=drafter.tap_destination,
+                )
+                predictors = ([] if root_rows else [prev_argmax]) + [int(v) for v in vargmax]
+                accepted_ids = []
+                for token, prediction in zip(draft_ids, predictors):
+                    if token != prediction:
+                        break
+                    accepted_ids.append(token)
+                corrected = predictors[len(accepted_ids)]
+                session.truncate(length + root_rows + len(accepted_ids))
+            self.counters.target_forwards += 1
+            accepted = len(accepted_ids)
             self.counters.accepted += accepted
             if copied:
                 lookup.observe(accepted)
@@ -447,22 +474,9 @@ class MuseGlimmerDFlashTextProvider:
                 drafter.inject_staged(kept, length)
             else:
                 drafter.inject(vtaps[:kept], length)
-            if accepted < len(draft_ids):
-                corrected = predictors[accepted]
-                commit = draft_ids[:accepted] + [corrected]
-                # The verify row at the mismatch processed the rejected draft
-                # token; roll back to the accepted prefix and defer the
-                # corrected token to the next verify.
-                session.truncate(draft_base + accepted)
-                length = draft_base + accepted
-                pending_root = corrected
-                last_committed = corrected
-            else:
-                bonus = int(vargmax[-1])
-                commit = draft_ids + [bonus]
-                length = draft_base + len(draft_ids)
-                pending_root = bonus
-                last_committed = bonus
+            commit = accepted_ids + [corrected]
+            length += kept
+            pending_root = last_committed = corrected
 
             depth_controller.record_cycle(
                 budget=n_draft,

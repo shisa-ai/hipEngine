@@ -727,17 +727,18 @@ class MuseGlimmerResidentSession:
         return self._logits_host.copy()
 
     # -- HIP graph verify --------------------------------------------------
-    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...]):
+    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False):
         """Capture the exact block-verify forward for a row count; replay
         removes the per-cycle host dispatch bubble (~740 eager launches, ~7 ms).
         Returns the exec handle or None (eager verify remains the fallback).
-        Graphs are keyed by (tokens, tap_layers); the shipping DFlash budget
-        verifies 4 or 5 rows depending on a pending root, so two graphs cover
-        the default cycle. Mirrors the decode graph's dynamic-extent staging:
-        the shared attention reads the live key end from a device buffer.
+        Chains and trees use separate graphs per (tokens, tap_layers).
+        Positions, live extent and ancestor rows are staged before replay;
+        different trees of the same width share a graph.
         """
 
         key = (int(tokens), tuple(map(int, tap_layers)))
+        if tree:
+            key += ('tree',)
         cache = getattr(self, "_verify_graph_exec", None)
         if cache is None:
             cache = self._verify_graph_exec = {}
@@ -745,7 +746,7 @@ class MuseGlimmerResidentSession:
             return cache[key]
         if getattr(self, "_verify_graph_failed", False):
             return None
-        if not 2 <= tokens <= self._MAX_VERIFY_ROWS:
+        if not 2 <= tokens <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
             return None
         # The fixed tap buffer is laid out for one tap_layers configuration;
         # a different one takes the eager path rather than re-laying it out.
@@ -772,11 +773,11 @@ class MuseGlimmerResidentSession:
             self._exact_multirow = True
             # Warm every kernel on the capture stream outside capture.
             self._vg_stage_inputs(np.zeros(tokens, dtype=np.int64), self._length, tokens)
-            self._verify_graph_body(stream, tokens, key[1])
+            self._verify_graph_body(stream, tokens, key[1], tree=tree)
             rt.stream_synchronize(stream)
             rt.stream_begin_capture(stream, mode=0)
             try:
-                self._verify_graph_body(stream, tokens, key[1])
+                self._verify_graph_body(stream, tokens, key[1], tree=tree)
                 graph = rt.stream_end_capture(stream)
             except BaseException:
                 if rt.stream_is_capturing(stream):
@@ -796,16 +797,16 @@ class MuseGlimmerResidentSession:
         finally:
             self._exact_multirow = prev_exact
 
-    def _vg_stage_inputs(self, ids: np.ndarray, pos: int, tokens: int) -> None:
+    def _vg_stage_inputs(self, ids: np.ndarray, pos: int, tokens: int, positions=None) -> None:
         rt = self.runtime
         self._ids_host[:tokens] = ids
         copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
-        self._pos_host[:tokens] = np.arange(pos, pos + tokens, dtype=np.int64)
+        self._pos_host[:tokens] = np.arange(pos, pos + tokens, dtype=np.int64) if positions is None else positions
         copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
         copy_host_array_to_device(
             self._vg_key_end, np.asarray([pos + tokens], dtype=np.int64), runtime=rt)
 
-    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...]) -> None:
+    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False) -> None:
         """Kernel-only exact verify with graph-stable arguments.
 
         Mirrors the ``exact_multirow`` branch of ``_forward_block`` launch for
@@ -857,7 +858,7 @@ class MuseGlimmerResidentSession:
                 (self.sin_table if is_swa else self.identity_sin).ptr,
                 self.positions.ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
                 eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
-                head_dim=d, max_positions=self.max_context, tokens=tokens, **kw)
+                head_dim=d, max_positions=self.max_context, tokens=tokens, tree=tree, **kw)
             muse_glimmer_decode_attention_shared(
                 self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr, self.attn_out.ptr,
                 self.attn_partials.ptr,
@@ -866,6 +867,7 @@ class MuseGlimmerResidentSession:
                 split_keys=self._attn_split_config()[0], n_blocks=self._attn_split_config()[1],
                 tokens=tokens, window=cfg.sliding_window if is_swa else 0,
                 key_end_dev=self._vg_key_end.ptr, gate_ptr=self.gate_bf16.ptr,
+                paths_ptr=self._tree_paths.ptr if tree else 0,
                 scale=float(d) ** -0.5, **kw)
             self._linear(self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
                          self.attn_proj.ptr, tokens, q_dim, hidden,
@@ -910,6 +912,7 @@ class MuseGlimmerResidentSession:
     def _verify_with_taps_graph(self, graph_exec: int, ids: np.ndarray,
                                 tap_layers: Sequence[int], *, greedy: bool = False,
                                 tap_destination: DeviceBuffer | None = None,
+                                positions=None,
                                 ) -> tuple[np.ndarray, np.ndarray | None]:
         rt = self.runtime
         cfg = self.config
@@ -919,7 +922,7 @@ class MuseGlimmerResidentSession:
         n_taps = len(tap_layers)
         if tap_destination is not None and tap_destination.nbytes < n_taps * tokens * hidden * 2:
             raise ValueError("draft tap destination is too small")
-        self._vg_stage_inputs(ids, pos, tokens)
+        self._vg_stage_inputs(ids, pos, tokens, positions)
         rt.graph_launch(graph_exec, self._vg_stream)
         result = self._vg_logits_buf
         if greedy:
@@ -952,8 +955,10 @@ class MuseGlimmerResidentSession:
             staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
             copy_device_to_host(staging.ctypes.data, DeviceBuffer(self._vg_tap_buf.ptr, staging.nbytes), runtime=rt)
             tap_host = np.ascontiguousarray(staging.transpose(1, 0, 2))
-        self._record_history(ids, pos)
-        self._length = pos + tokens
+        # Branch rows are scratch until the winning path is compacted.
+        if positions is None:
+            self._record_history(ids, pos)
+            self._length = pos + tokens
         return logits, tap_host
 
     # -- speculative (DFlash) surface --------------------------------------
@@ -1009,6 +1014,75 @@ class MuseGlimmerResidentSession:
             raise ValueError("the KV cache is full")
         logits, taps = self.verify_with_taps([int(token_id)], tap_layers)
         return logits[0], taps
+
+    def can_verify_tree(self, tap_layers) -> bool:
+        """The graph owns a fixed tap layout shared by all verification widths."""
+        layout = getattr(self, '_vg_tap_layers', None)
+        return (self.prefill_chunk >= 8 and self._images is None
+                and not getattr(self, '_verify_graph_failed', False)
+                and (layout is None or layout == tuple(tap_layers)))
+
+    def verify_tree_greedy(self, batch, tap_layers, tap_destination: DeviceBuffer):
+        """Verify one rooted tree, publishing only its target-selected path."""
+        from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+            muse_glimmer_compact_path,
+        )
+
+        self._require_open()
+        n, start, rt = batch.rows, self._length, self.runtime
+        if (batch.root_rows != (0,) or len(batch.request_ids) != 1 or not all(batch.active_mask)
+                or self._images is not None or not 1 <= len(tap_layers) <= 5
+                or len(set(tap_layers)) != len(tap_layers)
+                or min(tap_layers) < 0 or max(tap_layers) >= self.config.n_layers
+                or not 2 <= n <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk, self.max_context - start)
+                or max(batch.tokens) >= self.config.vocab_size):
+            raise ValueError('expected one live text tree fitting the verification scratch and cache')
+        paths = np.zeros((n, n + 1), dtype=np.int32)
+        for row, parent in enumerate(batch.parent_rows):
+            if parent >= 0:
+                paths[row] = paths[parent]
+            paths[row, 0] += 1
+            paths[row, paths[row, 0]] = row
+            if batch.positions[row] != start + paths[row, 0] - 1:
+                raise ValueError('tree position does not follow its parent')
+        self._cross_attn_split_threshold()
+        if not hasattr(self, '_tree_paths'):
+            pointers = np.asarray([b.ptr for pair in self._kv for b in pair], dtype=np.uintp)
+            self._tree_cache = self._scratch.alloc(pointers.nbytes, rt)
+            copy_host_array_to_device(self._tree_cache, pointers, runtime=rt)
+            self._tree_paths = self._scratch.alloc(self._MAX_VERIFY_ROWS * (self._MAX_VERIFY_ROWS + 1) * 4, rt)
+        copy_host_array_to_device(self._tree_paths, paths, runtime=rt)
+        if tap_destination.nbytes < n * len(tap_layers) * self.config.n_embd * 2:
+            raise ValueError('draft tap destination is too small')
+        graph = self._ensure_verify_graph(n, tuple(tap_layers), tree=True)
+        if graph is None:
+            raise RuntimeError('Glimmer tree verification requires a compatible verify graph')
+        ids = np.asarray(batch.tokens, dtype=np.int64)
+        try:
+            picks, _ = self._verify_with_taps_graph(
+                graph, ids, tap_layers, greedy=True, tap_destination=tap_destination,
+                positions=batch.positions,
+            )
+        except BaseException:
+            self._decode_poisoned = True
+            raise
+        result = batch.accept_from_top1(picks)
+        leaf = result.selected_candidate_rows[0]
+        path = paths[leaf, 1:1 + paths[leaf, 0]]
+        if leaf + 1 != len(path):
+            try:
+                muse_glimmer_compact_path(
+                    self._tree_cache.ptr, tap_destination.ptr, self._tree_paths.ptr + leaf * paths.strides[0],
+                    start, len(self._kv) * 2, self.config.kv_dim, self.config.n_embd * len(tap_layers),
+                    stream=self._vg_stream, runtime=rt,
+                )
+                rt.stream_synchronize(self._vg_stream)
+            except BaseException:
+                self._decode_poisoned = True
+                raise
+        self._record_history(ids[path], start)
+        self._length = start + len(path)
+        return result
 
     def verify_greedy_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int], *,

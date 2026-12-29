@@ -43,7 +43,7 @@ def muse_glimmer_decode_attention_shared(
     q_ptr: int, k_ptr: int, v_ptr: int, out_ptr: int, partials_ptr: int,
     *, n_q_heads: int, n_kv_heads: int, key_begin: int, key_end: int,
     split_keys: int, n_blocks: int, scale: float, tokens: int = 1, window: int = 0,
-    key_end_dev: int = 0, gate_ptr: int = 0, stream: int = 0,
+    key_end_dev: int = 0, gate_ptr: int = 0, paths_ptr: int = 0, stream: int = 0,
     library: ctypes.CDLL | None = None, runtime=None,
 ) -> None:
     """Shared-row WMMA attention for decode (``tokens == 1``) and block verify.
@@ -56,7 +56,9 @@ def muse_glimmer_decode_attention_shared(
     ``n_blocks``. ``partials`` holds n_blocks * tokens * n_q_heads * 130
     float32 values. A nonzero ``gate_ptr`` fuses the Glimmer sigmoid gate into
     the combine, bit-identical to a following ``gguf_gate_mul_bf16``.
-    Requires 16 Q heads per KV head and head_dim 128.
+    ``paths_ptr`` selects branch verification: each int32 row of stride
+    tokens+1 contains its path length and root-to-self physical row indices
+    relative to key_end-tokens. Requires 16 Q heads per KV head and head_dim 128.
     """
 
     if n_q_heads != 16 * n_kv_heads:
@@ -69,14 +71,24 @@ def muse_glimmer_decode_attention_shared(
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library, "hipengine_muse_glimmer_decode_attn_shared",
-        (_P, _P, _P, _P, _P, _P, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _F, _P, _P),
+        (_P, _P, _P, _P, _P, _P, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _F, _P, _P, _P),
         ctypes.c_int,
     )
     runtime.check(int(fn(
         q_ptr, k_ptr, v_ptr, gate_ptr, out_ptr, partials_ptr, n_q_heads, n_kv_heads,
         key_begin, key_end, split_keys, n_blocks, tokens, window, float(scale),
-        key_end_dev, stream,
+        key_end_dev, paths_ptr, stream,
     )))
+
+
+def muse_glimmer_compact_path(cache_ptr, taps_ptr, path_ptr, prefix, buffers,
+                              kv_width, tap_width, *, stream, runtime):
+    """Gather selected tree rows in place across all K/V planes and BF16 taps."""
+    fn = signed_kernel_fn(
+        _library(), 'hipengine_glimmer_compact_path',
+        (_P, _P, _P, _I64, ctypes.c_int, ctypes.c_int, ctypes.c_int, _P), ctypes.c_int,
+    )
+    runtime.check(int(fn(cache_ptr, taps_ptr, path_ptr, prefix, buffers, kv_width, tap_width, stream)))
 
 
 def muse_glimmer_kv_append(dst_ptr: int, src_ptr: int, pos_ptr: int, *,
@@ -97,7 +109,7 @@ def muse_glimmer_qk_norm_rope_kv_append(
     q_ptr: int, k_ptr: int, v_ptr: int, q_weight_ptr: int, k_weight_ptr: int,
     cos_ptr: int, sin_ptr: int, pos_ptr: int, q_out_ptr: int,
     k_cache_ptr: int, v_cache_ptr: int, *, eps: float, n_q_heads: int,
-    n_kv_heads: int, head_dim: int, max_positions: int, tokens: int = 1,
+    n_kv_heads: int, head_dim: int, max_positions: int, tokens: int = 1, tree: bool = False,
     stream: int = 0,
     library: ctypes.CDLL | None = None, runtime=None,
 ) -> None:
@@ -116,13 +128,13 @@ def muse_glimmer_qk_norm_rope_kv_append(
         raise ValueError("tokens must be positive")
     fn = signed_kernel_fn(
         library, "hipengine_muse_glimmer_qk_norm_rope_kv_append",
-        (_P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _F, _I64, _I64, _I64, _I64, _I64, _P),
+        (_P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _F, _I64, _I64, _I64, _I64, _I64, ctypes.c_int, _P),
         ctypes.c_int,
     )
     runtime.check(int(fn(
         q_ptr, k_ptr, v_ptr, q_weight_ptr, k_weight_ptr, cos_ptr, sin_ptr, pos_ptr,
         q_out_ptr, k_cache_ptr, v_cache_ptr, float(eps), n_q_heads, n_kv_heads,
-        head_dim, max_positions, tokens, stream,
+        head_dim, max_positions, tokens, int(tree), stream,
     )))
 
 

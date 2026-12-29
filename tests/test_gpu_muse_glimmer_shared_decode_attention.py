@@ -66,7 +66,7 @@ class _Bufs:
             free(b, runtime=self.rt)
 
 
-def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=0):
+def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=0, paths=0):
     from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
         muse_glimmer_decode_attention_shared,
     )
@@ -79,6 +79,7 @@ def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=
         key_begin=0, key_end=key_end, split_keys=SPLIT_KEYS, n_blocks=N_BLOCKS,
         tokens=tokens, window=window, scale=D ** -0.5,
         gate_ptr=0 if gate is None else gate.ptr, key_end_dev=key_end_dev, runtime=bufs.rt,
+        paths_ptr=paths,
     )
     return bufs.read(out, (tokens, N_Q * D))
 
@@ -157,6 +158,33 @@ def test_device_key_end_matches_host_key_end() -> None:
         dev = _attend(bufs, q, kc, vc, key_end=keys + 100, tokens=1, window=2048,
                       key_end_dev=dev_end.ptr)
         np.testing.assert_array_equal(dev, host)
+    finally:
+        bufs.close()
+
+
+@pytest.mark.parametrize('prefix,window', [(0, 0), (62, 17), (1023, 0), (2050, 2048)])
+def test_tree_rows_equal_isolated_branch_decode(prefix, window):
+    rng = np.random.default_rng(312)
+    parents = [-1, 0, 0, 2, 1, 3, 2, 6]
+    n = len(parents)
+    paths = np.full((n, n + 1), -1, np.int32)
+    branches = []
+    for row, parent in enumerate(parents):
+        branch = ([] if parent < 0 else branches[parent]) + [row]
+        branches.append(branch)
+        paths[row, :1 + len(branch)] = [len(branch), *branch]
+    q = _bf16(rng.standard_normal((n, N_Q * D)))
+    k, v = (x.reshape(prefix + n, -1) for x in _cache(rng, prefix + n))
+    bufs = _Bufs()
+    try:
+        end = bufs.up(np.array([prefix + n], np.int64))
+        got = _attend(bufs, q, bufs.up(k), bufs.up(v), key_end=prefix + n,
+                      tokens=n, window=window, key_end_dev=end.ptr, paths=bufs.up(paths).ptr)
+        for row, branch in enumerate(branches):
+            indices = np.r_[0:prefix, prefix + np.array(branch)]
+            expected = _attend(bufs, q[row], bufs.up(k[indices]), bufs.up(v[indices]),
+                               key_end=len(indices), tokens=1, window=window)
+            np.testing.assert_array_equal(got[row], expected[0])
     finally:
         bufs.close()
 

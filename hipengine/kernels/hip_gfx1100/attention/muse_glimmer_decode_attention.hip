@@ -177,6 +177,7 @@ __device__ inline float8_t zero8() {
 
 }  // namespace glimmer_shared
 
+template<bool Tree>
 __global__ __launch_bounds__(32 * glimmer_shared::MAX_TOKENS)
 void muse_glimmer_decode_attn_shared_kernel(
     const uint16_t* __restrict__ q,        // [tokens, n_q_heads, 128] bf16
@@ -185,7 +186,7 @@ void muse_glimmer_decode_attn_shared_kernel(
     float* __restrict__ partials,          // [n_blocks, tokens, n_q_heads, 130]
     int64_t n_q_heads, int64_t n_kv_heads, int64_t key_begin, int64_t key_end,
     int64_t split_keys, int64_t tokens, int64_t window, float scale,
-    const int64_t* __restrict__ key_end_dev) {
+    const int64_t* __restrict__ key_end_dev, const int32_t* paths) {
   using namespace glimmer_shared;
   const int64_t n_blocks = gridDim.x;
   const int64_t block = blockIdx.x;
@@ -197,19 +198,23 @@ void muse_glimmer_decode_attn_shared_kernel(
   const int nthreads = blockDim.x;
   if (key_end_dev != nullptr) key_end = *key_end_dev;
 
-  const int64_t first_token = static_cast<int64_t>(blockIdx.z) * MAX_TOKENS;
+  const int64_t first_token = static_cast<int64_t>(blockIdx.z) * (Tree ? 1 : MAX_TOKENS);
   const int64_t last_token = min<int64_t>(tokens, first_token + nthreads / 32) - 1;
   const int64_t token = first_token + wave;
   const bool active = token <= last_token;
   const int64_t own = active ? token : last_token;
-  const int64_t position = key_end - tokens + own;
+  // One wave per branch gathers ancestors into their absolute decode lanes.
+  // Simply masking siblings changes tile and split rounding at boundaries.
+  const int64_t prefix = key_end - tokens;
+  const int32_t* path = Tree ? paths + own * (tokens + 1) : nullptr;
+  const int64_t position = prefix + (Tree ? path[0] - 1 : own);
   int64_t row_begin = key_begin;
   if (window > 0) row_begin = max(row_begin, position - window + 1);
   const int64_t row_end = position + 1;
 
   // Union of the block's visible ranges (rows are consecutive positions).
-  const int64_t first_pos = key_end - tokens + first_token;
-  const int64_t last_pos = key_end - tokens + last_token;
+  const int64_t first_pos = Tree ? position : prefix + first_token;
+  const int64_t last_pos = Tree ? position : prefix + last_token;
   int64_t union_begin = key_begin;
   if (window > 0) union_begin = max(union_begin, first_pos - window + 1);
   const int64_t union_end = last_pos + 1;
@@ -267,7 +272,9 @@ void muse_glimmer_decode_attn_shared_kernel(
         uint4 kraw = make_uint4(0, 0, 0, 0);
         uint4 vraw = make_uint4(0, 0, 0, 0);
         if (key_local < keys_this) {
-          const int64_t off = (k_base + key_local) * kv_stride + kv_head * HEAD_DIM + dim;
+          int64_t physical = k_base + key_local;
+          if (Tree && physical >= prefix) physical = prefix + path[1 + physical - prefix];
+          const int64_t off = physical * kv_stride + kv_head * HEAD_DIM + dim;
           kraw = *reinterpret_cast<const uint4*>(k_cache + off);
           vraw = *reinterpret_cast<const uint4*>(v_cache + off);
         }
@@ -398,7 +405,7 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
     uint16_t* out, float* partials, int64_t n_q_heads, int64_t n_kv_heads,
     int64_t key_begin, int64_t key_end, int64_t split_keys, int64_t n_blocks,
     int64_t tokens, int64_t window, float scale, const int64_t* key_end_dev,
-    hipStream_t stream) {
+    const int32_t* paths, hipStream_t stream) {
   using namespace glimmer_shared;
   if (!q || !k || !v || !out || !partials || n_kv_heads <= 0 ||
       n_q_heads != n_kv_heads * GQA || key_end <= key_begin || tokens <= 0 ||
@@ -408,9 +415,16 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   const int64_t waves = tokens < MAX_TOKENS ? tokens : MAX_TOKENS;
   dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(n_kv_heads),
             static_cast<unsigned>(groups));
-  muse_glimmer_decode_attn_shared_kernel<<<grid, static_cast<unsigned>(32 * waves), 0, stream>>>(
-      q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
-      window, scale, key_end_dev);
+  if (paths) {
+    grid.z = static_cast<unsigned>(tokens);
+    muse_glimmer_decode_attn_shared_kernel<true><<<grid, 32, 0, stream>>>(
+        q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
+        window, scale, key_end_dev, paths);
+  } else {
+    muse_glimmer_decode_attn_shared_kernel<false><<<grid, static_cast<unsigned>(32 * waves), 0, stream>>>(
+        q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
+        window, scale, key_end_dev, nullptr);
+  }
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return static_cast<int>(err);
   dim3 cgrid(static_cast<unsigned>(n_q_heads), static_cast<unsigned>(tokens));
@@ -423,6 +437,32 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
         partials, out, n_q_heads, n_blocks, tokens,
         key_end_dev, split_keys, key_begin, window);
   }
+  return static_cast<int>(hipGetLastError());
+}
+
+// One thread owns a column for the whole move. Parents precede children,
+// so ascending path order cannot overwrite a later source, even in place.
+__global__ void glimmer_compact_path_kernel(
+    uint16_t* const* cache, uint16_t* taps, const int32_t* path,
+    int64_t prefix, int kv_width, int tap_width) {
+  const bool features = blockIdx.y == gridDim.y - 1;
+  const int width = features ? tap_width : kv_width;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= width) return;
+  uint16_t* base = features ? taps : cache[blockIdx.y] + prefix * kv_width;
+  for (int i = 0; i < path[0]; ++i) {
+    const int src = path[i + 1];
+    if (src != i) base[i * width + col] = base[src * width + col];
+  }
+}
+
+extern "C" int hipengine_glimmer_compact_path(
+    uint16_t* const* cache, uint16_t* taps, const int32_t* path, int64_t prefix,
+    int buffers, int kv_width, int tap_width, hipStream_t stream) {
+  if (!cache || !taps || !path || prefix < 0 || buffers <= 0 || kv_width <= 0 || tap_width <= 0)
+    return hipErrorInvalidValue;
+  dim3 grid((max(kv_width, tap_width) + 255) / 256, buffers + 1);
+  glimmer_compact_path_kernel<<<grid, 256, 0, stream>>>(cache, taps, path, prefix, kv_width, tap_width);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -461,7 +501,7 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
     const float* __restrict__ sin_table, const int64_t* __restrict__ pos,
     uint16_t* __restrict__ q_out, uint16_t* __restrict__ k_cache,
     uint16_t* __restrict__ v_cache, float eps, int64_t n_q_heads,
-    int64_t n_kv_heads, int64_t head_dim, int64_t max_positions) {
+    int64_t n_kv_heads, int64_t head_dim, int64_t max_positions, int tree) {
   __shared__ float partial[GLIMMER_QK_ROPE_THREADS];
   const int64_t head = blockIdx.x;
   // blockIdx.y selects the block row; tokens==1 keeps blockIdx.y==0 so the
@@ -471,11 +511,12 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
   const int64_t row = blockIdx.y;
   const int tid = threadIdx.x;
   const int64_t position = pos[row];
-  if (position < 0 || position >= max_positions) return;
+  const int64_t slot = tree ? pos[0] + row : position;
+  if (position < 0 || position >= max_positions || slot < 0 || slot >= max_positions) return;
   const int64_t kv_dim = n_kv_heads * head_dim;
   const int64_t q_dim = n_q_heads * head_dim;
   if (head == n_q_heads + n_kv_heads) {
-    uint16_t* dst = v_cache + position * kv_dim;
+    uint16_t* dst = v_cache + slot * kv_dim;
     const uint16_t* vsrc = v + row * kv_dim;
     for (int64_t i = tid; i < kv_dim; i += blockDim.x) dst[i] = vsrc[i];
     return;
@@ -486,7 +527,7 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
                       + local_head * head_dim;
   const float* weight = is_query ? q_weight : k_weight;
   uint16_t* dst = is_query ? q_out + row * q_dim + local_head * head_dim
-                           : k_cache + position * kv_dim + local_head * head_dim;
+                           : k_cache + slot * kv_dim + local_head * head_dim;
   const float* cos = cos_table + position * head_dim;
   const float* sin = sin_table + position * head_dim;
 
@@ -517,7 +558,7 @@ extern "C" int hipengine_muse_glimmer_qk_norm_rope_kv_append(
     const float* k_weight, const float* cos_table, const float* sin_table,
     const int64_t* pos, uint16_t* q_out, uint16_t* k_cache, uint16_t* v_cache,
     float eps, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
-    int64_t max_positions, int64_t tokens, hipStream_t stream) {
+    int64_t max_positions, int64_t tokens, int tree, hipStream_t stream) {
   if (!q || !k || !v || !q_weight || !k_weight || !cos_table || !sin_table || !pos ||
       !q_out || !k_cache || !v_cache || n_q_heads <= 0 || n_kv_heads <= 0 ||
       head_dim <= 0 || (head_dim % 2) != 0 || max_positions <= 0 || tokens <= 0) {
@@ -527,7 +568,7 @@ extern "C" int hipengine_muse_glimmer_qk_norm_rope_kv_append(
                   static_cast<unsigned int>(tokens));
   muse_glimmer_qk_norm_rope_kv_append_kernel<<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
       q, k, v, q_weight, k_weight, cos_table, sin_table, pos, q_out, k_cache, v_cache, eps,
-      n_q_heads, n_kv_heads, head_dim, max_positions);
+      n_q_heads, n_kv_heads, head_dim, max_positions, tree);
   return static_cast<int>(hipGetLastError());
 }
 

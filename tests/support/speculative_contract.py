@@ -473,7 +473,7 @@ def _muse(module: str, generator_name: str, provider_module: str, provider_name:
         provider_class.provider_name, "unused", BUDGET))
     provider._drafter = Drafter()
     provider._dcfg = NS(block_size=BUDGET + 1, target_layers=(0,), mask_token_id=0,
-                        sliding_window=0, is_dflash2=provider_name == 'FractionalProvider')
+                        sliding_window=0, selector_top_k=0, is_dflash2=provider_name == 'FractionalProvider')
     generator._speculative_provider = provider
     return Case(provider_module, provider, generator, drafts)
 

@@ -26,6 +26,32 @@ def test_deterministic_tree_with_tied_logits_and_shared_token_ids(budget):
     assert tree.parent_rows == (-1,) + (0,) * budget
 
 
+@pytest.mark.parametrize('probability, count', [(.12, 3), (.14, 4), (.19, 4), (.20, 5), (.201, 4)])
+def test_calibrated_tree_charges_for_extra_siblings(probability, count):
+    # Equal siblings compete with a diffuse second level, so the fourth
+    # sibling must clear .13 and the fifth must clear .20.
+    ids = np.tile(np.arange(16), (7, 1))
+    scores = np.zeros((7, 16, 16))
+    if probability == .20:
+        probs = [probability] * 5  # Exact tie, without a rounded 1 - 4*p.
+    elif probability < .20:
+        probs = [1 - 4 * probability] + [probability] * 4
+    else:
+        probs = [probability] * 4 + [1 - 4 * probability]
+    scores[0, 0] = np.log(np.maximum(probs + [0.] * 11, 1e-30))
+    tree = proposal_tree(ids, scores, anchor=42, position=0, budget=7, calibrated=True)
+    assert tree.candidate_count == count
+    assert tree.positions == (0,) + (1,) * count
+
+
+def test_calibrated_certain_chain_reaches_full_width():
+    ids = np.tile(np.arange(16), (7, 1))
+    scores = np.zeros((7, 16, 16))
+    scores[:, :, 0] = 100
+    tree = proposal_tree(ids, scores, anchor=42, position=0, budget=7, calibrated=True)
+    assert tree.parent_rows == tuple(range(-1, 7))
+
+
 def test_single_candidate_per_depth_and_invalid_inputs():
     ids = np.array([[2], [3], [4]])
     scores = np.zeros((3, 1, 1))

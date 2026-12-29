@@ -109,6 +109,38 @@ def test_failed_launch_never_retries_or_publishes_state(monkeypatch):
     assert not s.runtime.graph_launch.called
 
 
+@pytest.mark.parametrize('failure', ['launch', 'compact'])
+def test_failed_tree_never_publishes_or_reuses_rows(monkeypatch, failure):
+    from hipengine.speculative.dflash2_tree import proposal_tree
+
+    s = _session(monkeypatch)
+    s._closed = False
+    s._images = None
+    s.max_context = 2048
+    s.prefill_chunk = 16
+    s.config = SimpleNamespace(n_layers=1, n_embd=128, vocab_size=100, kv_dim=128)
+    s._tree_paths = s._tree_cache = SimpleNamespace(ptr=1)
+    s._kv = [(None, None)]
+    s._vg_stream = 2
+    s._ensure_verify_graph = Mock(return_value=1)
+    s._record_history = Mock()
+    s._verify_with_taps_graph = Mock(return_value=([2, 3, 4], None))
+    if failure == 'launch':
+        s._verify_with_taps_graph.side_effect = RuntimeError('submission failed')
+    monkeypatch.setattr('hipengine.runtime.muse_glimmer.copy_host_array_to_device', Mock())
+    compact = Mock(side_effect=RuntimeError('submission failed'))
+    monkeypatch.setattr('hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention.'
+                        'muse_glimmer_compact_path', compact)
+    tree = proposal_tree(np.array([[1, 2]]), np.zeros((1, 2, 2)), anchor=0, position=1024, budget=2)
+    with pytest.raises(RuntimeError, match='submission failed'):
+        s.verify_tree_greedy(tree, (0,), SimpleNamespace(nbytes=768, ptr=1))
+    assert compact.called == (failure == 'compact')
+    s._record_history.assert_not_called()
+    assert s.length == 1024
+    with pytest.raises(RuntimeError, match='close'):
+        s.reset()
+
+
 def test_skip_native_and_drop_pending_graph_on_mode_change(monkeypatch):
     s = _session(monkeypatch)
     s._bind_decode_graph(17, 4)

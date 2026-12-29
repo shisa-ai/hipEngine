@@ -83,6 +83,8 @@ def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
     counters = provider.counters
     assert counters.proposed > 0
     assert counters.accepted > 0
+    # This continuation repeats: lookup replaces neural drafts on copy hits.
+    assert counters.lookup_accepted > 0
     print(
         f"\nDFlash2 1.5 economics: accepted {counters.accepted}/{counters.proposed} "
         f"({counters.accepted / counters.proposed:.1%}), committed {counters.committed}, "
@@ -165,6 +167,74 @@ def test_eager_decode_matches_production_verification(generator, monkeypatch):
         actual, features = session.decode_with_taps(token, layers)
         np.testing.assert_array_equal(actual, logits[i])
         np.testing.assert_array_equal(features[0], taps[i])
+
+
+def test_tree_commit_skips_siblings_and_resumes(generator):
+    import numpy as np
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host
+    from hipengine.loading.materialize import float_array_to_bf16_bits
+    from hipengine.speculative.generic import TreeDraftRequest, compile_tree_draft
+    from hipengine.speculative.interfaces import TargetVerifyBatch
+
+    gen, provider = generator
+    session = gen._ensure_session()
+    draft = provider._ensure_drafter()
+    layers = draft.config.target_layers
+    session.reset()
+    session.prefill(gen.tokenize(PROMPT))
+    start = session.length
+    root = 123
+    for depth in (3, 0, 2):
+        tokens = [root]
+        expected = []
+        for _ in range(depth + 1):
+            logits, taps = session.decode_with_taps(tokens[-1], layers)
+            expected.append(taps[0])
+            tokens.append(int(logits.argmax()))
+        continuation, _ = session.decode_with_taps(tokens[-1], layers)
+        session.truncate(start)
+        candidates = [1234 + i for i in range(7)]
+        for i in range(depth):
+            candidates[2*i+1] = tokens[i+1]
+        for i in range(depth + 1):
+            if candidates[2*i] == tokens[i+1]:
+                candidates[2*i] += 1
+            if i == depth and i < 3 and candidates[2*i+1] == tokens[-1]:
+                candidates[2*i+1] += 1
+        request = TreeDraftRequest(0, start, tuple(candidates), (-1, -1, 1, 1, 3, 3, 5))
+        proposal = compile_tree_draft([request], max_verifier_rows=7, resident_slots={0: 0}, cycle_id=0)
+        batch = TargetVerifyBatch.from_draft(proposal, root_tokens=(root,), root_positions=(start,))
+        result = session.verify_tree_greedy(batch, layers, draft.tap_destination)
+        assert result.accepted_tokens == (tuple(tokens[1:-1]),)
+        assert result.next_tokens == (tokens[-1],)
+        assert session.history[start:].tolist() == tokens[:-1]
+        bits = np.empty(np.shape(expected), np.uint16)
+        copy_device_to_host(bits.ctypes.data, DeviceBuffer(draft.tap_destination.ptr, bits.nbytes),
+                            runtime=session.runtime)
+        np.testing.assert_array_equal(bits, float_array_to_bf16_bits(np.asarray(expected)))
+        resumed, _ = session.decode_with_taps(tokens[-1], layers)
+        np.testing.assert_array_equal(resumed, continuation)
+        session.truncate(start)
+
+
+def test_tree_stops_and_repeated_requests_match_ar(generator):
+    from dataclasses import replace
+
+    gen, provider = generator
+    req = _request('Explain why the sky is blue in simple terms.', 48)
+    expected = gen.generate_detailed(req)[0].generated_token_ids
+    stop = next(t for i, t in enumerate(expected) if i > 10 and t not in expected[:i])
+    before = provider.counters.tree_forwards
+    for request in (replace(req, stop_token_ids=(stop,)), req, replace(req, max_tokens=13)):
+        ar = gen.generate_detailed(request)[0]
+        spec = gen.generate_speculative_detailed(request)[0]
+        assert spec.generated_token_ids == ar.generated_token_ids
+        assert spec.finish_details.reason == ar.finish_details.reason
+        session = gen._ensure_session()
+        returned = (*gen.tokenize(request.prompts[0]), *spec.generated_token_ids)
+        assert tuple(session.history) == returned[:session.length]
+        assert provider._ensure_drafter().context_length == session.length
+    assert provider.counters.tree_forwards > before
 
 
 def test_copy_lookup_is_verified_and_request_local(generator):
