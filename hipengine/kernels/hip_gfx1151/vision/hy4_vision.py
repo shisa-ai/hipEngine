@@ -12,7 +12,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
 VARIANT = "wmma_fp16_acc32"
-HEAD_TILES = 5  # The attention kernel serves heads of 65 to 80 channels.
+HEAD_TILES = (5, 8)  # The attention kernel serves heads of 65 to 80 and 113 to 128 channels, in tiles of 16.
 
 
 @lru_cache(maxsize=1)
@@ -35,8 +35,12 @@ def vision_linear(x, weight, bias, y, scratch, rows, width, out, *, gelu=False, 
     _launch("linear", (_P,) * 5 + (_I,) * 4, (x, weight, bias, y, scratch, rows, width, out, gelu), runtime, stream)
 
 
-def attention_scratch_bytes(tokens, heads):
-    return 2 * heads * HEAD_TILES * 16 * (2 * tokens + (tokens + 15) // 16 * 16)
+def attention_supports(dim):
+    return (dim + 15) // 16 in HEAD_TILES
+
+
+def attention_scratch_bytes(tokens, heads, dim):
+    return 2 * heads * ((dim + 15) // 16 * 16) * (2 * tokens + (tokens + 15) // 16 * 16)
 
 
 def vision_attention(q, k, v, out, scratch, tokens, heads, dim, *, runtime=None, stream=0):

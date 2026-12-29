@@ -67,22 +67,24 @@ def test_linear(rows, width, out, gelu):
     assert rel_l2(got, reference.gelu(ref) if gelu else ref) < 1e-3
 
 
+@pytest.mark.parametrize("dim", [72, 128])
 @pytest.mark.parametrize("tokens,gain", [(1, 1), (7, 1), (15, 1), (33, 4), (127, 1), (128, 1), (129, 4), (4096, 1), (1100, 2), (1100, 8)])
-def test_attention(tokens, gain):
+def test_attention(tokens, gain, dim):
     """``gain`` sharpens the softmax."""
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
     rng = np.random.default_rng(tokens)
-    q, key, v = (rng.standard_normal((tokens, 16 * 72), "f4") for _ in range(3))
+    q, key, v = (rng.standard_normal((tokens, 16 * dim), "f4") for _ in range(3))
     q *= np.float32(gain)
     if tokens > 1000:  # Peaks far above anything in the key blocks the first sweep samples.
         key[[40, 700]] = q[[5, 900]] * 3
     with Device() as d:
-        out = d.guarded(tokens, 16 * 72)
-        k.vision_attention(d.up(q), d.up(key), d.up(v), out, d.alloc(k.attention_scratch_bytes(tokens, 16), np.uint8),
-                           tokens, 16, 72, runtime=d.rt)
-        got = d.read(out, tokens, 16 * 72)
-    assert rel_l2(got, reference.attention(*(a.astype("f8") for a in (q, key, v)), 16)) < 2e-3
+        out = d.guarded(tokens, 16 * dim)
+        k.vision_attention(d.up(q), d.up(key), d.up(v), out, d.alloc(k.attention_scratch_bytes(tokens, 16, dim), np.uint8),
+                           tokens, 16, dim, runtime=d.rt)
+        got = d.read(out, tokens, 16 * dim)
+    exact, rounded = (reference.attention(*(a.astype(dtype).astype("f8") for a in (q, key, v)), 16) for dtype in ("f8", "f2"))
+    assert rel_l2(got, exact) < 1.1 * rel_l2(rounded, exact) + 1e-4  # What FP16 operands cost, and no more.
 
 
 def test_encoder_matches_the_reference():

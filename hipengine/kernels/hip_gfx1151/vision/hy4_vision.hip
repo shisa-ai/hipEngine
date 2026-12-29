@@ -101,8 +101,9 @@ __global__ void pack_heads(const float* __restrict__ x, h16* __restrict__ packed
 // estimates each query's largest score. The full sweep applies the softmax
 // relative to it, which FP16 weights represent while the true peak is less than
 // kHeadroom above; otherwise the group repeats the sweep from the peaks it found.
-constexpr int kDepth = 5, kKeys = 32, kStride = 8;  // Head width in tiles; keys per step.
+constexpr int kKeys = 32, kStride = 8;  // Keys per step.
 constexpr float kHeadroom = 8.f;
+template<int kDepth>  // Head width in tiles.
 __global__ void attention_wmma(const h16* __restrict__ q, const h16* __restrict__ k, const h16* __restrict__ v,
                                float* __restrict__ out, int tokens, int heads, int dim, float scale) {
   __shared__ h16 key[kDepth * kKeys];
@@ -253,10 +254,9 @@ extern "C" int hipengine_hy4_vision_linear(const float* x, const h16* w, const f
   return hipGetLastError();
 }
 
-extern "C" int hipengine_hy4_vision_attention(const float* q, const float* k, const float* v, float* out,
-                                              h16* scratch, int tokens, int heads, int dim, hipStream_t stream) {
-  if (!q || !k || !v || !out || !scratch || tokens <= 0 || heads <= 0 || dim <= 0 || (dim + 15) / 16 != kDepth)
-    return hipErrorInvalidValue;
+template<int kDepth>
+static int attention(const float* q, const float* k, const float* v, float* out, h16* scratch, int tokens, int heads,
+                     int dim, hipStream_t stream) {
   const int64_t rows = (int64_t)heads * kDepth * tokens, columns = (int64_t)heads * ((tokens + 15) / 16) * kDepth * 16;
   h16 *pq = scratch, *pk = pq + rows, *pv = pk + rows;
   pack_heads<false><<<groups(rows), 256, 0, stream>>>(q, pq, tokens, heads, dim, kDepth);
@@ -264,9 +264,19 @@ extern "C" int hipengine_hy4_vision_attention(const float* q, const float* k, co
   pack_heads<true><<<groups(columns), 256, 0, stream>>>(v, pv, tokens, heads, dim, kDepth);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
-  attention_wmma<<<dim3((tokens + 127) / 128, heads), 256, 0, stream>>>(pq, pk, pv, out, tokens, heads, dim,
-                                                                       1.f / sqrtf((float)dim));
+  attention_wmma<kDepth><<<dim3((tokens + 127) / 128, heads), 256, 0, stream>>>(pq, pk, pv, out, tokens, heads, dim,
+                                                                               1.f / sqrtf((float)dim));
   return hipGetLastError();
+}
+
+extern "C" int hipengine_hy4_vision_attention(const float* q, const float* k, const float* v, float* out,
+                                              h16* scratch, int tokens, int heads, int dim, hipStream_t stream) {
+  if (!q || !k || !v || !out || !scratch || tokens <= 0 || heads <= 0 || dim <= 0) return hipErrorInvalidValue;
+  switch ((dim + 15) / 16) {
+    case 5: return attention<5>(q, k, v, out, scratch, tokens, heads, dim, stream);
+    case 8: return attention<8>(q, k, v, out, scratch, tokens, heads, dim, stream);
+    default: return hipErrorInvalidValue;
+  }
 }
 
 extern "C" int hipengine_hy4_vision_norm(const float* x, const float* w, const float* bias, float* y, int rows,

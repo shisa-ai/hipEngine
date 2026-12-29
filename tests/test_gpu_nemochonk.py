@@ -5594,16 +5594,23 @@ def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.nda
 
 @pytest.mark.parametrize("bf16", [False, True])
 @pytest.mark.parametrize("shape", [(8, 8), (8, 4)])
-def test_vision_runner_matches_numpy_reference(shape: tuple[int, int], bf16: bool, monkeypatch):
+@pytest.mark.parametrize("backend,h,heads,inter,error", [
+    ("hip_gfx1151", 12, 3, 20, 2e-5),  # No matrix-unit shape: FP32 throughout.
+    ("hip_gfx1151", 256, 2, 384, 3e-3),
+    ("hip_gfx1100", 256, 2, 384, 3e-3),  # It has no fused attention.
+])
+def test_vision_runner_matches_numpy_reference(
+    shape: tuple[int, int], bf16: bool, backend: str, h: int, heads: int, inter: int, error: float, monkeypatch
+):
     from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
     from hipengine.models.nemochonk import NemochonkVisionConfig
     from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
 
     config = NemochonkVisionConfig(
-        hidden_size=8,
+        hidden_size=h,
         num_hidden_layers=2,
-        num_attention_heads=2,
-        intermediate_size=12,
+        num_attention_heads=heads,
+        intermediate_size=inter,
         patch_size=2,
         spatial_merge_size=2,
         image_size=8,
@@ -5621,9 +5628,9 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int], bf16: boo
     rng = np.random.default_rng(42)
 
     def rand(*dims):
-        return (rng.standard_normal(dims) * 0.15).astype(np.float32)
+        return (rng.standard_normal(dims) * min(0.15, h**-0.5)).astype(np.float32)
 
-    h, inter, patch, merge = 8, 12, 2, 2
+    patch, merge = 2, 2
     text_hidden = 10
     weights: dict[str, np.ndarray] = {
         "vision_encoder.patch_conv.weight": rand(h, 3, patch, patch),
@@ -5658,7 +5665,7 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int], bf16: boo
         preprocessed.patch_grid[1],
     )
     runner = NemochonkVisionRunner(
-        backend="hip_gfx1151",
+        backend=backend,
         config=config,
         weights=stored,
         text_hidden_size=text_hidden,
@@ -5666,7 +5673,8 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int], bf16: boo
     try:
         actual = runner.encode(preprocessed)
         assert actual.shape == (preprocessed.num_soft_tokens, text_hidden)
-        np.testing.assert_allclose(actual, reference, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(actual, reference, atol=error * np.abs(reference).max(), rtol=error)
+        assert (runner._attention is not None) == (backend == "hip_gfx1151" and h == 256)
     finally:
         runner.close()
 

@@ -3,8 +3,9 @@
 The tower is the checkpoint's Mistral Pixtral encoder: a 14x14 patch
 convolution, 30 pre-norm transformer blocks with 2D RoPE and RMSNorm, then a
 2x2 spatial merge, pre-projector RMSNorm, patch-merge linear and two-layer
-GELU language adapter. Weights stay BF16; each is expanded to FP32 for its
-rocBLAS SGEMM. The non-linear glue uses raw-pointer gfx11 kernels.
+GELU language adapter. The matrix units multiply FP32 activations with the BF16
+weights, both rounded to FP16, and add up in FP32. rocBLAS SGEMM takes the shapes
+they cannot. The non-linear glue uses raw-pointer gfx11 kernels.
 """
 from __future__ import annotations
 
@@ -29,6 +30,18 @@ from hipengine.generation.nemochonk_multimodal import (
     nemochonk_patch_columns,
 )
 from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, build_cast
+from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
+    DENSE_F16_GEMM_K_MULTIPLE,
+    build_dense_f16_gemm,
+    dense_f16_gemm_f32_bf16w_f32_out,
+    dense_f16_gemm_f32_f32w_f32_out,
+)
+from hipengine.kernels.hip_gfx1151.vision.hy4_vision import (
+    VARIANT as _FUSED_ATTENTION,
+    attention_scratch_bytes,
+    attention_supports,
+    register_hy4_vision_kernels,
+)
 from hipengine.kernels.hip_gfx1100.vision.pixtral_vision import (
     pixtral_vision_elementwise,
     pixtral_vision_merge,
@@ -38,6 +51,7 @@ from hipengine.kernels.hip_gfx1100.vision.pixtral_vision import (
     pixtral_vision_transpose,
     register_pixtral_vision_kernels,
 )
+from hipengine.kernels.registry import resolve
 from hipengine.loading.nemochonk import (
     bf16_bits_to_float32,
     expected_nemochonk_vision_tensors,
@@ -83,11 +97,16 @@ class NemochonkVisionRunner:
             else:
                 raise ValueError("text_hidden_size is required with explicit vision weights")
         register_pixtral_vision_kernels()
+        register_hy4_vision_kernels()
+        # Without it, a head's scores for a block of queries are stored between two products.
+        self._attention = resolve(
+            backend=str(backend), layer="vision_attention", quant="fp16", variant=_FUSED_ATTENTION, missing="none",
+        ) if attention_supports(int(config.head_dim)) else None
         self.config = config
         self.backend = str(backend)
         self.text_hidden_size = int(text_hidden_size)
         self._weights: dict[str, DeviceBuffer] = {}
-        self._sizes: dict[str, int] = {}  # Of the BF16 matrices, in values.
+        self._widths: dict[str, int] = {}  # Of the BF16 matrices.
         self._owned: list[DeviceBuffer] = []
         self.blas: Rocblas | None = None
         self.closed = False
@@ -114,6 +133,7 @@ class NemochonkVisionRunner:
             self.text_hidden_size,
         )
         self._cast = build_cast(load=True)
+        self._gemm = build_dense_f16_gemm(load=True)
         if weights is not None:
             for canonical, shape in expected.items():
                 if canonical not in weights:
@@ -135,7 +155,7 @@ class NemochonkVisionRunner:
     def _upload(self, name: str, array: np.ndarray) -> None:
         if array.dtype == np.uint16 and array.ndim > 1:
             value = np.ascontiguousarray(array)
-            self._sizes[name] = value.size
+            self._widths[name] = value[0].size
         elif array.dtype == np.uint16:
             value = np.ascontiguousarray(bf16_bits_to_float32(np.asarray(array)))
         else:
@@ -150,9 +170,9 @@ class NemochonkVisionRunner:
 
     def _expand(self, name: str, scratch: int) -> int:
         """The FP32 matrix ``name``, in ``scratch`` if it is stored as BF16."""
-        if name not in self._sizes:
+        if name not in self._widths:
             return self._ptr(name)
-        bf16_to_f32(self._ptr(name), scratch, self._sizes[name], library=self._cast)
+        bf16_to_f32(self._ptr(name), scratch, self._weights[name].nbytes // 2, library=self._cast)
         return scratch
 
     def close(self) -> None:
@@ -229,9 +249,17 @@ class NemochonkVisionRunner:
             width: int = h,
             out: int = h,
         ) -> None:
-            product(x, self._expand(name, expanded), y, rows=rows, width=width, out=out)
+            if name in self._widths and width % DENSE_F16_GEMM_K_MULTIPLE == 0:
+                dense_f16_gemm_f32_bf16w_f32_out(
+                    x, self._ptr(name), y, rows, width, out, library=self._gemm, runtime=runtime
+                )
+            else:
+                product(x, self._expand(name, expanded), y, rows=rows, width=width, out=out)
 
         def product(x: int, weight: int, y: int, *, rows: int, width: int, out: int) -> None:
+            if width % DENSE_F16_GEMM_K_MULTIPLE == 0:
+                dense_f16_gemm_f32_f32w_f32_out(x, weight, y, rows, width, out, library=self._gemm, runtime=runtime)
+                return
             assert self.blas is not None
             self.blas.sgemm_rowmajor_nt(x, weight, y, rows=rows, in_features=width, out_features=out)
 
@@ -246,12 +274,17 @@ class NemochonkVisionRunner:
             kh = alloc((n, h))
             vh = alloc((n, h))
             ffn_rows = min(n, _FFN_ROWS)
-            gate = alloc((ffn_rows, inter))
-            up = alloc((ffn_rows, inter))
-            # The largest matrix, or the three of a feed-forward layer.
-            expanded = alloc((max(3 * h * inter, *self._sizes.values(), 1),))
+            # A layer's feed-forward and its fused attention take turns.
+            fused = 0 if self._attention is None else attention_scratch_bytes(n, heads, dim)
+            gate = alloc((max(2 * ffn_rows * inter, -(-fused // 4)),))
+            up = gate + ffn_rows * inter * 4
+            # The largest matrix that rocBLAS multiplies.
+            expanded = alloc((max((
+                self._weights[name].nbytes // 2 for name, width in self._widths.items()
+                if width % DENSE_F16_GEMM_K_MULTIPLE
+            ), default=1),))
             qblock = min(n, _ATTENTION_QUERY_BLOCK)
-            scores = alloc((qblock, n))
+            scores = alloc((qblock, n)) if self._attention is None else 0
             adapter_in = alloc((m, self.text_hidden_size))
             output = alloc((m, self.text_hidden_size))
 
@@ -274,57 +307,49 @@ class NemochonkVisionRunner:
                     raise_if_generation_deadline_expired(request)
                 prefix = f"vision_encoder.transformer.layers.{layer}"
                 norm(x, f"{prefix}.attention_norm.weight", normed)
-                for projection, by_head in (("wq", qh), ("wk", kh), ("wv", vh)):
-                    linear(normed, f"{prefix}.attention.{projection}.weight", work)
+                for projection, y in (("wq", qh), ("wk", kh), ("wv", vh)):
+                    linear(normed, f"{prefix}.attention.{projection}.weight", y)
                     if projection != "wv":
-                        pixtral_vision_rope2d(
-                            work, xy_h, xy_w, work, n, heads, dim, float(cfg.rope_theta)
-                        )
-                    if projection == "wq":
-                        element(work, 0, work, n * h, 4, scale)
-                    pixtral_vision_transpose(work, by_head, n, heads, dim, 0)
-                attn_hm = normed
-                assert self.blas is not None
-                for head in range(heads):
-                    k_head = kh + head * n * dim * 4
-                    v_head = vh + head * n * dim * 4
-                    for q_start in range(0, n, qblock):
-                        q_rows = min(qblock, n - q_start)
-                        q_chunk = qh + (head * n + q_start) * dim * 4
-                        self.blas.sgemm_rowmajor_nt(
-                            q_chunk,
-                            k_head,
-                            scores,
-                            rows=q_rows,
-                            in_features=dim,
-                            out_features=n,
-                        )
-                        pixtral_vision_softmax(scores, q_rows, n)
-                        out_chunk = attn_hm + (head * n + q_start) * dim * 4
-                        self.blas.sgemm_rowmajor_nn(
-                            scores,
-                            v_head,
-                            out_chunk,
-                            rows=q_rows,
-                            in_features=n,
-                            out_features=dim,
-                        )
-                pixtral_vision_transpose(attn_hm, work, n, heads, dim, 1)
+                        pixtral_vision_rope2d(y, xy_h, xy_w, y, n, heads, dim, float(cfg.rope_theta))
+                if self._attention is not None:
+                    self._attention(qh, kh, vh, work, gate, n, heads, dim, runtime=runtime)
+                else:
+                    element(qh, 0, qh, n * h, 4, scale)
+                    # Each of the three by head: the one done last is the room for the next.
+                    pixtral_vision_transpose(qh, work, n, heads, dim, 0)
+                    pixtral_vision_transpose(kh, qh, n, heads, dim, 0)
+                    pixtral_vision_transpose(vh, kh, n, heads, dim, 0)
+                    q_heads, k_heads, v_heads, attn_hm = work, qh, kh, normed
+                    assert self.blas is not None
+                    for head in range(heads):
+                        k_head = k_heads + head * n * dim * 4
+                        v_head = v_heads + head * n * dim * 4
+                        for q_start in range(0, n, qblock):
+                            q_rows = min(qblock, n - q_start)
+                            q_chunk = q_heads + (head * n + q_start) * dim * 4
+                            product(q_chunk, k_head, scores, rows=q_rows, width=dim, out=n)
+                            pixtral_vision_softmax(scores, q_rows, n)
+                            out_chunk = attn_hm + (head * n + q_start) * dim * 4
+                            self.blas.sgemm_rowmajor_nn(
+                                scores,
+                                v_head,
+                                out_chunk,
+                                rows=q_rows,
+                                in_features=n,
+                                out_features=dim,
+                            )
+                    pixtral_vision_transpose(attn_hm, work, n, heads, dim, 1)
                 linear(work, f"{prefix}.attention.wo.weight", normed)
                 element(x, normed, x, n * h, 0)
                 norm(x, f"{prefix}.ffn_norm.weight", normed)
-                w1, w3, w2 = (
-                    self._expand(f"{prefix}.feed_forward.{name}.weight", expanded + i * h * inter * 4)
-                    for i, name in enumerate(("w1", "w3", "w2"))
-                )
                 for start in range(0, n, ffn_rows):
                     rows = min(ffn_rows, n - start)
                     at = start * h * 4
-                    product(normed + at, w1, gate, rows=rows, width=h, out=inter)
-                    product(normed + at, w3, up, rows=rows, width=h, out=inter)
+                    linear(normed + at, f"{prefix}.feed_forward.w1.weight", gate, rows=rows, width=h, out=inter)
+                    linear(normed + at, f"{prefix}.feed_forward.w3.weight", up, rows=rows, width=h, out=inter)
                     element(gate, 0, gate, rows * inter, 1)  # silu
                     element(gate, up, gate, rows * inter, 2)  # silu(gate) * up
-                    product(gate, w2, work + at, rows=rows, width=inter, out=h)
+                    linear(gate, f"{prefix}.feed_forward.w2.weight", work + at, rows=rows, width=inter, out=h)
                 element(x, work, x, n * h, 0)
 
             norm(x, "pre_mm_projector_norm.weight", normed)
