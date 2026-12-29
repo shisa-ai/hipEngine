@@ -116,6 +116,13 @@ class UniformVerifier:
     project: Callable
     work: int
     output: int
+    max_rows: int
+    max_k: int
+    max_n: int
+
+    def fits(self, weight, rows, k, n):
+        return (weight.spec.uniform_t16 and rows <= self.max_rows
+                and k <= self.max_k and n <= self.max_n)
 
     def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
         from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16
@@ -209,7 +216,9 @@ class MuseGlimmerResidentSession:
             n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
             scratch = self._scratch.alloc(work_bytes + self._MAX_VERIFY_ROWS * n * 4, self.runtime)
-            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, scratch.ptr + work_bytes)
+            self._uniform_workspace = UniformVerifier(
+                prepare, project, scratch.ptr, scratch.ptr + work_bytes, self._MAX_VERIFY_ROWS, k, n,
+            )
         self._int8_verify = self._uniform_workspace
         try:
             yield

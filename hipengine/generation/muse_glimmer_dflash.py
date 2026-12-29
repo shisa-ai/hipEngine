@@ -342,7 +342,9 @@ class MuseGlimmerDFlashTextProvider:
         drafter = self._ensure_drafter()
         dcfg = self._dcfg
         tap_layers = dcfg.target_layers
-        integer = getattr(session, '_int8_verify', None) is not None
+        verifier = getattr(session, '_int8_verify', None)
+        integer = verifier is not None
+        draft_options = {'verifier': verifier} if integer else {}
         depth_controller = AdaptiveDepthController(
             enabled=self.adaptive_depth and not integer,
             initial_budget=self._budget(integer),
@@ -458,7 +460,7 @@ class MuseGlimmerDFlashTextProvider:
                 if use_edges:
                     from hipengine.speculative.dflash2_tree import proposal_tree
 
-                    ids, scores = drafter.draft_block_edges(block)
+                    ids, scores = drafter.draft_block_edges(block, **draft_options)
                     tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
                                          budget=rows - 1, calibrated=not integer)
                     draft_ids = list(tree.tokens[1:])
@@ -466,7 +468,7 @@ class MuseGlimmerDFlashTextProvider:
                     if tree.parent_rows == tuple(range(-1, n_draft)):
                         tree = None  # No siblings: use the shared chain kernel.
                 else:
-                    draft_ids = drafter.draft_block_ids(block)
+                    draft_ids = drafter.draft_block_ids(block, **draft_options)
                 self.counters.draft_forwards += 1
             if len(draft_ids) != n_draft:
                 raise RuntimeError(

@@ -48,6 +48,25 @@ def test_uniform_verifier_rejects_oversized_eager_blocks_before_launch():
     session._ensure_verify_graph.assert_not_called()
 
 
+@pytest.mark.parametrize('m,k,n,uniform,expected', [
+    (16, 512, 128, True, True), (8, 256, 32, True, True), (17, 512, 128, True, False),
+    (16, 768, 128, True, False), (16, 512, 144, True, False), (8, 256, 32, False, False),
+])
+def test_draft_only_borrows_compatible_verifier_buffers(monkeypatch, m, k, n, uniform, expected):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.runtime, d.backend = Mock(), 'hip_gfx1100'
+    d._weights = {'proj': SimpleNamespace(spec=SimpleNamespace(uniform_t16=uniform))}
+    verifier = UniformVerifier(Mock(), Mock(), 11, 12, 16, 512, 128)
+    integer, exact = Mock(), Mock()
+    monkeypatch.setattr(UniformVerifier, 'linear', integer)
+    monkeypatch.setattr(draft, 'launch_gguf_linear_exact_rows', exact)
+    d._linear(1, 'proj', 2, m, k, n, verifier=verifier)
+    assert integer.called is expected and exact.called is not expected
+
+
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
     from hipengine.runtime import muse_glimmer as module
     from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec
@@ -59,7 +78,7 @@ def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkey
     prep, project, cast, exact = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(module, 'launch_gguf_linear_exact_rows', exact)
     monkeypatch.setattr('hipengine.kernels.hip_gfx1100.convert.cast.f32_to_bf16', cast)
-    session._int8_verify = module.UniformVerifier(prep, project, 123, 456)
+    session._int8_verify = module.UniformVerifier(prep, project, 123, 456, 32, 256, 16)
     def weight(uniform, ptr):
         return SimpleNamespace(spec=MuseGlimmerWeightSpec('gguf_q4_k_t16_v1', 'gguf_q4_k_t16_v1', uniform),
                                allocation=lambda name: SimpleNamespace(tensor=SimpleNamespace(ptr=ptr)))
