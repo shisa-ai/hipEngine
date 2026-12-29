@@ -116,8 +116,28 @@ def test_rows_outside_two_to_eight_keep_their_route(rows):
 def test_small_batch_owns_four_to_eight_rows_at_any_width(rows, expected):
     got = _small_rows(_T16_WMMA, rows=rows, out_features=8192)
     assert got.key == expected
-    # Without WMMA (the exact verify) the same rows route to the same owner.
+    # Disabling ordinary WMMA prefill alone does not request exact rows.
     assert _small_rows(_RAW_PREFILL, rows=rows, out_features=8192).key == expected
+
+
+@pytest.mark.parametrize("rows", [3, 4, 6, 8, 9, 36])
+def test_exact_rows_share_the_decode_gemv_without_changing_prefill(monkeypatch, rows):
+    from hipengine.kernels.hip_gfx1100.gemma4.gemma4_layer import gemma4_project
+    from tests.test_unit_gguf_q8_t16_tiles_decode_dispatch import _Weight
+
+    calls = []
+    for key in (_GEMV, _SMALL_BATCH, _T16_WMMA.key):
+        def record(*args, key=key, **kwargs):
+            calls.append((key, args, kwargs["stream"]))
+        monkeypatch.setitem(_KERNELS, key, record)
+    clear_gguf_linear_dispatch_cache()
+    weight = _Weight(tiles=True)
+    prefill = _GEMV if rows < 4 else _SMALL_BATCH if rows <= 8 else _T16_WMMA.key
+    # The same weight, dimensions and addresses serve prefill and verification.
+    for wmma, expected in ((True, prefill), (False, _GEMV), (True, prefill)):
+        calls.clear()
+        gemma4_project(100, weight, 200, rows, 256, 256, stream=7, use_wmma_prefill=wmma)
+        assert calls == [(expected, (100, 14, 200, rows, 256, 256), 7)]
 
 
 def test_only_tiles_backed_q8_0_and_t16_are_routed():

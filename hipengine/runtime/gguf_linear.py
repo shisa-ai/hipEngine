@@ -5512,6 +5512,17 @@ def launch_gguf_linear_exact_rows(
         weight, activation_dtype=activation_dtype, output_dtype=output_dtype,
         backend=backend, rows=1,
     )
+    # A dual-resident weight resolves to the raw contract, but decode reads
+    # its tiles. Follow the one-row rewrites, including a caller's explicit
+    # pack8 decode override, before looking up the row-independent kernel.
+    if parent.abi == "raw":
+        parent = _pack8_decode_dispatch(parent, rows=1, out_features=out_features)
+        parent = _gemv_decode_dispatch(
+            parent, rows=1, use_gemv_decode=_resolve_use_gemv_decode(None),
+        )
+        parent = _q8_t16_tiles_decode_dispatch(
+            parent, weight=weight, rows=1, in_features=in_features, out_features=out_features,
+        )
     in_stride = in_features * (4 if activation_dtype == GGUF_ACTIVATION_F32 else 2)
     out_stride = out_features * (4 if output_dtype == GGUF_OUTPUT_F32 else 2)
     kwargs = {"stream": stream, "runtime": runtime}

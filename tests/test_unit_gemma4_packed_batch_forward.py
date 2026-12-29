@@ -241,6 +241,10 @@ class _Stubs:
         # The quantized linear dispatch is imported inside ``gemma4_project``, so
         # it is patched where that import looks for it.
         monkeypatch.setattr(gguf_linear, "launch_gguf_linear", self.projections)
+        monkeypatch.setattr(
+            gguf_linear, "launch_gguf_linear_exact_rows",
+            lambda *a, **kw: self.projections(*a, use_wmma_prefill=False, **kw),
+        )
 
         monkeypatch.setattr(layer_module, "gemma4_partial_rotary_bf16", self.rotary)
         monkeypatch.setattr(layer_module, "gemma4_router_topk_bf16", self.router)
