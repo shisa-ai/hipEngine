@@ -301,13 +301,15 @@ class MuseGlimmerResidentSession:
         self._length = int(start)
         self._history_valid = min(self._history_valid, int(start))
 
-    def _prefill_chunks(self, size: int, start: int):
+    def _prefill_chunks(self, size: int, start: int, check_stop: Callable[[], None] | None = None):
         """Chunk bounds from ``start``, aligned to absolute multiples of the
         chunk so a resumed prefill runs the same chunk schedule as a fresh one."""
 
         chunk = self.prefill_chunk
         begin = start
         while begin < size:
+            if check_stop is not None:
+                check_stop()
             end = min(size, (begin // chunk + 1) * chunk)
             yield begin, end
             begin = end
@@ -372,7 +374,8 @@ class MuseGlimmerResidentSession:
             raise RuntimeError('decode submission failed; close the resident session')
 
     # -- forward -----------------------------------------------------------
-    def prefill(self, token_ids: Sequence[int], *, start: int = 0) -> np.ndarray:
+    def prefill(self, token_ids: Sequence[int], *, start: int = 0,
+                check_stop: Callable[[], None] | None = None) -> np.ndarray:
         """Run the prompt in chunks; return the final row's logits (F32).
 
         ``start`` resumes after a cached prefix (see ``PromptReuse``):
@@ -395,7 +398,7 @@ class MuseGlimmerResidentSession:
             workspace_nbytes=int(self._f16_staging.nbytes),
             workspace_owner=self._prefill_fullgemm_workspace,
         ):
-            for begin, end in self._prefill_chunks(ids.size, int(start)):
+            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
                 logits = self._forward_block(ids[begin:end], position_offset=begin)
         assert logits is not None
         return logits
@@ -965,7 +968,7 @@ class MuseGlimmerResidentSession:
     def prefill_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int],
         tap_sink: Callable[[np.ndarray, int], None] | None = None,
-        *, start: int = 0,
+        *, start: int = 0, check_stop: Callable[[], None] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Prompt pass capturing layer-input taps; returns (last logits, taps).
 
@@ -993,7 +996,7 @@ class MuseGlimmerResidentSession:
             workspace_nbytes=int(self._f16_staging.nbytes),
             workspace_owner=self._prefill_fullgemm_workspace,
         ):
-            for begin, end in self._prefill_chunks(ids.size, int(start)):
+            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
                 logits, taps = self._forward_block(
                     ids[begin:end], position_offset=begin, tap_layers=tap_layers
                 )

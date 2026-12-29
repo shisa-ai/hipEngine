@@ -121,6 +121,21 @@ def test_a_prefill_may_resume_inside_an_image() -> None:
             s._begin_prefill(np.asarray(prompt, dtype=np.int64), 8)
 
 
+def test_prefill_observes_stop_before_submitting_another_chunk():
+    s = _session(chunk=8)
+    checks = []
+
+    def check():
+        if checks:
+            raise TimeoutError('cancel')
+        checks.append(True)
+
+    chunks = s._prefill_chunks(20, 0, check)
+    assert next(chunks) == (0, 8)
+    with pytest.raises(TimeoutError, match='cancel'):
+        next(chunks)
+
+
 def test_resumed_chunks_keep_the_fresh_schedule() -> None:
     s = _session(chunk=8)
     assert list(s._prefill_chunks(20, 0)) == [(0, 8), (8, 16), (16, 20)]
@@ -161,7 +176,7 @@ def _image_generator(encoded: list):
     s = _session(max_context=128, chunk=8)
     seen = []
 
-    def prefill(ids, start=0):
+    def prefill(ids, start=0, check_stop=None):
         ids = np.asarray(ids)
         s._begin_prefill(ids, start)
         for first, end in s._prefill_chunks(ids.size, start):
@@ -296,7 +311,7 @@ def _conversations(chunk: int = 8, free: int = 1 << 24):
     gen._reuse, gen._speculative_provider = PromptReuse(s.max_context), None
     gen._lock, gen._closed = threading.RLock(), False
 
-    def prefill(ids, start):
+    def prefill(ids, start, check_stop=None):
         s._begin_prefill(np.asarray(ids), start)
         for n, a in enumerate(s.arrays):
             a[start:len(ids)] = np.asarray(ids[start:])[:, None] + 1000 * n

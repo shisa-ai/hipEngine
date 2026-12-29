@@ -49,12 +49,17 @@ def generator():
     if not TARGET.exists() or not DRAFT.exists():
         pytest.skip("local Muse Glimmer artifacts not found")
     from hipengine.generation.muse_glimmer_dflash import make_muse_glimmer_dflash_text_provider
-    from hipengine.generation.muse_glimmer_gguf import make_muse_glimmer_gguf_generator_gfx1151
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.registry import resolve_text_generator
+    from hipengine.kernels.backends import resolve_backend
     from hipengine.loading.gguf import scan_gguf
     from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF
     from hipengine.speculative.registry import SpeculativeProviderConfig
 
-    gen = make_muse_glimmer_gguf_generator_gfx1151(
+    register_builtin_generators()
+    factory = resolve_text_generator(model='muse_glimmer_gguf', backend=resolve_backend(execution_device=True),
+                                     quant='gguf_q4_k_m')
+    gen = factory(
         model_path=TARGET, weight_index=scan_gguf(TARGET),
         model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=8192,
     )

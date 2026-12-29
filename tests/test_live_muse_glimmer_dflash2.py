@@ -237,6 +237,58 @@ def test_tree_stops_and_repeated_requests_match_ar(generator):
     assert provider.counters.tree_forwards > before
 
 
+def test_seeded_target_draws_survive_rejections_stops_and_reuse(generator):
+    from dataclasses import replace
+
+    gen, provider = generator
+    req = replace(_request(PROMPT, 37), temperature=.75, top_p=.95, min_p=.03, top_k=32,
+                  seed=42, repetition_penalty=1.1, presence_penalty=.3, frequency_penalty=.1)
+    expected = gen.generate_detailed(req)[0]
+    stop = next(t for i, t in enumerate(expected.generated_token_ids)
+                if i > 5 and t not in expected.generated_token_ids[:i])
+    before = provider.counters.draft_forwards
+    for request in (req, replace(req, stop_token_ids=(stop,)), replace(req, row_seeds=(99,)), req):
+        ar = gen.generate_detailed(request)[0]
+        spec = gen.generate_speculative_detailed(request)[0]
+        assert spec.generated_token_ids == ar.generated_token_ids
+        assert spec.finish_details == ar.finish_details
+    assert provider.counters.draft_forwards > before
+
+
+@pytest.mark.parametrize('drafting', [False, True])
+def test_prefill_cancellation_stops_between_chunks_and_recovers(generator, monkeypatch, drafting):
+    from dataclasses import replace
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+
+    gen, provider = generator
+    session = gen._ensure_session()
+    session.reset()
+    token = GenerationCancellationToken()
+    token.set_cancel_dispatch(lambda details: None)  # Scheduler defers acknowledgement.
+    req = _request((123,) * (session.prefill_chunk * 2 + 1), 4)
+    run = gen.generate_speculative_detailed if drafting else gen.generate_detailed
+    forward = session._forward_block
+    calls = []
+
+    def cancel_after_chunk(*args, **kwargs):
+        result = forward(*args, **kwargs)
+        calls.append(session.length)
+        token.cancel()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, '_forward_block', cancel_after_chunk)
+        with pytest.raises(GenerationCancelled):
+            run(replace(req, cancellation_token=token))
+    assert calls == [session.prefill_chunk]
+    assert not token.cancelled
+    if drafting:
+        assert not provider._drafter_tokens.size
+    resumed = run(req)[0]
+    session.reset()
+    assert resumed.generated_token_ids == gen.generate_detailed(req)[0].generated_token_ids
+
+
 def test_copy_lookup_is_verified_and_request_local(generator):
     gen, provider = generator
     source = " ".join(f"item_{i:03d}" for i in range(40))

@@ -1,4 +1,4 @@
-"""Muse Glimmer DFlash emits raw target argmax, so it must refuse what that ignores."""
+"""Muse Glimmer DFlash admits only controls implemented by target verification."""
 from __future__ import annotations
 
 from types import SimpleNamespace as NS
@@ -19,27 +19,25 @@ def _prepare(**fields):
 
 
 @pytest.mark.parametrize("name,fields", [
-    ("logit_bias", dict(logit_bias=((4, 3.0),))),
-    ("repetition_penalty", dict(repetition_penalty=1.3)),
-    ("presence_penalty", dict(presence_penalty=0.4)),
-    ("frequency_penalty", dict(frequency_penalty=0.2)),
-    ("suppress_token_ids", dict(suppress_token_ids=(7,))),
+    ("grammar", dict(grammar={"format": "json_schema", "value": {"type": "object"}})),
     ("min_tokens", dict(min_tokens=4, eos_token_id=7)),
     ("thinking_budget", dict(thinking_close_token_ids=(5,), thinking_hard_token_cap=2)),
     ("force_sequence_completion", dict(force_sequence_completion_token_sequences=((5, 6),))),
     ("json_object_close_forcing", dict(json_object_close_forcing=True)),
     ("tool_call_constraint", dict(tool_call_constraint=dict(tool_names=("f",)))),
-    ("temperature", dict(temperature=0.7)),
     ("logprobs", dict(logprobs=True)),
     ("stop_token_sequences", dict(stop_token_sequences=((5, 6),))),
     ("forced_tokens_pending", dict(forced_tokens_pending=(5,))),
 ])
-def test_a_control_raw_argmax_would_ignore_is_refused_by_name(name, fields):
+def test_unimplemented_control_is_refused_by_name(name, fields):
     with pytest.raises(NotImplementedError, match=name.split("_")[0]):
         _prepare(**fields)
 
 
 @pytest.mark.parametrize("fields", [
+    dict(temperature=0.7, seed=4, top_p=.9, top_k=12, min_p=.05),
+    dict(logit_bias=((4, 3.0),), repetition_penalty=1.3, presence_penalty=.4,
+         frequency_penalty=.2, suppress_token_ids=(7,)),
     {}, dict(ignore_eos=True), dict(eos_token_id=7), dict(stop_token_ids=(7,)),
     # A filter cannot remove the token greedy decoding already takes.
     dict(top_p=0.9, top_k=4, min_p=0.1),

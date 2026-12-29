@@ -27,7 +27,7 @@ from hipengine.chat.muse_glimmer import (
     muse_reasoning_effort,
     render_muse_glimmer_chat, render_muse_glimmer_template,
 )
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import raise_if_generation_stop_requested
 from hipengine.generation.muse_glimmer_multimodal import (
     expand_muse_glimmer_images, muse_glimmer_image_text, muse_glimmer_media_images,
 )
@@ -464,7 +464,7 @@ class MuseGlimmerGGUFGenerator:
             session = self._ensure_session()
             outputs: list[GenerationOutput] = []
             for row_index in range(len(request.prompts)):
-                raise_if_generation_deadline_expired(request)
+                raise_if_generation_stop_requested(request)
                 outputs.append(
                     self._generate_row(session, request, row_index, prompt_ids[row_index])
                 )
@@ -502,7 +502,9 @@ class MuseGlimmerGGUFGenerator:
             self.config.n_embd, self._recent_images,
         )):
             reused = self.prefix_reuse_start(session, prompt_ids)
-            row_logits = np.asarray(session.prefill(prompt_ids, start=reused), dtype=np.float32)
+            row_logits = np.asarray(session.prefill(
+                prompt_ids, start=reused, check_stop=lambda: raise_if_generation_stop_requested(request),
+            ), dtype=np.float32)
 
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
@@ -519,7 +521,7 @@ class MuseGlimmerGGUFGenerator:
         self.last_prefill_seconds = decode_started - started
         before = session.decode_launches.copy()
         for step in range(request.max_tokens):
-            raise_if_generation_deadline_expired(request)
+            raise_if_generation_stop_requested(request)
             selection = select_token(
                 row_logits,
                 request,
