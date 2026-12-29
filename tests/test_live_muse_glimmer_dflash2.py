@@ -92,6 +92,45 @@ def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
     )
 
 
+def test_staged_prompt_taps_match_host_across_chunks_and_reuse(generator):
+    import numpy as np
+    from hipengine.core.memory import copy_device_to_host
+    from hipengine.kernels.registry import KernelKey, is_registered
+    from hipengine.loading.materialize import float_array_to_bf16_bits
+
+    gen, provider = generator
+    s = gen._ensure_session()
+    if not is_registered(KernelKey(s.backend, 'bf16_copy_strided_rows', 'bf16')):
+        pytest.skip('no strided BF16 copy on this backend')
+    d = provider._ensure_drafter()
+    layers = tuple(reversed(d.config.target_layers))
+    chunk = s.prefill_chunk
+    prompt = tuple(gen.tokenize(PROMPT))
+    ids = (prompt * (chunk // len(prompt) + 3))[:chunk + 3]
+    s.reset()
+    logits, host = s.prefill_with_taps(ids, layers)
+    expected = float_array_to_bf16_bits(host)
+    staged = []
+
+    def capture(count, begin):
+        actual = np.empty_like(expected[begin:begin + count])
+        copy_device_to_host(actual.ctypes.data, d.tap_destination, actual.nbytes, runtime=s.runtime)
+        np.testing.assert_array_equal(actual, expected[begin:begin + count])
+        staged.append((count, begin))
+
+    for start in (0, chunk):
+        s.runtime.memset(d.tap_destination.ptr, 0xff, d.tap_destination.nbytes)
+        result, empty = s.prefill_with_taps(
+            ids, layers, start=start, staged_sink=(d.tap_destination, capture),
+            tap_sink=lambda *_: pytest.fail('unexpected prompt download'),
+        )
+        np.testing.assert_array_equal(result, logits)
+        assert empty.size == 0
+    assert staged == [(chunk, 0), (3, chunk), (3, chunk)]
+    s.reset()
+    d.reset()
+
+
 def test_selector_edges_reconstruct_greedy_path_without_logits(generator, monkeypatch):
     import numpy as np
 

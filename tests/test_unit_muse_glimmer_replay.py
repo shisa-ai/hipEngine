@@ -38,6 +38,60 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
             'uniform_int8_bf16' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
 
 
+@pytest.mark.parametrize('size,registered,staged', [
+    (15, True, ()), (16, True, (2,)), (31, True, (2,)), (32, True, (4, 2)),
+    (512, True, (4, 2)), (512, False, ()),
+])
+def test_prompt_taps_stage_only_fitting_chunks(monkeypatch, size, registered, staged):
+    from hipengine.runtime import muse_glimmer as module
+
+    s = object.__new__(Session)
+    s._closed, s.backend, s.runtime = False, 'hip_gfx1100', Mock()
+    s.prefill_chunk, s.max_context = 4, 16
+    s._begin_prefill = Mock()
+    s.config = SimpleNamespace(n_layers=3, n_embd=2)
+    s._f16_staging = SimpleNamespace(ptr=7, nbytes=32)
+    s._prefill_fullgemm_workspace = None
+    copy = Mock()
+    monkeypatch.setattr(module, 'is_registered', lambda key: registered)
+    monkeypatch.setattr(module, 'resolve', Mock(return_value=copy))
+    events = []
+
+    def forward(ids, *, position_offset, tap_layers, tap_writer=None):
+        events.append(('forward', position_offset))
+        if tap_writer is not None:
+            tap_writer(100, 1)
+            tap_writer(101, 0)
+            return np.array([position_offset]), None
+        return np.array([position_offset]), np.zeros((len(ids), 2, 2))
+
+    s._forward_block = forward
+    destination = SimpleNamespace(ptr=200, nbytes=size)
+    def consume(count, pos):
+        events.append(('device', pos, count))
+    logits, taps = s.prefill_with_taps(
+        list(range(10)), (2, 0), start=4, staged_sink=(destination, consume),
+        tap_sink=lambda a, pos: events.append(('host', pos, len(a))),
+    )
+    assert events == [('forward', 4), ('device' if 4 in staged else 'host', 4, 4),
+                      ('forward', 8), ('device' if 2 in staged else 'host', 8, 2)]
+    assert [c.args for c in copy.call_args_list] == [
+        (ptr, 200, rows, 2, 4, offset) for rows in staged for ptr, offset in ((100, 2), (101, 0))]
+    assert all(c.kwargs == {'runtime': s.runtime} for c in copy.call_args_list)
+    assert logits.tolist() == [8] and taps.shape == (0, 2, 2)
+
+
+@pytest.mark.parametrize('layers', [(1, 1), (-1,), (3,)])
+def test_prompt_taps_reject_unwritten_slots_before_prefill(layers):
+    s = object.__new__(Session)
+    s._closed, s.max_context = False, 16
+    s.config = SimpleNamespace(n_layers=3, n_embd=2)
+    s._begin_prefill = Mock()
+    with pytest.raises(ValueError, match='tap layers'):
+        s.prefill_with_taps([1], layers)
+    s._begin_prefill.assert_not_called()
+
+
 def test_uniform_verifier_rejects_oversized_eager_blocks_before_launch():
     session = object.__new__(Session)
     session._closed = False

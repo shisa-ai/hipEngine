@@ -1055,6 +1055,7 @@ class MuseGlimmerResidentSession:
         self, token_ids: Sequence[int], tap_layers: Sequence[int],
         tap_sink: Callable[[np.ndarray, int], None] | None = None,
         *, start: int = 0, check_stop: Callable[[], None] | None = None,
+        staged_sink: tuple[DeviceBuffer, Callable[[int, int], None]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Prompt pass capturing layer-input taps; returns (last logits, taps).
 
@@ -1063,8 +1064,11 @@ class MuseGlimmerResidentSession:
         chunk's taps go to ``tap_sink(taps, position_offset)`` as they are
         produced and the returned taps are empty: the whole-prompt array is
         n_taps * n_embd * 4 bytes per token (~35 GB of host memory at 256K).
-        ``start`` resumes after a cached prefix as in :meth:`prefill`; taps
-        then cover positions ``start`` onward only.
+        With ``staged_sink=(buffer, consume)``, fitting chunks instead write
+        BF16 rows directly into the borrowed device buffer. ``consume(count,
+        position_offset)`` runs before reuse. ``tap_sink`` remains the host
+        fallback for unsupported kernels or larger chunks. ``start`` resumes
+        after a cached prefix as in :meth:`prefill`.
         """
 
         self._require_open()
@@ -1073,6 +1077,16 @@ class MuseGlimmerResidentSession:
             raise ValueError("prefill needs a non-empty 1-D token sequence")
         if ids.size > self.max_context:
             raise ValueError("prompt exceeds the KV cache")
+        tap_layers = tuple(map(int, tap_layers))
+        if len(set(tap_layers)) != len(tap_layers) or any(i < 0 or i >= self.config.n_layers for i in tap_layers):
+            raise ValueError('prompt tap layers must be distinct layer inputs within the target')
+        copy_rows = None
+        if staged_sink is not None:
+            if tap_sink is None:
+                raise ValueError('staged prompt taps require a host fallback')
+            destination, consume = staged_sink
+            if tap_layers and is_registered(KernelKey(self.backend, 'bf16_copy_strided_rows', 'bf16')):
+                copy_rows = resolve(backend=self.backend, layer='bf16_copy_strided_rows', quant='bf16')
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
         tap_chunks: list[np.ndarray] = []
@@ -1083,8 +1097,19 @@ class MuseGlimmerResidentSession:
             workspace_owner=self._prefill_fullgemm_workspace,
         ):
             for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
+                rows, hidden = end - begin, self.config.n_embd
+                stride = len(tap_layers) * hidden
+                if copy_rows is not None and rows * stride * 2 <= destination.nbytes:
+                    def write_tap(src, slot):
+                        copy_rows(src, destination.ptr, rows, hidden, stride, slot * hidden, runtime=self.runtime)
+
+                    logits, _ = self._forward_block(
+                        ids[begin:end], position_offset=begin, tap_layers=tap_layers, tap_writer=write_tap,
+                    )
+                    consume(rows, begin)
+                    continue
                 logits, taps = self._forward_block(
-                    ids[begin:end], position_offset=begin, tap_layers=tap_layers
+                    ids[begin:end], position_offset=begin, tap_layers=tap_layers,
                 )
                 if tap_sink is not None:
                     tap_sink(taps, begin)
@@ -1327,8 +1352,8 @@ class MuseGlimmerResidentSession:
     def _forward_block(
         self, ids: np.ndarray, *, position_offset: int,
         tap_layers: Sequence[int] | None = None, all_logits: bool = False,
-        exact_multirow: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+        exact_multirow: bool = False, tap_writer: Callable[[int, int], None] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None] | np.ndarray:
         cfg, rt = self.config, self.runtime
         # Verification uses decode attention splits. Only the fast verifier
         # substitutes INT8 arithmetic for eligible decode projections.
@@ -1374,7 +1399,7 @@ class MuseGlimmerResidentSession:
 
         tap_index = {int(layer): i for i, layer in enumerate(tap_layers or ())}
         tap_buf = None
-        if tap_index:
+        if tap_index and tap_writer is None:
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
             n_taps = len(tap_layers)
@@ -1393,10 +1418,13 @@ class MuseGlimmerResidentSession:
             is_swa = cfg.swa_pattern[layer]
             if layer in tap_index:
                 slot = tap_index[layer]
-                bf16_to_f32(
-                    src.ptr, tap_buf.ptr + slot * tokens * hidden * 4,
-                    tokens * hidden, runtime=rt,
-                )
+                if tap_writer is not None:
+                    tap_writer(src.ptr, slot)
+                else:
+                    bf16_to_f32(
+                        src.ptr, tap_buf.ptr + slot * tokens * hidden * 4,
+                        tokens * hidden, runtime=rt,
+                    )
             if not self._exact_multirow:
                 gemma4_rmsnorm_f32w_bf16(
                     src.ptr, self.loaded.ptr(p + "attn_norm.weight"), self.normed.ptr,
@@ -1589,6 +1617,8 @@ class MuseGlimmerResidentSession:
         logits = np.ascontiguousarray(logits_host, dtype=np.float32)
         if tap_layers is None:
             return logits[0] if not all_logits else logits
+        if tap_writer is not None:
+            return (logits if all_logits else logits[0]), None
         if len(tap_layers) == 0:
             return (logits if all_logits else logits[0]), np.empty((tokens, 0, hidden), dtype=np.float32)
         assert tap_buf is not None

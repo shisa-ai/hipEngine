@@ -61,15 +61,18 @@ class _CycleCounters:
 
 
 def _inject_prompt_taps(
-    drafter: Any, window: int, prompt_length: int, taps: np.ndarray, begin: int,
+    drafter: Any, window: int, prompt_length: int, taps: np.ndarray | int, begin: int,
 ) -> None:
-    """Inject one prefill chunk's taps unless it lies before the last window."""
-    tokens = int(taps.shape[0]) if hasattr(taps, "shape") else len(taps)
+    """Inject host taps or a count of staged BF16 rows in the final window."""
+    tokens = taps if isinstance(taps, int) else len(taps)
     end = int(begin) + tokens
     if int(window) > 0 and int(prompt_length) - end > int(window):
         drafter.skip_to(end)
         return
-    drafter.inject(taps, begin)
+    if isinstance(taps, int):
+        drafter.inject_staged(tokens, begin)
+    else:
+        drafter.inject(taps, begin)
 
 
 class DrafterRows(CopiedRows):
@@ -189,8 +192,9 @@ class MuseGlimmerDFlashTextProvider:
             )
         if dcfg.head_dim != session.config.head_dim:
             raise ValueError("draft head_dim does not match the target")
-        if max(dcfg.target_layers) > session.config.n_layers:
-            raise ValueError("draft target_layers exceed the target depth")
+        if (not dcfg.target_layers or len(set(dcfg.target_layers)) != len(dcfg.target_layers)
+                or min(dcfg.target_layers) < 0 or max(dcfg.target_layers) >= session.config.n_layers):
+            raise ValueError("draft target_layers must name distinct layer inputs within the target")
         if self.candidate_budget > dcfg.block_size - 1:
             raise ValueError(
                 f"candidate budget {self.candidate_budget} exceeds the trained "
@@ -359,12 +363,14 @@ class MuseGlimmerDFlashTextProvider:
         # remaining chunks contiguous.
         window = int(getattr(dcfg, "sliding_window", 0) or 0)
         prompt_length = len(prompt_ids)
+        def inject_prompt(taps, begin):
+            _inject_prompt_taps(drafter, window, prompt_length, taps, begin)
+
+        destination = drafter.tap_destination
+        staged = {'staged_sink': (destination, inject_prompt)} if destination is not None else {}
         logits, _ = session.prefill_with_taps(
-            prompt_ids, tap_layers,
-            tap_sink=lambda taps, begin: _inject_prompt_taps(
-                drafter, window, prompt_length, taps, begin,
-            ),
-            start=reused, check_stop=lambda: raise_if_generation_stop_requested(request),
+            prompt_ids, tap_layers, tap_sink=inject_prompt, start=reused,
+            check_stop=lambda: raise_if_generation_stop_requested(request), **staged,
         )
         self.counters.target_forwards += 1
         length = len(prompt_ids)
