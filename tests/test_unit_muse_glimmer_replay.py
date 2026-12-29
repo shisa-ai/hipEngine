@@ -88,6 +88,22 @@ def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, selected):
     assert fallback.called
 
 
+def test_draft_preparation_is_local_to_matching_projection_group(monkeypatch):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.runtime, d.backend = Mock(), 'hip_gfx1100'
+    d._weights = {name: object() for name in ('q', 'k', 'v')}
+    verifier = Mock()
+    verifier.fits.side_effect = [True, False, True, False, True, True]
+    fallback = Mock()
+    monkeypatch.setattr(draft, 'launch_gguf_linear_exact_rows', fallback)
+    for _ in range(2):
+        d._linear_group(1, 16, 512, [('q', 2, 128), ('k', 3, 32), ('v', 4, 32)], verifier)
+    assert [call.kwargs['prepared'] for call in verifier.linear.call_args_list] == [False, False, False, True]
+    assert fallback.call_count == 2
+
+
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
     from hipengine.runtime import muse_glimmer as module
     from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec

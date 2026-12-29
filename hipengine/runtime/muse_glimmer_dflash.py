@@ -233,12 +233,19 @@ class MuseGlimmerDFlashDrafter:
             use_wmma_prefill=True,
         )
 
+    def _linear_group(self, x, rows, inf, projections, verifier):
+        """Only consecutive projections of this immutable input share scratch."""
+        prepared = False
+        for name, out, outf in projections:
+            prepared = self._linear(x, name, out, rows, inf, outf, verifier=verifier, prepared=prepared)
+
     def _linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int,
-                f32_out: bool = False, f32_in: bool = False, *, verifier: UniformVerifier | None = None) -> None:
+                f32_out: bool = False, f32_in: bool = False, *, verifier: UniformVerifier | None = None,
+                prepared: bool = False) -> bool:
         weight = self._weight(name)
         if verifier is not None and not (f32_in or f32_out) and verifier.fits(weight, rows, inf, outf):
-            verifier.linear(weight, x, out, rows, inf, outf, runtime=self.runtime)
-            return
+            verifier.linear(weight, x, out, rows, inf, outf, prepared=prepared, runtime=self.runtime)
+            return True
         # Weight-amortized row-independent owners (Q4 rowtile ~198 GB/s; Q5/Q6
         # parent-parity rowtile). Measured far faster than the small-batch WMMA
         # prefill at the draft's row counts on gfx1151 (Q4 37->198 GB/s, Q5 head
@@ -250,6 +257,8 @@ class MuseGlimmerDFlashDrafter:
             output_dtype="f32" if f32_out else "bf16",
             backend=self.backend, runtime=self.runtime,
         )
+
+        return False
 
     # -- lifecycle ---------------------------------------------------------
     @property
@@ -533,11 +542,13 @@ class MuseGlimmerDFlashDrafter:
                 )
                 attn_in = self.conv_out.ptr
                 attn_dynamic = self.conv_dyn.ptr
-            linear(attn_in, p + "attn_q.weight", self.q_bf16.ptr, tokens, h, q_dim)
-            linear(attn_in, p + "attn_k.weight", self.k_bf16.ptr, tokens, h, kv_dim)
+            self._linear_group(attn_in, tokens, h, (
+                (p + "attn_q.weight", self.q_bf16.ptr, q_dim),
+                (p + "attn_k.weight", self.k_bf16.ptr, kv_dim),
+                (p + "attn_v.weight", self.v_bf16.ptr, kv_dim),
+            ), verifier)
             bf16_to_f32(self.q_bf16.ptr, self.q_f32.ptr, tokens * q_dim, runtime=rt)
             bf16_to_f32(self.k_bf16.ptr, self.k_f32.ptr, tokens * kv_dim, runtime=rt)
-            linear(attn_in, p + "attn_v.weight", self.v_bf16.ptr, tokens, h, kv_dim)
             gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
                 self.q_f32.ptr, self.k_f32.ptr,
                 self._ptr(p + "attn_q_norm.weight"), self._ptr(p + "attn_k_norm.weight"),
@@ -593,8 +604,10 @@ class MuseGlimmerDFlashDrafter:
                 )
                 ffn_in = self.conv_out.ptr
                 ffn_dynamic = self.conv_dyn.ptr
-            linear(ffn_in, p + "ffn_gate.weight", self.ff_gate.ptr, tokens, h, cfg.n_ff)
-            linear(ffn_in, p + "ffn_up.weight", self.ff_up.ptr, tokens, h, cfg.n_ff)
+            self._linear_group(ffn_in, tokens, h, (
+                (p + "ffn_gate.weight", self.ff_gate.ptr, cfg.n_ff),
+                (p + "ffn_up.weight", self.ff_up.ptr, cfg.n_ff),
+            ), verifier)
             silu_mul_separate_out_bf16(
                 self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff,
                 runtime=rt,
