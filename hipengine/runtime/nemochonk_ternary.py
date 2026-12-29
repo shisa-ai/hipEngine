@@ -117,7 +117,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
     def reserve(self, max_tokens: int) -> int:
         spec, tokens = self.spec, min(max_tokens, _MAX_BATCH)
         if tokens > self._reserved:
-            for key in ("ternary.staged", "ternary.hidden", "ternary.inputs", "ternary.weights"):
+            for key in ("ternary.staged", "ternary.hidden", "ternary.groups", "ternary.inputs", "ternary.weights"):
                 if key in self.ptrs:
                     self.allocator.free(self.ptrs.pop(key))
             inputs = max((shape[1] for shape in self._shapes.values()), default=512)
@@ -127,6 +127,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                 pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
             self._hidden = self._alloc(
                 "ternary.hidden", _ROUTED_TOKENS * spec.num_experts_per_tok * spec.expert_hidden_dim * 4)
+            self._groups = self._alloc("ternary.groups", _ROUTED_TOKENS * spec.num_experts_per_tok * 4 * 4)
             if tokens >= _BF16_ROWS:
                 self._inputs = self._alloc("ternary.inputs", -(-tokens // 128) * 128 * inputs * 2)
                 self._weights = self._alloc("ternary.weights", max(n * k for n, k in self._shapes.values()) * 2)
@@ -406,6 +407,9 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                                    **options)
         if tokens <= _ROUTED_TOKENS:
             routed = dict(ids=ws["router_ids"], jobs=pairs, **options)
+            if tokens > 1:  # Neighbouring tokens of one text repeat a third of their experts and more.
+                ternary_g128.ternary_share_jobs(ws["router_ids"], self._groups, pairs, **options)
+                routed.update(groups=self._groups, jobs_per_row=routes)
             for tier in up.tiers:
                 ternary_g128.ternary_product(tier.kind, self._staged, tier.weight, self._hidden, inner, latent,
                                              row_scale=tier.scale, id_map=tier.id_map, jobs_per_x=routes, clamp=clamp,
