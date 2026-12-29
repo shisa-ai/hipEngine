@@ -49,6 +49,22 @@ def test_verify_lm_head_rowtile_chunked_splits_large_packed_rows(monkeypatch: py
     ]
 
 
+def test_chunks_of_a_draft_that_scores_fewer_tokens_stay_contiguous(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = object.__new__(runner_mod.Qwen35GGUFResidentSession)
+    session.runner = SimpleNamespace(hidden_size=64, vocab_size=128, backend="hip_gfx1100")
+    calls = []
+    monkeypatch.setattr(
+        runner_mod.Qwen35GGUFResidentSession, "_verify_lm_head_rowtile",
+        lambda self, hidden, out, rows, *, scored, **_: calls.append((out, rows, scored)) or True)
+    monkeypatch.setattr(
+        runner_mod.Qwen35GGUFResidentSession, "_verify_lm_head_rowtile_max_rows", lambda self: 4)
+
+    assert session._verify_lm_head_rowtile_chunked(0x100000, 0x200000, 7, scored=32)
+    # The selector reads rows as wide as the tokens that were scored.
+    assert calls[0] == (0x200000, calls[0][1], 32)
+    assert calls[1:] == [(0x200000 + calls[0][1] * 32 * 4, 7 - calls[0][1], 32)]
+
+
 def test_verify_lm_head_rowtile_chunked_ignores_retired_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

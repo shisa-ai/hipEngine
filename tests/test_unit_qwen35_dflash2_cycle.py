@@ -15,7 +15,7 @@ from hipengine.speculative import dflash2_cycle as cycle
 def _case(monkeypatch, *, wrong_at, on_device=True):
     """A target that always continues n -> n+1; draft ``wrong_at`` misses."""
     appended, freed, allocated = [], [], []
-    native = NS(block_size=8, ctx_len=0, sliding_window=2048,
+    native = NS(block_size=8, vocab_size=1000, ctx_len=0, sliding_window=2048,
                 config=NS(target_layer_ids=(0, 2), mask_token_id=0))
 
     def append(ptrs, rows, positions, *, tap_dtype):
@@ -36,7 +36,7 @@ def _case(monkeypatch, *, wrong_at, on_device=True):
     session.prefill = prefill
     session._commit_verify_linear_state_row = lambda k, position: setattr(session, "position", position)
 
-    def propose(_session, _native, _ids, bonus, _runtime):
+    def propose(_session, _native, _ids, bonus, _runtime, _scored=None):
         return [bonus + i + 1 if i != wrong_at else 9 for i in range(7)]
 
     def verify(_session, tokens, **kwargs):
@@ -98,7 +98,7 @@ def test_cycle_accounts_for_blocks_of_different_lengths(monkeypatch):
     session, native, appended, _, _ = _case(monkeypatch, wrong_at=7)
     lengths, sizes = iter([2, 7, 1, 4, 7, 7]), []
 
-    def propose(_session, _native, _ids, bonus, _runtime):
+    def propose(_session, _native, _ids, bonus, _runtime, _scored=None):
         sizes.append(next(lengths))
         return [bonus + i + 1 for i in range(sizes[-1])]
 
@@ -124,6 +124,32 @@ def test_long_prompt_captures_only_the_draft_window(monkeypatch):
     assert (seen[0].start_row, seen[0].rows) == (7, 5)
     assert {b.nbytes for b in allocated} == {5 * 4 * 2}
     assert appended == [(5, "bf16")] and native.ctx_len == 12
+
+
+@pytest.mark.parametrize("chunk, reads", [
+    (None, [(0, 23, 18, 5)]),
+    # The target reads every chunk, the drafter gets the last five tokens only.
+    (8, [(0, 8, None, 0), (8, 16, None, 0), (16, 23, 18, 5)]),
+    (10, [(0, 10, None, 0), (10, 19, 18, 1), (19, 23, 19, 4)]),  # No chunk is shorter than four tokens.
+])
+def test_a_prompt_is_read_in_the_chunks_of_the_target(monkeypatch, chunk, reads):
+    session, native, appended, _, _ = _case(monkeypatch, wrong_at=0)
+    native.sliding_window, session.runner.weights = 5, NS(config=NS(ssm_conv_kernel=4))
+    seen, done, inner = [], [], session.prefill
+
+    def prefill(ids, **kwargs):
+        taps = kwargs.get("dflash2_capture")
+        seen.append((kwargs.get("resume", 0), len(ids), *((None, 0) if taps is None else (taps.start_row, taps.rows))))
+        assert kwargs["return_logits"] is (len(ids) == 23)
+        return inner(ids, **kwargs)
+
+    session.prefill = prefill
+    run = NS(start=0, take=lambda at, most: most, done=done.append)
+    probe = cycle._read_prompt(session, native, tuple(range(23)), [0, 2], NS(device_synchronize=lambda: None),
+                               run, return_logits=True, chunk=chunk)
+    assert seen == reads and probe.token_id == 100
+    assert sum(rows for rows, _ in appended) == 5 and native.ctx_len == 23
+    assert done == [23]  # A state is stored where the run wants it, not after every chunk.
 
 
 @pytest.mark.parametrize("start_row", [0, 3, 4, 7])
@@ -210,7 +236,7 @@ def _run_controlled(monkeypatch, request, accuracy):
 
     session._commit_verify_linear_state_row = commit
 
-    def propose(_session, _native, _ids, root, _runtime):
+    def propose(_session, _native, _ids, root, _runtime, _scored=None):
         history, drafts = committed + [root], []
         for _ in range(7):
             guess = int(np.argmax(_logits(history))) if rng.random() < accuracy else 5

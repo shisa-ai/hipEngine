@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hipengine.generation.qwen4_dflash2 import COMMON_TOKENS, Qwen4DFlash2Draft, chain_length
+from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft, chain_length
+from hipengine.speculative.draft_vocab import DEFAULT_PREFIX_SIZE as COMMON_TOKENS
 from hipengine.speculative.registry import register_builtin_speculative_providers, resolve_speculative_provider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 

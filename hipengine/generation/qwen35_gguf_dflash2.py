@@ -270,7 +270,8 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
             runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run,
-            copies=CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=self.target.tokenizer))
+            copies=CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=self.target.tokenizer),
+            chunk=getattr(self.target, "single_request_max_prefill_chunk_tokens", None))
         with contextlib.closing(run), contextlib.closing(steps):
             for update in steps:
                 yield None if update is None else control.annotate(update)

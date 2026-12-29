@@ -16,17 +16,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DEN
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
+from hipengine.speculative.draft_vocab import common_tokens
 
 
 # What a cycle costs before its first verified row, in units of one more row.
 # RX 7900 XTX, UD-IQ3_XXS: 12.0 to 17.8 ms for 2 to 8 rows, and 4 ms of drafting.
 # Radeon 8060S, UD-Q4_K_XL: 24 to 40 ms and 7 ms; 5, 7, 10 and 14 were tried there.
 FIXED_ROWS = {'gfx1100': 14.0, 'gfx1151': 7.0}
-
-
-COMMON_TOKENS = 98_304
-RECENT_TOKENS = 32
-MOST_RARE = 1
 
 
 def chain_length(scores, limit, fixed_rows=FIXED_ROWS['gfx1100']):
@@ -209,12 +205,7 @@ class Qwen4DFlash2Draft:
         self.scored_tokens = None
 
     def prepare_draft_vocabulary(self, committed, *, anchor):
-        """Score only the first rows of the vocabulary, unless the text uses the others.
-
-        They hold the more common tokens. A draft that is not among them is lost.
-        """
-        rare = sum(token >= COMMON_TOKENS for token in committed[-RECENT_TOKENS:])
-        self.scored_tokens = COMMON_TOKENS if rare <= MOST_RARE and COMMON_TOKENS < self.model.vocab_size else None
+        self.scored_tokens = common_tokens(committed, self.model.vocab_size)
 
     def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
         m = self.model

@@ -123,7 +123,7 @@ class _Session:
 
 def _drafter(session):
     memory = session.runtime
-    native = NS(block_size=8, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1, runtime=memory,
+    native = NS(block_size=8, vocab_size=1000, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1, runtime=memory,
                 max_context_len=KV_ROWS, config=NS(target_layer_ids=(0,), mask_token_id=0),
                 ctx_k=[DeviceBuffer(memory.malloc(KV_ROWS * 4), KV_ROWS * 4)],
                 ctx_v=[DeviceBuffer(memory.malloc(KV_ROWS * 2), KV_ROWS * 2)])
@@ -200,7 +200,7 @@ class _Rig:
                   layer_output_hidden_device={0: 1})
 
     @staticmethod
-    def propose(session, native, _ids, root, _runtime):
+    def propose(session, native, _ids, root, _runtime, _scored=None):
         native.check()
         history, drafts = session.kv[:session.position].tolist() + [root], []
         for i in range(7):

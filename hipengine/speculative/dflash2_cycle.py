@@ -32,8 +32,9 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
 )
 from hipengine.runtime.gguf_native_spec_cycle import verify_qwen35_gguf_native_b2_target
-from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets
+from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets, _chunk_ranges
 from hipengine.speculative.draft_policy import CopyDrafts
+from hipengine.speculative.draft_vocab import DEFAULT_WINDOW, common_tokens
 
 STAGES = ("draft", "verify", "commit", "append")
 
@@ -62,13 +63,31 @@ class RawArgmaxControl:
         return len(self.output_ids) >= self.max_new_tokens
 
 
+def _window_start(native, end: int) -> int:
+    """The first token that a draft after ``end`` tokens can see."""
+    window = int(native.sliding_window)
+    return max(0, end - window) if window > 0 else 0
+
+
 def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
-                       return_logits: bool = False, start: int = 0):
-    """Prefill the target from ``start``, where it and the drafter stand, and feed the drafter its tap rows."""
+                       return_logits: bool = False, start: int = 0, first: int | None = None):
+    """Prefill the target from ``start``, where it and the drafter stand, and feed the drafter its tap rows.
+
+    The drafter gets the rows from ``first`` on, without it the last of its window. It gets none
+    if the prompt ends before that.
+    """
     hidden_size = int(session.runner.hidden_size)
     total = len(prompt_ids)
-    window = int(native.sliding_window)
-    first = max(start, total - window) if window > 0 else start
+    if first is None:
+        first = _window_start(native, total)
+    if first >= total:
+        probe = session.prefill(
+            prompt_ids, use_bulk=True, return_logits=return_logits, **({"resume": start} if start else {}))
+        if not start:
+            native.reset_context()
+        native.skip_to(total)
+        return probe
+    first = max(start, first)
     rows = total - first
     nbytes = rows * hidden_size * DType.BF16.itemsize
     buffers = {}
@@ -94,14 +113,21 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
             free(buffer, runtime=runtime)
 
 
-def _read_prompt(session, native, prompt_ids, tap_layers, runtime, run, *, return_logits: bool):
-    """Prefill what ``run`` has not put back, and stop where it wants to store the state."""
+def _read_prompt(session, native, prompt_ids, tap_layers, runtime, run, *, return_logits: bool,
+                 chunk: int | None = None):
+    """Prefill what ``run`` has not put back, and stop where it wants to store the state.
+
+    ``chunk`` is how many tokens the target reads fastest at a time; without it, as many as its scratch holds.
+    """
     at, total = run.start, len(prompt_ids)
+    least = int(session.runner.weights.config.ssm_conv_kernel) if chunk else 1
     while at < total:
         end = at + run.take(at, total - at)
-        probe = _prefill_with_taps(
-            session, native, prompt_ids[:end], tap_layers, runtime,
-            return_logits=return_logits and end == total, start=at)
+        first = _window_start(native, end)
+        for start, stop in _chunk_ranges(end - at, max(least, chunk or total), min_chunk_size=least):
+            probe = _prefill_with_taps(
+                session, native, prompt_ids[:at + stop], tap_layers, runtime,
+                return_logits=return_logits and at + stop == total, start=at + start, first=first)
         run.done(end)
         at = end
     return probe
@@ -118,8 +144,11 @@ def _confident_prefix(scores) -> int:
     return max(1, int((np.cumprod(confidence) >= MIN_PREFIX_CONFIDENCE).sum()))
 
 
-def _propose(session, native, ids_buf, bonus: int, runtime) -> list[int]:
-    """Draft the full trained block and return the selector's confident prefix."""
+def _propose(session, native, ids_buf, bonus: int, runtime, scored: int | None = None) -> list[int]:
+    """Draft the full trained block and return the selector's confident prefix.
+
+    ``scored`` leaves out all but that many first tokens of the vocabulary.
+    """
     runner = session.runner
     block = native.block_size
     tokens = np.full(block, native.config.mask_token_id, dtype=np.int64)
@@ -133,14 +162,15 @@ def _propose(session, native, ids_buf, bonus: int, runtime) -> list[int]:
     hidden = native.forward_device(
         np.arange(native.ctx_len + block, dtype=np.int32))
     if not session._verify_lm_head_rowtile_chunked(
-        hidden, native.logits.ptr, block - 1, runtime=runtime
+        hidden, native.logits.ptr, block - 1, runtime=runtime, scored=scored
     ):
+        scored = None
         launch_gguf_linear(
             runner.weights.root("lm_head"), hidden, native.logits.ptr, rows=block - 1,
             in_features=runner.hidden_size, out_features=runner.vocab_size,
             activation_dtype=GGUF_ACTIVATION_BF16, output_dtype=GGUF_OUTPUT_F32,
             runtime=runtime)
-    path, scores = native.select(hidden, None, native.logits.ptr, np.asarray([bonus], np.int32))
+    path, scores = native.select(hidden, None, native.logits.ptr, np.asarray([bonus], np.int32), scored=scored)
     return [int(token) for token in path[:_confident_prefix(scores)]]
 
 
@@ -177,7 +207,8 @@ def run_dflash2_cycle(*args, **kwargs) -> dict:
 
 
 def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
-                       candidate_budget=None, control=None, run=None, copies: CopyDrafts | None = None):
+                       candidate_budget=None, control=None, run=None, copies: CopyDrafts | None = None,
+                       chunk: int | None = None):
     """Yield ``None`` after prefill, then an update per committed group of tokens.
 
     ``candidate_budget`` caps the verified prefix, which also ends early where
@@ -185,7 +216,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     With ``copies``, text that repeats is copied up to the same cap. The drafter does
     not run for it: all it keeps are the target's rows of the accepted tokens.
     ``run`` is the ``PromptRun`` of this prompt, which put back what was stored of it.
-    Without one the whole prompt is read.
+    Without one the whole prompt is read, ``chunk`` tokens at a time.
     """
     tap_layers = [int(layer) for layer in native.config.target_layer_ids]
     trained = int(native.block_size) - 1
@@ -222,7 +253,8 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     if not run.start:
         session.reset()
     probe = _read_prompt(
-        session, native, prompt_ids, tap_layers, runtime, run, return_logits=control.needs_prefill_logits)
+        session, native, prompt_ids, tap_layers, runtime, run, return_logits=control.needs_prefill_logits,
+        chunk=chunk)
     yield None  # Let the service handle cancellation after prefill.
     if max_new_tokens < 1:
         yield update(True)
@@ -230,13 +262,16 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     root = control.select(
         int(probe.token_id), lambda: np.asarray(probe.logits, dtype=np.float32).reshape(-1))
     yield update(control.finished)
+    recent = [int(token) for token in prompt_ids[-DEFAULT_WINDOW:]]
     ids_buf = malloc(int(native.block_size) * 8, runtime=runtime)
     try:
         while not control.finished:
             marks = [time.perf_counter()]
             left = max(1, max_new_tokens - len(control.output_ids))
             copied = () if copies is None else copies.propose(control.output_ids, min(n_verify, left), sure=True)
-            drafts = list(copied) or _propose(session, native, ids_buf, root, runtime)[:n_verify]
+            drafts = list(copied) or _propose(
+                session, native, ids_buf, root, runtime,
+                common_tokens([*recent, *control.output_ids], native.vocab_size))[:n_verify]
             marks.append(time.perf_counter())
             start_pos = int(session.position)
             verified = verify_qwen35_gguf_native_b2_target(

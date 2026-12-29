@@ -29418,7 +29418,8 @@ class Qwen35GGUFResidentSession:
         )
 
     def _verify_lm_head_rowtile(
-        self, hidden_ptr: int, out_ptr: int, rows: int, *, stream: int = 0, runtime=None
+        self, hidden_ptr: int, out_ptr: int, rows: int, *, stream: int = 0, runtime=None,
+        scored: int | None = None,
     ) -> bool:
         """Weight-amortized small-B (rows 2-8) verify lm-head GEMV.
 
@@ -29427,6 +29428,7 @@ class Qwen35GGUFResidentSession:
         over-read). Bit-exact vs the per-row decode kernel
         (tests/test_live_gguf_q6_k_t16_rowtile_gemv.py). Returns True if it handled the
         GEMV; False means the caller should fall back to launch_gguf_linear.
+        ``scored`` stops after that many first tokens, and rows are then that wide.
         """
 
         if rows < 2 or rows > 8 or self.runner is None or self.runner.weights is None:
@@ -29470,7 +29472,7 @@ class Qwen35GGUFResidentSession:
             out_ptr,
             rows,
             self.runner.hidden_size,
-            self.runner.vocab_size,
+            scored or self.runner.vocab_size,
             stream=stream,
             runtime=runtime,
         )
@@ -29522,9 +29524,11 @@ class Qwen35GGUFResidentSession:
         return max_rows if 2 <= max_rows <= 8 else 0
 
     def _verify_lm_head_rowtile_chunked(
-        self, hidden_ptr: int, out_ptr: int, rows: int, *, stream: int = 0, runtime=None
+        self, hidden_ptr: int, out_ptr: int, rows: int, *, stream: int = 0, runtime=None,
+        scored: int | None = None,
     ) -> bool:
         rows = int(rows)
+        extent = {} if scored is None else {"scored": int(scored)}
         if rows <= 0:
             raise ValueError("rows must be positive")
         primitive_max_rows = self._verify_lm_head_rowtile_max_rows()
@@ -29549,9 +29553,10 @@ class Qwen35GGUFResidentSession:
                 rows,
                 stream=stream,
                 runtime=runtime,
+                **extent,
             )
         hidden_row_nbytes = int(self.runner.hidden_size) * DType.BF16.itemsize
-        logits_row_nbytes = int(self.runner.vocab_size) * DType.FP32.itemsize
+        logits_row_nbytes = int(scored or self.runner.vocab_size) * DType.FP32.itemsize
         row_offset = 0
         for chunk_rows in _small_b_rowtile_chunks(rows, max_chunk=max_chunk):
             if int(chunk_rows) < 2:
@@ -29562,6 +29567,7 @@ class Qwen35GGUFResidentSession:
                 int(chunk_rows),
                 stream=stream,
                 runtime=runtime,
+                **extent,
             )
             if not handled:
                 return False
