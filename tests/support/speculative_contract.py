@@ -366,6 +366,8 @@ def laguna(monkeypatch, tmp_path):
             pass
 
     class Cycle:
+        max_copied = 7
+
         def __init__(self, target, drafter):
             self.target = target
 
@@ -373,9 +375,9 @@ def laguna(monkeypatch, tmp_path):
             self.target.history = [int(i) for i in ids]
             return NS(next_token_id=int(np.argmax(target_scores(self.target.history))), next_token_logit=1.0)
 
-        def run_cycle(self, root, *, remaining_decode, stop_token_ids=()):
+        def run_cycle(self, root, *, remaining_decode, stop_token_ids=(), copied=()):
             history = [*self.target.history, int(root)]
-            candidates = drafts.after(history, 4)
+            candidates = list(copied) or drafts.after(history, 4)
             visible, accepted = [], 0
             for candidate in candidates:
                 token = int(np.argmax(target_scores(history)))
