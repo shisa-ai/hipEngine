@@ -4,7 +4,7 @@ owns: gfx1100 Muse Glimmer 1.5 Citri comparison, experiment sequence and accepta
 ---
 # gfx1100 Glimmer 1.5: Citri optimization campaign
 
-Opened 2026-12-29 against hipEngine `8999d5705c`. **Reduce the cost of a target pass and increase the number of useful tokens it commits.** Start with a lossless compact Q4_K representation and an eight-row proposal tree. Both can be tested before changing activation precision. The larger bet is a dedicated sixteen-row integer matrix verifier that reads the weights once. Keep the original path for general Q4_K.
+Opened 2026-12-29 against hipEngine `8999d5705c`. **The fast verifier now shares one compact weight layout with prefill and ordinary decode.** It checks a sixteen-row proposal tree in one pass. The [uncached W7900 comparison](#compact-fast-verifier-and-uncached-comparison) still shows a gap to Citri, mostly in time per round. Use `production` or `strict` for ordinary greedy arithmetic. `fast` can change the generated text.
 
 The goal is to match or beat the best engine on the **same device, model files, workload and quality bar**. Citri is the primary comparator, Enigma the same-weight reference and the llama.cpp forks sources of HIP techniques. These are research notes, not release benchmark rows. The RX 7900 XTX failed firmware resume even after targeted recovery; use the isolated W7900 until the XTX is operational. Do not convert W7900 results into XTX claims.
 
@@ -144,6 +144,20 @@ Since `3f32f4a894`, the fast drafter [shares preparation across generated K/V](.
 | Citri with Enigma patches | 243.09 | 126.83 | 148.71 | 30.324 | 44.752 |
 
 `rocprofv3 --kernel-trace` on the warm compact code request measured 23.84 ms per round in target projections. Reading their 14,082,671,616 bytes once at 864 GB/s would take 16.30 ms, a theoretical lower bound. Draft projections took 3.10 ms for INT8 and another 1.47 ms for the convolution coefficients. That last kernel computes a 32-row tile for 16 rows. These are summed GPU durations, not interchangeable with Citri's host-side verification timer.
+
+### Full tiles and prompt handoff
+
+At `14b5858b27`, `LLM.generate_speculative_detailed` took 50.147 s for all 42 requests (median pass 16.711 s). On the 39 requests of equal output length above, decode reached **123.52 tokens/s** at 34.992 ms per round, including drafting. Wall time was 48.615 s. The mixed JA/EN prompt beat both Citri builds at 314.60 tokens/s, but Japanese alone reached only 149.64. The latter needed 72 rounds versus 45 for Citri and 51 for patched Citri. The generated sequences differed.
+
+Each row below is a separate alternating W7900 comparison against the preceding implementation, with the [same 42 requests](../../benchmarks/experiments/2026-12-29-glimmer-int8tree-pcbWUqlIiJO0.md). All fast output IDs matched within each pair. The draft changed which paths it proposed, not which tokens the target selected.
+
+| Change | Total wall (s) | What changed |
+| --- | ---: | --- |
+| [Compute the draft's 16-row convolution coefficients without padding to 32](../../benchmarks/experiments/2026-12-29-glimmer-conv16-4FGLx1h9ScXW.md) | 54.176 → 52.909 | 1,197 → 1,191 rounds. Different draft rounding helped two prompts and hurt two others. |
+| [Group full-tile projections](../../benchmarks/experiments/2026-12-29-glimmer-projgroup-EQgbRkDDa8YD.md) | 52.862 → 51.263 | 417 → 209 target projection launches per round. Gold checks matched the compact verifier above. |
+| [Pass prompt features directly to the drafter on device](../../benchmarks/experiments/2026-12-29-glimmer-prompt-taps-6WFAl2HCU2KV.md) | 51.341 → 50.253 | Mean wall time outside decode fell by 82.0 ms per 512-token request. Decode was essentially unchanged. |
+
+Sharing [one activation tile across gate and up](../../benchmarks/experiments/2026-12-29-glimmer-pairtile-qrfYYFJYeyI9.md) and [exchanging packed words across half-waves](../../benchmarks/experiments/2026-12-29-glimmer-weightword-PRmIv9u064w2.md) both lost on all three passes. The latter reduced loads and register use, but neither change made generation faster.
 
 ### Where the time went
 
