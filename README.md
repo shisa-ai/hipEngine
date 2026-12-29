@@ -219,7 +219,7 @@ recomputed. [Results and retention guidance](benchmarks/README.md#current-defaul
 
 ## Limits
 
-- hipEngine uses one GPU per process; multi-GPU inference is not implemented.
+- Each GPU holds one model, and a model cannot be split across GPUs.
 - Speculative decoding depends on the model and cache format. Compact DMS
   supports one request at a time. Check [MTP serving](docs/MTP-SERVING.md)
   before enabling it for a batch.
@@ -310,6 +310,24 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 Point any client that accepts a custom OpenAI base URL at
 `http://127.0.0.1:8000/v1`. See the [server guide](docs/API.md) for API keys,
 streaming, tools, structured output, and model capability checks.
+
+### Run several models
+
+With more than one GPU, add models to the running server. They share its address,
+and clients choose one with the `model` field. Until the next release, this needs
+a source checkout.
+
+```bash
+hipengine add /path/to/another-model.gguf --served-model-name other
+hipengine ps
+hipengine unload other
+hipengine remove other
+```
+
+`add` uses a free GPU, or the one you name with `--gpu`. `unload` frees the GPU
+until a request needs the model again. If no GPU is free, a request can replace an
+idle model; use `--pin` to keep one loaded. See the
+[server guide](docs/API.md#several-models) for a configuration file and other options.
 
 ## Chat in your terminal
 
