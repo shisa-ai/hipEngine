@@ -62,6 +62,16 @@ class Settings:
         return {**body, **self.extra_body}
 
 
+def refusal(client: ChatClient, settings: Settings, item: Item) -> str | None:
+    """Why the server does not answer this item, or None when it does."""
+
+    try:
+        client.chat({**settings.body(item), "max_tokens": PROBE.max_tokens})
+    except (RequestRefused, RequestFailed) as exc:
+        return str(exc)
+    return None
+
+
 def run(settings: Settings, tasks: Iterable[Task], client: ChatClient, output: Path, *,
         details: Mapping[str, Any], progress: Callable[[dict[str, Any]], None]) -> list[dict[str, Any]]:
     tasks = list(tasks)
@@ -71,12 +81,8 @@ def run(settings: Settings, tasks: Iterable[Task], client: ChatClient, output: P
             "data_sha256": {task.name: task.data_sha256() for task in tasks},
             # Two profiles are often served under one name; one run holds one of them.
             "server": client.identity()}
-    try:
-        client.chat({**settings.body(PROBE), "max_tokens": PROBE.max_tokens})
-    except RequestRefused as exc:
-        raise EvalError(f"the server refused a plain request with these settings: {exc}") from exc
-    except RequestFailed as exc:
-        raise EvalError(f"the server cannot answer a plain request: {exc}") from exc
+    if reason := refusal(client, settings, PROBE):
+        raise EvalError(f"the server did not answer a plain request with these settings: {reason}")
     records = _open_run(output, meta, details)
     pending = [(task, item) for task in tasks for item in spaced(task.load(), settings.limit)
                if (task.name, item.id) not in records]

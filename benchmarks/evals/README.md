@@ -11,6 +11,7 @@ different items cannot be compared. Add a `-v2` file instead.
 | `math-v1` | 40 | [GSM8K](https://github.com/openai/grade-school-math) test, `3101c7d` | [MIT](licenses/MIT-gsm8k.txt) | Format request added |
 | `instructions-v1` | 40 | [IFEval](https://github.com/google-research/google-research/tree/master/instruction_following_eval), `b58316b` | [Apache-2.0](licenses/Apache-2.0.txt) | Rows that need a language detector or sentence splitter, or more than 300 words, left out |
 | `math-fresh-v1` | 32 | Written for this project | Project licence | `scripts/build_fresh_math.py` draws the numbers and computes the answers |
+| `vision-v1` | 31 | Drawn for this project | Project licence | `scripts/build_vision_evals.py`; objects are glyphs of the Noto Color Emoji font |
 | `tools-followup-v1` | 12 | Written for this project | Project licence | |
 | `instructions-ja-v1` | 16 | Written for this project | Project licence | |
 

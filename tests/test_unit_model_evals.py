@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import asdict
 from decimal import Decimal, ROUND_HALF_UP
 import json
@@ -157,10 +158,34 @@ def test_every_committed_item_can_be_asked_and_scored():
                 reply = Reply(content="" if calls else answer, tool_calls=calls)
             elif task.name == "math":
                 reply = Reply(content=f"#### {item.check['answer']}")
+            elif task.name == "vision":
+                reply = Reply(content=f"{item.check['accept'][0]}.")
             else:
                 assert all(c["kind"] in instructions.CONSTRAINTS for c in item.check.get("constraints", ()))
                 continue
             assert task.score(item, reply).passed, item.id
+
+
+@pytest.mark.parametrize("content, accept, reject, reason", [
+    ("Red.", ["red"], ["blue"], ""), ("**red**", ["red"], ["blue"], ""), ("It is bored", ["red"], [], "wrong_answer"),
+    ("red or blue", ["red"], ["blue"], "several_answers"), ("50", ["5", "five"], [], "wrong_answer"),
+    ("Five circles", ["5", "five"], [], ""), ("5.5", ["5"], [], "wrong_answer"), ("There are 5.", ["5"], [], ""),
+    ("$12.85", ["12.85"], [], ""), ("112.85", ["12.85"], [], "wrong_answer"), ("出口は 左です。", ["出口は左です"], [], ""),
+    ("Ｋ7P-42X", ["k7p-42x"], [], ""), ("", ["red"], [], "empty_reply"),
+])
+def test_picture_answers(content, accept, reject, reason):
+    item = _item({"accept": accept, "reject": reject}, tools=())
+    assert TASKS["vision"].score(item, Reply(content=content)).reason == reason
+
+
+def test_pictures_are_png_within_common_limits():
+    for item in TASKS["vision"].load():
+        urls = [part["image_url"]["url"] for part in item.messages[0]["content"] if part["type"] == "image_url"]
+        assert urls and all(url.startswith("data:image/png;base64,") for url in urls)
+        for url in urls:
+            header = base64.b64decode(url.partition(",")[2])[:26]
+            width, height = (int.from_bytes(header[at:at + 4], "big") for at in (16, 20))
+            assert header[1:4] == b"PNG" and max(width, height) <= 2048 and max(width, height) <= 3 * min(width, height)
 
 
 def test_fresh_math_is_what_its_script_writes():

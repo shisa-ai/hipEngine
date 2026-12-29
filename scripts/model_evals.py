@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
@@ -33,12 +34,20 @@ from hipengine.benchmark.provenance import collect_repo_state  # noqa: E402
 
 
 def _run(args: argparse.Namespace) -> int:
-    settings = runner.Settings(model=args.model, tasks=tuple(dict.fromkeys(args.tasks)), reasoning=args.reasoning,
+    names = tuple(dict.fromkeys(args.tasks or TASKS))
+    settings = runner.Settings(model=args.model, tasks=names, reasoning=args.reasoning,
                                max_tokens=args.max_tokens, limit=args.limit, concurrency=args.concurrency,
                                extra_body=args.extra_body)
     client = ChatClient(args.base_url, api_key=os.environ.get("OPENAI_API_KEY"), timeout_s=args.timeout)
+    skipped = {name: reason for name in names if TASKS[name].optional
+               and (reason := runner.refusal(client, settings, TASKS[name].load()[0]))}
+    for name, reason in skipped.items():
+        if args.tasks:
+            raise EvalError(f"the server does not take the {name} task: {reason}")
+        print(f"{name} left out, the server does not take it: {reason}", file=sys.stderr)
+    settings = replace(settings, tasks=tuple(name for name in names if name not in skipped))
     details = {"base_url": args.base_url, "started_at": datetime.now(timezone.utc).isoformat(),
-               "runner": collect_repo_state(ROOT)}
+               "skipped": skipped, "runner": collect_repo_state(ROOT)}
 
     def progress(record: dict) -> None:
         outcome = record["error"] or (record["verdict"]["reason"] or "passed")
@@ -62,6 +71,8 @@ def _finish(output: Path, records: list[dict]) -> int:
         failures = ", ".join(f"{count} {reason}" for reason, count in task["failures"].items())
         errors = f", {task['errors']} without a reply" if task["errors"] else ""
         print(f"{name:13} {task['passed']:3} of {task['items']}{errors}" + (f"  ({failures})" if failures else ""))
+        if len(task["by_category"]) > 1:
+            print("    " + ", ".join(f"{kind} {n['passed']}/{n['items']}" for kind, n in task["by_category"].items()))
     print("\n" + speed.table({**{name: task["speed"] for name, task in summary["tasks"].items()},
                               "all": summary["speed"]}))
     return 0 if summary["complete"] else 1
@@ -109,18 +120,24 @@ def _show(args: argparse.Namespace) -> int:
     loaded = {path.name: (runner.load_records(path), runner.load_power(path)) for path in args.runs}
     if len(loaded) < len(args.runs) or not all(records for records, _ in loaded.values()):
         raise EvalError("every run needs its own directory name and at least one record")
-    asked = {name: {(r["task"], r["id"]): r["request_sha256"] for r in records} for name, (records, _) in loaded.items()}
     summaries = {name: report.summarize(*run) for name, run in loaded.items()}
+    tasks = dict.fromkeys(name for summary in summaries.values() for name in summary["tasks"])
+    shared = [name for name in tasks if all(name in summary["tasks"] for summary in summaries.values())]
+    if not shared:
+        raise EvalError("the runs have no task in common")
+    common = {name: ([r for r in records if r["task"] in shared], power) for name, (records, power) in loaded.items()}
+    asked = {name: {(r["task"], r["id"]): r["request_sha256"] for r in records} for name, (records, _) in common.items()}
     for path in args.runs:
         print(f"{path.name}: {_describe(json.loads((path / 'run.json').read_text(encoding='utf-8')))}")
     if any(items != next(iter(asked.values())) for items in asked.values()):
         print("the runs hold different items: the counts cannot be compared")
-    tasks = dict.fromkeys(name for summary in summaries.values() for name in summary["tasks"])
+    if len(shared) < len(tasks):
+        print(f"not in every run, so left out of `all` and the cost: {', '.join(t for t in tasks if t not in shared)}")
     passed = {name: [f"{task['passed']}/{task['items']}" if (task := s["tasks"].get(name)) else "-"
                      for s in summaries.values()] for name in tasks}
-    passed["all"] = [f"{sum(t['passed'] for t in s['tasks'].values())}/{sum(t['items'] for t in s['tasks'].values())}"
+    passed["all"] = [f"{sum(s['tasks'][t]['passed'] for t in shared)}/{sum(s['tasks'][t]['items'] for t in shared)}"
                      for s in summaries.values()]
-    print("\n" + speed.table({name: summary["speed"] for name, summary in summaries.items()}, passed))
+    print("\n" + speed.table({name: speed.measure(*run) for name, run in common.items()}, passed))
     return 0
 
 
@@ -144,7 +161,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--base-url", required=True)
     run.add_argument("--model", required=True, help="served model name")
     run.add_argument("--output", type=Path, required=True, help="run directory, outside the repository")
-    run.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
+    run.add_argument("--tasks", nargs="+", choices=TASKS,
+                     help="default: all, without vision when the server takes no pictures")
     run.add_argument("--reasoning", choices=runner.REASONING_LEVELS, default="off")
     run.add_argument("--concurrency", type=_positive, default=runner.Settings.concurrency)
     run.add_argument("--max-tokens", type=_positive, help="replaces the cap of every item")

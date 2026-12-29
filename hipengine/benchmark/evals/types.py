@@ -78,6 +78,8 @@ class Task:
     score: Callable[[Item, Reply], Verdict]
     #: Raises ``EvalError`` before any request when scoring could not work.
     preflight: Callable[[], None] = field(default=_ready)
+    #: Not every model can do it. A run of all tasks leaves it out when the server refuses its first item.
+    optional: bool = False
 
     def load(self) -> list[Item]:
         items = [_item(row, path) for path in self.files for row in read_jsonl(path)]

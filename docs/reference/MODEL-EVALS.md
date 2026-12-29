@@ -4,7 +4,7 @@ owns: The judge-free task evals: what they cover, how to run and compare them, h
 ---
 # Task evals
 
-244 fixed questions with answers a program can check. They show whether a
+275 fixed questions (244 without pictures) with answers a program can check. They show whether a
 change to the engine, a quant or a setting costs the model anything it could do
 before, and how hipEngine compares with another engine on the same file. No
 model judges the answers, and nothing needs installing or downloading.
@@ -15,6 +15,7 @@ model judges the answers, and nothing needs installing or downloading.
 | `code` | 40 | The Python function returns the expected values for up to 12 hidden inputs. Needs `bwrap`. |
 | `math` | 72 | The final number is right, however it is formatted. 40 items are GSM8K, which models may have memorized. 32 are our own (`fresh`), with drawn numbers and computed answers. |
 | `instructions` | 56 | Every stated constraint holds: length, format, required or forbidden words. 16 items are Japanese or mix Japanese and English. |
+| `vision` | 31 | A color, shape, position, count, object, text or number read from a picture. Left out when the server takes no pictures. |
 
 ## Run a comparison, step by step
 
@@ -110,6 +111,15 @@ drafts, output tokens per second over all requests, latency and GPU energy.
 - Energy is the kernel's power reading for the AMD GPUs of the computer that
   runs the script. It is left out when the server's address is another one, and
   wrong when a tunnel hides that.
+- `vision` is a sanity check with drawn pictures, not photographs. Its counts per
+  category say where a model stops: `size` needs correct resizing (64x64 up to
+  2016x1512 and 1 to 2.8), `fine` needs detail (text of 24 and 14 pixels), which
+  models with a small picture budget cannot see. If even `color` fails, suspect
+  the picture path and not the model. `input tokens` shows what pictures cost.
+- A run says on stderr, and in `run.json` under `skipped`, why it left out
+  `vision`. A model that can see needs its `mmproj` file on many servers:
+  `hipengine serve --vision-model`, `llama-server --mmproj`. `--tasks vision`
+  fails when the server takes no pictures.
 - A server that reports no cached or drafted tokens shows 0%.
 - An answer cut off at the cap is a failure (`truncated`). Text that does not
   stop is how broken arithmetic usually shows.

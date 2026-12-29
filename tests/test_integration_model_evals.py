@@ -107,7 +107,7 @@ def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path
     assert len(runner.load_records(tmp_path / "run")) == 4
 
 
-@pytest.mark.parametrize("status, message", [(400, "refused"), (404, "refused"), (500, "HTTP 500")])
+@pytest.mark.parametrize("status, message", [(400, "HTTP 400"), (404, "HTTP 404"), (500, "HTTP 500")])
 def test_settings_the_server_cannot_serve_stop_before_the_first_item(service, tmp_path, capsys, status, message):
     service.answer_probe = (status, {}, "")
     assert _cli(service, tmp_path / "run") == 2
@@ -187,16 +187,45 @@ def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
     service.answer = _answer_correctly
     assert _cli(service, tmp_path / "good") == 0
     service.answer = lambda body: (200, {"content": "#### -1"}, "stop")
-    assert _cli(service, tmp_path / "bad") == 0 and _cli(service, tmp_path / "code", tasks="code") == 0
+    assert _cli(service, tmp_path / "bad") == 0
+    assert _cli(service, tmp_path / "fewer", "--limit", "2") == 0
+    assert _cli(service, tmp_path / "more", "--tasks", "math", "code") == 0
+    assert _cli(service, tmp_path / "code", "--tasks", "code") == 0
     capsys.readouterr()
     assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "bad")]) == 0
     out = capsys.readouterr().out
     assert "bad: fake, production" in out and "different items" not in out
     row = next(line for line in out.splitlines() if line.startswith("math"))
     assert row.split() == ["math", "4/4", "0/4"]
-    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "code")]) == 0
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "fewer")]) == 0
     assert "different items" in capsys.readouterr().out
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "more")]) == 0
+    out = capsys.readouterr().out
+    assert "left out of `all` and the cost: code" in out and "different items" not in out
+    assert next(line for line in out.splitlines() if line.startswith("all")).split() == ["all", "4/4", "0/4"]
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "code")]) == 2
     assert model_evals.main(["show", str(tmp_path / "missing")]) == 2
+
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_vision_is_left_out_only_when_nobody_asked_for_it(service, tmp_path, capsys, status):
+    def text_only(body):
+        pictures = any(isinstance(message["content"], list) for message in body["messages"])
+        return (status, {}, "") if pictures else (200, {"content": "#### 1"}, "stop")
+
+    service.answer = text_only
+    root = f"http://127.0.0.1:{service.server_port}"
+    everything = ["run", "--base-url", root, "--model", "fake", "--limit", "1", "--output"]
+    assert model_evals.main([*everything, str(tmp_path / "all")]) == 0
+    assert "vision left out" in capsys.readouterr().err
+    run = json.loads((tmp_path / "all" / "run.json").read_text())
+    assert "vision" in run["skipped"] and "vision" not in run["settings"]["tasks"]
+    assert _cli(service, tmp_path / "asked", tasks="vision") == 2
+    assert f"HTTP {status}" in capsys.readouterr().err
+
+    service.answer = lambda body: (200, {"content": "Red."}, "stop")
+    assert model_evals.main([*everything, str(tmp_path / "seeing")]) == 0
+    assert "vision          1 of 1" in capsys.readouterr().out
 
 
 def test_one_run_never_mixes_two_profiles(service, tmp_path, capsys):
@@ -235,6 +264,10 @@ def test_hipengine_accepts_every_request_shape(reasoning):
     client = _AppClient(FakeLLM(outputs=["#### 1"]))
     settings = runner.Settings("fake", tuple(TASKS), reasoning=reasoning)
     for task in TASKS.values():
+        if task.optional:
+            # The fake model is blind, and the server says so.
+            assert "text only" in runner.refusal(client, settings, task.load()[0])
+            continue
         for item in {item.category: item for item in task.load()}.values():
             assert isinstance(client.chat(settings.body(item)), Reply), (task.name, item.id)
     assert client.identity()["model"]["id"] == "fake"
