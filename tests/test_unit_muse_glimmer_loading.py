@@ -268,7 +268,7 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     )
     session._scratch = None
     session._kv = []
-    for name in ("_g_staging", "_vg_key_end", "_vg_tap_buf", "_vg_logits_buf"):
+    for name in ("_g_staging", "_vg_inputs", "_vg_tap_buf", "_vg_logits_buf"):
         setattr(session, name, name)
     monkeypatch.setattr(muse_glimmer, "free", lambda buf, **kw: events.append(("free", buf)))
 
@@ -279,6 +279,6 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
         ('submission', 3), ('context', None),
         ("graph_exec_destroy", 4), ("graph_exec_destroy", 5),
         ("stream_destroy", 1), ("stream_destroy", 2),
-        ("free", "_g_staging"), ("free", "_vg_key_end"),
+        ("free", "_g_staging"), ("free", "_vg_inputs"),
         ("free", "_vg_tap_buf"), ("free", "_vg_logits_buf"), ("workspace", None),
     ]

@@ -413,7 +413,7 @@ class MuseGlimmerResidentSession:
         for stream in streams:
             rt.stream_destroy(stream)
         self._graph_stream = self._vg_stream = 0
-        for name in ("_g_staging", "_vg_key_end", "_vg_tap_buf", "_vg_logits_buf"):
+        for name in ("_g_staging", "_vg_inputs", "_vg_tap_buf", "_vg_logits_buf"):
             buffer = getattr(self, name, None)
             if buffer is not None:
                 free(buffer, runtime=rt)
@@ -826,8 +826,8 @@ class MuseGlimmerResidentSession:
             hidden = cfg.n_embd
             n_taps = len(key[1])
             stream = self._vg_stream = getattr(self, "_vg_stream", 0) or rt.stream_create()
-            if getattr(self, "_vg_key_end", None) is None:
-                self._vg_key_end = malloc(8, runtime=rt)
+            self._ensure_vg_inputs()
+            if getattr(self, "_vg_tap_buf", None) is None:
                 self._vg_tap_buf = malloc(
                     self._MAX_VERIFY_ROWS * max(n_taps, 1) * hidden * 4, runtime=rt)
                 self._vg_logits_buf = malloc(
@@ -860,22 +860,34 @@ class MuseGlimmerResidentSession:
         finally:
             self._exact_multirow = prev_exact
 
+    def _ensure_vg_inputs(self) -> None:
+        if getattr(self, '_vg_inputs', None) is not None:
+            return
+        # Stable graph offsets: int64 key end, IDs, positions, then int32 paths.
+        width = self._MAX_VERIFY_ROWS
+        host = np.zeros(1 + 2 * width + width * (width + 1) // 2, dtype=np.int64)
+        self._vg_inputs = malloc(host.nbytes, runtime=self.runtime)
+        self._vg_host = host
+        self._vg_ids_ptr = self._vg_inputs.ptr + 8
+        self._vg_positions_ptr = self._vg_ids_ptr + width * 8
+        self._vg_paths_ptr = self._vg_positions_ptr + width * 8
+        self._vg_paths_host = host[1 + 2 * width:].view(np.int32)
+
     def _vg_stage_inputs(self, ids: np.ndarray, pos: int, tokens: int, positions=None) -> None:
-        rt = self.runtime
-        self._ids_host[:tokens] = ids
-        copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
-        self._pos_host[:tokens] = np.arange(pos, pos + tokens, dtype=np.int64) if positions is None else positions
-        copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
-        copy_host_array_to_device(
-            self._vg_key_end, np.asarray([pos + tokens], dtype=np.int64), runtime=rt)
+        host = self._vg_host
+        host[0] = pos + tokens
+        host[1:1 + tokens] = ids
+        start = 1 + self._MAX_VERIFY_ROWS
+        host[start:start + tokens] = np.arange(pos, pos + tokens) if positions is None else positions
+        copy_host_array_to_device(self._vg_inputs, host, runtime=self.runtime)
 
     def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False) -> None:
         """Kernel-only verification with graph-stable arguments.
 
         Mirrors the ``exact_multirow`` branch of ``_forward_block`` launch for
         launch (bit-identical row-independent projections + shared-row attention
-        + fused residual boundaries). Token ids/positions live in the scratch
-        staging buffers and the live key end in ``_vg_key_end``, all uploaded
+        + fused residual boundaries). IDs, positions, paths and the live key
+        end share one ``_vg_inputs`` allocation uploaded
         before replay; tap and logits land in fixed buffers. No host work.
         """
 
@@ -893,7 +905,7 @@ class MuseGlimmerResidentSession:
         tap_index = {int(layer): i for i, layer in enumerate(tap_layers)}
 
         self._embedding(
-            self.loaded.weight("token_embd.weight"), self.token_ids.ptr,
+            self.loaded.weight("token_embd.weight"), self._vg_ids_ptr,
             self.hidden_a.ptr, rows=tokens, hidden_size=hidden,
             vocab_size=cfg.vocab_size, backend=self.backend, **kw,
         )
@@ -919,7 +931,7 @@ class MuseGlimmerResidentSession:
                 self.loaded.ptr(p + "attn_k_norm.weight"),
                 (self.cos_table if is_swa else self.identity_cos).ptr,
                 (self.sin_table if is_swa else self.identity_sin).ptr,
-                self.positions.ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
+                self._vg_positions_ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
                 eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
                 head_dim=d, max_positions=self.max_context, tokens=tokens, tree=tree, **kw)
             muse_glimmer_decode_attention_shared(
@@ -929,8 +941,8 @@ class MuseGlimmerResidentSession:
                 key_begin=0, key_end=self.max_context,
                 split_keys=self._attn_split_config()[0], n_blocks=self._attn_split_config()[1],
                 tokens=tokens, window=cfg.sliding_window if is_swa else 0,
-                key_end_dev=self._vg_key_end.ptr, gate_ptr=self.gate_bf16.ptr,
-                paths_ptr=self._tree_paths.ptr if tree else 0,
+                key_end_dev=self._vg_inputs.ptr, gate_ptr=self.gate_bf16.ptr,
+                paths_ptr=self._vg_paths_ptr if tree else 0,
                 scale=float(d) ** -0.5, **kw)
             self._linear(self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
                          self.attn_proj.ptr, tokens, q_dim, hidden,
@@ -1118,12 +1130,13 @@ class MuseGlimmerResidentSession:
             if batch.positions[row] != start + paths[row, 0] - 1:
                 raise ValueError('tree position does not follow its parent')
         self._cross_attn_split_threshold()
-        if not hasattr(self, '_tree_paths'):
+        self._ensure_vg_inputs()
+        if not hasattr(self, '_tree_cache'):
             pointers = np.asarray([b.ptr for pair in self._kv for b in pair], dtype=np.uintp)
-            self._tree_cache = self._scratch.alloc(pointers.nbytes, rt)
-            copy_host_array_to_device(self._tree_cache, pointers, runtime=rt)
-            self._tree_paths = self._scratch.alloc(self._MAX_VERIFY_ROWS * (self._MAX_VERIFY_ROWS + 1) * 4, rt)
-        copy_host_array_to_device(self._tree_paths, paths, runtime=rt)
+            cache = self._scratch.alloc(pointers.nbytes, rt)
+            copy_host_array_to_device(cache, pointers, runtime=rt)
+            self._tree_cache = cache
+        self._vg_paths_host[:paths.size] = paths.ravel()
         if tap_destination.nbytes < n * len(tap_layers) * self.config.n_embd * 2:
             raise ValueError('draft tap destination is too small')
         graph = self._ensure_verify_graph(n, tuple(tap_layers), tree=True)
@@ -1144,7 +1157,7 @@ class MuseGlimmerResidentSession:
         if leaf + 1 != len(path):
             try:
                 muse_glimmer_compact_path(
-                    self._tree_cache.ptr, tap_destination.ptr, self._tree_paths.ptr + leaf * paths.strides[0],
+                    self._tree_cache.ptr, tap_destination.ptr, self._vg_paths_ptr + leaf * paths.strides[0],
                     start, len(self._kv) * 2, self.config.kv_dim, self.config.n_embd * len(tap_layers),
                     stream=self._vg_stream, runtime=rt,
                 )

@@ -235,6 +235,29 @@ def test_failed_launch_never_retries_or_publishes_state(monkeypatch):
     assert not s.runtime.graph_launch.called
 
 
+def test_verify_inputs_share_one_upload_and_stable_offsets(monkeypatch):
+    from hipengine.runtime import muse_glimmer as runtime
+
+    s = _session(monkeypatch)
+    monkeypatch.setattr(runtime, 'malloc', lambda size, **kw: runtime.DeviceBuffer(4096, size))
+    upload = Mock()
+    monkeypatch.setattr(runtime, 'copy_host_array_to_device', upload)
+    s._ensure_vg_inputs()
+    paths = np.array([[1, 0, 0], [2, 0, 1]], dtype=np.int32)
+    s._vg_paths_host[:paths.size] = paths.ravel()
+    s._vg_stage_inputs(np.array([7, 9]), 51, 2, (51, 52))
+    upload.assert_called_once()
+    buf, host = upload.call_args.args
+    assert buf.ptr == 4096 and host[0] == 53
+    for ptr, expected in ((s._vg_ids_ptr, [7, 9]), (s._vg_positions_ptr, [51, 52])):
+        offset = (ptr - buf.ptr) // 8
+        np.testing.assert_array_equal(host[offset:offset + 2], expected)
+    start = (s._vg_paths_ptr - buf.ptr) // 4
+    np.testing.assert_array_equal(host.view(np.int32)[start:start + paths.size], paths.ravel())
+    s._ensure_vg_inputs()
+    assert s._vg_inputs is buf
+
+
 @pytest.mark.parametrize('failure', ['launch', 'compact'])
 def test_failed_tree_never_publishes_or_reuses_rows(monkeypatch, failure):
     from hipengine.speculative.dflash2_tree import proposal_tree
@@ -245,7 +268,9 @@ def test_failed_tree_never_publishes_or_reuses_rows(monkeypatch, failure):
     s.max_context = 2048
     s.prefill_chunk = 16
     s.config = SimpleNamespace(n_layers=1, n_embd=128, vocab_size=100, kv_dim=128)
-    s._tree_paths = s._tree_cache = SimpleNamespace(ptr=1)
+    s._vg_inputs = s._tree_cache = SimpleNamespace(ptr=1)
+    s._vg_paths_host = np.zeros(12, dtype=np.int32)
+    s._vg_paths_ptr = 1
     s._kv = [(None, None)]
     s._vg_stream = 2
     s._ensure_verify_graph = Mock(return_value=1)
