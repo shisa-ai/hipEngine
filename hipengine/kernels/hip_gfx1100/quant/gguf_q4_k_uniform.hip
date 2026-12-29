@@ -67,7 +67,9 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             if (row < m) x[j] = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
-            if constexpr (!Resident) {
+            if constexpr (Resident) {
+                packed[j] = w[80 + (j / 4) * 128 + (lane / 2) * 8 + lane % 2 + (j % 4) * 2];
+            } else {
                 packed[2 * j] = w[16 * (2 + j * 2) + col];
                 packed[2 * j + 1] = w[16 * (3 + j * 2) + col];
             }
@@ -78,8 +80,8 @@ void uniform_project(const signed char* a, const int* sums, const float* scales,
             // Lane L owns four K values and four output pairs in each 64-K panel.
             #pragma unroll
             for (int panel = 0; panel < 4; ++panel) {
-                const auto q = w + 80 + panel * 128 + (lane / 2) * 8 + lane % 2;
-                const unsigned a0 = q[0], a1 = q[2], a2 = q[4], a3 = q[6];
+                const auto q = packed + 4 * panel;
+                const unsigned a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
                 const unsigned lo01 = __builtin_amdgcn_perm(a1, a0, 0x05010400);
                 const unsigned hi01 = __builtin_amdgcn_perm(a1, a0, 0x07030602);
                 const unsigned lo23 = __builtin_amdgcn_perm(a3, a2, 0x05010400);
