@@ -6702,7 +6702,7 @@ int launch_gguf_k_selected_gemv_out(
   // The one-wave kernel retains the logical 128-thread accumulation order.
   if constexpr (qtype == 6 && std::is_same_v<scalar_t, uint16_t> &&
                 std::is_same_v<out_t, uint16_t>) {
-    if (x_rows == rows && rows > 8 && rows <= 64 && num_experts == 256 &&
+    if (x_rows == rows && rows > 8 && num_experts == 256 &&
         in_features == 512 && out_features == 2048 && threads == 128) {
       down_k512_block_t32_decode_kernel<6, 1><<<grid, 32, 0, stream>>>(
           x, selected, qweight, out);
@@ -8608,7 +8608,7 @@ extern "C" int hipengine_qwen4_exp_gr_down_wmma_small_m(
     float* partial, int64_t rows, int64_t in_features, int64_t low_rank,
     int64_t split_k, float scale, hipStream_t stream) {
   if (!normalized || !qweight || !low_rank_out || !partial ||
-      rows < 2 || rows > 8 || in_features <= 0 || (in_features % Q8_0_BLOCK) != 0 ||
+      rows < 2 || rows > 16 || in_features <= 0 || (in_features % Q8_0_BLOCK) != 0 ||
       low_rank <= 0 || (low_rank % 16) != 0 || low_rank > INT32_MAX ||
       in_features > INT32_MAX || split_k <= 0 || split_k > 32) {
     return static_cast<int>(hipErrorInvalidValue);

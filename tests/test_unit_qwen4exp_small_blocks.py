@@ -50,16 +50,16 @@ def test_the_batch_runner_receives_every_plan_choice_it_knows(monkeypatch):
     assert lost == []
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 9])
+@pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 9, 16, 17])
 @pytest.mark.parametrize("rounded", [False, True])
-def test_a_small_block_is_two_to_eight_rows(rows, rounded):
+def test_a_small_block_is_two_to_sixteen_rows(rows, rounded):
     owner = SimpleNamespace(verify_gr_decode_rows=True, verify_q5k_gate=True, loom_q8_enabled=True)
     outside = _scopes()
     with pytest.raises(RuntimeError, match="stop"):
         with runtime.small_block_kernels(owner, rows, rounded_gate=rounded):
             assert _scopes() == {
-                "_SMALL_BLOCK": 2 <= rows <= 8,
-                "_VERIFY_GR_DECODE_ROWS": 2 <= rows <= 8,
+                "_SMALL_BLOCK": 2 <= rows <= 16,
+                "_VERIFY_GR_DECODE_ROWS": 2 <= rows <= 16,
                 "_VERIFY_Q5K_GATE": rounded and 2 <= rows <= 4,
                 "_LOOM_VERIFY": owner if 2 <= rows <= 4 else None,
             }
@@ -143,3 +143,14 @@ def test_batched_gdn_inputs_use_the_fused_kernel_in_a_small_block(monkeypatch, r
     finally:
         runtime._SMALL_BLOCK.reset(token)
     assert calls == ([] if asked is None else [asked, "ran"])
+
+
+@pytest.mark.parametrize("rows, parts", [
+    (1, [(1, 0)]), (8, [(8, 0)]), (9, [(7, 0), (2, 7)]), (16, [(8, 0), (8, 8)]), (17, [(17, 0)])])
+def test_the_output_head_of_nine_to_sixteen_rows_runs_in_two_parts(monkeypatch, rows, parts):
+    seen = []
+    monkeypatch.setattr(runtime, "launch_gguf_linear", lambda weight, x, out, count, k, n, **kwargs: seen.append(
+        (count, (x - 1000) // (2048 * 4), (out - 9000) // (248320 * 4), kwargs["registered_variant"])))
+    monkeypatch.setattr(runtime, "qwen4_exp_lm_head_variant", lambda weight, count, k, n: f"for {count}")
+    runtime.launch_qwen4_exp_lm_head(None, 1000, 9000, rows, 2048, 248320)
+    assert seen == [(count, first, first, f"for {count}") for count, first in parts]

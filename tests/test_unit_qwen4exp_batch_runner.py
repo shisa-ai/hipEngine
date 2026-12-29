@@ -538,7 +538,7 @@ def _install_step_fakes(monkeypatch) -> list[tuple]:
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gr_read", gr_read)
     monkeypatch.setattr(
         runner_module,
-        "launch_gguf_linear",
+        "launch_qwen4_exp_lm_head",
         lambda weight, x_ptr, out_ptr, rows, in_features, out_features, **kwargs: record(
             "lm_head", rows, out_features=int(out_features)
         ),
@@ -1601,7 +1601,7 @@ def _install_head_graph_fakes(monkeypatch, runner: Qwen4ExpGGUFBatchRunner) -> N
         runtime.calls.append(("d2h", int(buffer.ptr)))
 
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gr_read", gr_read)
-    monkeypatch.setattr(runner_module, "launch_gguf_linear", lm_head)
+    monkeypatch.setattr(runner_module, "launch_qwen4_exp_lm_head", lm_head)
     monkeypatch.setattr(runner_module, "argmax_f32_rows_i32", argmax)
     monkeypatch.setattr(runner_module, "copy_device_to_host", d2h)
 

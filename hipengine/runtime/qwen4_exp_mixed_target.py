@@ -36,7 +36,6 @@ from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
     QWEN4_EXP_GDN_INDEXED_MAX_ROWS, QWEN4_EXP_GDN_INDEXED_MAX_STATE_SLOTS,
 )
 from hipengine.kernels.registry import resolve
-from hipengine.runtime.gguf_linear import GGUF_ACTIVATION_F32, GGUF_OUTPUT_F32, launch_gguf_linear
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan, run_qwen4_exp_batch_gdn_input_projections,
     run_qwen4_exp_batch_gdn_output_projection,
@@ -45,7 +44,7 @@ from hipengine.runtime.qwen4_exp_batch_qsa import (
     Qwen4ExpBatchQsaMixerPlan, run_qwen4_exp_batch_qsa_input_projections,
 )
 from hipengine.runtime.qwen4_exp_batch_runner import _run_layer_ffn
-from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q8_tile_scope
+from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q8_tile_scope, small_block_kernels
 from hipengine.runtime.qwen4_exp_mixed_gdn import (
     Qwen4ExpMixedGdnAdapter, Qwen4ExpMixedGdnProjectedRows,
 )
@@ -57,7 +56,7 @@ from hipengine.runtime.qwen4_exp_mixed_qsa import (
     run_qwen4_exp_mixed_qsa_attention,
 )
 from hipengine.runtime.qwen4_exp_runner import (
-    qwen4_exp_repeat_bf16_branches, run_qwen4_exp_gr_read, stage_qwen4_exp_ple_rows,
+    launch_qwen4_exp_lm_head, qwen4_exp_repeat_bf16_branches, run_qwen4_exp_gr_read, stage_qwen4_exp_ple_rows,
 )
 
 
@@ -283,7 +282,7 @@ class Qwen4ExpMixedTargetPass:
             raise RuntimeError('mixed target verification requires a fresh open pass')
         # The pass runs the batch owner's row set, so it launches the batch's
         # Q8_0 dense tile pair (masking an outer pair when none is published).
-        with _qwen4_exp_q8_tile_scope(self.batch):
+        with _qwen4_exp_q8_tile_scope(self.batch), small_block_kernels(self.batch, self.layout.total_rows):
             return self._verify_rows()
 
     def _verify_rows(self) -> Qwen4ExpMixedTargetResult:
@@ -421,6 +420,9 @@ class Qwen4ExpMixedTargetPass:
                     q51_iu8_risk_mult=getattr(batch, 'q51_iu8_risk_mult', None),
                     q4_iu8_exact_enabled=getattr(batch, 'q4_iu8_exact_enabled', None),
                     q51_iu8_exact_enabled=getattr(batch, 'q51_iu8_exact_enabled', None),
+                    q5k_iu8_exact_enabled=getattr(batch, 'q5k_iu8_exact_enabled', None),
+                    q4_iu8_planes=getattr(batch, 'q4_iu8_planes', None),
+                    router_producer_variant=getattr(batch, 'router_producer_variant', None),
                 )
                 residual = scratch.output
             head = run_qwen4_exp_gr_read(
@@ -431,10 +433,9 @@ class Qwen4ExpMixedTargetPass:
                 gr_dpp_reduction=getattr(batch, "gr_dpp_reduction", False),
                 hidden=cfg.hidden_size, low_rank=cfg.residual_low_rank, runtime=self.runtime,
             )
-            launch_gguf_linear(
+            launch_qwen4_exp_lm_head(
                 batch.resident.weight('root.lm_head'), head.mixed.ptr, self.logits.ptr,
-                rows, cfg.hidden_size, cfg.vocab_size, activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+                rows, cfg.hidden_size, cfg.vocab_size, runtime=self.runtime,
             )
             logits = np.empty((rows, cfg.vocab_size), dtype=np.float32)
             bits = np.empty((rows, cfg.residual_width), dtype=np.uint16)

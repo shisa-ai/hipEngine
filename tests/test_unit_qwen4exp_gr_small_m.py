@@ -21,10 +21,11 @@ def _route(monkeypatch, *, rows=5, branches=4, hidden=2048, low_rank=256,
     )
 
 
-def test_small_m_route_requires_verify_scope_and_rows_2_to_8(monkeypatch):
+def test_small_m_route_requires_verify_scope_and_rows_of_one_tile(monkeypatch):
     assert _route(monkeypatch, verify_scope=False) == (None, None, 0)
     assert _route(monkeypatch, rows=1) == (None, None, 0)
-    assert _route(monkeypatch, rows=9) == (None, None, 0)
+    assert all(_route(monkeypatch, rows=rows)[0] is not None for rows in (8, 9, 16))
+    assert _route(monkeypatch, rows=17) == (None, None, 0)
     assert _route(monkeypatch, registered=False) == (None, None, 0)
 
 

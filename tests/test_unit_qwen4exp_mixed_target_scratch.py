@@ -128,8 +128,7 @@ def _install_fake_kernels(monkeypatch, device: _FakeDevice) -> None:
         device.write(scratch.mixed.ptr, mixed)
         return SimpleNamespace(mixed=scratch.mixed, inject_logits=scratch.inject_logits)
 
-    def fake_lm_head(weight, mixed_ptr, out_ptr, rows, hidden, vocab, *,
-                     activation_dtype, output_dtype, runtime):
+    def fake_lm_head(weight, mixed_ptr, out_ptr, rows, hidden, vocab, *, runtime):
         values = device.read(mixed_ptr, np.float32, (rows, hidden))
         logits = np.zeros((rows, vocab), dtype=np.float32)
         for row, token in enumerate(values[:, 0].astype(np.int64)):
@@ -139,7 +138,7 @@ def _install_fake_kernels(monkeypatch, device: _FakeDevice) -> None:
     monkeypatch.setattr(mixed_target, "resolve", fake_resolve)
     monkeypatch.setattr(mixed_target, "qwen4_exp_repeat_bf16_branches", fake_repeat)
     monkeypatch.setattr(mixed_target, "run_qwen4_exp_gr_read", fake_gr_read)
-    monkeypatch.setattr(mixed_target, "launch_gguf_linear", fake_lm_head)
+    monkeypatch.setattr(mixed_target, "launch_qwen4_exp_lm_head", fake_lm_head)
 
 
 # -- batch and layout doubles ----------------------------------------------

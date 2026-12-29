@@ -204,6 +204,7 @@ from hipengine.loading.row_prefetch import ChunkRowPrefetcher
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     _batch_rowtile_width,
+    _rowtile8_row_chunks,
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
     _wide_packed_key,
@@ -336,6 +337,21 @@ def qwen4_exp_lm_head_variant(
         if is_registered(KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)):
             return variant
     return None
+
+
+def launch_qwen4_exp_lm_head(
+    weight: GGUFDeviceWeight, x_ptr: int, out_ptr: int, rows: int, in_features: int,
+    out_features: int, *, stream: int = 0, runtime: HipRuntime | None = None,
+) -> None:
+    """Project ``rows`` to the vocabulary. The kernels for a few rows end at 8, so 9 to 16 run in two parts."""
+
+    for count, first in _small_block_parts(rows) if rows <= 16 else [(rows, 0)]:
+        launch_gguf_linear(
+            weight, x_ptr + first * in_features * 4, out_ptr + first * out_features * 4, count,
+            in_features, out_features, activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
+            registered_variant=qwen4_exp_lm_head_variant(weight, count, in_features, out_features),
+            stream=stream, runtime=runtime,
+        )
 
 
 _LOOM_PREFILL = contextvars.ContextVar('qwen4_loom_prefill', default=None)
@@ -4219,12 +4235,12 @@ def _run_qwen4_exp_gr_norm_down(
 _VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
 _VERIFY_Q5K_GATE = contextvars.ContextVar('verify_q5k_gate', default=False)
 _SMALL_BLOCK = contextvars.ContextVar('small_block', default=False)
-SMALL_BLOCK_ROWS = range(2, 9)
+SMALL_BLOCK_ROWS = range(2, 17)
 
 
 @contextlib.contextmanager
 def small_block_kernels(owner: Any, rows: int, *, check: bool = False, rounded_gate: bool = False):
-    """Run this pass with the kernels that were made for 2 to 8 rows.
+    """Run this pass with the kernels that were made for 2 to 16 rows.
 
     Each of them computes a row by itself, so it does not matter whether the rows are successive tokens
     of one request or one token of each of several. The owner's plan decides about the ones that round
@@ -4261,7 +4277,7 @@ def _qwen4_exp_gr_small_m_wmma_route(
     verify_scope: bool,
     partial_bytes: int,
 ) -> tuple[KernelKey | None, KernelKey | None, int]:
-    """Select registered small-M WMMA GR leaves for verify rows 2..8.
+    """Select registered small-M WMMA GR leaves for rows 2..16 of a small block.
 
     Geometry and row thresholds come from measured gfx1151 operator timings:
     K256 keeps the exact shared-row DPP up and DPP down through row 4,
@@ -7534,6 +7550,12 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
         runner.routed_f16_enabled = prior
 
 
+def _small_block_parts(rows: int) -> list[tuple[int, int]]:
+    """``(count, first row)`` of the launches of a kernel that takes up to 8 rows."""
+
+    return [(rows, 0)] if rows <= 8 else _rowtile8_row_chunks(rows)
+
+
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     supported = (rows == 1 and AR_CAPTURE.get()) or (
         rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
@@ -8562,13 +8584,15 @@ def run_qwen4_exp_moe(
                    and scalar.spec.source.shape in ((hidden,), (1, hidden)))
 
     def launch_shared_gate() -> None:
-        shared_gate_pair(
-            mixed_ptr, weights["shared_gate"].allocation("raw").tensor.ptr,
-            weights["shared_up"].allocation("raw").tensor.ptr,
-            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
-            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
-            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
-        )
+        for count, first in _small_block_parts(rows):
+            shared_gate_pair(
+                mixed_ptr + first * hidden * 4, weights["shared_gate"].allocation("raw").tensor.ptr,
+                weights["shared_up"].allocation("raw").tensor.ptr,
+                scratch.shared_intermediate.ptr + first * ffn * 4, count,
+                stream=stream, runtime=active_runtime,
+                scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
+                logits_ptr=scratch.shared_gate_logits.ptr + first * 4 if fuse_scalar else 0,
+            )
 
     def launch_shared_down() -> None:
         launch_gguf_linear(
@@ -13153,20 +13177,10 @@ class Qwen4ExpGGUFResidentModelRunner:
             runtime=self.runtime,
         )
         weight = self.resident.weight('root.lm_head')
-        variant = qwen4_exp_lm_head_variant(weight, count, cfg.hidden_size, cfg.vocab_size)
-        if variant is not None:
-            resolve(backend=weight.backend, layer='linear', quant=weight.spec.quant_key,
-                    variant=variant)(
-                head.mixed.ptr, weight.allocation('raw').tensor.ptr, output.logits_rows.ptr,
-                count, cfg.hidden_size, cfg.vocab_size, runtime=self.runtime,
-            )
-        else:
-            launch_gguf_linear(
-                weight, head.mixed.ptr, output.logits_rows.ptr, count,
-                cfg.hidden_size, cfg.vocab_size,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
-            )
+        launch_qwen4_exp_lm_head(
+            weight, head.mixed.ptr, output.logits_rows.ptr, count,
+            cfg.hidden_size, cfg.vocab_size, runtime=self.runtime,
+        )
         if hidden_rows is None:
             # A draft that reads the captured layers on the device needs no rows here.
             hidden_rows = np.empty((count, 0), dtype=np.float32)

@@ -23,7 +23,7 @@ def test_allocation_sequence_matches_frozen_census_with_moe_and_barrier_deltas()
         actual = census(config(), context=row["context"], chunk=row["chunk"])
         # Keep the old artifact intact. Account explicitly for the retired MoE
         # buffers, grid barriers and split-K partials after each GR mixed plane.
-        partial_bytes = 8 * 8 * config().residual_low_rank * 4
+        partial_bytes = 16 * 8 * config().residual_low_rank * 4
         rows = min(row["context"], row["chunk"])
         hidden = config().hidden_size
         retired = {

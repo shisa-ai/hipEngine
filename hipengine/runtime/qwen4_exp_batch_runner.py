@@ -89,10 +89,7 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
 )
 from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
-    GGUF_ACTIVATION_F32,
-    GGUF_OUTPUT_F32,
     batch_rowtile_session,
-    launch_gguf_linear,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
 from hipengine.runtime.qwen4_exp_batch_gdn import (
@@ -139,7 +136,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     bind_qwen4_exp_qsa_layer,
     qwen4_exp_gr_write_bf16_bf16,
     qwen4_exp_gr_write_bf16_f32,
-    qwen4_exp_lm_head_variant,
+    launch_qwen4_exp_lm_head,
     run_qwen4_exp_gr_read,
     run_qwen4_exp_moe,
     resolve_q8_selected_down,
@@ -2739,18 +2736,9 @@ class Qwen4ExpGGUFBatchRunner:
                 stream=segment_stream,
                 runtime=self.runtime,
             )
-            launch_gguf_linear(
-                lm_head,
-                head_read.mixed.ptr,
-                self.logits.ptr,
-                rows,
-                cfg.hidden_size,
-                cfg.vocab_size,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32,
-                registered_variant=qwen4_exp_lm_head_variant(lm_head, rows, cfg.hidden_size, cfg.vocab_size),
-                stream=segment_stream,
-                runtime=self.runtime,
+            launch_qwen4_exp_lm_head(
+                lm_head, head_read.mixed.ptr, self.logits.ptr, rows,
+                cfg.hidden_size, cfg.vocab_size, stream=segment_stream, runtime=self.runtime,
             )
 
         # The head is stateless: it reads the final residual, writes its own
