@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from hipengine.quant.gguf_q4_k import _pack_q4_k_scale_min, repack_gguf_q4_k_tile16
-from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_t16, unpack_uniform_t16
+from hipengine.quant.gguf_q4_k_uniform import is_uniform_t16, try_pack_uniform_t16, unpack_uniform_t16
 
 
 def uniform_raw(experts, rows, groups):
@@ -24,6 +24,7 @@ def test_uniform_t16_roundtrip_and_lane_order(rows, groups):
     assert packed.shape == (2, rows // 16, groups, 2144)
     assert packed.flags.c_contiguous
     standard = repack_gguf_q4_k_tile16(raw).tiles
+    assert is_uniform_t16(standard)
     np.testing.assert_array_equal(packed[..., :64], standard[..., :64])
     np.testing.assert_array_equal(packed[..., 64:80], standard[..., 64:80])
     np.testing.assert_array_equal(packed[..., 80:96], standard[..., 192:208])
@@ -36,6 +37,7 @@ def test_one_nonuniform_field_rejects_entire_weight(bit):
     raw = uniform_raw(2, 32, 3)
     raw[-1, -1, -144 + 4 + bit // 8] ^= 1 << (bit % 8)
     assert try_pack_uniform_t16(raw) is None
+    assert not is_uniform_t16(repack_gguf_q4_k_tile16(raw).tiles)
 
 
 @pytest.mark.parametrize('shape', [(16, 144), (1, 15, 144), (1, 17, 144), (1, 32, 143), (1, 16, 145)])

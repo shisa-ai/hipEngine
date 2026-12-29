@@ -23,6 +23,20 @@ Q_OFFSET = 96
 TILE_BYTES = Q_OFFSET + GGUF_Q4_K_TILE16_BLOCK_BYTES - GGUF_Q4_K_TILE16_Q_OFFSET
 
 
+def is_uniform_t16(tiles: np.ndarray) -> bool:
+    """Check the eight expanded scale and minimum planes without repacking."""
+    if (tiles.dtype != np.uint8 or not tiles.flags.c_contiguous or tiles.ndim != 4
+            or tiles.shape[-1] != GGUF_Q4_K_TILE16_BLOCK_BYTES or not tiles.size):
+        raise ValueError('expected contiguous uint8 Q4_K T16 tiles')
+    blocks = tiles.reshape(-1, GGUF_Q4_K_TILE16_BLOCK_BYTES)
+    for start in range(0, len(blocks), 4096):
+        planes = blocks[start:start + 4096, GGUF_Q4_K_TILE16_SCALE_OFFSET:GGUF_Q4_K_TILE16_Q_OFFSET]
+        planes = planes.reshape(-1, 2, 8, 16)
+        if not np.all(planes[:, :, 1:] == planes[:, :, :1]):
+            return False
+    return True
+
+
 def try_pack_uniform_t16(raw: np.ndarray) -> np.ndarray | None:
     """Return compact tiles or None for a valid but nonuniform Q4_K matrix."""
     return _pack_uniform(raw, matrix=False)

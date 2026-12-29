@@ -32,13 +32,23 @@ def prepare(x, scratch, rows, hidden, *, stream=0, runtime=None):
 
 def project(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Use prepared activations and try_pack_uniform_wmma tiles; write FP32 rows."""
+    _project('uniform_project_f32', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+
+
+def project_t16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Read standard row-major T16 tiles certified by is_uniform_t16 at upload."""
+    _project('uniform_t16_project_f32', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+
+
+def _project(symbol, words, scratch, tiles, out, rows, hidden, outputs, stream, runtime):
     workspace_bytes(rows, hidden)
     if (outputs <= 0 or outputs % 16 or rows * outputs >= 2**31
-            or (outputs // 16) * (hidden // 256) * 544 >= 2**31):
+            or (outputs // 16) * (hidden // 256) * words >= 2**31):
         raise ValueError('expected 16-aligned outputs and signed 32-bit tile and result indices')
-    fn = signed_kernel_fn(_library(), 'uniform_project_f32', (_P, _P, _P, _I, _I, _I, _P), _I)
+    fn = signed_kernel_fn(_library(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(scratch, tiles, out, rows, hidden, outputs, stream)))
 
 
+register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', 'gguf_q4_k_uniform', 'group_int8'), prepare, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_uniform', 'wmma_int8_f32'), project, replace=True)
