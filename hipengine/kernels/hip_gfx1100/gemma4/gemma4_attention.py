@@ -864,6 +864,11 @@ def gemma4_attention_serves_keys(
 # this rule cannot reach that window.
 _STRICT_DECODE_WINS_UNTIL_KEYS = 4096
 
+# With decode-exact verification, reassociated short prefill lost two tool
+# answers to truncation. Keep strict below the first clear whole-model WMMA
+# win on gfx1151 (256 keys). Recheck with scripts/model_evals.py compare.
+_WMMA_PREFILL_MIN_KEYS = 256
+
 
 def _strict_decode_preferred(keys: int | None) -> bool:
     """Whether a one-token block should take the strict decode kernel.
@@ -1774,6 +1779,20 @@ def _select_prefill_attention(
                 if keys is not None
                 else f"decode: a {tokens}-token block routes to the decode kernel"
             ),
+        )
+    # Only the combined production request has a short-context fallback.
+    # An explicit WMMA candidate stays measurable. Use the live key count,
+    # not the query width: a short tail can attend to thousands of keys.
+    if (tokens is not None and tokens > 1 and keys is not None
+            and keys < _WMMA_PREFILL_MIN_KEYS
+            and PREFILL_ATTENTION_STAGED in requests
+            and (PREFILL_ATTENTION_WMMA_FLASH in requests
+                 or PREFILL_ATTENTION_WMMA_FLASH_FULL in requests)):
+        return PrefillAttentionSelection(
+            variant=PREFILL_ATTENTION_PLAIN,
+            launcher=gemma4_attention_prefill_bf16,
+            requested_variant=requested_variant,
+            reason=f"short prefill: strict attention at {keys} keys",
         )
     # A one-token block is a decode step. The 2026-10-07 promotion pairs the
     # WMMA prefill candidates with the strict-parity staged singleton for

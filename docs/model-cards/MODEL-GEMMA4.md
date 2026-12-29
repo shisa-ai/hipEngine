@@ -91,6 +91,10 @@ contract and response metadata.
   shared-memory capability limit. The INT8 KV path has no such limit. Without
   `--max-context-tokens` the server picks a
   [length that fits](../API.md#context-length), and at least 8192.
+- For multi-token BF16 prompt blocks, production uses strict attention below
+  256 keys. At 256 or more it can use WMMA on supported head shapes. The
+  key count includes the earlier context, so a short tail of a long prompt
+  can still use WMMA. The `strict` profile always uses plain attention.
 - The text generator normally processes prompts in blocks of up to 1024
   tokens. On gfx1151 the production 26B-A4B BF16 KV path can use 2048
   when the context and free memory permit. It halves the block to fit
