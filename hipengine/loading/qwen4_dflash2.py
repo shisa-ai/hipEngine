@@ -3,9 +3,14 @@ from hipengine.loading.dflash import DFlashDraftConfig
 from hipengine.loading.gguf import GGUFReader
 
 
-def load_qwen4_dflash2(path, target):
-    reader = GGUFReader(path)
-    meta = reader.info.metadata
+def qwen4_dflash2_contract(info, target):
+    """The drafter's configuration and the file's tensor for each of its weights, from the header.
+
+    ``target`` is the configuration of the model it drafts for. The search beside a
+    model and the loader both ask here, so a file that is found also loads. Raises
+    ``ValueError`` with what is wrong.
+    """
+    meta = info.metadata
     expected = {
         'general.architecture': 'dflash',
         'dflash.block_size': 8, 'dflash.embedding_length': 2048,
@@ -22,6 +27,12 @@ def load_qwen4_dflash2(path, target):
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f'DFlash2 requires {key}={value}, got {meta.get(key)}')
+    needed = ('dflash.target_layers', 'tokenizer.ggml.mask_token_id', 'dflash.block_count', 'dflash.rope.freq_base',
+              'dflash.attention.sliding_window', 'dflash.attention.sliding_window_pattern',
+              'dflash.attention.layer_norm_rms_epsilon')
+    missing = [key for key in needed if meta.get(key) is None]
+    if missing:
+        raise ValueError(f"DFlash2 file has no {', '.join(missing)}")
     layers = tuple(meta['dflash.target_layers'])
     depth = len(target.layer_types)
     vocab = target.vocab_size
@@ -30,7 +41,7 @@ def load_qwen4_dflash2(path, target):
     window = meta['dflash.attention.sliding_window']
     if (target.hidden_size != 2048 or not 0 <= mask < vocab or not 1 <= len(layers) <= 5
             or len(set(layers)) != len(layers) or not all(0 <= i < depth for i in layers)
-            or count < 1 or window < 1 or meta['dflash.attention.sliding_window_pattern'] != [True] * count):
+            or count < 1 or window < 1 or list(meta['dflash.attention.sliding_window_pattern']) != [True] * count):
         raise ValueError('incompatible DFlash2 target taps, mask, hidden size or attention windows')
     config = DFlashDraftConfig(
         'DFlash2DraftModel', 8, mask, layers, depth, 2048, 2048, 2048 * len(layers),
@@ -39,13 +50,16 @@ def load_qwen4_dflash2(path, target):
         rms_norm_eps=meta['dflash.attention.layer_norm_rms_epsilon'],
         conv_kernel_size=2, conv_group_size=16, selector_rank=256, selector_top_k=16,
     )
-    weights = {}
+    tensors = {tensor.name: tensor for tensor in info.tensors}
+    sources = {}
 
     def add(name, source, *shape):
-        info = reader.tensor_info(source)
-        if info.shape != shape or info.ggml_type_name not in ('F32', 'BF16', 'Q8_0'):
-            raise ValueError(f'incompatible DFlash2 tensor {source}: {info.shape} {info.ggml_type_name}')
-        weights[name] = reader.dequantize_tensor(source)
+        tensor = tensors.get(source)
+        if tensor is None:
+            raise ValueError(f'DFlash2 file has no tensor {source}')
+        if tensor.shape != shape or tensor.ggml_type_name not in ('F32', 'BF16', 'Q8_0'):
+            raise ValueError(f'incompatible DFlash2 tensor {source}: {tensor.shape} {tensor.ggml_type_name}')
+        sources[name] = source
 
     add('fc.weight', 'fc.weight', 2048, config.target_hidden_concat_size)
     add('hidden_norm.weight', 'enc.output_norm.weight', 2048)
@@ -66,4 +80,10 @@ def load_qwen4_dflash2(path, target):
         for name, source in (('attention_conv', 'attn'), ('mlp_conv', 'ffn')):
             add(f'layers.{i}.{name}.kernel_projection.weight', f'blk.{i}.{source}_conv_proj.weight', 512, 2048)
             add(f'layers.{i}.{name}.base_kernel', f'blk.{i}.{source}_conv_base', 2, 2, 2048)
-    return config, weights
+    return config, sources
+
+
+def load_qwen4_dflash2(path, target):
+    reader = GGUFReader(path)
+    config, sources = qwen4_dflash2_contract(reader.info, target)
+    return config, {name: reader.dequantize_tensor(source) for name, source in sources.items()}

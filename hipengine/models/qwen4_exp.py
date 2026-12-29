@@ -232,12 +232,33 @@ class Qwen4ExpGGUFModel:
         return discover_qwen4_exp_mtp_sidecar(model_path)
 
     def resolve_block_draft(self, model_path: str, *, backend: str):
-        """Find a DFlash2 drafter shipped beside the target."""
+        """Find a DFlash2 drafter shipped beside the target that can draft for it.
 
+        One that the loader would refuse is passed over: nobody asked for it by name.
+        """
+
+        from functools import cache
+
+        from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
+        from hipengine.loading.qwen4_dflash2 import qwen4_dflash2_contract
+        from hipengine.loading.qwen4_exp_gguf import qwen4_exp_gguf_config_from_metadata
         from hipengine.loading.qwen4_exp_mtp_gguf import (
             discover_qwen4_exp_mtp_sidecar, is_qwen4_dflash2)
 
-        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2, folders=("mtp", "dflash"))
+        @cache
+        def target():
+            return qwen4_exp_gguf_config_from_metadata(load_gguf_index(discover_gguf_files(model_path)[0]))
+
+        def fits(info) -> bool:
+            if not is_qwen4_dflash2(info):
+                return False
+            try:
+                qwen4_dflash2_contract(info, target())
+            except ValueError:
+                return False
+            return True
+
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=fits, folders=("mtp", "dflash"))
 
     def prefers_block_draft(self, backend: str) -> bool:
         """Whether DFlash2 comes before the MTP head where both files exist."""

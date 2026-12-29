@@ -16,7 +16,9 @@ import pytest
 
 from hipengine import llm
 from hipengine.loading import gguf
+from hipengine.loading import qwen4_exp_gguf
 from hipengine.loading import qwen4_exp_mtp_gguf as mtp_gguf
+from hipengine.loading.qwen4_dflash2 import qwen4_dflash2_contract
 from hipengine.models.qwen4_exp import QWEN4_EXP_GGUF
 
 
@@ -130,6 +132,69 @@ def test_explicit_pair_is_used_as_given() -> None:
     assert plugin.discovered == 0
 
 
+TARGET = SimpleNamespace(hidden_size=2048, vocab_size=512, layer_types=("gdn", "gdn", "gdn", "qsa") * 2)
+# Files that say DFlash2 and cannot draft for the target.
+ODD_DRAFTERS = {
+    "dflash-another-block.gguf": {"dflash.block_size": 16},
+    "dflash-another-feature.gguf": {"dflash.target_feature": "hidden"},
+    "dflash-layers-past-the-end.gguf": {"dflash.target_layers": [2, 9]},
+    "dflash-mask-past-the-end.gguf": {"tokenizer.ggml.mask_token_id": 512},
+    "dflash-one-window-short.gguf": {"dflash.attention.sliding_window_pattern": [True]},
+    "dflash-without-a-window.gguf": {"dflash.attention.sliding_window": None},
+    "dflash-without-a-tensor.gguf": {"without": "blk.1.attn_q.weight"},
+    "dflash-of-another-vocabulary.gguf": {"vocab": 600},
+    "dflash-of-another-format.gguf": {"format": "Q4_K"},
+}
+
+
+def drafter_header(*, path=None, without=None, vocab=512, format="BF16", **changes):
+    """The header of a two-layer DFlash2 file for ``TARGET``."""
+
+    metadata = {
+        "general.architecture": "dflash", "dflash.block_count": 2, "dflash.block_size": 8,
+        "dflash.embedding_length": 2048, "dflash.feed_forward_length": 6144, "dflash.attention.head_count": 16,
+        "dflash.attention.head_count_kv": 2, "dflash.attention.key_length": 128, "dflash.attention.value_length": 128,
+        "dflash.rope.dimension_count": 128, "dflash.rope.freq_base": 1e7, "dflash.conv_group_size": 16,
+        "dflash.conv_kernel_size": 2, "dflash.selector_rank": 256, "dflash.selector_top_k": 16,
+        "dflash.attention.causal": True, "dflash.attention.layer_norm_rms_epsilon": 1e-6,
+        "dflash.target_layers": [2, 5], "dflash.target_feature": "hc_mixed", "dflash.attention.sliding_window": 2048,
+        "dflash.attention.sliding_window_pattern": [True, True], "tokenizer.ggml.mask_token_id": 500, **changes}
+    shapes = {
+        "fc": (2048, 4096), "enc.output_norm": (2048,), "output_norm": (2048,), "selector_hidden": (256, 2048),
+        "selector_predecessor": (vocab, 256), "selector_successor": (vocab, 256)}
+    for layer in range(2):
+        shapes |= {f"blk.{layer}.{name}": shape for name, shape in {
+            "attn_norm": (2048,), "ffn_norm": (2048,), "attn_q_norm": (128,), "attn_k_norm": (128,),
+            "attn_q": (2048, 2048), "attn_k": (256, 2048), "attn_v": (256, 2048), "attn_output": (2048, 2048),
+            "ffn_gate": (6144, 2048), "ffn_up": (6144, 2048), "ffn_down": (2048, 6144),
+            "attn_conv_proj": (512, 2048), "ffn_conv_proj": (512, 2048)}.items()}
+    shapes = {f"{name}.weight": shape for name, shape in shapes.items()}
+    shapes |= {f"blk.{layer}.{side}_conv_base": (2, 2, 2048) for layer in range(2) for side in ("attn", "ffn")}
+    return SimpleNamespace(path=path, metadata={k: v for k, v in metadata.items() if v is not None}, tensors=tuple(
+        SimpleNamespace(name=name, shape=shape, ggml_type_name=format)
+        for name, shape in shapes.items() if name != without))
+
+
+@pytest.mark.parametrize("name", ODD_DRAFTERS)
+def test_a_drafter_that_does_not_fit_is_passed_over_unless_it_is_named(tmp_path, headers, name) -> None:
+    shard_dir = _target(tmp_path)
+    head = _touch(shard_dir.parent / "MTP" / "mtp-ok.gguf")
+    odd = _touch(shard_dir.parent / "MTP" / name)
+
+    def owner(**options):
+        return llm._resolve_speculative_owner(**{**dict(
+            provider=None, draft_model=None, model_plugin=QWEN4_EXP_GGUF, model=str(shard_dir),
+            speculative_mtp_serving=None, backend="hip_gfx1151"), **options})
+
+    assert owner() == ("qwen4_exp_mtp", str(head.resolve()))
+    # A named file goes to the loader, which says what is wrong with it.
+    assert owner(draft_model=str(odd)) == ("qwen4_exp_dflash2", str(odd))
+    with pytest.raises(ValueError, match="DFlash2"):
+        qwen4_dflash2_contract(gguf.load_gguf_index(odd), TARGET)
+    fitting = _touch(shard_dir.parent.parent / "DFlash2" / "dflash-model.gguf")
+    assert owner() == ("qwen4_exp_dflash2", str(fitting.resolve()))
+
+
 @pytest.fixture
 def headers(monkeypatch):
     """Describe a file by its name: ``dflash*`` is a block drafter."""
@@ -138,12 +203,12 @@ def headers(monkeypatch):
         name = Path(path).name
         if not Path(path).exists():
             raise FileNotFoundError(path)
-        block = name.startswith("dflash")
-        return SimpleNamespace(path=Path(path), metadata={
-            "general.architecture": "dflash" if block else "qwen4exp",
-            **({"dflash.selector_rank": 256} if block else {})})
+        if name.startswith("dflash"):
+            return drafter_header(path=Path(path), **ODD_DRAFTERS.get(name, {}))
+        return SimpleNamespace(path=Path(path), metadata={"general.architecture": "qwen4exp"})
 
     monkeypatch.setattr(gguf, "load_gguf_index", load)
+    monkeypatch.setattr(qwen4_exp_gguf, "qwen4_exp_gguf_config_from_metadata", lambda info: TARGET)
     monkeypatch.setattr(
         mtp_gguf, "validate_qwen4_exp_mtp_gguf",
         lambda infos, *, layout: SimpleNamespace(passed=infos[0].path.name.startswith("mtp-ok")))
