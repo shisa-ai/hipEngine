@@ -96,20 +96,12 @@ __device__ __forceinline__ float glimmer_sigmoidf_stable(float value) {
   return z / (1.0f + z);
 }
 
-__global__ void muse_glimmer_decode_attn_combine_gated_kernel(
+__device__ __forceinline__ uint16_t glimmer_gated_value(
     const float* __restrict__ partials, const uint16_t* __restrict__ gate,
-    uint16_t* __restrict__ out, int64_t n_q_heads, int64_t n_splits, int64_t tokens,
-    const int64_t* __restrict__ key_end_dev, int64_t split_keys,
-    int64_t key_begin, int64_t window) {
-  const int qh = blockIdx.x;
-  const int token = blockIdx.y;
-  const int lane = threadIdx.x;
-  if (qh >= n_q_heads || token >= tokens) return;
-  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+    int64_t base, int lane, int64_t heads, int64_t scan) {
   float m = -INFINITY;
   const int64_t stride = GLIMMER_HEAD_DIM + 2;
-  const int64_t base = (int64_t)token * n_q_heads + qh;
-  const int64_t tstride = tokens * n_q_heads * stride;
+  const int64_t tstride = heads * stride;
   for (int64_t s = 0; s < scan; s++) {
     float ms = partials[s * tstride + base * stride + GLIMMER_HEAD_DIM];
     m = fmaxf(m, ms);
@@ -125,10 +117,43 @@ __global__ void muse_glimmer_decode_attn_combine_gated_kernel(
     l += w * ls;
     acc += w * p[lane];
   }
-  const int64_t idx = (token * n_q_heads + qh) * GLIMMER_HEAD_DIM + lane;
+  const int64_t idx = base * GLIMMER_HEAD_DIM + lane;
   const float a = bf16_to_f32(f32_to_bf16(acc / l));
   const float g = glimmer_sigmoidf_stable(bf16_to_f32(gate[idx]));
-  out[idx] = f32_to_bf16(a * g);
+  return f32_to_bf16(a * g);
+}
+
+__global__ void muse_glimmer_decode_attn_combine_gated_kernel(
+    const float* __restrict__ partials, const uint16_t* __restrict__ gate,
+    uint16_t* __restrict__ out, int64_t n_q_heads, int64_t n_splits, int64_t tokens,
+    const int64_t* __restrict__ key_end_dev, int64_t split_keys,
+    int64_t key_begin, int64_t window) {
+  const int64_t base = blockIdx.y * n_q_heads + blockIdx.x;
+  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+  out[base * GLIMMER_HEAD_DIM + threadIdx.x] =
+      glimmer_gated_value(partials, gate, base, threadIdx.x, tokens * n_q_heads, scan);
+}
+
+// Two adjacent heads make one 256-value projection group. Merge a dimension
+// per thread, then let the first wave quantize the rounded pair together.
+__global__ __launch_bounds__(256) void muse_glimmer_decode_attn_combine_int8_kernel(
+    const float* __restrict__ partials, const uint16_t* __restrict__ gate,
+    signed char* __restrict__ prepared, int64_t n_splits,
+    const int64_t* __restrict__ key_end_dev, int64_t split_keys,
+    int64_t key_begin, int64_t window) {
+  const int group = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+  __shared__ float pair[256];
+  pair[tid] = bf16_to_f32(glimmer_gated_value(
+      partials, gate, group * 2 + tid / GLIMMER_HEAD_DIM, tid % GLIMMER_HEAD_DIM, gridDim.x * 2, scan));
+  __syncthreads();
+  if (tid < 32) {
+    float values[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) values[j] = pair[tid + j * 32];
+    uniform_write_group(values, prepared, group, gridDim.x);
+  }
 }
 
 // Shared-row WMMA decode/verify attention (absolute key splits).
@@ -407,11 +432,14 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
     uint16_t* out, float* partials, int64_t n_q_heads, int64_t n_kv_heads,
     int64_t key_begin, int64_t key_end, int64_t split_keys, int64_t n_blocks,
     int64_t tokens, int64_t window, float scale, const int64_t* key_end_dev,
-    const int32_t* paths, hipStream_t stream) {
+    const int32_t* paths, signed char* prepared, hipStream_t stream) {
   using namespace glimmer_shared;
-  if (!q || !k || !v || !out || !partials || n_kv_heads <= 0 ||
+  if (!q || !k || !v || !partials || n_kv_heads <= 0 || n_kv_heads > INT64_MAX / GQA ||
       n_q_heads != n_kv_heads * GQA || key_end <= key_begin || tokens <= 0 ||
-      split_keys <= 0 || split_keys % K_TILE || n_blocks <= 0)
+      split_keys <= 0 || split_keys % K_TILE || n_blocks <= 0 ||
+      (prepared == nullptr) == (out == nullptr) ||
+      (prepared && (!gate || tokens > INT32_MAX / HEAD_DIM / n_q_heads ||
+                    reinterpret_cast<uintptr_t>(prepared) % alignof(int))))
     return hipErrorInvalidValue;
   const int64_t groups = (tokens + MAX_TOKENS - 1) / MAX_TOKENS;
   const int64_t waves = tokens < MAX_TOKENS ? tokens : MAX_TOKENS;
@@ -430,7 +458,10 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return static_cast<int>(err);
   dim3 cgrid(static_cast<unsigned>(n_q_heads), static_cast<unsigned>(tokens));
-  if (gate != nullptr) {
+  if (prepared != nullptr) {
+    muse_glimmer_decode_attn_combine_int8_kernel<<<tokens * n_q_heads / 2, 256, 0, stream>>>(
+        partials, gate, prepared, n_blocks, key_end_dev, split_keys, key_begin, window);
+  } else if (gate != nullptr) {
     muse_glimmer_decode_attn_combine_gated_kernel<<<cgrid, 128, 0, stream>>>(
         partials, gate, out, n_q_heads, n_blocks, tokens,
         key_end_dev, split_keys, key_begin, window);

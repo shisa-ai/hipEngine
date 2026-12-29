@@ -443,6 +443,60 @@ def test_verify_residual_preserves_bf16_for_mixed_consumers(monkeypatch, k, rows
         assert v.project_group.call_args.args[0] == 123 and v.project_group.call_args.kwargs == kw
 
 
+@pytest.mark.parametrize('tokens,gate,scratch', [(16, 0, 12), (16, 1, 0), (16, 1, 13), (524288, 1, 12)])
+def test_gated_int8_rejects_missing_or_invalid_workspace_before_launch(tokens, gate, scratch):
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import muse_glimmer_attention_int8
+
+    with pytest.raises(ValueError):
+        muse_glimmer_attention_int8(2, 3, 4, scratch, 5, n_q_heads=32, n_kv_heads=2,
+                                    key_begin=0, key_end=tokens, split_keys=64, n_blocks=16,
+                                    tokens=tokens, scale=128**-0.5, gate_ptr=gate)
+
+
+@pytest.mark.parametrize('rows,uniform,registered,tree,fused', [
+    (1, True, True, False, True), (15, True, True, False, True), (16, True, True, True, True),
+    (17, False, True, True, False), (16, True, False, False, False), (8, True, None, True, False),
+])
+def test_verify_attention_only_skips_bf16_for_a_prepared_projection(
+    monkeypatch, rows, uniform, registered, tree, fused,
+):
+    from hipengine.kernels.hip_gfx1100.attention import muse_glimmer_decode_attention as mod
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    session = object.__new__(Session)
+    session.backend, session.runtime = 'hip_gfx1100', Mock()
+    session.config = SimpleNamespace(n_heads=32, n_kv_heads=2, head_dim=128, qkv_dim=4096, n_embd=6656)
+    session._attn_split_config = lambda: (64, 16)
+    session._attn_partial_rows = session._DECODE_ATTN_BLOCKS * session._MAX_VERIFY_ROWS
+    session._exact_multirow = True
+    session.q_rot_f32, session.gate_bf16, session.attn_partials, session.attn_out, session.attn_proj = (
+        SimpleNamespace(ptr=i) for i in range(1, 6)
+    )
+    session._linear = Mock()
+    weight, basic, direct = Mock(), Mock(), Mock()
+    weight.spec.uniform_t16 = uniform
+    weight.allocation.return_value.tensor.ptr = 11
+    monkeypatch.setattr(mod, 'muse_glimmer_decode_attention_shared', basic)
+    v = UniformVerifier(Mock(), Mock(), 12, 32, 4096, 6656, prepare_attention=direct if registered else None)
+    session._int8_verify = v if registered is not None else None
+    end, paths, stream = (8, 9, 10) if tree else (0, 0, 0)
+    session._verify_attention(weight, 6, 7, rows, 4096, 2048, key_end_dev=end, paths_ptr=paths, stream=stream)
+    kw = dict(stream=stream, runtime=session.runtime)
+    (direct if fused else basic).assert_called_once_with(
+        1, 6, 7, 12 if fused else 4, 3, n_q_heads=32, n_kv_heads=2, key_begin=0, key_end=4096,
+        split_keys=64, n_blocks=16, tokens=rows, window=2048, scale=128**-0.5,
+        gate_ptr=2, key_end_dev=end, paths_ptr=paths, **kw,
+    )
+    (basic if fused else direct).assert_not_called()
+    v.prepare.assert_not_called()
+    if fused:
+        v.project.assert_called_once_with(12, 11, 5, rows, 4096, 6656, **kw)
+        session._linear.assert_not_called()
+    else:
+        v.project.assert_not_called()
+        session._linear.assert_called_once_with(weight, 4, 5, rows, 4096, 6656, backend=session.backend, **kw)
+
+
 @pytest.mark.parametrize('first_wide', [False, True])
 def test_uniform_wide_products_use_t16_int8_without_mixing_readers(monkeypatch, first_wide):
     from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_uniform as kernel

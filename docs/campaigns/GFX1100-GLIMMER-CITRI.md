@@ -257,6 +257,18 @@ The installed eight-wave kernel won every pass: 45.885 → 45.549 s, then 45.904
 
 **hipEngine and Citri now used the same total number of rounds** on the [39 matched requests](#compact-fast-verifier-and-uncached-comparison): 1,140 each. The integrated `fast` route took 44.097 s at **135.79 decode tokens/s** versus Citri's 41.887 s at 145.19. Average round time was 32.247 vs 30.160 ms. The 2.379 s spent on slower rounds, offset by 0.169 s saved outside decode, leaves a 2.210 s wall gap. Outputs differed between engines. The integrated run over all 42 requests took 45.574 s, with unchanged gold scores, retrieval and task results.
 
+### Prepare output projection inputs in the attention merge
+
+One INT8 scale covers 256 values, or two adjacent 128-wide attention heads. The verifier can merge each head's partials, round the attention and gated result to BF16, then write INT8 codes, sums and scales straight to the output projection's workspace. This removes 52 preparation launches from the target tree (582 → 530). Exact verification and projections that need BF16 still use the original output.
+
+**Removing the launches was not enough.** [One wave](../../benchmarks/experiments/2026-12-29-glimmer-gate-int8-w1-XLqP4EIdSsVQ.md) kept both heads in registers but increased wall time from 45.660 to 45.733 s. [Two](../../benchmarks/experiments/2026-12-29-glimmer-gate-int8-w2-Qk8W011a4cfv.md) and [four](../../benchmarks/experiments/2026-12-29-glimmer-gate-int8-w4-A0dvYPps4iJ1.md) waves took 45.624 and 45.536 s. Only [eight waves](../../benchmarks/experiments/2026-12-29-glimmer-gate-int8-w8-lDKtJZtlVAth.md) cleared the 0.30% threshold in this rotation: 45.487 s. Each thread merges one dimension and the first wave quantizes the pair from shared memory. The four schedules produced identical workspace bytes in all 29 operator cases and identical outputs and round counts on all 42 requests.
+
+In warm code traces, GPU time for the merge and preparation fell from 0.503 to 0.434 ms per round. Including launch gaps on HIP graphs made the saving look like 0.299 ms. In unprofiled PM4 generation across the full prompt set, decode time per round fell by 0.143 ms.
+
+The installed change won all six alternating passes: 45.623 → 45.419 s, then 45.609 → 45.410 s in reverse order. The standalone run took 45.424 s. All 42 fast and 42 production outputs matched their respective controls. The gold likelihood, retrieval and task results were unchanged.
+
+On the 39 matched requests, the W7900 ran at **136.31 decode tokens/s** vs Citri's 145.19. Both needed 1,140 rounds. At 32.124 vs 30.160 ms per round, hipEngine took 2.239 s longer in decode but saved 0.173 s outside decode. Total wall time was 43.953 vs 41.887 s, a 4.93% gap. The engines produced different text.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

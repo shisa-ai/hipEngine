@@ -126,6 +126,7 @@ class UniformVerifier:
     project_key: KernelKey | None = None
     prepare_conv: Callable | None = None
     conv_add_norm: Callable | None = None
+    prepare_attention: Callable | None = None
 
     def project_for(self, weight):
         """The workspace is shared; a weight's byte order selects its reader."""
@@ -275,6 +276,7 @@ class MuseGlimmerResidentSession:
                 project_group=optional('linear_group', variant),
                 prepare_silu=optional('quantize', 'silu_group_int8'),
                 prepare_norm=optional('quantize', 'norm_group_int8'),
+                prepare_attention=optional('attention_decode', 'muse_glimmer_gated_int8', 'bf16'),
                 project_swiglu=optional('linear_swiglu', variant),
                 prepare_conv=optional('dflash2_grouped_conv_f32base', 'group_int8', 'bf16'),
                 conv_add_norm=optional('dflash2_grouped_conv_f32base', 'add_norm', 'bf16'),
@@ -1028,14 +1030,13 @@ class MuseGlimmerResidentSession:
         """
 
         from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-            muse_glimmer_decode_attention_shared,
             muse_glimmer_qk_norm_rope_kv_append,
         )
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         cfg, rt = self.config, self.runtime
         hidden = cfg.n_embd
-        q_dim, d = cfg.qkv_dim, cfg.head_dim
+        d = cfg.head_dim
         kw = {"stream": stream, "runtime": rt}
         tap_index = {int(layer): i for i, layer in enumerate(tap_layers)}
 
@@ -1069,19 +1070,11 @@ class MuseGlimmerResidentSession:
                 self._vg_positions_ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
                 eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
                 head_dim=d, max_positions=self.max_context, tokens=tokens, tree=tree, **kw)
-            muse_glimmer_decode_attention_shared(
-                self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr, self.attn_out.ptr,
-                self.attn_partials.ptr,
-                n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
-                key_begin=0, key_end=self.max_context,
-                split_keys=self._attn_split_config()[0], n_blocks=self._attn_split_config()[1],
-                tokens=tokens, window=cfg.sliding_window if is_swa else 0,
-                key_end_dev=self._vg_inputs.ptr, gate_ptr=self.gate_bf16.ptr,
-                paths_ptr=self._vg_paths_ptr if tree else 0,
-                scale=float(d) ** -0.5, **kw)
-            self._linear(self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
-                         self.attn_proj.ptr, tokens, q_dim, hidden,
-                         output_dtype="bf16", backend=self.backend, **kw)
+            self._verify_attention(
+                self.loaded.weight(p + 'attn_output.weight'), k_cache.ptr, v_cache.ptr, tokens,
+                self.max_context, cfg.sliding_window if is_swa else 0, key_end_dev=self._vg_inputs.ptr,
+                paths_ptr=self._vg_paths_ptr if tree else 0, stream=stream,
+            )
             self._verify_ffn(layer, src, dst, tokens, kw)
         if tree:
             return  # Greedy tree replay applies the logit transform in argmax.
@@ -1554,12 +1547,14 @@ class MuseGlimmerResidentSession:
                 head_dim=d, max_positions=self.max_context, tokens=tokens,
                 runtime=rt,
             )
+            output = self.loaded.weight(p + 'attn_output.weight')
+            if self._exact_multirow:
+                self._verify_attention(output, k_cache.ptr, v_cache.ptr, tokens, keys,
+                                       cfg.sliding_window if is_swa else 0)
+                self._verify_ffn(layer, src, dst, tokens, {'runtime': rt})
+                continue
             q_attn_ptr = self.q_rot_f32.ptr
-            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                muse_glimmer_decode_attention_shared,
-            )
-
-            if tokens > 1 and not self._exact_multirow:
+            if tokens > 1:
                 # Bulk prefill: WMMA GQA-packed flash attention (16 Q heads
                 # share each KV read; QK^T/PV on the 16x16x16 f16 WMMA).
                 # Measured 1.3-1.6x over the scalar key-split owner.
@@ -1574,14 +1569,9 @@ class MuseGlimmerResidentSession:
                     scale=float(d) ** -0.5, runtime=rt,
                 )
             else:
-                # Decode and the decode-equivalent block verify share one
-                # kernel: the 16 Q heads of a KV head and every verify row read
-                # each K/V tile once, and absolute key splits make row i
-                # bit-identical to a single decode step at position_offset+i.
-                if tokens * self._DECODE_ATTN_BLOCKS > self._attn_partial_rows:
-                    raise ValueError(
-                        f"exact verify supports at most {self._MAX_VERIFY_ROWS} rows"
-                    )
+                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                    muse_glimmer_decode_attention_shared,
+                )
                 muse_glimmer_decode_attention_shared(
                     q_attn_ptr, k_cache.ptr, v_cache.ptr, self.attn_out.ptr,
                     self.attn_partials.ptr,
@@ -1590,24 +1580,14 @@ class MuseGlimmerResidentSession:
                     split_keys=self._attn_split_config()[0],
                     n_blocks=self._attn_split_config()[1],
                     tokens=tokens, window=cfg.sliding_window if is_swa else 0,
-                    gate_ptr=self.gate_bf16.ptr if self._exact_multirow else 0,
                     scale=float(d) ** -0.5, runtime=rt,
                 )
-            if not self._exact_multirow:
-                # Verify fuses the sigmoid gate into the attention combine
-                # (gate_ptr above, bit-identical); prefill/eager decode gate here.
-                gguf_gate_mul_bf16(
-                    self.attn_out.ptr, self.gate_bf16.ptr, self.attn_out.ptr,
-                    tokens * q_dim, runtime=rt,
-                )
-            self._linear(
-                self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
-                self.attn_proj.ptr, tokens, q_dim, hidden,
-                backend=self.backend, runtime=rt,
+            gguf_gate_mul_bf16(
+                self.attn_out.ptr, self.gate_bf16.ptr, self.attn_out.ptr,
+                tokens * q_dim, runtime=rt,
             )
-            if self._exact_multirow:
-                self._verify_ffn(layer, src, dst, tokens, {'runtime': rt})
-                continue
+            self._linear(output, self.attn_out.ptr, self.attn_proj.ptr, tokens, q_dim, hidden,
+                         backend=self.backend, runtime=rt)
             gemma4_add_rmsnorm_scale_bf16(
                 self.attn_proj.ptr, src.ptr,
                 self.loaded.ptr(p + "post_attention_norm.weight"), 0,
@@ -1737,6 +1717,35 @@ class MuseGlimmerResidentSession:
     _ATTN_OUTPUT_WAVES = 8
     _FFN_GROUP_WAVES = 2
     _FFN_DOWN_WAVES = 8
+
+    def _verify_attention(self, weight, k_cache, v_cache, rows, key_end, window, *,
+                          key_end_dev=0, paths_ptr=0, stream=0):
+        """Use the same gated merge and immediate projection for eager and captured verification."""
+        from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+            muse_glimmer_decode_attention_shared,
+        )
+
+        if rows * self._DECODE_ATTN_BLOCKS > self._attn_partial_rows:
+            raise ValueError(f'exact verify supports at most {self._MAX_VERIFY_ROWS} rows')
+        cfg, verifier = self.config, self._int8_verify
+        k, n = cfg.qkv_dim, cfg.n_embd
+        direct = (verifier is not None and verifier.prepare_attention is not None
+                  and verifier.fits(weight, rows, k, n))
+        attention = verifier.prepare_attention if direct else muse_glimmer_decode_attention_shared
+        output = verifier.work if direct else self.attn_out.ptr
+        split_keys, n_blocks = self._attn_split_config()
+        kw = dict(stream=stream, runtime=self.runtime)
+        attention(
+            self.q_rot_f32.ptr, k_cache, v_cache, output, self.attn_partials.ptr,
+            n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, key_begin=0, key_end=key_end,
+            split_keys=split_keys, n_blocks=n_blocks, tokens=rows, window=window,
+            scale=float(cfg.head_dim) ** -0.5, gate_ptr=self.gate_bf16.ptr,
+            key_end_dev=key_end_dev, paths_ptr=paths_ptr, **kw,
+        )
+        if direct:
+            verifier.linear(weight, output, self.attn_proj.ptr, rows, k, n, prepared=True, **kw)
+        else:
+            self._linear(weight, output, self.attn_proj.ptr, rows, k, n, backend=self.backend, **kw)
 
     def _verify_ffn(self, layer, src, dst, rows, kw):
         """Consume each boundary in place. Two residual adds leave the next tap in src."""

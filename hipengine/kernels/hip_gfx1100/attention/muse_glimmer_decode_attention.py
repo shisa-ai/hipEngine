@@ -47,7 +47,7 @@ def muse_glimmer_decode_attention_shared(
     q_ptr: int, k_ptr: int, v_ptr: int, out_ptr: int, partials_ptr: int,
     *, n_q_heads: int, n_kv_heads: int, key_begin: int, key_end: int,
     split_keys: int, n_blocks: int, scale: float, tokens: int = 1, window: int = 0,
-    key_end_dev: int = 0, gate_ptr: int = 0, paths_ptr: int = 0, stream: int = 0,
+    key_end_dev: int = 0, gate_ptr: int = 0, paths_ptr: int = 0, stream: int = 0, prepared_ptr: int = 0,
     library: ctypes.CDLL | None = None, runtime=None,
 ) -> None:
     """Shared-row WMMA attention for decode (``tokens == 1``) and block verify.
@@ -59,7 +59,8 @@ def muse_glimmer_decode_attention_shared(
     decode step at its position when both use the same ``split_keys`` and
     ``n_blocks``. ``partials`` holds n_blocks * tokens * n_q_heads * 130
     float32 values. A nonzero ``gate_ptr`` fuses the Glimmer sigmoid gate into
-    the combine, bit-identical to a following ``gguf_gate_mul_bf16``.
+    the combine, bit-identical to a following ``gguf_gate_mul_bf16``. For the
+    INT8 variant, ``prepared_ptr`` replaces the BF16 output, not the partials.
     ``paths_ptr`` selects branch verification: each int32 row of stride
     tokens+1 contains its path length and root-to-self physical row indices
     relative to key_end-tokens. Requires 16 Q heads per KV head and head_dim 128.
@@ -71,18 +72,31 @@ def muse_glimmer_decode_attention_shared(
         raise ValueError("key range and tokens must be non-empty")
     if split_keys <= 0 or split_keys % 16 or n_blocks <= 0:
         raise ValueError("split_keys must be a positive multiple of 16 and n_blocks positive")
+    if prepared_ptr:
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+        if out_ptr or not gate_ptr or prepared_ptr % 4:
+            raise ValueError('expected gated attention with an aligned INT8 workspace instead of BF16 output')
+        workspace_bytes(tokens, n_q_heads * 128)
     library = library or _library()
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library, "hipengine_muse_glimmer_decode_attn_shared",
-        (_P, _P, _P, _P, _P, _P, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _F, _P, _P, _P),
+        (_P, _P, _P, _P, _P, _P, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _F, _P, _P, _P, _P),
         ctypes.c_int,
     )
     runtime.check(int(fn(
         q_ptr, k_ptr, v_ptr, gate_ptr, out_ptr, partials_ptr, n_q_heads, n_kv_heads,
         key_begin, key_end, split_keys, n_blocks, tokens, window, float(scale),
-        key_end_dev, paths_ptr, stream,
+        key_end_dev, paths_ptr, prepared_ptr, stream,
     )))
+
+
+def muse_glimmer_attention_int8(q_ptr, k_ptr, v_ptr, scratch, partials_ptr, **kwargs):
+    """Prepare the rounded gated attention directly for a uniform projection."""
+    if not scratch:
+        raise ValueError('expected a non-null INT8 workspace')
+    muse_glimmer_decode_attention_shared(q_ptr, k_ptr, v_ptr, 0, partials_ptr, prepared_ptr=scratch, **kwargs)
 
 
 def muse_glimmer_compact_path(cache_ptr, taps_ptr, path_ptr, prefix, buffers,
@@ -168,6 +182,8 @@ def muse_glimmer_add_rmsnorm_rmsnorm(
 
 
 def register_muse_glimmer_decode_attention_kernels():
+    register(KernelKey('hip_gfx1100', 'attention_decode', 'bf16', 'muse_glimmer_gated_int8'),
+             muse_glimmer_attention_int8, replace=True)
     for backend in ('hip_gfx1100', 'hip_gfx1151'):
         register(KernelKey(backend, 'attention_decode', 'bf16', 'muse_glimmer_shared'),
                  muse_glimmer_decode_attention_shared, replace=True)

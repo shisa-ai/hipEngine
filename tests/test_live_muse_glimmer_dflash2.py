@@ -483,8 +483,14 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             fused.add('conv_output')
             return workspace.conv_add_norm(x, dyn, base, skip, weight, out, norm, *args, **kwargs)
 
+        def track_attention(q, k, v, work, partials, **kwargs):
+            assert (q, work, partials) == (session.q_rot_f32.ptr, workspace.work, session.attn_partials.ptr)
+            assert kwargs['gate_ptr'] == session.gate_bf16.ptr
+            fused.add('tree_attention' if kwargs['paths_ptr'] else 'chain_attention')
+            return workspace.prepare_attention(q, k, v, work, partials, **kwargs)
+
         traced = replace(workspace, project_swiglu=track_swiglu, project_group=track_group,
-                         prepare_conv=track_input, conv_add_norm=track_output)
+                         prepare_conv=track_input, conv_add_norm=track_output, prepare_attention=track_attention)
         monkeypatch.setattr(session, '_uniform_workspace', traced)
 
         def track(self, weight, x, *args, **kwargs):
@@ -499,7 +505,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
-        assert {'project', 'draft_qkv', 'draft_product', 'conv_input', 'conv_output'} <= fused
+        assert {'project', 'draft_qkv', 'draft_product', 'conv_input', 'conv_output', 'tree_attention'} <= fused
         assert 'draft' not in fused  # The fused product does not populate ff_gate or ff_up.
         assert features and all(0 < rows <= 16 for rows in features)
         # Only rounds with another draft ahead need generated features.
@@ -590,7 +596,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
                 actual = session.verify_with_taps(block, taps)
                 session.truncate(len(ids))
                 session._int8_verify = replace(session._int8_verify, prepare_norm=None, prepare_silu=None,
-                                               project_swiglu=None)
+                                               project_swiglu=None, prepare_attention=None)
                 expected = session._forward_block(block, position_offset=len(ids), tap_layers=taps,
                                                   all_logits=True, exact_multirow=True)
                 session.truncate(len(ids))
@@ -601,7 +607,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
                 np.testing.assert_array_equal(a, b)
         # Tail rows still use the rounded SiLU producer. The full-width
         # graph may have been captured by the earlier chain request.
-        assert 'target' in fused and 'draft' not in fused
+        assert {'target', 'chain_attention'} <= fused and 'draft' not in fused
     assert native.closed and context.closed and not context.children
 
 

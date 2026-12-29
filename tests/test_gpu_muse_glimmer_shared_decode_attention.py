@@ -189,6 +189,57 @@ def test_tree_rows_equal_isolated_branch_decode(prefix, window):
         bufs.close()
 
 
+@pytest.mark.parametrize('tokens,prefix,window,blocks,tree', [
+    (1, 0, 0, 16, False), (7, 62, 17, 16, True), (16, 512, 0, 16, False),
+    (16, 1023, 2048, 32, True), (17, 2049, 2048, 64, False), (32, 4128, 257, 64, True),
+])
+def test_gated_attention_prepares_exact_int8_groups(hip_test_target_arch, tokens, prefix, window, blocks, tree):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('requires the gfx1100 uniform verifier')
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
+    from hipengine.kernels.registry import resolve
+
+    fused = resolve(backend='hip_gfx1100', layer='attention_decode', quant='bf16',
+                    variant='muse_glimmer_gated_int8')
+    rng = np.random.default_rng(prefix + tokens)
+    bufs = _Bufs()
+    try:
+        width, keys = N_Q * D, prefix + tokens
+        q, gate = [bufs.up(_bf16(rng.normal(0, sd, (tokens, width)))) for sd in (.5, 4)]
+        k, v = _cache(rng, keys)
+        if not prefix:
+            v.fill(0)
+        inputs = (q.ptr, bufs.up(k).ptr, bufs.up(v).ptr)
+        paths = np.zeros((tokens, tokens + 1), np.int32)
+        for row in range(tokens):
+            if row:
+                paths[row] = paths[(row - 1) // 2]
+            paths[row, 0] += 1
+            paths[row, paths[row, 0]] = row
+        kw = dict(n_q_heads=N_Q, n_kv_heads=N_KV, key_begin=0, key_end=keys + 37 if tree else keys,
+                  split_keys=SPLIT_KEYS, n_blocks=blocks, tokens=tokens, window=window, scale=D**-0.5,
+                  key_end_dev=bufs.up(np.array([keys], np.int64)).ptr if tree else 0, gate_ptr=gate.ptr,
+                  paths_ptr=bufs.up(paths).ptr if tree else 0, runtime=bufs.rt)
+        partials = bufs.up(np.zeros(blocks * tokens * N_Q * 130, np.float32))
+        out = bufs.up(np.zeros(tokens * width, np.uint16))
+        size = workspace_bytes(tokens, width)
+        scratch = bufs.up(np.zeros(size, np.uint8))
+        muse_glimmer_decode_attention_shared(*inputs, out.ptr, partials.ptr, **kw)
+        prepare(out.ptr, scratch.ptr, tokens, width, runtime=bufs.rt)
+        expected = bufs.read(scratch, size, np.uint8)
+        for poison in (0, 255):
+            dst = bufs.up(np.full(size + 128, poison, np.uint8))
+            fused(*inputs, dst.ptr + 64, partials.ptr, **kw)
+            data = bufs.read(dst, size + 128, np.uint8)
+            np.testing.assert_array_equal(data[64:-64], expected)
+            assert (data[:64] == poison).all() and (data[-64:] == poison).all()
+    finally:
+        bufs.close()
+
+
 def test_masked_keys_cannot_move_a_verify_row() -> None:
     """Real-model case (layer call 13 of a 5-row verify at key_end 35, captured
     from Muse Glimmer greedy decode). Before each wave zeroed the K/V of keys
