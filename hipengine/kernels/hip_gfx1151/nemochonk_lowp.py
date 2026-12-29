@@ -325,12 +325,15 @@ def nemochonk_lowp_draft_argmax(
     tail_ids_ptr: int,
     tail_scores_ptr: int,
     out_ids_ptr: int,
-    out_values_ptr: int = 0,
+    out_probs_ptr: int = 0,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime=None,
 ) -> None:
-    """Run the banded Q4 draft head (prefix full + one candidate per band)."""
+    """Run the banded Q4 draft head (prefix full + one candidate per band).
+
+    ``out_probs_ptr`` takes each winner's softmax probability among the scored rows.
+    """
 
     if rows <= 0 or rows > 8:
         raise ValueError("rows must be in 1..8")
@@ -368,7 +371,7 @@ def nemochonk_lowp_draft_argmax(
         tail_ids_ptr,
         tail_scores_ptr,
         out_ids_ptr,
-        out_values_ptr,
+        out_probs_ptr,
         int(stream),
     )
     if status:

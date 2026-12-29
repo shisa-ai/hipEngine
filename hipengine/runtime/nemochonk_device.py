@@ -5072,7 +5072,8 @@ class NemochonkMTPDeviceRunner:
         self._draft_band_prefix_logits: int = 0
         self._draft_band_tail_scores: int = 0
         self._draft_band_tail_ids: int = 0
-        self._draft_band_values: int = 0
+        self._draft_band_probs: int = 0
+        self._probs_ready = False  # Whether the last drafts left their probabilities.
         self._batch_draft_active = False
         try:
             self._allocate_workspace()
@@ -5152,7 +5153,7 @@ class NemochonkMTPDeviceRunner:
             self._draft_band_tail_ids = self.allocator.alloc(
                 8 * tail_count * 4
             )
-            self._draft_band_values = self.allocator.alloc(8 * 4)
+            self._draft_band_probs = self.allocator.alloc(8 * 4)
             self._draft_priors = self.allocator.alloc(self.state_slots * vocab * 4)
 
     def set_draft_prior(self, scores_ptr: int, *, slot: int = 0) -> None:
@@ -5174,7 +5175,8 @@ class NemochonkMTPDeviceRunner:
         vocab = int(self.spec.vocab_size)
         hidden = int(self.spec.hidden_size)
         rows = len(slots)
-        if self._draft_prior_slots.issuperset(slots):
+        self._probs_ready = bool(self._draft_band_prefix) and self._draft_prior_slots.issuperset(slots)
+        if self._probs_ready:
             for row, slot in enumerate(slots):
                 nemochonk_lowp_draft_argmax(
                     hidden_ptr + row * hidden * 2,
@@ -5190,7 +5192,7 @@ class NemochonkMTPDeviceRunner:
                     tail_ids_ptr=self._draft_band_tail_ids,
                     tail_scores_ptr=self._draft_band_tail_scores,
                     out_ids_ptr=self.ws["argmax_ids"] + row * 4,
-                    out_values_ptr=self._draft_band_values,
+                    out_probs_ptr=self._draft_band_probs + row * 4,
                     runtime=self.runtime,
                     library=build_nemochonk_lowp(self.weights.target_arch),
                 )
@@ -5858,6 +5860,15 @@ class NemochonkMTPDeviceRunner:
             int(rows) * self.spec.hidden_size * 2,
             HipMemcpyKind.DEVICE_TO_DEVICE,
         )
+
+    def draft_probabilities(self, rows: int) -> list[float] | None:
+        """How likely the head holds its last ``rows`` drafts to be, or None from a head that does not say."""
+
+        if not self._probs_ready:
+            return None
+        host = np.empty(int(rows), dtype=np.float32)
+        self._memcpy_d2h(host, self._draft_band_probs)
+        return [float(value) for value in host]
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:

@@ -1529,6 +1529,60 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
         generator.close()
 
 
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, temperature: float):
+    """Any mix of depths gives the tokens of the fixed one, and an explicit depth stays."""
+    from hipengine.generation import nemochonk
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    )
+    script = []
+    monkeypatch.setattr(
+        NemochonkMTPDeviceRunner, "draft_probabilities",
+        lambda self, rows: [script.pop(0) if script else 0.99] * rows,
+    )
+
+    def run(probabilities, *, default):
+        script[:] = probabilities
+        generator = nemochonk.NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=256,
+        )
+        generator.speculative_candidate_budget = 3
+        generator.speculative_candidate_budget_is_default = default
+        adapter = SubmitPollTextGenerator(generator, capacity=1, config=EngineLoopConfig(max_active_requests=1))
+        try:
+            request = GenerationRequest(
+                prompts=((5, 9, 13, 2, 7),), max_tokens=40, temperature=temperature, top_p=1.0, seed=3, ignore_eos=True)
+            submission = adapter.submit_speculative_detailed(request)
+            for _ in range(2000):
+                if adapter.generation_complete(submission):
+                    output = adapter.take_result(submission)[0]
+                    stats = output.telemetry.diagnostics["specdec2_mtp2"]
+                    return output.generated_token_ids, stats["selected_depth_histogram"]
+                adapter.poll(max_ticks=1)
+            raise RuntimeError("the request stalled")
+        finally:
+            adapter.close()
+            generator.close()
+
+    expected, fixed = run([], default=False)
+    assert max(map(int, fixed)) == 3
+    sure, deep = run([], default=True)
+    # Unsure at once; unsure at the second and at the third draft; then sure.
+    mixed, depths = run([0.4, 0.9, 0.2, 0.9, 0.9, 0.3], default=True)
+    assert sure == mixed == expected
+    assert max(map(int, deep)) == 5
+    assert {"1", "2", "5"} <= set(depths)
+
+
 @pytest.mark.parametrize("temperature", [0.0, 0.8])  # The verifier on the device, and on the host.
 def test_direct_drafting_calls_reuse_prompts(tmp_path: Path, monkeypatch, temperature: float):
     from types import SimpleNamespace
