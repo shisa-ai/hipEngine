@@ -67,6 +67,25 @@ def test_uniform_matrix_operands_match_gguf(outputs, groups):
     assert try_pack_uniform_wmma(raw) is None
 
 
+def test_uniform_integer_kernel_registration_and_index_limits():
+    from hipengine.kernels.hip_gfx1100 import quant
+    from hipengine.kernels.registry import resolve
+
+    for layer, variant, fn in [('linear', 'wmma_int8_f32', quant.uniform_q4_k_project),
+                               ('quantize', 'group_int8', quant.uniform_q4_k_prepare)]:
+        assert resolve(backend='hip_gfx1100', layer=layer, quant='gguf_q4_k_uniform', variant=variant) is fn
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+    assert workspace_bytes(16, 512) == 16 * (512 + 16)
+    assert workspace_bytes(65535 * 16, 256) == 65535 * 16 * 264
+    for rows, hidden in [(65535 * 16 + 1, 256), (0, 256), (1, 257), (1 << 19, 4096)]:
+        with pytest.raises(ValueError):
+            workspace_bytes(rows, hidden)
+    for outputs in (0, 15, 17, 1 << 30):
+        with pytest.raises(ValueError):
+            quant.uniform_q4_k_project(0, 0, 0, 16, 256, outputs)
+
+
 def test_invalid_storage():
     with pytest.raises(ValueError, match='uint8'):
         try_pack_uniform_t16(np.zeros((1, 16, 144), np.float32))
