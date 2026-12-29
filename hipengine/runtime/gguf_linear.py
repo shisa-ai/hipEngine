@@ -6912,52 +6912,6 @@ def _q5_t16_dense_pair_silu_variant(
     return None
 
 
-def _target_verifier_production_q4_pair_key(
-    dispatch_a: GGUFLinearDispatch,
-    dispatch_b: GGUFLinearDispatch,
-    *,
-    rows: int,
-    in_features: int,
-    out_features: int,
-) -> KernelKey | None:
-    """Resolve a package-qualified operation-complete verifier pair."""
-
-    if not (
-        _target_verifier_production_q4_rowtile_scope_enabled(
-            dispatch_a,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-        )
-        and _target_verifier_production_q4_rowtile_scope_enabled(
-            dispatch_b,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-        )
-        and dispatch_a.key.quant == dispatch_b.key.quant
-    ):
-        return None
-    table = backend_package_capability(
-        dispatch_a.key.backend,
-        "GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_PAIR_VARIANTS",
-        {},
-    )
-    if not isinstance(table, Mapping):
-        raise RuntimeError("production Q4 verifier pair variants must be a mapping")
-    variant = table.get((int(rows), int(in_features), int(out_features)))
-    if variant is None:
-        return None
-    key = KernelKey(
-        dispatch_a.key.backend,
-        "linear_pair_silu",
-        dispatch_a.key.quant,
-        str(variant),
-    )
-    _ensure_linear_kernel_registered(key)
-    return key if is_registered(key) else None
-
-
 def _q4_t16_dense_native_dispatch(
     dispatch: GGUFLinearDispatch,
     *,
@@ -8908,20 +8862,6 @@ def _resolve_gguf_linear_pair_silu_plan(
             in _Q4_T16_DENSE_QUANTS | {"gguf_q5_k_t16_v1"}
             else None
         )
-        production_q4_pair_key = _target_verifier_production_q4_pair_key(
-            dispatch_a,
-            dispatch_b,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-        )
-        if production_q4_pair_key is not None:
-            return _plan(
-                "registered_pair",
-                pair_key=production_q4_pair_key,
-                operand_mode="tiles_tiles",
-                library_key=production_q4_pair_key.quant,
-            )
         # Apply the same prefill-owner rewrite the two singles would get
         # (the raw resolve above does not consult the dense-IQ session or
         # the prefill policy), then gate the fusion on both operands

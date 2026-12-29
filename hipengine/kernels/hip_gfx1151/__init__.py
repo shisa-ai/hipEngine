@@ -88,7 +88,10 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b_row64_bf16_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out,
@@ -108,6 +111,8 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out,
+    gguf_q5_k_t16_wmma_prefill_shared2r1n1_bf16_bf16_out,
+    gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
@@ -333,12 +338,17 @@ def gguf_q4_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     17-144 where the 48-column owners are latency-bound at ~2 waves/SIMD
     (248 VGPRs). Per-shape periodic bands select 32-row/48-row low-VGPR,
     48-column, or shared-B owners; rows145+ keep shared-B. Unadmitted shapes
-    retain the shared-B fail-closed fallback.
+    retain the shared-B fail-closed fallback. Where a measured owner is faster
+    for one shape and row band, it runs instead of the ladder's owner.
     """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    if (
+    measured = _measured_owner(
+        _capability("GGUF_Q4_T16_BF16_MEASURED_OWNERS"), _Q4_BF16_OWNERS, shape, row_count)
+    if measured is not None:
+        fn = measured
+    elif (
         row_count <= _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS")
         and shape in _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES")
     ):
@@ -508,12 +518,17 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     measured shape crossover. Shape and row misses retain plain. This
     selector is registered only for
     the dense linear prefill key; compact MoE and verifier aliases keep their
-    independently qualified owners.
+    independently qualified owners. Where a measured owner is faster for one
+    shape and row band, it runs instead.
     """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    if (
+    measured = _measured_owner(
+        _capability("GGUF_Q5_T16_BF16_MEASURED_OWNERS"), _Q5_BF16_OWNERS, shape, row_count)
+    if measured is not None:
+        fn = measured
+    elif (
         _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
         <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")
         and shape in _capability("GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES")
@@ -600,6 +615,13 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     )
 
 
+_Q4_BF16_OWNERS = {
+    "shared_b1r1": gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out,
+    "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out,
+    "shared_b_row64": gguf_q4_k_t16_wmma_prefill_shared_b_row64_bf16_bf16_out,
+}
+
+
 _Q4_F16_OWNERS = {
     "shared_b": gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
     "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
@@ -613,6 +635,12 @@ _Q4_F16_OWNERS = {
     "shared_b4w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out,
     "shared_b5w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out,
     "shared_b6w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out,
+}
+
+
+_Q5_BF16_OWNERS = {
+    "shared2r1n1": gguf_q5_k_t16_wmma_prefill_shared2r1n1_bf16_bf16_out,
+    "shared4r1": gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out,
 }
 
 
