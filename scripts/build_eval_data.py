@@ -57,6 +57,11 @@ def _user(text: str) -> list[dict[str, str]]:
 
 BFCL = {"simple_python": 10, "multiple": 10, "parallel": 8, "parallel_multiple": 8, "live_simple": 8,
         "live_multiple": 12, "irrelevance": 8}
+#: Rows whose answer key a person found wrong on reading it.
+BAD_KEYS = {
+    "parallel_183": "wants the length of each point, where the question asks for the distances between them",
+    "live_simple_49-21-1": "accepts the aroma 'chocolatey', but not the 'rich, chocolatey' that the user asked for",
+}
 _JSON_TYPES = {"dict": "object", "float": "number", "tuple": "array", "any": "string"}
 _SCHEMA_KEYS = ("description", "enum", "default", "required")
 
@@ -114,6 +119,8 @@ def _one_call_would_do(item: Mapping[str, Any]) -> bool:
 
 
 def _tool_row_usable(row: Mapping[str, Any]) -> bool:
+    if row["id"] in BAD_KEYS:
+        return False
     try:
         item = _bfcl_item(row)
         names = [tool["function"]["name"] for tool in item["tools"]]
@@ -278,7 +285,7 @@ def build_instructions(sources: Path) -> list[dict[str, Any]]:
             for row in _draw(rows, 40, "instructions", _ifeval_usable)]
 
 
-BUILDERS = {"tools-v2": build_tools, "code-v1": build_code, "math-v1": build_math,
+BUILDERS = {"tools-v3": build_tools, "code-v1": build_code, "math-v1": build_math,
             "instructions-v1": build_instructions}
 
 

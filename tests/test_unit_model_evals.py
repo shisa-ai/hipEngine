@@ -14,7 +14,7 @@ from hipengine.benchmark.evals.code_answers import find_function
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, ToolCall, Verdict
 from scripts import build_fresh_math
-from scripts.build_eval_data import _one_call_would_do, reference_calls
+from scripts.build_eval_data import BAD_KEYS, _one_call_would_do, reference_calls
 
 TOOL = {"type": "function", "function": {"name": "book", "parameters": {
     "type": "object", "required": ["city", "nights"],
@@ -223,6 +223,7 @@ def test_no_tool_item_wants_calls_that_one_call_could_make():
     assert _one_call_would_do(item)
     movies[1]["find"]["city"] = ["Rome"]
     assert not _one_call_would_do(item)
+    assert not BAD_KEYS.keys() & {item.id for item in TASKS["tools"].load()}
     assert not [item.id for item in TASKS["tools"].load() if _one_call_would_do(
         {"tools": item.tools, "check": item.check})]
 
