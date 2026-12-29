@@ -30,6 +30,10 @@ The target's own law selects every token, so neither changes what is sampled.
 An explicit depth is a bound for both. They go beyond it only where nobody chose
 one (`speculative_candidate_budget_is_default`).
 
+A drafter with a large vocabulary should score only the common part of it while
+the recent text stays there. The Qwen4 MTP head and Qwen4 DFlash2 score the first
+98,304 of 248,320 tokens (`prepare_draft_vocabulary`).
+
 Start with `ChainPolicy()` and tune it on prompts that are not in the report.
 A check that costs little for each more row wants lower thresholds.
 

@@ -32,6 +32,9 @@ from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
     dflash2_selector,
     dflash2_sliding_attention_f32_bf16,
     dflash2_top16_rows,
+    dflash2_window_attention,
+    dflash2_window_attention_parts_nbytes,
+    dflash2_window_attention_supported,
 )
 from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
     build_dflash_drafter,
@@ -56,6 +59,10 @@ from hipengine.quant.gguf_t16 import repack_gguf_q8_0_tile16
 
 # Re-exported helpers used by tests / the cycle driver.
 __all__ = ["DFlash2NativeDrafter"]
+
+
+# From this many keys on, attention that reads a key once for the whole block is faster.
+WINDOW_ATTENTION_ROWS = 256
 
 
 def q4_mlp_supported(rows: int, hidden: int, intermediate: int) -> bool:
@@ -121,6 +128,8 @@ class DFlash2NativeDrafter:
     # DFlash2 attends bidirectionally within the block; DSpine overrides to True
     # for its block-causal attention.
     _attention_is_causal = False
+    # Scratch for attention over many keys. A drafter without it keeps the kernel for few.
+    attn_parts = None
     # Host-upload and context-append chunk. Sliding-window drafters compact
     # their resident context in disjoint spans of this size; the logical
     # context (ctx_len) remains absolute.
@@ -291,6 +300,10 @@ class DFlash2NativeDrafter:
         ) + self.block_size
         self.qpos = _buf(self.block_size * 4)
         self.kpos = _buf(self.attn_rows * 4)
+        self.attn_parts = _buf(dflash2_window_attention_parts_nbytes(
+            self.attn_rows, self.num_q_heads, self.num_kv_heads)) if (
+            dflash2_window_attention_supported(self.block_size, self.num_q_heads, self.num_kv_heads, self.head_dim)
+        ) else None
         self.draft_hidden = _buf((self.block_size - 1) * self.hidden_size * 2)
         self.logits = _buf(self.block_size * self.vocab_size * 4)
         self.topk_ids = _buf(self.block_size * self.selector_top_k * 4)
@@ -776,12 +789,20 @@ class DFlash2NativeDrafter:
             self.head_dim, self.head_dim, self._rope_max,
             eps=self.eps, library=self._lib1, runtime=self.runtime,
         )
-        dflash2_sliding_attention_f32_bf16(
-            self.q_rot.ptr, keys, values, self.qpos.ptr, self.kpos.ptr, self.attn_out.ptr,
-            1, bs, ctx_rows + bs, self.num_q_heads, self.num_kv_heads, self.head_dim,
-            sliding_window=window, is_causal=self._attention_is_causal,
-            library=self._lib2, runtime=self.runtime,
-        )
+        if self.attn_parts is not None and ctx_rows + bs >= WINDOW_ATTENTION_ROWS:
+            dflash2_window_attention(
+                self.q_rot.ptr, keys, values, self.qpos.ptr, self.kpos.ptr, self.attn_out.ptr,
+                self.attn_parts.ptr, ctx_rows + bs, self.num_q_heads, self.num_kv_heads,
+                sliding_window=window, is_causal=self._attention_is_causal,
+                library=self._lib2, runtime=self.runtime,
+            )
+        else:
+            dflash2_sliding_attention_f32_bf16(
+                self.q_rot.ptr, keys, values, self.qpos.ptr, self.kpos.ptr, self.attn_out.ptr,
+                1, bs, ctx_rows + bs, self.num_q_heads, self.num_kv_heads, self.head_dim,
+                sliding_window=window, is_causal=self._attention_is_causal,
+                library=self._lib2, runtime=self.runtime,
+            )
         # o_proj maps attention output (q_features) -> hidden; in-place would
         # alias the WMMA input, so write to the dedicated o_proj_out buffer.
         self._dense_proj(
@@ -891,8 +912,12 @@ class DFlash2NativeDrafter:
         output_head_bf16_ptr: int | None,
         logits_f32_ptr: int | None,
         anchor_ids: np.ndarray,
+        *,
+        scored: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Run the top-16 selector over all trained draft rows.
+
+        ``scored`` says that the logits cover only that many first tokens of the vocabulary.
 
         ``output_head_bf16_ptr`` is used to compute draft logits when
         ``logits_f32_ptr`` is None. Returns ``(path, scores)``.
@@ -911,7 +936,7 @@ class DFlash2NativeDrafter:
             logits_ptr = logits_f32_ptr
         dflash2_top16_rows(
             logits_ptr, self.topk_ids.ptr, self.topk_vals.ptr,
-            rows, self.vocab_size, self.selector_top_k,
+            rows, scored or self.vocab_size, self.selector_top_k,
             library=self._lib2, runtime=self.runtime,
         )
         anchor_ids_arr = np.asarray(anchor_ids)

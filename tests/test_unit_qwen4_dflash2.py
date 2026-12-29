@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hipengine.generation.qwen4_dflash2 import Qwen4DFlash2Draft, chain_length
+from hipengine.generation.qwen4_dflash2 import COMMON_TOKENS, Qwen4DFlash2Draft, chain_length
 from hipengine.speculative.registry import register_builtin_speculative_providers, resolve_speculative_provider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 
@@ -98,3 +98,22 @@ def test_scores_that_are_not_finite_do_not_choose():
     scores = _scores(*[0.5] * 7)
     scores[2, 3] = np.nan
     assert chain_length(scores, 7) == 7
+
+
+def test_a_draft_scores_the_common_tokens_unless_the_text_uses_others():
+    draft = Qwen4DFlash2Draft.__new__(Qwen4DFlash2Draft)
+    draft.model = SimpleNamespace(vocab_size=248320)
+    draft.begin_draft_vocabulary(())
+    assert draft.scored_tokens is None
+    draft.prepare_draft_vocabulary([5] * 40, anchor=5)
+    assert draft.scored_tokens == COMMON_TOKENS
+    draft.prepare_draft_vocabulary([5] * 30 + [200_000], anchor=200_000)
+    assert draft.scored_tokens == COMMON_TOKENS
+    draft.prepare_draft_vocabulary([5] * 30 + [200_000, 200_001], anchor=200_001)
+    assert draft.scored_tokens is None
+    # Only the recent text counts.
+    draft.prepare_draft_vocabulary([200_000] * 9 + [5] * 32, anchor=5)
+    assert draft.scored_tokens == COMMON_TOKENS
+    draft.model.vocab_size = COMMON_TOKENS
+    draft.prepare_draft_vocabulary([5] * 40, anchor=5)
+    assert draft.scored_tokens is None

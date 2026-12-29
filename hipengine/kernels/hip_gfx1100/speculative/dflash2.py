@@ -23,6 +23,7 @@ _SYMBOL_GROUPED_CONV_F32BASE = "hipengine_dflash2_grouped_conv_f32base"
 _SYMBOL_TOP16_ROWS = "hipengine_dflash2_top16_rows"
 _SYMBOL_SELECTOR = "hipengine_dflash2_selector"
 _SYMBOL_SLIDING_ATTENTION = "hipengine_dflash2_sliding_attention_f32_bf16"
+_SYMBOL_WINDOW_ATTENTION = "hipengine_dflash2_window_attention"
 
 DFLASH2_SELECTOR_MAX_TOP_K = 16
 DFLASH2_SELECTOR_MAX_RANK = 256
@@ -327,6 +328,52 @@ def dflash2_selector(
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+def dflash2_window_attention_supported(query_len: int, num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
+    return query_len == 8 and head_dim == 128 and num_q_heads in (
+        2 * num_kv_heads, 4 * num_kv_heads, 8 * num_kv_heads)
+
+
+def dflash2_window_attention_parts_nbytes(kv_len: int, num_q_heads: int, num_kv_heads: int) -> int:
+    """Room for the best score, the weight sum and 128 values of each query and tile of keys."""
+    tile = 64 if num_q_heads == 8 * num_kv_heads else 128
+    return num_q_heads * 8 * ((kv_len + tile - 1) // tile) * 130 * 4
+
+
+def dflash2_window_attention(
+    query_f32_ptr: int,
+    key_f32_ptr: int,
+    value_bf16_ptr: int,
+    query_positions_i32_ptr: int,
+    key_positions_i32_ptr: int,
+    out_bf16_ptr: int,
+    parts_ptr: int,
+    kv_len: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    *,
+    sliding_window: int = 0,
+    is_causal: bool = False,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """``dflash2_sliding_attention_f32_bf16`` for one block of eight rows and heads of 128.
+
+    It reads each key and value once for all rows and the query heads that share it. It rounds
+    queries and keys to BF16 for the matrix instruction.
+    """
+    if not dflash2_window_attention_supported(8, num_q_heads, num_kv_heads, 128) or kv_len <= 0 or sliding_window < 0:
+        raise ValueError("window attention needs two, four or eight query heads to a K/V head, and some keys")
+    library = library or build_dflash2(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_WINDOW_ATTENTION)
+    fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int64] * 3 + [ctypes.c_int32] * 2 + [ctypes.c_float, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    runtime.check(int(fn(
+        query_f32_ptr, key_f32_ptr, value_bf16_ptr, query_positions_i32_ptr, key_positions_i32_ptr, out_bf16_ptr,
+        parts_ptr, kv_len, num_q_heads, num_kv_heads, sliding_window, int(is_causal), 128 ** -0.5, stream)))
 
 
 def dflash2_sliding_attention_f32_bf16(

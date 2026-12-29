@@ -24,6 +24,11 @@ from hipengine.speculative.registry import SpeculativeProviderKey, register_spec
 FIXED_ROWS = {'gfx1100': 14.0, 'gfx1151': 7.0}
 
 
+COMMON_TOKENS = 98_304
+RECENT_TOKENS = 32
+MOST_RARE = 1
+
+
 def chain_length(scores, limit, fixed_rows=FIXED_ROWS['gfx1100']):
     """How many drafted tokens to verify for the most output per unit of time.
 
@@ -57,6 +62,7 @@ class Qwen4DFlash2Draft:
     _prefill_workspace = None
 
     def __init__(self, target, path, *, adaptive=False):
+        self.scored_tokens = None  # All of them.
         self.adaptive = adaptive  # Whether a chain may be shorter than asked for.
         arch = hip_target_arch_for_backend(target.backend)
         self.fixed_rows = FIXED_ROWS.get(arch, FIXED_ROWS['gfx1100'])
@@ -199,6 +205,17 @@ class Qwen4DFlash2Draft:
         # The MTP adapter expects a non-null seed. This draft uses only mixed taps.
         return np.empty(0, np.float32)
 
+    def begin_draft_vocabulary(self, special_ids):
+        self.scored_tokens = None
+
+    def prepare_draft_vocabulary(self, committed, *, anchor):
+        """Score only the first rows of the vocabulary, unless the text uses the others.
+
+        They hold the more common tokens. A draft that is not among them is lost.
+        """
+        rare = sum(token >= COMMON_TOKENS for token in committed[-RECENT_TOKENS:])
+        self.scored_tokens = COMMON_TOKENS if rare <= MOST_RARE and COMMON_TOKENS < self.model.vocab_size else None
+
     def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
         m = self.model
         self.tokens[0] = start_token
@@ -206,15 +223,17 @@ class Qwen4DFlash2Draft:
         self.lookup(self.ids.ptr, self.embedding, m.block_hidden_a.ptr, 8, 2048, m.vocab_size,
                     runtime=self.runtime)
         hidden = m.forward_device(self.positions)
+        scored = None
         if self.loom_head is None and self.wide_linear is not None:
             bf16_to_f32(hidden, self.wide.ptr, 7 * 2048, runtime=self.runtime)
-            self.wide_linear(self.wide.ptr, self.head, m.logits.ptr, 7, 2048, m.vocab_size, runtime=self.runtime)
+            scored = self.scored_tokens or m.vocab_size
+            self.wide_linear(self.wide.ptr, self.head, m.logits.ptr, 7, 2048, scored, runtime=self.runtime)
         elif self.loom_head is None:
             self.linear(hidden, self.head, m.logits.ptr, 7, 2048, m.vocab_size, runtime=self.runtime)
         else:
             m._d2d(self.pad.ptr, hidden, 7 * 2048 * 2)
             self.loom_head.launch(self.pad.ptr, self.head, m.logits.ptr, 7)
-        path, scores = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32))
+        path, scores = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32), scored=scored)
         if self.adaptive:
             draft_n_max = chain_length(scores, draft_n_max, self.fixed_rows)
         return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
