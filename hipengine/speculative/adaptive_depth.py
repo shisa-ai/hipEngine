@@ -15,6 +15,10 @@ A probe runs the neighbor depth for a few cycles, then keeps it only if its
 smoothed tokens/ms beats the incumbent by a margin; otherwise it reverts and
 a cooldown prevents flapping.
 
+For a verifier with a cheap wider tile, ``full_accept_streak`` instead
+selects the maximum depth after consecutive fully accepted blocks and
+returns to the starting depth on the first miss. Timing stays diagnostic.
+
 Output safety: block DFlash verify is target-corrected greedy, so the depth
 changes how many tokens commit per cycle, never which tokens. Timing-driven
 budget decisions therefore cannot change generated IDs (same-build seeded
@@ -79,7 +83,12 @@ class AdaptiveDepthController:
         initial_budget: int,
         max_budget_cap: int | None = None,
         config: AdaptiveDepthConfig | None = None,
+        full_accept_streak: int | None = None,
     ) -> None:
+        if full_accept_streak is not None and full_accept_streak < 1:
+            raise ValueError('full_accept_streak must be positive')
+        self._full_accept_streak = full_accept_streak
+        self._fully_accepted = 0
         self.config = config or AdaptiveDepthConfig()
         cap = self.config.max_budget
         if max_budget_cap is not None:
@@ -108,8 +117,8 @@ class AdaptiveDepthController:
         """Return the candidate depth for the cycle about to run."""
 
         self._cycle += 1
-        if not self.enabled:
-            return self.initial_budget
+        if not self.enabled or self._full_accept_streak is not None:
+            return self.current_budget
         for budget in list(self._cooldowns):
             self._cooldowns[budget] -= 1
             if self._cooldowns[budget] <= 0:
@@ -148,6 +157,17 @@ class AdaptiveDepthController:
             stats.ms_ewma += alpha * (cycle_wall_ms - stats.ms_ewma)
             stats.acceptance_ewma += alpha * (acceptance - stats.acceptance_ewma)
         stats.samples += 1
+
+        if self.enabled and self._full_accept_streak is not None:
+            self._fully_accepted = self._fully_accepted + 1 if accepted_tokens == proposed_tokens else 0
+            wide = self._fully_accepted >= self._full_accept_streak
+            next_budget = self.max_budget if wide else self.initial_budget
+            if next_budget != self.current_budget:
+                self._decisions.append({
+                    'cycle': self._cycle, 'action': 'widen' if wide else 'reset',
+                    'from': self.current_budget, 'to': next_budget,
+                })
+                self.current_budget = next_budget
 
     def _maybe_start_probe(self) -> None:
         stats = self._stats.get(self.current_budget)

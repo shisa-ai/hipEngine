@@ -321,6 +321,9 @@ class MuseGlimmerDFlashTextProvider:
             enabled=self.adaptive_depth,
             initial_budget=min(self.candidate_budget, dcfg.block_size - 1),
             max_budget_cap=dcfg.block_size - 1,
+            # Seven proposals plus the pending root fit one exact rowtile.
+            # DFlash2 can exploit short copy runs before a timed probe settles.
+            full_accept_streak=2 if dcfg.is_dflash2 else None,
         )
         stop_ids = self.target.stop_ids(request)
 
