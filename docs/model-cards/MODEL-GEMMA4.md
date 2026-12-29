@@ -40,9 +40,12 @@ same text.
 enabled, the completion budget includes reasoning tokens as well as the answer;
 a short budget can end before an answer appears. The response places the answer
 in `content` and the thought text in `reasoning_content`, without Gemma's channel
-or end-of-turn markers. Set `stream: true` for the server's SSE response format.
-The adapter does not implement native incremental token streaming; SSE support
-does not imply token-by-token delivery during generation.
+or end-of-turn markers. For one text choice, set `stream: true` to receive
+reasoning and answer text as the model generates them. With an assistant
+attached, the server streams only committed tokens, never draft candidates.
+The server holds back possible stop strings and protocol markers. Requests
+with declared tools, chat logprobs or structured output wait for validation
+or logprob alignment before the server sends the answer.
 
 ## Reasoning controls
 
@@ -56,19 +59,18 @@ contract and response metadata.
 
 ## Implementation limits
 
-- Multi-token stop sequences, forced-token queues, structured constraints,
-  thinking budgets, `min_tokens`, and log probabilities are not implemented and
-  fail with a named error instead of silently changing the request. The
-  capabilities manifest reports `token_budget: false` and
-  `budget_policy: prompt_hint_only` for this model.
+- Plain and speculative text generation support multi-token stops, `min_tokens`
+  and log probabilities. Stop tokens are excluded from the visible text and
+  log probabilities. Forced-token queues and decode-time structured constraints
+  are not supported.
 - JSON `response_format` is not constrained during decoding: the prompt asks
   for bare JSON and the answer is validated after generation, with reasoning
   on or off; a failing answer reports `schema_violation`.
 - A sampled request, or a greedy one with a penalty, a logit bias or suppressed
   tokens, copies each step's logits row to the host and selects the token
   there. A greedy request without them selects on the device.
-- KV storage is BF16. Other KV storage policies are not implemented for this
-  generator.
+- The assistant requires BF16 KV. Plain text generation can also use
+  `int8_per_token_head` with FP16 or FP32 scales.
 - Tool calls use the model's native
   `<|tool_call>call:NAME{key:VALUE}<tool_call|>` form, rendered by the
   embedded template and parsed after generation (`Gemma4ToolParser`,

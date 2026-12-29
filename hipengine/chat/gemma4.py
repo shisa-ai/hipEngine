@@ -260,7 +260,10 @@ class Gemma4ToolParser:
     """Parse Gemma 4 native tool calls out of one assistant turn."""
 
     name = "gemma4_tool_call"
+    # Declared calls need full validation. Without tools, the server may
+    # stream up to the first native call or tool-response handoff marker.
     buffer_chat_stream = True
+    live_text_until = (GEMMA4_TOOL_CALL_OPEN, GEMMA4_TOOL_RESPONSE_OPEN)
     capabilities = {
         "parser": "gemma4_tool_call",
         "format": "gemma4_native",

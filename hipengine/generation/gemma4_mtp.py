@@ -263,7 +263,10 @@ class Gemma4MTPTextProvider:
             "transaction_mode": "batched_exact_target_verify",
             "strict_fallback": "target_ar",
             "candidate_budget": self.candidate_budget,
+            # Direct calls return one output. The resident scheduler publishes
+            # each committed token with its own incremental text and logprobs.
             "streaming_mode": "buffered_public",
+            "resident_streaming_mode": "committed_tokens",
             "verify_equivalence": self._verify_equivalence(),
             **self.controls.as_capabilities(),
             "compatibility_guard": "target_distribution_bf16",
