@@ -302,6 +302,7 @@ class NemochonkGenerator:
         default_factory=MistralV15ToolParser, init=False, repr=False
     )
     supports_speculative_mtp = False
+    drafts_image_prompts = True
     supports_grammar = True
     model_owned_tool_grammar = True
     model_owned_tool_grammar_format = "mistral_v15_tools"
@@ -904,10 +905,22 @@ class NemochonkGenerator:
     ) -> GenerationOutput:
         """Generate from one prompt and its ordered images."""
 
+        return self.generate_detailed(self._image_request(prompt, image, request))[0]
+
+    def generate_multimodal_speculative_mtp_detailed(
+        self,
+        prompt: Any,
+        image: Any,
+        request: GenerationRequest,
+    ) -> GenerationOutput:
+        """The same with drafts."""
+
+        return self.generate_speculative_mtp_detailed(self._image_request(prompt, image, request))[0]
+
+    def _image_request(self, prompt: Any, image: Any, request: GenerationRequest) -> GenerationRequest:
         if len(request.prompts) != 1:
             raise ValueError("NemoChonk image generation requires one prompt per request")
-        prepared = replace(request, prompts=(self._image_prompt(prompt, image),))
-        return self.generate_detailed(prepared)[0]
+        return replace(request, prompts=(self._image_prompt(prompt, image),))
 
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
@@ -978,6 +991,7 @@ class NemochonkGenerator:
         stats: dict[str, Any],
         *,
         slot: int = 0,
+        images: ImageRows | None = None,
     ) -> None:
         """Take the draft head from ``start`` to ``end``. It reads token n + 1 with the target's hidden row n."""
 
@@ -990,6 +1004,7 @@ class NemochonkGenerator:
                 compute_logits=False,
                 return_hidden=False,
                 slot=slot,
+                images=images,
             )
 
     def _read_prompt_for_drafts(
@@ -999,6 +1014,7 @@ class NemochonkGenerator:
         prompt_ids: Sequence[int],
         hidden: PromptHiddenRows,
         stats: dict[str, Any],
+        images: ImageRows | None,
     ) -> tuple[PromptRun, int]:
         """Read the prompt, with the draft head one token behind the target. Returns the target's logits."""
 
@@ -1008,14 +1024,16 @@ class NemochonkGenerator:
 
         def forward(part: Sequence[int], last: bool) -> int:
             at = runner.position
-            logits_ptr, _ = runner.forward_device(part, compute_logits=last, hidden_dst=hidden.write(at, len(part)))
+            logits_ptr, _ = runner.forward_device(
+                part, compute_logits=last, hidden_dst=hidden.write(at, len(part)), images=images
+            )
             # Before the state is stored, which has to have both.
             self._draft_head_reads(
-                mtp_runner, prompt_ids, hidden, mtp_runner.position, runner.position - 1, stats
+                mtp_runner, prompt_ids, hidden, mtp_runner.position, runner.position - 1, stats, images=images
             )
             return logits_ptr
 
-        with self._reuse.prompt(slot, prompt_ids) as run:
+        with self._reuse.prompt(slot, prompt_ids, None if images is None else images.tags) as run:
             if not run.start:
                 mtp_runner.reset_slot(0)
             return run, self._read_prompt(runner, prompt_ids, run, forward)
@@ -1027,6 +1045,7 @@ class NemochonkGenerator:
         request: GenerationRequest,
         row_index: int,
         prompt_ids: Sequence[int],
+        images: ImageRows | None = None,
     ) -> GenerationOutput:
         """Greedy MTP path keeping hidden rows and logits on the device."""
 
@@ -1073,7 +1092,7 @@ class NemochonkGenerator:
         prefill_rows = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
         prefill_hidden = prefill_rows.ptr
         try:
-            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, prefill_rows, stats)
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, prefill_rows, stats, images)
             suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
             root_token = runner.argmax_logits(logits_ptr, 1)[0]
             state.observe(root_token)
@@ -1288,10 +1307,11 @@ class NemochonkGenerator:
         request: GenerationRequest,
         row_index: int,
         prompt_ids: Sequence[int],
+        images: ImageRows | None = None,
     ) -> GenerationOutput:
         if _greedy_device_path_allowed(request):
             return self._generate_row_mtp_gpu(
-                runner, mtp_runner, request, row_index, prompt_ids
+                runner, mtp_runner, request, row_index, prompt_ids, images
             )
         spec = self.spec
         mtp = spec.mtp
@@ -1348,7 +1368,7 @@ class NemochonkGenerator:
         suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
         hidden_rows = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
         try:
-            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, hidden_rows, stats)
+            run, logits_ptr = self._read_prompt_for_drafts(runner, mtp_runner, prompt_ids, hidden_rows, stats, images)
             root_token = select(runner.copy_logits_row(logits_ptr, 0, 1))
             done = emit(root_token)
             if not done:
@@ -1588,6 +1608,7 @@ class NemochonkGenerator:
                         request,
                         row_index,
                         prompt_ids[row_index],
+                        self._image_rows(request.prompts[row_index], lambda: request),
                     )
                 )
             return tuple(outputs)
@@ -1829,8 +1850,6 @@ class NemochonkGenerator:
             blockers.append("forced sequence completion")
         if speculative and (request.logprobs or request.top_logprobs):
             blockers.append("logprobs with speculative MTP")
-        if speculative and any(prompt_images(prompt) is not None for prompt in request.prompts):
-            blockers.append("images with speculative MTP")
         if request.resident_session_key is not None and len(request.prompts) > 1:
             blockers.append("resident session with multiple prompts")
         if (
@@ -2417,7 +2436,7 @@ class NemochonkResidentModelRunner:
         self._ensure_speculative_mtp_initialized(row, mtp_runner)
         self.generator._draft_head_reads(
             mtp_runner, row.prompt_ids, row.prompt_hidden, row.mtp_prefill_count, desired, row.mtp_stats,
-            slot=int(row.slot),
+            slot=int(row.slot), images=row.images,
         )
         row.mtp_prefill_count = desired
 

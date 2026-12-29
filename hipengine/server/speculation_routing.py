@@ -1286,8 +1286,11 @@ def _generation_route_for_request(
     prompts: Sequence[PromptInput],
     stream: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
-    if any(prompt_images(prompt) is not None for prompt in prompts):
-        # No provider or MTP route reads image rows. Automatic drafting leaves
+    drafts_images = not intent.provider and getattr(
+        _model_chat_protocol_target(engine), "drafts_image_prompts", False
+    )
+    if not drafts_images and any(prompt_images(prompt) is not None for prompt in prompts):
+        # A route has to declare that it reads image rows. Automatic drafting leaves
         # such a prompt to the model's own decoding; a named one is refused.
         if intent.provider or intent.explicit_mtp:
             raise SpeculationRefused(

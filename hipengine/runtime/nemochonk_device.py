@@ -360,6 +360,23 @@ def resolve_lowp_trunk_enabled() -> bool:
     )
 
 
+def _write_image_rows(
+    runner: NemochonkDeviceRunner | NemochonkMTPDeviceRunner, images: ImageRows, start_pos: int, tokens: int, *,
+    row: int = 0,
+) -> None:
+    """Replace the embeddings of the image tokens among ``tokens`` positions, the first of them at ``row``."""
+
+    from hipengine.core.memory import DeviceBuffer, copy_host_array_to_device
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+
+    width = runner.spec.hidden_size * 2
+    for offset, rows in images.runs(start_pos, tokens):
+        bits = float32_to_bf16_bits(np.ascontiguousarray(rows))
+        copy_host_array_to_device(
+            DeviceBuffer(runner.ws["embed"] + (row + offset) * width, bits.nbytes), bits, runtime=runner.runtime,
+        )
+
+
 def _memcpy_async_or_sync(
     runtime: Any,
     dst: int,
@@ -3716,21 +3733,6 @@ class NemochonkDeviceRunner:
         )
         return [int(value) for value in host]
 
-    def _write_image_rows(
-        self, images: ImageRows, start_pos: int, tokens: int, *, row: int = 0,
-    ) -> None:
-        """Replace the embeddings of the image tokens among ``tokens`` positions, the first of them at ``row``."""
-
-        from hipengine.core.memory import DeviceBuffer, copy_host_array_to_device
-        from hipengine.loading.nemochonk import float32_to_bf16_bits
-
-        width = self.spec.hidden_size * 2
-        for offset, rows in images.runs(start_pos, tokens):
-            bits = float32_to_bf16_bits(np.ascontiguousarray(rows))
-            copy_host_array_to_device(
-                DeviceBuffer(self.ws["embed"] + (row + offset) * width, bits.nbytes), bits, runtime=self.runtime,
-            )
-
     def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
         """Wait every few blocks of a large prompt batch.
 
@@ -3785,7 +3787,7 @@ class NemochonkDeviceRunner:
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if images is not None:
-            self._write_image_rows(images, start_pos, tokens)
+            _write_image_rows(self, images, start_pos, tokens)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],
@@ -4479,7 +4481,7 @@ class NemochonkDeviceRunner:
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
         for segment, (_slot, _ids, start_pos, rows, row_offset) in zip(segments, parsed, strict=True):
             if segment.images is not None:
-                self._write_image_rows(segment.images, start_pos, rows, row=row_offset)
+                _write_image_rows(self, segment.images, start_pos, rows, row=row_offset)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],
@@ -5816,8 +5818,12 @@ class NemochonkMTPDeviceRunner:
         return_hidden: bool = False,
         slot: int = 0,
         force_logits: bool = False,
+        images: ImageRows | None = None,
     ) -> tuple[int, int]:
-        """Run MTP while keeping hidden rows and logits on the device."""
+        """Run MTP while keeping hidden rows and logits on the device.
+
+        ``images`` are those of a prompt whose tokens from ``start_pos + 1`` are read.
+        """
 
         return self._forward_impl(
             token_ids,
@@ -5831,6 +5837,7 @@ class NemochonkMTPDeviceRunner:
             device_outputs=True,
             slot=int(slot),
             force_logits=bool(force_logits),
+            images=images,
         )
 
     def copy_hidden_row(
@@ -6453,6 +6460,7 @@ class NemochonkMTPDeviceRunner:
         device_outputs: bool = False,
         slot: int = 0,
         force_logits: bool = False,
+        images: ImageRows | None = None,
     ) -> Any:
         spec = self.spec
         mtp = spec.mtp
@@ -6497,6 +6505,8 @@ class NemochonkMTPDeviceRunner:
         ids = _validate_token_ids(token_ids, spec.vocab_size)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
+        if images is not None:
+            _write_image_rows(self, images, start_pos + 1, tokens)
         if mtp.norm_strategy == "megatron":
             self.glue.rms_norm(
                 self.ws["embed"], w.ptr("mtp.norm_e"), self.ws["norm_e"],

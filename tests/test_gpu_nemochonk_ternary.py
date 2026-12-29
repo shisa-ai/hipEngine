@@ -219,3 +219,36 @@ def test_each_request_drafts_with_its_own_scores(tmp_path):
             rt.free(ptr)
         runner.close()
         weights.free()
+
+
+def test_a_draft_head_reads_image_rows(tmp_path):
+    """Token n + 1 goes in with hidden row n, and so does the image row in its place."""
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
+
+    host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m"))
+    host.add_mtp_head(write_tiny_mtp_gguf(tmp_path / "head.gguf"))
+    weights = NemochonkTernaryDeviceWeights(host)
+    runner = NemochonkMTPDeviceRunner(host.spec, weights, context_length=64)
+    tokens = TOKENS[:8]  # Of the prompt, from its second one on. Its tokens 3 and 4 are an image.
+    hidden = np.random.default_rng(1).standard_normal((8, 512)).astype("f4")
+    rows = np.asarray(host["model.embed_tokens.weight"][[7, 9]], "f4")
+    image = PromptImage(np.zeros((2, 2, 3), np.uint8))
+    images = ImageRows(PromptImages(9, (ImageSpan(image, 3, 5, np.array([3, 4])),)), lambda image: rows, 512)
+
+    def read(ids, images=None):
+        runner.reset()
+        _, pointer = runner.forward_device(ids, target_hidden=hidden, return_hidden=True, images=images)
+        found = np.empty((8, 512), "<u2")
+        weights.runtime.memcpy(found.ctypes.data, pointer, found.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        return found
+
+    try:
+        in_place = tokens[:2] + [7, 9] + tokens[4:]
+        assert np.array_equal(read(tokens, images), read(in_place))
+        assert not np.array_equal(read(tokens), read(in_place))
+    finally:
+        runner.close()
+        weights.free()

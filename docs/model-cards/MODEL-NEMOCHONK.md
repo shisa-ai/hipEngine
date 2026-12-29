@@ -597,8 +597,8 @@ elementwise/normalization glue.
 ## Open limits
 
 - **Vision scope.** Pixtral vision runs on `gfx1151` for images in any chat
-  message, together with streaming, tools, grammar, logprobs and sessions. A
-  prompt with images is not drafted: explicit MTP is refused. Continuation
+  message, together with streaming, tools, grammar, logprobs, sessions and
+  explicit MTP, whose draft head reads the image rows too. Continuation
   handles and remote image URLs are not supported. Vision weights are loaded
   with the first image. Real-checkpoint vision quality is sanity-qualified with
   a solid-red image; broader visual benchmarks remain open.

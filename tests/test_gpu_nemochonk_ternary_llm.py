@@ -1,6 +1,7 @@
 """Ternary NemoChonk GGUFs through ``LLM`` and the HTTP server."""
 from contextlib import closing
 
+import numpy as np
 import pytest
 
 from hipengine import LLM, SamplingParams
@@ -112,20 +113,37 @@ def test_served_images_change_the_answer(tmp_path, named):
 
     folder = write_tiny_nemochonk_gguf(tmp_path / "model")
     tower = write_tiny_vision_gguf(tmp_path / ("elsewhere/a.gguf" if named else "model/mmproj.gguf"))
+    write_tiny_mtp_gguf(tmp_path / "tiny-MTP" / "head.gguf")
     app = create_app(ServerConfig(model=str(folder), served_model_name="tiny", max_context_tokens=1024,
                                   vision_model=str(tower) if named else None))
 
-    def ask(client, color):
+    def ask(client, color, **options):
         buffer = io.BytesIO()
         Image.new("RGB", (16, 12), color).save(buffer, format="PNG")
         url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
         content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "hi"}]
         reply = client.post("/v1/chat/completions", json={
             "model": "tiny", "messages": [{"role": "user", "content": content}], "max_tokens": 12, "temperature": 0,
-            "ignore_eos": True, "logprobs": True})
+            "ignore_eos": True, **options})
         assert reply.status_code == 200, reply.text
-        return [item["logprob"] for item in reply.json()["choices"][0]["logprobs"]["content"]]
+        return reply.json()
+
+    def logprobs(client, color):
+        return [item["logprob"] for item in ask(client, color, logprobs=True)["choices"][0]["logprobs"]["content"]]
 
     with TestClient(app) as client:
-        red, blue, again = (ask(client, color) for color in ("red", "blue", "red"))
+        red, blue, again = (logprobs(client, color) for color in ("red", "blue", "red"))
+        plain, drafted = (ask(client, "red", speculative_mtp=mtp) for mtp in (False, True))
     assert red == again and red != blue
+    assert plain["choices"][0]["message"] == drafted["choices"][0]["message"] and "specdec2_mtp2" in str(drafted)
+
+
+def test_images_with_drafts_through_the_library(tmp_path):
+    folder = write_tiny_nemochonk_gguf(tmp_path / "model")
+    write_tiny_vision_gguf(folder / "mmproj.gguf")
+    write_tiny_mtp_gguf(folder / "head.gguf")
+    image = np.random.default_rng(0).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    with closing(LLM(str(folder))) as llm:
+        plain, drafted = (llm.generate_multimodal_detailed("what is it?", image, SamplingParams(
+            temperature=0, max_tokens=12, ignore_eos=True, speculative_mtp=mtp)) for mtp in (False, True))
+    assert plain.generated_token_ids == drafted.generated_token_ids and plain.prompt_tokens == drafted.prompt_tokens
