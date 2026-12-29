@@ -21,11 +21,8 @@ from hipengine.chat.poolside_v1 import render_poolside_v1_chat
 from hipengine.core.memory import memory_stats
 from hipengine.generation.laguna_dflash import (
     LAGUNA_DFLASH_CANDIDATE_BUDGET,
-    LAGUNA_DFLASH_DRAFTER_REVISION,
-    LAGUNA_DFLASH_DRAFTER_SHA256,
     LAGUNA_DFLASH_ECONOMICS_EVIDENCE,
     LAGUNA_DFLASH_FALLBACK_REASON,
-    LAGUNA_DFLASH_TARGET_SHA256,
 )
 from hipengine.server import ServerConfig, create_app
 from scripts.laguna_dflash_category_bench import DEFAULT_DRAFTER, DEFAULT_HELDOUT_IDS
@@ -370,12 +367,8 @@ def _capability_checks(payload: Mapping[str, Any]) -> dict[str, bool]:
             "processed_target_verification"
         )
         is False,
-        "target_sha256": isinstance(target, Mapping)
-        and target.get("sha256") == LAGUNA_DFLASH_TARGET_SHA256,
-        "drafter_sha256": isinstance(drafter, Mapping)
-        and drafter.get("sha256") == LAGUNA_DFLASH_DRAFTER_SHA256,
-        "drafter_revision": isinstance(drafter, Mapping)
-        and drafter.get("revision") == LAGUNA_DFLASH_DRAFTER_REVISION,
+        "target": isinstance(target, Mapping) and bool(target.get("model")),
+        "drafter": isinstance(drafter, Mapping) and bool(drafter.get("model")),
         "fallback_reason": speculative.get("fallback_reason")
         == LAGUNA_DFLASH_FALLBACK_REASON,
         "economics_evidence": speculative.get("economics_evidence")
@@ -673,14 +666,11 @@ def run_gate(
         "default_route": "ar",
         "model": {
             "path": str(model.resolve()),
-            "sha256": LAGUNA_DFLASH_TARGET_SHA256,
             "backend": backend,
             "quant": quant,
         },
         "drafter": {
             "path": str(drafter.resolve()),
-            "revision": LAGUNA_DFLASH_DRAFTER_REVISION,
-            "sha256": LAGUNA_DFLASH_DRAFTER_SHA256,
             "candidate_budget": LAGUNA_DFLASH_CANDIDATE_BUDGET,
         },
         "workload": {

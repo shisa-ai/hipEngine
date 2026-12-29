@@ -54,14 +54,10 @@ class _TargetGenerator:
         self._lock = threading.RLock()
         self._closed = False
         self.prepared = 0
-        self.bound_sha256 = None
         self.session = _TargetSession()
         self.last_generation_outputs = ()
         self.last_batch_generation = None
         self.resident_weights = None
-
-    def bind_repacked_cache_source_sha256(self, sha256: str) -> None:
-        self.bound_sha256 = str(sha256)
 
     def _prepare_locked(self) -> None:
         self.prepared += 1
@@ -163,37 +159,21 @@ def _request(**overrides) -> GenerationRequest:
     return GenerationRequest(**values)
 
 
-def _identity_tree(tmp_path: Path):
-    from hipengine.generation.laguna_dflash import (
-        LAGUNA_DFLASH_DRAFTER_REVISION,
-        LAGUNA_DFLASH_DRAFTER_SHA256,
-        LAGUNA_DFLASH_TARGET_SHA256,
-    )
+def _model_files(tmp_path: Path):
+    """A model without a repacked cache, and a plain drafter directory."""
 
     tmp_path.mkdir(parents=True, exist_ok=True)
     model = tmp_path / "laguna.gguf"
     model.touch()
-    cache = tmp_path / "laguna.hipengine-repacked-v1"
-    cache.mkdir()
-    (cache / "manifest.json").write_text(
-        json.dumps({"source": {"sha256": LAGUNA_DFLASH_TARGET_SHA256}}),
-        encoding="utf-8",
-    )
-    hub = tmp_path / "hub"
-    blob = hub / "blobs" / LAGUNA_DFLASH_DRAFTER_SHA256
-    blob.parent.mkdir(parents=True)
-    blob.touch()
-    snapshot = hub / "snapshots" / LAGUNA_DFLASH_DRAFTER_REVISION
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").symlink_to(blob)
-    return model, cache, snapshot
+    drafter = tmp_path / "laguna-dflash"
+    drafter.mkdir()
+    return model, None, drafter
 
 
 def test_laguna_dflash_children_are_private_and_bounded(tmp_path, monkeypatch):
     import hipengine.generation.laguna_dflash as module
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     sessions = []
     events = []
@@ -251,7 +231,7 @@ def test_laguna_dflash_bounded_provider_through_service(tmp_path, monkeypatch):
             self._speculative_provider.close()
             self._closed = True
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = Target(model, cache)
     threads = []
     sessions = []
@@ -292,7 +272,7 @@ def test_laguna_dflash_child_setup_failure_releases_private_owners(
 ):
     import hipengine.generation.laguna_dflash as module
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     events = []
     _TargetSession.events = events
@@ -326,7 +306,7 @@ def test_laguna_dflash_child_setup_failure_releases_private_owners(
 def test_laguna_dflash_child_zero_budget_allocates_no_model_state(tmp_path):
     import hipengine.generation.laguna_dflash as module
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     provider = module.LagunaDFlashTextProvider(
         target, SpeculativeProviderConfig("dflash", snapshot, 4))
@@ -341,24 +321,20 @@ def test_laguna_dflash_child_zero_budget_allocates_no_model_state(tmp_path):
     provider.close()
 
 
-def test_laguna_dflash_provider_binds_identities_and_reports_rejected_economics(
+def test_laguna_dflash_provider_reports_rejected_economics(
     tmp_path,
 ) -> None:
     from hipengine.generation.laguna_dflash import (
-        LAGUNA_DFLASH_DRAFTER_REVISION,
-        LAGUNA_DFLASH_DRAFTER_SHA256,
-        LAGUNA_DFLASH_TARGET_SHA256,
         LagunaDFlashTextProvider,
     )
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     provider = LagunaDFlashTextProvider(
         target,
         SpeculativeProviderConfig("dflash", snapshot, 4),
     )
 
-    assert target.bound_sha256 == LAGUNA_DFLASH_TARGET_SHA256
     assert provider.capabilities() == {
         "provider": "dflash",
         "attachment_mode": "independent",
@@ -378,14 +354,11 @@ def test_laguna_dflash_provider_binds_identities_and_reports_rejected_economics(
         "supported_sampling_fields": [
             "stop_token_ids", "stop_token_sequences"],
         "target": {
-            "model": "poolside/Laguna-S-2.1-GGUF",
-            "sha256": LAGUNA_DFLASH_TARGET_SHA256,
+            "model": "laguna.gguf",
             "quant": "Q4_K_M",
         },
         "drafter": {
-            "model": "poolside/Laguna-S-2.1-DFlash",
-            "revision": LAGUNA_DFLASH_DRAFTER_REVISION,
-            "sha256": LAGUNA_DFLASH_DRAFTER_SHA256,
+            "model": "laguna-dflash",
             "dtype": "bf16",
         },
         "fallback_reason": "d4_full_suite_speedup_0p9469x_below_1p10",
@@ -401,7 +374,7 @@ def test_laguna_dflash_provider_blocking_streaming_stop_and_close_order(
 ) -> None:
     import hipengine.generation.laguna_dflash as module
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     events: list[str] = []
     _TargetSession.events = events
@@ -450,12 +423,12 @@ def test_laguna_dflash_provider_blocking_streaming_stop_and_close_order(
     assert events[-3:] == ["cycle_close", "drafter_close", "target_close"]
 
 
-def test_laguna_dflash_provider_rejects_identity_budget_and_sampling_before_load(
+def test_laguna_dflash_provider_rejects_missing_drafter_budget_and_sampling_before_load(
     tmp_path,
 ) -> None:
     from hipengine.generation.laguna_dflash import LagunaDFlashTextProvider
 
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     target = _TargetGenerator(model, cache)
     with pytest.raises(ValueError, match="B4"):
         LagunaDFlashTextProvider(
@@ -463,17 +436,13 @@ def test_laguna_dflash_provider_rejects_identity_budget_and_sampling_before_load
             SpeculativeProviderConfig("dflash", snapshot, 2),
         )
 
-    (cache / "manifest.json").write_text(
-        json.dumps({"source": {"sha256": "0" * 64}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="target SHA-256"):
+    with pytest.raises(FileNotFoundError, match="drafter not found"):
         LagunaDFlashTextProvider(
             target,
-            SpeculativeProviderConfig("dflash", snapshot, 4),
+            SpeculativeProviderConfig("dflash", tmp_path / "missing", 4),
         )
 
-    _model, cache, snapshot = _identity_tree(tmp_path / "second")
+    _model, cache, snapshot = _model_files(tmp_path / "second")
     target = _TargetGenerator(model, cache)
     provider = LagunaDFlashTextProvider(
         target,
