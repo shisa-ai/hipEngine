@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from decimal import Decimal, ROUND_HALF_UP
 import json
 
 import pytest
 
-from hipengine.benchmark.evals import instructions, math_answers, report, runner, tool_calls
+from hipengine.benchmark.evals import instructions, math_answers, report, runner, speed, tool_calls
 from hipengine.benchmark.evals.code_answers import find_function
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, ToolCall, Verdict
+from scripts import build_fresh_math
 from scripts.build_eval_data import reference_calls
 
 TOOL = {"type": "function", "function": {"name": "book", "parameters": {
@@ -161,6 +163,13 @@ def test_every_committed_item_can_be_asked_and_scored():
             assert task.score(item, reply).passed, item.id
 
 
+def test_fresh_math_is_what_its_script_writes():
+    committed = [json.loads(line) for line in build_fresh_math.OUTPUT.read_text(encoding="utf-8").splitlines()]
+    assert committed == build_fresh_math.build()
+    other = build_fresh_math.build(seed=1)
+    assert len({item["messages"][0]["content"] for item in committed + other}) >= 2 * len(committed) - 2
+
+
 def test_no_code_item_expects_float_rounding_of_long_numbers():
     item = next(item for item in TASKS["code"].load() if item.id == "HumanEval_99")
     for test in item.check["tests"]:
@@ -197,10 +206,29 @@ def test_inline_reasoning_is_not_scored():
 
 
 def _record(index, passed=True, *, reason="wrong_number", error=None, request="same"):
-    reply = {"completion_tokens": 10, "seconds": 1.0}
+    reply = asdict(Reply(prompt_tokens=20, completion_tokens=10, seconds=1.0))
     verdict = {"passed": passed, "reason": "" if passed else reason, "detail": ""}
-    return {"task": "math", "id": str(index), "category": "arithmetic", "request_sha256": request,
+    return {"task": "math", "id": str(index), "category": "arithmetic", "request_sha256": request, "started_at": float(index),
             "reply": None if error else reply, "verdict": None if error else verdict, "error": error}
+
+
+def test_cost_counts_overlaps_once_and_skips_pauses():
+    def row(start, seconds, passed=True, tokens=100):
+        reply = {"prompt_tokens": 50, "cached_tokens": 10, "completion_tokens": tokens, "accepted_draft_tokens": 40,
+                 "seconds": seconds}
+        return {"started_at": start, "reply": reply, "verdict": {"passed": passed}}
+
+    # Two at once for 10 s, a pause of 90 s, then one for 5 s, and two that cost nothing.
+    rows = [row(0, 10), row(2, 6, passed=False), row(100, 5), row(200, 0, passed=False, tokens=0),
+            {"started_at": 300, "reply": None, "verdict": None}]
+    power = [{"time": t, "watts": 60 if t <= 10 or t >= 100 else 5} for t in range(0, 106)]
+    cost = speed.measure(rows, power)
+    assert (cost["answers"], cost["passed"], cost["seconds"]) == (3, 2, 15)
+    assert cost["output_tokens_per_s"] == 20 and cost["mean_watts"] == 60
+    assert cost["energy_wh"] == pytest.approx(0.25) and cost["per_pass"]["seconds"] == 7.5
+    assert "20%" in speed.table({"all": cost}) and "40%" in speed.table({"all": cost})
+    empty = speed.table({"none": speed.measure([])})
+    assert "-" in empty and speed.measure(rows)["energy_wh"] is None
 
 
 def test_truncated_replies_count_as_losses():

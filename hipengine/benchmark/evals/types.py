@@ -43,7 +43,9 @@ class Reply:
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: str = ""
     prompt_tokens: int = 0
+    cached_tokens: int = 0
     completion_tokens: int = 0
+    accepted_draft_tokens: int = 0
     seconds: float = 0.0
 
     @property

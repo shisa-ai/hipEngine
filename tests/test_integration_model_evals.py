@@ -7,12 +7,13 @@ import io
 import json
 import shutil
 import threading
+import time
 from urllib import error
 
 from fastapi.testclient import TestClient
 import pytest
 
-from hipengine.benchmark.evals import code_answers, runner
+from hipengine.benchmark.evals import code_answers, runner, speed
 from hipengine.benchmark.evals.client import ChatClient
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Reply, Task, Verdict
@@ -47,7 +48,9 @@ def service():
                 with server.lock:
                     server.bodies.append(body)
             self._send(status, {"choices": [{"message": message, "finish_reason": finish}],
-                                "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
+                                "usage": {"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 2},
+                                          "completion_tokens": 7,
+                                          "completion_tokens_details": {"accepted_prediction_tokens": 3}}})
 
         def log_message(self, *args):
             pass
@@ -154,6 +157,46 @@ def test_stored_replies_can_be_scored_again(service, tmp_path):
                                             for r in records])
     assert model_evals.main(["score", "--output", str(tmp_path / "run")]) == 0
     assert all(record["verdict"]["passed"] for record in runner.load_records(tmp_path / "run"))
+
+
+def test_a_run_reports_what_it_cost(service, tmp_path, monkeypatch, capsys):
+    gpu, other = tmp_path / "hwmon" / "hwmon0", tmp_path / "hwmon" / "hwmon1"
+    for device, name, microwatts in ((gpu, "amdgpu", "50000000"), (other, "k10temp", "7000000")):
+        device.mkdir(parents=True)
+        (device / "name").write_text(name + "\n")
+        (device / "power1_average").write_text(microwatts + "\n")
+    monkeypatch.setattr(speed, "HWMON", tmp_path / "hwmon")
+
+    def slow(body):
+        time.sleep(0.1)
+        return _answer_correctly(body)
+
+    monkeypatch.setattr(speed, "SAMPLE_S", 0.02)
+    service.answer = slow
+    assert _cli(service, tmp_path / "run") == 0
+    cost = json.loads((tmp_path / "run" / "summary.json").read_text())["speed"]
+    assert (cost["prompt_tokens"], cost["cached_tokens"]) == (20, 8)
+    assert (cost["completion_tokens"], cost["accepted_draft_tokens"]) == (28, 12)
+    assert cost["mean_watts"] == 50 and cost["energy_wh"] == pytest.approx(50 * cost["seconds"] / 3600)
+    # Four requests at once take about as long as one.
+    assert 0.1 <= cost["seconds"] < 0.35
+    assert "output tokens/s" in capsys.readouterr().out
+
+
+def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
+    service.answer = _answer_correctly
+    assert _cli(service, tmp_path / "good") == 0
+    service.answer = lambda body: (200, {"content": "#### -1"}, "stop")
+    assert _cli(service, tmp_path / "bad") == 0 and _cli(service, tmp_path / "code", tasks="code") == 0
+    capsys.readouterr()
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "bad")]) == 0
+    out = capsys.readouterr().out
+    assert "bad: fake, production" in out and "different items" not in out
+    row = next(line for line in out.splitlines() if line.startswith("math"))
+    assert row.split() == ["math", "4/4", "0/4"]
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "code")]) == 0
+    assert "different items" in capsys.readouterr().out
+    assert model_evals.main(["show", str(tmp_path / "missing")]) == 2
 
 
 def test_one_run_never_mixes_two_profiles(service, tmp_path, capsys):

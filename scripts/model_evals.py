@@ -4,8 +4,10 @@
     python scripts/model_evals.py run --base-url http://127.0.0.1:8000 --model NAME --output runs/production
     python scripts/model_evals.py compare --candidate runs/production --reference runs/strict
 
+    python scripts/model_evals.py show runs/*
+
 ``run`` continues an interrupted run in the same directory. ``score`` judges
-stored replies again. Exit status: 0 passed or complete, 1 a task lost more than
+stored replies again. ``show`` puts any number of runs side by side. Exit status: 0 passed or complete, 1 a task lost more than
 its limit or items have no reply, 2 cannot run or cannot compare.
 """
 
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hipengine.benchmark.evals import report, runner  # noqa: E402
+from hipengine.benchmark.evals import report, runner, speed  # noqa: E402
 from hipengine.benchmark.evals.client import ChatClient  # noqa: E402
 from hipengine.benchmark.evals.tasks import TASKS  # noqa: E402
 from hipengine.benchmark.evals.types import EvalError  # noqa: E402
@@ -54,12 +56,14 @@ def _score(args: argparse.Namespace) -> int:
 
 
 def _finish(output: Path, records: list[dict]) -> int:
-    summary = report.summarize(records)
+    summary = report.summarize(records, runner.load_power(output))
     (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     for name, task in summary["tasks"].items():
         failures = ", ".join(f"{count} {reason}" for reason, count in task["failures"].items())
         errors = f", {task['errors']} without a reply" if task["errors"] else ""
         print(f"{name:13} {task['passed']:3} of {task['items']}{errors}" + (f"  ({failures})" if failures else ""))
+    print("\n" + speed.table({**{name: task["speed"] for name, task in summary["tasks"].items()},
+                              "all": summary["speed"]}))
     return 0 if summary["complete"] else 1
 
 
@@ -68,7 +72,7 @@ def _describe(run: dict) -> str:
 
     model = run["server"].get("model")
     if not isinstance(model, dict):
-        return run["settings"]["model"]
+        return ", ".join(filter(None, (run["settings"]["model"], run["server"].get("build_info"))))
     profile = model.get("execution_profile")
     names = (model.get("id"), model.get("quant"), profile.get("resolved") if isinstance(profile, dict) else profile)
     return ", ".join(name for name in names if name)
@@ -76,8 +80,10 @@ def _describe(run: dict) -> str:
 
 def _compare(args: argparse.Namespace) -> int:
     result = report.compare(runner.load_records(args.candidate), runner.load_records(args.reference))
-    result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8"))
-                      for name, path in (("candidate", args.candidate), ("reference", args.reference))}
+    arms = {"candidate": args.candidate, "reference": args.reference}
+    result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8")) for name, path in arms.items()}
+    result["speed"] = {name: speed.measure(runner.load_records(path), runner.load_power(path))
+                       for name, path in arms.items()}
     for name, run in result["runs"].items():
         print(f"{name}: {_describe(run)}")
     if result["runs"]["candidate"]["settings"]["limit"]:
@@ -91,9 +97,31 @@ def _compare(args: argparse.Namespace) -> int:
     for name in ("lost", "gained"):
         if result[name]:
             print(f"{name}: {' '.join(result[name])}")
+    print("\n" + speed.table(result["speed"]))
+    if len({run["settings"]["concurrency"] for run in result["runs"].values()}) > 1:
+        print("different --concurrency: the speeds cannot be compared")
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0 if result["passed"] else 1
+
+
+def _show(args: argparse.Namespace) -> int:
+    loaded = {path.name: (runner.load_records(path), runner.load_power(path)) for path in args.runs}
+    if len(loaded) < len(args.runs) or not all(records for records, _ in loaded.values()):
+        raise EvalError("every run needs its own directory name and at least one record")
+    asked = {name: {(r["task"], r["id"]): r["request_sha256"] for r in records} for name, (records, _) in loaded.items()}
+    summaries = {name: report.summarize(*run) for name, run in loaded.items()}
+    for path in args.runs:
+        print(f"{path.name}: {_describe(json.loads((path / 'run.json').read_text(encoding='utf-8')))}")
+    if any(items != next(iter(asked.values())) for items in asked.values()):
+        print("the runs hold different items: the counts cannot be compared")
+    tasks = dict.fromkeys(name for summary in summaries.values() for name in summary["tasks"])
+    passed = {name: [f"{task['passed']}/{task['items']}" if (task := s["tasks"].get(name)) else "-"
+                     for s in summaries.values()] for name in tasks}
+    passed["all"] = [f"{sum(t['passed'] for t in s['tasks'].values())}/{sum(t['items'] for t in s['tasks'].values())}"
+                     for s in summaries.values()]
+    print("\n" + speed.table({name: summary["speed"] for name, summary in summaries.items()}, passed))
+    return 0
 
 
 def _positive(text: str) -> int:
@@ -118,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--output", type=Path, required=True, help="run directory, outside the repository")
     run.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
     run.add_argument("--reasoning", choices=runner.REASONING_LEVELS, default="off")
-    run.add_argument("--concurrency", type=_positive, default=4)
+    run.add_argument("--concurrency", type=_positive, default=runner.Settings.concurrency)
     run.add_argument("--max-tokens", type=_positive, help="replaces the cap of every item")
     run.add_argument("--limit", type=_positive, help="items per task: a smoke test, not a gate result")
     run.add_argument("--extra-body", type=_json_object, default={},
@@ -133,6 +161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare.add_argument("--reference", type=Path, required=True)
     compare.add_argument("--output", type=Path, help="write the full comparison as JSON")
     compare.set_defaults(action=_compare)
+    show = commands.add_parser("show", help="put runs side by side: passed items and cost")
+    show.add_argument("runs", type=Path, nargs="+")
+    show.set_defaults(action=_show)
     args = parser.parse_args(argv)
     try:
         return args.action(args)

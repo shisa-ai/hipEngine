@@ -1,7 +1,8 @@
 """Send every item, keep every reply. Knows nothing about single tasks.
 
-A run directory holds ``run.json`` (what was asked of which server) and
-``records.jsonl`` (one line per item, written as it finishes). Starting the same
+A run directory holds ``run.json`` (what was asked of which server),
+``records.jsonl`` (one line per item, written as it finishes) and, for a server
+on this computer, ``power.jsonl`` (the GPU power each second). Starting the same
 run again sends only what is missing or failed on the server side.
 """
 
@@ -9,16 +10,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Any
 
+from hipengine.benchmark.evals import speed
 from hipengine.benchmark.evals.client import ChatClient, RequestFailed, RequestRefused
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, Task, ToolCall, Verdict, read_jsonl
 
 REFUSED = "refused"
+POWER_FILE = "power.jsonl"
 REASONING_LEVELS = ("off", "default", "low", "medium", "high")
 #: Room for reasoning plus the answer. Items name the room the answer needs.
 REASONING_MAX_TOKENS = 16384
@@ -37,7 +42,8 @@ class Settings:
     max_tokens: int | None = None
     #: Evenly spaced items per task. A smoke test, not a gate result.
     limit: int | None = None
-    concurrency: int = 4
+    #: One at a time is what a single user gets, drafting included.
+    concurrency: int = 1
     extra_body: Mapping[str, Any] = field(default_factory=dict)
 
     def body(self, item: Item) -> dict[str, Any]:
@@ -74,7 +80,8 @@ def run(settings: Settings, tasks: Iterable[Task], client: ChatClient, output: P
     records = _open_run(output, meta, details)
     pending = [(task, item) for task in tasks for item in spaced(task.load(), settings.limit)
                if (task.name, item.id) not in records]
-    with (output / "records.jsonl").open("a", encoding="utf-8") as stream, \
+    power = speed.sampled_power(output / POWER_FILE) if client.is_local and pending else nullcontext()
+    with power, (output / "records.jsonl").open("a", encoding="utf-8") as stream, \
             ThreadPoolExecutor(settings.concurrency) as pool:
         futures = [pool.submit(_record, task, item, settings, client) for task, item in pending]
         try:
@@ -113,6 +120,7 @@ def _record(task: Task, item: Item, settings: Settings, client: ChatClient) -> d
     body = settings.body(item)
     asked = {key: value for key, value in body.items() if key not in ("model", *settings.extra_body)}
     record = {"task": task.name, "id": item.id, "category": item.category, "request_sha256": _sha256(asked),
+              "started_at": time.time(),
               "reply": None, "verdict": None, "error": None}
     try:
         reply = client.chat(body)
@@ -154,6 +162,11 @@ def spaced(items: list[Item], limit: int | None) -> list[Item]:
 
 def load_records(output: Path) -> list[dict[str, Any]]:
     path = output / "records.jsonl"
+    return read_jsonl(path) if path.exists() else []
+
+
+def load_power(output: Path) -> list[dict[str, Any]]:
+    path = output / POWER_FILE
     return read_jsonl(path) if path.exists() else []
 
 

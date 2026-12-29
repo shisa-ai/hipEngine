@@ -22,6 +22,7 @@ this file.
 | Kernel or performance work | [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md): the optimization loop. |
 | Changing arithmetic, a default route, or a quality claim | [`docs/EXECUTION-PROFILES.md`](docs/EXECUTION-PROFILES.md): profiles and the quality gate. |
 | Writing tests | [`docs/TESTING.md`](docs/TESTING.md). |
+| Checking or comparing answer quality (production against strict, models, engines) | [`docs/reference/MODEL-EVALS.md`](docs/reference/MODEL-EVALS.md): the step-by-step eval run. |
 | Publishing a benchmark number | [`docs/BENCHMARK.md`](docs/BENCHMARK.md). |
 | Touching the root `README.md` | [`docs/HOWTO-README.md`](docs/HOWTO-README.md), first, in full. See "README" below. |
 | Architecture, ownership, lifetimes | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), then the relevant section of [`docs/PLAN.md`](docs/PLAN.md). |
