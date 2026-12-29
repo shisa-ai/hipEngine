@@ -36,9 +36,10 @@ separate files, made by others from Mistral's checkpoint:
 
 Put them in the model's folder, or in a folder beside it whose name says `MTP` or
 `mmproj`. They are found by their contents. `--vision-model` names a vision
-file elsewhere. Drafting runs for requests that ask for it with
-`"speculative_mtp": true` (`SamplingParams(speculative_mtp=True)`), also for
-prompts with images. Greedy output was the same with and without it in every run.
+file elsewhere. On `gfx1151` the server drafts a greedy request while it runs
+alone. Others draft when they ask for it with `"speculative_mtp": true`
+(`SamplingParams(speculative_mtp=True)`), except those with tools or a JSON schema.
+Prompts with images draft too. Greedy output was the same with and without it in every run.
 
 For one user at the longest context that fits:
 

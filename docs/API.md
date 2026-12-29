@@ -699,9 +699,10 @@ reply. Send tool results back with the matching `tool_call_id`.
 - **Images:** any message can hold them; see
   [Images in a conversation](#images-in-a-conversation). The first image loads
   Pixtral.
-- **Drafting:** set `"speculative_mtp": true` on eligible requests to
-  use the built-in draft head. For grammar constraints, JSON close forcing
-  or logprobs, use ordinary decoding (`"speculative_mtp": false`).
+- **Drafting:** on `gfx1151`, a greedy request uses the built-in draft head while
+  it runs alone. Set `"speculative_mtp": true` to use it for other
+  requests, or `false` to turn it off. Leave it out for grammar constraints
+  (tools, JSON), JSON close forcing and logprobs: those use ordinary decoding.
 - **Capacity:** the default context is the model's 1,048,576 tokens or
   [what memory holds](#context-length). Up to eight requests can share the
   resident model and its KV pool. The

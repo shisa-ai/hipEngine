@@ -3542,6 +3542,8 @@ def test_device_mtp_paged_state_slots_match_single_slot(tmp_path: Path):
 
 
 def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,
         SubmitPollTextGenerator,
@@ -3681,6 +3683,24 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
             for want, got in zip(expected, actual, strict=True):
                 assert got.generated_token_ids == want.generated_token_ids
                 assert got.text == want.text
+            # One that drafts without asking stops when another request arrives.
+            automatic = [replace(request, speculative_mtp_automatic=True) for request in requests]
+            submissions = [adapter.submit_speculative_detailed(automatic[0])]
+            row = next(iter(adapter._runner._rows.values()))
+            for _ in range(400):
+                if row.mtp_stats["drafts_drafted"]:
+                    break
+                adapter.poll(max_ticks=1)
+            assert row.speculative and not adapter.generation_complete(submissions[0])
+            submissions.append(adapter.submit_speculative_detailed(automatic[1]))
+            for _ in range(400):
+                if all(adapter.generation_complete(submission) for submission in submissions):
+                    break
+                adapter.poll(max_ticks=1)
+            actual = [adapter.take_result(submission)[0] for submission in submissions]
+            assert [got.generated_token_ids for got in actual] == [want.generated_token_ids for want in expected]
+            assert actual[0].telemetry.diagnostics["specdec2_mtp2"]["selected_depth_histogram"].get("0") == 1
+            assert "specdec2_mtp2" not in actual[1].telemetry.diagnostics
         finally:
             adapter.close()
     finally:

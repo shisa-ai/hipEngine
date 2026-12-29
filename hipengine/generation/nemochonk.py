@@ -2169,6 +2169,8 @@ class NemochonkResidentModelRunner:
     ) -> None:
         del static_eligibility
         row = self._row(request_id)
+        if row.request.speculative_mtp_automatic and len(self._rows) > 1:
+            return  # The plain batch serves several requests faster.
         self.generator._validate_request(row.request, speculative=True)
         mtp = self.generator.spec.mtp
         if mtp is None:
@@ -2202,6 +2204,12 @@ class NemochonkResidentModelRunner:
         row.mtp_ready = False
         row.draft_next_token = None
         row.draft_hidden_buf = 0
+
+    def speculative_live_candidate_count(self, request_id: int, registered: int) -> int:
+        """The registered depth, or 0 for a row that decodes plainly."""
+
+        row = self._rows.get(int(request_id))
+        return registered if row is None or row.speculative else 0
 
     def bind_request_lifetime(
         self,
@@ -2501,6 +2509,10 @@ class NemochonkResidentModelRunner:
             if remaining <= 0:
                 continue
             active_rows.append((row, remaining))
+        if len(self._rows) > 1 and all(row.request.speculative_mtp_automatic for row, _ in active_rows):
+            # A row that drafts without asking joins the plain batch when another request arrives.
+            for row, _ in active_rows:
+                row.depth_controller.ar_fallback = True
         # Keep one depth for the whole resident batch so rows stay synchronized
         # and share verification and draft weight passes.
         group_depth = (
