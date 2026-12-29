@@ -8,8 +8,8 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## v0.13.1 - 2026-12-29
 
-This release serves several models behind one port, and fixes crashes with Qwen3.8 DSpine and
-Laguna DFlash drafting.
+This release serves several models behind one port, and fixes Laguna serving and
+crashes with Qwen3.8 DSpine and Laguna DFlash drafting.
 
 Tested on Radeon 8060S (`gfx1151`). The NemoChonk fix was tested on Radeon Pro W7900 (`gfx1100`).
 
@@ -28,7 +28,8 @@ Tested on Radeon 8060S (`gfx1151`). The NemoChonk fix was tested on Radeon Pro W
 ### Fixed
 
 - **Qwen3.8 DSpine:** drafting crashed in v0.13.0
-- **Laguna DFlash:** requests crashed at their token limit in v0.13.0
+- **Laguna:** `hipengine serve` could not load it with default settings in v0.13.0. It serves 4,096 tokens of context
+- **Laguna DFlash:** requests crashed at their token limit, and needed a prebuilt cache and exact file hashes
 - **Qwen3.6-35B-A3B MTP:** no drafting after a cached prompt with one request slot
 - **Qwen3.6-35B-A3B MTP on 8060S:** requests past 65,544 tokens failed
 - **Qwen3.8-27B tail-four INT8 K/V:** context was 256 tokens unless set
