@@ -195,7 +195,7 @@ void muse_glimmer_decode_attn_shared_kernel(
   const int lane = threadIdx.x & 31;
   const int lane16 = lane & 15;
   const int half_id = lane >> 4;
-  const int nthreads = blockDim.x;
+  const int nthreads = Tree ? 32 : blockDim.x;
   if (key_end_dev != nullptr) key_end = *key_end_dev;
 
   const int64_t first_token = static_cast<int64_t>(blockIdx.z) * (Tree ? 1 : MAX_TOKENS);
