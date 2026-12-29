@@ -57,6 +57,24 @@ def test_ordinary_request_uses_an_idle_automatic_provider(stream, body, route):
     assert realized in (None, "speculative" if route == "spec" else "default")
 
 
+class _Found(_Automatic):
+    """A drafter the engine found beside the model, which no option names."""
+
+    independent_speculative_provider = "dflash"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("body", "route"), [
+    ({}, "spec"), ({"speculative": True}, "spec"), ({"speculative": False}, "ar"), ({"logit_bias": {"10": 1.0}}, "ar"),
+])
+def test_a_drafter_found_beside_the_model_serves_like_a_named_one(stream, body, route):
+    config = _config(speculative_provider=None, draft_model=None)
+    with TestClient(create_app(config, llm=_Found())) as client:
+        assert _post(client, stream, **body)[0] == f"{route}:hi"
+        block = client.get("/v1/hipengine/capabilities").json()["sampling"]["speculative"]
+    assert (block["configured_provider"], block["policy"], block["serving_route"]) == ("dflash", "automatic", True)
+
+
 def test_two_choices_and_int8_kv_decode_as_usual():
     for fake, body in ((_Automatic(), {"n": 2}), (_int8_resident(_Automatic()), {})):
         with TestClient(create_app(_config(), llm=fake)) as client:

@@ -185,11 +185,7 @@ class GenerationService:
             max_queue_size=config.max_queued_requests,
             max_active_requests=config.max_active_requests,
             route_max_active_requests={
-                **(
-                    {_SPECULATIVE_PROVIDER_ROUTE: 1}
-                    if config.speculative_provider is not None
-                    else {}
-                ),
+                _SPECULATIVE_PROVIDER_ROUTE: 1,
                 **(
                     {
                         _SPECULATIVE_MTP_DEFAULT_ROUTE: _GGUF_DEFAULT_AR_MAX_ACTIVE_REQUESTS,

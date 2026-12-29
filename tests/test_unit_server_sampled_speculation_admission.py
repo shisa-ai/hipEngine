@@ -37,7 +37,7 @@ def engine(monkeypatch):
     api, _, _ = driver(monkeypatch)
     # Exercise the real LLM -> submission adapter -> model -> provider forwarding.
     from hipengine.llm import LLM
-    llm = SimpleNamespace(speculative_provider='qwen4_exp_mtp', _get_text_generator=lambda: api)
+    llm = SimpleNamespace(independent_speculative_provider='qwen4_exp_mtp', _get_text_generator=lambda: api)
     result = SimpleNamespace(
         speculative_capabilities=LLM.speculative_capabilities.fget(llm),
         generate_speculative_detailed=lambda *a: None,

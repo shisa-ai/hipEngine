@@ -647,7 +647,7 @@ class MuseGlimmerGGUFGenerator:
 
 def prefix_cache_telemetry(
     *, mode: str, prompt_tokens: int, generated_tokens: int, reused_tokens: int,
-    execution_path: str, decode_graph: dict | None = None,
+    execution_path: str, decode_graph: dict | None = None, drafts: dict | None = None,
 ) -> GenerationTelemetry:
     """Per-request prefix-cache block (``usage.prompt_tokens_details.cached_tokens``)."""
 
@@ -661,6 +661,7 @@ def prefix_cache_telemetry(
         event="generation_complete",
         diagnostics={
             **({'decode_graph': decode_graph} if decode_graph is not None else {}),
+            **({'specdec2_mtp2': drafts} if drafts is not None else {}),
             "prefix_cache": prefix_cache_diagnostics(
                 mode=mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
                 source_kind="resident_session"),

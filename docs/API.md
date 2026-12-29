@@ -440,7 +440,8 @@ the only active request runs MTP; a sampled request runs it when it sends
 so an automatic MTP request returns to the shared decode batch when another
 request arrives (see "Flash-Next concurrency"); an explicit one keeps MTP.
 
-Generic draft-model providers are a separate explicit-only route. Laguna's
+Generic draft-model providers are a separate route. Some draft by default (Muse
+Glimmer's DFlash, Qwen3.8-27B's DFlash2); Laguna's is explicit-only. Laguna's
 DFlash drafter uses it on gfx1151, for one request at a time:
 
 ```bash
@@ -577,8 +578,9 @@ These paths still have a shorter limit:
 Use the 1.5 target GGUF for text on `hip_gfx1151` or `hip_gfx1100`. For
 images, pass the matching 1.5 projector with `--vision-model`. Do not mix
 versions: the tokenizer, patch layout and image positions changed. For
-optional drafting, use the `dflash` provider below with the 1.5 DFlash2
-sidecar. The provider reads the draft architecture from the file.
+faster text, put the 1.5 DFlash2 file (`dflash-*.gguf`) beside the model: the
+server finds it and drafts by default. The `dflash` provider below reads the
+draft architecture from the file.
 
 You do not need to align image dimensions yourself. Muse Glimmer preprocessing
 uses Lanczos resizing to fit each image to the 28-pixel merged patch grid and
@@ -593,25 +595,26 @@ and set `speculative_provider="dflash"` on `hipengine.LLM`. Use BF16 KV.
 The packed path does not accept a vision projector.
 
 Muse Glimmer 30B ships a block-diffusion drafter (DFlash) as a separate
-`dflash-*.gguf` sidecar beside the target artifact. DFlash is a generic
-speculative provider: explicit per request, not a default. An opted-in request
-drafts candidate tokens and verifies them against the target, so its greedy
-output is identical to autoregressive decoding
-(`exactness_mode: target_corrected_greedy`); a request that does not opt in
-decodes autoregressively. Start the server with the provider and its drafter
-pinned, and BF16 KV:
+`dflash-*.gguf` sidecar beside the target artifact. DFlash drafts candidate
+tokens and verifies them against the target, so its greedy output is identical
+to autoregressive decoding (`exactness_mode: target_corrected_greedy`). The
+server uses it for every request it can serve and decodes the others
+autoregressively. A single `dflash-*.gguf` in the model's folder is found
+without options. To use a drafter from somewhere else, name it:
 
 ```bash
 hipengine serve \
   --model /path/to/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf \
   --served-model-name muse-glimmer \
   --speculative-provider dflash \
-  --draft-model /path/to/dflash-Muse-Glimmer-30B-Q4_K_M.gguf \
-  --kv-storage bf16
+  --draft-model /path/to/dflash-Muse-Glimmer-30B-Q4_K_M.gguf
 ```
 
-Select DFlash per request with `"speculative": true`, or the object
-`{"enabled": true, "provider": "dflash", "candidate_budget": 4}`:
+`"speculative": false` turns it off for a request, and
+`--speculative-mtp-serving off` keeps the server from looking for a drafter.
+`"speculative": true`, or the object
+`{"enabled": true, "provider": "dflash", "candidate_budget": 4}`, requires it: a
+request that DFlash cannot serve is then refused, not decoded without it.
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -625,18 +628,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-The provider admits one prompt, `n=1`, raw greedy target top-1
-(`temperature=0`), and BF16 KV. Sampled logits, logprobs, grammar-constrained
-decoding, multi-token stop sequences, forced-token queues, and non-BF16 KV fail
-closed before allocation; single-token stops remain supported.
+The provider serves one prompt without images, `n=1`, raw greedy target top-1
+(`temperature=0`), and BF16 KV. It does not serve sampled logits, logprobs,
+grammar-constrained decoding, multi-token stop sequences, forced-token queues, or
+non-BF16 KV; single-token stops remain supported.
 `--speculative-candidate-budget` sets the draft depth (default 4). Streaming
 (`"stream": true`) is supported and returns the same tokens as the buffered
 response. The response reports the route under
 `hipengine.generation_shape.route`: `speculative` for DFlash, `default` for AR.
 
 `--speculative-mtp-serving` is the native-MTP policy for models that ship an MTP
-head (for example Qwen3.8 Flash-Next); it does not route Muse Glimmer. Use
-`--speculative-provider dflash` for Muse.
+head (for example Qwen3.8 Flash-Next). For Muse Glimmer only `off` matters.
 
 The same provider is available from the library API:
 

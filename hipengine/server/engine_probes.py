@@ -143,10 +143,16 @@ def _engine_speculative_capabilities(engine: Any | None) -> dict[str, Any]:
     return deepcopy(dict(capabilities))
 
 
-def _configured_provider_is_loaded(config: ServerConfig, engine: Any | None) -> bool:
-    """Whether the operator chose an independent provider and this engine runs it."""
+def _independent_provider(config: ServerConfig, engine: Any | None) -> str | None:
+    """The provider that serves ``speculative`` requests: configured, or found by the engine."""
 
-    return config.speculative_provider is not None and _engine_supports_speculative(engine)
+    return config.speculative_provider or getattr(engine, "independent_speculative_provider", None)
+
+
+def _independent_provider_is_loaded(config: ServerConfig, engine: Any | None) -> bool:
+    """Whether this engine runs an independent provider."""
+
+    return _independent_provider(config, engine) is not None and _engine_supports_speculative(engine)
 
 
 def _provider_is_automatic(engine: Any | None) -> bool:

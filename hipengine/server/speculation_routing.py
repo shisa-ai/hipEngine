@@ -55,6 +55,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative,
     _engine_supports_speculative_mtp,
     _engine_supports_speculative_streaming,
+    _independent_provider,
     _kv_capability_provenance,
     _mtp_provider_verifies,
     _mtp_provider_verifies_thinking_budget,
@@ -1158,7 +1159,7 @@ def _speculative_provider_route_for_request(
     if (
         intent.provider is None
         and not intent.explicit_mtp
-        and config.speculative_provider is not None
+        and _independent_provider(config, engine) is not None
         and _provider_is_automatic(engine)
     ):
         servable = not _speculative_provider_blockers(
@@ -1167,7 +1168,7 @@ def _speculative_provider_route_for_request(
         return _SPECULATIVE_PROVIDER_ROUTE if servable else None
     if not intent.provider:
         return None
-    configured_provider = config.speculative_provider
+    configured_provider = _independent_provider(config, engine)
     if configured_provider is None:
         # On a model with its own MTP route this request was recorded as MTP.
         raise SpeculationRefused(

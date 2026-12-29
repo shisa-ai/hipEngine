@@ -394,6 +394,18 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
     assert runtime.live == set()
 
 
+def test_draft_counts_cover_one_request() -> None:
+    from types import SimpleNamespace
+
+    from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider, _CycleCounters
+
+    now = _CycleCounters(draft_forwards=9, lookup_forwards=3, proposed=48, accepted=30)
+    counts = MuseGlimmerDFlashTextProvider._draft_counts(
+        SimpleNamespace(counters=now), _CycleCounters(draft_forwards=5, lookup_forwards=1, proposed=24, accepted=12), 25)
+    assert counts == {
+        "cycles": 6, "generated_draft_tokens": 24, "accepted_draft_tokens": 18, "mtp_output_tokens": 25}
+
+
 def test_upload_glimmer_tensor_bf16_uses_dense_bf16_layout() -> None:
     from hipengine.loading.materialize import DeviceWeightMap
     from hipengine.loading.muse_glimmer_gguf import upload_glimmer_tensor

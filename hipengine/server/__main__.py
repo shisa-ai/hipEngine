@@ -384,8 +384,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--speculative-provider",
         default=os.environ.get("HIPENGINE_SPECULATIVE_PROVIDER"),
         help=(
-            "Explicit generic speculative provider key; requires --draft-model "
-            "and remains request opt-in (env HIPENGINE_SPECULATIVE_PROVIDER)"
+            "Generic speculative provider key; requires --draft-model. The "
+            "provider decides whether requests that do not name it use it "
+            "(env HIPENGINE_SPECULATIVE_PROVIDER)"
         ),
     )
     parser.add_argument(
