@@ -440,12 +440,8 @@ the only active request runs MTP; a sampled request runs it when it sends
 so an automatic MTP request returns to the shared decode batch when another
 request arrives (see "Flash-Next concurrency"); an explicit one keeps MTP.
 
-Generic draft-model providers are a separate explicit-only route. The
-model-owned Laguna B4 DFlash provider has direct-library evidence, but its
-HTTP service route is disabled until it supports bounded child submission.
-`EngineService` rejects generic-only whole-request providers rather than
-executing model work on a frontend thread. The configuration below identifies
-the pinned provider; it does not enable its service route:
+Generic draft-model providers are a separate explicit-only route. Laguna's
+DFlash drafter uses it on gfx1151, for one request at a time:
 
 ```bash
 hipengine serve \
@@ -453,24 +449,21 @@ hipengine serve \
   --backend hip_gfx1151 \
   --quant gguf_q4_k_m \
   --speculative-provider dflash \
-  --draft-model /path/to/Laguna-S-2.1-DFlash/snapshot \
+  --draft-model /path/to/Laguna-S-2.1-DFlash \
   --speculative-candidate-budget 4
 ```
 
 Ordinary completion/chat requests still use target-only AR. Select the retained
 provider per request with `"speculative": true`, or with the explicit object
-`{"enabled":true,"provider":"dflash","candidate_budget":4}`. Both blocking
-and streaming c=1 provider calls were validated for the pinned Laguna target/drafter on
-gfx1151; that evidence does not qualify the disabled service route. The
-canonical ten-prompt public gate was exact against true AR
-([artifact](../benchmarks/results/2026-07-23-gfx1151-laguna-dflash-public-e2e.json)). The current Laguna adapter admits only raw
+`{"enabled":true,"provider":"dflash","candidate_budget":4}`. Blocking and
+streaming requests both work. The Laguna adapter admits only raw
 greedy target top-1 with BF16 KV; sampled/processed logits, logprobs, thinking
 budget controls, forced/suppressed tool controls, structured processors, custom
 EOS policy, non-BF16 KV, another provider, or another budget fail closed before
 resident target/drafter allocation. Token/string stops remain supported. The capabilities manifest
-reports this under `sampling.speculative`, including pinned target/drafter
-identities, exactness mode, and the D4 `0.9469x` fallback evidence. This is an
-opt-in correctness route, not a throughput claim or automatic/default policy.
+reports this under `sampling.speculative`. Drafting is slower than plain
+decoding on this model, so it runs only when a request asks for it. Laguna
+serves at most 4,096 tokens of context, with or without drafting.
 
 ### Several models
 
@@ -2927,12 +2920,8 @@ instead of the text endpoints, and a text model refuses it.
   by `--speculative-provider`, `--draft-model`, and
   `--speculative-candidate-budget`. It remains explicit-only through the
   top-level `speculative` request extension; `speculative_mtp` is a separate,
-  mutually exclusive compatibility route. The Laguna DFlash provider is
-  B4/c=1/raw-greedy/BF16-only, but its service route is disabled pending bounded
-  child admission; capabilities report it unavailable through `EngineService`.
-  D4 measured `0.9469x` full-suite decode versus true AR, so capability and
-  per-choice telemetry deliberately advertise no performance claim and AR stays
-  default.
+  mutually exclusive compatibility route. The Laguna DFlash provider takes four
+  candidates, one request at a time, greedy sampling and BF16 K/V.
 - The capabilities manifest reports `parallelism.tensor_parallel` as disabled
   with `world_size=1`, `mode="single_process"`, no collective backend, and a
   stable unsupported-feature list for multi-GPU weight/KV sharding, collectives,

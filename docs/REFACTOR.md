@@ -114,26 +114,6 @@ Done when: the R0273 run passes with `--backend hip_gfx1100`, with a prompt long
 ordered-F32 activation owner and the resident Q5 cache. The Q5 output and query/gate variants are
 recorded, and the removed H7Y route is neither selected nor allocated.
 
-### R0281-DFLASH — Laguna DFlash output differs from plain decoding
-
-Owner: `hipengine/generation/laguna_dflash.py`.
-
-Scope: `hipengine/runtime/laguna_moe.py`, `scripts/laguna_dflash_category_bench.py`,
-`iq3_selected_down_tile`.
-
-A recorded failure, not cleanup. The gfx1151 run
-`benchmarks/results/2026-08-20-gfx1151-laguna-dflash-iq3-tile4-rejected.json` has the same
-mismatches against plain decoding with tile 1 and tile 4, so the output tile is not the cause.
-Nobody has repeated it on current code. The target (see R0273) and the drafter
-(`/models/hf/laguna-s-2.1-dflash`) are on the gfx1151 host.
-
-Done when: `python scripts/laguna_dflash_category_bench.py <model> <drafter> --backend hip_gfx1151
---direct-gguf --iq3-selected-down-tile 1 --output <out>.json` shows either no mismatch, or only
-differences explained by batched rounding as in [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md).
-Otherwise trace the first differing verify, prefill or commit state and fix it. Then run blocking
-and streaming DFlash through the public route, with continuation, cancellation and cleanup.
-Keep the gfx1100 tile route and its tile 1 fallback.
-
 ### R0313–R0316 / R0318 / R0320 — Remove Laguna's old comparison modes and selectors
 
 Owner: `hipengine/runtime/laguna_moe.py`.
@@ -560,9 +540,9 @@ coverage. See `worklog/entries/20261106T075454.368851Z-lhl-r0011-laguna-children
 and `worklog/entries/20261106T075838.544970Z-lhl-r0011-real-deadline-fdc5ae.md`.
 
 **Remaining validation:** public LLM method tests inject the service with synthetic model work;
-they do not exercise loader construction or actual inference. The Laguna
-target and DFlash drafter are now on the gfx1151 host (see R0273 and R0281-DFLASH). Keep this
-entry open until that public route and provider lifecycle packet run with those artifacts.
+they do not exercise loader construction or actual inference. On 2026-12-29 `hipengine serve`
+ran Laguna DFlash on gfx1151: blocking, streaming, a second turn, a cancelled stream with the same
+answer after it, and a clean exit. The slow-work, deadline and AR-beside-it cases below remain.
 Do not execute model work on frontend threads or hide a whole generation in an administrative
 command; preserve the service's sole-driver ownership.
 

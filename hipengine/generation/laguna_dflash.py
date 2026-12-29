@@ -323,10 +323,6 @@ class LagunaDFlashTextProvider:
         blockers = list(self.controls.unsupported(request))
         if request.kv_storage not in {"auto", "bf16"}:
             blockers.append("kv_storage")
-        if request.kv_scale_dtype != "fp16":
-            blockers.append("kv_scale_dtype")
-        if request.kv_scale_granularity != "per_token_head":
-            blockers.append("kv_scale_granularity")
         if blockers:
             raise NotImplementedError(
                 "Laguna DFlash supports raw greedy BF16 c=1 only; "
