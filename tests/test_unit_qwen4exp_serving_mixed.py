@@ -6,12 +6,15 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
+from hipengine.dispatch import WorkItem, WorkKind
 from hipengine.generation import qwen4_exp_serving_mixed as module
+from hipengine.generation.decode_groups import plan_decode_groups
 from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.generation.qwen4_exp_serving_mtp import _RequestRetired
 from hipengine.generation.sampling import RowSamplingState
 from hipengine.speculative import SpecCycleStage, SpecTransactionMode
 from hipengine.speculative.draft_policy import ChainPolicy
+from hipengine.speculative.provider import SpeculativeRequestSemantics
 from tests._qwen4exp_ar_batch_fixtures import (
     VOCAB, FakeBatchRunner, FakeC1Runner, FakeDraft, FakeMTPProvider, make_generator,
 )
@@ -73,6 +76,30 @@ def test_every_request_that_may_run_has_a_drafter(serving):
         rows.append(native._row(request_id))
         native.prefill_batch(_prefill_work(request_id, (1, 2)), commit=True)
     assert all(row.mixed_mtp for row in rows) and len({id(row.draft) for row in rows}) == 4
+
+
+def test_a_request_that_joins_does_not_split_the_pass_of_the_others(serving):
+    """It emits its first token beside them. They once ran one pass each until it had."""
+
+    native = serving(4)
+    for request_id in (1, 2, 3):
+        _register(native, request_id, (1, 2), speculative_mtp_automatic=True, max_tokens=8)
+        native.register_speculative_request(request_id, 2)
+        native.reserve_admission(SimpleNamespace(request_id=request_id))
+        native.prefill_batch(_prefill_work(request_id, (1, 2)), commit=True)
+    _decode(native, (1, 2))
+    work = WorkItem(WorkKind.DECODE, (1, 2, 3), row_to_request=(1, 2, 3), slot_ids=(0, 1, 2))
+
+    def groups():
+        planned = plan_decode_groups(
+            native, work, registered=(2, 2, 2), next_cycle_id=iter(range(1, 99)).__next__, context_bucket_size=64,
+            describe=lambda rid: SpeculativeRequestSemantics(
+                request_id=rid, sampling_mode="greedy", mode="verify_chain", context_tokens=3, remaining_decode=7))
+        return [(group.work.request_ids, group.drafts) for group in planned]
+
+    assert groups() == [((1, 2), True), ((3,), False)]
+    _decode(native, (3,))
+    assert groups() == [((1, 2, 3), True)]
 
 
 def test_a_lone_slot_drafts_on_the_runner_that_read_the_prompt(serving):
@@ -153,7 +180,7 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     native = module.Qwen4ExpServingMixed()
     native.generator, native._ar_batch = generator, SimpleNamespace(runner=batch, _leases=leases)
     generator._speculative_provider = FakeMTPProvider()
-    native._row = lambda rid: rows[rid - 1]
+    native._row, native._rows = lambda rid: rows[rid - 1], {row.request_id: row for row in rows}
     native._check_request_live = lambda row: None
     native._finish = lambda row: _token_finish(row.request, row.generated_ids, row.grammar,
                                                generator.tokenizer.eos_token_id)

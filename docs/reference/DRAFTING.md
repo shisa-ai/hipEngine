@@ -42,8 +42,12 @@ that do not. The same file has what that takes:
   can end up with no draft in a pass, never with no row.
 - **`CycleCosts`** says what a pass costs by requests and rows. Take fixed
   proportions from a measurement, not live times, or answers differ from run to run.
-- **`DraftPace`** lets a request rest whose drafts have lost four tokens against
-  plain decoding of all requests. The more requests, the more a draft must yield.
+- **`DraftPace`** remembers what the drafts of a request yield and cost. It is
+  hopeful at first, and again after a while without drafts.
+- **`worth_drafting`** decides in each pass, for all requests together, who runs its
+  drafter: those with which the product of all speeds is the highest. Total tokens
+  are not enough, as easy text then slows down the others. Requests that wait for
+  their prompt to be read count as well.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
 puts them together for one request. What it needs from a drafter beyond the table
@@ -88,6 +92,8 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
   wrote into memory that had been freed for four.
 - **Kernels.** Measure a kernel inside a real check. One that was four times as
   fast by itself gained nothing, because the check already used another.
+- **Each request for itself.** Four requests that draft side by side can gain where
+  one alone does not. When each took its own pauses, they never drafted together again.
 - **More drafts are not free.** From three requests on, NemoChonk Nano is faster
   without drafts, so a request that did not ask for them stops drafting there.
 - **Prompts read without the drafter.** If a plain request reads a prompt first,

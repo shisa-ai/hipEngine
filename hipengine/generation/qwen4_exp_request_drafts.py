@@ -11,7 +11,8 @@ from typing import Any
 import numpy as np
 
 from hipengine.speculative.draft_policy import (
-    COPIED_CONFIDENCE, ChainPolicy, CopyDrafts, CycleCosts, DraftPace, Drafts, rows_worth_checking,
+    COPIED_DRAFTS, ChainPolicy, CopyDrafts, CycleCosts, DraftPace, Drafts, rows_worth_checking,
+    worth_drafting,
 )
 
 # Radeon 8060S, 1 to 4 requests with 1 to 7 rows each: 16.5 ms + 1.5 ms per request + 2.8 ms per row on
@@ -43,6 +44,8 @@ class RequestDrafts:
         self._unread: list[tuple[tuple[int, ...], np.ndarray]] = []
         self._before = hidden  # The row before the first unread token.
         self._offer, self._start = _NOTHING, None
+        self.resting = False  # Whether the next offer has to do without the drafter,
+        self.deepest = COPIED_DRAFTS  # and how many drafts it is worth making.
         self.cost = 0.0  # What the last offer took to draft, in rows of the target.
 
     @property
@@ -51,20 +54,20 @@ class RequestDrafts:
 
         return int(self.draft.position) + sum(len(tokens) for tokens, _ in self._unread)
 
-    def offer(self, generated: Sequence[int], *, position: int, most: int, requests: int) -> Drafts:
-        """Up to ``most`` drafts after ``generated``, the answer so far, in a cycle of ``requests`` requests."""
+    def offer(self, generated: Sequence[int], *, position: int, most: int) -> Drafts:
+        """Up to ``most`` drafts after ``generated``, the answer so far."""
 
         if self.position != position:
             raise RuntimeError(f"the draft stands at {self.position} and the target at {position}")
         self._offer, self.cost, self._start = _NOTHING, 0.0, None
         if most < 1:
             return self._offer
-        copied = self.copies.propose(generated, most, sure=True)
-        if len(copied) >= (most if self.policy is None else min(most, SHORTEST_COPY)):
-            self._offer = Drafts(
-                list(copied), tuple(COPIED_CONFIDENCE ** (i + 1) for i in range(len(copied))), copied=True)
-            return self._offer
-        if self.policy is not None and not self.pace.drafts(requests):
+        copied = self.copies.propose(generated, most, sure=not self.resting)
+        enough = most if self.policy is None else 1 if self.resting else min(most, SHORTEST_COPY)
+        if len(copied) >= enough:
+            chance = self.copies.confidence
+            self._offer = Drafts(list(copied), tuple(chance ** (i + 1) for i in range(len(copied))), copied=True)
+        if self._offer.copied or self.resting:
             return self._offer
         self._read()
         self._history.extend(int(token) for token in generated[len(self._history) - self._prompt_tokens:])
@@ -73,11 +76,12 @@ class RequestDrafts:
             prepare(self._history, anchor=int(generated[-1]))
         self._start = self.draft.snapshot()
         tokens, likely, self.cost = self.draft.propose_likely(
-            int(generated[-1]), self.hidden, most, policy=self.policy)
+            int(generated[-1]), self.hidden, most if self.policy is None else min(most, self.deepest),
+            policy=self.policy)
         self._offer = Drafts(list(tokens), likely)
         return self._offer
 
-    def follow(self, root: int, checked: int, *, kept: int, accepted: int, hidden_rows: Any, requests: int) -> None:
+    def follow(self, root: int, checked: int, *, kept: int, accepted: int, hidden_rows: Any) -> None:
         """The target keeps ``kept`` rows: ``root`` and drafts of the ``checked`` ones. ``accepted`` were right."""
 
         offer, drafted = self._offer, self._start is not None
@@ -101,8 +105,19 @@ class RequestDrafts:
             if checked:
                 self.copies.observe(accepted, checked)
         elif drafted and self.policy is not None:
-            self.pace.saw(accepted, self.cost + checked, COSTS.plain_rate(requests), requests)
+            self.pace.saw(accepted, self.cost + checked)
         self._offer, self._start = _NOTHING, None
+
+    @property
+    def drafts_blocks(self) -> bool:
+        """Whether a draft of any length costs the same."""
+
+        return hasattr(self.draft, "block_cost")
+
+    def draft_cost(self, tokens: float) -> float:
+        """What a draft of so many tokens takes, in rows of the target."""
+
+        return float(self.draft.block_cost if self.drafts_blocks else self.draft.draft_cost * tokens)
 
     def withdraw(self) -> None:
         """The cycle came to nothing. The next offer is made from the same place."""
@@ -123,6 +138,26 @@ class RequestDrafts:
 
     def diagnostics(self) -> dict[str, Any]:
         return {**self.copies.diagnostics(), "rests": self.pace.rests}
+
+
+def choose_drafters(drafts: Sequence[RequestDrafts], *, requests: int, most: int, waiting: int = 0) -> None:
+    """Decide which of ``drafts`` go without their drafter in a pass of ``requests`` requests.
+
+    All together, each time: several that draft side by side can be worth it where one alone is not.
+    ``waiting`` more requests have a prompt to be read, and a longer pass keeps them waiting too.
+    """
+
+    free = [request for request in drafts if request.policy is not None]
+    hoped = min(COPIED_DRAFTS, max(1.0, (most - requests) / requests))
+    chosen = worth_drafting(
+        [request.pace.expects(hoped, hoped + request.draft_cost(hoped)) for request in free],
+        requests=requests + waiting, plain=COSTS.check(requests, requests))
+    # One more than its share of the rows, as others may have less likely drafts. A block costs the same at any depth.
+    room = 1 + (most - requests) // max(1, sum(chosen))
+    for request, drafting in zip(free, chosen, strict=True):
+        request.resting = not drafting
+        request.deepest = COPIED_DRAFTS if request.drafts_blocks else max(1, room)
+        request.pace.goes(drafting)
 
 
 def rows_to_check(offers: Sequence[tuple[Drafts, float]], *, requests: int, most: int) -> list[int]:

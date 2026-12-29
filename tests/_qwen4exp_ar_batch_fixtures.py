@@ -341,7 +341,7 @@ class FakeDraft:
         self.primed = []
         self.read = []  # Tokens that shared cycles gave it to read later.
         self.chain = lambda start, most: tuple(start + 1 + i for i in range(most))
-        self.likely = 1.0
+        self.likely, self.draft_cost = 1.0, 1.0
 
     def reset(self):
         self.position = 0

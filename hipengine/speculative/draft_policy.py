@@ -5,6 +5,7 @@ from its cycle. ``docs/reference/DRAFTING.md`` says what a drafter has to offer 
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -93,51 +94,71 @@ class CycleCosts:
     def check(self, requests: int, rows: int) -> float:
         return self.fixed + self.request * requests + rows
 
-    def plain_rate(self, requests: int) -> float:
-        """Tokens per unit of time if nobody drafts."""
-
-        return requests / self.check(requests, requests)
-
 
 class DraftPace:
-    """When a request stops drafting for a while, because it does not pay beside the others.
+    """What the drafts of one request yield and cost.
 
-    A draft and its rows take time from everybody in the pass. They pay if they yield more tokens
-    than plain decoding of all requests would in that time. The more requests, the higher that is.
-    A request whose drafts have lost ``DEBT`` tokens rests, longer each time, and then tries again.
-    Single cycles say little, as the accepted tokens differ much from one to the next.
+    Few cycles say little, as the accepted tokens differ much from one to the next. So a request starts
+    as if it had seen ``TRUST`` drafts that were all right, and what it sees outweighs that with time.
+    While it does without drafts, that fades again, so it gets another try: the later, the worse they were.
     """
 
-    DEBT = 4.0
-    REST = 16
-    LONGEST_REST = 64
+    TRUST = 2.0
+    MEMORY = 32.0  # Drafts after which an observation has faded,
+    IDLE_MEMORY = 256.0  # and cycles without a draft.
 
     def __init__(self) -> None:
-        self._gain = 0.0  # Since the last rest. Earlier gains count for no more than one debt.
-        self._rest = self._pause = self._beside = 0
+        self._seen = self._accepted = self._cost = 0.0
+        self._drafting = True
         self.rests = 0
 
-    def drafts(self, requests: int) -> bool:
-        """Whether to draft in this cycle of ``requests`` requests. To be asked once per cycle."""
+    def expects(self, hoped: float, price: float) -> tuple[float, float]:
+        """Accepted tokens and cost of the next draft. One that is all right yields ``hoped`` for ``price``."""
 
-        if self._rest and requests < self._beside:
-            self._rest = self._pause = 0  # The price has fallen.
-        if self._rest:
-            self._rest -= 1
-            return False
-        return True
+        weight = self.TRUST + self._seen
+        return (self.TRUST * hoped + self._accepted) / weight, (self.TRUST * price + self._cost) / weight
 
-    def saw(self, accepted: int, cost: float, plain_rate: float, requests: int) -> None:
+    def saw(self, accepted: int, cost: float) -> None:
         """A draft that took ``cost`` with its rows added ``accepted`` tokens."""
 
-        self._gain = min(self.DEBT, self._gain + accepted - cost * plain_rate)
-        if self._gain >= self.DEBT:
-            self._pause = 0
-        if self._gain > -self.DEBT:
-            return
-        self._rest = self._pause = min(self.LONGEST_REST, max(self.REST, 2 * self._pause))
-        self._beside, self._gain = requests, 0.0
-        self.rests += 1
+        self._fade(self.MEMORY)
+        self._seen, self._accepted, self._cost = self._seen + 1.0, self._accepted + accepted, self._cost + cost
+
+    def goes(self, drafting: bool) -> None:
+        """Whether the request drafts in this cycle. To be told once per cycle."""
+
+        self.rests += self._drafting and not drafting
+        self._drafting = drafting
+        if not drafting:
+            self._fade(self.IDLE_MEMORY)
+
+    def _fade(self, memory: float) -> None:
+        keep = 1.0 - 1.0 / memory
+        self._seen, self._accepted, self._cost = self._seen * keep, self._accepted * keep, self._cost * keep
+
+
+# By how much drafting has to win, as a share of each request's speed. The estimates are hopeful at first, and
+# a pass with drafts serves the requests unevenly.
+MARGIN = 0.1
+
+
+def worth_drafting(expected: Sequence[tuple[float, float]], *, requests: int, plain: float) -> list[bool]:
+    """Which requests should draft, so that the product of the speeds of all ``requests`` is the highest.
+
+    ``expected`` holds the accepted tokens and the cost of a draft of each request that could, and a pass
+    without drafts costs ``plain``. The cost falls on everybody. For one request this is the most tokens
+    per time. Of several, those with easy text have to gain more than they take from the others.
+    """
+
+    order = sorted(range(len(expected)), key=lambda i: -math.log1p(expected[i][0]) / expected[i][1])
+    best, best_gain, own, cost = 0, 0.0, 0.0, 0.0
+    for count, i in enumerate(order, 1):
+        own, cost = own + math.log1p(expected[i][0]), cost + expected[i][1]
+        gain = own - requests * (math.log1p(cost / plain) + MARGIN)
+        if gain > best_gain:
+            best, best_gain = count, gain
+    chosen = set(order[:best])
+    return [i in chosen for i in range(len(expected))]
 
 
 # Copies after a match of this length were right in 81 of 83 checks of seven tokens
@@ -151,6 +172,7 @@ COPIED_DRAFTS = 7
 
 # The chance that one more copied token is right, after a match that is long enough to be copied unasked.
 COPIED_CONFIDENCE = 0.97
+UNSURE_CONFIDENCE = 0.7  # The same after a short match.
 
 
 class CopyDrafts:
@@ -166,6 +188,7 @@ class CopyDrafts:
         self._least = SAMPLED_MIN_MATCH if sampled else MIN_MATCH
         self._seen = 0
         self._offered = 0  # Tokens of the last proposal.
+        self.confidence = COPIED_CONFIDENCE  # The chance of each of them, if those before it are right.
         self._counts = dict.fromkeys(("calls", "hit_cycles", "proposed_tokens", "accepted_tokens"), 0)
 
     def propose(
@@ -192,8 +215,10 @@ class CopyDrafts:
         delta, self._seen = generated[self._seen:], len(generated)
         copied = self._lookup.propose_extension(delta, limit)
         match = self._lookup.last_match
+        self.confidence = COPIED_CONFIDENCE
         if not copied or match is None or match.length >= SURE_MATCH:
             return copied
+        self.confidence = UNSURE_CONFIDENCE
         if sure or first is not None and copied[0] != int(first):
             return ()
         return copied if len(copied) <= UNSURE_COPY else self._lookup.propose_extension((), UNSURE_COPY)
@@ -220,5 +245,5 @@ class CopyDrafts:
 
 __all__ = [
     "COPIED_CONFIDENCE", "COPIED_DRAFTS", "ChainPolicy", "CopyDrafts", "CycleCosts", "DraftPace", "Drafts",
-    "rows_worth_checking", "top_probability",
+    "rows_worth_checking", "worth_drafting", "top_probability",
 ]

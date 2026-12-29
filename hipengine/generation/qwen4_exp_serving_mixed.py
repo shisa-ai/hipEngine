@@ -10,7 +10,7 @@ from hipengine.generation.decode_groups import decode_work_subset
 from hipengine.generation.qwen4_exp_mtp_stages import (
     Qwen4ExpMTPProposal, Qwen4ExpMTPTargetRows, consume_proposal_rows,
 )
-from hipengine.generation.qwen4_exp_request_drafts import rows_to_check
+from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, rows_to_check
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
@@ -171,13 +171,17 @@ def _mixed_commits(row):
 class Qwen4ExpServingMixed:
     """Use the existing scheduler plan for MTP chains and ordinary batch peers."""
 
-    def _mixed_rows_ready(self, request_ids):
+    def _in_shared_batch(self, request_ids):
+        """Whether all of these take part in shared passes, now or once they have emitted their first token."""
+
         owner = self._ar_batch
         return bool(owner is not None and request_ids and all(
-            owner.imported(rid) and self._row(rid).generated_ids
-            and (not self._row(rid).mtp_budget or self._row(rid).mixed_mtp)
+            owner.imported(rid) and (not self._row(rid).mtp_budget or self._row(rid).mixed_mtp)
             for rid in request_ids
         ))
+
+    def _mixed_rows_ready(self, request_ids):
+        return self._in_shared_batch(request_ids) and all(self._row(rid).generated_ids for rid in request_ids)
 
     def _mixed_capability(self, semantics):
         if not self._mixed_rows_ready(tuple(item.request_id for item in semantics)):
@@ -235,13 +239,16 @@ class Qwen4ExpServingMixed:
 
         from hipengine.generation.qwen4_exp_gguf import _token_finish
         entries, ar_tokens, ar_finishes = [], {}, {}
+        choose_drafters(
+            [row.drafts for row in rows if row.mixed_mtp], requests=len(rows), most=batch.check_rows,
+            waiting=sum(not row.generated_ids for row in self._rows.values()))
         for row, count in zip(rows, plan.candidate_counts, strict=True):
             self._check_request_live(row)
             lease = self._ar_batch._leases[row.request_id]
             if row.mixed_mtp:
                 root = row.generated_ids[-1]
                 offer = row.drafts.offer(
-                    row.generated_ids, position=batch.position(lease.slot), most=int(count), requests=len(rows))
+                    row.generated_ids, position=batch.position(lease.slot), most=int(count))
             else:
                 root = self.generator._controlled_token(
                     row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
@@ -327,7 +334,7 @@ class Qwen4ExpServingMixed:
                 if entry.row.mixed_mtp:
                     entry.row.drafts.follow(
                         entry.root, len(entry.candidates), kept=entry.kept,
-                        accepted=accepted[entry.row.request_id].accepted, requests=len(entries),
+                        accepted=accepted[entry.row.request_id].accepted,
                         hidden_rows=None if result.hidden is None else result.hidden[first:])
             finish_stage('acceptance_catchup')
             commit_started = True

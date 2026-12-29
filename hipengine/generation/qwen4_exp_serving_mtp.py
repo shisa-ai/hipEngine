@@ -209,7 +209,9 @@ class Qwen4ExpServingMTP:
         return self._most_drafts(row) if row.mixed_mtp else registered
 
     def speculative_partition_max_requests(self, work):
-        if work is not None and self._mixed_rows_ready(work.request_ids):
+        """A request that has yet to emit its first token is set aside by the planner, and the others stay together."""
+
+        if work is not None and self._in_shared_batch(work.request_ids):
             return min(self.capacity, 64)
         return 1
 
