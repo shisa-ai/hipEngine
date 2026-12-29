@@ -1144,6 +1144,15 @@ GGUF_Q6_DENSE_INTEGER_MMQ_PREFILL_POLICY = {
 # to 158 for the whole 27B check, 13 to 15 take 197 to 204 instead of 260. At 16
 # the shared-B WMMA owner is faster (191 against 206).
 GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS = frozenset(range(2, 16))
+# Milliseconds of one target check by the rows of all its requests, and of the drafting and
+# committing that each request adds. For Qwen3.8-27B Q4_K_M with 2 to 4 requests of 300 tokens on a
+# Radeon 8060S, and for any other target too: only the proportions decide how many drafts to check.
+GGUF_SHARED_TARGET_CHECK_COSTS = {
+    "rows": {2: 95.0, 3: 98.0, 4: 103.0, 5: 109.0, 6: 110.0, 7: 115.0, 8: 120.0, 9: 185.0, 10: 188.0, 11: 191.0,
+             12: 177.0, 13: 200.0, 14: 204.0, 15: 209.0, 16: 196.0, 17: 245.0, 20: 249.0, 24: 255.0, 28: 267.0,
+             32: 274.0},
+    "request": 21.0,
+}
 # Successor C6/K1 screen: one exact two-wave R12 gate/up owner replaces the
 # R8+R4 rowtile chain. R16 regresses and deliberately remains absent.
 GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_PAIR_VARIANTS = {

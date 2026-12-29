@@ -514,6 +514,33 @@ def test_a_long_context_keeps_its_workspace_and_splits_its_attention(monkeypatch
     assert capacities[0] == 1024 and capacities[2] == capacities[3] == 1280
 
 
+def test_rotary_tables_reach_as_far_as_the_longest_request(monkeypatch) -> None:
+    """The GPU read past the end of a short session's tables, without an error."""
+
+    trace = {"ops": [], "gpu_marks": [], "output_norm_hidden": None}
+    session, job = _make_packed_session(
+        monkeypatch, _FakeEventRuntime(), kv_dtype=DType.BF16, rows=6,
+        capture_linear_state_rows=True, timing=False, trace=trace)
+    other, _ = _make_packed_session(
+        monkeypatch, _FakeEventRuntime(), kv_dtype=DType.BF16, rows=6,
+        capture_linear_state_rows=True, timing=False, trace=trace)
+    other.runner = session.runner
+    other.scratch = replace(other.scratch, max_positions=8192, cos_table=_Buffer("long_cos", 0x210))
+    session.scratch = replace(session.scratch, max_positions=1024)
+    other._position = 2000
+
+    def tables(jobs):
+        trace["ops"].clear()
+        session.verify_target_blocks_batch(jobs)
+        return {op["cos_table"] for op in trace["ops"] if op["op"] == "full_attention"}
+
+    assert tables([dict(job, session=other)]) == {"long_cos"}
+    assert tables([job]) == {"cos"}
+    session._position = 1019  # Six more rows end at 1,025 tokens.
+    with pytest.raises(ValueError, match="no session has rotary tables for 1025 tokens"):
+        tables([job])
+
+
 def test_owner_calls_the_moe_c2_operation_with_its_fixed_arguments() -> None:
     owner = _owner()
     ops = _Ops()
@@ -752,6 +779,8 @@ class _PackedScratch:
     append_spans: object
     prefill_spans: object
     retained_decode_kernel: object | None = None
+    cos_table: _Buffer = _Buffer("unbound_cos", 0)
+    sin_table: _Buffer = _Buffer("unbound_sin", 0)
 
 
 @dataclass(frozen=True)
@@ -767,6 +796,7 @@ class _SessionScratch:
     hidden_seed_fp32: _Buffer
     cos_table: _Buffer
     sin_table: _Buffer
+    max_positions: int = 4096
     layer_conv_states: tuple = ()
     layer_recurrent_states: tuple = ()
 
@@ -1001,8 +1031,8 @@ def _make_packed_session(
         lambda self, scratch, state, layer_id: _LayerScratch(
             label=f"full_scratch[{layer_id}]",
             rows=rows,
-            cos_table=_Buffer("unbound_cos", 0),
-            sin_table=_Buffer("unbound_sin", 0),
+            cos_table=scratch.cos_table,
+            sin_table=scratch.sin_table,
         ),
         session,
     )

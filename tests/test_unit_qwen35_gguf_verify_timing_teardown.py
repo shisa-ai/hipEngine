@@ -84,6 +84,9 @@ class _FakeEventRuntime:
 @dataclass
 class _FakeSessionScratch:
     hidden_seed_fp32: object
+    max_positions: int = 4096
+    cos_table: object | None = None
+    sin_table: object | None = None
     layer_conv_states: object | None = None
     layer_recurrent_states: object | None = None
 
@@ -92,6 +95,8 @@ class _FakeSessionScratch:
 class _FakePackedScratch:
     norm: object
     retained_decode_kernel: object | None = None
+    cos_table: object | None = None
+    sin_table: object | None = None
 
 
 class _FakePackedScratchBase:

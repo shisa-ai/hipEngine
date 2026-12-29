@@ -112,7 +112,8 @@ class _Session:
         self.advance(ids[resume:])
         # The state of a full prefill is the hash of every prompt token.
         assert self.hash == _hash(ids)
-        self.captured = list(ids[dflash2_capture.start_row:])
+        if dflash2_capture is not None:  # The drafter needs no rows from before its window.
+            self.captured = list(ids[dflash2_capture.start_row:])
         return NS(token_id=self.hash % 50, logits=None)
 
     def _commit_verify_linear_state_row(self, row, *, position):
@@ -197,7 +198,7 @@ class _Rig:
         session.block = list(tokens)
         history = session.kv[:start].tolist()
         return NS(token_ids=[_hash(history + tokens[:i + 1]) % 50 for i in range(len(tokens))],
-                  layer_output_hidden_device={0: 1})
+                  layer_output_hidden_device={0: 1}, layer_output_device_dtype="fp32")
 
     @staticmethod
     def propose(session, native, _ids, root, _runtime, _scored=None):
@@ -206,7 +207,7 @@ class _Rig:
         for i in range(7):
             drafts.append(_hash(history) % 50 if i != 4 else 99)
             history.append(drafts[-1])
-        return drafts
+        return cycle.Drafts(drafts, (1.0,) * 7)
 
     def ask(self, prompt, tokens=20):
         result = None
@@ -352,6 +353,20 @@ def test_a_request_that_is_given_up_returns_what_it_borrowed(monkeypatch):
     steps.close()
     assert not any(entry.leases for entry in rig.stored._store.held())
     assert rig.reused(prompt)[0] == 700 - TAIL
+
+
+def test_a_request_can_be_given_up_between_two_parts_of_its_prompt(monkeypatch):
+    rig = _Rig(monkeypatch)
+    rig.provider.target.single_request_max_prefill_chunk_tokens = 256
+    first = _prompt(0, 900)
+    rig.reused(first)
+    longer = first + _prompt(1, 900)
+    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(longer), NS(max_tokens=9, temperature=0.0))
+    assert next(steps) is None and 900 < rig.session.position < len(longer) - 256
+    steps.close()
+    assert not any(entry.leases for entry in rig.stored._store.held())
+    assert rig.reused(longer)[0] >= 900 - TAIL
+    assert rig.reused(first + _prompt(2, 300))[0] >= 900 - TAIL
 
 
 @pytest.mark.parametrize("name", ["out of memory", *FAULTS])

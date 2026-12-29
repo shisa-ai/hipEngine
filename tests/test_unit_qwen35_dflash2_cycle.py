@@ -12,6 +12,10 @@ from hipengine.core.memory import DeviceBuffer
 from hipengine.speculative import dflash2_cycle as cycle
 
 
+def _sure(tokens):
+    return cycle.Drafts(tokens, (1.0,) * len(tokens))
+
+
 def _case(monkeypatch, *, wrong_at, on_device=True):
     """A target that always continues n -> n+1; draft ``wrong_at`` misses."""
     appended, freed, allocated = [], [], []
@@ -37,13 +41,13 @@ def _case(monkeypatch, *, wrong_at, on_device=True):
     session._commit_verify_linear_state_row = lambda k, position: setattr(session, "position", position)
 
     def propose(_session, _native, _ids, bonus, _runtime, _scored=None):
-        return [bonus + i + 1 if i != wrong_at else 9 for i in range(7)]
+        return _sure([bonus + i + 1 if i != wrong_at else 9 for i in range(7)])
 
     def verify(_session, tokens, **kwargs):
         assert kwargs["capture_layer_output_hidden"] == [0, 2]
         rows = len(tokens)
         host = {layer: np.zeros((rows, 4), np.float32) for layer in (0, 2)}
-        return NS(token_ids=[tokens[0] + i + 1 for i in range(rows)],
+        return NS(token_ids=[tokens[0] + i + 1 for i in range(rows)], layer_output_device_dtype="fp32",
                   layer_output_hidden_device={0: 11, 2: 12} if on_device else None,
                   layer_output_hidden=None if on_device else host)
 
@@ -87,11 +91,11 @@ def test_confident_prefix_stops_where_the_whole_prefix_becomes_unlikely():
         # Two candidates per row; the path takes the better one.
         return np.log([[p, 1.0 - p] for p in confidence]) + 17.0
 
-    assert cycle._confident_prefix(rows(.99, .99, .99, .99, .99, .99, .99)) == 7
+    assert cycle._likely_prefix(rows(*[.99] * 7)) == pytest.approx([.99 ** (i + 1) for i in range(7)])
     # 0.6 * 0.6 = 0.36 is kept; a third 0.6 gives 0.216.
-    assert cycle._confident_prefix(rows(.6, .6, .6, .99, .99, .99, .99)) == 2
+    assert cycle._likely_prefix(rows(.6, .6, .6, .99, .99, .99, .99)) == pytest.approx([.6, .36])
     # One draft is always verified, however unsure the selector is.
-    assert cycle._confident_prefix(np.zeros((7, 16))) == 1
+    assert cycle._likely_prefix(np.zeros((7, 16))) == (1 / 16,)
 
 
 def test_cycle_accounts_for_blocks_of_different_lengths(monkeypatch):
@@ -100,7 +104,7 @@ def test_cycle_accounts_for_blocks_of_different_lengths(monkeypatch):
 
     def propose(_session, _native, _ids, bonus, _runtime, _scored=None):
         sizes.append(next(lengths))
-        return [bonus + i + 1 for i in range(sizes[-1])]
+        return _sure([bonus + i + 1 for i in range(sizes[-1])])
 
     monkeypatch.setattr(cycle, "_propose", propose)
     result = cycle.run_dflash2_cycle(
@@ -145,9 +149,13 @@ def test_a_prompt_is_read_in_the_chunks_of_the_target(monkeypatch, chunk, reads)
 
     session.prefill = prefill
     run = NS(start=0, take=lambda at, most: most, done=done.append)
-    probe = cycle._read_prompt(session, native, tuple(range(23)), [0, 2], NS(device_synchronize=lambda: None),
+    steps = cycle._read_prompt(session, native, tuple(range(23)), [0, 2], NS(device_synchronize=lambda: None),
                                run, return_logits=True, chunk=chunk)
-    assert seen == reads and probe.token_id == 100
+    for _ in reads[1:]:
+        assert next(steps) is None  # Other requests have a turn between two chunks.
+    with pytest.raises(StopIteration) as end:
+        next(steps)
+    assert seen == reads and end.value.value.token_id == 100
     assert sum(rows for rows, _ in appended) == 5 and native.ctx_len == 23
     assert done == [23]  # A state is stored where the run wants it, not after every chunk.
 
@@ -242,12 +250,12 @@ def _run_controlled(monkeypatch, request, accuracy):
             guess = int(np.argmax(_logits(history))) if rng.random() < accuracy else 5
             drafts.append(guess)
             history.append(guess)
-        return drafts
+        return _sure(drafts)
 
     def verify(_session, tokens, **_):
         block[:] = tokens
         return NS(token_ids=[int(np.argmax(_logits(committed + block[: i + 1]))) for i in range(len(block))],
-                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None,
+                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None, layer_output_device_dtype="fp32",
                   logits=NS(read=read))
 
     def read(row, *, runtime):

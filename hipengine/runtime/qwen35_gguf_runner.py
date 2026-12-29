@@ -21178,6 +21178,12 @@ class Qwen35GGUFResidentSession:
                 "packed target verifier requires a shared direct INT8 decode leaf "
                 "at this group width"
             )
+        # The workspace has no rotary tables for positions, and this session's may be too
+        # short for the others. The longest one covers them all.
+        rotary = max((self.scratch, *(session.scratch for session in verifier_session_tuple)),
+                     key=lambda scratch: int(scratch.max_positions))
+        if int(rotary.max_positions) < max_live_count:
+            raise ValueError(f"no session has rotary tables for {max_live_count} tokens")
         # In steps, so that a longer context does not replace the workspace in every check.
         slot_capacity = _packed_ar_slot_capacity(max_live_count)
         layout = _build_gguf_packed_verify_layout(slot_blocks, slot_capacity=slot_capacity)
@@ -21246,6 +21252,8 @@ class Qwen35GGUFResidentSession:
                 stream=stream,
             ),
             retained_decode_kernel=verifier_retained_decode_kernel,
+            cos_table=rotary.cos_table,
+            sin_table=rotary.sin_table,
         )
         # The retained INT8 leaf splits the key span across a row-sized workspace.
         # So does the BF16 owner of long contexts; the one for short ones needs none.
@@ -21578,14 +21586,10 @@ class Qwen35GGUFResidentSession:
                 # Bind the retained INT8 planes and their scale metadata when
                 # this layer stores INT8 directly; a BF16 layer returns the
                 # same cache-backed scratch this verifier used before.
-                layer_scratch = replace(
-                    self._packed_full_attention_scratch_for_layer(
-                        packed_scratch,
-                        packed_state,
-                        layer_id,
-                    ),
-                    cos_table=self.scratch.cos_table,
-                    sin_table=self.scratch.sin_table,
+                layer_scratch = self._packed_full_attention_scratch_for_layer(
+                    packed_scratch,
+                    packed_state,
+                    layer_id,
                 )
                 bindings.append(
                     VerifyFullAttentionLayer(

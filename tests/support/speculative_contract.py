@@ -300,7 +300,7 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
         monkeypatch.setattr(cycle, "_prefill_with_taps",
                             lambda owner, native, ids, *a, **k: owner.prefill(ids))
         monkeypatch.setattr(cycle, "_propose", lambda owner, native, ids, root, runtime, scored:
-                            drafts.after([*owner.history, root], BUDGET))
+                            cycle.Drafts(drafts.after([*owner.history, root], BUDGET), (1.0,) * BUDGET))
     else:
         def capture(owner, ids, *_):
             return np.zeros((len(ids), 1), np.float32), owner.prefill(ids).token_id
