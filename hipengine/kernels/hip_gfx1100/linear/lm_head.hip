@@ -309,13 +309,14 @@ __global__ void w8a16_lm_head_argmax_rows_stage1_kernel(
   }
 }
 
+template <typename T>
 __global__ void argmax_rows_stage1_i32_kernel(
-    const float* __restrict__ logits,
+    const T* __restrict__ logits,
     float* __restrict__ block_values,
     int32_t* __restrict__ block_indices,
     int64_t rows,
     int64_t vocab_size,
-    int64_t stage1_blocks) {
+    int64_t stage1_blocks, float scale, float cap) {
   extern __shared__ unsigned char shared_raw[];
   float* values = reinterpret_cast<float*>(shared_raw);
   int32_t* indices = reinterpret_cast<int32_t*>(values + blockDim.x);
@@ -331,7 +332,14 @@ __global__ void argmax_rows_stage1_i32_kernel(
 
   float best_value = -3.4028234663852886e+38F;
   int32_t best_index = INT32_MAX;
-  auto consume_argmax = [&](int64_t i, float value) {
+  auto consume_argmax = [&](int64_t i, T raw) {
+    float value;
+    if constexpr (sizeof(T) == 2) {
+      value = bf16_bits_to_float(raw) * scale;
+      if (cap != 0.0f) value = cap * tanhf(value / cap);
+    } else {
+      value = raw;
+    }
     const int32_t index = static_cast<int32_t>(i);
     if (better_pair_i32(value, index, best_value, best_index)) {
       best_value = value;
@@ -770,8 +778,9 @@ extern "C" int hipengine_lm_head_fp16_argmax_bf16(
   return static_cast<int>(hipGetLastError());
 }
 
-extern "C" int hipengine_argmax_f32_rows_i32(
-    const float* logits,
+template <typename T>
+static int launch_argmax_rows_i32(
+    const T* logits, float scale, float cap,
     float* block_values,
     int32_t* block_indices,
     int32_t* out_indices,
@@ -787,7 +796,7 @@ extern "C" int hipengine_argmax_f32_rows_i32(
   const int64_t stage1_blocks = (vocab_size + threads * 4 - 1) / (threads * 4);
   const size_t argmax_smem = static_cast<size_t>(threads) * (sizeof(float) + sizeof(int32_t));
   hipLaunchKernelGGL(
-      argmax_rows_stage1_i32_kernel,
+      argmax_rows_stage1_i32_kernel<T>,
       dim3(static_cast<unsigned int>(stage1_blocks), static_cast<unsigned int>(rows)),
       dim3(t),
       argmax_smem,
@@ -797,7 +806,7 @@ extern "C" int hipengine_argmax_f32_rows_i32(
       block_indices,
       rows,
       vocab_size,
-      stage1_blocks);
+      stage1_blocks, scale, cap);
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     return static_cast<int>(err);
@@ -816,6 +825,20 @@ extern "C" int hipengine_argmax_f32_rows_i32(
       rows,
       stage1_blocks);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_argmax_f32_rows_i32(
+    const float* logits, float* values, int32_t* indices, int32_t* out_ids, float* out_values,
+    int64_t rows, int64_t vocab, int64_t threads, hipStream_t stream) {
+  return launch_argmax_rows_i32(logits, 1.f, 0.f, values, indices, out_ids, out_values,
+                                rows, vocab, threads, stream);
+}
+
+extern "C" int hipengine_argmax_bf16_logits_rows_i32(
+    const uint16_t* logits, float* values, int32_t* indices, int32_t* out_ids, float* out_values,
+    int64_t rows, int64_t vocab, int64_t threads, hipStream_t stream, float scale, float cap) {
+  return launch_argmax_rows_i32(logits, scale, cap, values, indices, out_ids, out_values,
+                                rows, vocab, threads, stream);
 }
 
 // R3.7: Fused W8A16 LM-head + argmax-rows.  Replaces the unfused pair

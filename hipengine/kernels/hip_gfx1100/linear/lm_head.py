@@ -326,6 +326,29 @@ def argmax_tile_stage2_i32_publish_control(
         runtime.check(int(err))
 
 
+def argmax_bf16_logits_rows_i32(
+    logits_bf16_ptr: int, block_values_f32_ptr: int, block_indices_i32_ptr: int,
+    out_indices_i32_ptr: int, out_values_f32_ptr: int | None, rows: int, vocab_size: int,
+    *, scale: float, cap: float, threads: int = 256, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Select after scaling and softcapping, including ties created by saturation."""
+    _check_rows(rows)
+    _check_shape(1, vocab_size, threads)
+    _check_i32_vocab(vocab_size)
+    library = library or build_lm_head(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = library.hipengine_argmax_bf16_logits_rows_i32
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3 + [
+        ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(logits_bf16_ptr, block_values_f32_ptr, block_indices_i32_ptr, out_indices_i32_ptr,
+             out_values_f32_ptr, rows, vocab_size, threads, stream, scale, cap)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
 def argmax_f32_rows_i32(
     logits_f32_ptr: int,
     block_values_f32_ptr: int,
@@ -590,6 +613,11 @@ def register_lm_head_kernels(*, replace: bool = True) -> None:
     register(
         KernelKey("hip_gfx1100", "argmax", "w4_paro", "batch_f32"),
         batch_argmax_f32,
+        replace=replace,
+    )
+    register(
+        KernelKey("hip_gfx1100", "argmax", "bf16", "logits_rows_i32"),
+        argmax_bf16_logits_rows_i32,
         replace=replace,
     )
     register(

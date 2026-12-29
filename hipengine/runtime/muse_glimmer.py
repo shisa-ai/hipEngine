@@ -963,6 +963,8 @@ class MuseGlimmerResidentSession:
         self._linear(self.loaded.weight("output.weight"), self.normed.ptr,
                      self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
                      output_dtype="bf16", backend=self.backend, **kw)
+        if tree:
+            return  # Greedy tree replay applies the logit transform in argmax.
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
 
         bf16_to_f32_logits(
@@ -990,7 +992,7 @@ class MuseGlimmerResidentSession:
         result = self._vg_logits_buf
         if greedy:
             from hipengine.kernels.hip_gfx1100.linear.lm_head import (
-                argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
+                argmax_bf16_logits_rows_i32, argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
             )
             if not hasattr(self, "_vg_argmax"):
                 size = self._MAX_VERIFY_ROWS * lm_head_argmax_stage1_blocks(cfg.vocab_size) * 4
@@ -998,10 +1000,17 @@ class MuseGlimmerResidentSession:
                     size, size, self._MAX_VERIFY_ROWS * 4,
                 ))
             values, indices, result = self._vg_argmax
-            argmax_f32_rows_i32(
-                self._vg_logits_buf.ptr, values.ptr, indices.ptr, result.ptr, None,
-                tokens, cfg.vocab_size, stream=self._vg_stream, runtime=rt,
-            )
+            if positions is not None:
+                argmax_bf16_logits_rows_i32(
+                    self.logits_bf16.ptr, values.ptr, indices.ptr, result.ptr, None,
+                    tokens, cfg.vocab_size, scale=float(cfg.logit_scale),
+                    cap=float(cfg.final_logit_softcapping or 0.0), stream=self._vg_stream, runtime=rt,
+                )
+            else:
+                argmax_f32_rows_i32(
+                    self._vg_logits_buf.ptr, values.ptr, indices.ptr, result.ptr, None,
+                    tokens, cfg.vocab_size, stream=self._vg_stream, runtime=rt,
+                )
         if tap_destination is not None:
             from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
 
