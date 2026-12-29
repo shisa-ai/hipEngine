@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261220T121053.632446Z-lhl-qwen35-gguf-int8-wmma-decode-attention-9e1435.md",
+  "sha256": "5d41de077f6b9128b0b7cb2e03016039dcff463694eb9721a002d98240d46f91",
+  "defects": [
+    "abbreviated_base_commit",
+    "missing_required_sections"
+  ],
+  "reason": "Resolve the recorded abbreviation 5fc2def9a to its full commit hash. The linked decision supplies Validation.",
+  "base_commit": "5fc2def9a1379074f0a1b3753df2b464caa9573f",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T133550.779560Z-lhl-inference-optimization-57b376.md",
+  "sha256": "bf3cedaf99a56a15126be2ad8950d2bda5e443712b290c7494988cd5dd2edec0",
+  "defects": [
+    "missing_required_sections"
+  ],
+  "reason": "The linked decision supplies Changes, Validation, Next.",
+  "base_commit": null,
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

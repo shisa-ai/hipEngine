@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261220T122718.290253Z-lhl-longest-tiles-first-causal-prefill-3b70b0.md",
+  "sha256": "4e10e4e062c4e48fdaa0d83834d00497b63ef6a65394ba423fe0c22d0774e640",
+  "defects": [
+    "abbreviated_base_commit",
+    "missing_required_sections"
+  ],
+  "reason": "Resolve the recorded abbreviation aea1103c5 to its full commit hash. The linked decision supplies Validation.",
+  "base_commit": "aea1103c5a16b8fd1c95e47fd0c6a07380f914bc",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

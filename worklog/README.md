@@ -97,7 +97,7 @@ a specific exemption to that exact entry:
 Rules:
 
 - Fields are exactly the seven above, in that order. `defects` is a non-empty,
-  sorted, duplicate-free list of the two known defect names, and `reason` is one
+  sorted, duplicate-free list of the defect names below, and `reason` is one
   non-empty line.
 - The record filename must be the corrected entry's filename with `.json`
   instead of `.md`, so there is at most one record per entry.
@@ -112,12 +112,21 @@ Rules:
   full 40-character hash and must extend the value the entry recorded; resolve
   the abbreviation against real history with
   `git rev-parse <abbreviation>^{commit}`.
-- `missing_required_sections` requires `superseded_by`; `base_commit` stays
-  `null` unless the entry also has an abbreviated hash. That entry must be
-  tracked in the same commit, pass the full strict schema, have status
-  `decision` or `checkpoint`, and name the corrected entry's path in its body. It
-  carries the section content the historical entry cannot be edited to supply.
-- Both defects together set both fields.
+- `missing_required_sections` requires `superseded_by`. Leave `base_commit`
+  null unless a second defect requires it.
+- `incomplete_frontmatter` requires both fields. Use the parent of the commit
+  that introduced the entry for an omitted base. A transposed `commit_base`
+  must match the full hash exactly. For a missing base and differing times,
+  use the filename timestamp only if the recorded UTC date is the same.
+  A bare historical decision also needs `missing_required_sections`: its
+  `## Decision` provides the summary, the filename gives the timestamp,
+  single-word worker and topic, and branch and worktree remain unknown.
+  Do not combine this defect with `abbreviated_base_commit`.
+
+When required, `superseded_by` must name an entry tracked in the same commit
+that passes the full strict schema, has status `decision` or `checkpoint`, and
+names the corrected path in its body. It supplies any missing section content
+and explains the metadata repair. The renderer shows the original text.
 
 The exemption is narrow on purpose. A record is an error and is not applied when
 its sha256 does not match the entry, when the entry is untracked or not yet

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T160256.155063Z-lhl-dflash-prefill-window-skip-18d193.md",
+  "sha256": "4bbd039b7de53bd5ead83cf617df43df9cf4b21bc7c9fb8c1b2660fb00f67fbd",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "Resolve the recorded abbreviation 280683a9f to its full commit hash.",
+  "base_commit": "280683a9f2df404ec4db32746d4b108ec3201e40",
+  "superseded_by": null
+}
