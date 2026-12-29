@@ -507,11 +507,13 @@ class MuseGlimmerDFlashTextProvider:
             # The pending root and accepted candidates form a contiguous
             # prefix. Neither rejected rows nor the next root have valid taps.
             kept = root_rows + accepted
-            if vtaps is None:
-                drafter.inject_staged(kept, length, **draft_options)
-            else:
-                drafter.inject(vtaps[:kept], length)
             commit = accepted_ids + [corrected]
+            # Fast requests discard generated KV. No draft consumes the last block.
+            if not integer or len(generated) + len(commit) < request.max_tokens:
+                if vtaps is None:
+                    drafter.inject_staged(kept, length, **draft_options)
+                else:
+                    drafter.inject(vtaps[:kept], length)
             length += kept
             pending_root = last_committed = corrected
 

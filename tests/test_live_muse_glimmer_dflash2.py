@@ -382,6 +382,8 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
         assert features and all(0 < rows <= 16 for rows in features)
+        # Only rounds with another draft ahead need generated features.
+        assert sum(features) < len(first.generated_token_ids) - 1
         assert injections and not injections[0] and any(injections)
         assert 'uniform_int8' in first.telemetry.decode_state.execution_path
         assert tuple(session.history) == ids
