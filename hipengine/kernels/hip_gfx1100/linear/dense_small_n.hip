@@ -190,17 +190,18 @@ int launch_small_n(const act_t* x, const bf16_t* weight, out_t* out,
 }
 
 
-// A full tile needs no padding or operand staging. Split the reduction
-// across 16 waves to keep narrow projections busy even with a single tile
-// of activations. Each wave reads whole 128-byte chunks of each weight row.
-__global__ __launch_bounds__(512, 1)
+// Each wave reads 128-byte chunks of every weight row. After the
+// barrier each wave reduces and writes one pair of activation rows.
+constexpr int kFullTileWaves = 16 / 2;
+
+__global__ __launch_bounds__(kFullTileWaves * 32, 1)
 void dense_16_split_k(const bf16_t* __restrict__ x, const bf16_t* __restrict__ weight,
                       bf16_t* __restrict__ out, int64_t k, int64_t n) {
-  __shared__ float partial[16][8][32];
+  __shared__ float partial[kFullTileWaves][8][32];
   const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   const int64_t column = blockIdx.x * 16 + lane % 16;
   float8_t acc = {};
-  for (int64_t base = wave * 64; base < k; base += 16 * 64) {
+  for (int64_t base = wave * 64; base < k; base += kFullTileWaves * 64) {
     bf16x16_t a[4], b[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -214,12 +215,10 @@ void dense_16_split_k(const bf16_t* __restrict__ x, const bf16_t* __restrict__ w
 #pragma unroll
   for (int j = 0; j < 8; ++j) partial[wave][j][lane] = acc[j];
   __syncthreads();
-  if (wave < 8) {
-    float value = 0.0f;
+  float value = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) value += partial[i][wave][lane];
-    out[(wave * 2 + lane / 16) * n + column] = float_to_bf16_bits(value);
-  }
+  for (int i = 0; i < kFullTileWaves; ++i) value += partial[i][wave][lane];
+  out[(wave * 2 + lane / 16) * n + column] = float_to_bf16_bits(value);
 }
 
 }  // namespace
@@ -229,7 +228,7 @@ extern "C" int hipengine_dense_16_split_k_bf16_out(
     int64_t rows, int64_t k, int64_t n, hipStream_t stream) {
   if (!x || !weight || !out || rows != 16 || k <= 0 || k % 64 || n <= 0 || n % 16 ||
       n > INT32_MAX || k > INT64_MAX / n) return hipErrorInvalidValue;
-  dense_16_split_k<<<n / 16, 512, 0, stream>>>(x, weight, out, k, n);
+  dense_16_split_k<<<n / 16, kFullTileWaves * 32, 0, stream>>>(x, weight, out, k, n);
   return hipGetLastError();
 }
 

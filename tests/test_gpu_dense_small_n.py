@@ -202,7 +202,10 @@ def test_small_n_rejects_unsupported_geometry(library) -> None:
         dense_small_n_bf16_bf16_out(1, 1, 1, 4, 2560, 511, library=library)
 
 
-@pytest.mark.parametrize('k,n', [(64, 16), (960, 32), (1024, 48), (1088, 64), (6656, 1664)])
+@pytest.mark.parametrize('k,n', [
+    (64, 16), (448, 32), (512, 48), (576, 64),
+    (960, 32), (1024, 48), (1088, 64), (6656, 1664),
+])
 def test_dense_16_split_k_matches_fp64_and_repeats(hip_test_target_arch, library, k, n):
     if hip_test_target_arch != 'gfx1100':
         pytest.skip('gfx1100 full-tile projection')
@@ -223,14 +226,16 @@ def test_dense_16_split_k_matches_fp64_and_repeats(hip_test_target_arch, library
 
         a, b = upload(x), upload(weight)
         results = []
-        for fill in (0, 0xffff):
+        # Exercise the registered default twice and compare the explicit decode build.
+        for fill, override in ((0, None), (0xffff, None), (0x5555, library)):
             bits = np.full((16, n), fill, np.uint16)
             out = upload(bits)
-            project(a.ptr, b.ptr, out.ptr, 16, k, n, library=library)
+            project(a.ptr, b.ptr, out.ptr, 16, k, n, library=override)
             copy_device_to_host(host_array_ptr(bits), out, bits.nbytes)
             results.append(bits)
-    np.testing.assert_array_equal(*results)
-    actual = _bf16_u16_to_f32(bits)
+    for other in results[1:]:
+        np.testing.assert_array_equal(results[0], other)
+    actual = _bf16_u16_to_f32(results[0])
     error = _rel_l2(actual, expected)
     print(k, n, 'rel_l2', error, 'max_abs', np.abs(actual - expected).max())
     assert np.isfinite(actual).all() and error <= 8e-3

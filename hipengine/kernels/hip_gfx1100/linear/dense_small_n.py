@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
@@ -30,8 +31,6 @@ SMALL_N_MIN_ROWS = 2
 SMALL_N_MAX_ROWS = 8
 SMALL_N_K_MULTIPLE = 64
 SMALL_N_OUT_MULTIPLE = 16
-
-_LIBRARY: ctypes.CDLL | None = None
 
 
 def plan_dense_small_n_build(
@@ -72,11 +71,9 @@ def build_dense_small_n(
     )
 
 
-def _library() -> ctypes.CDLL:
-    global _LIBRARY
-    if _LIBRARY is None:
-        _LIBRARY = build_dense_small_n(load=True)
-    return _LIBRARY
+@lru_cache(maxsize=2)
+def _library(profile: ProfileName) -> ctypes.CDLL:
+    return build_dense_small_n(profile=profile, load=True)
 
 
 def _validate(rows: int, in_features: int, out_features: int, *, full_tile: bool) -> None:
@@ -93,10 +90,12 @@ def _validate(rows: int, in_features: int, out_features: int, *, full_tile: bool
 
 def _launch(symbol, x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
             *, stream=0, library=None, runtime=None, threads=None) -> None:
-    _validate(rows, in_features, out_features, full_tile=symbol == _SYMBOL_16_BF16_OUT)
+    full_tile = symbol == _SYMBOL_16_BF16_OUT
+    _validate(rows, in_features, out_features, full_tile=full_tile)
     if threads not in (None, 0):
         raise ValueError("small-N BF16 WMMA does not accept an explicit thread override")
-    library = library or _library()
+    # Only the full tile spans paired compute units; keep 2–8 rows on one.
+    library = library or _library("prefill" if full_tile else "decode")
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(library, symbol, _ARGTYPES, ctypes.c_int)
     err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, stream)
