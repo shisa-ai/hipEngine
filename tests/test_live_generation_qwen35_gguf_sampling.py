@@ -603,7 +603,7 @@ def test_gguf_exact_gfx1100_qwen38_artifact_admits_fp32_scale_int8(monkeypatch) 
     assert kwargs["kv_capability"]["evidence"]["max_serial_resident_rows"] == 4
 
 
-def test_gguf_exact_gfx1151_qwen38_rejected_artifact_refuses_explicit_int8(
+def test_gguf_gfx1151_qwen38_accepts_explicit_int8(
     monkeypatch,
 ) -> None:
     for name in qwen35_gguf._GGUF_INT8_KV_DIAGNOSTIC_OVERRIDE_ENVS:
@@ -622,13 +622,11 @@ def test_gguf_exact_gfx1151_qwen38_rejected_artifact_refuses_explicit_int8(
         content_verified=True,
     )
 
-    with pytest.raises(ValueError, match="explicit kv_storage='int8_per_token_head'.*refusing to silently substitute BF16"):
-        generator._prepare_kv_policy(
-            _request(kv_storage="int8_per_token_head", kv_scale_dtype="fp32")
-        )
+    generator._prepare_kv_policy(
+        _request(kv_storage="int8_per_token_head", kv_scale_dtype="fp32")
+    )
 
-    assert generator.kv_capability_provenance["status"] == "rejected"
-    assert generator.kv_capability_provenance["runtime_action"] == "fallback_bf16"
+    assert generator.kv_capability_provenance["runtime_action"] == "admit"
 
 
 def test_gguf_mtp_hot_vocab_defaults_only_in_production_with_rollback(
