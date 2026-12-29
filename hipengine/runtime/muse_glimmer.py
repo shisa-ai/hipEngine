@@ -412,9 +412,12 @@ class MuseGlimmerResidentSession:
             if graph is not None:
                 return self._decode_step_graph(graph, int(token_id))
         self.decode_launches['eager'] += 1
+        # Use the graph's fused residual and attention schedule even when
+        # capture is unavailable. The unfused prefill path can change KV.
         return self._forward_block(
-            np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length
-        )
+            np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length,
+            exact_multirow=True, all_logits=True,
+        )[0]
 
     # -- HIP graph decode --------------------------------------------------
     def _attn_split_config(self):
@@ -1004,10 +1007,8 @@ class MuseGlimmerResidentSession:
         self._require_open()
         if self._length >= self.max_context:
             raise ValueError("the KV cache is full")
-        return self._forward_block(
-            np.asarray([int(token_id)], dtype=np.int64),
-            position_offset=self._length, tap_layers=tap_layers,
-        )
+        logits, taps = self.verify_with_taps([int(token_id)], tap_layers)
+        return logits[0], taps
 
     def verify_greedy_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int], *,

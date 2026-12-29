@@ -145,6 +145,28 @@ def test_greedy_verify_matches_logits_after_rejected_suffix(generator, width):
         np.testing.assert_array_equal(bits, float_array_to_bf16_bits(taps))
 
 
+def test_eager_decode_matches_production_verification(generator, monkeypatch):
+    import numpy as np
+
+    gen, provider = generator
+    session = gen._ensure_session()
+    layers = provider._ensure_drafter().config.target_layers
+    session.reset()
+    session.prefill(gen.tokenize(PROMPT))
+    start = session.length
+    ids = [123, 13796, 26, 589]
+    logits, taps = session.verify_with_taps(ids, layers)
+    session.truncate(start)
+    monkeypatch.setattr(session, '_ensure_decode_graph', lambda *_: None)
+    for i, token in enumerate(ids):
+        np.testing.assert_array_equal(session.decode_step(token), logits[i])
+    session.truncate(start)
+    for i, token in enumerate(ids):
+        actual, features = session.decode_with_taps(token, layers)
+        np.testing.assert_array_equal(actual, logits[i])
+        np.testing.assert_array_equal(features[0], taps[i])
+
+
 def test_copy_lookup_is_verified_and_request_local(generator):
     gen, provider = generator
     source = " ".join(f"item_{i:03d}" for i in range(40))
