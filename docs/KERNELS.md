@@ -891,6 +891,19 @@ byte-exact state/conv/output replay for every acceptance count, and
 `tests/test_unit_qwen4_exp_runner_transaction.py` covers capability gating,
 workspace accounting and commit routing.
 
+## Qwen4Exp GDN rows of several requests
+
+For a check of several requests' drafts, `gdn_chains / f32_state` has three
+launches: `conv` (`linear_attn/conv.hip`), `recurrence` and `commit`
+(`linear_attn/qwen4_exp_gdn.hip`). The rows of a request are successive tokens.
+A small table names the first row, the row count and the state slot of each
+request, so one launch per layer covers all of them. The first two leave the live
+state alone and keep the convolution's inputs and the replay records of every row.
+`commit` then takes the kept rows of all layers and requests in one launch pair.
+Results are bit-identical to each request alone
+(`tests/test_gpu_qwen4exp_gdn_chains.py`). `Qwen4ExpGGUFBatchRunner.check`,
+`commit_check` and `discard_check` use them.
+
 ## Qwen4Exp indexed GDN decode primitive
 
 `linear_attn/qwen4_exp_gdn.{hip,py}` provides

@@ -640,13 +640,14 @@ def serving_reserve_bytes(generator: object) -> int:
 
 def make_qwen4_exp_ar_batch_runner(
     generator: object, *, state_slots: int, max_positions: int | None = None,
-    storage: object | None = None,
+    storage: object | None = None, check_rows: int = 0,
 ) -> Any:
     """Build the production batch runner over the generator's shared weights.
 
     The slots share one block pool sized from the device memory that is free
     when the runner is built, so it is built after every other serving owner.
     A single slot uses the cache of ``storage``, its prefill runner, instead.
+    With ``check_rows`` it can also check that many rows of drafts in one pass.
     """
 
     from hipengine.runtime.qwen4_exp_batch_runner import Qwen4ExpGGUFBatchRunner
@@ -671,6 +672,7 @@ def make_qwen4_exp_ar_batch_runner(
         **({} if getattr(generator, "context_admission", None) is None
            else {"pool_reserve_bytes": serving_reserve_bytes(generator)}),
         **({} if storage is None else {"storage": storage}),
+        **({"check_rows": int(check_rows)} if check_rows else {}),
         **({} if (kv := getattr(runner, "kv_storage", "bf16")) == "bf16" else {"kv_storage": kv}),
         graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )

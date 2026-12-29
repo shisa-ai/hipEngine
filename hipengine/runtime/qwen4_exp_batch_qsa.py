@@ -94,7 +94,7 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
 )
 from hipengine.runtime.qwen4_exp_batch_qsa_index import Qwen4ExpBatchQsaIndexState
-from hipengine.runtime.qwen4_exp_batch_state import Qwen4ExpBatchAttentionState
+from hipengine.runtime.qwen4_exp_batch_state import Qwen4ExpBatchAttentionState, places_in_slot
 from hipengine.runtime.qwen4_exp_runner import (
     Qwen4ExpQSAMixerDeviceWeights,
     Qwen4ExpQSAScratch,
@@ -824,7 +824,8 @@ def run_qwen4_exp_batch_qsa_attention(
                     query_bytes,
                     MemcpyKind.DEVICE_TO_DEVICE,
                 )
-            index_state.prepare([slot_ids[row] for row in sparse_rows])
+            chains = bool(index_state.active.later.any())
+            index_state.prepare([slot_ids[row] for row in sparse_rows], chains=chains)
             device_selection = None
             sparse_counts, sparse_positions = index_state.select_active(
                 selection.queries.ptr,
@@ -834,7 +835,7 @@ def run_qwen4_exp_batch_qsa_attention(
                 eps=eps,
                 stream=stream,
             )
-            index_state.prepare(slot_ids)
+            index_state.prepare(slot_ids, chains=chains)
     else:
         device_selection = None
     workspace = selection.ordered_c1_workspace
@@ -1136,7 +1137,9 @@ def _validate_index(
             "prepare both owners with the same slot list in the same order"
         )
     slots = index_active.slots
-    cursors = index_state.cursor_host[slots]
+    # The rows of a slot are appended one after another.
+    cursors = index_state.cursor_host[slots] + places_in_slot(
+        index_active.slot_ids, chains=bool(index_active.later.any()))
     expected = attention_state.position_host[:rows].astype(np.int64)
     if not np.array_equal(cursors, expected):
         first = int(np.nonzero(cursors != expected)[0][0])
@@ -1250,9 +1253,9 @@ def _validate(
             f"mixer rows {count} does not match the {active.rows} rows prepared on "
             "the attention state"
         )
-    if count > attention_state.state_slots:
+    if count > attention_state.row_capacity:
         raise ValueError(
-            f"mixer rows {count} exceeds the {attention_state.state_slots} state slots"
+            f"mixer rows {count} exceeds the {attention_state.row_capacity} rows of a pass"
         )
     context_limit = (
         active.max_context_len

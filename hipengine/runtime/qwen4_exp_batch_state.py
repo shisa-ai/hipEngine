@@ -80,6 +80,26 @@ _INT32_MAX = (1 << 31) - 1
 _INT64_MAX = (1 << 63) - 1
 
 
+def places_in_slot(slots: Sequence[int], *, chains: bool) -> np.ndarray:
+    """How many rows of its own slot come before each row.
+
+    A step has one row per slot. A check of drafts (``chains``) has successive tokens of a request, which
+    have to stand next to each other.
+    """
+
+    places = np.zeros(len(slots), dtype=np.int64)
+    seen: set[int] = set()
+    for row, slot in enumerate(slots):
+        if slot in seen:
+            if not chains:
+                raise ValueError(f"slot {slot} appears twice in one active row set")
+            if slots[row - 1] != slot:
+                raise ValueError(f"the rows of slot {slot} are not next to each other")
+            places[row] = places[row - 1] + 1
+        seen.add(slot)
+    return places
+
+
 @dataclass(frozen=True)
 class Qwen4ExpBatchActiveRows:
     """One prepared active row set, valid until the next ``prepare``."""
@@ -112,6 +132,7 @@ class Qwen4ExpBatchAttentionRowPlan:
     contexts: np.ndarray
     block_table: np.ndarray
     max_context_len: int
+    chains: bool = False
 
     @property
     def rows(self) -> int:
@@ -428,6 +449,8 @@ class Qwen4ExpBatchAttentionState:
     pool_blocks: int = field(default=0)
     pooled: bool = field(default=False)
     kv_storage: str = field(default="bf16")
+    #: Rows of one pass. More than the slots when a pass checks several successive tokens of a request.
+    row_capacity: int = field(default=0)
     closed: bool = field(default=False)
     # Set before the first free of a close attempt. Uploads are rejected from that
     # point on, because a partial close can leave earlier buffers released while
@@ -437,6 +460,9 @@ class Qwen4ExpBatchAttentionState:
     # first (newest first) and drops an entry only after its free returns, so a
     # failed close can be retried without a double free.
     _pending_free: list[DeviceBuffer] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.row_capacity = max(int(self.row_capacity), int(self.state_slots))
 
     # -- construction -----------------------------------------------------
 
@@ -456,6 +482,7 @@ class Qwen4ExpBatchAttentionState:
         context_view: DeviceBuffer | None = None,
         storage: object | None = None,
         kv_storage: str = "bf16",
+        row_capacity: int = 0,
     ) -> "Qwen4ExpBatchAttentionState":
         """Allocate ``state_slots`` disjoint paged caches of ``max_positions``.
 
@@ -480,13 +507,15 @@ class Qwen4ExpBatchAttentionState:
         buffers. The batch runner passes slices of one
         ``Qwen4ExpBatchStepMetadata`` buffer, so a single packed upload serves
         every layer and the published addresses never move. Each view must hold
-        exactly one int64 per state slot.
+        exactly one int64 per row of a pass (``row_capacity``, by default the
+        slots).
 
         ``storage`` is a c1 attention state whose K/V buffers a one-slot pool
         uses instead of its own. Its owner keeps and frees them.
         """
 
         slots = _positive_int(state_slots, "state_slots")
+        row_count = max(slots, _int_index(row_capacity, "row_capacity"))
         capacity = _positive_int(max_positions, "max_positions")
         parsed_block = _positive_int(block_size, "block_size")
         parsed_kv_heads = _positive_int(kv_heads, "kv_heads")
@@ -528,16 +557,16 @@ class Qwen4ExpBatchAttentionState:
                 continue
             if not isinstance(view, DeviceBuffer):
                 raise TypeError(f"{name} must be a DeviceBuffer")
-            if int(view.nbytes) != slots * DType.INT64.itemsize:
+            if int(view.nbytes) != row_count * DType.INT64.itemsize:
                 raise ValueError(
-                    f"{name} must hold exactly one int64 per state slot "
-                    f"({slots * DType.INT64.itemsize} bytes), got {int(view.nbytes)}"
+                    f"{name} must hold exactly one int64 per row "
+                    f"({row_count * DType.INT64.itemsize} bytes), got {int(view.nbytes)}"
                 )
         active_runtime = runtime or get_hip_runtime()
 
-        block_table_host = np.zeros((slots, blocks_per_request), dtype=np.int32)
-        position_host = np.zeros(slots, dtype=np.int64)
-        context_host = np.zeros(slots, dtype=np.int64)
+        block_table_host = np.zeros((row_count, blocks_per_request), dtype=np.int32)
+        position_host = np.zeros(row_count, dtype=np.int64)
+        context_host = np.zeros(row_count, dtype=np.int64)
 
         token_bytes = kv_token_bytes(kv_storage, parsed_kv_heads, parsed_head_dim)
         cache_bytes = total_blocks * parsed_block * token_bytes
@@ -603,6 +632,7 @@ class Qwen4ExpBatchAttentionState:
             pool_blocks=total_blocks,
             pooled=pooled,
             kv_storage=kv_storage,
+            row_capacity=row_count,
             position_view=position_view,
             context_view=context_view,
             _pending_free=list(buffers),
@@ -663,6 +693,8 @@ class Qwen4ExpBatchAttentionState:
         self,
         slot_ids: Sequence[int],
         positions: Sequence[int],
+        *,
+        chains: bool = False,
     ) -> Qwen4ExpBatchAttentionRowPlan:
         """Validate one row set and return its plan without publishing it.
 
@@ -670,6 +702,9 @@ class Qwen4ExpBatchAttentionState:
         order is the caller's (sparse and permuted slot sets are supported) and
         every slot may appear at most once. ``positions[r]`` is the row's next
         append position; the decode context length is ``positions[r] + 1``.
+        With ``chains`` a slot may have several rows, at successive positions.
+        All keys and values are written before any row attends, and each row
+        reads only up to its own position.
 
         Nothing here writes a host mirror or a device buffer, so a caller that
         must publish several owners atomically can validate all of them before
@@ -686,18 +721,17 @@ class Qwen4ExpBatchAttentionState:
                 f"slot_ids and positions must have equal length, got {len(slots)} and "
                 f"{len(parsed_positions)}"
             )
-        if len(slots) > self.state_slots:
+        if len(slots) > self.row_capacity:
             raise ValueError(
-                f"a row set admits at most {self.state_slots} active rows, got "
+                f"a row set admits at most {self.row_capacity} active rows, got "
                 f"{len(slots)}"
             )
-        seen: set[int] = set()
         for slot in slots:
             if not 0 <= slot < self.state_slots:
                 raise ValueError(f"slot {slot} is outside [0, {self.state_slots})")
-            if slot in seen:
-                raise ValueError(f"slot {slot} appears twice in one active row set")
-            seen.add(slot)
+        for row, place in enumerate(places_in_slot(slots, chains=chains)):
+            if place and parsed_positions[row] != parsed_positions[row - 1] + 1:
+                raise ValueError(f"row {row} does not follow the row before it in slot {slots[row]}")
         for row, position in enumerate(parsed_positions):
             if not 0 <= position < self.max_positions:
                 raise ValueError(
@@ -722,6 +756,7 @@ class Qwen4ExpBatchAttentionState:
             contexts=contexts,
             block_table=table,
             max_context_len=max_context_len,
+            chains=bool(chains),
         )
 
     def publish(
@@ -745,6 +780,7 @@ class Qwen4ExpBatchAttentionState:
         rows = _require_row_plan(
             plan,
             state_slots=self.state_slots,
+            row_capacity=self.row_capacity,
             max_positions=self.max_positions,
             blocks_per_request=self.blocks_per_request,
         )
@@ -897,11 +933,11 @@ class Qwen4ExpBatchAttentionState:
             self.active = None
 
     def _require_packed_views(self, packed: Qwen4ExpBatchPackedMetadataViews) -> None:
-        """Refuse packed views that cannot carry one int64 per state slot."""
+        """Refuse packed views that cannot carry one int64 per row."""
 
         if not isinstance(packed, Qwen4ExpBatchPackedMetadataViews):
             raise TypeError("packed must be Qwen4ExpBatchPackedMetadataViews")
-        expected = self.state_slots * DType.INT64.itemsize
+        expected = self.row_capacity * DType.INT64.itemsize
         for name, view in (
             ("packed.position", packed.position),
             ("packed.context", packed.context),
@@ -910,7 +946,7 @@ class Qwen4ExpBatchAttentionState:
                 raise TypeError(f"{name} must be a DeviceBuffer")
             if int(view.nbytes) != expected:
                 raise ValueError(
-                    f"{name} must hold exactly one int64 per state slot "
+                    f"{name} must hold exactly one int64 per row "
                     f"({expected} bytes), got {int(view.nbytes)}"
                 )
 
@@ -919,6 +955,7 @@ def _require_row_plan(
     plan: object,
     *,
     state_slots: int,
+    row_capacity: int,
     max_positions: int,
     blocks_per_request: int,
 ) -> int:
@@ -936,9 +973,9 @@ def _require_row_plan(
     rows = plan.rows
     if rows <= 0:
         raise ValueError("a row plan requires at least one active row")
-    if rows > state_slots:
+    if rows > row_capacity:
         raise ValueError(
-            f"a row plan admits at most {state_slots} active rows, got {rows}"
+            f"a row plan admits at most {row_capacity} active rows, got {rows}"
         )
     if plan.positions.shape != (rows,) or plan.contexts.shape != (rows,):
         raise ValueError(
@@ -949,13 +986,10 @@ def _require_row_plan(
             f"a row plan must hold an int32[{rows}, {blocks_per_request}] page table, "
             f"got {plan.block_table.shape}"
         )
-    seen: set[int] = set()
     for slot in plan.slot_ids:
         if not 0 <= slot < state_slots:
             raise ValueError(f"slot {slot} is outside [0, {state_slots})")
-        if slot in seen:
-            raise ValueError(f"slot {slot} appears twice in one active row set")
-        seen.add(slot)
+    places_in_slot(plan.slot_ids, chains=plan.chains)
     for row, position in enumerate(plan.positions.tolist()):
         if not 0 <= int(position) < max_positions:
             raise ValueError(

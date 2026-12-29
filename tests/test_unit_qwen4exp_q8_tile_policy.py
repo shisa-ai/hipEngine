@@ -513,10 +513,13 @@ def test_verifier_q5_gate_is_local_to_narrow_blocks(monkeypatch, rows):
 
 
 def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
-    step_source = inspect.getsource(
-        batch_module.Qwen4ExpGGUFBatchRunner.step)
-    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in step_source
-    assert "self._execute_step(" in step_source
+    runner = batch_module.Qwen4ExpGGUFBatchRunner
+    # A step and a check of drafts run their rows through the same entry.
+    for entry in (runner.step, runner.check):
+        assert "self._run(plan, " in inspect.getsource(entry)
+    run_source = inspect.getsource(runner._run)
+    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in run_source
+    assert "self._execute_step(" in run_source
 
     owner = object.__new__(batch_module.Qwen4ExpGGUFBatchRunner)
     owner.q8_wmma_tiles = QWEN_PAIR

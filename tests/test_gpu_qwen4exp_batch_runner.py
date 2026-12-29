@@ -281,7 +281,7 @@ def _build_bundle(monkey, backend, config):
     weights, allocations = _build_weights(runtime, backend, config)
     table = fixture.FakePleTable()
     staging = Qwen4ExpPLEStagingRing.create(
-        table, row_capacity=4 * fixture.PLE_HEAD_COUNT, runtime=None
+        table, row_capacity=16 * fixture.PLE_HEAD_COUNT, runtime=None
     )
     resident = SimpleNamespace(
         plan=SimpleNamespace(config=config),
@@ -368,6 +368,7 @@ def _batch(
     max_positions: int = fixture.MAX_POSITIONS,
     graph_segments: bool = True,
     pool_blocks=None,
+    check_rows: int = 0,
 ):
     return Qwen4ExpGGUFBatchRunner(
         model.resident,
@@ -377,6 +378,7 @@ def _batch(
         runtime=model.runtime,
         graph_segments=graph_segments,
         pool_blocks=pool_blocks,
+        check_rows=check_rows,
     )
 
 
@@ -1355,3 +1357,86 @@ def test_pooled_slots_match_the_static_layout_and_return_their_blocks(model) -> 
     finally:
         static.close()
         pooled.close()
+
+
+def _live_state(batch, slot: int) -> bytes:
+    """The recurrent state and the convolution histories of one slot."""
+
+    parts = []
+    for state in batch.gdn_states:
+        parts += [(state.conv_slot_ptr(slot), state.conv_bytes_per_slot),
+                  (state.recurrent_slot_ptr(slot), state.recurrent_bytes_per_slot)]
+    parts.append((batch.ple_state.history_slot_ptr(slot), batch.ple_state.history_bytes_per_slot))
+    return b"".join(
+        _download(_slot_buffer(ptr, size), (size,), np.uint8, batch.runtime).tobytes() for ptr, size in parts)
+
+
+@pytest.mark.parametrize("graph_segments", (True, False))
+def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_segments) -> None:
+    """Three requests, up to four successive rows each, across the switch from dense to indexed attention."""
+
+    checked = _batch(two_qsa_model, slots=3, check_rows=10, graph_segments=graph_segments)
+    stepped = _batch(two_qsa_model, slots=3, graph_segments=graph_segments)
+    rng = np.random.default_rng(7)
+    texts = rng.integers(1, fixture.VOCAB - 2, size=(3, 40)).tolist()
+    order, widths = (2, 0, 1), {0: 1, 1: 4, 2: 3}
+    try:
+        owners = [checked.admit(slot) for slot in range(3)], [stepped.admit(slot) for slot in range(3)]
+        at = [0, 0, 0]
+        for slot, ahead in ((1, 3), (2, 1)):  # The requests stand at different positions.
+            for token in texts[slot][:ahead]:
+                checked.step([token], slots=[slot], owners=[owners[0][slot]])
+                stepped.step([token], slots=[slot], owners=[owners[1][slot]])
+            at[slot] = ahead
+        worst = 0.0
+        for turn in range(6):
+            before = [_live_state(checked, slot) for slot in range(3)]
+            wrong = [(slot, owners[0][slot], [5] * widths[slot]) for slot in order]
+            checked.check(wrong)
+            checked.discard_check()
+            result = checked.check(
+                [(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]]) for slot in order],
+                capture_logits=True, capture_hidden=True)
+            assert [_live_state(checked, slot) for slot in range(3)] == before
+            assert result.hidden.shape == (8, checked.config.residual_width) and np.isfinite(result.hidden).all()
+            assert result.tokens.tolist() == result.logits.argmax(1).tolist()
+            kept = [1 + (turn + slot) % widths[slot] for slot in order]
+            checked.commit_check(kept)
+            for first, slot, count in zip(result.first, order, kept, strict=True):
+                for row in range(count):
+                    alone = stepped.step(
+                        [texts[slot][at[slot] + row]], slots=[slot], owners=[owners[1][slot]], capture_logits=True)
+                    worst = max(worst, _max_abs(result.logits[first + row], alone.logits[0]))
+                at[slot] += count
+            assert [checked.position(slot) for slot in range(3)] == at
+            for left, right in zip(checked.index_states, stepped.index_states, strict=True):
+                assert left.cursor_host.tolist() == right.cursor_host.tolist() == at
+        assert min(at) > checked.index_states[0].dense_equivalent_limit
+        # A plain step goes on from the state that the commits left.
+        tokens = [texts[slot][at[slot]] for slot in range(3)]
+        left = checked.step(tokens, slots=[0, 1, 2], owners=owners[0])
+        right = stepped.step(tokens, slots=[0, 1, 2], owners=owners[1])
+        after = _max_abs(left.logits, right.logits)
+        print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
+        assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL
+        assert left.tokens.tolist() == right.tokens.tolist()
+    finally:
+        checked.close()
+        stepped.close()
+
+
+def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_model) -> None:
+    """The rows of one request do not depend on who else is checked in the pass."""
+
+    batch = _batch(two_qsa_model, slots=3, check_rows=12)
+    try:
+        owners = [batch.admit(slot) for slot in range(3)]
+        chains = {0: [3, 9, 27], 1: [4, 16, 7, 28], 2: [5]}
+        together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)
+        batch.discard_check()
+        for first, slot in zip(together.first, (1, 2, 0), strict=True):
+            alone = batch.check([(slot, owners[slot], chains[slot])], capture_logits=True)
+            batch.discard_check()
+            assert _max_abs(together.logits[first:first + len(chains[slot])], alone.logits) <= LOGIT_ATOL
+    finally:
+        batch.close()

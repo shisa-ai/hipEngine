@@ -701,7 +701,9 @@ __device__ __forceinline__ float gdn_rs_xor_add(float x) {
 #endif
 }
 
-template <int kLanesPerRow, int kWaves>
+// With kChains, grid.z holds the successive rows of several requests: chains[z]
+// is (first row, rows, state slot, 0), and every operand is that request's part.
+template <int kLanesPerRow, int kWaves, bool kChains = false>
 __global__ void __launch_bounds__(kWaves * 32)
 qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     const float* __restrict__ conv,
@@ -715,7 +717,8 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     int k_heads,
     int v_heads,
     float* __restrict__ state_rows, int snapshot_count,
-    float* __restrict__ replay_records) {
+    float* __restrict__ replay_records,
+    const int4* __restrict__ chains) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;  // float4 per lane
@@ -736,6 +739,18 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
   const int kh = h % k_heads;
   const int channels = 2 * k_heads * d + v_heads * d;
   const int replay_stride = (k_heads + v_heads) * d + 3 * v_heads;
+
+  if constexpr (kChains) {
+    const int4 chain = chains[blockIdx.z];
+    const size_t first = chain.x;
+    n_tokens = chain.y;
+    conv += first * channels;
+    alpha += first * v_heads;
+    beta_logits += first * v_heads;
+    core_out += first * v_heads * d;
+    recurrent_state += static_cast<size_t>(chain.z) * v_heads * d * d;
+    replay_records += first * replay_stride;
+  }
 
   // Two window slots: q and k rows, the block's v columns, and five scalars
   // per token (inv_k, q_scale, k.q, decay, beta).
@@ -960,7 +975,18 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
 // layer's committed recurrent state. Same row-split geometry and update order
 // as the verify producer, so the resulting state is byte-identical to the
 // state the recurrence wrote after the last accepted token.
-template <int kLanesPerRow, int kWaves>
+// What one layer of one request keeps of a check. The convolution inputs are the
+// rows the check read, [row][channel]; conv is its live history.
+struct Qwen4ExpGdnCommitJob {
+  float* recurrent_state;
+  const float* replay_records;
+  float* conv;
+  const float* conv_inputs;
+  int64_t accepted;
+};
+
+// With kJobs, grid.z holds the layers and requests of jobs instead of layers.
+template <int kLanesPerRow, int kWaves, bool kJobs = false>
 __global__ void __launch_bounds__(kWaves * 32)
 qwen4_exp_gdn_replay_rowsplit_f32_kernel(
     float* __restrict__ recurrent_state,
@@ -968,14 +994,21 @@ qwen4_exp_gdn_replay_rowsplit_f32_kernel(
     int n_tokens,
     int accepted,
     int k_heads,
-    int v_heads) {
+    int v_heads,
+    const Qwen4ExpGdnCommitJob* __restrict__ jobs) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;
   constexpr int kRowsPerWave = 32 / kLanesPerRow;
   constexpr int kRowsPerBlock = kRowsPerWave * kWaves;
   const int h = blockIdx.x;
-  const int layer = blockIdx.z;
+  const int layer = kJobs ? 0 : blockIdx.z;
+  if constexpr (kJobs) {
+    const Qwen4ExpGdnCommitJob job = jobs[blockIdx.z];
+    recurrent_state = job.recurrent_state;
+    replay_records = job.replay_records;
+    accepted = static_cast<int>(job.accepted);
+  }
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int segment = lane % kLanesPerRow;
@@ -2049,7 +2082,7 @@ static int gdn_prefill_rowsplit_launch(
       static_cast<int>(tokens), static_cast<int>(num_k_heads),
       static_cast<int>(num_v_heads), static_cast<float*>(state_rows),
       static_cast<int>(snapshot_count),
-      static_cast<float*>(replay_records));
+      static_cast<float*>(replay_records), static_cast<const int4*>(nullptr));
   const int err = static_cast<int>(hipGetLastError());
   if (err != 0) return err;
   return launch_core_norm_gate_waves(
@@ -2209,8 +2242,79 @@ extern "C" int hipengine_qwen4_exp_gdn_replay_rowsplit_f32(
       static_cast<float*>(recurrent_state),
       static_cast<const float*>(replay_records),
       static_cast<int>(tokens), static_cast<int>(accepted),
-      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads));
+      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+      static_cast<const Qwen4ExpGdnCommitJob*>(nullptr));
   return static_cast<int>(hipGetLastError());
+}
+
+// The check of several requests in one pass. Row r is successive token
+// r - first of its request, and no launch before the commit writes live state.
+
+extern "C" int hipengine_qwen4_exp_gdn_rowsplit_chains_f32(
+    const void* conv, const void* output_gate, const void* alpha,
+    const void* beta_logits, const void* dt_bias, const void* a,
+    const void* norm_weight, const void* recurrent_state, void* core,
+    void* replay_records, const int4* chains, int64_t n_chains, int64_t rows,
+    int64_t num_k_heads, int64_t num_v_heads, hipStream_t stream) {
+  if (!conv || !output_gate || !alpha || !beta_logits || !dt_bias || !a ||
+      !norm_weight || !recurrent_state || !core || !replay_records || !chains ||
+      n_chains <= 0 || n_chains > rows || rows > 65535 || num_k_heads <= 0 ||
+      num_k_heads > 64 || num_v_heads <= 0 || num_v_heads > 256) {
+    return hipErrorInvalidValue;
+  }
+  constexpr int lanes = HIPENGINE_QWEN4_GDN_RS_LANES;
+  constexpr int waves = HIPENGINE_QWEN4_GDN_RS_WAVES;
+  hipLaunchKernelGGL(
+      (qwen4_exp_gdn_prefill_rowsplit_f32_kernel<lanes, waves, true>),
+      dim3(num_v_heads, 128 / ((32 / lanes) * waves), n_chains), dim3(waves * 32), 0, stream,
+      static_cast<const float*>(conv), static_cast<const float*>(alpha),
+      static_cast<const float*>(beta_logits), static_cast<const float*>(dt_bias),
+      static_cast<const float*>(a),
+      static_cast<float*>(const_cast<void*>(recurrent_state)),
+      static_cast<float*>(core), 0, static_cast<int>(num_k_heads),
+      static_cast<int>(num_v_heads), static_cast<float*>(nullptr), 0,
+      static_cast<float*>(replay_records), chains);
+  const int err = static_cast<int>(hipGetLastError());
+  if (err != 0) return err;
+  return launch_core_norm_gate_waves(core, output_gate, norm_weight, rows, num_v_heads, 128, stream);
+}
+
+__global__ void qwen4_exp_gdn_commit_conv_jobs_kernel(
+    const Qwen4ExpGdnCommitJob* __restrict__ jobs, int64_t channels, int kernel_size) {
+  const int64_t channel = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (channel >= channels) return;
+  const Qwen4ExpGdnCommitJob job = jobs[blockIdx.y];
+  float* history = job.conv + channel * kernel_size;
+  for (int i = 0; i < kernel_size; ++i) {
+    // The history moves by accepted places, so a place is read before it is written.
+    const int64_t source = job.accepted - kernel_size + i;
+    history[i] = source >= 0 ? job.conv_inputs[source * channels + channel]
+                             : history[kernel_size + source];
+  }
+}
+
+// Every layer of every request in two launches.
+extern "C" int hipengine_qwen4_exp_gdn_commit_jobs_f32(
+    const Qwen4ExpGdnCommitJob* jobs, int64_t n_jobs, int64_t num_k_heads,
+    int64_t num_v_heads, int64_t channels, int64_t kernel_size, hipStream_t stream) {
+  if (!jobs || n_jobs <= 0 || n_jobs > 65535 || num_k_heads <= 0 || num_k_heads > 64 ||
+      num_v_heads <= 0 || num_v_heads > 256 || channels <= 0 || kernel_size <= 0 ||
+      kernel_size > 1024) {
+    return hipErrorInvalidValue;
+  }
+  constexpr int lanes = HIPENGINE_QWEN4_GDN_RS_LANES;
+  constexpr int waves = HIPENGINE_QWEN4_GDN_RS_WAVES;
+  hipLaunchKernelGGL(
+      (qwen4_exp_gdn_replay_rowsplit_f32_kernel<lanes, waves, true>),
+      dim3(num_v_heads, 128 / ((32 / lanes) * waves), n_jobs), dim3(waves * 32), 0, stream,
+      static_cast<float*>(nullptr), static_cast<const float*>(nullptr), 0, 0,
+      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads), jobs);
+  const int err = static_cast<int>(hipGetLastError());
+  if (err != 0) return err;
+  qwen4_exp_gdn_commit_conv_jobs_kernel<<<
+      dim3((channels + 255) / 256, n_jobs), 256, 0, stream>>>(
+      jobs, channels, static_cast<int>(kernel_size));
+  return hipGetLastError();
 }
 
 // 32-warp/block GDN prefill (PF-5 M6 port, lever 1; halo-box PR11
