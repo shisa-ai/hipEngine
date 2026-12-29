@@ -261,6 +261,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
 
     def _cycle_steps(self, session, native, prompt_ids, request):
         from hipengine.speculative.dflash2_cycle import iter_dflash2_cycle
+        from hipengine.speculative.draft_policy import CopyDrafts
 
         control = TargetControl(request, prompt_ids, self.target.tokenizer)
         self._prompts.context = int(native.max_context_len)
@@ -268,7 +269,8 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         run = self._prompts.begin(DFlash2Prompt(session, native, len(prompt_ids)), prompt_ids)
         steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
-            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run)
+            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run,
+            copies=CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=self.target.tokenizer))
         with contextlib.closing(run), contextlib.closing(steps):
             for update in steps:
                 yield None if update is None else control.annotate(update)

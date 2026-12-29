@@ -210,7 +210,7 @@ class _Rig:
 
     def ask(self, prompt, tokens=20):
         result = None
-        for update in self.provider._cycle_steps(self.session, self.native, tuple(prompt), NS(max_tokens=tokens)):
+        for update in self.provider._cycle_steps(self.session, self.native, tuple(prompt), NS(max_tokens=tokens, temperature=0.0)):
             result = result if update is None else update
         assert not any(entry.leases for entry in self.stored._store.held())
         return result
@@ -347,7 +347,7 @@ def test_a_request_that_is_given_up_returns_what_it_borrowed(monkeypatch):
     rig = _Rig(monkeypatch)
     prompt = _prompt(0, 700)
     rig.reused(prompt)
-    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(prompt), NS(max_tokens=40))
+    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(prompt), NS(max_tokens=40, temperature=0.0))
     next(steps), next(steps), next(steps)
     steps.close()
     assert not any(entry.leases for entry in rig.stored._store.held())
@@ -385,3 +385,35 @@ def test_stored_prompts_give_way_to_a_session(monkeypatch):
     rig.memory.free(ptr)
     rig.provider.close()
     assert len(rig.memory.live) == rig.owned
+
+
+def test_copied_drafts_leave_the_drafter_and_the_reply_as_they_should_be(monkeypatch):
+    """The drafter does not run for a copy. ``check`` in its next turn finds every row in place."""
+    rig = _Rig(monkeypatch, mode="off")
+    prompt = _prompt(0, 200)
+    want = []
+    for _ in range(60):
+        want.append(_hash(prompt + want) % 50)
+    offers = []
+
+    class Copies:
+        def __init__(self, ids, **_):
+            assert list(ids) == prompt
+
+        def propose(self, generated, limit, *, sure):
+            if len(offers) % 3 == 2:  # Let the drafter have a turn.
+                offers.append(None)
+                return ()
+            copied = want[len(generated):len(generated) + limit]
+            if len(offers) % 3 == 1 and len(copied) > 2:
+                copied[2] = 99  # A wrong one in the middle.
+            offers.append(len(copied))
+            return tuple(copied)
+
+        def observe(self, accepted):
+            assert accepted in (2, offers[-1], offers[-1] - 1)
+
+    monkeypatch.setattr("hipengine.speculative.draft_policy.CopyDrafts", Copies)
+    got = rig.ask(prompt, tokens=60)
+    assert got["output_ids"] == want
+    assert got["copy_cycles"] >= 4 and got["draft_forwards"] == offers.count(None)

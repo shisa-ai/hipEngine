@@ -96,6 +96,7 @@ class _Drafter:
 class _Cycle:
     events: list[str] = []
     sequence = (10, 11, 24, 13)
+    max_copied = 7
 
     def __init__(self, target, drafter) -> None:
         self.target = target
@@ -109,7 +110,7 @@ class _Cycle:
         self.index = 1
         return SimpleNamespace(next_token_id=self.sequence[0], next_token_logit=1.0)
 
-    def run_cycle(self, root_token_id, *, remaining_decode, stop_token_ids=()):
+    def run_cycle(self, root_token_id, *, remaining_decode, stop_token_ids=(), copied=()):
         assert int(root_token_id) == int(self.sequence[self.index - 1])
         stops = set(int(token) for token in stop_token_ids)
         visible = []

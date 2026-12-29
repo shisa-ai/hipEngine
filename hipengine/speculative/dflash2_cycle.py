@@ -33,6 +33,7 @@ from hipengine.runtime.gguf_linear import (
 )
 from hipengine.runtime.gguf_native_spec_cycle import verify_qwen35_gguf_native_b2_target
 from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets
+from hipengine.speculative.draft_policy import CopyDrafts
 
 STAGES = ("draft", "verify", "commit", "append")
 
@@ -176,11 +177,13 @@ def run_dflash2_cycle(*args, **kwargs) -> dict:
 
 
 def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
-                       candidate_budget=None, control=None, run=None):
+                       candidate_budget=None, control=None, run=None, copies: CopyDrafts | None = None):
     """Yield ``None`` after prefill, then an update per committed group of tokens.
 
     ``candidate_budget`` caps the verified prefix, which also ends early where
     the selector loses confidence. The drafter always runs its trained block.
+    With ``copies``, text that repeats is copied up to the same cap. The drafter does
+    not run for it: all it keeps are the target's rows of the accepted tokens.
     ``run`` is the ``PromptRun`` of this prompt, which put back what was stored of it.
     Without one the whole prompt is read.
     """
@@ -191,7 +194,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
         raise ValueError("DFlash2 candidate budget must be positive")
     if control is None:
         control = RawArgmaxControl(max_new_tokens)
-    accepted = proposed = cycles = graph_cycles = logits_rows = 0
+    accepted = proposed = cycles = copy_cycles = graph_cycles = logits_rows = 0
     elapsed = 0.0
     run = PromptReuse(0).unread(prompt_ids) if run is None else run
     stage_s = dict.fromkeys(STAGES, 0.0)
@@ -200,9 +203,10 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
         count = len(control.output_ids)
         return {
             "output_ids": list(control.output_ids), "elapsed_s": elapsed, "finished": finished,
-            "draft_forwards": cycles, "graph_verify_cycles": graph_cycles,
+            "draft_forwards": cycles - copy_cycles, "graph_verify_cycles": graph_cycles,
             "mean_acceptance": accepted / proposed if proposed else 0.0,
             "accepted_per_draft": accepted / cycles if cycles else 0.0,
+            "copy_cycles": copy_cycles,
             # The first token belongs to prefill, not to the timed cycles.
             "tokens_per_s": (count - 1) / elapsed if elapsed else 0.0,
             "finish_reason": "length",
@@ -230,7 +234,9 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     try:
         while not control.finished:
             marks = [time.perf_counter()]
-            drafts = _propose(session, native, ids_buf, root, runtime)[:n_verify]
+            left = max(1, max_new_tokens - len(control.output_ids))
+            copied = () if copies is None else copies.propose(control.output_ids, min(n_verify, left), sure=True)
+            drafts = list(copied) or _propose(session, native, ids_buf, root, runtime)[:n_verify]
             marks.append(time.perf_counter())
             start_pos = int(session.position)
             verified = verify_qwen35_gguf_native_b2_target(
@@ -266,6 +272,9 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             for name, begin, end in zip(STAGES, marks, marks[1:]):
                 stage_s[name] += end - begin
             elapsed += marks[-1] - marks[0]
+            if copied:
+                copies.observe(k)
+                copy_cycles += 1
             accepted += k
             proposed += len(drafts)
             cycles += 1
