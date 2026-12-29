@@ -240,7 +240,8 @@ void muse_glimmer_decode_attn_shared_kernel(
   // Only the tail Q fragments live in shared memory ([wave][dim][head]); this
   // drops the 21 spilled VGPRs without paying per-tile loads for all eight.
   constexpr int Q_LDS_DIMS = (HEAD_DIM / 16 - Q_REG_FRAGS) * 16;
-  __shared__ __align__(1024) half_t q_tile[MAX_TOKENS * Q_LDS_DIMS * GQA];
+  // Tree blocks launch one wave per branch, never a group of rows.
+  __shared__ __align__(1024) half_t q_tile[(Tree ? 1 : MAX_TOKENS) * Q_LDS_DIMS * GQA];
   const int n_waves = nthreads >> 5;
   const int total_q = n_waves * GQA * Q_LDS_DIMS;
   for (int idx = threadIdx.x; idx < total_q; idx += nthreads) {
