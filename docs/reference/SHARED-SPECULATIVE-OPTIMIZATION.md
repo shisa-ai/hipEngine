@@ -83,7 +83,7 @@ supported updates of the requested existing result cells.
 | --- | --- | --- | --- | --- |
 | PARO | Shared bounded hidden chunks; historical rows batch KV-only priming, final row computes a full prediction | Completed-checkpoint journal owns provider and target restore; spare-slot copy contains mutable state and cursors, not live KV | Shared verifier graph ownership binds split counts and allocation identities; eager is preferred after measured graph slowdown, while graph plans execute | Public adapter supports depths 1–3 and prefers two; the shared planner bounds each cycle by output/context/resource room |
 | GGUF dense | Streaming chunk sink, carried hidden row and prefix checkpoints | Shared journal owns single-request provider/target undo and retryable release; packed routes retain owner-local checkpoints | Shared proposal-graph lifecycle cache; native target stage wrappers | Shared planner consumes declared capability; standalone benchmark controllers use a typed session seam |
-| GGUF MoE | Request-sized target-hidden and draft-KV buffers; shared prompt chunk ledger | Transactional target and provider checkpoints | Compatible native graph buckets; temporary boundary transitions resume MTP | Shared planner selects the deepest legal provider/bucket depth |
+| GGUF MoE | Same adapter as dense, at every slot count | Same as dense | Same as dense; verification uses the bulk attention schedule below 1,024 positions | Same as dense, with a fixed depth of at most two candidates |
 | Qwen4 | Bounded cache-only prompt workspace with final full predictor row | Reusable device transaction snapshot and KV/index cursors | Model-specific execution, not currently a native-cycle graph consumer | Provider supports chains up to four candidates |
 | Gemma | Assistant starts from target hidden; no historical draft KV cache | Attention cursors rewind; no device-state copy to eliminate | One-token AR graph owner is not used by multi-row MTP verification | Non-staged provider bounds its configured depth to 1–8 and each cycle to remaining outputs minus one |
 | Generic/DFlash | Position-addressed target-hidden appends use a one-row capture owner; chunk priming would require a multi-row owner | Accepted-prefix append and cursor ownership; failure closes both owners rather than restoring a journal | DFlash bucket metadata owns no replay handle to migrate | Laguna uses its fixed four-candidate block; do not substitute an MTP depth ladder |
@@ -91,8 +91,7 @@ supported updates of the requested existing result cells.
 The first extraction moved the existing `TargetHiddenChunkSink` contract out of
 `hipengine/runtime/qwen35_gguf_runner.py` and centralized chunk validation,
 splitting and publication for `_StreamingNextNPromptSink` in
-`hipengine/runtime/qwen35_gguf_mtp.py` and `_MoeTargetHiddenSink` in
-`hipengine/generation/qwen35_gguf_moe_mtp2.py`. PARO now consumes the same
+`hipengine/runtime/qwen35_gguf_mtp.py`. PARO now consumes the same
 chunk contract for bounded historical priming and final predictor publication.
 Model-specific hidden alignment and all kernel launches stay in their providers.
 

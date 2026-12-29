@@ -4,7 +4,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.generation.qwen35_gguf_moe_mtp2 import Qwen35GGUFMoEMTP2Adapter
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter, _MTP2RequestState
 from hipengine.generation.qwen35_paro_mtp2 import Qwen35ParoMTP2Adapter
 from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
@@ -26,8 +25,7 @@ class Cycle:
         self.published: set[int] = set()  # what the runner recorded, until the next cycle
         owner = NS(_row=lambda _rid: self.row, _session=self.session,
                    execution_committed_request_ids=lambda: self.published)
-        cls = {"dense": Qwen35GGUFMTP2Adapter, "moe": Qwen35GGUFMoEMTP2Adapter,
-               "paro": Qwen35ParoMTP2Adapter}[kind]
+        cls = {"dense": Qwen35GGUFMTP2Adapter, "paro": Qwen35ParoMTP2Adapter}[kind]
         self.adapter = adapter = object.__new__(cls)
         adapter.owner, adapter._disabled_requests, adapter._proposer_pool = owner, set(), []
         adapter._streaming_refused_requests, adapter._sampling_mode_by_request = set(), {}
@@ -38,11 +36,9 @@ class Cycle:
             self.state = _MTP2RequestState(7, NS(executor=executor), None, (7,), None, NS(ptr=1))
             monkeypatch.setattr(cls, "_release_request_owners", lambda *_args: None)
             monkeypatch.setattr(cls, "drop_c1_shadow_lifecycle", lambda *_a, **_k: None)
-        elif kind == "paro":
+        else:
             self.state = NS(journal=None, checkpoint=None, prompt_sink=None,
                             draft_snapshots=(), proposer=NS(closed=False, close=lambda: None))
-        else:
-            self.state = NS()
         adapter._states = {7: self.state}
 
     def undo(self, _backup=None) -> None:
@@ -81,7 +77,7 @@ class Cycle:
         if undone_inside:  # a failed target pass undoes itself before it raises
             self.adapter._undo_cycle(self.state)
         # The one-slot MoE cycle runs whole, so the engine calls no rollback for it.
-        if self.kind != "moe" and point != "before drafting":
+        if point != "before drafting":
             try:
                 self.adapter.rollback_cycle(PLAN, None, error)
             except RuntimeError as failure:
@@ -94,7 +90,7 @@ class Cycle:
         return 7 in self.adapter._states and 7 not in self.adapter._disabled_requests
 
 
-ADAPTERS = ("dense", "moe", "paro")
+ADAPTERS = ("dense", "paro")
 RECOVERED = "precommit_failure_ar_fallback"
 
 
@@ -119,7 +115,7 @@ def test_a_target_pass_that_undid_itself_still_returns_the_hidden_row(monkeypatc
     assert cycle.session._target_hidden_row == TargetHiddenRow(COPY, True)
 
 
-@pytest.mark.parametrize("kind", ("dense", "moe"))
+@pytest.mark.parametrize("kind", ("dense",))
 @pytest.mark.parametrize("first", ("before drafting", "after drafting"))
 @pytest.mark.parametrize("second", ("before drafting", "after drafting"))
 def test_a_second_failure_ends_drafting_but_not_the_request(
@@ -134,7 +130,7 @@ def test_a_second_failure_ends_drafting_but_not_the_request(
 @pytest.mark.parametrize("kind,point,refusal", [
     (kind, point, refusal)
     for point, refusal, kinds in (
-        ("target may have advanced", "uncertain_target_commit", ("dense", "moe")),
+        ("target may have advanced", "uncertain_target_commit", ("dense",)),
         ("after publication", "postcommit_eager_commit", ADAPTERS),
         ("device fault", "device_fault", ADAPTERS),
         ("undo", "provider_restore_pending", ("dense", "paro")),

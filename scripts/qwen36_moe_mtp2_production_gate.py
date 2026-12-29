@@ -663,6 +663,11 @@ def _capture_live_production(
                     (str(prompt["rendered_prompt"]),),
                     sampling,
                 )[0]
+                if not cycles:
+                    raise GateError(
+                        "no native complete cycle ran: one-slot MoE requests draft through "
+                        "the shared adapter since v0.13.1; use scripts/quality_gate.py"
+                    )
                 ids = _output_ids(output)
                 outputs[prompt_id].append(
                     PromptResult(

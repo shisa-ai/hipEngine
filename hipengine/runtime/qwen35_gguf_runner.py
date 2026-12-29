@@ -30046,6 +30046,8 @@ class Qwen35GGUFResidentSession:
         session's other graphs. Those are captured again before returning.
         """
 
+        from hipengine.runtime.gguf_native_spec_cycle import native_target_attention_mode
+
         tokens = tuple(int(token) for token in input_token_ids)
         capture_prefill_gdn = self._capture_prefill_gdn_for_call(capture_prefill_gdn)
         budget = len(tokens) - 1
@@ -30059,7 +30061,7 @@ class Qwen35GGUFResidentSession:
             if callable(compatible) and compatible(
                 self,
                 context_limit=int(existing.context_limit),
-                bulk_attention_mode="native",
+                bulk_attention_mode=native_target_attention_mode(self, rows=budget + 1),
                 use_wmma_prefill=False,
                 capture_linear_state_rows=True,
                 capture_prefill_gdn=capture_prefill_gdn,
@@ -30082,7 +30084,9 @@ class Qwen35GGUFResidentSession:
             graph = self.capture_native_spec_target_graph(
                 row_tokens,
                 request_id=int(request_id),
-                bulk_attention_mode="native",
+                bulk_attention_mode=native_target_attention_mode(
+                    self, rows=len(row_tokens)
+                ),
                 use_wmma_prefill=False,
                 capture_linear_state_rows=True,
                 capture_prefill_gdn=capture_prefill_gdn,

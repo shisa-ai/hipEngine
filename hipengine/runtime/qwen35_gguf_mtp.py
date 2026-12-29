@@ -1436,6 +1436,8 @@ class Qwen35GGUFTransactionalVerifier:
         ) != "native":
             self.last_device_proposal_fallback_reason = "target_graph_native_policy_miss"
             return False
+        from hipengine.runtime.gguf_native_spec_cycle import native_target_attention_mode
+
         graph = native_target_graph_alias(self.target, budget, device_accept=True)
         if graph is None:
             self.last_device_proposal_fallback_reason = "target_graph_not_cached"
@@ -1451,7 +1453,7 @@ class Qwen35GGUFTransactionalVerifier:
             remaining_decode=(
                 None if remaining_decode is None else int(remaining_decode)
             ),
-            bulk_attention_mode="native",
+            bulk_attention_mode=native_target_attention_mode(self.target, rows=budget + 1),
             use_wmma_prefill=False,
             capture_linear_state_rows=True,
             capture_prefill_gdn=self._declared_capture_mode(),
@@ -1546,8 +1548,11 @@ class Qwen35GGUFTransactionalVerifier:
         gpu_summary: TargetAcceptSummary | None = None
         try:
             if effective_verify_mode == "native":
+                from hipengine.runtime.gguf_native_spec_cycle import native_target_attention_mode
+
                 native_kwargs = {
-                    "bulk_attention_mode": "native",
+                    "bulk_attention_mode": native_target_attention_mode(
+                        self.target, rows=batch.rows),
                     "use_wmma_prefill": False,
                     "capture_linear_state_rows": True,
                     "capture_prefill_gdn": self._declared_capture_mode(),
