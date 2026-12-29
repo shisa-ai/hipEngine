@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import shutil
+import socket
 import threading
 import time
 from urllib import error
@@ -305,5 +306,11 @@ def test_code_answers_cannot_reach_host_files_or_network(tmp_path):
     secret.write_text("x")
     source = f"def f():\n    return open({str(secret)!r}).read()"
     assert code_answers.run(source, "f", [{"args": [], "expected": "x"}])["status"] == "failed"
-    source = "def f():\n    import socket\n    return 1"
-    assert code_answers.run(source, "f", [{"args": [], "expected": 1}])["status"] == "failed"
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        address = server.getsockname()
+        socket.create_connection(address).close()
+        source = f"import socket\ndef f():\n    socket.create_connection({address!r}, 1)\n    return 1"
+        assert code_answers.run(source, "f", [{"args": [], "expected": 1}])["failure"]["kind"] == "exception"
+    # Any module of the standard library is allowed.
+    source = "from numbers import Integral\ndef f():\n    return isinstance(1, Integral)"
+    assert code_answers.run(source, "f", [{"args": [], "expected": True}])["status"] == "passed"
