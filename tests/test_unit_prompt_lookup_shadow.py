@@ -138,10 +138,12 @@ def test_prompt_lookup_shadow_snapshot_replays_pending_proposal() -> None:
     generated = b'{"content": "' + view[:12]
     committed = prompt + tuple(generated)
     before = lookup.snapshot()
+    counters = lookup.diagnostics()
     first = lookup.propose(committed, 8)
     assert first == tuple(view[12:20])
     lookup.observe(4)
     lookup.restore(before)
+    assert lookup.diagnostics() == counters
     assert lookup.propose(committed, 8) == first
     assert lookup.last_match is not None
     assert lookup.resume_point is None

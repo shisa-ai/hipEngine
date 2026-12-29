@@ -102,6 +102,7 @@ class PromptLookupSnapshot:
     proposed_tokens: int
     accepted_tokens: int
     sampled: bool
+    shadow_hits: int = 0
 
 
 def _as_int(value: object, name: str) -> int:
@@ -300,6 +301,12 @@ class PromptLookup:
         return self._request_start
 
     @property
+    def committed_tokens(self) -> int:
+        """History already supplied, including the sampled answer we cannot copy."""
+
+        return len(self._committed)
+
+    @property
     def indexed_tokens(self) -> int:
         """Committed tokens whose continuations may be copied."""
 
@@ -352,6 +359,7 @@ class PromptLookup:
             proposed_tokens=self._proposed_tokens,
             accepted_tokens=self._accepted_tokens,
             sampled=self._sampled,
+            shadow_hits=self._shadow_hits,
         )
 
     def restore(self, snapshot: PromptLookupSnapshot) -> None:
@@ -377,6 +385,7 @@ class PromptLookup:
         self._hit_cycles = snapshot.hit_cycles
         self._proposed_tokens = snapshot.proposed_tokens
         self._accepted_tokens = snapshot.accepted_tokens
+        self._shadow_hits = snapshot.shadow_hits
 
     def propose(self, committed: Sequence[int], max_tokens: int, *, require_full: bool = False) -> tuple[int, ...]:
         """Return up to ``max_tokens`` copied tokens for this committed prefix.
