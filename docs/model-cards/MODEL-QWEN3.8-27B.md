@@ -32,9 +32,9 @@ hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
   --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
 ```
 
-Requests use it by default. It serves one request at a time: a request that
-arrives while others are running joins the ordinary AR batch instead of waiting,
-as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
+Requests use it by default, up to four at a time. They share its weights, and
+each takes about 220 MB for its own draft context. A request that arrives while
+four are running joins the ordinary AR batch instead of waiting, as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
 `"speculative": true` insists on it, and queues or fails rather than fall back.
 Startup loads the drafter. Sampling, penalties, thinking budgets, stops,
 logprobs, JSON mode and tool calls are supported: each verified position is

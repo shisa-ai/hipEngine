@@ -149,6 +149,12 @@ def _configured_provider_is_loaded(config: ServerConfig, engine: Any | None) -> 
     return config.speculative_provider is not None and _engine_supports_speculative(engine)
 
 
+def _provider_max_active_requests(engine: Any | None) -> int:
+    """How many requests the loaded provider drafts for at once; one unless it says more."""
+
+    return max(1, int(_engine_speculative_capabilities(engine).get("max_active_requests") or 1))
+
+
 def _provider_is_automatic(engine: Any | None) -> bool:
     """Whether the loaded provider asks to serve requests that do not name it."""
 

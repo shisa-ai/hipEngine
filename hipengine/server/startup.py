@@ -16,6 +16,7 @@ from hipengine.server.engine_probes import (
     _engine_speculative_mtp_serving_capability,
     _engine_supports_speculative_mtp,
     _provider_is_automatic,
+    _provider_max_active_requests,
 )
 from hipengine.server.metrics import _nested_mapping
 from hipengine.server.metrics_collection import (
@@ -552,8 +553,9 @@ def _speculation_startup_text(
     """
 
     if _configured_provider_is_loaded(config, engine):
-        use = ("default when idle" if _provider_is_automatic(engine)
-               else 'per request, "speculative": true')
+        limit = _provider_max_active_requests(engine)
+        use = ('per request, "speculative": true' if not _provider_is_automatic(engine)
+               else f"default for up to {limit} requests at once" if limit > 1 else "default when idle")
         return f"{config.speculative_provider} ({use})"
     if not capability["serving_route"]:
         return f"MTP unavailable (policy {config.speculative_mtp_serving})"

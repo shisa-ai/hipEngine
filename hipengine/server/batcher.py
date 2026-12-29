@@ -42,6 +42,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_controlled_streaming,
     _engine_supports_independent_generation,
     _engine_supports_stream_many,
+    _provider_max_active_requests,
 )
 from hipengine.server.errors import GenerationQueueRefused, QueueRefusal, SpeculationRefused
 from hipengine.server.mtp_accounting import _mtp_execution_accounting
@@ -242,6 +243,8 @@ class _GenerationBatcher:
         route_name = str(route)
         limit = self._max_active_requests
         route_limit = self._route_max_active_requests.get(route_name)
+        if route_name == _SPECULATIVE_PROVIDER_ROUTE:
+            route_limit = _provider_max_active_requests(self._engine_factory())
         if route_name == _SPECULATIVE_MTP_BATCH_ROUTE:
             # The physical MTP width is capability-owned: a resident adapter
             # publishes its certified bound; engines without one retain the
@@ -536,7 +539,8 @@ class _GenerationBatcher:
         """
 
         engine = self._engine_factory()
-        self._set_stream_dispatch(first, first.dispatch.beside(self._active_requests))
+        self._set_stream_dispatch(first, first.dispatch.beside(
+            self._active_requests, provider_limit=_provider_max_active_requests(engine)))
         if first.stream_queue is None and _engine_supports_independent_generation(engine):
             for item in (first, *self._queue):
                 if item.stream_queue is None:

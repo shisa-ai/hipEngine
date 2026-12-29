@@ -14,6 +14,8 @@ driver.
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -123,7 +125,11 @@ def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
 
 
 class DFlash2NativeDrafter:
-    """Device-resident DFlash2 drafter forward + selector (single request)."""
+    """Device-resident DFlash2 drafter forward + selector for one request.
+
+    ``for_another_request`` gives the drafter of another one. They share the weights and
+    the scratch, so they draft one after another, and each has its own context.
+    """
 
     # DFlash2 attends bidirectionally within the block; DSpine overrides to True
     # for its block-causal attention.
@@ -139,6 +145,10 @@ class DFlash2NativeDrafter:
     _ctx_k_proj = None
     _tap_concat = None
     _tap_fc = None
+    # The drafter that holds the weights, unless this one does. That one counts the others.
+    _lender = None
+    _lent = 0
+    _retired = False
 
     @staticmethod
     def kv_capacity(context: int, window: int, chunk: int, block: int) -> int:
@@ -171,7 +181,10 @@ class DFlash2NativeDrafter:
         max_context_len: int = 4096,
         threads: int = 128,
         quantize_weights: bool = True,
+        own_context: bool = True,
     ) -> None:
+        """Without ``own_context`` it cannot draft itself, only lend its weights."""
+
         if not config.is_dflash2:
             raise ValueError(f"config is not a DFlash2 drafter: {config.architecture!r}")
         self.config = config
@@ -276,8 +289,7 @@ class DFlash2NativeDrafter:
         }
         # Precomputed rotary tables (position * rotary_dim layout).
         self._rope_max = self.max_context_len + self.block_size + 2
-        self._rope_bufs = self._upload_rope(self._rope_max)
-        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
+        self.cos_table, self.sin_table = self._upload_rope(self._rope_max)
 
         # Scratch buffers (block_size rows unless noted).
         hbytes = self.block_size * self.hidden_size * 2
@@ -313,24 +325,68 @@ class DFlash2NativeDrafter:
         self.selector_scores = _buf(self.block_size * self.selector_top_k * 4)
         self.anchor_buf = _buf(4)
 
-        # Projected-context + per-layer context K/V caches. Sliding-window
-        # drafters keep only the resident window; positions stay absolute.
         self.projected_ctx = _buf(self._context_chunk * self.hidden_size * 2)
+        self.ctx_kpos = _buf(self._context_chunk * 4)
+        if own_context:
+            self._open_context()
+
+    def _open_context(self) -> None:
+        """Allocate the per-layer K/V of the target's tokens, as far as attention looks back.
+
+        Sliding-window drafters keep only the resident window; positions stay absolute.
+        """
         # The rows after the context take the drafted block's K/V, so attention
         # reads one contiguous span. The next append overwrites them.
-        kv_rows = self._kv_capacity + self.block_size
-        self.ctx_k = [_buf(kv_rows * self.kv_features * 4) for _ in range(self.num_layers)]
-        self.ctx_v = [_buf(kv_rows * self.kv_features * 2) for _ in range(self.num_layers)]
-        self.ctx_kpos = _buf(self._context_chunk * 4)
-        self.ctx_len = 0
+        self.ctx_k, self.ctx_v = [], []
+        self.reset_context()
+        rows = self._kv_capacity + self.block_size
+        for buffers, width in ((self.ctx_k, 4), (self.ctx_v, 2)):
+            for _ in range(self.num_layers):
+                buffers.append(malloc(rows * self.kv_features * width, runtime=self.runtime))
+                self._bufs.append(buffers[-1])
 
-    def _upload_rope(self, positions: int):
-        buffers = []
+    def for_another_request(self) -> "DFlash2NativeDrafter":
+        """A drafter with an empty context of its own that uses this one's weights and scratch."""
+        lender = self._lender or self
+        if lender._retired:
+            raise RuntimeError("the drafter that holds the weights is closed")
+        lender._ensure_append_scratch()
+        other = copy.copy(lender)
+        other._bufs, other._lender, other._lent = [], lender, 0
+        lender._lent += 1
+        try:
+            other._open_context()
+        except BaseException:
+            other.close()
+            raise
+        return other
+
+    def _ensure_append_scratch(self) -> None:
+        """Allocate what appending target rows needs. Only a drafter that holds weights does it."""
+        if self._ctx_k_proj is None:
+            self._ctx_k_proj = malloc(
+                self._context_chunk * self.kv_features * 4, runtime=self.runtime)
+            self._bufs.append(self._ctx_k_proj)
+        if self._tap_concat is None and getattr(self.config, "target_hidden_concat_size", None):
+            rows, width = self._tap_rows, int(self.config.target_hidden_concat_size)
+            self._tap_concat = malloc(rows * width * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_concat)
+            self._tap_fc = malloc(rows * self.hidden_size * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_fc)
+
+    @property
+    def _tap_rows(self) -> int:
+        return min(self._TAP_CHUNK, self._context_chunk)
+
+    def _upload_rope(self, positions: int) -> list[int]:
+        """The addresses of new tables. Older ones stay until the drafter closes: another request may read them."""
+        tables = []
         for table in _dflash2_rope_tables(positions, self.rope_theta, self.head_dim):
-            buffers.append(malloc(table.nbytes, runtime=self.runtime))
-            self._bufs.append(buffers[-1])
-            self._staged_h2d(buffers[-1].ptr, table)
-        return buffers
+            buffer = malloc(table.nbytes, runtime=self.runtime)
+            self._bufs.append(buffer)
+            self._staged_h2d(buffer.ptr, table)
+            tables.append(buffer.ptr)
+        return tables
 
     def grow_context(self, max_context_len: int) -> bool:
         """Extend the position range in place when the window's K/V geometry allows it.
@@ -346,18 +402,28 @@ class DFlash2NativeDrafter:
         if (self.sliding_window <= 0 or chunk != self._context_chunk
                 or capacity != self._kv_capacity):
             return False
-        self.runtime.device_synchronize()
-        old, rope_max = self._rope_bufs, context + self.block_size + 2
-        self._rope_bufs = self._upload_rope(rope_max)
-        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
-        self._rope_max, self.max_context_len = rope_max, context
-        for buffer in old:
-            self._bufs.remove(buffer)
-            free(buffer, runtime=self.runtime)
+        lender, positions = self._lender or self, context + self.block_size + 2
+        if positions > lender._rope_max:
+            # At least twice as long, so all the older tables together are no larger than the new ones.
+            positions = max(positions, 2 * lender._rope_max)
+            lender.cos_table, lender.sin_table = lender._upload_rope(positions)
+            lender._rope_max = positions
+        self._rope_max, self.cos_table, self.sin_table = lender._rope_max, lender.cos_table, lender.sin_table
+        self.max_context_len = context
         return True
 
     def close(self) -> None:
-        if getattr(self, '_loom_draft', None):
+        """Release the context, and the weights once no other request drafts with them."""
+        again, self._retired, lender = self._retired, True, self._lender
+        if not self._lent:
+            self._release()
+        if lender is not None and not again:
+            lender._lent -= 1
+            if lender._retired and not lender._lent:
+                lender._release()
+
+    def _release(self) -> None:
+        if self._lender is None and getattr(self, '_loom_draft', None):
             self._loom_draft[1].close()
             self._loom_draft = None
         for buf in self._bufs:
@@ -586,10 +652,7 @@ class DFlash2NativeDrafter:
         kpos_ptr = self.ctx_kpos.ptr
         # WMMA dense amortizes the weight read over the appended rows, and both
         # outputs land in place: no per-layer scratch allocation or copy.
-        if self._ctx_k_proj is None:
-            self._ctx_k_proj = malloc(
-                self._context_chunk * self.kv_features * 4, runtime=self.runtime)
-            self._bufs.append(self._ctx_k_proj)
+        self._ensure_append_scratch()
         for layer in range(self.num_layers):
             prefix = f"layers.{layer}.self_attn"
             dflash_dense_bf16_to_f32_wmma(
@@ -706,12 +769,8 @@ class DFlash2NativeDrafter:
         width = len(taps) * hidden
         if width != int(self.config.target_hidden_concat_size):
             raise ValueError("target tap count does not match the drafter's fc input")
-        chunk = min(self._TAP_CHUNK, self._context_chunk)
-        if self._tap_concat is None:
-            self._tap_concat = malloc(chunk * width * 2, runtime=self.runtime)
-            self._bufs.append(self._tap_concat)
-            self._tap_fc = malloc(chunk * hidden * 2, runtime=self.runtime)
-            self._bufs.append(self._tap_fc)
+        chunk = self._tap_rows
+        self._ensure_append_scratch()
         row_bytes = hidden * (4 if tap_dtype == "fp32" else 2)
         for offset in range(0, int(rows), chunk):
             take = min(chunk, int(rows) - offset)

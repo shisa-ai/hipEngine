@@ -372,3 +372,42 @@ def test_a_drafter_for_another_target_is_refused_before_its_weights_load(monkeyp
 def test_provider_declares_the_request_sizes_it_can_run(monkeypatch):
     limits = _unloaded_provider(monkeypatch).capabilities()["request_limits"]
     assert limits == {"min_prompt_tokens": 4, "workspace_tokens": 10, "max_context_tokens": 4096}
+
+
+def test_requests_draft_with_weights_that_were_loaded_once(monkeypatch, tmp_path):
+    from hipengine.generation import qwen35_gguf_dflash2 as provider_module
+    from hipengine.speculative import dflash2_native
+
+    made, closed = [], []
+
+    class Drafter:
+        def __init__(self, config, weights, *, runtime, max_context_len, own_context):
+            assert weights == {"w": 1} and not own_context
+            self.context, self.lent = max_context_len, 0
+            made.append(self)
+
+        def grow_context(self, context):
+            return context <= 1000  # Longer ones need other buffers.
+
+        def for_another_request(self):
+            self.lent += 1
+            return (self, self.lent)
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(dflash2_native, "DFlash2NativeDrafter", Drafter)
+    provider = provider_module.Qwen35DFlash2TextProvider(
+        NS(prefix_cache_mode="off"), NS(provider="dflash2", draft_model=tmp_path, candidate_budget=7))
+    reads = []
+    provider._read_weights = lambda: reads.append(1) or {"w": 1}
+    provider._drafter_config = lambda: None
+    session = NS(runtime=None)
+    provider._ensure_loaded()
+    first = provider._make_native(session, 500)
+    provider._ensure_loaded()
+    assert provider._make_native(session, 800) == (first[0], 2) and len(made) == len(reads) == 1
+    assert provider._weights is None  # The host copy is gone once they are on the device.
+    assert provider._make_native(session, 2000)[0] is made[1] and closed == [made[0]] and len(reads) == 2
+    provider.close()
+    assert closed == made
