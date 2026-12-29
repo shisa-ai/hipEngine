@@ -193,6 +193,14 @@ The 16-key schedule won eight of nine timing passes. In the fresh reverse-order 
 
 On the 39 equal-length requests, the integrated fast path reached **127.52 decode tokens/s** (181.34 canonical, 112.66 held-out). Wall time was 46.494 s versus Citri's 41.887 s. Of the 4.608 s difference, 4.584 s came from round time. This is a separate integrated run, excluding only the Rust copy prompt. The timing decision above includes all samples from the four-arm trial.
 
+### Prepare INT8 activations inside the producers
+
+The [normalization kernel](../../benchmarks/experiments/2026-12-29-glimmer-norm-int8-fP2h1u24F60a.md) stages each rounded row in shared memory. One wave then writes the codes, sum and scale for each group of 256. Keeping the values in registers instead made the reductions span eight waves and slowed generation. The [SwiGLU producer](../../benchmarks/experiments/2026-12-29-glimmer-silu-int8-1hAuU1SbBcH2.md) computes and quantizes each group in a single wave. Both preserve the old BF16 rounding points. A mixed group still gets a BF16 buffer for its non-integer readers.
+
+[Combining both changes](../../benchmarks/experiments/2026-12-29-glimmer-producer-handoff-sSSulQ2iB3TE.md) reduced the captured target tree from 738 to 582 dispatches and eliminated five more launches per draft. The first comparison took 48.018 → 47.435 s. The reverse-order confirmation took 47.919 → 47.334 s. All six passes improved, with the same 1,185 rounds per arm in each comparison. The integrated run reproduced all 42 previous fast outputs and 42 production controls.
+
+On 39 matched requests, hipEngine reached **129.68 decode tokens/s** (183.97 canonical, 114.65 held-out) versus Citri's 145.19. It took 45.873 s versus 41.887 s. The remaining 3.987 s breaks down into 3.930 s for slower rounds, 0.181 s for six extra rounds and a 0.124 s advantage outside decode. This comparison uses equal lengths, not equal generated text.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

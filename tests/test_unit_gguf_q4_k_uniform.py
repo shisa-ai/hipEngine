@@ -103,6 +103,25 @@ def test_uniform_integer_kernel_registration_and_index_limits():
             quant.uniform_q4_k_project(0, 0, 0, 16, 256, outputs)
 
 
+def test_uniform_producers_validate_before_launch():
+    from hipengine.kernels.registry import resolve
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    def producer(name):
+        return resolve(backend='hip_gfx1100', layer='quantize', quant=UNIFORM_WMMA,
+                       variant=name + '_group_int8')
+
+    silu, norm = producer('silu'), producer('norm')
+    for rows, k in [(0, 256), (7, 257), (1 << 19, 4096)]:
+        with pytest.raises(ValueError):
+            silu(1, 2, 3, rows, k)
+        with pytest.raises(ValueError):
+            norm(1, 2, 3, 4, 5, 6, rows, k, 1e-5, 1e-6)
+    for out, k in [(5, 8448), (1, 256), (2, 6656), (6, 8192)]:
+        with pytest.raises(ValueError):
+            norm(1, 2, 3, 4, out, 6, 16, k, 1e-5, 1e-6)
+
+
 def test_grouped_integer_projection_validates_all_segments_before_launch():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, project_group_bf16
     from hipengine.kernels.registry import resolve

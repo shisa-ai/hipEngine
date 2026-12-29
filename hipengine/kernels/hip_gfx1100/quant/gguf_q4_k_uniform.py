@@ -1,5 +1,6 @@
 """INT8 matrix projection for uniform 256-element GGUF Q4_K blocks."""
 import ctypes
+import hashlib
 from functools import lru_cache, partial
 from pathlib import Path
 
@@ -12,11 +13,18 @@ from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 _P, _I = ctypes.c_void_p, ctypes.c_int
 
 
+def uniform_group_flags():
+    # The build cache keys translation units but not their local includes.
+    tag = hashlib.sha256(Path(__file__).with_suffix('.h').read_bytes()).hexdigest()
+    return (f'-DHIPENGINE_UNIFORM_GROUP_TAG=0x{tag[:16]}ULL',)
+
+
 @lru_cache(maxsize=1)
 def _library():
     # The prefill profile lets INT8 workgroups span both compute units.
     return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='gguf_q4_k_uniform',
-                     profile='prefill', output_name='gguf_q4_k_uniform.so', load=True)
+                     profile='prefill', output_name='gguf_q4_k_uniform.so', load=True,
+                     extra_flags=uniform_group_flags())
 
 
 @lru_cache(maxsize=1)
@@ -38,6 +46,29 @@ def prepare(x, scratch, rows, hidden, *, stream=0, runtime=None):
     workspace_bytes(rows, hidden)
     fn = signed_kernel_fn(_library(), 'uniform_prepare', (_P, _P, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(x, scratch, rows, hidden, stream)))
+
+
+def prepare_silu(gate, up, scratch, rows, hidden, *, stream=0, runtime=None):
+    """Quantize rounded BF16 SwiGLU products without materializing the matrix."""
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import _library as glue
+
+    workspace_bytes(rows, hidden)
+    fn = signed_kernel_fn(glue(), 'glimmer_silu_int8', (_P, _P, _P, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(gate, up, scratch, rows, hidden, stream)))
+
+
+def prepare_norm(branch, residual, post, pre, out, scratch, rows, hidden, post_eps, pre_eps,
+                 *, stream=0, runtime=None):
+    """Preserve the residual; prepare the following normalized projection input."""
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import _library as glue
+
+    workspace_bytes(rows, hidden)
+    if hidden > 8192 or out in (branch, residual, scratch) or scratch in (branch, residual):
+        raise ValueError('expected disjoint outputs and at most 8192 columns')
+    fn = signed_kernel_fn(glue(), 'glimmer_norm_int8',
+                          (_P, _P, _P, _P, _P, _P, _I, _I, ctypes.c_float, ctypes.c_float, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(branch, residual, post, pre, out, scratch,
+                                               rows, hidden, post_eps, pre_eps, stream)))
 
 
 def project(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
@@ -119,3 +150,5 @@ register(KernelKey('hip_gfx1100', 'linear_group', UNIFORM_WMMA, RESIDENT_VARIANT
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'group_int8'), prepare, replace=True)
+register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'silu_group_int8'), prepare_silu, replace=True)
+register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'norm_group_int8'), prepare_norm, replace=True)

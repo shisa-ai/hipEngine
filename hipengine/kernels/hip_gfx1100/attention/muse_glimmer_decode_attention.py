@@ -22,16 +22,20 @@ _P, _I64, _F = ctypes.c_void_p, ctypes.c_int64, ctypes.c_float
 
 
 def build_muse_glimmer_decode_attention(*, load=True, require_cached=False, compiler_version=None):
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import uniform_group_flags
+
     return build_hip(sources=[_SOURCE], family='muse_glimmer_decode_attention',
                      profile='decode', output_name='muse_glimmer_decode_attention.so',
-                     load=load, require_cached=require_cached,
+                     extra_flags=uniform_group_flags(), load=load, require_cached=require_cached,
                      compiler_version=compiler_version)
 
 
 def plan_muse_glimmer_decode_attention_build(**kwargs):
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import uniform_group_flags
+
     return plan_hip_build(sources=[_SOURCE], family='muse_glimmer_decode_attention',
                           profile='decode', output_name='muse_glimmer_decode_attention.so',
-                          **kwargs)
+                          extra_flags=uniform_group_flags(), **kwargs)
 
 
 @lru_cache(maxsize=1)

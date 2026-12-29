@@ -222,6 +222,72 @@ def test_uniform_verifier_groups_full_tiles_only(rows, count, enabled):
         assert project.call_count == count
 
 
+@pytest.mark.parametrize('rows,k,uniform,registered,fused', [
+    (1, 256, True, True, True), (16, 19968, True, True, True), (17, 256, True, True, False),
+    (7, 256, False, True, False), (16, 512, True, False, False), (3, 20224, True, True, False),
+])
+def test_silu_projects_only_when_down_can_consume_scratch(rows, k, uniform, registered, fused):
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    weight = Mock()
+    weight.spec.uniform_t16 = uniform
+    weight.allocation.return_value.tensor.ptr = 20
+    act = Mock()
+    v = UniformVerifier(Mock(), Mock(), 11, 16, 19968, 512, prepare_silu=act if registered else None)
+    kw = dict(stream=52, runtime=Mock())
+    assert v.silu_down(weight, 1, 2, 3, rows, k, 512, **kw) is fused
+    v.prepare.assert_not_called()
+    if fused:
+        act.assert_called_once_with(1, 2, 11, rows, k, **kw)
+        v.project.assert_called_once_with(11, 20, 3, rows, k, 512, **kw)
+    else:
+        act.assert_not_called()
+        v.project.assert_not_called()
+
+
+@pytest.mark.parametrize('k,rows,uniform,enabled,fused', [
+    (6656, 16, [True, True, True, True], True, True), (7936, 15, [True, True], True, True),
+    (8192, 17, [True], True, True), (8448, 16, [True, True], True, False),
+    (256, 4, [True, False, True], True, False), (512, 16, [True, True], False, False),
+])
+def test_verify_residual_preserves_bf16_for_mixed_consumers(monkeypatch, k, rows, uniform, enabled, fused):
+    from hipengine.kernels.hip_gfx1100.attention import muse_glimmer_decode_attention as mod
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+
+    session = object.__new__(Session)
+    session.backend = 'hip_gfx1100'
+    session.config = SimpleNamespace(rms_eps=1e-5, post_norm_eps=1e-6)
+    session._exact_multirow = True
+    session._linear = Mock()
+    norm, basic = Mock(), Mock()
+    monkeypatch.setattr(mod, 'muse_glimmer_add_rmsnorm_rmsnorm', basic)
+    v = session._int8_verify = UniformVerifier(Mock(), Mock(), 123, 32, 8448, 512, Mock(),
+                                              prepare_norm=norm if enabled else None)
+    kw = dict(stream=71, runtime=Mock())
+    items = []
+    for i, valid in enumerate(uniform):
+        w = Mock()
+        w.spec.uniform_t16 = valid
+        w.allocation.return_value.tensor.ptr = 100 + i
+        items.append((w, 21 + i, 64))
+    boundary = (1, 2, 3, 4, 5)
+    session._block_linears(7, k, items, rows=rows, kw=kw, boundary=boundary)
+    if fused:
+        norm.assert_called_once_with(*boundary, 123, rows, k, 1e-6, 1e-5, **kw)
+        basic.assert_not_called()
+        v.prepare.assert_not_called()
+    else:
+        norm.assert_not_called()
+        basic.assert_called_once_with(*boundary, 7, rows=rows, hidden_size=k, post_eps=1e-6, pre_eps=1e-5, **kw)
+        v.prepare.assert_called_once_with(7, 123, rows, k, **kw)
+    assert session._linear.call_count == uniform.count(False)
+    assert v.project.call_count + v.project_group.call_count * len(items) == sum(uniform)
+    if v.project.called:
+        assert all(c.args[0] == 123 and c.kwargs == kw for c in v.project.call_args_list)
+    else:
+        assert v.project_group.call_args.args[0] == 123 and v.project_group.call_args.kwargs == kw
+
+
 def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
     from hipengine.runtime import muse_glimmer as module
     from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec

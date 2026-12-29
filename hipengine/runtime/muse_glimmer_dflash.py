@@ -644,11 +644,15 @@ class MuseGlimmerDFlashDrafter:
                 (p + "ffn_gate.weight", self.ff_gate.ptr, cfg.n_ff),
                 (p + "ffn_up.weight", self.ff_up.ptr, cfg.n_ff),
             ), verifier)
-            silu_mul_separate_out_bf16(
-                self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff,
-                runtime=rt,
-            )
-            linear(self.ff_act.ptr, p + "ffn_down.weight", self.ff_out.ptr, tokens, cfg.n_ff, h)
+            down = p + 'ffn_down.weight'
+            if verifier is None or not verifier.silu_down(
+                self._weight(down), self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr,
+                tokens, cfg.n_ff, h, runtime=rt,
+            ):
+                silu_mul_separate_out_bf16(
+                    self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, runtime=rt,
+                )
+                linear(self.ff_act.ptr, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
             if use_conv:
                 dflash2_grouped_conv_f32base(
                     self.ff_out.ptr, ffn_dynamic,

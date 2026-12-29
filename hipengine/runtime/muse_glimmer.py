@@ -120,10 +120,21 @@ class UniformVerifier:
     max_k: int
     max_n: int
     project_group: Callable | None = None
+    prepare_silu: Callable | None = None
+    prepare_norm: Callable | None = None
 
     def fits(self, weight, rows, k, n):
         return (weight.spec.uniform_t16 and rows <= self.max_rows
                 and k <= self.max_k and n <= self.max_n)
+
+    def silu_down(self, weight, gate, up, out, rows, k, n, *, stream=0, runtime):
+        """Consume the rounded SwiGLU product immediately, or leave BF16 to the caller."""
+        if self.prepare_silu is None or not self.fits(weight, rows, k, n):
+            return False
+        self.prepare_silu(gate, up, self.work, rows, k, stream=stream, runtime=runtime)
+        self.project(self.work, weight.allocation('tiles').tensor.ptr, out,
+                     rows, k, n, stream=stream, runtime=runtime)
+        return True
 
     def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
         if not prepared:
@@ -217,10 +228,17 @@ class MuseGlimmerResidentSession:
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
             scratch = self._scratch.alloc(work_bytes, self.runtime)
             quant = eligible[0].spec.quant_key
-            group = None
-            if is_registered(KernelKey(self.backend, 'linear_group', quant, variant)):
-                group = resolve(backend=self.backend, layer='linear_group', quant=quant, variant=variant)
-            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n, group)
+            def optional(layer, name):
+                if is_registered(KernelKey(self.backend, layer, quant, name)):
+                    return resolve(backend=self.backend, layer=layer, quant=quant, variant=name)
+                return None
+
+            self._uniform_workspace = UniformVerifier(
+                prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n,
+                project_group=optional('linear_group', variant),
+                prepare_silu=optional('quantize', 'silu_group_int8'),
+                prepare_norm=optional('quantize', 'norm_group_int8'),
+            )
         self._int8_verify = self._uniform_workspace
         try:
             yield
@@ -969,7 +987,6 @@ class MuseGlimmerResidentSession:
         """
 
         from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-            muse_glimmer_add_rmsnorm_rmsnorm,
             muse_glimmer_decode_attention_shared,
             muse_glimmer_qk_norm_rope_kv_append,
         )
@@ -992,6 +1009,7 @@ class MuseGlimmerResidentSession:
         gemma4_rmsnorm_f32w_bf16(
             src.ptr, self.loaded.ptr("blk.0.attn_norm.weight"), self.normed.ptr,
             tokens, hidden, cfg.rms_eps, **kw)
+        self._attention_linears('blk.0.', tokens, kw)
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
@@ -1000,7 +1018,6 @@ class MuseGlimmerResidentSession:
                 bf16_to_f32(
                     src.ptr, self._vg_tap_buf.ptr + slot * tokens * hidden * 4,
                     tokens * hidden, **kw)
-            self._attention_linears(p, tokens, kw)
             k_cache, v_cache = self._kv[layer]
             muse_glimmer_qk_norm_rope_kv_append(
                 self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
@@ -1024,34 +1041,7 @@ class MuseGlimmerResidentSession:
             self._linear(self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
                          self.attn_proj.ptr, tokens, q_dim, hidden,
                          output_dtype="bf16", backend=self.backend, **kw)
-            muse_glimmer_add_rmsnorm_rmsnorm(
-                self.attn_proj.ptr, src.ptr,
-                self.loaded.ptr(p + "post_attention_norm.weight"),
-                self.loaded.ptr(p + "ffn_norm.weight"), dst.ptr, self.normed.ptr,
-                rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                pre_eps=cfg.rms_eps, **kw)
-            src, dst = dst, src
-            self._ffn_linears(p, tokens, kw)
-            silu_mul_separate_out_bf16(
-                self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, **kw)
-            self._linear(self.loaded.weight(p + "ffn_down.weight"), self.ff_act.ptr,
-                         self.ff_out.ptr, tokens, cfg.n_ff, hidden,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            next_norm = (
-                f"blk.{layer + 1}.attn_norm.weight"
-                if layer + 1 < cfg.n_layers else "output_norm.weight"
-            )
-            muse_glimmer_add_rmsnorm_rmsnorm(
-                self.ff_out.ptr, src.ptr,
-                self.loaded.ptr(p + "post_ffw_norm.weight"),
-                self.loaded.ptr(next_norm), dst.ptr, self.normed.ptr,
-                rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                pre_eps=cfg.rms_eps, **kw)
-            src, dst = dst, src
-        # output_norm already landed in ``normed`` at the last residual boundary.
-        self._linear(self.loaded.weight("output.weight"), self.normed.ptr,
-                     self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
-                     output_dtype="bf16", backend=self.backend, **kw)
+            self._verify_ffn(layer, src, dst, tokens, kw)
         if tree:
             return  # Greedy tree replay applies the logit transform in argmax.
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
@@ -1479,13 +1469,12 @@ class MuseGlimmerResidentSession:
             tap_buf = malloc(tokens * n_taps * hidden * 4, runtime=rt)
 
         if self._exact_multirow:
-            # Fused verify: the first attn pre-norm is standalone; every later
-            # pre-norm is produced by the previous layer's fused residual
-            # boundary (add_rmsnorm_rmsnorm), mirroring the decode graph.
+            # Later attention projections consume the preceding residual boundary.
             gemma4_rmsnorm_f32w_bf16(
                 src.ptr, self.loaded.ptr("blk.0.attn_norm.weight"), self.normed.ptr,
                 tokens, hidden, cfg.rms_eps, runtime=rt,
             )
+            self._attention_linears('blk.0.', tokens, {'runtime': rt})
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
@@ -1503,8 +1492,8 @@ class MuseGlimmerResidentSession:
                     src.ptr, self.loaded.ptr(p + "attn_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            with prefill_f16_staged_group():
-                self._attention_linears(p, tokens, {"runtime": rt})
+                with prefill_f16_staged_group():
+                    self._attention_linears(p, tokens, {"runtime": rt})
             k_cache, v_cache = self._kv[layer]
             # Fused decode glue: Q/K head-norm + rotary + K/V append in one
             # launch, bit-identical per row to the unfused chain. Rotated Q
@@ -1576,29 +1565,18 @@ class MuseGlimmerResidentSession:
                 backend=self.backend, runtime=rt,
             )
             if self._exact_multirow:
-                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                    muse_glimmer_add_rmsnorm_rmsnorm,
-                )
-                muse_glimmer_add_rmsnorm_rmsnorm(
-                    self.attn_proj.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_attention_norm.weight"),
-                    self.loaded.ptr(p + "ffn_norm.weight"), dst.ptr, self.normed.ptr,
-                    rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                    pre_eps=cfg.rms_eps, runtime=rt,
-                )
-            else:
-                gemma4_add_rmsnorm_scale_bf16(
-                    self.attn_proj.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_attention_norm.weight"), 0,
-                    dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
-                )
+                self._verify_ffn(layer, src, dst, tokens, {'runtime': rt})
+                continue
+            gemma4_add_rmsnorm_scale_bf16(
+                self.attn_proj.ptr, src.ptr,
+                self.loaded.ptr(p + "post_attention_norm.weight"), 0,
+                dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
+            )
             src, dst = dst, src
-
-            if not self._exact_multirow:
-                gemma4_rmsnorm_f32w_bf16(
-                    src.ptr, self.loaded.ptr(p + "ffn_norm.weight"), self.normed.ptr,
-                    tokens, hidden, cfg.rms_eps, runtime=rt,
-                )
+            gemma4_rmsnorm_f32w_bf16(
+                src.ptr, self.loaded.ptr(p + "ffn_norm.weight"), self.normed.ptr,
+                tokens, hidden, cfg.rms_eps, runtime=rt,
+            )
             with prefill_f16_staged_group():
                 self._ffn_linears(p, tokens, {"runtime": rt})
             silu_mul_separate_out_bf16(
@@ -1610,24 +1588,11 @@ class MuseGlimmerResidentSession:
                 self.ff_out.ptr, tokens, cfg.n_ff, hidden,
                 backend=self.backend, runtime=rt,
             )
-            if self._exact_multirow:
-                next_norm = (
-                    f"blk.{layer + 1}.attn_norm.weight"
-                    if layer + 1 < cfg.n_layers else "output_norm.weight"
-                )
-                muse_glimmer_add_rmsnorm_rmsnorm(
-                    self.ff_out.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_ffw_norm.weight"),
-                    self.loaded.ptr(next_norm), dst.ptr, self.normed.ptr,
-                    rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                    pre_eps=cfg.rms_eps, runtime=rt,
-                )
-            else:
-                gemma4_add_rmsnorm_scale_bf16(
-                    self.ff_out.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_ffw_norm.weight"), 0,
-                    dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
-                )
+            gemma4_add_rmsnorm_scale_bf16(
+                self.ff_out.ptr, src.ptr,
+                self.loaded.ptr(p + "post_ffw_norm.weight"), 0,
+                dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
+            )
             src, dst = dst, src
 
         self._record_history(ids, position_offset)
@@ -1635,19 +1600,17 @@ class MuseGlimmerResidentSession:
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         if all_logits:
-            # Every block row feeds the verification head. Fused verify already
-            # produced output_norm into ``normed`` at the last residual
-            # boundary; prefill computes it here.
+            # Verification projected the head at the last residual boundary.
             if not self._exact_multirow:
                 gemma4_rmsnorm_f32w_bf16(
                     src.ptr, self.loaded.ptr("output_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            self._linear(
-                self.loaded.weight("output.weight"), self.normed.ptr,
-                self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
-                output_dtype="bf16", backend=self.backend, runtime=rt,
-            )
+                self._linear(
+                    self.loaded.weight("output.weight"), self.normed.ptr,
+                    self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
+                    output_dtype="bf16", backend=self.backend, runtime=rt,
+                )
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
 
             logits_buf = malloc(tokens * cfg.vocab_size * 4, runtime=rt)
@@ -1734,31 +1697,72 @@ class MuseGlimmerResidentSession:
     _FFN_GROUP_WAVES = 2
     _FFN_DOWN_WAVES = 8
 
-    def _attention_linears(self, prefix, rows, kw):
+    def _verify_ffn(self, layer, src, dst, rows, kw):
+        """Consume each boundary in place. Two residual adds leave the next tap in src."""
+        cfg = self.config
+        p = f'blk.{layer}.'
+        self._ffn_linears(p, rows, kw, boundary=(
+            self.attn_proj.ptr, src.ptr, self.loaded.ptr(p + 'post_attention_norm.weight'),
+            self.loaded.ptr(p + 'ffn_norm.weight'), dst.ptr,
+        ))
+        down = self.loaded.weight(p + 'ffn_down.weight')
+        verifier = self._int8_verify
+        if verifier is None or not verifier.silu_down(
+            down, self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd, **kw,
+        ):
+            silu_mul_separate_out_bf16(self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, rows, cfg.n_ff, **kw)
+            self._linear(down, self.ff_act.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd,
+                         backend=self.backend, **kw)
+        last = layer + 1 == cfg.n_layers
+        following = f'blk.{layer + 1}.'
+        boundary = (self.ff_out.ptr, dst.ptr, self.loaded.ptr(p + 'post_ffw_norm.weight'),
+                    self.loaded.ptr('output_norm.weight' if last else following + 'attn_norm.weight'), src.ptr)
+        if last:
+            head = (self.loaded.weight('output.weight'), self.logits_bf16.ptr, cfg.vocab_size)
+            self._block_linears(self.normed.ptr, cfg.n_embd, (head,), rows=rows, kw=kw, boundary=boundary)
+        else:
+            self._attention_linears(following, rows, kw, boundary=boundary)
+
+    def _attention_linears(self, prefix, rows, kw, *, boundary=None):
         cfg = self.config
         self._block_linears(self.normed.ptr, cfg.n_embd, (
             (self.loaded.weight(prefix + "attn_q.weight"), self.q_bf16.ptr, cfg.qkv_dim),
             (self.loaded.weight(prefix + "attn_k.weight"), self.k_bf16.ptr, cfg.kv_dim),
             (self.loaded.weight(prefix + "attn_v.weight"), self.v_bf16.ptr, cfg.kv_dim),
             (self.loaded.weight(prefix + "attn_gate.weight"), self.gate_bf16.ptr, cfg.qkv_dim),
-        ), rows=rows, kw=kw)
+        ), rows=rows, kw=kw, boundary=boundary)
 
-    def _ffn_linears(self, prefix, rows, kw):
+    def _ffn_linears(self, prefix, rows, kw, *, boundary=None):
         cfg = self.config
         self._block_linears(self.normed.ptr, cfg.n_embd, (
             (self.loaded.weight(prefix + "ffn_gate.weight"), self.ff_gate.ptr, cfg.n_ff),
             (self.loaded.weight(prefix + "ffn_up.weight"), self.ff_up.ptr, cfg.n_ff),
-        ), rows=rows, kw=kw)
+        ), rows=rows, kw=kw, boundary=boundary)
 
-    def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
+    def _block_linears(self, x_ptr, in_features, items, *, rows, kw, boundary=None):
         verifier = self._int8_verify if self._exact_multirow else None
-        if (verifier is not None and verifier.project_group is not None and rows == 16
-                and 2 <= len(items) <= 4 and all(w.spec.uniform_t16 for w, _, _ in items)):
+        uniform = verifier is not None and all(verifier.fits(w, rows, in_features, n) for w, _, n in items)
+        prepared = False
+        if boundary is not None:
+            # A mixed group still needs BF16. Never consume stale x_ptr after
+            # the producer has written only the prepared activation workspace.
+            cfg = self.config
+            if uniform and verifier.prepare_norm is not None and in_features <= 8192:
+                verifier.prepare_norm(*boundary, verifier.work, rows, in_features,
+                                      cfg.post_norm_eps, cfg.rms_eps, **kw)
+                prepared = True
+            else:
+                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                    muse_glimmer_add_rmsnorm_rmsnorm,
+                )
+                muse_glimmer_add_rmsnorm_rmsnorm(*boundary, x_ptr, rows=rows, hidden_size=in_features,
+                                                 post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw)
+        if uniform and verifier.project_group is not None and rows == 16 and 2 <= len(items) <= 4:
             segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
-            verifier.prepare(x_ptr, verifier.work, rows, in_features, **kw)
+            if not prepared:
+                verifier.prepare(x_ptr, verifier.work, rows, in_features, **kw)
             verifier.project_group(verifier.work, segments, rows, in_features, **kw)
             return
-        prepared = False
         for weight, out_ptr, n in items:
             if verifier is not None and weight.spec.uniform_t16:
                 verifier.linear(weight, x_ptr, out_ptr, rows, in_features, n, prepared=prepared, **kw)

@@ -431,6 +431,22 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         project = UniformVerifier.linear
         injections = []
         features = []
+        fused = set()
+        down = UniformVerifier.silu_down
+
+        def track_down(self, *args, **kwargs):
+            used = down(self, *args, **kwargs)
+            if used:
+                _, gate, up, *_ = args
+                if gate == drafter.ff_gate.ptr:
+                    assert up == drafter.ff_up.ptr
+                    fused.add('draft')
+                else:
+                    assert (gate, up) == (session.ff_gate.ptr, session.ff_up.ptr)
+                    fused.add('target')
+            return used
+
+        monkeypatch.setattr(UniformVerifier, 'silu_down', track_down)
 
         def track(self, weight, x, *args, **kwargs):
             if x == drafter._inj_feat.ptr:
@@ -444,6 +460,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
+        assert fused == {'target', 'draft'}
         assert features and all(0 < rows <= 16 for rows in features)
         # Only rounds with another draft ahead need generated features.
         assert sum(features) < len(first.generated_token_ids) - 1
@@ -496,13 +513,39 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert resumed.generated_token_ids == ordinary.generated_token_ids
         injections.clear()
         features.clear()
+        fused.clear()
         sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
         ar, = llm.generate_detailed([ids], sample)
         spec, = llm.generate_speculative_detailed([ids], sample)
         assert ar.generated_token_ids == spec.generated_token_ids
         assert 'target_draws' in spec.telemetry.decode_state.execution_path
-        assert not injections and not features
+        assert not injections and not features and not fused
         assert native.launches == cold.launches
+
+        # Bypass the graph cache for the unfused oracle so it cannot
+        # accidentally replay the very graph under test.
+        from dataclasses import replace
+
+        import numpy as np
+
+        session.reset()
+        session.prefill(ids)
+        taps = tuple(drafter.config.target_layers)
+        for width in (1, 7, 16, 17):
+            block = np.asarray(first.generated_token_ids[:width], dtype=np.int64)
+            before = session.verify_launches.copy()
+            with session.uniform_verification(gen.uniform_verify_variant):
+                actual = session.verify_with_taps(block, taps)
+                session.truncate(len(ids))
+                session._int8_verify = replace(session._int8_verify, prepare_norm=None, prepare_silu=None)
+                expected = session._forward_block(block, position_offset=len(ids), tap_layers=taps,
+                                                  all_logits=True, exact_multirow=True)
+                session.truncate(len(ids))
+            stats = session.verify_graph_stats(before)
+            assert not stats['fallback']
+            assert stats['launches'] == {'hipgraph': int(width > 1), 'pm4': 0, 'aql': 0}
+            for a, b in zip(actual, expected, strict=True):
+                np.testing.assert_array_equal(a, b)
     assert native.closed and context.closed and not context.children
 
 

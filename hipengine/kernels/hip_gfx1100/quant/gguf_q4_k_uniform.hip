@@ -3,37 +3,22 @@
 // INT8 scale and one integer sum per 256 values, shared across projections.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "gguf_q4_k_uniform.h"
 
 namespace {
 using I4 = int __attribute__((ext_vector_type(4)));
 using I8 = int __attribute__((ext_vector_type(8)));
 
-__global__ void prepare_groups(const uint16_t* x, signed char* a, int* sums,
-                               float* scales, int groups) {
+__global__ void prepare_groups(const uint16_t* x, signed char* a, int groups) {
     const int lane = threadIdx.x % 32;
     const int group = blockIdx.x * 4 + threadIdx.x / 32;
     if (group >= groups) return;
     const int start = group * 256 + lane;
-    float values[8], peak = 0.f;
+    float values[8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < 8; ++j)
         values[j] = __uint_as_float(unsigned(x[start + j * 32]) << 16);
-        peak = fmaxf(peak, fabsf(values[j]));
-    }
-    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
-    const float scale = fmaxf(peak / 127.f, 0x1p-24f);
-    int sum = 0;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int q = max(-127, min(127, __float2int_rn(values[j] / scale)));
-        a[start + j * 32] = q;
-        sum += q;
-    }
-    for (int d = 16; d; d >>= 1) sum += __shfl_down(sum, d, 32);
-    if (!lane) {
-        sums[group] = sum;
-        scales[group] = scale;
-    }
+    uniform_write_group(values, a, group, groups);
 }
 
 // In the shared decode/prefill layout each byte pairs adjacent outputs.
@@ -206,9 +191,7 @@ void launch(const signed char* a, const unsigned* w, Out* out,
 
 extern "C" int uniform_prepare(const uint16_t* x, signed char* a, int m, int k, hipStream_t stream) {
     const int groups = m * (k / 256);
-    auto sums = reinterpret_cast<int*>(a + m * k);
-    auto scales = reinterpret_cast<float*>(sums + groups);
-    prepare_groups<<<(groups + 3) / 4, 128, 0, stream>>>(x, a, sums, scales, groups);
+    prepare_groups<<<(groups + 3) / 4, 128, 0, stream>>>(x, a, groups);
     return hipGetLastError();
 }
 

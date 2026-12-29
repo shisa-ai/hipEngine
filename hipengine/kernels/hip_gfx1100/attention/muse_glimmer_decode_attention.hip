@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "../quant/gguf_q4_k_uniform.h"
 
 #define GLIMMER_HEAD_DIM 128
 
@@ -636,17 +637,17 @@ void muse_glimmer_add_rmsnorm_rmsnorm_kernel(
   }
 }
 
-// Register-resident sibling for rows up to N * 256 elements: the same
-// thread->element ownership (idx = tid + e * 256, ascending e), the same
+// Register-resident sibling for rows up to N * GLIMMER_NORM_THREADS elements:
+// the same thread-to-element ownership (ascending e), the same
 // expressions and the same block tree, with the loop fully unrolled so the
 // loads issue together and stage 2/3 reuse registers instead of re-reading.
 // Bit-identical to the strided kernel above.
-template <int N>
+template <int N, typename Out>
 __global__ __launch_bounds__(GLIMMER_NORM_THREADS)
 void muse_glimmer_add_rmsnorm_rmsnorm_reg_kernel(
     const uint16_t* __restrict__ branch, const uint16_t* __restrict__ residual,
     const float* __restrict__ post_weight, const float* __restrict__ pre_weight,
-    uint16_t* __restrict__ residual_out, uint16_t* __restrict__ normed_out,
+    uint16_t* __restrict__ residual_out, Out* __restrict__ normed_out,
     float post_eps, float pre_eps, int64_t hidden_size) {
   __shared__ float partial[GLIMMER_NORM_THREADS];
   const int64_t row_offset = static_cast<int64_t>(blockIdx.x) * hidden_size;
@@ -690,13 +691,68 @@ void muse_glimmer_add_rmsnorm_rmsnorm_reg_kernel(
   }
   glimmer_block_sum(partial, sumsq2);
   const float inv_rms2 = rsqrtf((partial[0] / static_cast<float>(hidden_size)) + pre_eps);
+  if constexpr (sizeof(Out) == 1) {
+    // Preserve the BF16 rounding point and regroup the strided row so one
+    // wave can prepare each complete group without cross-wave reductions.
+    static_assert(N * GLIMMER_NORM_THREADS <= 32 * 256);
+    __shared__ uint16_t staged[N * GLIMMER_NORM_THREADS];
 #pragma unroll
-  for (int e = 0; e < N; ++e) {
-    const int64_t idx = tid + static_cast<int64_t>(e) * GLIMMER_NORM_THREADS;
-    if (idx < hidden_size) {
-      normed_out[row_offset + idx] = f32_to_bf16(rv[e] * inv_rms2 * w2[e]);
+    for (int e = 0; e < N; ++e) {
+      const int idx = tid + e * GLIMMER_NORM_THREADS;
+      if (idx < hidden_size) staged[idx] = f32_to_bf16(rv[e] * inv_rms2 * w2[e]);
+    }
+    __syncthreads();
+    const int wave = tid / 32;
+    if (wave * 256 >= hidden_size) return;
+    float values[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      values[j] = bf16_to_f32(staged[wave * 256 + j * 32 + tid % 32]);
+    uniform_write_group(values, normed_out, row_offset / 256 + wave, gridDim.x * (hidden_size / 256));
+  } else {
+#pragma unroll
+    for (int e = 0; e < N; ++e) {
+      const int64_t idx = tid + static_cast<int64_t>(e) * GLIMMER_NORM_THREADS;
+      if (idx < hidden_size) {
+        normed_out[row_offset + idx] = f32_to_bf16(rv[e] * inv_rms2 * w2[e]);
+      }
     }
   }
+}
+
+extern "C" int glimmer_norm_int8(
+    const uint16_t* branch, const uint16_t* residual, const float* post_weight,
+    const float* pre_weight, uint16_t* residual_out, signed char* scratch,
+    int rows, int hidden, float post_eps, float pre_eps, hipStream_t stream) {
+  if (!branch || !residual || !post_weight || !pre_weight || !residual_out || !scratch ||
+      rows <= 0 || hidden <= 0 || hidden % 256 || hidden > 8 * GLIMMER_NORM_THREADS ||
+      residual_out == residual || residual_out == branch) return hipErrorInvalidValue;
+  muse_glimmer_add_rmsnorm_rmsnorm_reg_kernel<8><<<rows, GLIMMER_NORM_THREADS, 0, stream>>>(
+      branch, residual, post_weight, pre_weight, residual_out, scratch, post_eps, pre_eps, hidden);
+  return hipGetLastError();
+}
+
+__global__ void glimmer_silu_int8_kernel(
+    const uint16_t* gate, const uint16_t* up, signed char* scratch, int groups) {
+  const int group = blockIdx.x * 4 + threadIdx.x / 32;
+  if (group >= groups) return;
+  float values[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int idx = group * 256 + j * 32 + threadIdx.x % 32;
+    const float g = bf16_to_f32(gate[idx]), u = bf16_to_f32(up[idx]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    values[j] = bf16_to_f32(f32_to_bf16(g * sig * u));
+  }
+  uniform_write_group(values, scratch, group, groups);
+}
+
+extern "C" int glimmer_silu_int8(const uint16_t* gate, const uint16_t* up, signed char* scratch,
+                                  int rows, int hidden, hipStream_t stream) {
+  if (!gate || !up || !scratch || rows <= 0 || hidden <= 0 || hidden % 256) return hipErrorInvalidValue;
+  const int groups = rows * (hidden / 256);
+  glimmer_silu_int8_kernel<<<(groups + 3) / 4, 128, 0, stream>>>(gate, up, scratch, groups);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_muse_glimmer_add_rmsnorm_rmsnorm(
