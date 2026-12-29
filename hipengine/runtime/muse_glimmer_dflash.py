@@ -412,6 +412,21 @@ class MuseGlimmerDFlashDrafter:
         """Scratch borrowed by one target verify; only its committed prefix is injected."""
         return self._inj_feat
 
+    def _inject_features(self, tokens: int, width: int, h: int, verifier: UniformVerifier | None) -> None:
+        # The concatenated taps can exceed the target workspace width. The
+        # normalization destination is idle until this projection completes.
+        if verifier is not None and tokens <= verifier.max_rows and width % 256 == 0:
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+            weight = self._weight('fc.weight')
+            if weight.spec.uniform_t16 and workspace_bytes(tokens, width) <= self._inj_normed.nbytes:
+                local = UniformVerifier(verifier.prepare, verifier.project, self._inj_normed.ptr,
+                                        tokens, width, h)
+                local.linear(weight, self._inj_feat.ptr, self._inj_hidden.ptr, tokens, width, h,
+                             runtime=self.runtime)
+                return
+        self._inject_linear(self._inj_feat.ptr, 'fc.weight', self._inj_hidden.ptr, tokens, width, h)
+
     def inject_staged(self, tokens: int, position_offset: int, *,
                       verifier: UniformVerifier | None = None) -> None:
         if position_offset != self._ctx_len:
@@ -423,8 +438,7 @@ class MuseGlimmerDFlashDrafter:
         cfg, rt = self.config, self.runtime
         h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
         physical = self._reserve(tokens)
-        self._inject_linear(self._inj_feat.ptr, "fc.weight", self._inj_hidden.ptr, tokens,
-                            len(cfg.target_layers) * h, h)
+        self._inject_features(tokens, len(cfg.target_layers) * h, h, verifier)
         gemma4_rmsnorm_f32w_bf16(
             self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
             tokens, h, cfg.rms_eps, runtime=rt,

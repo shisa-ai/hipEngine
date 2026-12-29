@@ -367,8 +367,13 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         drafter = gen._speculative_provider._ensure_drafter()
         project = UniformVerifier.linear
         injections = []
+        features = []
 
         def track(self, weight, x, *args, **kwargs):
+            if x == drafter._inj_feat.ptr:
+                assert drafter.context_length >= len(ids)
+                assert self.work == drafter._inj_normed.ptr
+                features.append(args[1])
             if x == drafter._inj_normed.ptr:
                 assert drafter.context_length >= len(ids)
                 injections.append(kwargs['prepared'])
@@ -376,6 +381,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
+        assert features and all(0 < rows <= 16 for rows in features)
         assert injections and not injections[0] and any(injections)
         assert 'uniform_int8' in first.telemetry.decode_state.execution_path
         assert tuple(session.history) == ids
@@ -397,12 +403,13 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         resumed, = llm.generate_detailed([ids], params)
         assert resumed.generated_token_ids == ordinary.generated_token_ids
         injections.clear()
+        features.clear()
         sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
         ar, = llm.generate_detailed([ids], sample)
         spec, = llm.generate_speculative_detailed([ids], sample)
         assert ar.generated_token_ids == spec.generated_token_ids
         assert 'target_draws' in spec.telemetry.decode_state.execution_path
-        assert not injections
+        assert not injections and not features
 
 
 def test_public_llm_surface_uses_dflash2_provider() -> None:

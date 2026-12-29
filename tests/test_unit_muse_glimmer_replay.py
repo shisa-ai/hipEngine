@@ -88,6 +88,30 @@ def test_draft_conv_small_tile_dispatch(monkeypatch, rows, k, selected):
     assert fallback.called
 
 
+@pytest.mark.parametrize('extra,uniform,used', [(-1, True, False), (0, True, True),
+                                               (4096, True, True), (0, False, False)])
+def test_generated_feature_scratch_capacity(extra, uniform, used):
+    from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+    d = object.__new__(MuseGlimmerDFlashDrafter)
+    d.runtime = Mock()
+    d._inj_feat, d._inj_hidden = SimpleNamespace(ptr=1), SimpleNamespace(ptr=2)
+    d._inj_normed = SimpleNamespace(ptr=3, nbytes=workspace_bytes(4, 1280) + extra)
+    weight = Mock()
+    weight.spec.uniform_t16 = uniform
+    d._weights = {'fc.weight': weight}
+    d._inject_linear = Mock()
+    v = UniformVerifier(Mock(), Mock(), 7, 16, 512, 512)
+    d._inject_features(4, 1280, 256, v)
+    assert v.project.called is used and d._inject_linear.called is not used
+    if used:
+        assert v.prepare.call_args.args[:2] == (1, 3)
+    d._inject_features(4, 1280, 256, None)
+    assert d._inject_linear.called
+
+
 def test_draft_preparation_is_local_to_matching_projection_group(monkeypatch):
     from hipengine.runtime import muse_glimmer_dflash as draft
 
