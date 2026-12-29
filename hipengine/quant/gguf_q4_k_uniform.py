@@ -1,0 +1,70 @@
+"""Lossless Q4_K tiles for matrices with one coefficient pair per 256 weights.
+
+Each 16-output tile keeps T16's two FP16 planes, one byte per output for
+scale and minimum respectively, then T16's K-major nibble pairs. The
+coefficients may vary between blocks, even within one tile. No effective
+factor is rounded at pack time.
+"""
+
+import numpy as np
+
+from hipengine.quant.gguf_q4_k import (
+    GGUF_Q4_K_BLOCK_BYTES,
+    GGUF_Q4_K_TILE16_BLOCK_BYTES,
+    GGUF_Q4_K_TILE16_MIN_OFFSET,
+    GGUF_Q4_K_TILE16_Q_OFFSET,
+    GGUF_Q4_K_TILE16_SCALE_OFFSET,
+    _write_q4_k_tile16_q_region,
+    unpack_gguf_q4_k_tile16,
+)
+from hipengine.quant.gguf_repack import Q4_K_T16_SHAPE
+
+Q_OFFSET = 96
+TILE_BYTES = Q_OFFSET + GGUF_Q4_K_TILE16_BLOCK_BYTES - GGUF_Q4_K_TILE16_Q_OFFSET
+
+
+def try_pack_uniform_t16(raw: np.ndarray) -> np.ndarray | None:
+    """Return compact tiles or None for a valid but nonuniform Q4_K matrix."""
+    if raw.dtype != np.uint8:
+        raise ValueError('expected uint8 Q4_K storage')
+    experts, outputs, width = Q4_K_T16_SHAPE.validate(raw.shape)
+    groups = width // GGUF_Q4_K_BLOCK_BYTES
+    blocks = raw.reshape(-1, 16, groups, GGUF_Q4_K_BLOCK_BYTES)
+    tiles = np.empty((len(blocks), groups, TILE_BYTES), np.uint8)
+    # Bound scratch independently of vocabulary size. For a uniform block
+    # each four-byte plane repeats a single byte. The first two planes also
+    # encode bits 4:5 of the last four coefficients in their top two bits.
+    for start in range(0, len(blocks), 64):
+        cols = blocks[start:start + 64]
+        dst = tiles[start:start + 64]
+        meta = cols[..., 4:16].reshape(*cols.shape[:-1], 3, 4)
+        if not np.all(meta == meta[..., :1]):
+            return None
+        sc, mn, low = (meta[..., i, 0] for i in range(3))
+        if not (np.all((sc >> 6) == ((sc >> 4) & 3)) and
+                np.all((mn >> 6) == ((mn >> 4) & 3)) and
+                np.all(low == ((sc & 15) | (mn << 4)))):
+            return None
+        for offset in (0, 2):
+            dst[..., offset * 16:(offset + 2) * 16].reshape(len(cols), groups, 16, 2)[:] = (
+                cols[..., offset:offset + 2].transpose(0, 2, 1, 3)
+            )
+        dst[..., 64:80] = sc.transpose(0, 2, 1) & 63
+        dst[..., 80:96] = mn.transpose(0, 2, 1) & 63
+        _write_q4_k_tile16_q_region(dst, cols, experts=len(cols), blocks_per_row=groups,
+                                    column_major=False, q_offset=Q_OFFSET)
+    return tiles.reshape(experts, outputs // 16, groups, TILE_BYTES)
+
+
+def unpack_uniform_t16(tiles: np.ndarray) -> np.ndarray:
+    """Restore the exact GGUF bytes via the ordinary T16 decoder."""
+    if tiles.dtype != np.uint8 or tiles.ndim != 4 or tiles.shape[-1] != TILE_BYTES:
+        raise ValueError('expected uint8 uniform Q4_K tiles ending in 2144 bytes')
+    expanded = np.empty((*tiles.shape[:-1], GGUF_Q4_K_TILE16_BLOCK_BYTES), np.uint8)
+    expanded[..., :64] = tiles[..., :64]
+    for start, dest in ((64, GGUF_Q4_K_TILE16_SCALE_OFFSET), (80, GGUF_Q4_K_TILE16_MIN_OFFSET)):
+        expanded[..., dest:dest + 128].reshape(*tiles.shape[:-1], 8, 16)[:] = (
+            tiles[..., None, start:start + 16]
+        )
+    expanded[..., GGUF_Q4_K_TILE16_Q_OFFSET:] = tiles[..., Q_OFFSET:]
+    return unpack_gguf_q4_k_tile16(expanded)
