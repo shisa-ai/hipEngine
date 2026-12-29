@@ -60,6 +60,12 @@ class _CycleCounters:
     committed: int = 0
 
 
+def _tree_draft_depth(rows: int, accepted: int) -> int:
+    # Short blocks use the eight-row draft projections. Even seven levels
+    # can supply fifteen candidates because siblings share a depth.
+    return rows - 1 if accepted >= 5 else 7
+
+
 def _inject_prompt_taps(
     drafter: Any, window: int, prompt_length: int, taps: np.ndarray, begin: int,
 ) -> None:
@@ -301,7 +307,7 @@ class MuseGlimmerDFlashTextProvider:
             "policy": "explicit_attach",
             "streaming_compatible": True,
             "candidate_budget": self._budget(integer),
-            "adaptive_depth": self.adaptive_depth and not integer,
+            "adaptive_depth": tree if integer else self.adaptive_depth,
             "exactness_mode": "uniform_int8_greedy" if integer else "target_corrected",
             "execution_path": _INT8_PATH if integer else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
             "sampling": "target_draws",
@@ -345,6 +351,7 @@ class MuseGlimmerDFlashTextProvider:
             # DFlash2 can exploit short copy runs before a timed probe settles.
             full_accept_streak=2 if dcfg.is_dflash2 else None,
         )
+        accepted = 0
         stop_ids = self.target.stop_ids(request)
 
         started = time.perf_counter()
@@ -446,14 +453,14 @@ class MuseGlimmerDFlashTextProvider:
                 use_edges = (not processed and pending_root is not None and room >= rows
                              and (n_draft == 15 if integer else n_draft <= 7)
                              and self._supports_tree(rows) and session.can_verify_tree(tap_layers, rows))
-                width = rows - 1 if use_edges else n_draft
+                width = _tree_draft_depth(rows, accepted) if use_edges else n_draft
                 block = np.asarray([last_committed] + [dcfg.mask_token_id] * width, dtype=np.int64)
                 if use_edges:
                     from hipengine.speculative.dflash2_tree import proposal_tree
 
                     ids, scores = drafter.draft_block_edges(block)
                     tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
-                                         budget=width, calibrated=not integer)
+                                         budget=rows - 1, calibrated=not integer)
                     draft_ids = list(tree.tokens[1:])
                     n_draft = len(draft_ids)
                     if tree.parent_rows == tuple(range(-1, n_draft)):

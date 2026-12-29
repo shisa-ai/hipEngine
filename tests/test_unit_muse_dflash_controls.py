@@ -23,7 +23,7 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
     provider = MuseGlimmerDFlashTextProvider(target, NS(provider='dflash', draft_model='draft', candidate_budget=7))
     caps = provider.capabilities()
     assert caps['execution_path'] == 'muse_glimmer_dflash_uniform_int8'
-    assert caps['tree_supported'] and not caps['adaptive_depth']
+    assert caps['tree_supported'] and caps['adaptive_depth']
     assert caps['candidate_budget'] == 15
     provider._drafter = Mock()
     provider._drafter_tokens = (1, 2, 3)
@@ -44,6 +44,14 @@ def test_fast_tree_needs_a_full_tile_and_automatic_budget(block, supported):
     assert provider.capabilities()['tree_supported'] is supported
     provider.adaptive_depth = False
     assert not provider.capabilities()['tree_supported']
+
+
+@pytest.mark.parametrize('accepted,width', [(0, 7), (4, 7), (5, 15), (12, 15)])
+def test_fast_tree_separates_draft_depth_from_verifier_rows(accepted, width):
+    from hipengine.generation.muse_glimmer_dflash import _tree_draft_depth
+
+    assert _tree_draft_depth(16, accepted) == width
+    assert _tree_draft_depth(8, accepted) == 7
 
 
 def _prepare(**fields):
