@@ -508,7 +508,7 @@ class MuseGlimmerDFlashTextProvider:
             # prefix. Neither rejected rows nor the next root have valid taps.
             kept = root_rows + accepted
             if vtaps is None:
-                drafter.inject_staged(kept, length)
+                drafter.inject_staged(kept, length, **draft_options)
             else:
                 drafter.inject(vtaps[:kept], length)
             commit = accepted_ids + [corrected]

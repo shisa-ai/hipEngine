@@ -345,7 +345,7 @@ def test_speculation_uses_last_context_slots(generator, room):
     assert provider._ensure_drafter().context_length == session.history.size
 
 
-def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_target_arch):
+def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_target_arch, monkeypatch):
     from contextlib import closing
     from hipengine import LLM, SamplingParams
 
@@ -362,7 +362,21 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
         ids = tuple(gen.tokenize(PROMPT))
         ordinary, = llm.generate_detailed([ids], params)
+        from hipengine.runtime.muse_glimmer import UniformVerifier
+
+        drafter = gen._speculative_provider._ensure_drafter()
+        project = UniformVerifier.linear
+        injections = []
+
+        def track(self, weight, x, *args, **kwargs):
+            if x == drafter._inj_normed.ptr:
+                assert drafter.context_length >= len(ids)
+                injections.append(kwargs['prepared'])
+            return project(self, weight, x, *args, **kwargs)
+
+        monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
+        assert injections and not injections[0] and any(injections)
         assert 'uniform_int8' in first.telemetry.decode_state.execution_path
         assert tuple(session.history) == ids
         assert session._int8_verify is None
@@ -382,11 +396,13 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         provider.adaptive_depth = True
         resumed, = llm.generate_detailed([ids], params)
         assert resumed.generated_token_ids == ordinary.generated_token_ids
+        injections.clear()
         sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
         ar, = llm.generate_detailed([ids], sample)
         spec, = llm.generate_speculative_detailed([ids], sample)
         assert ar.generated_token_ids == spec.generated_token_ids
         assert 'target_draws' in spec.telemetry.decode_state.execution_path
+        assert not injections
 
 
 def test_public_llm_surface_uses_dflash2_provider() -> None:

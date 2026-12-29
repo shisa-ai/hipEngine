@@ -412,7 +412,8 @@ class MuseGlimmerDFlashDrafter:
         """Scratch borrowed by one target verify; only its committed prefix is injected."""
         return self._inj_feat
 
-    def inject_staged(self, tokens: int, position_offset: int) -> None:
+    def inject_staged(self, tokens: int, position_offset: int, *,
+                      verifier: UniformVerifier | None = None) -> None:
         if position_offset != self._ctx_len:
             raise ValueError("injection must be contiguous with the draft context")
         if not 0 <= tokens <= min(self._INJECT_CHUNK, self.max_context - position_offset):
@@ -432,15 +433,28 @@ class MuseGlimmerDFlashDrafter:
             position_offset, position_offset + tokens, dtype=np.int64
         )
         copy_host_array_to_device(self._inj_positions, self._inj_pos_host[:tokens], runtime=rt)
+        # Only generated taps borrow the verifier. Every layer reads the same
+        # normalized features, so one preparation covers consecutive K/V tiles.
+        prepared = False
+
+        def project(name, out):
+            nonlocal prepared
+            x = self._inj_normed.ptr
+            if verifier is not None and verifier.fits(self._weight(name), tokens, h, kv_dim):
+                verifier.linear(self._weight(name), x, out, tokens, h, kv_dim,
+                                prepared=prepared, runtime=rt)
+                prepared = True
+            else:
+                self._inject_linear(x, name, out, tokens, h, kv_dim)
+                prepared = False
+
         for il in range(cfg.n_layers):
             p = f"blk.{il}."
-            self._inject_linear(self._inj_normed.ptr, p + "attn_k.weight", self._inj_k_bf16.ptr, tokens,
-                                h, kv_dim)
+            project(p + "attn_k.weight", self._inj_k_bf16.ptr)
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
             bf16_to_f32(self._inj_k_bf16.ptr, self._inj_k_f32.ptr, tokens * kv_dim, runtime=rt)
-            self._inject_linear(self._inj_normed.ptr, p + "attn_v.weight", self._inj_v_bf16.ptr, tokens,
-                                h, kv_dim)
+            project(p + "attn_v.weight", self._inj_v_bf16.ptr)
             # K head-norm + NEOX rope via the fused F32 kernel; Q is a dummy
             # pass-through (same input, discarded output) since injection has
             # no query.
