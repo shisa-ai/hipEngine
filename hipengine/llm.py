@@ -648,6 +648,9 @@ class LLM:
 
         generator = self._get_text_generator()
         params = sampling_params or SamplingParams()
+        image_prompt = getattr(generator, "image_prompt", None)
+        if callable(image_prompt):  # Images are part of its prompts, so this is a request like any other.
+            return self.generate_detailed([image_prompt(prompt, image)], params)[0]
         hook = "generate_multimodal_speculative_mtp_detailed" if params.speculative_mtp else "generate_multimodal_detailed"
         detailed = getattr(generator, hook, None)
         if not callable(detailed):

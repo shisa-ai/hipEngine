@@ -867,7 +867,7 @@ class NemochonkGenerator:
                     )
             return tuple(outputs)
 
-    def _image_prompt(self, prompt: Any, media: Any) -> PreparedPromptInput:
+    def image_prompt(self, prompt: Any, media: Any) -> PreparedPromptInput:
         """A prompt text and its images. Text that is not a rendered chat becomes one user turn."""
 
         from hipengine.generation.nemochonk_multimodal import nemochonk_image_rgb, nemochonk_media_images
@@ -895,7 +895,7 @@ class NemochonkGenerator:
 
         with self._lock:
             self._require_open()
-            return len(self._image_prompt(prompt, image))
+            return len(self.image_prompt(prompt, image))
 
     def generate_multimodal_detailed(
         self,
@@ -905,22 +905,9 @@ class NemochonkGenerator:
     ) -> GenerationOutput:
         """Generate from one prompt and its ordered images."""
 
-        return self.generate_detailed(self._image_request(prompt, image, request))[0]
-
-    def generate_multimodal_speculative_mtp_detailed(
-        self,
-        prompt: Any,
-        image: Any,
-        request: GenerationRequest,
-    ) -> GenerationOutput:
-        """The same with drafts."""
-
-        return self.generate_speculative_mtp_detailed(self._image_request(prompt, image, request))[0]
-
-    def _image_request(self, prompt: Any, image: Any, request: GenerationRequest) -> GenerationRequest:
         if len(request.prompts) != 1:
             raise ValueError("NemoChonk image generation requires one prompt per request")
-        return replace(request, prompts=(self._image_prompt(prompt, image),))
+        return self.generate_detailed(replace(request, prompts=(self.image_prompt(prompt, image),)))[0]
 
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)

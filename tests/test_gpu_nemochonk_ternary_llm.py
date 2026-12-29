@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from hipengine import LLM, SamplingParams
+from hipengine.llm import _candidate_budget_owner
 from tests._nemochonk_gguf_tiny import write_tiny_mtp_gguf, write_tiny_nemochonk_gguf, write_tiny_vision_gguf
 from tests._rocm_guard import hip_runtime_available
 
@@ -146,4 +147,5 @@ def test_images_with_drafts_through_the_library(tmp_path):
     with closing(LLM(str(folder))) as llm:
         plain, drafted = (llm.generate_multimodal_detailed("what is it?", image, SamplingParams(
             temperature=0, max_tokens=12, ignore_eos=True, speculative_mtp=mtp)) for mtp in (False, True))
-    assert plain.generated_token_ids == drafted.generated_token_ids and plain.prompt_tokens == drafted.prompt_tokens
+        assert _candidate_budget_owner(llm._get_text_generator())._runner is None  # The engine's one is enough.
+    assert plain.generated_token_ids == drafted.generated_token_ids and "specdec2_mtp2" in drafted.telemetry.diagnostics
