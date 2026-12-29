@@ -136,15 +136,16 @@ def test_dflash2_grouped_conv_f32base_matches_oracle(
         _free_all(_runtime, bufs)
 
 
-@pytest.mark.parametrize("vocab", [2048, 8192])
-def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab):
+@pytest.mark.parametrize('vocab,hidden_size', [(2048, 512), (8192, 512), (2048, 31),
+                                               (2048, 129), (2048, 6656)])
+def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab, hidden_size):
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
         dflash2_selector,
         dflash2_top16_rows,
     )
 
     rng = np.random.default_rng(0xDF2B2 + vocab)
-    rows, hidden_size, rank, top_k = 5, 512, 64, 16
+    rows, rank, top_k = 5, 64, 16
     anchor = 123
     hidden_f32 = rng.standard_normal((rows, hidden_size), dtype=np.float32) * 0.5
     proj_f32 = rng.standard_normal((rank, hidden_size), dtype=np.float32) * 0.05
@@ -201,6 +202,10 @@ def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab):
             library=_dflash2_lib, runtime=_runtime,
         )
         _runtime.device_synchronize()
+        projected = _download(_runtime, h_dev, (rows, rank), np.float32)
+        reference = (_from_bf16_bits(hidden_bf).astype(np.float64)
+                     @ _from_bf16_bits(proj_bf).astype(np.float64).T)
+        assert np.linalg.norm(projected - reference) <= 1e-5 * np.linalg.norm(reference)
         got_path = _download(_runtime, path_dev, (rows,), np.int32)
         got_scores = _download(_runtime, scores_dev, (rows, top_k), np.float32)
         np.testing.assert_array_equal(got_path, oracle.path[0].astype(np.int32))

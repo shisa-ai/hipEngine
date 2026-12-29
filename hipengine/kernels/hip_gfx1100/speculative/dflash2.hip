@@ -295,17 +295,18 @@ __global__ void dflash2_selector_proj_kernel(
     int64_t hidden_size,
     int32_t rank) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
-  const int idx = threadIdx.x;  // 0..rank-1
-  if (row >= rows || idx >= rank) {
-    return;
-  }
-  float acc = 0.0f;
-  const uint16_t* hptr = hidden + row * hidden_size;
-  const uint16_t* wptr = hidden_projection + idx * hidden_size;
-  for (int64_t k = 0; k < hidden_size; ++k) {
-    acc += bf16_bits_to_float(hptr[k]) * bf16_bits_to_float(wptr[k]);
-  }
-  h_out[row * rank + idx] = acc;
+  // One wave per rank component. Only draft projection scores change
+  // reduction order; the walk and lattice share this same projection.
+  const int idx = blockIdx.y;
+  const int lane = threadIdx.x;
+  const uint16_t* h = hidden + row * hidden_size;
+  const uint16_t* w = hidden_projection + idx * hidden_size;
+  float acc = 0.f;
+  scan_strided4(h, lane, hidden_size, 32, [&](int64_t k, uint16_t v) {
+    acc += bf16_bits_to_float(v) * bf16_bits_to_float(w[k]);
+  });
+  for (int d = 16; d; d >>= 1) acc += __shfl_down(acc, d, 32);
+  if (lane == 0) h_out[row * rank + idx] = acc;
 }
 
 // The greedy walk and the full lattice must score a given edge identically.
@@ -643,8 +644,8 @@ extern "C" int hipengine_dflash2_selector(
     int64_t threads,
     hipStream_t stream) {
   hipLaunchKernelGGL(dflash2_selector_proj_kernel,
-                     dim3(static_cast<unsigned int>(rows)),
-                     dim3(static_cast<unsigned int>(rank)),
+                     dim3(static_cast<unsigned int>(rows), static_cast<unsigned int>(rank)),
+                     dim3(32),
                      0, stream,
                      hidden, hidden_projection, h_scratch, rows, hidden_size, rank);
   hipLaunchKernelGGL(dflash2_selector_walk_kernel,
