@@ -368,6 +368,7 @@ def laguna(monkeypatch, tmp_path):
     class Cycle:
         def __init__(self, target, drafter):
             self.target = target
+            self.drafter = drafter
 
         def prefill(self, ids):
             self.target.history = [int(i) for i in ids]

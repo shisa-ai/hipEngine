@@ -264,7 +264,7 @@ How each registered provider runs, and what bounds its memory:
 | Provider | Runs through | Rows together | Memory |
 | --- | --- | --- | --- |
 | DFlash2, EAGLE-4, DSpine (Qwen3.5/3.8) | One bounded child per request, `FeatureDraftChild` | 1 | Context for prompt, reply and draft workspace, allocated on the child's first step |
-| Laguna DFlash | One bounded child per request | 1 | Private target and draft sessions per child |
+| Laguna DFlash | One bounded child per request | 1 | Private target and draft sessions per child. After a successful request, keep at most one reset pair for reuse. Discard cancelled and failed sessions. |
 | Muse DFlash, Muse packed | A direct call under the target's lock | 1 | One target session and one drafter at the configured context |
 | Inkling DSpark | A direct call; no streaming | 1 | One target and one draft session per row, sized for the request |
 | Gemma 4 MTP | `gemma4_resident.py`, packed verify | Up to 4 | Runners allocated by `prepare()` |

@@ -94,6 +94,7 @@ class _Drafter:
 
 
 class _Cycle:
+    prefill_chunk_size = 3
     events: list[str] = []
     sequence = (10, 11, 24, 13)
 
@@ -105,7 +106,7 @@ class _Cycle:
 
     def prefill(self, token_ids):
         self.events.append("prefill")
-        self.target.position = len(tuple(token_ids)) - 1
+        self.target.position += len(tuple(token_ids))
         self.index = 1
         return SimpleNamespace(next_token_id=self.sequence[0], next_token_logit=1.0)
 
@@ -191,13 +192,15 @@ def test_laguna_dflash_children_are_private_and_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "LagunaDFlashResidentCycle", _Cycle)
     provider = module.LagunaDFlashTextProvider(
         target, SpeculativeProviderConfig("dflash", snapshot, 4))
-    first = provider.create_child(_request())
-    second = provider.create_child(_request())
+    first = provider.create_child(_request(prompts=(tuple(range(11)),)))
+    second = provider.create_child(_request(prompts=(tuple(range(5)),)))
     assert target.prepared == 0
     assert not sessions
     assert first.advance() is None
     assert events.count("prefill") == 1
+    assert first.prefilled == 3 and not first.generated
     assert second.advance() is None
+    assert second.prefilled == 3 and not second.generated
     assert sessions[0] is not sessions[1]
     first.close(reason="cancel")
     assert sessions[0].closed
@@ -207,11 +210,20 @@ def test_laguna_dflash_children_are_private_and_bounded(tmp_path, monkeypatch):
     output = second.advance()
     assert output.generated_token_ids == (10, 11, 24)
     assert output.text == "AB"
+    previous = second.cycle
     second.close(reason="completed")
     second.close(reason="shutdown")
+    assert not sessions[1].closed and sessions[1].position == -1
+    assert previous.drafter.reset_calls == 1
+    third = provider.create_child(_request())
+    assert third.advance() is None
+    assert third.cycle is previous and len(sessions) == 2
+    assert third.prefilled == 2 and third.generated == [10]
+    assert third.advance().generated_token_ids == output.generated_token_ids
+    third.close(reason="completed")
+    provider.close()
     assert events.count("cycle_close") == 2
     assert all(session.closed for session in sessions)
-    provider.close()
 
 
 def test_laguna_dflash_bounded_provider_through_service(tmp_path, monkeypatch):
@@ -259,11 +271,12 @@ def test_laguna_dflash_bounded_provider_through_service(tmp_path, monkeypatch):
         chunks = tuple(llm.stream_speculative_detailed((7, 8), params))
         assert chunks[-1].generated_token_ids == outputs[0].generated_token_ids
         assert set(threads) == {service.driver_thread_id}
-        assert len({id(session) for session in sessions}) == 3
-        assert all(session.closed for session in sessions)
+        assert len({id(session) for session in sessions}) == 2
+        assert sum(not session.closed for session in sessions) == 1
         assert not adapter._generic_speculative_children
     finally:
         service.close()
+    assert all(session.closed for session in sessions)
 
 
 @pytest.mark.parametrize("failure", ["drafter", "cycle", "prefill"])
@@ -303,6 +316,66 @@ def test_laguna_dflash_child_setup_failure_releases_private_owners(
     provider.close()
 
 
+@pytest.mark.parametrize("stage", ["setup", "prefill", "verify"])
+def test_laguna_cancel_during_a_tick_discards_the_session(tmp_path, monkeypatch, stage):
+    import hipengine.generation.laguna_dflash as module
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+
+    model, cache, snapshot = _model_files(tmp_path)
+    target = _TargetGenerator(model, cache)
+    token = GenerationCancellationToken()
+    # Scheduler-owned requests defer acknowledgement until after reclamation.
+    token.set_cancel_dispatch(lambda details: None)
+    monkeypatch.setattr(module, "LagunaDFlashResidentDrafter", _Drafter)
+    monkeypatch.setattr(module, "LagunaDFlashResidentCycle", _Cycle)
+    provider = module.LagunaDFlashTextProvider(
+        target, SpeculativeProviderConfig("dflash", snapshot, 4))
+    child = provider.create_child(_request(cancellation_token=token))
+    if stage == "verify":
+        assert child.advance() is None
+    if stage == "setup":
+        monkeypatch.setattr(target, "_prepare_locked", token.cancel)
+    else:
+        monkeypatch.setattr(target.session.runtime, "device_synchronize", token.cancel)
+    with pytest.raises(GenerationCancelled):
+        child.advance()
+    assert not token.cancelled and token.cancel_requested
+    assert child.generated == ([10] if stage == "verify" else [])
+    if stage == "setup":
+        assert target.session.position == -1
+    child.close(reason="cancel")
+    assert target.session.closed and provider._idle is None
+    provider.close()
+
+
+@pytest.mark.parametrize("broken", ["target", "drafter"])
+def test_laguna_failed_reset_never_publishes_a_partial_session(tmp_path, monkeypatch, broken):
+    import hipengine.generation.laguna_dflash as module
+
+    model, cache, snapshot = _model_files(tmp_path)
+    target = _TargetGenerator(model, cache)
+    monkeypatch.setattr(module, "LagunaDFlashResidentDrafter", _Drafter)
+    monkeypatch.setattr(module, "LagunaDFlashResidentCycle", _Cycle)
+    monkeypatch.setattr(target, "_open_session_locked", _TargetSession)
+    provider = module.LagunaDFlashTextProvider(
+        target, SpeculativeProviderConfig("dflash", snapshot, 4))
+    child = provider.create_child(_request(max_tokens=1))
+    assert child.advance().generated_token_ids == (10,)
+    cycle = child.cycle
+
+    def fail():
+        raise RuntimeError("injected reset failure")
+
+    monkeypatch.setattr(getattr(cycle, broken), "reset_state", fail)
+    with pytest.raises(RuntimeError, match="injected reset failure"):
+        child.close(reason="completed")
+    assert cycle.closed and cycle.target.closed and cycle.drafter._closed
+    assert provider._idle is None
+    assert provider.generate_detailed(_request())[0].generated_token_ids == (10, 11, 24)
+    assert provider._idle is not cycle
+    provider.close()
+
+
 def test_laguna_dflash_child_zero_budget_allocates_no_model_state(tmp_path):
     import hipengine.generation.laguna_dflash as module
 
@@ -315,7 +388,7 @@ def test_laguna_dflash_child_zero_budget_allocates_no_model_state(tmp_path):
     assert output.generated_token_ids == ()
     assert output.finish_details.reason == "length"
     assert target.prepared == 0
-    assert child.session is None
+    assert child.cycle is None
     child.close(reason="completed")
     assert not target.session.closed
     provider.close()
@@ -399,8 +472,9 @@ def test_laguna_dflash_provider_blocking_streaming_stop_and_close_order(
     assert chunks[-1].finish_details is not None
     assert chunks[-1].finish_details.reason == "eos"
     assert target.prepared == 1
-    assert events.count("target_reset") == 4
-    assert events.count("drafter_reset") == 4
+    # Fresh sessions start empty; reset both cursors before publishing the idle cycle.
+    assert events.count("target_reset") == 2
+    assert events.count("drafter_reset") == 2
     assert blocked.telemetry is not None
     diagnostics = blocked.telemetry.to_json_dict()["diagnostics"]
     assert diagnostics["provider"] == "dflash"

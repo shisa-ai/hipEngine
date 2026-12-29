@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from scripts.laguna_dflash_category_bench import (
+    DEFAULT_HELDOUT_IDS,
+    DEFAULT_OUTPUT,
+    DEFAULT_PROMPTS,
     RETAINED_CHUNK_SIZE,
     _aggregate_scope,
     _correctness,
@@ -79,7 +83,7 @@ def _pairs(*, spec_decode_seconds: float = 0.8) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     prompts = (
         ("code_merge_intervals", "code"),
-        ("code_markdown_table", "code"),
+        ("heldout_code_rate_limiter", "code"),
     )
     for repetition in (0, 1):
         for prompt_id, category in prompts:
@@ -107,6 +111,19 @@ def _pairs(*, spec_decode_seconds: float = 0.8) -> list[dict[str, object]]:
         allocated_after_load_bytes=90,
         backend="hip_gfx1151",
     )
+
+
+def test_laguna_dflash_uses_the_eight_reserved_prompts_and_current_ar_run() -> None:
+    from scripts.laguna_dflash_public_gate import DEFAULT_AR_ORACLE, DEFAULT_OUTPUT as public_output
+
+    suite = [json.loads(line) for line in DEFAULT_PROMPTS.read_text(encoding="utf-8").splitlines()]
+    reserved = {row["id"] for row in suite if row["id"].startswith("heldout_")}
+    assert len(reserved) == 8
+    assert DEFAULT_HELDOUT_IDS == reserved
+    assert DEFAULT_AR_ORACLE == DEFAULT_OUTPUT
+    assert public_output != DEFAULT_OUTPUT
+    for path in (DEFAULT_OUTPUT, public_output):
+        assert path.name.startswith("bench_")  # Never overwrite the published July results.
 
 
 def test_laguna_dflash_accepts_direct_target_residency_options(

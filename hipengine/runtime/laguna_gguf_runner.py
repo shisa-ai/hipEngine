@@ -4387,9 +4387,14 @@ class LagunaGGUFResidentSession:
         token_ids: Sequence[int],
         *,
         capture_last: LagunaHiddenCaptureTargets | None = None,
+        capture_rows: LagunaHiddenCaptureTargets | None = None,
         stream: int = 0,
     ) -> LagunaEagerTokenResult:
-        """Prefill chunked rows, using the scalar primitive for a single token."""
+        """Prefill a prompt, or capture every hidden row of one bounded chunk.
+
+        The caller consumes the captured rows before reusing the buffer for
+        another chunk. Only the last prompt row needs a vocabulary projection.
+        """
 
         self._check_open()
         self._check_no_staged_verifier()
@@ -4398,17 +4403,25 @@ class LagunaGGUFResidentSession:
             raise ValueError("Laguna eager prefill requires at least one token")
         if capture_last is not None and capture_last.rows != 1:
             raise ValueError("Laguna prefill capture_last requires one-row targets")
-        if len(tokens) == 1:
+        if capture_rows is not None:
+            if capture_last is not None:
+                raise ValueError("Laguna prefill accepts capture_last or capture_rows, not both")
+            if capture_rows.rows != len(tokens) or len(tokens) > self.prefill_chunk_size:
+                raise ValueError("Laguna prefill row captures must match one physical chunk")
+        elif len(tokens) == 1:
             return self.forward_token(tokens[0], captures=capture_last, stream=stream)
 
         last_chunk: tuple[int, ...] = ()
         for start in range(0, len(tokens), self.prefill_chunk_size):
             chunk = tokens[start : start + self.prefill_chunk_size]
-            self._execute_rows(
-                chunk,
-                capture_last=capture_last if start + len(chunk) == len(tokens) else None,
-                stream=stream,
-            )
+            if capture_rows is not None:
+                self._execute_rows(chunk, capture_rows=capture_rows, stream=stream)
+            else:
+                self._execute_rows(
+                    chunk,
+                    capture_last=capture_last if start + len(chunk) == len(tokens) else None,
+                    stream=stream,
+                )
             last_chunk = chunk
         assert last_chunk
         return self._project_rows_last(

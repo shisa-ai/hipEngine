@@ -127,7 +127,6 @@ def main() -> int:
                 args.drafter,
                 candidate_budget=budget,
                 top_k=1,
-                max_append_rows=budget + 1,
                 compiler_version=compiler_version,
                 require_cached_build=args.require_cached_build,
             ) as drafter:

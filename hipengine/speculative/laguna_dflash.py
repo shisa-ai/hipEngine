@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1023,7 +1024,7 @@ class LagunaDFlashResidentCycle:
     """Single-request Laguna DFlash proposal/verify/accept/commit adapter.
 
     Target and drafter remain caller-owned. This owner contributes only stable
-    one-row prompt captures and one fixed B+1 verifier-capture bucket. Any
+    bounded prompt captures and one fixed B+1 verifier-capture bucket. Any
     cross-owner commit failure closes both model owners so partially advanced
     state can never be reused.
     """
@@ -1046,15 +1047,15 @@ class LagunaDFlashResidentCycle:
         self.request_id = int(request_id)
         self._closed = False
         self._failed = False
-        self._context_capture = drafter.allocate_captures(rows=1)
-        try:
-            self._verify_capture = drafter.allocate_captures(
-                rows=drafter.candidate_budget + 1
-            )
-        except BaseException:
-            self._context_capture.free()
-            raise
-        self._address_signature = self.address_signature()
+        self.prefill_chunk_size = min(target.prefill_chunk_size, drafter.max_append_rows)
+        with ExitStack() as cleanup:
+            self._context_capture = drafter.allocate_captures(rows=self.prefill_chunk_size)
+            cleanup.callback(self._context_capture.free)
+            self._verify_capture = drafter.allocate_captures(rows=drafter.candidate_budget + 1)
+            cleanup.callback(self._verify_capture.free)
+            # Reading the target signature can itself allocate verifier scratch.
+            self._address_signature = self.address_signature()
+            self._captures = cleanup.pop_all()
 
     @property
     def closed(self) -> bool:
@@ -1080,7 +1081,7 @@ class LagunaDFlashResidentCycle:
         *,
         stream: int = 0,
     ) -> LagunaEagerTokenResult:
-        """Serially seed exact target and projected draft context together."""
+        """Seed both contexts in bounded chunks, consuming every post-layer tap."""
 
         self._check_open()
         tokens = tuple(int(value) for value in token_ids)
@@ -1090,15 +1091,18 @@ class LagunaDFlashResidentCycle:
             raise RuntimeError("Laguna target and drafter context positions diverged")
         result: LagunaEagerTokenResult | None = None
         try:
-            for token in tokens:
-                result = self.target.forward_token(
-                    token,
-                    captures=self._context_capture.targets,
-                    stream=stream,
+            for start in range(0, len(tokens), self.prefill_chunk_size):
+                chunk = tokens[start : start + self.prefill_chunk_size]
+                rows = len(chunk)
+                first = self.target.position + 1
+                result = self.target.prefill(
+                    chunk, capture_rows=self._context_capture.prefix_targets(rows), stream=stream,
                 )
+                if result.position != first + rows - 1:
+                    raise RuntimeError("Laguna target did not commit the entire prompt chunk")
                 self.drafter.append_target_hidden(
-                    self._context_capture,
-                    positions=(result.position,),
+                    self._context_capture.prefix_tensors(rows),
+                    positions=range(first, first + rows),
                     stream=stream,
                 )
         except BaseException:
@@ -1220,8 +1224,7 @@ class LagunaDFlashResidentCycle:
         if self._closed:
             return
         self._closed = True
-        self._verify_capture.free()
-        self._context_capture.free()
+        self._captures.close()
 
     def __enter__(self) -> "LagunaDFlashResidentCycle":
         self._check_open()
