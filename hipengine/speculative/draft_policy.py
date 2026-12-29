@@ -1,0 +1,82 @@
+"""What one request drafts next: how deep a chain goes, and when tokens are copied instead.
+
+Both parts are free of any model or backend, so a new drafter gets them by calling them
+from its cycle. ``docs/reference/DRAFTING.md`` says what a drafter has to offer for each.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from hipengine.speculative.prompt_lookup import MIN_MATCH, SAMPLED_MIN_MATCH, PromptLookup
+
+
+@dataclass(frozen=True)
+class ChainPolicy:
+    """Depth of a chain from what the drafter thinks of it.
+
+    ``chain`` is the product of the probabilities that the drafter gives its drafts.
+    """
+
+    max_drafts: int = 5
+    draft_on: float = 0.5  # Below this no further draft is made.
+    check: float = 0.3  # A draft that takes the chain below this is not checked.
+
+    def goes_on(self, chain: float, drafts: int) -> bool:
+        return drafts < self.max_drafts and chain >= self.draft_on
+
+    def keeps(self, chain: float) -> bool:
+        return chain >= self.check
+
+
+# Copies after a match of this length were right in 81 of 83 checks of seven tokens
+# (NemoChonk Nano). Shorter ones were often wrong, above all where the drafter disagreed.
+SURE_MATCH = 24
+UNSURE_COPY = 4
+
+
+class CopyDrafts:
+    """Drafts for one request that continue an earlier place where its last tokens stood.
+
+    The prompt is indexed only once the answer is long enough to match anything.
+    """
+
+    def __init__(self, prompt_ids: Sequence[int], *, sampled: bool = False, tokenizer: Any = None) -> None:
+        has_text = callable(getattr(tokenizer, "encode", None)) and callable(getattr(tokenizer, "decode", None))
+        self._lookup = PromptLookup(sampled=sampled, shadow_tokenizer=tokenizer if has_text else None)
+        self._prompt = tuple(int(token) for token in prompt_ids)
+        self._least = SAMPLED_MIN_MATCH if sampled else MIN_MATCH
+        self._seen = 0
+
+    def propose(self, generated: Sequence[int], limit: int, *, first: int | None = None) -> tuple[int, ...]:
+        """Up to ``limit`` tokens to follow ``generated``, which holds every committed token of the answer.
+
+        ``first`` is the drafter's own next token, if it is known already. A copy after a
+        short match has to begin with it, and is short too.
+        """
+
+        if limit < 1 or len(generated) < self._least:
+            return ()
+        if not self._seen:
+            self._lookup.propose((*self._prompt, int(generated[0])), limit)
+            self._prompt, self._seen = (), 1
+        delta, self._seen = generated[self._seen:], len(generated)
+        copied = self._lookup.propose_extension(delta, limit)
+        match = self._lookup.last_match
+        if not copied or match is None or match.length >= SURE_MATCH:
+            return copied
+        if first is not None and copied[0] != int(first):
+            return ()
+        return copied if len(copied) <= UNSURE_COPY else self._lookup.propose_extension((), UNSURE_COPY)
+
+    def observe(self, accepted: int) -> None:
+        """Say how many of the proposed tokens were right, if any were proposed and checked."""
+
+        self._lookup.observe(accepted)
+
+    def diagnostics(self) -> dict[str, Any]:
+        return self._lookup.diagnostics()
+
+
+__all__ = ["ChainPolicy", "CopyDrafts"]

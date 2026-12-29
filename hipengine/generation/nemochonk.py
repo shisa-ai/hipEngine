@@ -40,6 +40,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.nemochonk_suffix import SuffixDrafter
+from hipengine.speculative.draft_policy import ChainPolicy, CopyDrafts
 from hipengine.generation.sampling import (
     RowSamplingState,
     row_seed_for_index,
@@ -95,12 +96,10 @@ _PREFILL_STEP = 512
 _WIDE_PREFILL_TOKENS = 4096
 
 
-# A lone request drafts on while the head finds its chain likely, up to this depth.
-# Both limits are for the product of the drafts' probabilities: below the first no
-# further draft is made, and a draft that takes it below the second is not checked.
-_CONFIDENT_DEPTH = 5
-_DRAFT_ON_PROBABILITY = 0.5
-_CHECK_PROBABILITY = 0.3
+# How deep a lone request drafts, from the probabilities of the draft head.
+_CHAIN = ChainPolicy()
+# Most tokens that a lone request copies from earlier text for one check.
+_COPIED_DRAFTS = 7
 
 
 class _AdaptiveMTPDepth:
@@ -199,7 +198,7 @@ def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
     )
     # A depth that somebody asked for is exact.
     if getattr(generator, "speculative_candidate_budget_is_default", False) and controller.max_depth > 1:
-        controller.confident_depth = max(_CONFIDENT_DEPTH, controller.max_depth)
+        controller.confident_depth = max(_CHAIN.max_drafts, controller.max_depth)
     return controller
 
 
@@ -1906,6 +1905,7 @@ class _NemochonkResidentRow:
     mtp_ready: bool = False
     draft_next_token: int | None = None
     draft_next_probability: float | None = None
+    copies: CopyDrafts | None = None
     draft_hidden_buf: int = 0
     prompt_hidden: PromptHiddenRows | None = None  # Until the first draft.
     mtp_prefill_count: int = 0
@@ -2279,6 +2279,9 @@ class NemochonkResidentModelRunner:
         row.verify_root = None
         row.mtp_ready = False
         row.draft_next_token = None
+        row.copies = CopyDrafts(
+            row.prompt_ids, sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer
+        ) if row.speculative else None
         row.draft_hidden_buf = 0
         self._free_prompt_hidden(row, device)
         if row.speculative and self._mtp_runner is not None:
@@ -2543,8 +2546,13 @@ class NemochonkResidentModelRunner:
             group_depth = 0
         # What the head thinks of a lone request's chain, or None where the depth is fixed.
         chain: float | None = None
+        copied: tuple[int, ...] = ()
         if len(active_rows) == 1 and group_depth > 0:
-            row, _remaining = active_rows[0]
+            row, remaining = active_rows[0]
+            if row.copies is not None:
+                # An explicit depth holds for these too.
+                limit = _COPIED_DRAFTS if row.depth_controller.confident_depth else group_depth
+                copied = row.copies.propose(row.generated_ids, min(limit, remaining), first=row.draft_next_token)
             if row.depth_controller.confident_depth and row.draft_next_probability is not None:
                 chain = row.draft_next_probability
                 group_depth = row.depth_controller.confident_depth
@@ -2569,12 +2577,14 @@ class NemochonkResidentModelRunner:
                     f"NemoChonk MTP position {cur_pos} drifted from target {row.position}"
                 )
             draft_items.append(
-                [row, [int(row.draft_next_token)], budget, cur_pos]
+                [row, list(copied), len(copied), cur_pos]
+                if copied
+                else [row, [int(row.draft_next_token)], budget, cur_pos]
             )
         max_budget = max((int(item[2]) for item in draft_items), default=1)
-        for step in range(1, max_budget):
+        for step in range(1, 1 if copied else max_budget):
             active = [item for item in draft_items if int(item[2]) > step]
-            if not active or (chain is not None and chain < _DRAFT_ON_PROBABILITY):
+            if not active or (chain is not None and not _CHAIN.goes_on(chain, step)):
                 break
             segments: list[NemochonkMTPBatchSegment] = []
             for item in active:
@@ -2601,7 +2611,7 @@ class NemochonkResidentModelRunner:
             if chain is not None:
                 probabilities = mtp_runner.draft_probabilities(1)
                 chain *= 1.0 if probabilities is None else probabilities[0]
-                if chain < _CHECK_PROBABILITY:
+                if not _CHAIN.keeps(chain):
                     break
             for index, (item, token_id) in enumerate(
                 zip(active, next_tokens, strict=True)
@@ -2738,10 +2748,15 @@ class NemochonkResidentModelRunner:
                 stats["drafts_accepted"] = (
                     int(stats.get("drafts_accepted", 0)) + accepted_drafts
                 )
+                if copied:
+                    stats["copied_drafts"] = int(stats.get("copied_drafts", 0)) + budget
+                    stats["copied_accepted"] = int(stats.get("copied_accepted", 0)) + accepted_drafts
                 if stopped:
                     continue
+                if copied:
+                    row.copies.observe(accepted_drafts)
                 controller = row.depth_controller
-                if controller is not None:
+                if controller is not None and not copied:
                     controller.update(accepted_drafts, budget, width=cycle_width)
                 slot = int(row.slot)
                 if correction is not None:
@@ -2750,21 +2765,22 @@ class NemochonkResidentModelRunner:
                     accepted = 1 + accepted_drafts
                     device.restore_gdp_snapshot(accepted, slot=slot)
                     row.position = int(start_pos) + accepted
-                    trim_pos = int(start_pos) + accepted - 1
+                    # The head has read the accepted drafts, but nothing of a copy.
+                    read = 0 if copied else accepted_drafts
+                    trim_pos = int(start_pos) + read
                     mtp_runner.trim(trim_pos, slot=slot)
                     mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + accepted - 1), slot=slot)
                     stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
                     pending_mtp_updates.append(
                         (
                             row,
-                            [int(correction)],
-                            int(hidden_ptr)
-                            + (offset + accepted - 1) * hidden * 2,
+                            [*candidates[read:accepted_drafts], int(correction)],
+                            int(hidden_ptr) + (offset + read) * hidden * 2,
                             trim_pos,
-                            mtp_update_rows,
+                            mtp_update_rows + accepted_drafts - read,
                         )
                     )
-                    mtp_update_rows += 1
+                    mtp_update_rows += accepted - read
                     row.verify_root = int(correction)
                     continue
                 bonus = select_target(budget)
@@ -2792,22 +2808,21 @@ class NemochonkResidentModelRunner:
                 batch_rows = budget + 1
                 row.position = int(start_pos) + batch_rows
                 # The head may have read the last draft already, to make one that was not checked.
-                trim_pos = int(start_pos) + budget - 1
+                read = 0 if copied else budget - 1
+                trim_pos = int(start_pos) + read
                 mtp_runner.trim(trim_pos, slot=slot)
                 mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + batch_rows - 1), slot=slot)
                 stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
-                last_draft = int(candidates[-1])
                 pending_mtp_updates.append(
                     (
                         row,
-                        [last_draft, int(bonus)],
-                        int(hidden_ptr)
-                        + (offset + batch_rows - 2) * hidden * 2,
+                        [*candidates[read:], int(bonus)],
+                        int(hidden_ptr) + (offset + read) * hidden * 2,
                         trim_pos,
-                        mtp_update_rows + 1,
+                        mtp_update_rows + budget - read,
                     )
                 )
-                mtp_update_rows += 2
+                mtp_update_rows += batch_rows - read
                 row.verify_root = int(bonus)
             if not pending_mtp_updates:
                 continue

@@ -1549,6 +1549,14 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
         lambda self, rows: [script.pop(0) if script else 0.99] * rows,
     )
 
+    copies = {}
+    monkeypatch.setattr(
+        nemochonk.CopyDrafts, "propose",
+        lambda self, generated, limit, *, first=None: tuple(copies.get(len(generated), ()))[:limit],
+    )
+    monkeypatch.setattr(nemochonk.CopyDrafts, "observe", lambda self, accepted: seen.append(accepted))
+    seen = []
+
     def run(probabilities, *, default):
         script[:] = probabilities
         generator = nemochonk.NemochonkGenerator(
@@ -1581,6 +1589,18 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
     assert sure == mixed == expected
     assert max(map(int, deep)) == 5
     assert {"1", "2", "5"} <= set(depths)
+    # Copies that are right, wrong from some token on, and wrong at once, wherever a step begins.
+    wrong = lambda token: (token + 1) % 200
+    for at in range(1, 32):
+        right = list(expected[at:at + 7])
+        copies[at] = (right, right[:2] + [wrong(right[2])] + right[3:], [wrong(right[0])] + right[1:])[at // 2 % 3]
+    copied, widths = run([], default=True)
+    assert copied == expected
+    assert {0, 2, 7} <= set(seen)
+    assert max(map(int, widths)) == 7
+    # An explicit depth holds for copies.
+    copied, widths = run([], default=False)
+    assert copied == expected and max(map(int, widths)) == 3
 
 
 @pytest.mark.parametrize("temperature", [0.0, 0.8])  # The verifier on the device, and on the host.
