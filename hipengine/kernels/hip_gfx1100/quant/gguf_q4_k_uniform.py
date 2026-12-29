@@ -1,20 +1,22 @@
 """INT8 matrix projection for uniform 256-element GGUF Q4_K blocks."""
 import ctypes
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 from hipengine.core.build import build_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
+from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
 _P, _I = ctypes.c_void_p, ctypes.c_int
 
 
 @lru_cache(maxsize=1)
 def _library():
-    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='gguf_q4_k_uniform',
-                     profile='decode', output_name='gguf_q4_k_uniform.so', load=True)
+    source = Path(__file__).with_suffix('.hip')
+    return build_hip(sources=[source, source.with_name('gguf_q4_k_uniform_dense.hip')],
+                     family='gguf_q4_k_uniform', profile='decode', output_name='gguf_q4_k_uniform.so', load=True)
 
 
 def workspace_bytes(rows, hidden):
@@ -45,17 +47,46 @@ def project_t16_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, ru
     _project('uniform_t16_project_bf16', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
-def _project(symbol, words, scratch, tiles, out, rows, hidden, outputs, stream, runtime):
+def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Read matrix-ready tiles directly with the same split and rounding as T16."""
+    _project('uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+
+
+def exact(x, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None, library=None):
+    if not 1 <= rows <= 8:
+        raise ValueError('expected one to eight exact projection rows')
+    _project('uniform_matrix_exact', 544, x, tiles, out, rows, hidden, outputs, stream, runtime, library)
+
+
+def prefill(x, tiles, out, rows, hidden, outputs, *, half_input=False, stream=0, runtime=None, library=None):
+    _validate_projection(544, rows, hidden, outputs)
+    fn = signed_kernel_fn(library or _library(), 'uniform_matrix_prefill', (_P, _P, _P, _I, _I, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, int(half_input), stream)))
+
+
+def _validate_projection(words, rows, hidden, outputs):
     workspace_bytes(rows, hidden)
     if (outputs <= 0 or outputs % 16 or rows * outputs >= 2**31
             or (outputs // 16) * (hidden // 256) * words >= 2**31):
         raise ValueError('expected 16-aligned outputs and signed 32-bit tile and result indices')
-    fn = signed_kernel_fn(_library(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
-    (runtime or get_hip_runtime()).check(int(fn(scratch, tiles, out, rows, hidden, outputs, stream)))
+
+
+def _project(symbol, words, x, tiles, out, rows, hidden, outputs, stream, runtime, library=None):
+    _validate_projection(words, rows, hidden, outputs)
+    fn = signed_kernel_fn(library or _library(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, stream)))
 
 
 RESIDENT_VARIANT = 'uniform_int8_bf16'
+for variant, kernel in (
+    (RESIDENT_VARIANT, project_bf16),
+    ('wmma_int8_f32', project),
+    ('dense_single_local32_bf16_bf16_out', exact),
+    ('dense_rowtile_gemv_bf16_bf16_out', exact),
+    ('t16_wmma_prefill_bf16_bf16_out', prefill),
+    ('t16_wmma_prefill_fp16_in_bf16_out', partial(prefill, half_input=True)),
+):
+    register(KernelKey('hip_gfx1100', 'linear', UNIFORM_WMMA, variant), kernel, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
-register(KernelKey('hip_gfx1100', 'quantize', 'gguf_q4_k_uniform', 'group_int8'), prepare, replace=True)
-register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_uniform', 'wmma_int8_f32'), project, replace=True)
+register(KernelKey('hip_gfx1100', 'quantize', UNIFORM_WMMA, 'group_int8'), prepare, replace=True)

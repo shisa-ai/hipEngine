@@ -373,8 +373,11 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert llm.resolved_execution_profile == 'fast'
         gen = llm._get_text_generator()
         session = gen._ensure_session()
+        from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
         weights = [w for w in session.loaded.weights.values() if w.spec.uniform_t16]
-        assert weights and all(set(w._allocations) == {'tiles'} for w in weights)
+        assert weights and all(w.spec.quant_key == UNIFORM_WMMA for w in weights)
+        assert all(set(w._allocations) == {'tiles'} for w in weights)
         pointers = [w.allocation('tiles').tensor.ptr for w in weights]
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
         ids = tuple(gen.tokenize(PROMPT))
@@ -382,6 +385,9 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         from hipengine.runtime.muse_glimmer import UniformVerifier
 
         drafter = gen._speculative_provider._ensure_drafter()
+        draft_weights = [w for w in drafter._weights.values() if w.spec.uniform_t16]
+        assert draft_weights and all(w.spec.quant_key == UNIFORM_WMMA for w in draft_weights)
+        assert all(set(w._allocations) == {'tiles'} for w in draft_weights)
         project = UniformVerifier.linear
         injections = []
         features = []

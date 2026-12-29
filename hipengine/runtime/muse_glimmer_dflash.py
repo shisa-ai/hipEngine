@@ -199,6 +199,7 @@ class MuseGlimmerDFlashDrafter:
             raw = np.ascontiguousarray(reader.tensor_data(name))
             weight, allocs = upload_glimmer_tensor(
                 name, raw, tensor.ggml_type_name, backend=self.backend, runtime=self.runtime,
+                compact_uniform=getattr(self.target_weights, 'compact_uniform', False),
             )
             self._weights[name] = weight
             allocations.update((a.name, a) for a in allocs.values())

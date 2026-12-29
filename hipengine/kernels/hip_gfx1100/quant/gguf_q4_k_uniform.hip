@@ -158,7 +158,7 @@ void launch(const signed char* a, const unsigned* w, Out* out,
     const auto sums = reinterpret_cast<const int*>(a + m * k);
     const auto scales = reinterpret_cast<const float*>(sums + m * (k / 256));
     const dim3 grid(n / 16, (m + 15) / 16);
-    if (Resident && m == 16)
+    if (m == 16)
         uniform_project<Splits, 8, Resident, true><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
     else if (m <= 8)
         uniform_project<Splits, 4, Resident><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
@@ -186,6 +186,13 @@ extern "C" int uniform_t16_project_bf16(const signed char* a, const unsigned* w,
                                         int m, int k, int n, hipStream_t stream) {
     if (n <= 1024) launch<16, true>(a, w, out, m, k, n, stream);
     else launch<8, true>(a, w, out, m, k, n, stream);
+    return hipGetLastError();
+}
+
+extern "C" int uniform_project_bf16(const signed char* a, const unsigned* w, uint16_t* out,
+                                    int m, int k, int n, hipStream_t stream) {
+    if (n <= 1024) launch<16>(a, w, out, m, k, n, stream);
+    else launch<8>(a, w, out, m, k, n, stream);
     return hipGetLastError();
 }
 

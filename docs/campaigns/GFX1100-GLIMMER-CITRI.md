@@ -127,6 +127,24 @@ The W7900 comparisons below used the same four canonical and ten held-out prompt
 
 In the paired draft reuse run, aggregate decode was 130.82 tokens/s on canonical prompts and 94.04 on held-out prompts. Code emitted 4.129 tokens per round. That exceeds unpatched Citri's 3.765, so acceptance alone cannot close the gap. hipEngine's 45.391 ms per code round includes drafting and host work; Citri's `verify_run` covers verification only.
 
+### Compact fast verifier and uncached comparison
+
+**The held-out gap is mostly time per round.** Over nine equal-length held-out prompts, hipEngine needed 906 rounds to Citri's 900, but took 37.25 ms per round to Citri's 30.02 ms. The gap on the four canonical prompts also depends on how many tokens the tree commits, particularly on Japanese text.
+
+Since `3f32f4a894`, the fast drafter [shares preparation across generated K/V](../../benchmarks/experiments/2026-12-29-glimmer-inject-QcKDsSPq0HX3.md) and [borrows normalization scratch for the input projection](../../benchmarks/experiments/2026-12-29-glimmer-fc-0C42C7KIGe1r.md). The [first prediction comes directly from prefill](../../benchmarks/experiments/2026-12-29-glimmer-seed-VlxriWRSGCOl.md). A final root can skip the draft, and finished requests skip the last cache update. The tree path uses one wave for query staging, skips the chain walk, reads IDs and scores together, transforms logits in the greedy reduction and uploads graph inputs together. [A wider tree](../../benchmarks/experiments/2026-12-29-glimmer-widetile-HuK6KAjv9yKJ.md) saved rounds but lost time. [Draft graph segments](../../benchmarks/experiments/2026-12-29-glimmer-segment-7Akj3Y3ajIKx.md) failed to reproduce a win.
+
+[One compact layout](../../benchmarks/experiments/2026-12-29-glimmer-compact-matrix-febwdpKlOdrP.md) now serves the fast target and draft, including prefill and exact target draws. The loader detects uniform coefficients per matrix and stores exact FP32 factors. With the same 1,197 rounds and 42 fast outputs, alternating the old T16 and compact layouts reduced total wall time from 56.826 to 54.175 s. The 453 target and draft matrices saved 1,362,396,672 bytes. Ordinary-only loads stay on T16: compact weights slowed ordinary code decode from 35.58 to 34.70 tokens/s in draft-attached sessions. The compact verifier passed the gold checks at +0.00132 nats/token versus exact verification over 10,335 tokens, recovered 16/16 numbers and passed the four smoke tasks.
+
+[Uncached W7900 controls](../../benchmarks/experiments/2026-12-29-glimmer-uncached-hmbNfKljwQvX.md): same target, draft and prompt IDs, context 4,096, temperature zero, one request at a time, one warm pass and three measured passes per engine. Both Citri builds reported zero cached tokens. They stopped after 56 tokens on the Rust copy task; hipEngine ignored EOS. Exclude that task here, but retain it in all hipEngine A/B runs. Rates below are total tokens after the first divided by total decode seconds. Wall time covers all 39 requests, including prompt processing. The API calls and generated texts differ; this is not a quality comparison.
+
+| W7900 engine | Canonical tokens/s | Held-out tokens/s | All tokens/s | ms/round | Wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hipEngine fast, compact | 161.07 | 102.39 | 115.32 | 37.286 | 52.664 |
+| Citri | 208.49 | 127.93 | 145.19 | 30.160 | 41.887 |
+| Citri with Enigma patches | 243.09 | 126.83 | 148.71 | 30.324 | 44.752 |
+
+`rocprofv3 --kernel-trace` on the warm compact code request measured 23.84 ms per round in target projections. Reading their 14,082,671,616 bytes once at 864 GB/s would take 16.30 ms, a theoretical lower bound. Draft projections took 3.10 ms for INT8 and another 1.47 ms for the convolution coefficients. That last kernel computes a 32-row tile for 16 rows. These are summed GPU durations, not interchangeable with Citri's host-side verification timer.
+
 ### Where the time went
 
 `rocprofv3 --kernel-trace` on a fixed eight-row tree, canonical code warmup plus replay, recorded 4,765.55 ms of summed dispatch time. The two-wave Q4 row kernel accounted for 2,905.80 ms and Q4 prefill for 1,083.18 ms. These include capture and warmup; they are not per-request wall times. Selector projection took 43.74 ms, the transition lattice 1.15 ms and path compaction 0.47 ms. Prompt attention took 12.57 ms. The next large opportunity is weight traffic, not eliminating path compaction.

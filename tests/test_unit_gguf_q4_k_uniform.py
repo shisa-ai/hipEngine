@@ -36,7 +36,10 @@ def test_uniform_t16_roundtrip_and_lane_order(rows, groups):
 def test_one_nonuniform_field_rejects_entire_weight(bit):
     raw = uniform_raw(2, 32, 3)
     raw[-1, -1, -144 + 4 + bit // 8] ^= 1 << (bit % 8)
+    from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
+
     assert try_pack_uniform_t16(raw) is None
+    assert try_pack_uniform_wmma(raw) is None
     assert not is_uniform_t16(repack_gguf_q4_k_tile16(raw).tiles)
 
 
@@ -69,6 +72,18 @@ def test_uniform_matrix_operands_match_gguf(outputs, groups):
     assert try_pack_uniform_wmma(raw) is None
 
 
+def test_uniform_matrix_operands_accept_read_only_strided_rows():
+    from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
+
+    raw = uniform_raw(2, 32, 3)
+    raw.reshape(-1, 144)[:, :4] = np.array([.002, .005], dtype='<f2').view('u1')
+    interleaved = np.repeat(raw, 2, axis=-1)
+    interleaved.setflags(write=False)
+    tiles = try_pack_uniform_wmma(interleaved[:, ::2, ::2])
+    assert tiles.flags.c_contiguous
+    np.testing.assert_array_equal(tiles, try_pack_uniform_wmma(raw[:, ::2]))
+
+
 def test_uniform_integer_kernel_registration_and_index_limits():
     from hipengine.kernels.hip_gfx1100 import quant
     from hipengine.kernels.registry import resolve
@@ -86,6 +101,17 @@ def test_uniform_integer_kernel_registration_and_index_limits():
     for outputs in (0, 15, 17, 1 << 30):
         with pytest.raises(ValueError):
             quant.uniform_q4_k_project(0, 0, 0, 16, 256, outputs)
+
+
+def test_compact_exact_and_prefill_guard_their_launch_shapes():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import exact, prefill
+
+    for rows in (0, 9, 33):
+        with pytest.raises(ValueError, match='one to eight'):
+            exact(0, 0, 0, rows, 256, 16)
+    for rows, k, n in [(0, 256, 16), (16, 257, 16), (7, 256, 15), (1, 1 << 20, 1 << 20)]:
+        with pytest.raises(ValueError):
+            prefill(0, 0, 0, rows, k, n)
 
 
 def test_invalid_storage():

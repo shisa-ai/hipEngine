@@ -28,8 +28,12 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
     assert resolve_default_execution_profile(**identity).value == 'production'
     for profile in ('strict', 'production', 'fast'):
         plan = resolve_runtime_profile(**identity, profile=profile)
-        selection, = plan.manifest['selections']
-        assert selection['scope'] == 'dflash_uniform_verify'
+        choices = {item['scope']: item for item in plan.manifest['selections']}
+        assert set(choices) == {'dflash_uniform_verify', 'dflash_t16_verify'}
+        selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
+        assert selection['registry_quant'] == 'gguf_q4_k_uniform'
+        assert standard['registry_quant'] == 'gguf_q4_k_t16_v1'
+        assert standard['selected_variant'] == 'dense_rowtile_gemv_bf16_bf16_out'
         assert selection['selected_variant'] == (
             'uniform_int8_bf16' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
 

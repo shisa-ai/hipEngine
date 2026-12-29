@@ -7,7 +7,10 @@ import pytest
 
 @pytest.mark.parametrize('rows,k,n', [
     (1, 256, 16), (2, 19968, 256), (7, 768, 1040), (8, 512, 1024), (9, 6656, 256),
-    (4, 33280, 128), (16, 33280, 1056),
+    (3, 512, 64), (4, 33280, 128), (5, 768, 144), (6, 768, 144), (16, 33280, 1056),
+    (16, 6656, 256), (16, 19968, 1056), (16, 4096, 1040),
+    (127, 512, 1040), (128, 512, 1040), (129, 512, 1040), (255, 512, 4096), (256, 512, 4112),
+    (257, 512, 6656), (257, 512, 6832),
     (15, 512, 144), (16, 6656, 1056), (17, 768, 144), (33, 512, 144), (4096, 512, 144),
 ])
 def test_group_int8_product(hip_test_target_arch, rows, k, n):
@@ -70,7 +73,51 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
         project_t16_bf16(scratch.ptr, resident.ptr, direct.ptr, rows, k, n, runtime=rt)
         copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
         np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
+        if hip_test_target_arch == 'gfx1100':
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import project_bf16
+
+            copy_host_array_to_device(direct, np.full_like(rounded, 0xffff), runtime=rt)
+            project_bf16(scratch.ptr, w.ptr, direct.ptr, rows, k, n, runtime=rt)
+            copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
+            np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
+            _check_dense_consumers(a, resident, w, rows, k, n, x.reshape(rows, k), weights, upload, rt)
     diff = actual - expected
     error = np.linalg.norm(diff) / np.linalg.norm(expected)
     print(rows, k, n, 'rel_l2', error, 'max_abs', np.abs(diff).max())
     assert np.isfinite(actual).all() and error <= 1e-5
+
+
+def _check_dense_consumers(a, resident, compact, rows, k, n, x, weights, upload, rt):
+    """The fast model also runs ordinary decode, exact sampling and prompt prefill."""
+    from hipengine.core.memory import copy_device_to_host
+    from hipengine.kernels.hip_gfx1100.quant import gguf_k_t16_selected_prefill as pp
+    from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv as ar
+    from hipengine.kernels.registry import resolve
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    paths = [('t16_wmma_prefill_bf16_bf16_out', a, pp.gguf_q4_k_t16_wmma_prefill_bf16_bf16_out),
+             ('t16_wmma_prefill_fp16_in_bf16_out', upload(x.astype(np.float16)),
+              pp.gguf_q4_k_t16_wmma_prefill_gfx1100_fp16_in_bf16_out)]
+    if rows == 1:
+        paths.append(('dense_single_local32_bf16_bf16_out', a, ar.gguf_q4_k_t16_dense_single_local32_bf16_bf16_out))
+    elif rows <= 8:
+        paths.append(('dense_rowtile_gemv_bf16_bf16_out', a, ar.gguf_q4_k_t16_verify_bf16_bf16_out))
+    reference = x.astype(np.float64) @ weights.T
+    # Compare the FP16 operand conversion separately from BF16 output
+    # rounding. The latter is checked bit-for-bit against the old kernels.
+    half_reference = x.astype(np.float16).astype(np.float64) @ weights.astype(np.float16).astype(np.float64).T
+    assert np.linalg.norm(half_reference - reference) / np.linalg.norm(reference) <= 2e-3
+    for variant, src, baseline in paths:
+        project = resolve(backend='hip_gfx1100', layer='linear', quant=UNIFORM_WMMA, variant=variant)
+        outputs = []
+        for fn, tiles in ((baseline, resident), (project, compact)):
+            bits = np.full((rows, n), 0xffff, dtype=np.uint16)
+            out = upload(bits)
+            fn(src.ptr, tiles.ptr, out.ptr, rows, k, n, runtime=rt)
+            copy_device_to_host(bits.ctypes.data, out, runtime=rt)
+            outputs.append(bits)
+        np.testing.assert_array_equal(*outputs)
+        delta = (bits.astype(np.uint32) << 16).view(np.float32) - reference
+        error = np.linalg.norm(delta) / np.linalg.norm(reference)
+        print(variant, rows, k, n, 'rel_l2', error, 'max_abs', np.abs(delta).max())
+        assert np.isfinite(delta).all() and error <= 8e-3

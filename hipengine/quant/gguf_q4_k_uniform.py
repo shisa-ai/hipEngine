@@ -19,6 +19,7 @@ from hipengine.quant.gguf_q4_k import (
 )
 from hipengine.quant.gguf_repack import Q4_K_T16_SHAPE
 
+UNIFORM_WMMA = 'gguf_q4_k_uniform'
 Q_OFFSET = 96
 TILE_BYTES = Q_OFFSET + GGUF_Q4_K_TILE16_BLOCK_BYTES - GGUF_Q4_K_TILE16_Q_OFFSET
 
@@ -65,6 +66,8 @@ def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
     # encode bits 4:5 of the last four coefficients in their top two bits.
     for start in range(0, len(blocks), 64):
         cols = blocks[start:start + 64]
+        if cols.strides[-1] != 1:
+            cols = np.ascontiguousarray(cols)
         dst = tiles[start:start + 64]
         meta = cols[..., 4:16].reshape(*cols.shape[:-1], 3, 4)
         if not np.all(meta == meta[..., :1]):
@@ -79,12 +82,15 @@ def _pack_uniform(raw: np.ndarray, *, matrix: bool) -> np.ndarray | None:
             d = cols[..., :4].view('<f2').astype(np.float32)
             factors[..., :16] = (d[..., 0] * (sc & 63)).transpose(0, 2, 1)
             factors[..., 16:] = (d[..., 1] * (mn & 63)).transpose(0, 2, 1)
-            # GGUF pairs K and K+32. Re-pair K and K+4 before interleaving outputs.
-            pairs = cols[..., 16:].reshape(len(cols), 16, groups, 4, 32)
-            codes = np.stack((pairs & 15, pairs >> 4), axis=-2).reshape(
-                len(cols), 16, groups, 32, 2, 4)
-            words = codes[..., 0, :] | (codes[..., 1, :] << 4)
-            dst[..., 128:].reshape(len(cols), groups, 32, 16, 4)[:] = words.transpose(0, 2, 3, 1, 4)
+            # GGUF pairs K and K+32. Re-pair K and K+4 a word at a time,
+            # writing straight into the interleaved tile, not a second layout.
+            pairs = cols[..., 16:].view('<u4').reshape(len(cols), 16, groups, 4, 4, 2)
+            words = dst[..., 128:].view('<u4').reshape(
+                len(cols), groups, 4, 2, 4, 16).transpose(0, 5, 1, 2, 3, 4)
+            mask = np.uint32(0x0f0f0f0f)
+            a, b = pairs[..., 0], pairs[..., 1]
+            words[..., 0, :] = (a & mask) | ((b & mask) << 4)
+            words[..., 1, :] = ((a >> 4) & mask) | (b & ~mask)
             continue
         for offset in (0, 2):
             dst[..., offset * 16:(offset + 2) * 16].reshape(len(cols), groups, 16, 2)[:] = (

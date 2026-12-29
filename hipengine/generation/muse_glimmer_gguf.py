@@ -409,7 +409,12 @@ class MuseGlimmerGGUFGenerator:
             return self._session
         started = time.perf_counter()
         reader = GGUFReader(self.model_path)
-        loaded = materialize_muse_glimmer_weights(reader, backend=self.backend)
+        # Compact tiles save a transpose during INT8 verification but cost
+        # single-token throughput. Keep ordinary-only loads on T16.
+        loaded = materialize_muse_glimmer_weights(
+            reader, backend=self.backend,
+            compact_uniform=self.supports_speculative and self.uniform_verify_variant is not None,
+        )
         try:
             session = MuseGlimmerResidentSession(
                 loaded, max_context=self.context_length,
@@ -754,6 +759,7 @@ def register_muse_glimmer_profiles() -> None:
     # preserve Glimmer's exact AR contract; the draft opts into fast arithmetic
     # only for raw greedy requests, never for seeded target draws.
     from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv, gguf_q4_k_uniform
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
     exact = 'dense_rowtile_gemv_bf16_bf16_out'
     quant = 'gguf_q4_k_t16_v1'
@@ -761,17 +767,26 @@ def register_muse_glimmer_profiles() -> None:
         gguf_t16_selected_gemv.register_gguf_t16_selected_gemv_kernels()
 
     def bind_fast(generator, resolution):
-        generator.uniform_verify_variant = resolution.manifest['selections'][0]['selected_variant']
+        generator.uniform_verify_variant = next(
+            item['selected_variant'] for item in resolution.manifest['selections']
+            if item['scope'] == 'dflash_uniform_verify'
+        )
 
     identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1100', quant=_MUSE_GLIMMER_QUANT)
     for profile in ('strict', 'production', 'fast'):
         if RuntimeProfileKey(**identity, profile=profile) in registered:
             continue
         fast = profile == 'fast'
+        fallback = None if profile == 'strict' else exact
+        # A scope has one storage key across profiles. The compact fallback
+        # must read compact tiles, including for target draws on a fast load.
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(VariantSelection('linear', 'dflash_uniform_verify',
-                                         gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
-                                         None if profile == 'strict' else exact, registry_quant=quant),),
+            selections=(
+                VariantSelection('linear', 'dflash_uniform_verify',
+                                 gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
+                                 fallback, registry_quant=UNIFORM_WMMA),
+                VariantSelection('linear', 'dflash_t16_verify', exact, fallback, registry_quant=quant),
+            ),
             kv_policy='contiguous_bf16', graph_policy='hipgraph',
             factory=make_muse_glimmer_gguf_generator_gfx1100, binder=bind_fast if fast else None,
         ))
