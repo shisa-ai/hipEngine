@@ -942,6 +942,8 @@ artifacts or explicitly opt into GPU-gated suites. They are not product knobs.
 | `HIPENGINE_RUN_CUDA_CUDNN_ROUTE_GATE` | unset | Opt-in for the cuDNN route gate of the CUDA sm120a batch-encoder test. |
 | `HIPENGINE_RUN_CUDA_MAPLE` | unset | Opt-in for the CUDA Maple backend tests. |
 | `HIPENGINE_RUN_MOONSHINE_MODEL_GATE` | unset | Opt-in for the real-model Moonshine runtime gate (requires `HIPENGINE_HIP_ARCH=gfx1151` and the local snapshot). |
+| `HIPENGINE_TEST_COPY_MODELS` | the 27B and 35B-A3B files under `/models/gguf` | Qwen GGUF files for `tests/test_live_mtp_copied_drafts.py`, separated by commas. A missing one skips. |
+| `HIPENGINE_TEST_COPY_QWEN4_MODELS` | the Qwen4-35B and Flash-Next folders under `/models/gguf` | Qwen4 GGUF folders for the same tests, separated by commas. A missing one skips. |
 | `HIPENGINE_TEST_GEMMA4_MODEL_DIR` | `/mnt/nvme1/models/gemma-4-26B-A4B-it-GGUF` | Fixture directory for live Gemma MTP flag, INT8 KV generation and resident-session tests. A missing target skips these tests; set this to the installed GGUF directory on other hosts. |
 | `HIPENGINE_GEMMA4_GGUF` | unset | Text GGUF path for `tests/test_live_gemma4_vision.py`; both Gemma image artifact variables must point to existing files. |
 | `HIPENGINE_GEMMA4_MMPROJ` | unset | Gemma 4 vision-sidecar GGUF path for the live encoder-parity and public image-generation tests. |
