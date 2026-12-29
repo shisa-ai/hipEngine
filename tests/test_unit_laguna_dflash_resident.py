@@ -43,6 +43,25 @@ class _FakeRuntime:
         del dst, src, count, kind
 
 
+@pytest.mark.parametrize("backend,overrides,rows", [
+    ("hip_gfx1151", {}, 128),
+    ("hip_gfx1100", {}, 64),
+    ("hip_gfx1151", {"max_append_rows": 1}, 1),
+    ("hip_gfx1151", {"max_append_rows": 37}, 37),
+])
+def test_drafter_sizes_prompt_storage_before_loading_weights(monkeypatch, backend, overrides, rows):
+    target = SimpleNamespace(closed=False, backend=backend, runtime=_FakeRuntime(), device=Device("hip", 0))
+    drafter = object.__new__(LagunaDFlashResidentDrafter)
+
+    def check_plan(path):
+        assert drafter.max_append_rows == rows
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(laguna_dflash_module, "load_weight_index", check_plan)
+    with pytest.raises(FileNotFoundError, match="missing-draft"):
+        drafter.__init__(target, "missing-draft", **overrides)
+
+
 def test_laguna_dflash_capture_owner_allocates_exact_depth_rows_and_frees() -> None:
     runtime = _FakeRuntime()
 

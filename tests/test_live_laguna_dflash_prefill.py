@@ -20,6 +20,8 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
     from hipengine import LLM, SamplingParams
     from hipengine.chat.poolside_v1 import render_poolside_v1_chat
     from hipengine.core.memory import copy_device_to_host, host_array_ptr
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+    from hipengine.generation.registry import GenerationRequest
     from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
     from hipengine.speculative.laguna_dflash import LagunaDFlashResidentDrafter
 
@@ -27,8 +29,10 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
     # drafter consumes every captured BF16 value, including the first token.
     prefill = LagunaGGUFResidentSession.prefill
 
-    def check_prefill(self, token_ids, *, capture_rows, stream=0):
+    def check_prefill(self, token_ids, *, capture_rows=None, stream=0):
         result = prefill(self, token_ids, capture_rows=capture_rows, stream=stream)
+        if capture_rows is None:
+            return result
         bits = np.empty((capture_rows.rows, capture_rows.hidden_size), dtype=np.uint16)
         for depth, buffer in capture_rows.buffers.items():
             copy_device_to_host(host_array_ptr(bits), buffer, runtime=self.runtime)
@@ -55,6 +59,9 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
         prompts = [tuple(llm.tokenize(render_poolside_v1_chat(
             json.loads(line)["messages"], enable_thinking=False, add_generation_prompt=True,
         ))) for line in suite.read_text(encoding="utf-8").splitlines()]
+        # Two 64-row passes used to change the first prediction on this prompt.
+        boundary = (prompts[0] * 2)[:128]
+        prompts.append(boundary)
         # Exercise a partial final chunk after crossing the sliding window.
         prompts.append((prompts[0] * (1025 // len(prompts[0]) + 1))[:1025])
         params = SamplingParams(max_tokens=32, temperature=0, kv_storage="bf16")
@@ -68,7 +75,10 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
                 owner = provider._idle
             assert owner is not None and provider._idle is owner
             size = owner.prefill_chunk_size
-            assert size > 1
+            assert size == owner.target.prefill_attention_chunk_size == 128
+            if ids == boundary:
+                plain, = llm.generate_detailed([ids], SamplingParams(max_tokens=1, temperature=0, kv_storage="bf16"))
+                assert first.generated_token_ids[:1] == plain.generated_token_ids
             assert [p for p in appends if p[0] < len(ids)] == [
                 tuple(range(start, min(len(ids), start + size)))
                 for start in range(0, len(ids), size)
@@ -79,6 +89,29 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
             assert chunks[-1].telemetry.timing["provider_load_ms"] == 0
             assert provider._idle is owner
             assert owner.target.position == -1 and owner.drafter.committed_context_tokens == 0
+
+        # Cancel during the first real append. No second chunk may run, and
+        # the next call must not inherit a partially primed session.
+        token = GenerationCancellationToken()
+
+        def interrupt(self, captures, *, positions, stream=0):
+            observe(self, captures, positions=positions, stream=stream)
+            token.cancel()
+
+        appends.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(LagunaDFlashResidentDrafter, "append_target_hidden", interrupt)
+            request = GenerationRequest(prompts=(prompts[-1],), max_tokens=32, temperature=0,
+                                        top_p=1, ignore_eos=False, kv_storage="bf16", cancellation_token=token)
+            handle = llm._get_text_generator().submit_speculative_child(request, streaming=True)
+            with pytest.raises(GenerationCancelled):
+                handle.result()
+        assert appends == [tuple(range(size))]
+        assert provider._idle is None and owner.closed and owner.target.closed and owner.drafter._closed
+        retry, = llm.generate_speculative_detailed([prompts[-1]], params)
+        assert retry.generated_token_ids == first.generated_token_ids
+        assert provider._idle is not None and provider._idle is not owner
+        owner = provider._idle
     finally:
         llm.close()
     assert owner.closed and owner.target.closed and owner.drafter._closed

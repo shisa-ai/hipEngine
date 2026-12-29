@@ -24,7 +24,11 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.core.tensor import Tensor
-from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend
+from hipengine.kernels.backends import (
+    backend_package_capability,
+    hip_target_arch_environment,
+    hip_target_arch_for_backend,
+)
 from hipengine.kernels.cpu_reference.laguna import LagunaRopeConfig
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
     gguf_add_rmsnorm_f32_bf16_f32_weight,
@@ -220,7 +224,7 @@ class LagunaDFlashResidentDrafter:
         *,
         candidate_budget: int = 7,
         top_k: int = 1,
-        max_append_rows: int = 64,
+        max_append_rows: int | None = None,
         compiler_version: str | None = None,
         require_cached_build: bool = False,
     ) -> None:
@@ -232,6 +236,8 @@ class LagunaDFlashResidentDrafter:
         self.backend = target_session.backend
         self.candidate_budget = int(candidate_budget)
         self.top_k = int(top_k)
+        if max_append_rows is None:
+            max_append_rows = backend_package_capability(self.backend, "LAGUNA_DFLASH_APPEND_ROWS", 64)
         self.max_append_rows = int(max_append_rows)
         self.weights: DFlashDrafterDeviceWeights | None = None
         self.kv_cache: LagunaKVCache | None = None
