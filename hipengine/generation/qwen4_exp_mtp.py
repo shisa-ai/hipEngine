@@ -101,7 +101,7 @@ class Qwen4ExpMTPTextProvider:
     """
 
     provider_name = _PROVIDER
-    max_candidate_budget = 4
+    max_candidate_budget = COPIED_DRAFTS
     controls = ControlSupport((*TARGET_DISTRIBUTION_CONTROLS, "grammar"), processed=True)
     supports_grammar = True
 
@@ -164,9 +164,13 @@ class Qwen4ExpMTPTextProvider:
 
     @property
     def max_drafts(self) -> int:
-        """Most drafts of one check. At the default depth, copied text may be longer than a drafted chain."""
+        """Most drafts of one check. At the default depth, copied text may be longer than a drafted chain.
 
-        free = getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
+        A depth that somebody asked for, or one that may not adapt, is exact.
+        """
+
+        free = (getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
+                and self.config.adaptive_depth)
         return max(self.candidate_budget, COPIED_DRAFTS) if free else self.candidate_budget
 
     def begin_draft_vocabulary(self, draft_runner) -> None:
@@ -383,6 +387,8 @@ class Qwen4ExpMTPTextProvider:
             most = self.max_drafts
             if isinstance(next_budget, tuple):
                 next_budget, most = next_budget
+            elif next_budget is not None:
+                most = int(next_budget)  # Whoever sends a depth without a ceiling means that depth.
             selected_budget = self.candidate_budget if next_budget is None else int(next_budget)
             if not 0 <= selected_budget <= self.candidate_budget:
                 raise ValueError("scheduler candidate budget exceeds provider bounds")

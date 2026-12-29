@@ -8,6 +8,7 @@ cover state-row verification and its bonus-row path on CPU.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -339,6 +340,35 @@ def test_an_explicit_depth_is_not_left_to_the_drafter():
     assert provider.max_drafts == provider.candidate_budget
     provider.target_generator.speculative_candidate_budget_is_default = True
     assert provider.max_drafts == 7
+    provider.config = replace(provider.config, adaptive_depth=False)
+    assert provider.max_drafts == provider.candidate_budget
+
+
+@pytest.mark.parametrize("sent, asked", [(2, (2, False)), ((2, 2), (2, False)), ((2, 7), (5, True)), (None, (5, True))])
+def test_a_depth_that_the_scheduler_chooses_is_kept(sent, asked):
+    draft = _DraftRunner()
+    draft.gives_probabilities = True
+    seen, propose = [], draft.propose_chain
+
+    def propose_chain(*, policy=None, **options):
+        seen.append((options["draft_n_max"], policy is not None))
+        return propose(**options)
+
+    draft.propose_chain = propose_chain
+    provider, _, _ = _provider(draft=draft, runner=_BatchedTargetRunner(tuple(range(10, 40))))
+    provider.target_generator.speculative_candidate_budget_is_default = True
+    steps = provider.iter_generate((1, 2), _request(max_tokens=20))
+    next(steps)
+    steps.send(sent)
+    assert seen == [asked]
+    steps.close()
+
+
+def test_every_depth_that_the_server_admits_can_be_loaded():
+    from hipengine.models.qwen4_exp import QWEN4_EXP_GGUF
+
+    most = {plan.max_candidate_count for plan in QWEN4_EXP_GGUF.speculative_mtp_serving_implementations}
+    assert most == {Qwen4ExpMTPTextProvider.max_candidate_budget}
 
 
 def test_iter_generate_is_lazy_until_the_first_step() -> None:

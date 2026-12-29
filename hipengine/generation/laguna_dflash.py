@@ -124,6 +124,18 @@ class LagunaDFlashTextProvider:
         if not self.drafter_model.is_dir():
             raise FileNotFoundError(f"Laguna DFlash drafter not found: {self.drafter_model}")
 
+    @property
+    def max_drafts(self) -> int | None:
+        """Most tokens of one check, ``None`` for as many as the cycle takes.
+
+        At the default depth copied text may be longer than a drafted chain. A depth
+        that somebody asked for, or one that may not adapt, is exact.
+        """
+
+        free = (getattr(self.target, "speculative_candidate_budget_is_default", False)
+                and self.config.adaptive_depth)
+        return None if free else LAGUNA_DFLASH_CANDIDATE_BUDGET
+
     def create_child(self, request: GenerationRequest) -> "_LagunaDFlashChild":
         self._check_open()
         return _LagunaDFlashChild(self, request)
@@ -426,7 +438,8 @@ class LagunaDFlashTextProvider:
     def _run_cycle(self, cycle: LagunaDFlashResidentCycle, copies: CopyDrafts, root: int, generated, remaining: int, stop_ids):
         """Check copies of repeated text if there are enough of them, otherwise the drafter's tokens."""
 
-        copied = copies.propose(generated, min(cycle.max_copied, remaining), sure=True)
+        most = cycle.max_copied if self.max_drafts is None else min(cycle.max_copied, self.max_drafts)
+        copied = copies.propose(generated, min(most, remaining), sure=True)
         # A shorter copy than the drafter's own chain gains nothing.
         if len(copied) < min(LAGUNA_DFLASH_CANDIDATE_BUDGET, remaining):
             copied = ()
