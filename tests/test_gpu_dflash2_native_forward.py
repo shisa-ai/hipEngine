@@ -492,7 +492,13 @@ def test_grown_context_matches_a_drafter_built_at_that_size(_runtime, monkeypatc
             draft(grown)
         owned = len(grown._bufs)
         assert grown.grow_context(400) and grown.max_context_len == 400
-        assert len(grown._bufs) == owned
+        # Another request may still read the old rotary tables, so they stay beside the new pair.
+        assert len(grown._bufs) == owned + 2
+        # One step past their end doubles their length, so many small steps add few tables.
+        reach = grown._rope_max
+        for context in range(reach, 2 * reach - 8):
+            assert grown.grow_context(context)
+        assert grown._rope_max == 2 * reach and len(grown._bufs) == owned + 4
         assert np.array_equal(draft(grown), expected)
     with DFlash2NativeDrafter(config, weights, max_context_len=20) as short:
         assert not short.grow_context(400)  # Its K/V ring is smaller than the window needs.
