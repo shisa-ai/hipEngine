@@ -49,6 +49,7 @@ def _project(symbol, words, scratch, tiles, out, rows, hidden, outputs, stream, 
     (runtime or get_hip_runtime()).check(int(fn(scratch, tiles, out, rows, hidden, outputs, stream)))
 
 
-register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)
+RESIDENT_VARIANT = 'uniform_int8_f32'
+register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16, replace=True)
 register(KernelKey('hip_gfx1100', 'quantize', 'gguf_q4_k_uniform', 'group_int8'), prepare, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_uniform', 'wmma_int8_f32'), project, replace=True)

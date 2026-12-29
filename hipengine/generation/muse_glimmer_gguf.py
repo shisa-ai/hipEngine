@@ -106,6 +106,7 @@ class MuseGlimmerGGUFGenerator:
     supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
+    uniform_verify_variant: str | None = None
 
     def __post_init__(self) -> None:
         self.model_path = Path(self.weight_index.path).expanduser().resolve()
@@ -734,7 +735,7 @@ def make_muse_glimmer_gguf_generator_gfx1100(
 
 
 def register_muse_glimmer_profiles() -> None:
-    """Same attention and KV in both plans; only the AR graph transport differs."""
+    """Bind AR graph transport and speculative projection arithmetic by scope."""
     from hipengine.execution_profiles import (
         RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -749,6 +750,31 @@ def register_muse_glimmer_profiles() -> None:
     if not is_registered(KernelKey(backend, 'attention_decode', 'bf16', variant)):
         register_muse_glimmer_decode_attention_kernels()
     registered = registered_runtime_profile_keys()
+    # The fast verifier changes greedy sequences. Strict and production
+    # preserve Glimmer's exact AR contract; the draft opts into fast arithmetic
+    # only for raw greedy requests, never for seeded target draws.
+    from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv, gguf_q4_k_uniform
+
+    exact = 'dense_rowtile_gemv_bf16_bf16_out'
+    quant = 'gguf_q4_k_t16_v1'
+    if not is_registered(KernelKey('hip_gfx1100', 'linear', quant, exact)):
+        gguf_t16_selected_gemv.register_gguf_t16_selected_gemv_kernels()
+
+    def bind_fast(generator, resolution):
+        generator.uniform_verify_variant = resolution.manifest['selections'][0]['selected_variant']
+
+    identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1100', quant=_MUSE_GLIMMER_QUANT)
+    for profile in ('strict', 'production', 'fast'):
+        if RuntimeProfileKey(**identity, profile=profile) in registered:
+            continue
+        fast = profile == 'fast'
+        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
+            selections=(VariantSelection('linear', 'dflash_uniform_verify',
+                                         gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
+                                         None if profile == 'strict' else exact, registry_quant=quant),),
+            kv_policy='contiguous_bf16', graph_policy='hipgraph',
+            factory=make_muse_glimmer_gguf_generator_gfx1100, binder=bind_fast if fast else None,
+        ))
     identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
     for profile in ('strict', 'fast', 'production'):
         if RuntimeProfileKey(**identity, profile=profile) in registered:

@@ -72,6 +72,25 @@ On the same W7900 and weights, the registered eight-split operator and exact ver
 
 Both arms also passed four greedy smoke checks with fifteen proposals: a JSON object containing an array of primes, the Japanese capital in Japanese, a Python doubling function checked by syntax tree, and a typed Paris weather call. These were small checks, not a general code-execution or agent benchmark. The exact-output contract and the memory cost still rule out substituting this prototype for ordinary verification.
 
+### Single-layout verifier
+
+On gfx1100, `execution_profile="fast"` selects `uniform_int8_f32` for greedy DFlash. The loader checks the existing T16 scale and minimum planes. Eligible projections share activation preparation within each group and read the original tiles directly. Other projections keep their decode kernels. `production` and `strict` preserve exact verification. Requests with logit processing or sampling still use target draws. Fast greedy verification keeps only prompt KV for reuse.
+
+On the W7900, `LLM.generate_speculative_detailed` ran the four canonical prompts with the same target and draft as above, context 4,096, prefix cache off, temperature zero, EOS ignored, 129 outputs. After one warm pass per profile, three passes in separate processes gave the following totals. Decode excludes the first token. These are sequential profile runs, not a paired estimate of the kernel alone.
+
+| Profile | Rounds | Decode tokens/s | Total wall (s) | Greedy matches | Peak engine bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Production, calibrated trees | 423 | 73.21 | 27.232 | 12/12 | 19,304,461,832 |
+| Fast, up to 15 proposals | 306 | 91.93 | 22.894 | 6/12 | 19,330,977,864 |
+
+All fast sequences matched the two-layout INT8 prototype. At the same fixed depth of 15, alternating exact and direct INT8 verification gave 100.93 and 55.07 ms per round respectively. That comparison is against deep exact chains, not the production tree policy.
+
+`hipengine.core.memory.memory_stats()` recorded the same load peak for both profiles: 19,206,126,528 bytes including 15,325,260,288 bytes in 417 uniform target matrices. Each had only a `tiles` allocation. The request peak difference was 25.29 MiB. Both returned to zero tracked bytes after close. These counters exclude driver and library allocations and do not establish XTX capacity.
+
+**The canonical speedup did not generalize.** Alternating the two verifier policies in one loaded session on ten held-out prompts from `laguna-target-ar-code-general-ja-heldout` and `mtpbench-code-repetition` gave 64.012 seconds for production versus 67.850 for fast (63.11 vs 59.36 decode tokens/s). After warmup, fast lost on six prompts and matched production IDs on 6/30 runs. Keep production as the default. The profiler confirmed 30,024 direct T16 projection launches and no duplicate-layout projections on the canonical code warmup and replay.
+
+The integrated verifier passed `scripts.quality_gate.evaluate` on 10,335 gold tokens, including retrieval: mean change +0.000028 nats/token against exact verification, 16/16 numbers recovered by both arms and no deterministic replay mismatches on the repeated subset. Both policies passed the four smoke checks above. These results do not imply identical greedy sequences.
+
 ### Where the time went
 
 `rocprofv3 --kernel-trace` on a fixed eight-row tree, canonical code warmup plus replay, recorded 4,765.55 ms of summed dispatch time. The two-wave Q4 row kernel accounted for 2,905.80 ms and Q4 prefill for 1,083.18 ms. These include capture and warmup; they are not per-request wall times. Selector projection took 43.74 ms, the transition lattice 1.15 ms and path compaction 0.47 ms. Prompt attention took 12.57 ms. The next large opportunity is weight traffic, not eliminating path compaction.
@@ -80,7 +99,7 @@ Both arms also passed four greedy smoke checks with fifteen proposals: a JSON ob
 - **C7–C10, E8:** [one wave per selector component](../../benchmarks/experiments/2026-12-29-glimmer-selector-ARkbGHv3SJn3.md) reduced held-out tree wall time from 64.680 to 64.044 seconds with the same 1,254 rounds and all 30 greedy sequences intact. Keep it. Graph caches distinguish width and branch layout. Linear proposals reuse chain verification, and prompt lookup bypasses the neural draft on a full match. Host path selection and draft synchronization remain; do not count them as removed.
 - **D6–D9, D11, E5, F1, F9:** the resident Glimmer cache is contiguous BF16, not paged Q8. There is no next page to prefetch or Q8 tile to unpack. A hybrid cache needs matching write, read, snapshot and restore implementations before a retrieval comparison. The short/long attention tests exercised graph recapture and exact rows at the split change.
 - **F2–F8:** `9719285fbd` checks cancellation between prefill chunks and decode rounds. The W7900 live suite passed all 29 tests across `test_live_muse_glimmer_dflash2.py`, `test_live_muse_glimmer_prefix_cache.py` and `test_gpu_muse_glimmer_attn_short_mode.py`. These cover interrupted prefill, reuse after edits and alternating conversations, and target/draft restoration. Prefixes resume at aligned chunks, not arbitrary system boundaries. No new asynchronous disk prefetch, cross-tenant sharing or buffer clearing policy shipped.
-- **F10:** the comparison allocated 14,120,420,352 extra bytes for integer weights and scratch, not a measured process peak. The two-layout design cannot serve a 24 GB card. Next, design a single resident representation for prefill, decode and verification, then measure conversion peak and repeat the quality checks. Do not assume the W7900 timings transfer to the XTX.
+- **F10:** the prototype allocated 14,120,420,352 extra bytes for integer weights and scratch. The [single-layout verifier](#single-layout-verifier) removes the second copy. The XTX still needs an on-device run.
 
 ## Experiment register
 

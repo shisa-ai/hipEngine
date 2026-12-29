@@ -148,6 +148,7 @@ class MuseGlimmerWeightSpec:
 
     layout: str
     quant_key: str
+    uniform_t16: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,13 +177,13 @@ def upload_glimmer_tensor(
 ) -> tuple[MuseGlimmerDeviceWeight, dict[str, DeviceTensorAllocation]]:
     """Upload one tensor in its production resident layout.
 
-    Q4_K takes the lossless pack8 repack (the tuned gfx11 GEMV/WMMA owners);
+    Q4_K takes the lossless T16 repack shared by decode, verify and prefill;
     other quants stay raw; F32 norms upload as-is. ``row_perm`` reorders output
     rows before packing (the NORM->NEOX RoPE transform) — a pure byte/row
     gather, no requantization.
     """
 
-    from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_pack8, repack_gguf_q4_k_tile16
+    from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16
     from hipengine.quant.gguf_t16 import (
         repack_gguf_q5_k_tile16,
         repack_gguf_q6_k_tile16_qmicro_planar,
@@ -200,12 +201,16 @@ def upload_glimmer_tensor(
         )
         spec = MuseGlimmerWeightSpec(layout=LAYOUT_DENSE_BF16, quant_key="bf16")
     elif ggml_type_name == "Q4_K" and not force_raw:
+        from hipengine.quant.gguf_q4_k_uniform import is_uniform_t16
+
         packed = repack_gguf_q4_k_tile16(raw if raw.ndim == 3 else raw[None, ...])
+        uniform = is_uniform_t16(packed.tiles)
         allocs["tiles"] = load_host_array_to_device_as_dtype(
             name + ".tiles", np.ascontiguousarray(packed.tiles), DType.INT8,
             source_dtype="I8", runtime=runtime,
         )
-        spec = MuseGlimmerWeightSpec(layout=LAYOUT_GGUF_Q4_K_T16, quant_key="gguf_q4_k_t16_v1")
+        spec = MuseGlimmerWeightSpec(layout=LAYOUT_GGUF_Q4_K_T16, quant_key="gguf_q4_k_t16_v1",
+                                      uniform_t16=uniform)
     elif ggml_type_name == "Q6_K":
         packed = repack_gguf_q6_k_tile16_qmicro_planar(raw if raw.ndim == 3 else raw[None, ...])
         allocs["tiles"] = load_host_array_to_device_as_dtype(

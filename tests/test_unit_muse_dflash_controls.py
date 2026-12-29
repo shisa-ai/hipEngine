@@ -11,6 +11,31 @@ from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
 from hipengine.generation.registry import GenerationRequest
 
 
+def test_fast_greedy_capabilities_and_failure_cleanup():
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    session = Mock(_decode_poisoned=False)
+    session.uniform_verification.return_value = nullcontext()
+    target = Mock(uniform_verify_variant='uniform_int8_f32', _lock=nullcontext())
+    target.tokenize.return_value = (1, 2, 3)
+    target._ensure_session.return_value = session
+    provider = MuseGlimmerDFlashTextProvider(target, NS(provider='dflash', draft_model='draft', candidate_budget=7))
+    caps = provider.capabilities()
+    assert caps['execution_path'] == 'muse_glimmer_dflash_uniform_int8'
+    assert not caps['tree_supported'] and not caps['adaptive_depth']
+    assert caps['candidate_budget'] == 15
+    provider._drafter = Mock()
+    provider._drafter_tokens = (1, 2, 3)
+    provider._generate_row = Mock(side_effect=RuntimeError('interrupted'))
+    request = GenerationRequest(prompts=('p',), max_tokens=8, temperature=0., top_p=1., ignore_eos=False)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        provider.generate_detailed(request)
+    session.reset.assert_called_once()
+    provider._drafter.reset.assert_called_once()
+    assert not provider._drafter_tokens
+
+
 def _prepare(**fields):
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
     provider.target = NS(tokenize=lambda text: (1, 2, 3))

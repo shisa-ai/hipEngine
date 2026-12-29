@@ -345,6 +345,40 @@ def test_speculation_uses_last_context_slots(generator, room):
     assert provider._ensure_drafter().context_length == session.history.size
 
 
+def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_target_arch):
+    from contextlib import closing
+    from hipengine import LLM, SamplingParams
+
+    if hip_test_target_arch != 'gfx1100' or not TARGET.exists() or not DRAFT.exists():
+        pytest.skip('requires gfx1100 and local Glimmer 1.5 target and draft')
+    with closing(LLM(str(TARGET), backend='hip_gfx1100', execution_profile='fast',
+                     speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
+        assert llm.resolved_execution_profile == 'fast'
+        gen = llm._get_text_generator()
+        session = gen._ensure_session()
+        weights = [w for w in session.loaded.weights.values() if w.spec.uniform_t16]
+        assert weights and all(set(w._allocations) == {'tiles'} for w in weights)
+        pointers = [w.allocation('tiles').tensor.ptr for w in weights]
+        params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
+        ids = tuple(gen.tokenize(PROMPT))
+        ordinary, = llm.generate_detailed([ids], params)
+        first, = llm.generate_speculative_detailed([ids], params)
+        assert 'uniform_int8' in first.telemetry.decode_state.execution_path
+        assert tuple(session.history) == ids
+        assert session._int8_verify is None
+        assert any('uniform_int8' in key for key in session._verify_graph_exec)
+        assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
+        repeated, = llm.generate_speculative_detailed([ids], params)
+        assert first.generated_token_ids == repeated.generated_token_ids
+        resumed, = llm.generate_detailed([ids], params)
+        assert resumed.generated_token_ids == ordinary.generated_token_ids
+        sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
+        ar, = llm.generate_detailed([ids], sample)
+        spec, = llm.generate_speculative_detailed([ids], sample)
+        assert ar.generated_token_ids == spec.generated_token_ids
+        assert 'target_draws' in spec.telemetry.decode_state.execution_path
+
+
 def test_public_llm_surface_uses_dflash2_provider() -> None:
     if not TARGET.exists() or not DRAFT.exists():
         pytest.skip("local Muse Glimmer 1.5 artifacts not found")

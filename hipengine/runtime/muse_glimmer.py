@@ -108,6 +108,25 @@ class _SessionScratch:
         self.buffers.clear()
 
 
+@dataclass(frozen=True)
+class UniformVerifier:
+    """One stream-ordered activation workspace and FP32 output, never weights."""
+
+    prepare: Callable
+    project: Callable
+    work: int
+    output: int
+
+    def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
+        from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16
+
+        if not prepared:
+            self.prepare(x, self.work, rows, k, stream=stream, runtime=runtime)
+        self.project(self.work, weight.allocation('tiles').tensor.ptr, self.output,
+                     rows, k, n, stream=stream, runtime=runtime)
+        f32_to_bf16(self.output, out, rows * n, stream=stream, runtime=runtime)
+
+
 class MuseGlimmerResidentSession:
     """One resident Glimmer text model with a single-request KV cache."""
 
@@ -163,6 +182,40 @@ class MuseGlimmerResidentSession:
         self._allocate()
 
     # -- allocation --------------------------------------------------------
+    _int8_verify: UniformVerifier | None = None
+    _uniform_workspace: UniformVerifier | None = None
+
+    @contextmanager
+    def uniform_verification(self, variant: str):
+        """Scope changed arithmetic to a single locked draft request."""
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+        self._require_open()
+        if self._int8_verify is not None:
+            raise RuntimeError('nested Glimmer verification')
+        if self._uniform_workspace is None:
+            eligible = [w for w in self.loaded.weights.values() if w.spec.uniform_t16]
+            if not eligible:
+                raise NotImplementedError('INT8 Glimmer verification needs uniform Q4_K T16 projections')
+            project = resolve(backend=self.backend, layer='linear', quant=eligible[0].spec.quant_key,
+                              variant=variant)
+            prepare = resolve(backend=self.backend, layer='quantize', quant='gguf_q4_k_uniform',
+                              variant='group_int8')
+            cfg = self.config
+            width = max(cfg.n_embd, cfg.qkv_dim, cfg.n_ff, cfg.kv_dim)
+            # Only uniform matrices read the workspace. An unrelated wider
+            # projection can have a different (non-256-aligned) geometry.
+            k = (width + 255) // 256 * 256
+            n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
+            work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
+            scratch = self._scratch.alloc(work_bytes + self._MAX_VERIFY_ROWS * n * 4, self.runtime)
+            self._uniform_workspace = UniformVerifier(prepare, project, scratch.ptr, scratch.ptr + work_bytes)
+        self._int8_verify = self._uniform_workspace
+        try:
+            yield
+        finally:
+            self._int8_verify = None
+
     def _allocate(self) -> None:
         cfg, rt = self.config, self.runtime
         t_max = min(self.prefill_chunk, self.max_context)
@@ -731,7 +784,7 @@ class MuseGlimmerResidentSession:
 
     # -- HIP graph verify --------------------------------------------------
     def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False):
-        """Capture the exact block-verify forward for a row count; replay
+        """Capture block verification by arithmetic and row count; replay
         removes the per-cycle host dispatch bubble (~740 eager launches, ~7 ms).
         Returns the exec handle or None (eager verify remains the fallback).
         Chains and trees use separate graphs per (tokens, tap_layers).
@@ -740,6 +793,8 @@ class MuseGlimmerResidentSession:
         """
 
         key = (int(tokens), tuple(map(int, tap_layers)))
+        if self._int8_verify is not None:
+            key += ('uniform_int8',)
         if tree:
             key += ('tree',)
         cache = getattr(self, "_verify_graph_exec", None)
@@ -810,7 +865,7 @@ class MuseGlimmerResidentSession:
             self._vg_key_end, np.asarray([pos + tokens], dtype=np.int64), runtime=rt)
 
     def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False) -> None:
-        """Kernel-only exact verify with graph-stable arguments.
+        """Kernel-only verification with graph-stable arguments.
 
         Mirrors the ``exact_multirow`` branch of ``_forward_block`` launch for
         launch (bit-identical row-independent projections + shared-row attention
@@ -1107,7 +1162,7 @@ class MuseGlimmerResidentSession:
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """Append a draft block; return (logits for every row, taps).
 
-        Exactness contract: the whole block runs in one forward whose
+        Outside the explicit uniform_verification scope, the whole block runs in one forward whose
         projections use the bit-identical row-independent decode owners
         (weight-amortized rowtile / row-independent GEMV) and whose attention
         is decode-equivalent (per-row causal+SWA clamp at the decode split
@@ -1124,6 +1179,8 @@ class MuseGlimmerResidentSession:
             raise ValueError("verify needs a non-empty block")
         if self._length + ids.size > self.max_context:
             raise ValueError("verify block overruns the KV cache")
+        if self._int8_verify is not None and ids.size > min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
+            raise ValueError('block exceeds INT8 verification workspace')
         if self._images is None:
             graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
             if graph is not None:
@@ -1241,9 +1298,8 @@ class MuseGlimmerResidentSession:
         exact_multirow: bool = False,
     ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
         cfg, rt = self.config, self.runtime
-        # Exact multirow (speculative block verify): projections take the
-        # bit-identical row-independent decode owners and attention uses the
-        # decode split count, so every row's KV/logits match true AR decode.
+        # Verification uses decode attention splits. Only the fast verifier
+        # substitutes INT8 arithmetic for eligible decode projections.
         self._exact_multirow = bool(exact_multirow)
         tokens = int(ids.size)
         keys = position_offset + tokens
@@ -1560,8 +1616,14 @@ class MuseGlimmerResidentSession:
         ), rows=rows, kw=kw)
 
     def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
+        verifier = self._int8_verify if self._exact_multirow else None
+        prepared = False
         for weight, out_ptr, n in items:
-            self._linear(weight, x_ptr, out_ptr, rows, in_features, n, backend=self.backend, **kw)
+            if verifier is not None and weight.spec.uniform_t16:
+                verifier.linear(weight, x_ptr, out_ptr, rows, in_features, n, prepared=prepared, **kw)
+                prepared = True
+            else:
+                self._linear(weight, x_ptr, out_ptr, rows, in_features, n, backend=self.backend, **kw)
 
     def _decode_linears(self, x_ptr, in_features, items, *, waves, kw):
         """Launch rows-1 projections that share ``x_ptr``.
@@ -1595,6 +1657,10 @@ class MuseGlimmerResidentSession:
 
     def _linear(self, weight, x_ptr, out_ptr, rows, in_features, out_features, **kwargs):
         if getattr(self, "_exact_multirow", False):
+            if self._int8_verify is not None and weight.spec.uniform_t16:
+                self._int8_verify.linear(weight, x_ptr, out_ptr, rows, in_features, out_features,
+                                         stream=kwargs.get('stream', 0), runtime=self.runtime)
+                return
             # Bit-identical row-independent decode owners (weight-amortized
             # rowtile / row-independent GEMV); never the reassociating WMMA
             # prefill family, so verify-written KV equals true AR.

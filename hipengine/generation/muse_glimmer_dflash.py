@@ -5,9 +5,9 @@ architecture with a hidden size matching the target and readable
 ``target_layers``/``block_size`` metadata — no model-name, path, or hash
 allowlists. The cycle is target-corrected: draft a masked block, verify
 it with one target forward, accept the matching prefix plus the corrected
-token, and roll both KV caches back to the committed length. Output is
-bit-identical to true greedy AR by construction (the exactness gate); the
-drafter only changes how many tokens each target forward commits.
+token, and roll both KV caches back to the committed length. Default greedy
+verification uses ordinary decode arithmetic. The fast profile can instead
+use INT8 activations for uniform Q4_K projections and discard the changed KV.
 
 One request. Adaptive greedy selectors can verify branches; fixed budgets,
 lookup hits, processed target draws and short tails use chain verification.
@@ -45,6 +45,7 @@ from hipengine.speculative.registry import (
 
 MUSE_GLIMMER_DFLASH_EXECUTION_PATH = "muse_glimmer_dflash_block16_greedy"
 _PROCESSED_PATH = "muse_glimmer_dflash_block16_target_draws"
+_INT8_PATH = "muse_glimmer_dflash_uniform_int8"
 
 
 @dataclass
@@ -281,8 +282,15 @@ class MuseGlimmerDFlashTextProvider:
         return self.adaptive_depth and (cfg is None or (
             cfg.selector_top_k > 1 and cfg.block_size >= 8 and 1 <= len(cfg.target_layers) <= 5))
 
+    def _budget(self, integer: bool) -> int:
+        # One integer tile covers a pending root plus 15 proposals.
+        # Respect explicitly fixed widths and the trained block capacity.
+        budget = 15 if integer and self.adaptive_depth else self.candidate_budget
+        return min(budget, self._dcfg.block_size - 1) if self._dcfg is not None else budget
+
     def capabilities(self) -> dict[str, Any]:
-        tree = self._supports_tree()
+        integer = bool(getattr(self.target, 'uniform_verify_variant', None))
+        tree = not integer and self._supports_tree()
         return {
             "provider": self.provider_name,
             "attachment_mode": "independent",
@@ -292,10 +300,10 @@ class MuseGlimmerDFlashTextProvider:
             "resource_ownership": "provider draft weights/KV; target session shared",
             "policy": "explicit_attach",
             "streaming_compatible": True,
-            "candidate_budget": self.candidate_budget,
-            "adaptive_depth": self.adaptive_depth,
-            "exactness_mode": "target_corrected",
-            "execution_path": MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
+            "candidate_budget": self._budget(integer),
+            "adaptive_depth": self.adaptive_depth and not integer,
+            "exactness_mode": "uniform_int8_greedy" if integer else "target_corrected",
+            "execution_path": _INT8_PATH if integer else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
             "sampling": "target_draws",
             **self.controls.as_capabilities(),
         }
@@ -328,9 +336,10 @@ class MuseGlimmerDFlashTextProvider:
         drafter = self._ensure_drafter()
         dcfg = self._dcfg
         tap_layers = dcfg.target_layers
+        integer = getattr(session, '_int8_verify', None) is not None
         depth_controller = AdaptiveDepthController(
-            enabled=self.adaptive_depth,
-            initial_budget=min(self.candidate_budget, dcfg.block_size - 1),
+            enabled=self.adaptive_depth and not integer,
+            initial_budget=self._budget(integer),
             max_budget_cap=dcfg.block_size - 1,
             # Seven proposals plus the pending root fit one exact rowtile.
             # DFlash2 can exploit short copy runs before a timed probe settles.
@@ -431,7 +440,7 @@ class MuseGlimmerDFlashTextProvider:
                 draft_ids = list(copied)
                 self.counters.lookup_forwards += 1
             else:
-                use_edges = (not processed and pending_root is not None and self._supports_tree()
+                use_edges = (not integer and not processed and pending_root is not None and self._supports_tree()
                              and n_draft <= 7 and room >= 8 and session.can_verify_tree(tap_layers))
                 width = 7 if use_edges else n_draft
                 block = np.asarray([last_committed] + [dcfg.mask_token_id] * width, dtype=np.int64)
@@ -519,10 +528,16 @@ class MuseGlimmerDFlashTextProvider:
 
         # A block can verify past EOS or max_tokens. Do not expose those
         # accepted but unreturned rows to prefix reuse or snapshots.
-        rows = min(drafter.context_length, session.history.size, len(prompt_ids) + len(generated))
+        # A later ordinary request or snapshot must never inherit an INT8
+        # continuation. The prefill itself used the unchanged prompt route.
+        limit = len(prompt_ids) if integer else len(prompt_ids) + len(generated)
+        rows = min(drafter.context_length, session.history.size, limit)
         session.truncate(rows)
-        drafter.truncate(rows)
-        self._drafter_tokens = session.history[:rows].copy()
+        if integer and not drafter.can_resume(rows):
+            drafter.reset()
+        else:
+            drafter.truncate(rows)
+        self._drafter_tokens = session.history[:drafter.context_length].copy()
         text = self.target.tokenizer.decode(generated, skip_special=False)
         self.last_decode_seconds = time.perf_counter() - decode_started
         self.last_depth_summary = depth_controller.summary()
@@ -541,7 +556,8 @@ class MuseGlimmerDFlashTextProvider:
             telemetry=prefix_cache_telemetry(
                 mode=self.target.prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
-                execution_path=_PROCESSED_PATH if processed else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
+                execution_path=(_INT8_PATH if integer else
+                                _PROCESSED_PATH if processed else MUSE_GLIMMER_DFLASH_EXECUTION_PATH),
             ),
         )
 
@@ -557,6 +573,19 @@ class MuseGlimmerDFlashTextProvider:
             self.target._require_open()
             self.target._validate_prompt_length(len(prompt_ids), request.max_tokens)
             raise_if_generation_stop_requested(request)
+            variant = getattr(self.target, 'uniform_verify_variant', None)
+            if variant and not any(c not in self._finish_controls for c in requested_controls(request)):
+                session = self.target._ensure_session()
+                with session.uniform_verification(variant):
+                    try:
+                        return [self._generate_row(request, prompt_ids)]
+                    except BaseException:
+                        self._drafter_tokens = self._drafter_tokens[:0]
+                        if self._drafter is not None:
+                            self._drafter.reset()
+                        if not getattr(session, '_decode_poisoned', False):
+                            session.reset()
+                        raise
             return [self._generate_row(request, prompt_ids)]
 
     def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:

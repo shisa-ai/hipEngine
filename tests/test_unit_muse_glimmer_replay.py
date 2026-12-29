@@ -13,7 +13,7 @@ from hipengine.generation import register_builtin_generators
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
 
 
-def test_muse_plans_change_submission_not_arithmetic():
+def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
     register_builtin_generators()
     identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
     assert resolve_default_execution_profile(**identity).value == 'production'
@@ -25,7 +25,52 @@ def test_muse_plans_change_submission_not_arithmetic():
         assert p.manifest['selections'][0]['selected_variant'] == 'muse_glimmer_shared'
         assert p.strict_manifest_sha256 == plans[0].manifest_sha256
     identity['backend'] = 'hip_gfx1100'
-    assert resolve_default_execution_profile(**identity) is None
+    assert resolve_default_execution_profile(**identity).value == 'production'
+    for profile in ('strict', 'production', 'fast'):
+        plan = resolve_runtime_profile(**identity, profile=profile)
+        selection, = plan.manifest['selections']
+        assert selection['scope'] == 'dflash_uniform_verify'
+        assert selection['selected_variant'] == (
+            'uniform_int8_f32' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
+
+
+def test_uniform_verifier_rejects_oversized_eager_blocks_before_launch():
+    session = object.__new__(Session)
+    session._closed = False
+    session._int8_verify = Mock()
+    session.max_context = session.prefill_chunk = 1024
+    session._length = 0
+    session._cross_attn_split_threshold = Mock()
+    session._ensure_verify_graph = Mock(return_value=None)
+    session._images = None
+    with pytest.raises(ValueError, match='verification workspace'):
+        session.verify_with_taps([1] * (session._MAX_VERIFY_ROWS + 1), [0])
+    session._ensure_verify_graph.assert_not_called()
+
+
+def test_uniform_verifier_uses_existing_tiles_and_prepares_once_per_group(monkeypatch):
+    from hipengine.runtime import muse_glimmer as module
+    from hipengine.loading.muse_glimmer_gguf import MuseGlimmerWeightSpec
+
+    session = object.__new__(Session)
+    session.backend = 'hip_gfx1100'
+    session.runtime = Mock()
+    session._exact_multirow = True
+    prep, project, cast, exact = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(module, 'launch_gguf_linear_exact_rows', exact)
+    monkeypatch.setattr('hipengine.kernels.hip_gfx1100.convert.cast.f32_to_bf16', cast)
+    session._int8_verify = module.UniformVerifier(prep, project, 123, 456)
+    def weight(uniform, ptr):
+        return SimpleNamespace(spec=MuseGlimmerWeightSpec('gguf_q4_k_t16_v1', 'gguf_q4_k_t16_v1', uniform),
+                               allocation=lambda name: SimpleNamespace(tensor=SimpleNamespace(ptr=ptr)))
+    items = [(weight(True, 11), 21, 16), (weight(False, 12), 22, 16), (weight(True, 13), 23, 16)]
+    for _ in range(2):
+        session._block_linears(7, 256, items, rows=16, kw={'stream': 42, 'runtime': session.runtime})
+    assert prep.call_count == 2  # Same scratch address, new activations in the next group.
+    assert [c.args[1] for c in project.call_args_list] == [11, 13, 11, 13]
+    assert all(c.kwargs['stream'] == 42 for c in project.call_args_list)
+    assert [c.args[1] for c in cast.call_args_list] == [21, 23, 21, 23]
+    assert exact.call_count == 2 and exact.call_args.args[0] is items[1][0]
 
 
 def _session(monkeypatch, *, override=None, policy='pm4_min32'):
