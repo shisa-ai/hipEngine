@@ -1,0 +1,1 @@
+2026-12-29 | Qwen3.8-27B Q4_K_M / gfx1151 | INT8 K/V prefill | Read the INT8 store directly instead of a temporary BF16 pair | Task gate, 6 long-context tasks: uniform 6/6 and tail four 6/6, BF16 pair 6/6 on both | No regression in any category | Keep, remove the rollback variable | R0526

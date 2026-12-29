@@ -266,26 +266,22 @@ runs the draft FFN, so MoE needs no separate path.
 
 Done when: a multi-request run of a GGUF MoE NextN model on gfx1100 gives the same draft counts and outputs with `_bulk_prompt_prime` false.
 
-### R0526 — GGUF direct INT8 prefill rollback control
+### R0526 — Delete the BF16 prefill route for mirror-free INT8 K/V
 
 Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
 
-Scope: `HIPENGINE_GGUF_INT8_PREFILL_DIRECT` (default on); the BF16-oracle
-prefill attention branch it selects when set to `0` on mirror-free INT8 KV.
+Scope: `gguf_int8_prefill_oracle`, the `layer_outer_shared_oracle` and
+`chunk_outer_layer_local_oracles` plans, `HIPENGINE_GGUF_INT8_PREFILL_SLOT_LOCAL_AOTRITON`,
+`HIPENGINE_INT8_LAYER_OUTER_HIDDEN_ALIAS`; the gates
+`scripts/execution_profile_gguf_int8_direct_prefill_gate.py`, `..._task_gate.py` and
+`scripts/qwen38_int8_alias_realprompt_ab.py`.
 
-Direct prefill reads the retained INT8 store instead of a temporary BF16 K/V
-oracle. The calibrated same-prefix evaluator and the six-category task gate
-accepted it for per-token-head and tail-four Hadamard INT8 on Qwen3.8-27B
-(gfx1100), and it is the default. The control exists only as an arithmetic
-rollback lever.
+Served requests always read the INT8 store directly. The task gate passed 6 of 6 for both layouts
+on gfx1151 (2026-12-29) and earlier on gfx1100. Only the comparison scripts reach the BF16 pair,
+and both variables only change that route. Layer-outer DMS has its own BF16 pair; keep it.
 
-Done when: the direct route has served the admitted mirror-free INT8
-configurations as the default without a rollback, including a gfx1151 run.
-**Clearing action:** run
-`python scripts/execution_profile_gguf_int8_direct_prefill_task_gate.py --model "$GGUF_MODEL" --backend <target>`
-(both `--kv-layout` values)
-on each target with the control unset and confirm the candidate arm passes,
-then remove the env read and the oracle branch selected by `0`.
+Done when: the plans, both variables and the three scripts are gone, and INT8 K/V serves both
+layouts as before.
 
 ### R0217 — PM4 diagnostic controls and transport rollback
 
@@ -600,33 +596,6 @@ speedup.
 Do not apply a chunk-only override: capacity 5000 with chunk64 requires 79 partials, not the
 live4096 plan’s 64. Cover that mismatch in regression tests. Retire capacity-derived chunking only
 after wrapper counts and all partial-buffer allocations agree.
-
-### R0132-MOE-PREFIX — Draft after a cached prompt on MoE
-
-Owner: `hipengine/generation/qwen35_gguf_moe_mtp2.py`.
-
-Scope: `begin_prompt_streaming`, `finish_prompt_streaming`; the draft checkpoints that
-`hipengine/generation/qwen35_gguf_mtp2.py` keeps for dense models.
-
-A MoE request that reuses a cached prompt has no draft state for the reused rows. An explicit MTP
-request then decodes plainly for its whole length. Only the diagnostics say so
-(`prompt_stream_incomplete_k0`, plan reason `no_provider`). Seen on gfx1151 with Qwen3.6-35B-A3B at
-300 and 60,000 tokens; with the prefix cache off, the same requests draft.
-
-Done when: a request that reuses a cached prompt drafts, checked by its cycle count through
-`LLM.generate_detailed()`, or an explicit request fails with the missing capability named.
-
-### R0132-MOE-LONG — MoE MTP is slow at long context on gfx1151
-
-Owner: `hipengine/runtime/gguf_native_spec_cycle.py`.
-
-Scope: `run_qwen35_gguf_native_mtp_cycle` on MoE.
-
-Qwen3.6-35B-A3B, 60,000-token prompt and 128 new tokens, one run: about 16 s after the prompt with
-MTP (52 cycles, 75 of 103 drafts accepted), about 3 s without. At 300 tokens both take about 2.2 s.
-Automatic requests do not use MTP here, so only explicit ones are slow.
-
-Done when: the stage that grows with context is found and fixed, or the cost is shown to be inherent.
 
 ### R0139 — Replace file-type policy predicates with actual operand contracts
 

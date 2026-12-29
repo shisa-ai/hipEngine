@@ -19,7 +19,7 @@ from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import partial, wraps
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -31307,26 +31307,33 @@ def _int8_layer_outer_shared_oracle_route(session: object) -> bool:
     return getattr(plan, "mode", None) == "layer_outer_shared_oracle"
 
 
-_GGUF_INT8_PREFILL_DIRECT_ENV = "HIPENGINE_GGUF_INT8_PREFILL_DIRECT"
+_int8_prefill_oracle: ContextVar[bool] = ContextVar("gguf_int8_prefill_oracle", default=False)
+
+
+@contextmanager
+def gguf_int8_prefill_oracle(enabled: bool = True) -> Iterator[None]:
+    """Prefill mirror-free INT8 layers through a temporary BF16 K/V pair.
+
+    The comparison arm for the gate scripts; no served request selects it.
+    The choice is read when a session plans its bulk prefill workspace.
+    """
+
+    token = _int8_prefill_oracle.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _int8_prefill_oracle.reset(token)
 
 
 def _gguf_int8_prefill_direct_enabled() -> bool:
-    """Oracle-free direct INT8 prefill attention on the GGUF resident route.
+    """Whether prefill attention reads the retained INT8 store directly.
 
-    Ports the PARO route's ``streaming_direct`` structure to the GGUF
-    INT8 layers: prefill attention reads the retained INT8 store (with
-    per-token/head scales) directly instead of a temporary BF16 oracle
-    pair, and the INT8 prefill lifetime plan models zero oracle cost so
-    the route plans chunk-sized hidden storage instead of full-capacity
-    layer_outer planes. GGUF adapts its BF16 gate to the direct leaves'
-    FP16 gate ABI, and the Hadamard leaf's FP16 output back to the BF16
-    projection consumer. On by default: the calibrated same-prefix gate and
-    the task gate accepted the direct route for per-token-head and
-    tail-four Hadamard INT8 (R0404). Env "0" restores the BF16-oracle route
-    as a rollback lever; docs/REFACTOR.md R0526 owns its removal.
+    It needs no BF16 pair, so the lifetime plan uses chunk-sized hidden storage.
+    GGUF adapts its BF16 gate to the direct leaves' FP16 gate ABI, and the
+    Hadamard leaf's FP16 output back to the BF16 projection consumer.
     """
 
-    return _env_flag(_GGUF_INT8_PREFILL_DIRECT_ENV, True)
+    return not _int8_prefill_oracle.get()
 
 
 _GGUF_INT8_PREFILL_SLOT_LOCAL_AOTRITON_ENV = (

@@ -7,12 +7,10 @@ hidden plane (10,240 B/token). The PARO runner already carries a
 ``streaming_direct`` INT8 prefill attention path
 (``HIPENGINE_QWEN35_INT8_PREFILL_ATTENTION``) that reads the retained
 INT8 store directly instead of a temporary BF16 oracle; this gate ports
-the same structure to the GGUF resident route as
-``HIPENGINE_GGUF_INT8_PREFILL_DIRECT``. It is on by default: the calibrated
-same-prefix numerics gate and the task gate accepted it for both INT8 layouts
-(R0404). ``0`` restores the BF16-oracle route as a rollback lever.
+the same structure to the GGUF resident route. Every served request uses it;
+``gguf_int8_prefill_oracle`` selects the BF16 pair for comparisons.
 
-When enabled, ``_full_attention_prefill_scratch_for_layer`` returns the
+On this route, ``_full_attention_prefill_scratch_for_layer`` returns the
 retained INT8 caches as the attention K/V source with INT8 append and
 prefill spans (write-through, no oracle, no retained double-write), and
 the INT8 prefill lifetime plan models zero oracle cost so the route
@@ -30,13 +28,10 @@ from hipengine.runtime import qwen35_gguf_runner as gguf_runner
 
 from tests.test_unit_gguf_bulk_prefill_workspace_release import _fake_session
 
-DIRECT_ENV = "HIPENGINE_GGUF_INT8_PREFILL_DIRECT"
 
+def test_direct_plan_is_chunk_outer() -> None:
+    """On the direct route the INT8 lifetime plan drops oracle costs."""
 
-def test_int8_prefill_direct_env_gates_plan_to_chunk_outer(monkeypatch) -> None:
-    """With the direct gate on, the INT8 lifetime plan drops oracle costs."""
-
-    monkeypatch.setenv(DIRECT_ENV, "1")
     plan = gguf_runner._plan_gguf_int8_prefill_lifetime(
         kv_storage_dtype=DType.INT8_PER_TOKEN_HEAD,
         max_positions=131_072,
@@ -56,11 +51,9 @@ def test_int8_prefill_direct_env_gates_plan_to_chunk_outer(monkeypatch) -> None:
     assert plan.oracle_pair_bytes == 0
 
 
-def test_int8_prefill_direct_env_off_keeps_oracle_plan(monkeypatch) -> None:
-    """The ``0`` rollback keeps the oracle-based layer_outer planning unchanged."""
+def test_the_comparison_arm_keeps_the_oracle_plan() -> None:
+    """The comparison arm keeps the oracle-based layer_outer planning unchanged."""
 
-    monkeypatch.setenv(DIRECT_ENV, "0")
-    assert gguf_runner._gguf_int8_prefill_direct_enabled() is False
     plan = gguf_runner._plan_gguf_int8_prefill_lifetime(
         kv_storage_dtype=DType.INT8_PER_TOKEN_HEAD,
         max_positions=131_072,
@@ -78,22 +71,17 @@ def test_int8_prefill_direct_env_off_keeps_oracle_plan(monkeypatch) -> None:
     assert plan.oracle_buffer_count == 1
 
 
-def test_int8_prefill_direct_is_the_default(monkeypatch) -> None:
-    monkeypatch.delenv(DIRECT_ENV, raising=False)
+def test_only_the_comparison_scope_leaves_the_direct_route(monkeypatch) -> None:
+    monkeypatch.setenv("HIPENGINE_GGUF_INT8_PREFILL_DIRECT", "0")  # Retired.
     assert gguf_runner._gguf_int8_prefill_direct_enabled() is True
-
-
-def test_int8_prefill_direct_env_on_flag(monkeypatch) -> None:
-    monkeypatch.setenv(DIRECT_ENV, "1")
+    with gguf_runner.gguf_int8_prefill_oracle():
+        assert gguf_runner._gguf_int8_prefill_direct_enabled() is False
     assert gguf_runner._gguf_int8_prefill_direct_enabled() is True
-    monkeypatch.setenv(DIRECT_ENV, "0")
-    assert gguf_runner._gguf_int8_prefill_direct_enabled() is False
 
 
 def test_direct_route_allocates_chunk_sized_hidden(monkeypatch) -> None:
     """The direct plan's workspace is chunk-sized, not full-capacity."""
 
-    monkeypatch.setenv(DIRECT_ENV, "1")
     session, _ = _fake_session(monkeypatch, capacity=8_192)
     session.__dict__["_int8_prefill_lifetime_plan"] = gguf_runner._plan_gguf_int8_prefill_lifetime(
         kv_storage_dtype=DType.INT8_PER_TOKEN_HEAD,

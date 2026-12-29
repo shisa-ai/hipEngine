@@ -5,9 +5,9 @@ R0404 execution-profile task gate (docs/EXECUTION-PROFILES.md §6.5). Runs the
 committed RF1 long-context task packet free-running under two arms on the SAME
 mirror-free INT8 KV resident session:
 
-- strict: ``HIPENGINE_GGUF_INT8_PREFILL_DIRECT=0`` — the pure-INT8 oracle-bridge
+- strict: the ``gguf_int8_prefill_oracle`` scope — the pure-INT8 oracle-bridge
   prefill (BF16 oracle pair + AOTriton), the route's declared strict fallback;
-- candidate: ``HIPENGINE_GGUF_INT8_PREFILL_DIRECT=1`` — the direct INT8 prefill
+- candidate: the default — the direct INT8 prefill
   attention that reads the retained INT8 K/V store without the oracle bridge.
 
 Each arm generates greedily and the answer is scored ``choice_exact``. The gate
@@ -41,7 +41,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from hipengine.benchmark.provenance import collect_artifact_provenance
 from scripts.execution_profile_gguf_int8_direct_prefill_gate import (
-    DIRECT_ENV,
     PURE_INT8_ENV,
     _DIRECT_ROUTE_MIN_MAX_POSITIONS,
     _candidate,
@@ -357,7 +356,7 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         quant="gguf_q4_k_m",
         kv_dtype="int8",
         command=command,
-        environment={DIRECT_ENV: "1", **PURE_INT8_ENV},
+        environment=dict(PURE_INT8_ENV),
     )
     measurement_valid = not bool(provenance.get("dirty", False))
     return {
