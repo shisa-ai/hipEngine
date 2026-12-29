@@ -239,11 +239,62 @@ class MuseGlimmerDFlashDrafter:
             use_wmma_prefill=True,
         )
 
-    def _linear_group(self, x, rows, inf, projections, verifier):
-        """Only consecutive projections of this immutable input share scratch."""
+    def _conv_pair_fits(self, rows, hidden):
+        cfg = self.config
+        return (cfg.conv_kernel_size == 2 and cfg.conv_group_size == 16
+                and hidden % 256 == 0 and rows * hidden < 2**31)
+
+    def _linear_group(self, x, rows, inf, projections, verifier, *, conv_prefix=None, swiglu_out=None):
+        """Share the input only through this group. Keep both sets of taps until the residual add."""
+        items = []
+        if verifier is not None:
+            items = [(self._weight(name), out, n) for name, out, n in projections]
+            if not all(verifier.fits(w, rows, inf, n) for w, _, n in items):
+                items = []  # An exact projection needs the actual BF16 convolution.
         prepared = False
+        if conv_prefix is not None:
+            cfg, rt = self.config, self.runtime
+            self._linear_bf16_dense(x, conv_prefix + 'conv_proj.weight', self.conv_dyn.ptr,
+                                    rows, inf, self._conv_features, verifier=verifier)
+            base = self._ptr(conv_prefix + 'conv_base')
+            if items and verifier.prepare_conv is not None and self._conv_pair_fits(rows, inf):
+                verifier.prepare_conv(x, self.conv_dyn.ptr, base, verifier.work, rows, inf, runtime=rt)
+                prepared = True
+            else:
+                dflash2_grouped_conv_f32base(
+                    x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, inf,
+                    cfg.conv_group_size, cfg.conv_kernel_size, dyn_stride=self._conv_features, runtime=rt,
+                )
+                x = self.conv_out.ptr
+        if items:
+            return verifier.linears(x, items, rows, inf, prepared=prepared,
+                                    swiglu_out=swiglu_out, runtime=self.runtime)
         for name, out, outf in projections:
             prepared = self._linear(x, name, out, rows, inf, outf, verifier=verifier, prepared=prepared)
+
+    def _next_norm(self, layer):
+        """After the last block (or with no blocks), normalize for the output head."""
+        return self._ptr(f'blk.{layer}.attn_norm.weight' if layer < self.config.n_layers else 'output_norm.weight')
+
+    def _finish_branch(self, x, skip, out, weight, rows, verifier, *, conv_prefix):
+        """Write the residual and normalize it for the next branch or the final head."""
+        cfg, rt = self.config, self.runtime
+        h = cfg.n_embd
+        if conv_prefix is not None:
+            base = self._ptr(conv_prefix + 'conv_base') + cfg.conv_kernel_size * h * 4
+            if (verifier is not None and verifier.conv_add_norm is not None
+                    and h <= 8192 and self._conv_pair_fits(rows, h)):
+                verifier.conv_add_norm(x, self.conv_dyn.ptr, base, skip, weight, out,
+                                       self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
+                return
+            dflash2_grouped_conv_f32base(
+                x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, h,
+                cfg.conv_group_size, cfg.conv_kernel_size, dyn_offset=self._conv_features // 2,
+                dyn_stride=self._conv_features, runtime=rt,
+            )
+            x = self.conv_out.ptr
+        gguf_bf16_add(skip, x, out, rows * h, runtime=rt)
+        gemma4_rmsnorm_f32w_bf16(out, weight, self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
 
     def _linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int,
                 f32_out: bool = False, f32_in: bool = False, *, verifier: UniformVerifier | None = None,
@@ -555,32 +606,18 @@ class MuseGlimmerDFlashDrafter:
             backend=self.backend, runtime=rt,
         )
         src, dst = self.hidden_a, self.hidden_b
+        gemma4_rmsnorm_f32w_bf16(
+            src.ptr, self._next_norm(0), self.normed.ptr, tokens, h, cfg.rms_eps, runtime=rt,
+        )
         for il in range(cfg.n_layers):
             p = f"blk.{il}."
-            gemma4_rmsnorm_f32w_bf16(
-                src.ptr, self._ptr(p + "attn_norm.weight"), self.normed.ptr,
-                tokens, h, cfg.rms_eps, runtime=rt,
-            )
-            attn_in = self.normed.ptr
-            attn_dynamic = None
-            if use_conv:
-                self._linear_bf16_dense(
-                    self.normed.ptr, p + "attn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features, verifier=verifier,
-                )
-                dflash2_grouped_conv_f32base(
-                    self.normed.ptr, self.conv_dyn.ptr,
-                    self._ptr(p + "attn_conv_base"), self.conv_out.ptr,
-                    tokens, h, cfg.conv_group_size, cfg.conv_kernel_size,
-                    dyn_offset=0, dyn_stride=self._conv_features, runtime=rt,
-                )
-                attn_in = self.conv_out.ptr
-                attn_dynamic = self.conv_dyn.ptr
-            self._linear_group(attn_in, tokens, h, (
+            attn_conv = p + 'attn_' if use_conv else None
+            ffn_conv = p + 'ffn_' if use_conv else None
+            self._linear_group(self.normed.ptr, tokens, h, (
                 (p + "attn_q.weight", self.q_bf16.ptr, q_dim),
                 (p + "attn_k.weight", self.k_bf16.ptr, kv_dim),
                 (p + "attn_v.weight", self.v_bf16.ptr, kv_dim),
-            ), verifier)
+            ), verifier, conv_prefix=attn_conv)
             bf16_to_f32(self.q_bf16.ptr, self.q_f32.ptr, tokens * q_dim, runtime=rt)
             bf16_to_f32(self.k_bf16.ptr, self.k_f32.ptr, tokens * kv_dim, runtime=rt)
             gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
@@ -608,44 +645,17 @@ class MuseGlimmerDFlashDrafter:
                 partials=self.logits_f32,
             )
             linear(self.attn_out.ptr, p + "attn_output.weight", self.proj.ptr, tokens, q_dim, h)
-            if use_conv:
-                dflash2_grouped_conv_f32base(
-                    self.proj.ptr, attn_dynamic,
-                    self._ptr(p + "attn_conv_base") + cfg.conv_kernel_size * h * 4,
-                    self.conv_out.ptr, tokens, h, cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                    dyn_offset=self._conv_features // 2,
-                    dyn_stride=self._conv_features, runtime=rt,
-                )
-                gguf_bf16_add(src.ptr, self.conv_out.ptr, dst.ptr, tokens * h, runtime=rt)
-            else:
-                gguf_bf16_add(src.ptr, self.proj.ptr, dst.ptr, tokens * h, runtime=rt)
+            self._finish_branch(self.proj.ptr, src.ptr, dst.ptr, self._ptr(p + 'ffn_norm.weight'),
+                                tokens, verifier, conv_prefix=attn_conv)
             src, dst = dst, src
-            gemma4_rmsnorm_f32w_bf16(
-                src.ptr, self._ptr(p + "ffn_norm.weight"), self.normed.ptr,
-                tokens, h, cfg.rms_eps, runtime=rt,
-            )
-            ffn_in = self.normed.ptr
-            ffn_dynamic = None
-            if use_conv:
-                self._linear_bf16_dense(
-                    self.normed.ptr, p + "ffn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features, verifier=verifier,
-                )
-                dflash2_grouped_conv_f32base(
-                    self.normed.ptr, self.conv_dyn.ptr,
-                    self._ptr(p + "ffn_conv_base"), self.conv_out.ptr,
-                    tokens, h, cfg.conv_group_size, cfg.conv_kernel_size,
-                    dyn_offset=0, dyn_stride=self._conv_features, runtime=rt,
-                )
-                ffn_in = self.conv_out.ptr
-                ffn_dynamic = self.conv_dyn.ptr
-            self._linear_group(ffn_in, tokens, h, (
+            product = self._linear_group(self.normed.ptr, tokens, h, (
                 (p + "ffn_gate.weight", self.ff_gate.ptr, cfg.n_ff),
                 (p + "ffn_up.weight", self.ff_up.ptr, cfg.n_ff),
-            ), verifier)
+            ), verifier, conv_prefix=ffn_conv, swiglu_out=self.ff_act.ptr)
             down = p + 'ffn_down.weight'
-            if verifier is None or not verifier.silu_down(
+            if product is not None:
+                linear(product, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
+            elif verifier is None or not verifier.silu_down(
                 self._weight(down), self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr,
                 tokens, cfg.n_ff, h, runtime=rt,
             ):
@@ -653,23 +663,9 @@ class MuseGlimmerDFlashDrafter:
                     self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, runtime=rt,
                 )
                 linear(self.ff_act.ptr, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
-            if use_conv:
-                dflash2_grouped_conv_f32base(
-                    self.ff_out.ptr, ffn_dynamic,
-                    self._ptr(p + "ffn_conv_base") + cfg.conv_kernel_size * h * 4,
-                    self.conv_out.ptr, tokens, h, cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                    dyn_offset=self._conv_features // 2,
-                    dyn_stride=self._conv_features, runtime=rt,
-                )
-                gguf_bf16_add(src.ptr, self.conv_out.ptr, dst.ptr, tokens * h, runtime=rt)
-            else:
-                gguf_bf16_add(src.ptr, self.ff_out.ptr, dst.ptr, tokens * h, runtime=rt)
+            self._finish_branch(self.ff_out.ptr, src.ptr, dst.ptr, self._next_norm(il + 1),
+                                tokens, verifier, conv_prefix=ffn_conv)
             src, dst = dst, src
-        gemma4_rmsnorm_f32w_bf16(
-            src.ptr, self._ptr("output_norm.weight"), self.normed.ptr,
-            tokens, h, cfg.rms_eps, runtime=rt,
-        )
         self._project_head(tokens, verifier=verifier)
         logit_scale = float(cfg.logit_scale) if cfg.logit_scale != 0.0 else 1.0
         logit_cap = float(cfg.final_logit_softcapping)

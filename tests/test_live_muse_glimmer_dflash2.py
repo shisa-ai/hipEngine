@@ -450,14 +450,41 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         monkeypatch.setattr(UniformVerifier, 'silu_down', track_down)
         with session.uniform_verification(gen.uniform_verify_variant):
             swiglu = session._int8_verify.project_swiglu
+            group = session._int8_verify.project_group
 
         def track_swiglu(work, gate, up, product, rows, k, n, **kwargs):
             assert work == session._uniform_workspace.work
-            assert (product, rows, k, n) == (session.ff_act.ptr, 16, session.config.n_embd, session.config.n_ff)
-            fused.add('project')
+            if product == drafter.ff_act.ptr:
+                assert (rows, k, n) == (16, drafter.config.n_embd, drafter.config.n_ff)
+                fused.add('draft_product')
+            else:
+                assert (product, rows, k, n) == (session.ff_act.ptr, 16, session.config.n_embd, session.config.n_ff)
+                fused.add('project')
             return swiglu(work, gate, up, product, rows, k, n, **kwargs)
 
-        traced = replace(session._uniform_workspace, project_swiglu=track_swiglu)
+        def track_group(work, segments, rows, k, **kwargs):
+            if len(segments) == 3:
+                assert work == session._uniform_workspace.work
+                assert (rows, k) == (16, drafter.config.n_embd)
+                assert [out for _, out, _ in segments] == [drafter.q_bf16.ptr, drafter.k_bf16.ptr, drafter.v_bf16.ptr]
+                fused.add('draft_qkv')
+            return group(work, segments, rows, k, **kwargs)
+
+        workspace = session._uniform_workspace
+
+        def track_input(x, dyn, base, work, *args, **kwargs):
+            assert (x, dyn, work) == (drafter.normed.ptr, drafter.conv_dyn.ptr, workspace.work)
+            fused.add('conv_input')
+            return workspace.prepare_conv(x, dyn, base, work, *args, **kwargs)
+
+        def track_output(x, dyn, base, skip, weight, out, norm, *args, **kwargs):
+            assert (dyn, norm) == (drafter.conv_dyn.ptr, drafter.normed.ptr)
+            assert {skip, out} == {drafter.hidden_a.ptr, drafter.hidden_b.ptr}
+            fused.add('conv_output')
+            return workspace.conv_add_norm(x, dyn, base, skip, weight, out, norm, *args, **kwargs)
+
+        traced = replace(workspace, project_swiglu=track_swiglu, project_group=track_group,
+                         prepare_conv=track_input, conv_add_norm=track_output)
         monkeypatch.setattr(session, '_uniform_workspace', traced)
 
         def track(self, weight, x, *args, **kwargs):
@@ -472,7 +499,8 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
         first, = llm.generate_speculative_detailed([ids], params)
-        assert {'project', 'draft'} <= fused
+        assert {'project', 'draft_qkv', 'draft_product', 'conv_input', 'conv_output'} <= fused
+        assert 'draft' not in fused  # The fused product does not populate ff_gate or ff_up.
         assert features and all(0 < rows <= 16 for rows in features)
         # Only rounds with another draft ahead need generated features.
         assert sum(features) < len(first.generated_token_ids) - 1
@@ -534,10 +562,24 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert not injections and not features and not fused
         assert native.launches == cold.launches
 
-        # Bypass the graph cache for the unfused oracle so it cannot
-        # accidentally replay the very graph under test.
+        # The two drafts see the same injected KV. Compare selector scores,
+        # not just the tokens that survive target verification.
         import numpy as np
 
+        block = np.asarray([seed] + [drafter.config.mask_token_id] * 15, dtype=np.int64)
+        with session.uniform_verification(gen.uniform_verify_variant):
+            actual = drafter.draft_block_edges(block, verifier=session._int8_verify)
+            assert {'draft_qkv', 'draft_product', 'conv_input', 'conv_output'} <= fused and 'draft' not in fused
+            unfused = replace(session._int8_verify, project_group=None, project_swiglu=None,
+                              prepare_conv=None, conv_add_norm=None)
+            expected = drafter.draft_block_edges(block, verifier=unfused)
+            assert 'draft' in fused
+            for a, b in zip(actual, expected, strict=True):
+                np.testing.assert_array_equal(a, b)
+        fused.clear()
+
+        # Bypass the graph cache for the unfused oracle so it cannot
+        # accidentally replay the very graph under test.
         session.reset()
         session.prefill(ids)
         taps = tuple(drafter.config.target_layers)

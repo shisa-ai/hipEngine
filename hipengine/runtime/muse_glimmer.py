@@ -124,6 +124,8 @@ class UniformVerifier:
     prepare_norm: Callable | None = None
     project_swiglu: Callable | None = None
     project_key: KernelKey | None = None
+    prepare_conv: Callable | None = None
+    conv_add_norm: Callable | None = None
 
     def project_for(self, weight):
         """The workspace is shared; a weight's byte order selects its reader."""
@@ -145,6 +147,28 @@ class UniformVerifier:
         self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
                                  rows, k, n, stream=stream, runtime=runtime)
         return True
+
+    def linears(self, x, items, rows, k, *, prepared=False, swiglu_out=None, **kw):
+        """Project a group that fits this workspace. Return a product only if fused."""
+        if not prepared:
+            self.prepare(x, self.work, rows, k, **kw)
+        # Each grouped kernel has one weight reader. Mixed layouts share
+        # activation preparation, but must use their own projection kernels.
+        full = (rows == 16 and 2 <= len(items) <= 4
+                and all(self.project_for(w) is self.project for w, _, _ in items))
+        # Narrow projections reduce sixteen partials, not the fused kernel's eight.
+        if (full and swiglu_out is not None and self.project_swiglu is not None
+                and len(items) == 2 and items[0][2] == items[1][2] > 1024):
+            (gate, _, n), (up, _, _) = items
+            self.project_swiglu(self.work, gate.allocation('tiles').tensor.ptr, up.allocation('tiles').tensor.ptr,
+                                swiglu_out, rows, k, n, **kw)
+            return swiglu_out
+        if full and self.project_group is not None:
+            segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
+            self.project_group(self.work, segments, rows, k, **kw)
+        else:
+            for weight, out, n in items:
+                self.linear(weight, x, out, rows, k, n, prepared=True, **kw)
 
     def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
         if not prepared:
@@ -241,9 +265,9 @@ class MuseGlimmerResidentSession:
             work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
             scratch = self._scratch.alloc(work_bytes, self.runtime)
 
-            def optional(layer, name):
-                if is_registered(KernelKey(self.backend, layer, quant, name)):
-                    return resolve(backend=self.backend, layer=layer, quant=quant, variant=name)
+            def optional(layer, name, storage=quant):
+                if is_registered(KernelKey(self.backend, layer, storage, name)):
+                    return resolve(backend=self.backend, layer=layer, quant=storage, variant=name)
                 return None
 
             self._uniform_workspace = UniformVerifier(
@@ -252,6 +276,8 @@ class MuseGlimmerResidentSession:
                 prepare_silu=optional('quantize', 'silu_group_int8'),
                 prepare_norm=optional('quantize', 'norm_group_int8'),
                 project_swiglu=optional('linear_swiglu', variant),
+                prepare_conv=optional('dflash2_grouped_conv_f32base', 'group_int8', 'bf16'),
+                conv_add_norm=optional('dflash2_grouped_conv_f32base', 'add_norm', 'bf16'),
                 project_key=KernelKey(self.backend, 'linear', quant, variant),
             )
         self._int8_verify = self._uniform_workspace
@@ -1776,21 +1802,9 @@ class MuseGlimmerResidentSession:
                 )
                 muse_glimmer_add_rmsnorm_rmsnorm(*boundary, x_ptr, rows=rows, hidden_size=in_features,
                                                  post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw)
-        # Narrow projections reduce sixteen partials, not the eight used by the fused kernel.
-        full = (uniform and rows == 16
-                and all(verifier.project_for(w) is verifier.project for w, _, _ in items))
-        swiglu = (full and swiglu_out is not None and verifier.project_swiglu is not None
-                  and len(items) == 2 and items[0][2] == items[1][2] > 1024)
-        if swiglu or (full and verifier.project_group is not None and 2 <= len(items) <= 4):
-            segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
-            if not prepared:
-                verifier.prepare(x_ptr, verifier.work, rows, in_features, **kw)
-            if swiglu:
-                (gate, _, width), (up, _, _) = segments
-                verifier.project_swiglu(verifier.work, gate, up, swiglu_out, rows, in_features, width, **kw)
-                return swiglu_out
-            verifier.project_group(verifier.work, segments, rows, in_features, **kw)
-            return
+        if uniform:
+            return verifier.linears(x_ptr, items, rows, in_features, prepared=prepared,
+                                    swiglu_out=swiglu_out, **kw)
         for weight, out_ptr, n in items:
             if verifier is not None and weight.spec.uniform_t16:
                 verifier.linear(weight, x_ptr, out_ptr, rows, in_features, n, prepared=prepared, **kw)

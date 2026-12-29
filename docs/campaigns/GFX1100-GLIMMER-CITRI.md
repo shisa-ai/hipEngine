@@ -231,6 +231,20 @@ With separate FP32 and compact sessions, ordinary `LLM.generate_detailed` took 4
 
 The exact verification control on those same weights took 91.438 s versus 97.497 s before compaction (median pass 30.476 versus 32.502 s). All 42 exact sequences and 1,680 verification rounds matched. The fast and exact controls each reproduced their own outputs, not each other's.
 
+### Fuse draft convolution with its consumers
+
+[Grouping the draft projections alone](../../benchmarks/experiments/2026-12-29-glimmer-draft-product-Kxl1eRvd3YrZ.md) won every pass but missed the calibrated 0.30% threshold. The [combined path](../../benchmarks/experiments/2026-12-29-glimmer-conv-norm-pair-S10RfEYP3TIF.md) also prepares INT8 activations directly from the input convolution and adds the output convolution to the residual before normalizing for the next branch. It preserves both BF16 rounding points and the original 256-thread sum order. If any projection needs the BF16 input, the drafter still writes it.
+
+In a ten-way rotation, the previous draft took 46.256 s. [Fusing the input alone](../../benchmarks/experiments/2026-12-29-glimmer-conv-input-6966NRAJVKzp.md) took 46.238 s. [Adding the residual](../../benchmarks/experiments/2026-12-29-glimmer-conv-residual-6mrPc6Rl2IND.md) took 46.192 s, and [including the next normalization](../../benchmarks/experiments/2026-12-29-glimmer-conv-norm-RUq4sC0cWflY.md) took 46.091 s. The complete combination took 45.937 s. The warm HIP trace counted 158 → 113 launches per draft from embedding through selector scoring. The combined schedule removed 45 launches without changing the target graph.
+
+An operator test caught a difference that generated text did not reveal. If the first product and residual were both negative zero, the fused kernel returned negative zero instead of positive zero. Starting the sum at `+0.0f` restored the unfused result.
+
+The corrected kernel won all six alternating passes: 46.295 → 45.959 s, then 46.189 → 45.862 s in reverse order. Both the canonical and held-out sets improved in each comparison. All 42 outputs, 1,185 target rounds and 1,113 drafts matched per arm. The reverse run saved 0.302 ms of decode per draft. Gold scores, 16/16 retrieval answers, all four task results and peak memory were unchanged.
+
+The integrated fast run took 45.874 s. On [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine reached **134.70 decode tokens/s** (190.94 canonical, 119.10 held-out) versus Citri's 145.19. Wall time was 44.396 vs 41.887 s. Rounds averaged 32.339 vs 30.160 ms. Slower rounds account for 2.497 s of the 2.510 s gap. The six extra rounds cost 0.181 s at Citri's rate, offset by 0.168 s saved outside decode. The two engines generated different text.
+
+On a separate warm 30-round code trace, the affected draft intervals fell from 2.043 to 1.612 ms per draft. The trace includes HIP graph launch gaps, so it overestimates the saving in unprofiled generation. Target projections still took 21.928 ms of GPU time per round. Each draft also needed ten BF16 projections to compute convolution coefficients. Those took 0.514 ms per draft, equivalent to 431 GB/s of weight payload. At 864 GB/s, one read of those weights would take 0.256 ms. That is a lower bound, not a measured speedup.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

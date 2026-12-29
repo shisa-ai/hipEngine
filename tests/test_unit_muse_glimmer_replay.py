@@ -180,20 +180,131 @@ def test_generated_feature_scratch_capacity(extra, uniform, used):
     assert d._inject_linear.called
 
 
+@pytest.mark.parametrize('layers', [0, 1, 5])
+def test_draft_norm_schedule_ends_at_the_head(layers):
+    from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
+
+    d = object.__new__(MuseGlimmerDFlashDrafter)
+    d.config = SimpleNamespace(n_layers=layers)
+    d._ptr = lambda name: name
+    assert [d._next_norm(i) for i in range(layers + 1)] == [
+        *(f'blk.{i}.attn_norm.weight' for i in range(layers)), 'output_norm.weight',
+    ]
+
+
+@pytest.mark.parametrize('rows,k,group,taps,registered,mixed,pre,post', [
+    (16, 6656, 16, 2, True, False, True, True), (5, 256, 16, 2, True, False, True, True),
+    (15, 7936, 16, 2, True, True, False, True), (17, 8192, 16, 2, True, False, True, True),
+    (16, 8448, 16, 2, True, False, True, False), (16, 6656, 32, 2, True, False, False, False),
+    (16, 6656, 16, 3, True, False, False, False), (16, 512, 16, 1, True, False, False, False),
+    (16, 512, 16, 2, False, False, False, False), (16, 512, 0, 0, True, False, False, False),
+])
+def test_draft_conv_boundaries(monkeypatch, rows, k, group, taps, registered, mixed, pre, post):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.runtime, d.backend = Mock(), 'hip_gfx1100'
+    d.config = SimpleNamespace(n_embd=k, conv_group_size=group, conv_kernel_size=taps, rms_eps=1e-6)
+    d.conv_dyn, d.conv_out, d.normed = [SimpleNamespace(ptr=i) for i in (11, 12, 13)]
+    d._conv_features = 2 * taps * (k // group) if group else 0
+    d._weights = {name: Mock() for name in ('q', 'k', 'v', 'attn_conv_base')}
+    for name, w in d._weights.items():
+        w.spec.uniform_t16 = name != 'k' or not mixed
+    d._weights['attn_conv_base'].allocation.return_value.tensor.ptr = 101
+    d._linear_bf16_dense = Mock()
+    prefix = 'attn_' if group else None
+    conv, exact, add, norm = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(draft, 'dflash2_grouped_conv_f32base', conv)
+    monkeypatch.setattr(draft, 'launch_gguf_linear_exact_rows', exact)
+    monkeypatch.setattr(draft, 'gguf_bf16_add', add)
+    monkeypatch.setattr(draft, 'gemma4_rmsnorm_f32w_bf16', norm)
+    v = draft.UniformVerifier(Mock(), Mock(), 7, 32, 8448, 512, project_group=Mock(),
+                              prepare_conv=Mock() if registered else None,
+                              conv_add_norm=Mock() if registered else None)
+    kw = dict(runtime=d.runtime)
+    d._linear_group(13, rows, k, [('q', 21, 512), ('k', 22, 128), ('v', 23, 128)], v, conv_prefix=prefix)
+    assert d._linear_bf16_dense.called == bool(group)
+    assert conv.called == (bool(group) and not pre)
+    if pre:
+        v.prepare_conv.assert_called_once_with(13, 11, 101, 7, rows, k, **kw)
+        v.prepare.assert_not_called()
+    else:
+        if registered:
+            v.prepare_conv.assert_not_called()
+        assert v.prepare.call_count == (2 if mixed else 1)
+        assert v.prepare.call_args.args == (12 if group else 13, 7, rows, k)
+    if mixed:
+        assert exact.call_args.args[1:3] == (12, 22)
+    assert v.project_group.called == (rows == 16 and not mixed)
+    assert v.project.call_count + v.project_group.call_count * 3 + exact.call_count == 3
+    conv.reset_mock()
+    d._finish_branch(14, 15, 16, 17, rows, v, conv_prefix=prefix)
+    if post:
+        v.conv_add_norm.assert_called_once_with(14, 11, 101 + taps * k * 4, 15, 17, 16, 13, rows, k, 1e-6, **kw)
+        assert not (conv.called or add.called or norm.called)
+    else:
+        if registered:
+            v.conv_add_norm.assert_not_called()
+        assert conv.called == bool(group)
+        if group:
+            assert conv.call_args.args[:4] == (14, 11, 101 + taps * k * 4, 12)
+            assert conv.call_args.kwargs['dyn_offset'] == d._conv_features // 2
+        add.assert_called_once_with(15, 12 if group else 14, 16, rows * k, **kw)
+        norm.assert_called_once_with(16, 17, 13, rows, k, 1e-6, **kw)
+
+
 def test_draft_preparation_is_local_to_matching_projection_group(monkeypatch):
     from hipengine.runtime import muse_glimmer_dflash as draft
 
     d = object.__new__(draft.MuseGlimmerDFlashDrafter)
     d.runtime, d.backend = Mock(), 'hip_gfx1100'
-    d._weights = {name: object() for name in ('q', 'k', 'v')}
-    verifier = Mock()
-    verifier.fits.side_effect = [True, False, True, False, True, True]
+    d._weights = {name: Mock() for name in ('q', 'k', 'v')}
+    verifier = draft.UniformVerifier(Mock(), Mock(), 123, 16, 512, 128, project_group=Mock())
     fallback = Mock()
     monkeypatch.setattr(draft, 'launch_gguf_linear_exact_rows', fallback)
-    for _ in range(2):
+    for missing in ('k', 'q'):
+        for name, weight in d._weights.items():
+            weight.spec.uniform_t16 = name != missing
         d._linear_group(1, 16, 512, [('q', 2, 128), ('k', 3, 32), ('v', 4, 32)], verifier)
-    assert [call.kwargs['prepared'] for call in verifier.linear.call_args_list] == [False, False, False, True]
-    assert fallback.call_count == 2
+        assert verifier.prepare.call_count == (2 if missing == 'k' else 1)
+        verifier.prepare.reset_mock()
+    verifier.project_group.assert_not_called()
+    assert [call.args[2] for call in verifier.project.call_args_list] == [2, 4, 3, 4]
+    assert [call.args[2] for call in fallback.call_args_list] == [3, 2]
+
+
+@pytest.mark.parametrize('rows,widths,paired,expected', [
+    (16, (4096, 1024, 1024), False, 'group'), (16, (19968, 19968), True, 'product'),
+    (15, (19968, 19968), True, 'single'), (17, (4096, 1024, 1024), False, 'single'),
+    (16, (1024, 1024), True, 'group'), (16, (1040, 1040), True, 'product'),
+    (16, (2048, 2048), False, 'group'), (16, (2048, 4096), True, 'group'),
+])
+def test_draft_full_tile_handoff(rows, widths, paired, expected):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.runtime, d._weights = Mock(), {}
+    verifier = draft.UniformVerifier(Mock(), Mock(), 123, 32, 6656, 19968, project_group=Mock(),
+                                     project_swiglu=Mock() if paired else None)
+    items, segments = [], []
+    for i, width in enumerate(widths):
+        weight = d._weights[str(i)] = Mock()
+        weight.spec.uniform_t16 = True
+        weight.allocation.return_value.tensor.ptr = 21 + i
+        items.append((str(i), 31 + i, width))
+        segments.append((21 + i, 31 + i, width))
+    result = d._linear_group(1, rows, 6656, items, verifier, swiglu_out=41 if len(items) == 2 else None)
+    assert result == (41 if expected == 'product' else None)
+    assert verifier.prepare.call_count == 1 and verifier.prepare.call_args.args == (1, 123, rows, 6656)
+    assert verifier.project.call_count == (len(items) if expected == 'single' else 0)
+    if expected == 'group':
+        verifier.project_group.assert_called_once_with(123, segments, rows, 6656, runtime=d.runtime)
+    else:
+        verifier.project_group.assert_not_called()
+    if expected == 'product':
+        verifier.project_swiglu.assert_called_once_with(123, 21, 22, 41, rows, 6656, widths[0], runtime=d.runtime)
+    elif paired:
+        verifier.project_swiglu.assert_not_called()
 
 
 @pytest.mark.parametrize('rows,count,enabled', [
@@ -377,7 +488,15 @@ def test_uniform_wide_products_use_t16_int8_without_mixing_readers(monkeypatch, 
         assert v.silu_down(large, 1, 2, 3, 16, 2048, 256, **kw)
         wide.assert_called_with(123, 12, 3, 16, 2048, 256, **kw)
         d = object.__new__(MuseGlimmerDFlashDrafter)
-        d.runtime, d._weights = s.runtime, {'fc.weight': large}
+        d.runtime, d._weights = s.runtime, {'fc.weight': large, 'gate': weights[0], 'up': weights[1]}
+        v.prepare.reset_mock()
+        assert d._linear_group(1, 16, 256, [('gate', 4, 2048), ('up', 5, 2048)], v, swiglu_out=6) is None
+        v.project_group.assert_not_called()
+        v.project_swiglu.assert_not_called()
+        v.prepare.assert_called_once()
+        for i, w in enumerate(weights):
+            calls[w.spec.quant_key].assert_called_with(123, w.allocation('tiles').tensor.ptr, 4 + i,
+                                                       16, 256, 2048, stream=0, runtime=s.runtime)
         d._inj_feat, d._inj_hidden = SimpleNamespace(ptr=1), SimpleNamespace(ptr=2)
         d._inj_normed = SimpleNamespace(ptr=4, nbytes=32768)
         d._inject_features(4, 3328, 256, v)

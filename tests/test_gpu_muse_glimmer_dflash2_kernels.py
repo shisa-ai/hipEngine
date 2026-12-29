@@ -136,6 +136,65 @@ def test_dflash2_grouped_conv_f32base_matches_oracle(
         _free_all(_runtime, bufs)
 
 
+@pytest.mark.parametrize('rows,k', [(1, 256), (5, 512), (15, 6400), (16, 6656), (17, 6912), (16, 8192)])
+def test_draft_conv_producers_match_unfused(hip_test_target_arch, _runtime, rows, k):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('requires the gfx1100 Glimmer draft producers')
+    from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_bf16_add
+    from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import gemma4_rmsnorm_f32w_bf16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
+    from hipengine.kernels.registry import resolve
+
+    spec = dict(backend='hip_gfx1100', layer='dflash2_grouped_conv_f32base', quant='bf16')
+    conv = resolve(**spec)
+    before = resolve(**spec, variant='group_int8')
+    after = resolve(**spec, variant='add_norm')
+    rng = np.random.default_rng(rows * 31 + k)
+    x, skip = [_to_bf16_bits(rng.standard_normal((rows, k), dtype=np.float32)) for _ in range(2)]
+    x[0, :256] = 0
+    dyn = _to_bf16_bits(rng.normal(0, .4, (rows, 2, 2, k // 16)).astype('f'))
+    base = rng.normal(0, .3, (2, 2, k)).astype('f')
+    # The unfused accumulator starts at +0. A bare first multiply instead
+    # yields -0 here, which survives addition to a negative-zero residual.
+    x[0, 0] = skip[0, 0] = 0x8000
+    base[1, 0, 0] = 1
+    dyn[0, 1, 0, 0] = 0
+    weight = rng.uniform(.2, 1.3, k).astype('f')
+    rt, bufs = _runtime, []
+
+    def upload(data):
+        return _upload(rt, bufs, data)
+
+    stream = rt.stream_create()
+    try:
+        kw = dict(stream=stream, runtime=rt)
+        a, b, d, h, w = (upload(z).ptr for z in (x, skip, dyn, base, weight))
+        tmp = upload(np.zeros_like(x))
+        sizes = workspace_bytes(rows, k), x.nbytes, x.nbytes
+        expected = [upload(np.zeros(size, np.uint8)) for size in sizes]
+        actual = [upload(np.zeros(size + 128, np.uint8)) for size in sizes]
+        conv(a, d, h, tmp.ptr, rows, k, 16, 2, **kw)
+        prepare(tmp.ptr, expected[0].ptr, rows, k, **kw)
+        output_base = h + base[0].nbytes
+        conv(a, d, output_base, tmp.ptr, rows, k, 16, 2, dyn_offset=k // 8, **kw)
+        gguf_bf16_add(b, tmp.ptr, expected[1].ptr, rows * k, **kw)
+        gemma4_rmsnorm_f32w_bf16(expected[1].ptr, w, expected[2].ptr, rows, k, 1e-6, **kw)
+        for fill in (0, 255):
+            for buf in actual:
+                rt.memset_async(buf.ptr, fill, buf.nbytes, stream)
+            before(a, d, h, actual[0].ptr + 64, rows, k, **kw)
+            after(a, d, output_base, b, w, actual[1].ptr + 64, actual[2].ptr + 64, rows, k, 1e-6, **kw)
+            rt.stream_synchronize(stream)
+            for buf, ref in zip(actual, expected, strict=True):
+                data = _download(rt, buf, buf.nbytes, np.uint8)
+                np.testing.assert_array_equal(data[64:-64], _download(rt, ref, ref.nbytes, np.uint8))
+                np.testing.assert_array_equal(data[:64], fill)
+                np.testing.assert_array_equal(data[-64:], fill)
+    finally:
+        rt.stream_destroy(stream)
+        _free_all(rt, bufs)
+
+
 @pytest.mark.parametrize('vocab,hidden_size', [(2048, 512), (8192, 512), (2048, 31),
                                                (2048, 129), (2048, 6656)])
 def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab, hidden_size):

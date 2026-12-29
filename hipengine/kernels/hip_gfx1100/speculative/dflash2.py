@@ -10,9 +10,11 @@ runs the greedy walk over the top-K candidate table with BF16 codebook gathers.
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
@@ -28,6 +30,14 @@ DFLASH2_SELECTOR_MAX_TOP_K = 16
 DFLASH2_SELECTOR_MAX_RANK = 256
 
 
+@lru_cache(maxsize=1)
+def _conv_build_flags():
+    # Include the INT8 producer header in the JIT key, not in each launch.
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import uniform_group_flags
+
+    return uniform_group_flags()
+
+
 def plan_dflash2_build(
     *,
     cache_root: str | Path | None = None,
@@ -41,6 +51,7 @@ def plan_dflash2_build(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_conv_build_flags(),
     )
 
 
@@ -60,6 +71,7 @@ def build_dflash2(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_conv_build_flags(),
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
@@ -201,6 +213,30 @@ def dflash2_grouped_conv_f32base(
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+def _conv_shape(rows, hidden):
+    if rows <= 0 or hidden <= 0 or hidden % 256 or rows * hidden >= 2**31:
+        raise ValueError('expected positive matrix sizes, 256-aligned hidden and signed 32-bit indices')
+
+
+def dflash2_conv_int8(x, dyn, base, scratch, rows, hidden, *, stream=0, runtime=None):
+    """Two input taps per 16 channels, rounded to BF16 before INT8 preparation."""
+    _conv_shape(rows, hidden)
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(build_dflash2(), 'hipengine_dflash2_conv_int8', (p, p, p, p, i, i, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(x, dyn, base, scratch, rows, hidden, stream)))
+
+
+def dflash2_conv_add_norm(x, dyn, base, residual, scale, out, norm, rows, hidden, eps, *, stream=0, runtime=None):
+    """Output taps with the same dynamic buffer, output-side base and two distinct BF16 outputs."""
+    _conv_shape(rows, hidden)
+    if hidden > 8192 or out in (x, residual, norm) or norm in (x, residual):
+        raise ValueError('expected disjoint outputs and at most 8192 columns')
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(build_dflash2(), 'hipengine_dflash2_conv_add_norm',
+                          (p, p, p, p, p, p, p, i, i, ctypes.c_float, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(x, dyn, base, residual, scale, out, norm, rows, hidden, eps, stream)))
 
 
 def dflash2_top16_rows(
@@ -450,6 +486,10 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         dflash2_grouped_conv_f32base,
         replace=replace,
     )
+    register(KernelKey('hip_gfx1100', 'dflash2_grouped_conv_f32base', 'bf16', 'group_int8'),
+             dflash2_conv_int8, replace=replace)
+    register(KernelKey('hip_gfx1100', 'dflash2_grouped_conv_f32base', 'bf16', 'add_norm'),
+             dflash2_conv_add_norm, replace=replace)
     register(
         KernelKey("hip_gfx1100", "dflash2_selector", "bf16"),
         dflash2_selector,
@@ -475,6 +515,8 @@ __all__ = [
     "build_dflash2",
     "dflash2_grouped_conv",
     "dflash2_grouped_conv_f32base",
+    "dflash2_conv_int8",
+    "dflash2_conv_add_norm",
     "dflash2_selector",
     "dflash2_transition_scores",
     "dflash2_top16_rows",

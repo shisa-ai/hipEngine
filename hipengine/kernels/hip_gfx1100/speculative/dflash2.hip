@@ -9,6 +9,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "../quant/gguf_q4_k_uniform.h"
 
 namespace {
 
@@ -140,6 +141,95 @@ __global__ void dflash2_grouped_conv_f32base_kernel(
     acc += (b + d) * h;
   }
   out[idx] = float_to_bf16_bits(acc);
+}
+
+// Two causal taps, 16 channels per coefficient. The caller selects one
+// side of the base and dynamic arrays. Both sides share the dynamic stride.
+__device__ __forceinline__ uint16_t draft_conv_two(
+    const uint16_t* x, const uint16_t* dyn, const float* base,
+    int row, int col, int hidden) {
+  const int groups = hidden / 16;
+  const int off = row * 4 * groups + col / 16;
+  const int i = row * hidden + col;
+  // Keep the unfused +0 accumulator: a first product of -0 must add to +0.
+  float value = 0.0f;
+  value += (base[col] + bf16_bits_to_float(dyn[off])) * bf16_bits_to_float(x[i]);
+  if (row) {
+    value += (base[hidden + col] + bf16_bits_to_float(dyn[off + groups])) * bf16_bits_to_float(x[i - hidden]);
+  }
+  return float_to_bf16_bits(value);
+}
+
+__global__ void draft_conv_int8(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn,
+    const float* __restrict__ base, signed char* __restrict__ out, int hidden, int groups) {
+  const int group = blockIdx.x * 4 + threadIdx.x / 32;
+  if (group >= groups) return;
+  const int row = group / (hidden / 256);
+  const int col = group * 256 - row * hidden + threadIdx.x % 32;
+  float values[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    values[j] = bf16_bits_to_float(draft_conv_two(x, dyn, base, row, col + 32 * j, hidden));
+  }
+  uniform_write_group(values, out, group, groups);
+}
+
+__global__ __launch_bounds__(1024) void draft_conv_add_norm(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn,
+    const float* __restrict__ base, const uint16_t* __restrict__ residual,
+    const float* __restrict__ scale, uint16_t* __restrict__ out, uint16_t* __restrict__ norm,
+    int hidden, float eps) {
+  __shared__ uint16_t values[8192];
+  __shared__ float partial[256];
+  const int tid = threadIdx.x, row = blockIdx.x;
+  float v[8], w[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int col = tid + 1024 * j;
+    if (col < hidden) {
+      const int i = row * hidden + col;
+      const auto branch = draft_conv_two(x, dyn, base, row, col, hidden);
+      const auto bits = float_to_bf16_bits(bf16_bits_to_float(residual[i]) + bf16_bits_to_float(branch));
+      out[i] = values[col] = bits;
+      v[j] = bf16_bits_to_float(bits);
+      w[j] = scale[col];
+    }
+  }
+  __syncthreads();
+  // Only the first 256 threads accumulate, in gemma4_rmsnorm_kernel's
+  // strided column order. A 1024-way sum would change the next draft.
+  if (tid < 256) {
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const int col = tid + j * 256;
+      if (col < hidden) {
+        const float r = bf16_bits_to_float(values[col]);
+        ss += r * r;
+      }
+    }
+    partial[tid] = ss;
+  }
+#pragma unroll
+  for (int d = 128; d >= 32; d >>= 1) {
+    __syncthreads();
+    if (tid < d) partial[tid] += partial[tid + d];
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float ss = partial[tid];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) ss += __shfl_down(ss, d, 32);
+    if (!tid) partial[0] = rsqrtf(ss / static_cast<float>(hidden) + eps);
+  }
+  __syncthreads();
+  const float inv = partial[0];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int col = tid + 1024 * j;
+    if (col < hidden) norm[row * hidden + col] = float_to_bf16_bits(v[j] * inv * w[j]);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -587,6 +677,27 @@ extern "C" int hipengine_dflash2_grouped_conv_f32base(
                      hidden, dyn, base, out, rows, hidden_size, group_size, groups,
                      kernel_size, dyn_offset, dyn_stride);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dflash2_conv_int8(
+    const uint16_t* x, const uint16_t* dyn, const float* base, signed char* out,
+    int rows, int hidden, hipStream_t stream) {
+  if (!x || !dyn || !base || !out || rows <= 0 || hidden <= 0 || hidden % 256 ||
+      rows > INT32_MAX / hidden) return hipErrorInvalidValue;
+  const int groups = rows * (hidden / 256);
+  draft_conv_int8<<<(groups + 3) / 4, 128, 0, stream>>>(x, dyn, base, out, hidden, groups);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_dflash2_conv_add_norm(
+    const uint16_t* x, const uint16_t* dyn, const float* base, const uint16_t* residual,
+    const float* scale, uint16_t* out, uint16_t* norm, int rows, int hidden, float eps, hipStream_t stream) {
+  if (!x || !dyn || !base || !residual || !scale || !out || !norm || rows <= 0 ||
+      hidden <= 0 || hidden % 256 || hidden > 8192 || rows > INT32_MAX / hidden ||
+      out == norm || out == x || norm == x || out == residual || norm == residual) return hipErrorInvalidValue;
+  draft_conv_add_norm<<<rows, 1024, 0, stream>>>(
+      x, dyn + 2 * (hidden / 16), base, residual, scale, out, norm, hidden, eps);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_dflash2_top16_rows(
