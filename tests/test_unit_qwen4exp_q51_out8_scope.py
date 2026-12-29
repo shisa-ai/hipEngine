@@ -75,7 +75,6 @@ ROOT = Path(__file__).resolve().parents[1]
 RETIRED_KEY_FREE_MODULES = (
     ROOT / "hipengine" / "runtime" / "qwen4_exp_runner.py",
     ROOT / "hipengine" / "runtime" / "qwen4_exp_batch_runner.py",
-    ROOT / "hipengine" / "runtime" / "qwen4_exp_mixed_target.py",
     ROOT / "hipengine" / "generation" / "qwen4_exp_profiles.py",
     ROOT / "hipengine" / "generation" / "qwen4_exp_gguf.py",
     ROOT / "hipengine" / "generation" / "qwen4_exp_ar_batch.py",
@@ -354,30 +353,6 @@ def test_the_batch_capture_key_carries_the_field() -> None:
         False, False, False, False, True, False, False, False, True, True, True,
         runner_module.resolve_expert_grid_policy(None), False, False,
         False, False, False, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0, False, False)
-
-
-def test_the_mixed_pass_reads_the_field_from_the_batch_owner() -> None:
-    from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetPass
-
-    # ``verify`` is the execution entry and binds the batch's Q8_0 tile pair
-    # around the row work; the forwarding itself lives in ``_verify_rows``.
-    assert "self._verify_rows()" in inspect.getsource(
-        Qwen4ExpMixedTargetPass.verify)
-    tree = ast.parse(textwrap.dedent(
-        inspect.getsource(Qwen4ExpMixedTargetPass._verify_rows)))
-    calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "id", None) == "_run_layer_ffn"
-    ]
-    assert calls
-    for call in calls:
-        value = _keyword(call, FIELD)
-        assert isinstance(value, ast.Call), ast.dump(call)
-        assert value.func.id == "getattr"
-        assert value.args[0].id == "batch"
-        assert value.args[1].value == FIELD
-        assert value.args[2].value is True
 
 
 # --- publication and inheritance -------------------------------------------

@@ -25,17 +25,25 @@ from hipengine.speculative.draft_vocab import common_tokens
 FIXED_ROWS = {'gfx1100': 14.0, 'gfx1151': 7.0}
 
 
+def chain_reach(scores):
+    """The chance of every draft that it and all before it are right, from the selector's logits.
+
+    The softmax of the winner predicts well how often the target agrees.
+    """
+    scores = np.asarray(scores, dtype=np.float64)
+    return np.cumprod(1.0 / np.exp(scores - scores.max(axis=1, keepdims=True)).sum(axis=1))
+
+
 def chain_length(scores, limit, fixed_rows=FIXED_ROWS['gfx1100']):
     """How many drafted tokens to verify for the most output per unit of time.
 
-    ``scores`` holds the selector's logits, one row per position. The softmax
-    of the winner predicts well how often the target agrees, so the expected
-    output of a chain is the sum of the running products.
+    ``scores`` holds the selector's logits, one row per position. The expected
+    output of a chain is the sum of ``chain_reach``.
     """
     scores = np.asarray(scores[:limit], dtype=np.float64)
     if not len(scores) or not np.isfinite(scores).all():
         return limit
-    reach = np.cumprod(1.0 / np.exp(scores - scores.max(axis=1, keepdims=True)).sum(axis=1))
+    reach = chain_reach(scores)
     lengths = np.arange(1, len(scores) + 1)
     return int(lengths[np.argmax((1.0 + np.cumsum(reach)) / (fixed_rows + lengths + 1.0))])
 
@@ -53,11 +61,17 @@ class MixedTaps(dict):
 
 
 class Qwen4DFlash2Draft:
-    """KV is append-only: speculative rows stay in tap scratch until trim."""
+    """KV is append-only: speculative rows stay in tap scratch until trim.
+
+    ``lender`` is the draft of another request. This one then uses its weights and scratch, so the two
+    draft one after another, and has a context and tap scratch of its own.
+    """
 
     _prefill_workspace = None
+    # The time of a block, in rows of the target. Radeon 8060S, UD-Q4_K_XL: 5.5 ms, and 2.8 ms for a row.
+    block_cost = 2.0
 
-    def __init__(self, target, path, *, adaptive=False):
+    def __init__(self, target, path, *, adaptive=False, lender=None):
         self.scored_tokens = None  # All of them.
         self.adaptive = adaptive  # Whether a chain may be shorter than asked for.
         arch = hip_target_arch_for_backend(target.backend)
@@ -65,11 +79,12 @@ class Qwen4DFlash2Draft:
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
         from hipengine.kernels.hip_gfx1100.quant.loom_q6 import draft_head_factory
 
-        cfg, weights = load_qwen4_dflash2(path, target.config)
+        cfg, weights = (lender.model.config, None) if lender is not None else load_qwen4_dflash2(path, target.config)
         self.layers = cfg.target_layer_ids
         self.max_sequence_length = target.max_sequence_length
         self.capacity = max(8, min(target.prefill_chunk_size, self.max_sequence_length))
         self.captured = {}
+        self.held = 0  # Accepted rows at the start of the tap scratch that the context has not read yet.
         self.taps = MixedTaps({layer: partial(self.capture, layer) for layer in self.layers}, self.captured)
         self.positions = np.arange(self.max_sequence_length + 8, dtype=np.int32)
         self.tokens = np.full(8, cfg.mask_token_id, dtype=np.int64)
@@ -91,28 +106,40 @@ class Qwen4DFlash2Draft:
                 stack.callback(free, buf, runtime=rt)
                 return buf
 
-            self.model = stack.enter_context(DFlash2NativeDrafter(
-                cfg, weights, runtime=rt, max_context_len=self.max_sequence_length))
-            self.model._attention_is_causal = cfg.causal
+            if lender is None:
+                self.model = stack.enter_context(DFlash2NativeDrafter(
+                    cfg, weights, runtime=rt, max_context_len=self.max_sequence_length))
+                self.model._attention_is_causal = cfg.causal
+            else:
+                self.model = stack.enter_context(lender.model.for_another_request())
             self.buffers = {i: alloc(self.capacity * 2048 * 4) for i in self.layers}
-            self.concat = alloc(self.capacity * cfg.target_hidden_concat_size * 2)
-            self.fc = alloc(self.capacity * 2048 * 2)
-            self.ids = alloc(self.tokens.nbytes)
-            self.wide = alloc(7 * 2048 * 4)
             self.loom_head = None
-            factory = draft_head_factory(target.backend, head.spec.quant_key, cfg.vocab_size)
-            if factory is not None:
-                self.loom_head = stack.enter_context(factory(
-                    arch=arch, runtime=rt))
-                self.pad = alloc(16 * 2048 * 2)
-                rt.memset(self.pad.ptr, 0, self.pad.nbytes)
+            if lender is None:
+                self.concat = alloc(self.capacity * cfg.target_hidden_concat_size * 2)
+                self.fc = alloc(self.capacity * 2048 * 2)
+                self.ids = alloc(self.tokens.nbytes)
+                self.wide = alloc(7 * 2048 * 4)
+                factory = draft_head_factory(target.backend, head.spec.quant_key, cfg.vocab_size)
+                if factory is not None:
+                    self.loom_head = stack.enter_context(factory(
+                        arch=arch, runtime=rt))
+                    self.pad = alloc(16 * 2048 * 2)
+                    rt.memset(self.pad.ptr, 0, self.pad.nbytes)
+            else:
+                for name in ('concat', 'fc', 'ids', 'wide', 'loom_head', 'pad'):
+                    if hasattr(lender, name):
+                        setattr(self, name, getattr(lender, name))
             self.resources = stack.pop_all()
+
+    def for_another_request(self, target):
+        return Qwen4DFlash2Draft(target, None, adaptive=self.adaptive, lender=self)
 
     @property
     def position(self):
-        return self.model.ctx_len
+        return self.model.ctx_len + self.held
 
     def reset(self):
+        self.held = 0
         reset_context = getattr(self.model, "reset_context", None)
         if callable(reset_context):
             reset_context()
@@ -126,6 +153,7 @@ class Qwen4DFlash2Draft:
 
     def adopt_prefix_position(self, position):
         """The rows of ``window_rows(position)`` are in place."""
+        self.held = 0
         self.model.stand_at(position)
         self.captured.clear()
 
@@ -133,25 +161,30 @@ class Qwen4DFlash2Draft:
         return SimpleNamespace(position=self.position)
 
     def restore(self, snapshot):
+        self.captured.clear()
+        if snapshot.position >= self.model.ctx_len:
+            self.held = snapshot.position - self.model.ctx_len
+            return
+        self.held = 0
         truncate = getattr(self.model, "truncate", None)
         if callable(truncate):
             truncate(snapshot.position)
         else:
             self.model.ctx_len = snapshot.position
-        self.captured.clear()
 
     def capture(self, layer, ptr, rows, stream):
-        if not 0 < rows <= self.capacity or layer in self.captured:
+        if not 0 < rows <= self.capacity - self.held or layer in self.captured:
             raise RuntimeError('invalid or repeated DFlash2 mixed capture')
+        to = self.buffers[layer].ptr + self.held * 2048 * 4
         from hipengine.runtime.qwen4_exp_step_replay import VERIFY_CAPTURE
         if VERIFY_CAPTURE.get():
             # Retained PM4 requires kernel nodes. Copy both 16-bit words of
             # each FP32 feature verbatim; no floating-point conversion.
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
-            bf16_copy_strided_rows(ptr, self.buffers[layer].ptr, rows, 4096, 4096, 0,
+            bf16_copy_strided_rows(ptr, to, rows, 4096, 4096, 0,
                                    stream=stream, runtime=self.runtime)
         else:
-            self.runtime.memcpy_async(self.buffers[layer].ptr, ptr, rows * 2048 * 4,
+            self.runtime.memcpy_async(to, ptr, rows * 2048 * 4,
                                       HipMemcpyKind.DEVICE_TO_DEVICE, stream)
         self.captured[layer] = rows
 
@@ -169,16 +202,27 @@ class Qwen4DFlash2Draft:
         dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), self.concat.ptr, rows, 2048,
                              eps=m.eps, library=m._lib1, runtime=self.runtime)
         m.append_projected_rows_device(
-            self.concat.ptr, self.positions[self.position:self.position + rows], rows)
+            self.concat.ptr, self.positions[m.ctx_len:m.ctx_len + rows], rows)
+
+    def hold(self, rows):
+        """Keep the first ``rows`` captured rows. The context reads them before the next draft at the latest."""
+        counts = {self.captured.get(layer, 0) for layer in self.layers}
+        if len(counts) != 1 or not 0 < rows <= min(counts) or self.position + rows > self.max_sequence_length:
+            raise RuntimeError('invalid DFlash2 capture for committed prefix')
+        self.held += rows
+        self.captured.clear()
+        if self.held + 8 > self.capacity:
+            self.read_held()
+
+    def read_held(self):
+        rows, position = self.held, self.position
+        if rows:
+            self._append(rows)
+            self.held, self.model.ctx_len = 0, position
 
     def trim(self, position):
-        rows = position - self.position
-        counts = {self.captured.get(layer, 0) for layer in self.layers}
-        if len(counts) != 1 or not 0 < rows <= min(counts) or position > self.max_sequence_length:
-            raise RuntimeError('invalid DFlash2 capture for committed prefix')
-        self._append(rows)
-        self.model.ctx_len = position
-        self.captured.clear()
+        self.hold(position - self.position)
+        self.read_held()
 
     def prime_prompt_device_chunk(
         self, tokens, buffer, *, previous_hidden, check_cancelled,
@@ -208,6 +252,24 @@ class Qwen4DFlash2Draft:
         self.scored_tokens = common_tokens(committed, self.model.vocab_size)
 
     def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
+        path, scores = self._block(start_token)
+        if self.adaptive:
+            draft_n_max = chain_length(scores, draft_n_max, self.fixed_rows)
+        return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
+
+    def propose_likely(self, start_token, hidden, most, *, policy=None):
+        """Up to ``most`` drafts, the chance of each that it and all before it are right, and what they cost.
+
+        A block has all of them, so a policy only decides whether they may be left out.
+        """
+        path, scores = self._block(start_token)
+        reach = np.ones(most) if policy is None else chain_reach(scores[:most])
+        # Scores that say nothing do not stop a chain: the target decides.
+        likely = np.where(np.isfinite(reach), reach, 1.0).tolist()
+        return tuple(int(token) for token in path[:most]), tuple(likely), self.block_cost
+
+    def _block(self, start_token):
+        self.read_held()
         m = self.model
         self.tokens[0] = start_token
         m._enqueue(self.ids, self.tokens)
@@ -224,10 +286,7 @@ class Qwen4DFlash2Draft:
         else:
             m._d2d(self.pad.ptr, hidden, 7 * 2048 * 2)
             self.loom_head.launch(self.pad.ptr, self.head, m.logits.ptr, 7)
-        path, scores = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32), scored=scored)
-        if self.adaptive:
-            draft_n_max = chain_length(scores, draft_n_max, self.fixed_rows)
-        return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
+        return m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32), scored=scored)
 
     def read_checked_tokens(self, tokens, target_hidden_rows, previous_hidden):
         """Nothing to do after copied drafts: ``trim`` reads what the target's check left in the taps."""
@@ -250,8 +309,7 @@ class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
         self._owns_runner = True
 
     def new_draft(self):
-        return Qwen4DFlash2Draft(self.target_generator.runner, Path(self.config.draft_model),
-                                 adaptive=self.config.adaptive_depth)
+        return self.draft.for_another_request(self.target_generator.runner)
 
     def record_widths(self, target, draft):
         """Record the replay of every width now: 0.09 s each, on first use otherwise."""

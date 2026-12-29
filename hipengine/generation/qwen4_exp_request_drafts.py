@@ -1,0 +1,142 @@
+"""What one request drafts in the cycles that several Qwen4Exp requests share.
+
+A cycle asks every drafting request for an ``offer``, checks the rows of all requests in one pass of the target,
+and tells each with ``follow`` how many it keeps. ``withdraw`` takes an offer back when the cycle fails.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from hipengine.speculative.draft_policy import (
+    COPIED_CONFIDENCE, ChainPolicy, CopyDrafts, CycleCosts, DraftPace, Drafts, rows_worth_checking,
+)
+
+# Radeon 8060S, 1 to 4 requests with 1 to 7 rows each: 16.5 ms + 1.5 ms per request + 2.8 ms per row on
+# Qwen4-35B-A3B, and 38 ms + 1.5 ms + 5.3 ms on Qwen3.8-Flash-Next (UD-Q4_K_XL both).
+COSTS = CycleCosts(fixed=6.0, request=0.5)
+
+# A shorter copy is left to the drafter, which has more to offer.
+SHORTEST_COPY = 4
+
+_NOTHING = Drafts((), ())
+
+
+class RequestDrafts:
+    """The drafter of one request, its copied text, and the accepted tokens that the drafter has yet to read.
+
+    ``hidden`` is the target's row that the next token came from. A drafter with taps reads the target's
+    layers instead. Without a ``policy`` the request checks as many drafts as it may each time, as somebody
+    asked for that depth.
+    """
+
+    def __init__(self, draft: Any, prompt_ids: Sequence[int], *, hidden: Any, policy: ChainPolicy | None,
+                 sampled: bool = False, tokenizer: Any = None) -> None:
+        self.draft, self.hidden, self.policy = draft, hidden, policy
+        self.taps = getattr(draft, "taps", None)
+        self.copies = CopyDrafts(prompt_ids, sampled=sampled, tokenizer=tokenizer)
+        self.pace = DraftPace()
+        self._history = [int(token) for token in prompt_ids]
+        self._prompt_tokens = len(self._history)
+        self._unread: list[tuple[tuple[int, ...], np.ndarray]] = []
+        self._before = hidden  # The row before the first unread token.
+        self._offer, self._start = _NOTHING, None
+        self.cost = 0.0  # What the last offer took to draft, in rows of the target.
+
+    @property
+    def position(self) -> int:
+        """Tokens of the target that this request accounts for."""
+
+        return int(self.draft.position) + sum(len(tokens) for tokens, _ in self._unread)
+
+    def offer(self, generated: Sequence[int], *, position: int, most: int, requests: int) -> Drafts:
+        """Up to ``most`` drafts after ``generated``, the answer so far, in a cycle of ``requests`` requests."""
+
+        if self.position != position:
+            raise RuntimeError(f"the draft stands at {self.position} and the target at {position}")
+        self._offer, self.cost, self._start = _NOTHING, 0.0, None
+        if most < 1:
+            return self._offer
+        copied = self.copies.propose(generated, most, sure=True)
+        if len(copied) >= (most if self.policy is None else min(most, SHORTEST_COPY)):
+            self._offer = Drafts(
+                list(copied), tuple(COPIED_CONFIDENCE ** (i + 1) for i in range(len(copied))), copied=True)
+            return self._offer
+        if self.policy is not None and not self.pace.drafts(requests):
+            return self._offer
+        self._read()
+        self._history.extend(int(token) for token in generated[len(self._history) - self._prompt_tokens:])
+        prepare = getattr(self.draft, "prepare_draft_vocabulary", None)
+        if callable(prepare):
+            prepare(self._history, anchor=int(generated[-1]))
+        self._start = self.draft.snapshot()
+        tokens, likely, self.cost = self.draft.propose_likely(
+            int(generated[-1]), self.hidden, most, policy=self.policy)
+        self._offer = Drafts(list(tokens), likely)
+        return self._offer
+
+    def follow(self, root: int, checked: int, *, kept: int, accepted: int, hidden_rows: Any, requests: int) -> None:
+        """The target keeps ``kept`` rows: ``root`` and drafts of the ``checked`` ones. ``accepted`` were right."""
+
+        offer, drafted = self._offer, self._start is not None
+        read = (int(root), *offer.tokens[:checked])[:kept]
+        if self.taps is not None:
+            self.draft.hold(kept)
+        elif drafted:
+            # The chain has read the root and all its drafts but the last.
+            if kept > max(1, len(offer.tokens)):
+                self.draft.forward(
+                    read[-1], hidden_rows[kept - 2], capture_logits=False, capture_hidden_seed=False,
+                    capture_token_id=False, run_head=False)
+            self.draft.trim(self._start.position + kept)
+        else:
+            if not self._unread:
+                self._before = self.hidden
+            self._unread.append((read, np.array(hidden_rows[:kept], dtype=np.float32)))
+        if hidden_rows is not None:
+            self.hidden = np.array(hidden_rows[kept - 1], dtype=np.float32)
+        if offer.copied:
+            if checked:
+                self.copies.observe(accepted, checked)
+        elif drafted and self.policy is not None:
+            self.pace.saw(accepted, self.cost + checked, COSTS.plain_rate(requests), requests)
+        self._offer, self._start = _NOTHING, None
+
+    def withdraw(self) -> None:
+        """The cycle came to nothing. The next offer is made from the same place."""
+
+        if self.taps is not None:
+            self.draft.captured.clear()
+        elif self._start is not None:
+            self.draft.restore(self._start)
+        self._offer, self._start = _NOTHING, None
+
+    def _read(self) -> None:
+        if not self._unread:
+            return
+        tokens = [token for some, _ in self._unread for token in some]
+        rows = np.concatenate([rows for _, rows in self._unread])
+        self.draft.read_checked_tokens(tokens, rows, self._before)
+        self._unread.clear()
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {**self.copies.diagnostics(), "rests": self.pace.rests}
+
+
+def rows_to_check(offers: Sequence[tuple[Drafts, float]], *, requests: int, most: int) -> list[int]:
+    """How many drafts of each offer to check, in a pass of ``requests`` requests and at most ``most`` rows.
+
+    Each offer comes with the cost of drafting it, which is spent already.
+    """
+
+    spent = sum(cost for _, cost in offers)
+    alone = [()] * (requests - len(offers))  # They have a row, which yields a token, and no drafts.
+    counts = rows_worth_checking(
+        [*(drafts.likely for drafts, _ in offers), *alone],
+        lambda rows: spent + COSTS.check(requests, rows), most=most)
+    return counts[:len(offers)]
+
+
+__all__ = ["COSTS", "RequestDrafts", "rows_to_check"]

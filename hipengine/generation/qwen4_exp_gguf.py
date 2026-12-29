@@ -28,6 +28,7 @@ from hipengine.generation.prefix_cohort import (
 )
 from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
 from hipengine.generation.qwen4_exp_ar_batch import (
+    CHECK_ROWS,
     QWEN4_EXP_DEFAULT_REQUEST_CAPACITY,
     QWEN4_EXP_MAX_BATCH_ROWS,
     QWEN4_EXP_STAGING_RUNNERS,
@@ -35,6 +36,7 @@ from hipengine.generation.qwen4_exp_ar_batch import (
     batch_slot_positions,
     make_qwen4_exp_ar_batch_runner,
 )
+from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.generation.qwen4_exp_multimodal import (
     qwen4_exp_multimodal_token_control,
     render_qwen4_exp_multimodal_prompt,
@@ -57,26 +59,9 @@ from hipengine.loading.qwen4_exp_materialize import (
     plan_qwen4_exp_residency,
 )
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
+from hipengine.runtime.qwen4_exp_batch_check import check_kernels
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
 from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
-
-_SHARED_MTP_TARGET_ENV = "HIPENGINE_QWEN4_EXP_SHARED_MTP_TARGET"
-
-
-def _shared_mtp_target_enabled() -> bool:
-    """Opt-in shared MTP/AR target passes for explicit MTP rows.
-
-    Default off for a measured cause: on gfx1151 the eager shared pass loses
-    to separate execution (one explicit MTP request 30.3 -> 21.0 tok/s; one
-    MTP request beside seven AR peers 48.9 -> 44.0 tok/s). docs/REFACTOR.md
-    names the clearing measurement.
-    """
-
-    import os
-
-    return os.environ.get(_SHARED_MTP_TARGET_ENV, "0") not in {
-        "", "0", "false", "False",
-    }
 
 
 def _qwen4_exp_compact_prefill_kwargs() -> dict[str, bool]:
@@ -1204,7 +1189,6 @@ class _Qwen4ExpServingRow:
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
-    requires_mixed_taps: bool = False
     mtp_next_depth: int | None = None
     draft: Any | None = None
     mtp_steps: Any | None = None
@@ -1215,11 +1199,11 @@ class _Qwen4ExpServingRow:
     sampling_state: RowSamplingState | None = None
     token_logprobs: list[TokenLogprob] = field(default_factory=list)
     mixed_mtp: bool = False
-    mixed_root_hidden: Any | None = None
+    drafts: RequestDrafts | None = None  # What it drafts in shared cycles.
+    drafter: str = "qwen4_exp_mtp"
     mixed_proposed: int = 0
     mixed_accepted: int = 0
     mixed_cycles: int = 0
-    prompt_lookup: Any | None = None
     mixed_widths: dict[int, int] = field(default_factory=dict)
     mixed_target_rows: int = 0
     prompt_run: Any | None = None
@@ -1387,7 +1371,6 @@ class Qwen4ExpResidentServingRunner(
         self._ar_batch: Qwen4ExpARBatchOwner | None = None
         self._shares_cache = False
         self._ar_batch_mode: str | None = None
-        self._demotions = 0
         self._prefill_slices = deque(maxlen=64)
         self._mixed_pass_samples = deque(maxlen=64)
         self._closed = False
@@ -1451,6 +1434,7 @@ class Qwen4ExpResidentServingRunner(
         owner = Qwen4ExpARBatchOwner(
             batch_factory=lambda: make_qwen4_exp_ar_batch_runner(
                 self.generator, state_slots=slots, max_positions=positions, storage=storage,
+                check_rows=self._check_rows(slots),
             ),
             state_slots=slots,
             max_positions=positions,
@@ -1458,6 +1442,19 @@ class Qwen4ExpResidentServingRunner(
         owner.ensure()
         self._ar_batch = owner
         self._ar_batch_mode = owner.label
+
+    def _check_rows(self, slots: int) -> int:
+        """Rows of a shared check of drafts, 0 if there will be none.
+
+        A lone slot drafts on the runner that read its prompt, whose cache it uses.
+        """
+
+        generator = self.generator
+        if slots == 1 or generator._speculative_provider is None:
+            return 0
+        if check_kernels(generator.backend, generator.runner.config) is None:
+            return 0
+        return max(slots, min(CHECK_ROWS, int(generator.runner.prefill_chunk_size)))
 
     def prepare_request_scratch(
         self,
@@ -1549,22 +1546,15 @@ class Qwen4ExpResidentServingRunner(
     def _batch_row(self, row) -> bool:
         """Whether ``row`` decodes in the shared batch once it is prefilled."""
 
+        owner = self._ar_batch
+        if owner is None or (row.mtp_budget and not owner.checks_drafts):
+            return False
         if row.grammar is not None and not row.mtp_budget:
             # Plain grammar rows select on their c1 runner with device masks;
             # the shared AR batch has no grammar-mask sampling path. Grammar
             # rows with an MTP provider keep their existing speculative route.
             return False
-        owner = self._ar_batch
-        return bool(
-            owner is not None and owner.fits(self._row_extent(row)) and (
-                not row.mtp_budget or (
-                    not getattr(row.request, 'speculative_mtp_automatic', False)
-                    and getattr(owner.runner, 'supports_mixed_target', False)
-                    and not getattr(row, 'requires_mixed_taps', False)
-                    and _shared_mtp_target_enabled()
-                )
-            )
-        )
+        return bool(owner.fits(self._row_extent(row)))
 
     def _cohort_eligible_row(self, row) -> bool:
         return bool(
@@ -1689,7 +1679,7 @@ class Qwen4ExpResidentServingRunner(
             if runners <= 0:
                 break
             if row.mtp_budget:
-                if drafts <= 0:
+                if drafts <= 0 and not getattr(row.request, "speculative_mtp_automatic", False):
                     break
                 drafts -= 1
             if self._batch_row(row) and owner.failure is None:
@@ -1852,59 +1842,6 @@ class Qwen4ExpResidentServingRunner(
         if runner is not None and runner in self._all_runners and runner not in self._available:
             self._available.append(runner)
 
-    def _demotion_wanted(self, row) -> bool:
-        """Whether an automatic MTP row should rejoin the shared batch now.
-
-        MTP is the faster route for a request that runs alone or beside one
-        other that drafts too (``_drafts_beside``). Otherwise the shared batch
-        serves all of them better than a speculative row on its own c1 runner
-        beside the batch. Only a row the server selected for MTP itself is
-        returned; an explicit request keeps its route.
-        """
-
-        owner = self._ar_batch
-        if (
-            owner is None
-            or self._shares_cache  # Reserving the slot would clear this row's cache.
-            or not row.mtp_budget
-            or not getattr(row.request, "speculative_mtp_automatic", False)
-            or not row.generated_ids
-            or row.mtp_output is not None
-            or self._drafts_beside(row)
-        ):
-            return False
-        extent = self._row_extent(row)
-        return bool(
-            owner.fits(extent)
-            and owner.free_slot_count > 0
-            and owner.free_block_count >= owner.blocks_for_positions(extent)
-        )
-
-    def _demote_mtp_row(self, row) -> None:
-        """Continue an automatic MTP row as a plain batch row.
-
-        Between cycles the target runner has consumed every committed token
-        but the last one, which was already published. One c1 step feeds it,
-        which leaves exactly the state a plain AR row has after publishing a
-        token; that state is imported into a batch slot and the draft and the
-        staging runner are released.
-        """
-
-        last = int(row.generated_ids[-1])
-        if row.mtp_steps is not None:
-            row.mtp_steps.close()
-            row.mtp_steps = None
-        self._release_mtp(row)
-        # The device's token buffer holds what the drafting cycles left there.
-        step_kwargs = dict(_qwen4_exp_compact_step_kwargs(), token_id_resident=False)
-        if row.controlled:
-            step_kwargs["capture_logits"] = True
-        row.next_result = row.runner.step(last, **step_kwargs)
-        row.mtp_budget = 0
-        self._ar_batch.reserve(row.request_id, positions=self._row_extent(row))
-        self._import_ar_batch(row)
-        self._demotions += 1
-
     def decode_batch(
         self, work: WorkItem, *, commit: bool
     ) -> tuple[GeneratedToken, ...]:
@@ -1946,8 +1883,6 @@ class Qwen4ExpResidentServingRunner(
                 row.runner is None and not self._ar_batch_owns(row)
             ):
                 raise RuntimeError("Qwen4Exp native row is not prefilled")
-            if self._demotion_wanted(row):
-                self._demote_mtp_row(row)
             if row.mixed_mtp:
                 token = self.generator._controlled_token(
                     row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
@@ -2315,7 +2250,6 @@ class Qwen4ExpResidentServingRunner(
             "request_capacity": self.capacity,
             "staging_runners": self.staging_capacity,
             "free_staging_runners": len(self._available),
-            "mtp_demotions": self._demotions,
             "mixed_target_passes": getattr(self, '_mixed_passes', 0),
             "last_mixed_target_pass": getattr(self, '_last_mixed_pass', None),
             "recent_mixed_target_passes": list(self._mixed_pass_samples),

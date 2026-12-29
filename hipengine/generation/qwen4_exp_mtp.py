@@ -61,8 +61,8 @@ _DEFAULT_CANDIDATE_BUDGET = 4
 _K0_STEP_REASON = "scheduler_k0"
 
 
-# How deep a lone request drafts at the default depth.
-_CHAIN = ChainPolicy(draft_on=0.6, check=0.4)
+# How deep a request drafts at the default depth.
+CHAIN_POLICY = ChainPolicy(draft_on=0.6, check=0.4)
 
 
 @dataclass(frozen=True)
@@ -169,9 +169,14 @@ class Qwen4ExpMTPTextProvider:
         A depth that somebody asked for, or one that may not adapt, is exact.
         """
 
-        free = (getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
-                and self.config.adaptive_depth)
-        return max(self.candidate_budget, COPIED_DRAFTS) if free else self.candidate_budget
+        return max(self.candidate_budget, COPIED_DRAFTS) if self.chooses_depth else self.candidate_budget
+
+    @property
+    def chooses_depth(self) -> bool:
+        """Whether the drafter may choose how many drafts to check. Nobody has asked for a depth then."""
+
+        return bool(getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
+                    and self.config.adaptive_depth)
 
     def begin_draft_vocabulary(self, draft_runner) -> None:
         begin = getattr(draft_runner, "begin_draft_vocabulary", None)
@@ -451,7 +456,7 @@ class Qwen4ExpMTPTextProvider:
             if copied and int(draft_runner.position) != start_position:
                 raise RuntimeError("Qwen4Exp target/draft cursors diverged before a copy")
             # At the default depth the drafter stops where its own probabilities say so.
-            policy = _CHAIN if (
+            policy = CHAIN_POLICY if (
                 most > self.candidate_budget and bonus_row and getattr(draft_runner, "gives_probabilities", False)
             ) else None
             if policy is not None:

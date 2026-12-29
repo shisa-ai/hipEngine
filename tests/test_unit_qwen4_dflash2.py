@@ -10,18 +10,6 @@ from hipengine.speculative.registry import register_builtin_speculative_provider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 
 
-def test_mixed_target_cannot_export_request_local_taps(monkeypatch):
-    from hipengine.generation import qwen4_exp_gguf as serving
-
-    monkeypatch.setattr(serving, '_shared_mtp_target_enabled', lambda: True)
-    owner = SimpleNamespace(fits=lambda extent: True, runner=SimpleNamespace(supports_mixed_target=True))
-    pool = SimpleNamespace(_ar_batch=owner, _row_extent=lambda row: 32)
-    row = SimpleNamespace(request=SimpleNamespace(), grammar=None, mtp_budget=3, requires_mixed_taps=True)
-    assert not serving.Qwen4ExpResidentServingRunner._batch_row(pool, row)
-    row.requires_mixed_taps = False
-    assert serving.Qwen4ExpResidentServingRunner._batch_row(pool, row)
-
-
 def test_draft_head_capability(monkeypatch):
     from hipengine.kernels.hip_gfx1100.quant import loom_q6
 
@@ -57,13 +45,18 @@ def test_reset_and_restore_use_bounded_draft_context():
     assert calls == ['reset', ('truncate', 13)] and not draft.captured
 
 
-@pytest.mark.parametrize('accepted', [1, 2, 4])
-def test_commit_and_cancel(accepted):
+def _draft(*, capacity=32):
     draft = object.__new__(Qwen4DFlash2Draft)
     draft.model = SimpleNamespace(ctx_len=13)
     draft.captured = {i: 4 for i in range(5)}
     draft.layers = tuple(draft.captured)
-    draft.max_sequence_length = 32
+    draft.max_sequence_length, draft.capacity, draft.held = 64, capacity, 0
+    return draft
+
+
+@pytest.mark.parametrize('accepted', [1, 2, 4])
+def test_commit_and_cancel(accepted):
+    draft = _draft()
     called = []
     draft._append = called.append
     checkpoint = draft.snapshot()
@@ -74,6 +67,52 @@ def test_commit_and_cancel(accepted):
     with pytest.raises(RuntimeError, match='capture'):
         draft.trim(14)
     assert called == [accepted]
+
+
+def test_held_rows_are_read_in_one_go(monkeypatch):
+    """In cycles without a draft the accepted rows stay in the tap scratch, one behind the other."""
+
+    from hipengine.generation import qwen4_dflash2 as module
+
+    copies, read, draft = [], [], _draft(capacity=16)
+    draft.captured.clear()
+    draft.runtime = SimpleNamespace(
+        stream_is_capturing=lambda stream: False, memcpy_async=lambda to, ptr, size, *args: copies.append((to, size)))
+    draft.buffers = {layer: SimpleNamespace(ptr=0x100000 * (layer + 1)) for layer in draft.layers}
+    draft._append = read.append
+    row = 2048 * 4
+    for held, rows, kept in ((0, 3, 2), (2, 1, 1), (3, 4, 1)):
+        assert draft.held == held
+        for layer in draft.layers:
+            draft.capture(layer, 0x1, rows, 0)
+        assert copies[-1] == (0x500000 + held * row, rows * row)
+        draft.hold(kept)
+    assert draft.position == 17 and not read
+    before = draft.snapshot()
+    draft.read_held()
+    assert read == [4] and draft.held == 0 and draft.position == before.position == draft.model.ctx_len == 17
+    # The scratch always has room for the next check of eight rows.
+    for _ in range(5):
+        for layer in draft.layers:
+            draft.capture(layer, 0x1, 8, 0)
+        draft.hold(7)
+    assert read == [4, 14, 14] and draft.position == 52
+    draft.restore(SimpleNamespace(position=50))
+    assert draft.held == 5 and draft.position == 50, "rows that were not read yet are just forgotten"
+    with pytest.raises(RuntimeError, match='capture'):
+        draft.hold(1)
+
+
+def test_likely_drafts_come_with_their_chances():
+    draft = _draft()
+    scores = _scores(0.9, 0.5, 0.9, 0.9, 0.9, 0.9, 0.9)
+    draft._block = lambda start: ([start + i for i in range(1, 8)], scores)
+    tokens, likely, cost = draft.propose_likely(10, None, 3, policy=object())
+    assert tokens == (11, 12, 13) and cost == draft.block_cost
+    assert np.allclose(likely, (0.9, 0.45, 0.405), atol=1e-6)
+    assert draft.propose_likely(10, None, 2)[1] == (1.0, 1.0), "a depth that was asked for is not questioned"
+    scores[0, 0] = np.nan
+    assert draft.propose_likely(10, None, 2, policy=object())[1] == (1.0, 1.0)
 
 
 def _scores(*winners):

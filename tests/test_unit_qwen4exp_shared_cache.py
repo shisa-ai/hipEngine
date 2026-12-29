@@ -57,25 +57,10 @@ def test_the_row_keeps_the_runner_whose_cache_it_uses(native):
     row = n._row(1)
     assert row.runner is None and row.cache_owner is runner
     assert runner not in n._available, "a second prompt would overwrite the live cache"
-    assert not n._demotion_wanted(row)
     _decode(n, (1,))
     n.discard((1,))
     assert n._available == [runner]
     assert n._ar_batch.live_request_ids == ()
-
-
-def test_an_automatic_draft_row_is_not_demoted_into_its_own_cache(native):
-    n = native(1)
-    for request_id in (1, 2):
-        _register(n, request_id, (1, 2))
-    n.reserve_admission(SimpleNamespace(request_id=1))
-    row = n._row(1)
-    row.request = SimpleNamespace(speculative_mtp_automatic=True, max_tokens=4)
-    row.mtp_budget, row.generated_ids = 1, [3]
-    n._ar_batch.release(1)
-    assert not n._demotion_wanted(row)
-    n._shares_cache = False
-    assert n._demotion_wanted(row)
 
 
 def test_borrowed_buffers_survive_the_batch_and_are_cleared_by_release():

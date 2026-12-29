@@ -44,7 +44,6 @@ from hipengine.generation.qwen4_exp_profiles import (
 from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_selected_prefill
 from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 from hipengine.runtime import qwen4_exp_batch_runner as batch_module
-from hipengine.runtime import qwen4_exp_mixed_target as mixed_module
 from hipengine.runtime import qwen4_exp_runner as runner_module
 
 RETIRED_ENV_M = "HIPENGINE_QWEN4_EXP_Q4_TILE_M"
@@ -345,13 +344,6 @@ def test_every_forwarder_carries_the_pair(function) -> None:
             assert isinstance(value, ast.Name), (
                 function.__qualname__, field, ast.dump(call))
             assert value.id == field
-
-
-def test_the_mixed_pass_reads_the_pair_from_the_batch_owner() -> None:
-    source = inspect.getsource(mixed_module)
-    for field in FIELDS:
-        assert f"{field}=getattr(" in source
-        assert f'"{field}", None)' in source
 
 
 def _layer_scratch(runtime):

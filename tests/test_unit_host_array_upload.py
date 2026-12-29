@@ -17,7 +17,6 @@ QWEN4_EXP_AUXILIARY_UPLOAD_MODULES = (
     "runtime/qwen4_exp_batch_gdn",
     "runtime/qwen4_exp_batch_ple",
     "runtime/qwen4_exp_batch_qsa",
-    "runtime/qwen4_exp_mixed_target",
     "runtime/qwen4_exp_mtp",
     "runtime/qwen4_exp_mtp_prefill",
     "runtime/qwen4_exp_runner",

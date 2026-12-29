@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 import contextlib
-from dataclasses import dataclass
 import time
 from typing import Any
 
@@ -37,7 +36,7 @@ from hipengine.runtime.gguf_linear import (
 )
 from hipengine.runtime.gguf_native_spec_cycle import verify_qwen35_gguf_native_b2_target
 from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets, _chunk_ranges
-from hipengine.speculative.draft_policy import CopyDrafts
+from hipengine.speculative.draft_policy import COPIED_CONFIDENCE, CopyDrafts, Drafts
 from hipengine.speculative.draft_vocab import DEFAULT_WINDOW, common_tokens
 
 STAGES = ("draft", "verify", "commit", "append")
@@ -47,9 +46,6 @@ STAGES = ("draft", "verify", "commit", "append")
 # about 30 ms per delivered token, and the selector is overconfident at the low
 # end (0.34 stated, 0.12 accepted). The optimum is flat from 0.2 to 0.35.
 MIN_PREFIX_CONFIDENCE = 0.25
-
-# The chance that one more copied token is right, after a match that is long enough to be copied unasked.
-COPIED_CONFIDENCE = 0.97
 
 
 class RawArgmaxControl:
@@ -141,18 +137,6 @@ def _read_prompt(session, native, prompt_ids, tap_layers, runtime, run, *, retur
         run.done(end)
         at = end
     return probe
-
-
-@dataclass(frozen=True)
-class Drafts:
-    """Tokens to check after the root. ``likely[i]`` is the chance that all up to ``tokens[i]`` are right."""
-
-    tokens: list[int]
-    likely: tuple[float, ...]
-    copied: bool = False
-
-    def first(self, count: int) -> "Drafts":
-        return Drafts(self.tokens[:count], self.likely[:count], self.copied)
 
 
 def _likely_prefix(scores) -> tuple[float, ...]:

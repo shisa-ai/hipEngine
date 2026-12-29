@@ -30,6 +30,25 @@ The target's own law selects every token, so neither changes what is sampled.
 An explicit depth is a bound for both. They go beyond it only where nobody chose
 one (`speculative_candidate_budget_is_default`).
 
+## Several requests at once
+
+Requests that draft share one pass of the target with each other and with those
+that do not. The same file has what that takes:
+
+- **`Drafts`** holds what a request offers, with the chance of each token that it
+  and all before it are right.
+- **`rows_worth_checking`** gives the rows of the pass to the likeliest drafts of
+  all requests, as long as one more row yields more tokens per time. A request
+  can end up with no draft in a pass, never with no row.
+- **`CycleCosts`** says what a pass costs by requests and rows. Take fixed
+  proportions from a measurement, not live times, or answers differ from run to run.
+- **`DraftPace`** lets a request rest whose drafts have lost four tokens against
+  plain decoding of all requests. The more requests, the more a draft must yield.
+
+[`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
+puts them together for one request. What it needs from a drafter beyond the table
+above is `propose_likely`, which returns the drafts, their chances and what they cost.
+
 A drafter with a large vocabulary should score only the common part of it while
 the recent text stays there. The Qwen4 MTP head and Qwen4 DFlash2 score the first
 98,304 of 248,320 tokens (`prepare_draft_vocabulary`).
@@ -47,8 +66,8 @@ not been measured with it.
 | NemoChonk MTP | up to 7, one request | probability, up to 5, one request; several share 3 to 1 by acceptance |
 | Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7; shared batches only as deep as planned | probability (0.6, 0.4), up to 5; two requests take turns |
-| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; two requests take turns |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 16 rows |
+| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 16 rows |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance |
@@ -64,7 +83,9 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
   with rows of an older check, went on working but was accepted far less. Compare
   acceptance after a copy with acceptance before it.
 - **Recorded graphs.** A recording holds buffer addresses and the context it was
-  made for. Record again when either changes.
+  made for. Record again when either changes. A buffer that grows with the rows
+  must have its full size before the first recording: a graph for two rows once
+  wrote into memory that had been freed for four.
 - **Kernels.** Measure a kernel inside a real check. One that was four times as
   fast by itself gained nothing, because the check already used another.
 - **More drafts are not free.** From three requests on, NemoChonk Nano is faster

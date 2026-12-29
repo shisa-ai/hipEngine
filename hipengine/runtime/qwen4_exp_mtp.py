@@ -76,6 +76,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
     """One request-owned dense MTP draft with model-capacity admission."""
 
     gives_probabilities = True  # ``propose_chain`` can stop by a depth policy.
+    draft_cost = 1.0  # The time of one draft, in rows of the target: about as long as one on both models.
 
     # QSA ordered sparse-decode prerequisite for the draft layer, published by
     # the target runner's provider at construction (see
@@ -827,6 +828,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
         elif hidden is None:
             raise ValueError("Qwen4Exp MTP target hidden seed or device pointer is required")
         chain = 1.0
+        reach: list[float] = []
         for depth in range(count):
             result = self.forward(
                 token,
@@ -852,6 +854,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
             hidden = None if compact_output else result.hidden_seed
             if policy is not None:
                 chain *= self._draft_probability()
+                reach.append(chain)
                 if not policy.keeps(chain):
                     count = depth
                     # The layer read the token before the dropped draft, which nobody checks a draft after.
@@ -861,6 +864,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 if not policy.goes_on(chain, depth + 1):
                     count = depth + 1
                     break
+        self.last_proposal_reach, self.last_proposal_runs = tuple(reach[:count]), len(results)
         if compact_output and count:
             packet = np.empty(count, dtype=np.int64)
             started = time.perf_counter()
@@ -879,6 +883,21 @@ class Qwen4ExpGGUFMTPDraftRunner:
             ]
         self.last_proposal_stage_timings_ms = stage_totals
         return tuple(results[:count])
+
+    def propose_likely(self, start_token: int, hidden: np.ndarray, most: int, *,
+                       policy: ChainPolicy | None = None) -> tuple[tuple[int, ...], tuple[float, ...], float]:
+        """Up to ``most`` drafts, the chance of each that it and all before it are right, and what they cost.
+
+        Without a policy there are exactly ``most``, as sure as whoever asked for them.
+        """
+
+        if policy is not None:
+            most = min(most, policy.max_drafts)
+        drafts = self.propose_chain(
+            start_token=start_token, target_hidden_seed=hidden, draft_n_max=most, compact_output=True, policy=policy)
+        cost = self.last_proposal_runs * self.draft_cost
+        return (tuple(draft.token_id for draft in drafts),
+                self.last_proposal_reach if policy is not None else (1.0,) * len(drafts), cost)
 
     def _draft_probability(self) -> float:
         """The probability of the last draft, from the best score of every vocabulary block."""

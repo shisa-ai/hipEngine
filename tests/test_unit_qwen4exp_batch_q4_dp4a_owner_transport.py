@@ -230,33 +230,6 @@ def test_an_unbound_c1_batch_key_ignores_the_ambient_pair(monkeypatch):
     assert off == on
 
 
-def test_the_mixed_target_pass_forwards_the_pair_from_the_batch():
-    from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetPass
-
-    tree = ast.parse(textwrap.dedent(
-        inspect.getsource(Qwen4ExpMixedTargetPass._verify_rows)))
-    calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "id", None) == "_run_layer_ffn"
-    ]
-    assert calls, "the pass no longer calls the layer FFN"
-    for call in calls:
-        forwarded = {
-            keyword.arg: keyword.value
-            for keyword in call.keywords
-            if keyword.arg in Q4_FIELDS
-        }
-        assert set(forwarded) == set(Q4_FIELDS)
-        for field, value in forwarded.items():
-            assert isinstance(value, ast.Call), field
-            assert getattr(value.func, "id", None) == "getattr", field
-            assert getattr(value.args[0], "id", None) == "batch", field
-            assert value.args[1].value == field, field
-            assert isinstance(value.args[2], ast.Constant), field
-            assert value.args[2].value is None, field
-
-
 def test_a_graph_cache_hit_does_not_resolve_the_ambient_pair(monkeypatch):
     # The graph-cache branch used to resolve the pair before asking the cache.
     # A hit must not turn a malformed ambient list into a new failure.

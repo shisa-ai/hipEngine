@@ -14,7 +14,8 @@ import time
 from typing import Any
 
 from hipengine.core.failure import is_device_fault, is_out_of_memory
-from hipengine.speculative.dflash2_cycle import DFlash2Cycle, Drafts
+from hipengine.speculative.dflash2_cycle import DFlash2Cycle
+from hipengine.speculative.draft_policy import Drafts, rows_worth_checking
 
 
 @dataclass(frozen=True)
@@ -34,29 +35,6 @@ class CheckCosts:
 
 # A pass reads all the weights whatever it computes with them, so the first rows are nearly free.
 ANY_TARGET = CheckCosts({rows: 80.0 + 7.0 * rows for rows in range(1, 65)}, request=20.0)
-
-
-def rows_worth_checking(likely: Sequence[Sequence[float]], cost: Callable[[int], float]) -> list[int]:
-    """How many drafts of each request to check, for the most tokens per time.
-
-    ``likely`` holds the chance of every draft that it and all before it are right, which falls along
-    a request. ``cost`` is the time of a cycle by the target rows of all requests together. Each request
-    has a row for its last token, which yields one more, and the likeliest drafts of all come next.
-    """
-
-    order = sorted((-chance, place, request) for request, chances in enumerate(likely)
-                   for place, chance in enumerate(chances))
-    least = len(likely)
-    best, best_rate, tokens = 0, least / cost(least), float(least)
-    for count, (chance, _, _) in enumerate(order, 1):
-        tokens -= chance
-        rate = tokens / cost(least + count)
-        if rate > best_rate:
-            best, best_rate = count, rate
-    counts = [0] * least
-    for _, _, request in order[:best]:
-        counts[request] += 1
-    return counts
 
 
 class _Member:

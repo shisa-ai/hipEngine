@@ -946,8 +946,8 @@ def test_runner_admission_record_tracks_owner_cursor_and_reuse() -> None:
     record = runner._admissions[0]
     assert record.owner == owner
     assert record.position == 0
-    runner.publish_position(0, owner, 7)
-    assert record.position == 7
+    record.position = 7
+    assert runner.position(0) == 7
     runner.release(0, owner)
     assert runner.owner_of(0) == 0
     assert record.owner == owner  # A retired record cannot alias the next admission.
@@ -955,21 +955,6 @@ def test_runner_admission_record_tracks_owner_cursor_and_reuse() -> None:
     assert runner._admissions[0] is not record
     assert again != owner
     assert runner.position(0) == 0
-
-
-def test_publish_position_rejects_stale_owner_and_capacity_before_mutation() -> None:
-    runner = _fake_runner(slots=2)
-    owner = runner.admit(0)
-    runner.publish_position(0, owner, 7)
-    assert runner.position(0) == 7
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.publish_position(0, owner + 1, 8)
-    with pytest.raises(ValueError):
-        runner.publish_position(0, owner, runner.max_positions + 1)
-    assert runner.position(0) == 7
-    runner.release(0, owner)
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.publish_position(0, owner, 8)
 
 
 @pytest.mark.parametrize("invalid_mapping", [None, "negative", "source_extent", "destination_extent"])
@@ -1869,17 +1854,6 @@ def test_close_destroys_the_head_graph_before_its_buffers(monkeypatch) -> None:
     closed = [index for index, call in enumerate(calls) if call[0] == "close_owner"]
     assert destroyed and closed
     assert max(destroyed) < closed[0]
-
-
-def test_batch_owner_declares_mixed_target_support() -> None:
-    """Serving reads this off the owner to route a speculative row to the pass."""
-
-    assert Qwen4ExpGGUFBatchRunner.supports_mixed_target is True
-    # A class attribute, so the fixture's ``object.__new__`` instance has it too.
-    runner = _fake_runner(slots=1)
-    assert getattr(runner, "supports_mixed_target", False) is True
-    # An owner that does not declare it keeps the c1 MTP path.
-    assert getattr(SimpleNamespace(), "supports_mixed_target", False) is False
 
 
 # -- host-source ownership ---------------------------------------------------

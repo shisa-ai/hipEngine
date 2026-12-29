@@ -257,16 +257,16 @@ def test_a_plain_ar_row_is_batched_and_an_oversized_one_keeps_its_c1_runner():
 
     batched = SimpleNamespace(
         _ar_batch=SimpleNamespace(fits=lambda n: True,
-                                  runner=SimpleNamespace(supports_mixed_target=False)))
+                                  checks_drafts=False))
     batched._row_extent = lambda item: resident._row_extent(batched, item)
     assert batched._row_extent(row()) == 4178
     assert resident._batch_row(batched, row()) is True
-    # An MTP row keeps its c1 runner when the shared mixed target cannot take it.
+    # A drafting row keeps its c1 runner when the batch cannot check drafts.
     assert resident._batch_row(batched, row(mtp_budget=1)) is False
 
     oversized = SimpleNamespace(
         _ar_batch=SimpleNamespace(fits=lambda n: False,
-                                  runner=SimpleNamespace(supports_mixed_target=False)))
+                                  checks_drafts=False))
     oversized._row_extent = batched._row_extent
     assert resident._batch_row(oversized, row()) is False
 

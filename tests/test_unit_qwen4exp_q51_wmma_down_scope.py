@@ -41,7 +41,6 @@ from hipengine.generation.qwen4_exp_profiles import (
 from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 from hipengine.kernels.registry import resolve
 from hipengine.runtime import qwen4_exp_batch_runner as batch_module
-from hipengine.runtime import qwen4_exp_mixed_target as mixed_module
 from hipengine.runtime import qwen4_exp_runner as runner_module
 
 RETIRED_ENV = "HIPENGINE_QWEN4_EXP_Q5_1_WMMA"
@@ -294,12 +293,6 @@ def test_every_forwarder_carries_the_field(function) -> None:
         assert isinstance(value, ast.Name), (
             function.__qualname__, ast.dump(call))
         assert value.id == FIELD
-
-
-def test_the_mixed_pass_reads_the_field_from_the_batch_owner() -> None:
-    source = inspect.getsource(mixed_module)
-    assert f"{FIELD}=getattr(" in source
-    assert f'"{FIELD}", False)' in source
 
 
 def _layer_scratch(runtime):

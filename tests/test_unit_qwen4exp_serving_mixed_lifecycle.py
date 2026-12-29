@@ -8,11 +8,8 @@ device work is replaced:
 
 * the c1 staging runner, the shared batch runner and the draft runner are the
   shared fakes from ``tests/_qwen4exp_ar_batch_fixtures.py``;
-* ``prepare_proposal`` returns a deterministic host chain instead of running the
-  draft model, so acceptance is decided by the truth table a test sets;
-* ``Qwen4ExpMixedTargetPass`` is a host stand-in that scores each physical row
-  from that truth table and advances the batch cursor exactly as a committed
-  pass does (``depth + 1`` per request).
+* a draft is a deterministic host chain, and ``_CheckedBatch`` accepts all of
+  it, so a test decides what a cycle commits.
 
 The assertions are control, not arithmetic: which request ids one shared pass
 committed, how many target inputs each request contributed, that a forced K0
@@ -28,15 +25,12 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from hipengine.generation.deadline import GenerationCancellationToken
 from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
-from hipengine.generation.qwen4_exp_mtp_stages import Qwen4ExpMTPProposal
 from hipengine.generation.registry import GenerationRequest
-from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetResult
 from tests._qwen4exp_ar_batch_fixtures import (
     VOCAB,
     FakeBatchRunner,
@@ -56,80 +50,60 @@ FIRST_TARGET_TOKEN = 30
 STOP_TOKEN = VOCAB - 2
 
 
-def _arm_draft(draft):
-    """Add the mixed-cycle surface a shared fake draft does not need to model."""
+class _Pass:
+    """One pass of the batch, as the tests look at it."""
 
-    draft.trim = lambda position: setattr(draft, "position", int(position))
-    draft.forward = lambda *args, **kwargs: setattr(
-        draft, "position", draft.position + 1
-    )
-    return draft
-
-
-class _SharedTargetPass:
-    """Host stand-in for one device target pass over a validated mixed layout."""
-
-    def __init__(self, harness: "_Lifecycle", batch, layout) -> None:
-        self.harness = harness
-        self.batch = batch
-        self.layout = layout
-        self.request_ids = tuple(request.request_id for request in layout.requests)
-        self.candidate_counts = tuple(request.depth for request in layout.requests)
-        self.total_rows = layout.total_rows
+    def __init__(self, harness: "_Lifecycle", batch, requests) -> None:
+        by_slot = {batch_lease[0]: request_id for request_id, batch_lease in harness.leases().items()}
+        self.request_ids = tuple(by_slot[slot] for slot, _, _ in requests)
+        self.candidate_counts = tuple(len(tokens) - 1 for _, _, tokens in requests)
+        self.total_rows = sum(len(tokens) for _, _, tokens in requests)
         self.truth: dict[int, tuple[int, ...]] = {}
         self.depths: tuple[int, ...] | None = None
         self.aborted = False
-        self.closed = False
-        harness.passes.append(self)
 
-    def verify(self):
-        self.truth = self.harness.truth(self.layout)
-        if self.harness.on_verify is not None:
-            self.harness.on_verify(self)
-        tokens = [self.truth[row.request_id][row.depth] for row in self.layout.rows]
-        rows = len(tokens)
-        # One hot at the truth token: a host-sampled row selects from these
-        # logits, so its argmax has to be the row token exactly.
-        logits = np.zeros((rows, VOCAB), dtype=np.float32)
-        for index, token in enumerate(tokens):
-            assert 0 <= token < VOCAB, f"target token {token} is outside the vocabulary"
-            logits[index, token] = 1.0
-        return Qwen4ExpMixedTargetResult(
-            self.layout,
-            np.asarray(tokens, dtype=np.int64),
-            logits,
-            np.zeros((rows, 4), dtype=np.float32),
-        )
 
-    def commit(self, depths) -> None:
-        self.depths = tuple(int(depth) for depth in depths)
-        for request, depth in zip(self.layout.requests, self.depths, strict=True):
-            self.batch._positions[request.slot] += depth + 1
+class _CheckedBatch(FakeBatchRunner):
+    """Accepts every draft, then goes on with the next fresh token."""
 
-    def abort(self) -> None:
-        self.aborted = True
+    harness: "_Lifecycle"
 
-    def close(self) -> None:
-        self.closed = True
+    def check(self, requests, **kwargs):
+        shared = _Pass(self.harness, self, requests)
+        self.harness.passes.append(shared)
+        for request_id, (slot, _, tokens) in zip(shared.request_ids, requests, strict=True):
+            shared.truth[request_id] = (*tokens[1:], self.harness.emit())
+        by_slot = {slot: shared.truth[request_id]
+                   for request_id, (slot, _, _) in zip(shared.request_ids, requests, strict=True)}
+        self.answer = lambda slot, tokens: by_slot[slot]
+        self.on_check = None if self.harness.on_verify is None else (lambda: self.harness.on_verify(shared))
+        return super().check(requests, **kwargs)
+
+    def commit_check(self, kept):
+        super().commit_check(kept)
+        self.harness.passes[-1].depths = tuple(count - 1 for count in kept)
+
+    def discard_check(self):
+        if self._checking is not None:
+            self.harness.passes[-1].aborted = True
+        super().discard_check()
 
 
 class _Lifecycle:
     """One resident scheduler over fake device owners and a host target pass."""
 
     def __init__(self, monkeypatch, *, capacity: int, chain=None) -> None:
-        self.passes: list[_SharedTargetPass] = []
+        self.passes: list[_Pass] = []
         self.published: dict[int, list[int]] = {}
         self.submissions: dict[int, object] = {}
         self.on_verify = None
         self._next_token = FIRST_TARGET_TOKEN
         self._chain = chain
-        self.proposals: dict[int, Qwen4ExpMTPProposal] = {}
         monkeypatch.delenv(AR_BATCH_ENV, raising=False)
-        monkeypatch.setattr(FakeBatchRunner, "supports_mixed_target", True, raising=False)
-        monkeypatch.setenv("HIPENGINE_QWEN4_EXP_SHARED_MTP_TARGET", "1")
+        monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.check_kernels", lambda *args: ("kernels",))
         monkeypatch.setattr(
             "hipengine.runtime.qwen4_exp_batch_runner.Qwen4ExpGGUFBatchRunner",
-            FakeBatchRunner,
+            type("Batch", (_CheckedBatch,), {"harness": self}),
         )
         monkeypatch.setattr(
             "hipengine.generation.qwen4_exp_gguf.Qwen4ExpGGUFResidentModelRunner",
@@ -137,19 +111,11 @@ class _Lifecycle:
         )
         monkeypatch.setattr(
             "hipengine.generation.qwen4_exp_serving_mtp.Qwen4ExpGGUFMTPDraftRunner",
-            lambda *args, **kwargs: _arm_draft(FakeDraft()),
-        )
-        monkeypatch.setattr(
-            "hipengine.generation.qwen4_exp_serving_mixed.prepare_proposal",
-            self.propose,
-        )
-        monkeypatch.setattr(
-            "hipengine.generation.qwen4_exp_serving_mixed.Qwen4ExpMixedTargetPass",
-            lambda batch, layout: _SharedTargetPass(self, batch, layout),
+            lambda *args, **kwargs: self.draft(),
         )
         self.generator = make_generator()
         self.generator._speculative_provider = FakeMTPProvider()
-        _arm_draft(self.generator._speculative_provider.draft)
+        self.generator._speculative_provider.draft = self.draft()
         self.driver = SubmitPollTextGenerator(
             self.generator,
             config=EngineLoopConfig(
@@ -178,29 +144,14 @@ class _Lifecycle:
             return tuple(self._chain(self, root_token, count))
         return tuple(self.emit() for _ in range(count))
 
-    def propose(self, draft_runner, *, start_position, root_token, target_hidden_seed,
-                draft_n_max, compact_output=False, lookup_candidates=()):
-        del target_hidden_seed, compact_output
-        assert not lookup_candidates, "this fixture exercises neural-chain lifecycle"
-        candidates = self.chain(int(root_token), int(draft_n_max))
-        assert len(candidates) == int(draft_n_max), "chain must fill the planned depth"
-        draft_runner.position = int(start_position) + len(candidates)
-        proposal = Qwen4ExpMTPProposal(int(start_position), int(root_token), candidates)
-        self.proposals[id(draft_runner)] = proposal
-        return proposal
+    def draft(self) -> FakeDraft:
+        draft = FakeDraft()
+        draft.chain = self.chain
+        return draft
 
-    def truth(self, layout):
-        """Accept every proposed candidate, then emit the next target token."""
-
-        truth: dict[int, tuple[int, ...]] = {}
-        for request in layout.requests:
-            row = self.native._rows[request.request_id]
-            proposal = self.proposals.get(id(row.draft))
-            if request.depth and proposal is not None:
-                truth[request.request_id] = (*proposal.candidates, self.emit())
-            else:
-                truth[request.request_id] = (self.emit(),)
-        return truth
+    def leases(self) -> dict[int, tuple[int, int]]:
+        batch = self.native._ar_batch
+        return {request_id: batch.lease(request_id) for request_id in batch.live_request_ids}
 
     # -- driver surface ---------------------------------------------------
 
@@ -280,7 +231,7 @@ def test_forced_k0_pass_publishes_one_target_row_per_due_request(monkeypatch):
         assert k0.candidate_counts == (0, 0)
         assert k0.total_rows == 2
         assert k0.depths == (0, 0)
-        assert k0.closed and not k0.aborted
+        assert not k0.aborted
         assert lifecycle.native._last_mixed_pass["candidate_counts"] == [0, 0]
         assert lifecycle.native._last_mixed_pass["committed_input_rows"] == [1, 1]
         # The pass's row token is published exactly once per request. The mixed
@@ -377,7 +328,7 @@ def test_cancelled_peer_rolls_back_the_pass_then_the_survivor_reuses_its_slot(mo
         lifecycle.poll(ticks=1)
         cancelled = lifecycle.passes[passes_before]
         assert cancelled.request_ids == (mixed, peer)
-        assert cancelled.aborted and cancelled.closed
+        assert cancelled.aborted
         assert cancelled.depths is None
         # Nothing from that pass was published for either row.
         assert len(lifecycle.published[mixed]) == before
@@ -447,7 +398,7 @@ def test_terminal_token_in_the_middle_of_a_chain_stops_the_cycle(monkeypatch, te
         # Only the root row was committed: the terminal candidate ended the cycle
         # with the second candidate never consumed or published.
         assert finished.depths == (0, 0)
-        assert finished.closed and not finished.aborted
+        assert not finished.aborted
         assert finished.truth[mixed][0] == terminal_id
         output = lifecycle.output(mixed)
         assert output.finish_details.reason == terminal

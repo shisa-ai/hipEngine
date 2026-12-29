@@ -670,21 +670,6 @@ def test_the_shared_layer_ffn_forwards_the_variant_into_the_moe(monkeypatch):
     assert seen[0]["q8_down_variant"] == GUARDED
 
 
-def test_the_mixed_target_forwards_the_batch_variant():
-    """The shared FFN is behaviourally tested above; this hop is source-level.
-
-    ``_verify_rows`` runs the whole mixed layer loop (QSA attention, GDN, PLE),
-    so the only cheap check here is that its one ``_run_layer_ffn`` call hands
-    the batch owner's field over instead of letting the dispatch default it.
-    """
-
-    from hipengine.runtime import qwen4_exp_mixed_target as mixed
-
-    source = inspect.getsource(mixed)
-    assert source.count("_run_layer_ffn(") == 1
-    assert 'q8_down_variant=getattr(batch, "q8_down_variant", None)' in source
-
-
 def test_the_captured_segment_key_carries_the_variant():
     runner = _fake_runner(slots=1)
     runner.q8_down_variant = WMMA
