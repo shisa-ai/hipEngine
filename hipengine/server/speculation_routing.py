@@ -56,6 +56,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative_mtp,
     _engine_supports_speculative_streaming,
     _kv_capability_provenance,
+    _mtp_provider_verifies,
     _mtp_provider_verifies_thinking_budget,
     _provider_is_automatic,
     _provider_control_support,
@@ -911,6 +912,14 @@ def _speculative_mtp_route_for_request(
         sampling,
         thinking_policy=intent.thinking_policy(config.speculative_mtp_thinking, engine),
     )
+    if (
+        getattr(sampling, "grammar", None) is not None
+        and _engine_supports_mtp_mode(engine, "processed_argmax")
+        and _mtp_provider_verifies(engine, "grammar")
+    ):
+        # The drafter checks its tokens against the grammar, which every request
+        # with tools has, so only the other controls decide the route.
+        sampling = replace(sampling, grammar=None)
     # An explicit request is admitted only for the controls the loaded provider
     # declares and is otherwise refused. An implicit one keeps the route's own
     # blockers and falls back to K0, because the AR path can still answer it.

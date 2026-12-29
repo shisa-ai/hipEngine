@@ -58,7 +58,9 @@ class Qwen4ExpGGUFModel:
     # than plain decoding for a request that runs alone (1.26x served, single
     # request, gfx1151); the resident runner returns an automatic MTP request to
     # the batched decode path when other requests arrive. Sampled requests run
-    # MTP when they ask for it, but are not selected automatically.
+    # MTP when they ask for it, but are not selected automatically. One with a
+    # grammar (tools, JSON) plans as processed_argmax at any temperature, so it
+    # is: tool calls at 0.8 took 27 s instead of 34 (10 requests, gfx1151).
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (

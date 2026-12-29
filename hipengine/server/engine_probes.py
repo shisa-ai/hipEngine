@@ -237,10 +237,16 @@ def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
     relaxing the budget buys no route and only drops enforcement.
     """
 
+    return _mtp_provider_verifies(engine, "thinking_budget")
+
+
+def _mtp_provider_verifies(engine: Any | None, control: str) -> bool:
+    """Whether the loaded MTP provider declares that it verifies ``control``."""
+
     for name in ("speculative_mtp_verifier_capabilities", "speculative_capabilities"):
         raw = getattr(engine, name, None) if engine is not None else None
         capabilities = raw() if callable(raw) else raw
-        if isinstance(capabilities, Mapping) and "thinking_budget" in (
+        if isinstance(capabilities, Mapping) and control in (
             _provider_control_support(capabilities).fields
         ):
             return True
