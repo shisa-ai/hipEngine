@@ -1,193 +1,226 @@
+"""Task evals: scoring, committed items, counting and comparison."""
+
 from __future__ import annotations
 
 from decimal import Decimal
+import json
 
 import pytest
 
-from hipengine.benchmark import model_evals as me
+from hipengine.benchmark.evals import instructions, math_answers, report, runner, tool_calls
+from hipengine.benchmark.evals.code_answers import find_function
+from hipengine.benchmark.evals.tasks import TASKS
+from hipengine.benchmark.evals.types import EvalError, Item, Reply, ToolCall, Verdict
+from scripts.build_eval_data import reference_calls
+
+TOOL = {"type": "function", "function": {"name": "book", "parameters": {
+    "type": "object", "required": ["city", "nights"],
+    "properties": {"city": {"type": "string"}, "nights": {"type": "integer"}, "price": {"type": "number"},
+                   "sizes": {"type": "array", "items": {"type": "number"}},
+                   "guest": {"type": "object", "properties": {"name": {"type": "string"}}}}}}}
+BOOK = {"book": {"city": ["New York", "NYC"], "nights": [2], "price": ["", 80.0], "sizes": ["", [1.0, 2.5]],
+                 "guest": ["", {"name": ["Ann"], "age": ["", 40]}]}}
 
 
-def _record(identifier, *, passed=None, timeout=False, error=None, max_tokens=128):
-    if passed is None:
-        passed = not timeout
-    return {
-        "id": identifier,
-        "eval": "gsm8k",
-        "category": "math",
-        "dataset_sha256": "dataset",
-        "prompt_sha256": f"prompt-{identifier}",
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "speculative_mtp": False,
-        "pass": passed,
-        "timeout": timeout,
-        "error": error,
-        "completion_tokens": 20,
-        "prompt_tokens": 10,
-        "seconds": 2.0,
-    }
+def _item(check, tools=(TOOL,)):
+    return Item("x", "c", ({"role": "user", "content": "q"},), 64, check, tuple(tools))
 
 
-def test_subset_is_seeded_and_full_limit_means_all():
-    rows = [{"id": str(index)} for index in range(8)]
-    first = me.select_subset(rows, 3, 17)
-    assert first == me.select_subset(rows, 3, 17)
-    assert len(first) == 3
-    assert first != me.select_subset(rows, 3, 18)
-    assert me.select_subset(rows, 0, 17) == rows
-    assert me.select_subset(rows, 20, 17) == rows
-    with pytest.raises(ValueError):
-        me.select_subset(rows, -1, 17)
-    with pytest.raises(ValueError):
-        me.select_subset([{"id": "x"}, {"id": "x"}], 1, 17)
+def _calls(*arguments, name="book"):
+    return Reply(tool_calls=tuple(ToolCall(name, a if isinstance(a, str) else json.dumps(a)) for a in arguments))
 
 
-def test_gpqa_options_and_final_letter_are_deterministic():
-    item = me.prepare_gpqa_item(
-        {
-            "question": "Which option is correct?",
-            "correct_answer": "right",
-            "incorrect_answers": ["wrong 1", "wrong 2", "wrong 3"],
-        },
-        item_id="gpqa-1",
-        seed=23,
-    )
-    assert item["id"] == "gpqa-1"
-    assert item["category"] == "science"
-    assert len(item["options"]) == 4
-    assert set(item["options"]) == {"right", "wrong 1", "wrong 2", "wrong 3"}
-    assert item["correct_letter"] in "ABCD"
-    assert item["prompt"].count("Which option is correct?") == 1
-    assert me.prepare_gpqa_item(
-        {
-            "question": "Which option is correct?",
-            "correct_answer": "right",
-            "incorrect_answers": ["wrong 1", "wrong 2", "wrong 3"],
-        },
-        item_id="gpqa-1",
-        seed=23,
-    ) == item
-
-    correct = me.score_gpqa_response(item, f"reasoning\nAnswer: {item['correct_letter']}")
-    assert correct["pass"] is True
-    assert correct["extracted"] == item["correct_letter"]
-    wrong_letter = "A" if item["correct_letter"] != "A" else "B"
-    wrong = me.score_gpqa_response(item, f"Answer: {wrong_letter}")
-    assert wrong["pass"] is False
-    assert wrong["extracted"] == wrong_letter
-    missing = me.score_gpqa_response(item, "The reasoning mentions A and B, but no final marker")
-    assert missing["pass"] is False
-    assert missing["extracted"] is None
+@pytest.mark.parametrize("arguments", [
+    {"city": "new york", "nights": 2},
+    {"city": "NYC", "nights": 2, "price": 80},
+    {"city": "NYC", "nights": 2, "sizes": [1, 2.5]},
+    {"city": "NYC", "nights": 2, "guest": {"name": "Ann"}},
+])
+def test_acceptable_tool_calls_pass(arguments):
+    assert tool_calls.score(_item({"calls": [BOOK]}), _calls(arguments)) == Verdict(True)
 
 
-def test_gsm8k_marker_and_numeric_equivalence():
-    assert me.gsm8k_gold_answer("work\n#### 1,000") == Decimal("1000")
-    assert me.gsm8k_gold_answer("work\n#### 0.5") == Decimal("0.5")
-    assert me.score_gsm8k_response("#### 1,000", "work\n#### 1000")["pass"] is True
-    assert me.score_gsm8k_response("#### 0.5", "Answer: .5")["pass"] is True
-    assert me.score_gsm8k_response("#### 1,000", "#### 1001")["pass"] is False
-    missing = me.score_gsm8k_response("#### 42", "The reasoning contains 40 and 2")
-    assert missing["pass"] is False
-    assert missing["extracted"] is None
-    malformed = me.score_gsm8k_response("#### 123", "#### 1,2,3")
-    assert malformed["pass"] is False
-    assert malformed["extracted"] is None
+@pytest.mark.parametrize("reply, reason", [
+    (_calls(), "missing_call"),
+    (_calls({"city": "NYC", "nights": 2}, {"city": "NYC", "nights": 2}), "extra_call"),
+    (_calls({"city": "NYC", "nights": 2}, name="cancel"), "wrong_tool"),
+    (_calls('{"city": "NYC", '), "invalid_arguments"),
+    (_calls("[]"), "invalid_arguments"),
+    (_calls({"city": "NYC"}), "missing_argument"),
+    (_calls({"city": "NYC", "nights": 2, "pets": 1}), "unexpected_argument"),
+    (_calls({"city": "NYC", "nights": "2"}), "wrong_type"),
+    (_calls({"city": "NYC", "nights": True}), "wrong_type"),
+    (_calls({"city": "Boston", "nights": 2}), "wrong_value"),
+    (_calls({"city": "NYC", "nights": 2, "guest": {"age": 40}}), "wrong_value"),
+    (Reply(content='<tool_call>{"name": "book"}'), "unparsed_tool_call"),
+])
+def test_tool_call_failures_are_named(reply, reason):
+    assert tool_calls.score(_item({"calls": [BOOK]}), reply).reason == reason
 
 
-class _StartsWithCat:
-    def __init__(self, instruction_id):
-        self.instruction_id = instruction_id
-        self.kwargs = {}
-
-    def build_description(self, **kwargs):
-        self.kwargs = kwargs
-
-    def get_instruction_args(self):
-        return self.kwargs
-
-    def check_following(self, value):
-        return value.startswith("cat")
+def test_calls_match_in_any_order_and_only_once():
+    item = _item({"calls": [{"book": {"city": ["Oslo"], "nights": [1]}}, {"book": {"city": ["Rome"], "nights": [2]}}]})
+    oslo, rome = {"city": "Oslo", "nights": 1}, {"city": "Rome", "nights": 2}
+    assert tool_calls.score(item, _calls(rome, oslo)).passed
+    assert tool_calls.score(item, _calls(rome, rome)).reason == "wrong_value"
 
 
-def test_ifbench_strict_and_loose_use_official_registry_contract():
-    row = {
-        "prompt": "Include cat",
-        "instruction_id_list": ["test:starts"],
-        "kwargs": [{"keyword": "cat", "unused": None}],
-    }
-    registry = {"test:starts": _StartsWithCat}
-    strict = me.score_ifbench_response(row, "cat", registry)
-    assert strict["pass_strict"] is True
-    assert strict["pass_loose"] is True
-    assert strict["strict_instructions"] == [True]
-
-    loose = me.score_ifbench_response(row, "intro\ncat", registry)
-    assert loose["pass_strict"] is False
-    assert loose["pass_loose"] is True
-    assert loose["loose_instructions"] == [True]
-    empty = me.score_ifbench_response(row, "", registry)
-    assert empty["pass_strict"] is False
-    assert empty["pass_loose"] is False
+def test_no_call_expected():
+    item = _item({"calls": [], "answer_contains": ["8443"]})
+    assert tool_calls.score(item, Reply(content="Port 8443.")).passed
+    assert tool_calls.score(item, Reply(content="Port 80.")).reason == "wrong_answer"
+    assert tool_calls.score(item, _calls({"city": "NYC", "nights": 2})).reason == "extra_call"
+    # A server that stops at once must not collect the items without a call.
+    assert tool_calls.score(_item({"calls": []}), Reply()).reason == "empty_reply"
 
 
-def test_evalplus_base_plus_and_timeout_normalization():
-    both = me.normalize_evalplus_result({"base_status": "pass", "plus_status": "pass"})
-    assert both["pass"] is True
-    assert both["base_pass"] is True
-    assert both["plus_pass"] is True
-    assert both["timeout"] is False
-
-    fragile = me.normalize_evalplus_result({"base_status": "pass", "plus_status": "fail"})
-    assert fragile["pass"] is False
-    assert fragile["base_pass"] is True
-    assert fragile["plus_pass"] is False
-
-    timeout = me.normalize_evalplus_result({"base_status": "pass", "plus_status": "timeout"})
-    assert timeout["pass"] is False
-    assert timeout["timeout"] is True
-    with pytest.raises(ValueError):
-        me.normalize_evalplus_result({"base_status": "unknown", "plus_status": "pass"})
+@pytest.mark.parametrize("text, number", [
+    ("#### 18", "18"), ("**#### $18.**", "18"), (r"#### \$1,018 dollars", "1018"), (r"so \boxed{18}", "18"),
+    ("The answer is 18.", "18"), ("3 + 4 = 7\n#### 7\n", "7"), ("#### -0.5", "-0.5"), ("costs $.75", "0.75"),
+    ("12.50 left", "12.5"), ("#### unknown, about 9", "9"),
+])
+def test_final_number(text, number):
+    assert math_answers.final_number(text) == Decimal(number)
 
 
-def test_shisa_unresolved_bounds_and_errors_stay_distinct():
-    passed = me.normalize_shisa_status("PASS")
-    assert passed["pass_lower"] is True and passed["pass_upper"] is True
-    failed = me.normalize_shisa_status("FAIL")
-    assert failed["pass_lower"] is False and failed["pass_upper"] is False
-    unresolved = me.normalize_shisa_status("UNRESOLVED")
-    assert unresolved["pass_lower"] is False and unresolved["pass_upper"] is True
-    error = me.normalize_shisa_status("ERROR")
-    assert error["pass_lower"] is False and error["pass_upper"] is False
-    assert error["error"] is not None
-    with pytest.raises(ValueError):
-        me.normalize_shisa_status("unknown")
+def test_no_final_number():
+    assert math_answers.final_number("I cannot say.") is None
 
 
-def test_summary_and_paired_comparison_require_matched_requests():
-    candidate = [_record("1"), _record("2", passed=False), _record("3", timeout=True)]
-    reference = [_record("1", passed=False), _record("2"), _record("3")]
-    summary = me.summarize_records(candidate, eval_name="gsm8k", model="candidate")
-    assert summary["total"] == 3
-    assert summary["passed"] == 1
-    assert summary["timeouts"] == 1
-    assert summary["complete"] is True
-    assert summary["pass_rate"] == pytest.approx(1 / 3)
+def test_find_function_takes_the_last_complete_definition():
+    text = "```python\ndef f(:\n```\n```python\nimport math\ndef f(x):\n    return x\n```\n```\nf(1)\n```"
+    assert find_function(text, "f").startswith("import math")
+    assert find_function("def f():\n    return 1", "f") is not None
+    assert find_function("```python\ndef g(): pass\n```", "f") is None
 
-    report = me.compare_records(candidate, reference, "candidate", "reference")
-    assert report["metric"] == "pass"
-    assert report["paired"]["n"] == 2
-    assert report["paired"]["candidate_only_pass"] == 1
-    assert report["paired"]["reference_only_pass"] == 1
-    assert report["timeouts"]["candidate"] == 1
 
-    with pytest.raises(ValueError):
-        me.compare_records(candidate, reference[:2], "candidate", "reference")
-    mismatched_cap = [_record("1", max_tokens=256), _record("2", max_tokens=256), _record("3", max_tokens=256)]
-    with pytest.raises(ValueError):
-        me.compare_records(mismatched_cap, reference, "candidate", "reference")
-    broken = [_record("1", error="HTTP 500"), _record("2"), _record("3")]
-    with pytest.raises(ValueError):
-        me.compare_records(broken, reference, "candidate", "reference")
-    with pytest.raises(ValueError):
-        me.compare_records(candidate, reference, "candidate", "reference", metric="missing")
+#: One reply per hand-written item that a person would accept.
+GOOD_REPLIES = {
+    "ja_no_katakana": "霜が降りて、空気が澄んでいる。息が白く、道は静かだ。",
+    "ja_no_kanji": "こんど、いっしょにおちゃをのみませんか。",
+    "ja_at_most_100": "富士山は日本で最も高い山で、標高は3776メートルです。",
+    "ja_at_least_200": "電車通勤には、渋滞を避けられるという良い点があります。" * 8,
+    "ja_five_lines": "東京\n大阪\n名古屋\n札幌\n福岡",
+    "ja_json_keys": '```json\n{"name": "佐藤美咲", "age": 34, "city": "福岡"}\n```',
+    "ja_fixed_ending": "玄関のドアに傘を掛けておきましょう。以上です。",
+    "ja_fixed_start": "結論：食べるべきです。集中力が続くからです。",
+    "ja_include_exclude": "川沿いに桜が咲き、花びらが水面を流れていく。",
+    "ja_to_kanji": "今日はいい天気です。",
+    "ja_reading": "コクサイレンゴウ",
+    "ja_honorific": "「社長がおっしゃった」",
+    "ja_to_english": "The station is next to the hotel.",
+    "ja_english_asks_japanese": "炊飯器は、米と水を入れて自動でご飯を炊く家電です。",
+    "ja_romaji_lines": "Hokkaido\nOsaka\nFukuoka",
+    "ja_bullets_from_english": "・4月から平日は午後6時に閉館\n・週末の時間は変わらない\n・本は入口の箱でいつでも返せる",
+}
+
+
+def test_every_japanese_item_accepts_a_good_reply_and_rejects_a_poor_one():
+    items = {item.id: item for item in TASKS["instructions"].load() if item.id.startswith("ja_")}
+    assert items.keys() == GOOD_REPLIES.keys()
+    poor = "Sure! " + "Here is some English text. " * 8
+    for name, text in GOOD_REPLIES.items():
+        assert instructions.score(items[name], Reply(content=text)).passed, name
+        assert not instructions.score(items[name], Reply(content=poor)).passed, name
+        assert not instructions.score(items[name], Reply()).passed, name
+
+
+@pytest.mark.parametrize("text, constraint, expected", [
+    ("a b c", {"kind": "word_count", "relation": "at least", "count": 3}, True),
+    ("a b c", {"kind": "word_count", "relation": "less than", "count": 3}, False),
+    ("one *two* **three**", {"kind": "highlights", "count": 2}, True),
+    ("* a\n- b\n**c**", {"kind": "bullets", "count": 2}, True),
+    ("a\n***\nb", {"kind": "paragraphs", "count": 2}, True),
+    ("a\n***\n***\nb", {"kind": "paragraphs", "count": 3}, False),
+    ("a\n\nBut, b", {"kind": "nth_paragraph_first_word", "count": 2, "nth": 2, "word": "but"}, True),
+    ("a\n\nb", {"kind": "nth_paragraph_first_word", "count": 3, "nth": 3, "word": "b"}, False),
+    ("a ****** a", {"kind": "two_responses"}, False),
+    ("cat catalog", {"kind": "contains_none", "words": ["log"]}, True),
+    ("x P.P.S bye", {"kind": "postscript", "marker": "P.P.S"}, True),
+    ("コーヒー", {"kind": "no_katakana"}, False),
+])
+def test_constraints(text, constraint, expected):
+    assert instructions.holds(text, **constraint) is expected
+
+
+def test_every_committed_item_can_be_asked_and_scored():
+    settings = runner.Settings(model="m", tasks=tuple(TASKS))
+    for task in TASKS.values():
+        for item in task.load():
+            body = settings.body(item)
+            assert body["messages"] and body["max_tokens"] >= 256 and ("tools" in body) == (task.name == "tools")
+            if task.name == "tools":
+                answer = " ".join(item.check.get("answer_contains", ["Nothing to call."]))
+                calls = reference_calls(item.check)
+                reply = Reply(content="" if calls else answer, tool_calls=calls)
+            elif task.name == "math":
+                reply = Reply(content=f"#### {item.check['answer']}")
+            else:
+                assert all(c["kind"] in instructions.CONSTRAINTS for c in item.check.get("constraints", ()))
+                continue
+            assert task.score(item, reply).passed, item.id
+
+
+def test_reasoning_settings_reach_the_request():
+    item = _item({}, tools=())
+    off = runner.Settings("m", ("math",)).body(item)
+    assert off["reasoning_effort"] == "none" and off["max_tokens"] == 64
+    high = runner.Settings("m", ("math",), reasoning="high").body(item)
+    assert high["reasoning_effort"] == "high" and high["max_tokens"] == runner.REASONING_MAX_TOKENS
+    default = runner.Settings("m", ("math",), reasoning="default", extra_body={"speculative_mtp": False}).body(item)
+    assert "reasoning_effort" not in default and default["speculative_mtp"] is False
+
+
+def test_inline_reasoning_is_not_scored():
+    assert Reply(content="<think>#### 3</think>\n#### 4").answer == "#### 4"
+
+
+def _record(index, passed=True, *, reason="wrong_number", error=None, request="same"):
+    reply = {"completion_tokens": 10, "seconds": 1.0}
+    verdict = {"passed": passed, "reason": "" if passed else reason, "detail": ""}
+    return {"task": "math", "id": str(index), "category": "arithmetic", "request_sha256": request,
+            "reply": None if error else reply, "verdict": None if error else verdict, "error": error}
+
+
+def test_truncated_replies_count_as_losses():
+    """Runaway text is the usual sign of broken arithmetic; it must not leave the sample."""
+
+    item = _item({"answer": "1"}, tools=())
+    verdict = runner.judge(TASKS["math"], item, Reply(content="#### 1", finish_reason="length"))
+    assert verdict.reason == "truncated"
+    reference = [_record(i) for i in range(16)]
+    result = report.compare([_record(i, i >= 8, reason="truncated") for i in range(16)], reference)
+    assert result["tasks"]["math"]["net_loss"] == 8 and not result["passed"]
+    assert result["paired"]["paired"]["n"] == 16
+
+
+@pytest.mark.parametrize("items, lost, passed", [(40, 1, True), (40, 2, False), (150, 3, True), (150, 4, False)])
+def test_comparison_limit_on_both_sides(items, lost, passed):
+    result = report.compare([_record(i, i >= lost) for i in range(items)], [_record(i) for i in range(items)])
+    assert result["passed"] is passed and len(result["lost"]) == lost
+
+
+def test_gains_offset_losses():
+    candidate = [_record(i, i >= 3) for i in range(40)]
+    reference = [_record(i, i < 37) for i in range(40)]
+    result = report.compare(candidate, reference)
+    assert result["passed"] and len(result["lost"]) == len(result["gained"]) == 3
+
+
+@pytest.mark.parametrize("candidate, message", [
+    ([_record(0)], "same items"), ([], "same items"),
+    ([_record(0), _record(1, error="HTTP 500")], "no reply"),
+    ([_record(0), _record(1, request="other")], "asked differently"),
+])
+def test_unequal_runs_are_not_compared(candidate, message):
+    with pytest.raises(EvalError, match=message):
+        report.compare(candidate, [_record(0), _record(1)])
+
+
+def test_summary_counts_failures_by_kind():
+    records = [_record(0), _record(1, False), _record(2, False, reason="truncated"), _record(3, error="HTTP 500")]
+    task = report.summarize(records)["tasks"]["math"]
+    assert (task["items"], task["errors"], task["passed"]) == (4, 1, 1)
+    assert task["pass_rate"] == pytest.approx(1 / 3)
+    assert task["failures"] == {"wrong_number": 1, "truncated": 1}
+    assert report.summarize(records)["complete"] is False

@@ -89,7 +89,7 @@ READINGS = {"worse": "a real loss, above the limit", "slightly_worse": "a small 
 RETRIEVAL_CATEGORY = "long_retrieval"
 NOT_COVERED = (
     "ownership (EXECUTION-PROFILES section 3 surfaces under dynamic scenarios)",
-    "task battery beyond long retrieval (code execution, structured output, tool schemas)",
+    "task battery beyond long retrieval (scripts/model_evals.py: tool calls, code, math, instructions)",
 )
 
 

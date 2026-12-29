@@ -986,6 +986,12 @@ affect `hipengine.LLM.generate()` or `hipengine serve`. Defaults shown are the
 harness's own fallbacks. They are grouped by harness; see the harness catalog
 in [`benchmarks/HARNESSES.md`](../benchmarks/HARNESSES.md) for the protocols.
 
+### Task evals (`model_evals.py`)
+
+| Name | Default | Purpose |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | unset | Bearer token `scripts/model_evals.py` sends to the server under test. |
+
 ### MTP/GGUF bench harnesses (`gguf_mtp_bench.py`, `gguf_mtp_category_bench.py`, `gguf_mtp_draft_rocprof.py`, `gguf_mtp_verifier_rocprof.py`)
 
 | Variable | Default | Values / notes |

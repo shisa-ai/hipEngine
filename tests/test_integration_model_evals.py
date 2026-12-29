@@ -1,435 +1,216 @@
+"""Task evals across process and service boundaries: HTTP, resume, sandbox, CLI."""
+
 from __future__ import annotations
 
-import importlib.util
-import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-import sys
+import io
+import json
+import shutil
 import threading
-from types import ModuleType, SimpleNamespace
+from urllib import error
 
+from fastapi.testclient import TestClient
 import pytest
 
+from hipengine.benchmark.evals import code_answers, runner
+from hipengine.benchmark.evals.client import ChatClient
+from hipengine.benchmark.evals.tasks import TASKS
+from hipengine.benchmark.evals.types import EvalError, Reply, Task, Verdict
+from hipengine.server import ServerConfig, create_app
+from scripts import model_evals
+from tests.support.server_api_fakes import FakeLLM
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "model_evals.py"
-
-
-def _load_script():
-    spec = importlib.util.spec_from_file_location("model_evals_cli", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-class _Handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length))
-        self.server.requests.append({"path": self.path, "body": body})
-        if self.server.status != 200:
-            payload = {"error": {"message": "fake HTTP failure", "code": "fake"}}
-            self.send_response(self.server.status)
-        else:
-            payload = {
-                "id": "chatcmpl-fake",
-                "object": "chat.completion",
-                "model": body["model"],
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": self.server.content,
-                            "reasoning_content": "fake reasoning",
-                        },
-                        "finish_reason": self.server.finish_reason,
-                    }
-                ],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
-            }
-            self.send_response(200)
-        encoded = json.dumps(payload).encode("utf-8")
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
-
-    def log_message(self, format, *args):
-        pass
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
 
 
 @pytest.fixture
-def fake_service():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.requests = []
-    server.status = 200
-    server.content = "#### 42"
-    server.finish_reason = "stop"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def service():
+    """A chat server whose reply is ``server.answer(body) -> (status, message, finish_reason)``."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, status, payload):
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            known = self.path == "/v1/hipengine/capabilities"
+            self._send(200 if known else 404, {"model": {"id": "fake", "execution_profile": server.profile}})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with server.lock:
+                server.bodies.append(body)
+            status, message, finish = server.answer(body)
+            self._send(status, {"choices": [{"message": message, "finish_reason": finish}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.bodies, server.lock, server.profile = [], threading.Lock(), "production"
+    server.answer = lambda body: (200, {"content": "#### 1"}, "stop")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
     server.server_close()
-    thread.join(timeout=5)
 
 
-def _base_url(server):
-    return f"http://127.0.0.1:{server.server_port}"
+def _cli(service, output, *extra, tasks="math"):
+    return model_evals.main(["run", "--base-url", f"http://127.0.0.1:{service.server_port}/v1", "--model", "fake",
+                             "--output", str(output), "--tasks", tasks, "--limit", "4", *extra])
 
 
-def _dataset(path):
-    rows = [
-        {"id": "q1", "question": "First question", "answer": "work\n#### 42"},
-        {"id": "q2", "question": "Second question", "answer": "work\n#### 43"},
-    ]
-    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+def _answer_correctly(body):
+    gold = {item.messages[0]["content"]: item.check["answer"] for item in TASKS["math"].load()}
+    return 200, {"content": f"#### {gold[body['messages'][0]['content']]}"}, "stop"
 
 
-def _run_args(server, output, dataset):
-    return [
-        "run",
-        "--eval", "gsm8k",
-        "--base-url", _base_url(server),
-        "--model", "fake-model",
-        "--dataset-path", str(dataset),
-        "--output-dir", str(output),
-        "--limit", "0",
-        "--max-tokens", "64",
-    ]
+def test_run_then_compare(service, tmp_path, capsys):
+    service.answer = _answer_correctly
+    assert _cli(service, tmp_path / "strict") == 0
+    run = json.loads((tmp_path / "strict" / "run.json").read_text())
+    assert run["server"]["model"]["execution_profile"] == "production"
+    assert run["settings"]["reasoning"] == "off" and run["data_sha256"]["math"] and run["runner"]
+    assert "speculative_mtp" not in service.bodies[0], "the server's own default must stay in force"
+
+    service.answer = lambda body: (200, {"content": "and so on " * 9}, "length")
+    assert _cli(service, tmp_path / "broken") == 0
+    arms = ["--candidate", str(tmp_path / "broken"), "--reference", str(tmp_path / "strict")]
+    assert model_evals.main(["compare", *arms, "--output", str(tmp_path / "result.json")]) == 1
+    assert json.loads((tmp_path / "result.json").read_text())["tasks"]["math"]["net_loss"] == 4
+    assert model_evals.main(["compare", *arms[2:], "--candidate", str(tmp_path / "strict")]) == 0
+    out = capsys.readouterr().out
+    assert "4 of 4" in out and "'execution_profile': 'production'" in out and "not a gate result" in out
 
 
-def test_chat_client_uses_hipengine_openai_chat_api(fake_service):
-    module = _load_script()
-    client = module.OpenAIChatClient(_base_url(fake_service), "fake-model")
-    result = client.chat("Solve 40 + 2", max_tokens=64)
-    assert result["content"] == "#### 42"
-    assert result["reasoning_content"] == "fake reasoning"
-    assert result["finish_reason"] == "stop"
-    assert result["completion_tokens"] == 7
-    assert result["prompt_tokens"] == 11
-    request = fake_service.requests[0]
-    assert request["path"] == "/v1/chat/completions"
-    assert request["body"]["model"] == "fake-model"
-    assert request["body"]["messages"] == [{"role": "user", "content": "Solve 40 + 2"}]
-    assert request["body"]["max_tokens"] == 64
-    assert request["body"]["temperature"] == 0.0
-    assert request["body"]["speculative_mtp"] is False
-    assert request["body"]["stream"] is False
+def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path):
+    failing = {item.messages[0]["content"] for item in runner.spaced(TASKS["math"].load(), 4)[:2]}
+    service.answer = lambda body: ((500, {}, "") if body["messages"][0]["content"] in failing
+                                   else _answer_correctly(body))
+    assert _cli(service, tmp_path / "run") == 1
+    records = runner.load_records(tmp_path / "run")
+    assert sum(record["error"] is not None for record in records) == 2
+    service.bodies.clear()
+    service.answer = _answer_correctly
+    assert _cli(service, tmp_path / "run") == 0
+    assert {body["messages"][0]["content"] for body in service.bodies} == failing
+    assert len(runner.load_records(tmp_path / "run")) == 4
 
 
-def test_gsm8k_cli_run_scores_through_fake_openai_service(fake_service, tmp_path):
-    module = _load_script()
-    dataset = tmp_path / "gsm8k.jsonl"
-    output = tmp_path / "run"
-    _dataset(dataset)
-    assert module.main(_run_args(fake_service, output, dataset)) == 0
-    records = [json.loads(line) for line in (output / "records.jsonl").read_text().splitlines()]
-    summary = json.loads((output / "summary.json").read_text())
-    assert len(records) == 2
-    assert [row["pass"] for row in records] == [True, False]
-    assert all(row["max_tokens"] == 64 for row in records)
-    assert all(row["speculative_mtp"] is False for row in records)
-    assert summary["complete"] is True
-    assert summary["total"] == 2
-    assert summary["passed"] == 1
-    assert summary["pass_rate"] == pytest.approx(0.5)
-    assert len(fake_service.requests) == 2
-    assert all(request["path"] == "/v1/chat/completions" for request in fake_service.requests)
+def test_a_refused_request_stops_the_run(service, tmp_path, capsys):
+    service.answer = lambda body: (400, {}, "")
+    assert _cli(service, tmp_path / "run", "--concurrency", "1") == 2
+    assert "refused" in capsys.readouterr().err
+    assert len(service.bodies) < 4 and runner.load_records(tmp_path / "run") == []
 
 
-def test_http_errors_make_run_incomplete_without_silent_downgrade(fake_service, tmp_path):
-    module = _load_script()
-    fake_service.status = 500
-    dataset = tmp_path / "gsm8k.jsonl"
-    output = tmp_path / "run"
-    _dataset(dataset)
-    assert module.main(_run_args(fake_service, output, dataset)) == 1
-    records = [json.loads(line) for line in (output / "records.jsonl").read_text().splitlines()]
-    summary = json.loads((output / "summary.json").read_text())
-    assert summary["complete"] is False
-    assert summary["errors"] == 2
-    assert all(row["error"] for row in records)
-    assert all(row["pass"] is False for row in records)
+def test_a_directory_is_never_reused_for_something_else(service, tmp_path):
+    assert _cli(service, tmp_path / "run") == 0
+    before = (tmp_path / "run" / "records.jsonl").read_bytes()
+    assert _cli(service, tmp_path / "run", "--reasoning", "high") == 2
+    assert (tmp_path / "run" / "records.jsonl").read_bytes() == before
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "notes.txt").write_text("mine")
+    assert _cli(service, tmp_path / "other") == 2
 
 
-def test_existing_run_is_not_overwritten(fake_service, tmp_path):
-    module = _load_script()
-    dataset = tmp_path / "gsm8k.jsonl"
-    output = tmp_path / "run"
-    output.mkdir()
-    (output / "records.jsonl").write_text("owned previous run\n")
-    _dataset(dataset)
-    assert module.main(_run_args(fake_service, output, dataset)) == 2
-    assert (output / "records.jsonl").read_text() == "owned previous run\n"
-    assert fake_service.requests == []
+def test_a_task_that_cannot_be_scored_sends_nothing(service, tmp_path):
+    def broken():
+        raise EvalError("no sandbox")
+
+    task = Task("math", TASKS["math"].files, lambda item, reply: Verdict(True), broken)
+    client = ChatClient(f"http://127.0.0.1:{service.server_port}")
+    with pytest.raises(EvalError, match="no sandbox"):
+        runner.run(runner.Settings("fake", ("math",)), [task], client, tmp_path / "run",
+                   details={}, progress=lambda record: None)
+    assert service.bodies == [] and not (tmp_path / "run").exists()
 
 
-def test_gpqa_cli_uses_fixed_options_and_letter_scoring(fake_service, tmp_path):
-    module = _load_script()
-    row = {
-        "id": "gpqa-1",
-        "question": "Which option is correct?",
-        "correct_answer": "correct",
-        "incorrect_answers": ["wrong 1", "wrong 2", "wrong 3"],
-    }
-    dataset = tmp_path / "gpqa.jsonl"
-    dataset.write_text(json.dumps(row) + "\n")
-    item = module.prepare_gpqa_item(row, item_id=row["id"], seed=0)
-    fake_service.content = f"Reasoning\nAnswer: {item['correct_letter']}"
-    output = tmp_path / "run"
-    args = [
-        "run", "--eval", "gpqa-diamond",
-        "--base-url", _base_url(fake_service), "--model", "fake-model",
-        "--dataset-path", str(dataset), "--output-dir", str(output),
-        "--limit", "0", "--seed", "0", "--max-tokens", "64",
-    ]
-    assert module.main(args) == 0
-    record = json.loads((output / "records.jsonl").read_text().strip())
-    assert record["pass"] is True
-    assert record["extracted"] == item["correct_letter"]
-    assert record["prompt"] == item["prompt"]
-    assert fake_service.requests[0]["path"] == "/v1/chat/completions"
+def test_stored_replies_can_be_scored_again(service, tmp_path):
+    service.answer = _answer_correctly
+    assert _cli(service, tmp_path / "run") == 0
+    records = runner.load_records(tmp_path / "run")
+    runner.write_records(tmp_path / "run", [{**r, "verdict": {"passed": False, "reason": "old", "detail": ""}}
+                                            for r in records])
+    assert model_evals.main(["score", "--output", str(tmp_path / "run")]) == 0
+    assert all(record["verdict"]["passed"] for record in runner.load_records(tmp_path / "run"))
 
 
-def test_ifbench_cli_uses_official_registry_and_loose_bound(fake_service, tmp_path, monkeypatch):
-    module = _load_script()
-
-    class Checker:
-        def __init__(self, instruction_id):
-            self.instruction_id = instruction_id
-
-        def build_description(self, **kwargs):
-            self.kwargs = kwargs
-
-        def get_instruction_args(self):
-            return []
-
-        def check_following(self, response):
-            return response == "ok"
-
-    fake_ifbench = ModuleType("ifbench")
-    fake_ifbench.data_path = lambda: str(tmp_path / "ifbench.jsonl")
-    fake_ifbench.instructions_registry = SimpleNamespace(
-        INSTRUCTION_DICT={"test:format": Checker}
-    )
-    monkeypatch.setitem(sys.modules, "ifbench", fake_ifbench)
-    dataset = tmp_path / "ifbench.jsonl"
-    row = {
-        "key": "ifbench-1",
-        "prompt": "Say ok",
-        "instruction_id_list": ["test:format"],
-        "kwargs": [{"value": None}],
-    }
-    dataset.write_text(json.dumps(row) + "\n")
-    fake_service.content = "*ok*"
-    output = tmp_path / "run"
-    args = [
-        "run", "--eval", "ifbench",
-        "--base-url", _base_url(fake_service), "--model", "fake-model",
-        "--dataset-path", str(dataset), "--output-dir", str(output),
-        "--limit", "0", "--max-tokens", "64",
-    ]
-    assert module.main(args) == 0
-    record = json.loads((output / "records.jsonl").read_text().strip())
-    summary = json.loads((output / "summary.json").read_text())
-    assert record["pass"] is True
-    assert record["pass_strict"] is False
-    assert record["pass_loose"] is True
-    assert summary["strict_summary"]["pass_rate"] == 0.0
-    assert fake_service.requests[0]["path"] == "/v1/chat/completions"
+def test_one_run_never_mixes_two_profiles(service, tmp_path, capsys):
+    service.answer = lambda body: (500, {}, "")
+    assert _cli(service, tmp_path / "run") == 1
+    service.answer, service.profile = _answer_correctly, "strict"
+    assert _cli(service, tmp_path / "run") == 2
+    assert "other server" in capsys.readouterr().err
+    service.profile = "production"
+    assert _cli(service, tmp_path / "run") == 0
 
 
-def _fake_evalplus_modules(monkeypatch, dataset):
-    evalplus = ModuleType("evalplus")
-    data = ModuleType("evalplus.data")
-    utils = ModuleType("evalplus.data.utils")
-    humaneval = ModuleType("evalplus.data.humaneval")
-    sanitize_module = ModuleType("evalplus.sanitize")
-    evalplus.data = data
-    data.utils = utils
-    data.humaneval = humaneval
-    evalplus.sanitize = sanitize_module
-    utils.get_dataset_metadata = lambda name, version, mini, noextreme: ("fake", str(dataset))
-    utils.make_cache = lambda url, path: None
-    utils.stream_jsonl = lambda path: [
-        json.loads(line) for line in Path(path).read_text().splitlines() if line
-    ]
-    humaneval.HUMANEVAL_PLUS_VERSION = "v0.1.10"
-    sanitize_module.sanitize = lambda response, entrypoint: response
-    for name, module in {
-        "evalplus": evalplus,
-        "evalplus.data": data,
-        "evalplus.data.utils": utils,
-        "evalplus.data.humaneval": humaneval,
-        "evalplus.sanitize": sanitize_module,
-    }.items():
-        monkeypatch.setitem(sys.modules, name, module)
+def test_unreachable_server_is_reported_at_once(service, tmp_path, capsys):
+    service.shutdown()
+    service.server_close()
+    assert _cli(service, tmp_path / "run") == 2
+    assert "cannot reach" in capsys.readouterr().err and not (tmp_path / "run").exists()
 
 
-def _evalplus_dataset(path):
-    rows = [
-        {
-            "task_id": f"HumanEval/{index}",
-            "prompt": f"def f{index}():\n    pass",
-            "entry_point": f"f{index}",
-            "contract": [],
-            "canonical_solution": "",
-            "base_input": [],
-            "plus_input": [],
-            "atol": 0,
-        }
-        for index in range(2)
-    ]
-    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+class _AppClient(ChatClient):
+    """The real hipEngine server application, without a socket."""
+
+    def __init__(self, llm):
+        super().__init__("http://app")
+        self._app = TestClient(create_app(ServerConfig(model="fake-path", served_model_name="fake"), llm=llm))
+
+    def _open(self, path, body=None):
+        response = self._app.get(path) if body is None else self._app.post(path, json=dict(body))
+        if response.status_code >= 400:
+            raise error.HTTPError(path, response.status_code, "", None, io.BytesIO(response.content))
+        return response.json()
 
 
-def _fake_evalplus_docker(module, output, monkeypatch):
-    def fake_run(command, **kwargs):
-        assert command[0] == "docker"
-        assert "--pull=never" in command
-        assert "HUMANEVAL_OVERRIDE_PATH=/app/dataset.jsonl" in command
-        payload = {
-            "eval": {
-                f"HumanEval/{index}": [
-                    {"base_status": "pass", "plus_status": "pass"}
-                ]
-                for index in range(2)
-            },
-            "pass_at_k": {"base": {"pass@1": 1.0}, "plus": {"pass@1": 1.0}},
-        }
-        (output / "evalplus_results.json").write_text(json.dumps(payload))
-        return SimpleNamespace(returncode=0, stderr="")
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+@pytest.mark.parametrize("reasoning", runner.REASONING_LEVELS)
+def test_hipengine_accepts_every_request_shape(reasoning):
+    client = _AppClient(FakeLLM(outputs=["#### 1"]))
+    settings = runner.Settings("fake", tuple(TASKS), reasoning=reasoning)
+    for task in TASKS.values():
+        for item in {item.category: item for item in task.load()}.values():
+            assert isinstance(client.chat(settings.body(item)), Reply), (task.name, item.id)
+    assert client.identity()["model"]["id"] == "fake"
 
 
-def test_evalplus_cli_preserves_official_base_plus_results(fake_service, tmp_path, monkeypatch):
-    module = _load_script()
-    dataset = tmp_path / "humaneval.jsonl"
-    _evalplus_dataset(dataset)
-    _fake_evalplus_modules(monkeypatch, dataset)
-    output = tmp_path / "run"
-    _fake_evalplus_docker(module, output, monkeypatch)
-    fake_service.content = "def f0():\n    return 1"
-    args = [
-        "run", "--eval", "evalplus", "--evalplus-dataset", "humaneval",
-        "--base-url", _base_url(fake_service), "--model", "fake-model",
-        "--output-dir", str(output), "--limit", "0", "--max-tokens", "64",
-    ]
-    assert module.main(args) == 0
-    records = [json.loads(line) for line in (output / "records.jsonl").read_text().splitlines()]
-    summary = json.loads((output / "summary.json").read_text())
-    assert all(record["pass"] and record["base_pass"] and record["plus_pass"] for record in records)
-    assert summary["complete"] is True
-    assert summary["evalplus_pass_at_k"]["plus"]["pass@1"] == 1.0
-    assert (output / "dataset.jsonl").exists()
-    assert (output / "samples.jsonl").exists()
-    assert all(request["path"] == "/v1/chat/completions" for request in fake_service.requests)
+def test_hipengine_tool_calls_reach_the_scorer():
+    item = next(item for item in TASKS["tools"].load() if item.id == "followup_book_earliest_ja")
+    text = '<tool_call>\n{"name": "book_slot", "arguments": {"slot_id": "%s"}}\n</tool_call>'
+    for slot, reason in (("B7", ""), ("C2", "wrong_value")):
+        reply = _AppClient(FakeLLM(outputs=[text % slot])).chat(runner.Settings("fake", ("tools",)).body(item))
+        assert TASKS["tools"].score(item, reply).reason == reason
 
 
-def test_evalplus_generation_timeout_is_not_overwritten(fake_service, tmp_path, monkeypatch):
-    module = _load_script()
-    dataset = tmp_path / "humaneval.jsonl"
-    _evalplus_dataset(dataset)
-    _fake_evalplus_modules(monkeypatch, dataset)
-    output = tmp_path / "run"
-    _fake_evalplus_docker(module, output, monkeypatch)
-    fake_service.finish_reason = "length"
-    args = [
-        "run", "--eval", "evalplus", "--evalplus-dataset", "humaneval",
-        "--base-url", _base_url(fake_service), "--model", "fake-model",
-        "--output-dir", str(output), "--limit", "0", "--max-tokens", "64",
-    ]
-    assert module.main(args) == 0
-    records = [json.loads(line) for line in (output / "records.jsonl").read_text().splitlines()]
-    summary = json.loads((output / "summary.json").read_text())
-    assert all(record["timeout"] and not record["pass"] for record in records)
-    assert summary["timeouts"] == 2
-    assert summary["passed"] == 0
+@needs_bwrap
+def test_code_answers_run_in_the_sandbox():
+    code_answers.preflight()
+    item = next(iter(TASKS["code"].load()))
+    name = item.check["entry_point"]
+    good = f"TABLE = {[(test['args'], test['expected']) for test in item.check['tests']]!r}\n" \
+           f"def {name}(*args):\n    return next(v for k, v in TABLE if k == list(args))"
+    cases = {good: "", f"def {name}(*args):\n    return 'no'": "wrong_result",
+             f"def {name}(*args):\n    raise ValueError": "exception",
+             f"def {name}(*args):\n    while True: pass": None,
+             "print('hello')": "no_function"}
+    for source, reason in cases.items():
+        verdict = code_answers.score(item, Reply(content=f"Here:\n```python\n{source}\n```"))
+        assert verdict.passed is (reason == "")
+        assert reason is None or verdict.reason == reason, source
 
 
-def test_shisa_cli_preserves_unresolved_bounds(fake_service, tmp_path, monkeypatch):
-    module = _load_script()
-    repo = tmp_path / "shisa"
-    (repo / "data").mkdir(parents=True)
-    manifest = {
-        "dataset_revision": "revised-v1",
-        "tasks": {
-            "NoKatakana": {
-                "guid": "shisa-1",
-                "prompt": "Answer without katakana",
-                "sha256": "fake",
-            }
-        },
-    }
-    (repo / "data" / "dataset_manifest_revised_v1.json").write_text(json.dumps(manifest))
-    fake_service.content = "answer"
-    output = tmp_path / "run"
-
-    def fake_run(command, **kwargs):
-        assert kwargs["cwd"] == repo
-        assert command[1].endswith("shisa-jp-ifeval-judge.py")
-        results_dir = Path(command[command.index("--output-dir") + 1])
-        results_dir.mkdir(parents=True, exist_ok=True)
-        rows = [
-            {"summary": {"complete": True, "counts": {"UNRESOLVED": 1}}},
-            {"guid": "shisa-1", "status": "UNRESOLVED", "reason": "unreviewed", "answer": "answer"},
-        ]
-        (results_dir / "shisa_input_scores.jsonl").write_text(
-            "\n".join(json.dumps(row) for row in rows) + "\n"
-        )
-        return SimpleNamespace(returncode=0, stderr="")
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
-    args = [
-        "run", "--eval", "shisa-jp-ifeval", "--profile", "revised",
-        "--base-url", _base_url(fake_service), "--model", "fake-model",
-        "--shisa-repo", str(repo), "--output-dir", str(output),
-        "--limit", "0", "--max-tokens", "64",
-    ]
-    assert module.main(args) == 0
-    record = json.loads((output / "records.jsonl").read_text().strip())
-    summary = json.loads((output / "summary.json").read_text())
-    assert record["status"] == "UNRESOLVED"
-    assert record["pass"] is False
-    assert record["pass_upper"] is True
-    assert summary["unresolved"] == 1
-    assert summary["upper_bound_summary"]["pass_rate"] == 1.0
-    judge_input = json.loads((output / "shisa_input.jsonl").read_text().strip())
-    assert judge_input["dataset_profile"] == "revised"
-    assert judge_input["response"]["status"] == "success"
-    assert fake_service.requests[0]["path"] == "/v1/chat/completions"
-
-
-def test_two_model_comparison_requires_identical_api_requests(fake_service, tmp_path):
-    module = _load_script()
-    dataset = tmp_path / "gsm8k.jsonl"
-    _dataset(dataset)
-    candidate = tmp_path / "candidate"
-    reference = tmp_path / "reference"
-    fake_service.content = "#### 42"
-    assert module.main(_run_args(fake_service, candidate, dataset)) == 0
-    fake_service.content = "#### 43"
-    reference_args = _run_args(fake_service, reference, dataset)
-    reference_args[reference_args.index("fake-model")] = "reference-model"
-    assert module.main(reference_args) == 0
-    report_path = tmp_path / "comparison.json"
-    assert module.main([
-        "compare",
-        "--candidate", str(candidate / "records.jsonl"),
-        "--reference", str(reference / "records.jsonl"),
-        "--candidate-label", "candidate-model",
-        "--reference-label", "reference-model",
-        "--output", str(report_path),
-    ]) == 0
-    report = json.loads(report_path.read_text())
-    assert report["paired"]["n"] == 2
-    assert report["paired"]["candidate_only_pass"] == 1
-    assert report["paired"]["reference_only_pass"] == 1
-    assert report["paired"]["candidate_minus_reference"] == 0.0
-    candidate_records = [json.loads(line) for line in (candidate / "records.jsonl").read_text().splitlines()]
-    reference_records = [json.loads(line) for line in (reference / "records.jsonl").read_text().splitlines()]
-    assert report["dataset_sha256"] == candidate_records[0]["dataset_sha256"] == reference_records[0]["dataset_sha256"]
-    assert len(fake_service.requests) == 4
-    assert all(request["path"] == "/v1/chat/completions" for request in fake_service.requests)
+@needs_bwrap
+def test_code_answers_cannot_reach_host_files_or_network(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("x")
+    source = f"def f():\n    return open({str(secret)!r}).read()"
+    assert code_answers.run(source, "f", [{"args": [], "expected": "x"}])["status"] == "failed"
+    source = "def f():\n    import socket\n    return 1"
+    assert code_answers.run(source, "f", [{"args": [], "expected": 1}])["status"] == "failed"
