@@ -37,7 +37,7 @@ def service():
 
         def do_GET(self):
             known = self.path == "/v1/hipengine/capabilities"
-            self._send(200 if known else 404, {"model": {"id": "fake", "execution_profile": server.profile}})
+            self._send(200 if known else 404, {"model": {"id": "fake", "execution_profile": {"resolved": server.profile}}})
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -76,7 +76,7 @@ def test_run_then_compare(service, tmp_path, capsys):
     service.answer = _answer_correctly
     assert _cli(service, tmp_path / "strict") == 0
     run = json.loads((tmp_path / "strict" / "run.json").read_text())
-    assert run["server"]["model"]["execution_profile"] == "production"
+    assert run["server"]["model"]["execution_profile"] == {"resolved": "production"}
     assert run["settings"]["reasoning"] == "off" and run["data_sha256"]["math"] and run["runner"]
     assert "speculative_mtp" not in service.bodies[0], "the server's own default must stay in force"
 
@@ -87,7 +87,7 @@ def test_run_then_compare(service, tmp_path, capsys):
     assert json.loads((tmp_path / "result.json").read_text())["tasks"]["math"]["net_loss"] == 4
     assert model_evals.main(["compare", *arms[2:], "--candidate", str(tmp_path / "strict")]) == 0
     out = capsys.readouterr().out
-    assert "4 of 4" in out and "'execution_profile': 'production'" in out and "not a gate result" in out
+    assert "4 of 4" in out and "candidate: fake, production\n" in out and "not a gate result" in out
 
 
 def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path):

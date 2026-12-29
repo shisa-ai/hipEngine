@@ -32,6 +32,8 @@ python3 scripts/model_evals.py compare --candidate ~/eval-runs/production --refe
   A model that cannot switch reasoning off refuses to start; use `default`.
 - Requests are greedy and name nothing else, so the server's own defaults,
   drafting included, are what gets tested. `--extra-body` adds request fields.
+- Qwen4-35B-A3B UD-Q4_K_XL on gfx1151 took 20 minutes on `production` and 27 on
+  `strict` with `--concurrency 8`.
 - The same command continues an interrupted run and sends failed items again.
   It refuses when the server, the settings or the items have changed.
 - llama.cpp and other OpenAI-compatible servers work the same way. Give both

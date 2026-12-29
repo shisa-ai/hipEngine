@@ -161,9 +161,21 @@ def _has_float(value: Any) -> bool:
     return isinstance(value, float)
 
 
+def _beyond_float(value: Any) -> bool:
+    """Whether this is number text too long for a float.
+
+    The reference solutions round such text, so an exact solution would fail.
+    """
+
+    if isinstance(value, (list, tuple)):
+        return any(map(_beyond_float, value))
+    return (isinstance(value, str) and not value.strip("+-.0123456789")
+            and sum(map(str.isdigit, value)) > sys.float_info.dig)
+
+
 def _code_item(row: Mapping[str, Any]) -> dict[str, Any] | None:
     entry_point = row["entry_point"]
-    small = [value for value in row["plus_input"] if len(json.dumps(value)) < 400]
+    small = [value for value in row["plus_input"] if len(json.dumps(value)) < 400 and not _beyond_float(value)]
     extra = random.Random(f"{SEED}:{row['task_id']}").sample(small, min(6, len(small)))
     inputs = [value for value in row["base_input"] if len(json.dumps(value)) < 400][:6] + extra
     solution = row["prompt"] + row["canonical_solution"]

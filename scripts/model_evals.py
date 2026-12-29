@@ -63,12 +63,23 @@ def _finish(output: Path, records: list[dict]) -> int:
     return 0 if summary["complete"] else 1
 
 
+def _describe(run: dict) -> str:
+    """The served model, its quant and its execution profile, as far as the server names them."""
+
+    model = run["server"].get("model")
+    if not isinstance(model, dict):
+        return run["settings"]["model"]
+    profile = model.get("execution_profile")
+    names = (model.get("id"), model.get("quant"), profile.get("resolved") if isinstance(profile, dict) else profile)
+    return ", ".join(name for name in names if name)
+
+
 def _compare(args: argparse.Namespace) -> int:
     result = report.compare(runner.load_records(args.candidate), runner.load_records(args.reference))
     result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8"))
                       for name, path in (("candidate", args.candidate), ("reference", args.reference))}
     for name, run in result["runs"].items():
-        print(f"{name}: {run['server'].get('model') or run['settings']['model']}")
+        print(f"{name}: {_describe(run)}")
     if result["runs"]["candidate"]["settings"]["limit"]:
         print("limited run: a smoke test, not a gate result")
     for name, task in result["tasks"].items():

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import json
 
 import pytest
@@ -159,6 +159,13 @@ def test_every_committed_item_can_be_asked_and_scored():
                 assert all(c["kind"] in instructions.CONSTRAINTS for c in item.check.get("constraints", ()))
                 continue
             assert task.score(item, reply).passed, item.id
+
+
+def test_no_code_item_expects_float_rounding_of_long_numbers():
+    item = next(item for item in TASKS["code"].load() if item.id == "HumanEval_99")
+    for test in item.check["tests"]:
+        exact = Decimal(test["args"][0]).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        assert int(exact) == test["expected"]
 
 
 def test_no_tool_definition_contradicts_itself():
