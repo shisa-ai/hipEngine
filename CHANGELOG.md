@@ -6,6 +6,48 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.13.1 - 2026-12-29
+
+Tested on Radeon 8060S (`gfx1151`). The NemoChonk fix was tested on Radeon Pro W7900 (`gfx1100`).
+
+### New
+
+- **[Several models](docs/API.md#several-models):** `hipengine serve` loads, unloads and switches models on one port, one model per GPU
+- **[Bash in `hipengine chat`](docs/API.md#tool-calling):** runs commands on your computer after you approve them
+- **[Jouzu](docs/API.md#jouzu-model-catalog):** `/v1/jouzu/model-catalog` lists the served models and their limits
+- **Qwen3.8-27B on 8060S:** INT8 K/V cache with `--kv-storage int8_per_token_head`
+
+### Long prompts with multi-token prediction (MTP)
+
+Radeon 8060S, one run per configuration:
+
+- **[Qwen3.8-27B](benchmarks/experiments/2026-12-28-gfx1151-mtp-capacity-limit-bRFcW8OruXsx.md):** A request with a cached 65,400-token prompt and 320 output tokens took 35.4 s, down from 55.4 s.
+- **[Qwen3.6-35B-A3B](benchmarks/experiments/2026-12-29-gfx1151-moe-one-slot-mtp-n7t7Gk1nOR9E.md):** After processing a 60,000-token prompt, generating 128 tokens took 3.4 s, down from 15.9 s. Plain decoding took 2.9 s, so MTP remains opt-in.
+
+### Fixed
+
+- **Qwen3.8 DSpine:** drafting crashed in v0.13.0
+- **Laguna:** `hipengine serve` loads Laguna with default settings again. The default context is 4,096 tokens. The loader rejects larger values because the attention kernels support at most 4,096 positions.
+- **Laguna DFlash:** Requests finish without crashing at the token limit. DFlash no longer requires a prebuilt cache or exact file hashes.
+- **Qwen3.6-35B-A3B MTP:** Servers with one request slot honor drafting requests after a cached prompt and support top-k sampling and repetition penalties.
+- **Qwen3.6-35B-A3B MTP on 8060S:** requests past 65,544 tokens failed
+- **Qwen3.8-27B tail-four INT8 K/V:** context was 256 tokens unless set
+- **NemoChonk:** out of memory at long context when experts filled the GPU
+- **Server:** A full queue no longer blocks cancellation or shutdown. Ctrl-C and SIGTERM stop the server even during streaming.
+- **Server:** Rejecting part of a request no longer leaks request slots.
+- **Model loading:** progress bar showed 100% from the start for sharded models
+
+### Changed
+
+- **`hipengine serve`:** runs each model in its own process; `hipengine worker` is the single-process server
+- **Environment variables:** hipEngine ignores `HIPENGINE_GGUF_INT8_PREFILL_DIRECT` and [ten other rollback switches](https://github.com/shisa-ai/hipEngine/commit/90bc2b523). See [supported settings](docs/ENVS.md).
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.13.1
+```
+
 ## v0.13.0 - 2026-12-28
 
 This release completes the engine refactor started in v0.12.0. Models now share code for

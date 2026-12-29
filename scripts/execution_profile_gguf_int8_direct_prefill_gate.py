@@ -69,10 +69,11 @@ PURE_INT8_ENV = {
     "HIPENGINE_GGUF_INT8_KV_ALLOW_UNVERIFIED_LONG": "1",
     "HIPENGINE_GGUF_INT8_KV_BF16_FULL_LAYERS": "none",
 }
-DIRECT_ENV = "HIPENGINE_GGUF_INT8_PREFILL_DIRECT"
+# Not a variable: selects the BF16 comparison arm for one context.
+ORACLE_KEY = "gguf_int8_prefill_oracle"
 KERNEL_ENV = "HIPENGINE_GGUF_INT8_PREFILL_KERNEL"
 SLOT_LOCAL_AOTRITON_ENV = "HIPENGINE_GGUF_INT8_PREFILL_SLOT_LOCAL_AOTRITON"
-ROUTE_ENV_KEYS = (*PURE_INT8_ENV, DIRECT_ENV, KERNEL_ENV, SLOT_LOCAL_AOTRITON_ENV)
+ROUTE_ENV_KEYS = (*PURE_INT8_ENV, KERNEL_ENV, SLOT_LOCAL_AOTRITON_ENV)
 
 
 class GateError(RuntimeError):
@@ -91,7 +92,7 @@ class Candidate:
 
 def _candidate(kernel: str, kv_layout: str = "per_token_head") -> Candidate:
     base = dict(PURE_INT8_ENV)
-    base[DIRECT_ENV] = "1"
+    base[ORACLE_KEY] = "0"
     base[KERNEL_ENV] = kernel
     base[SLOT_LOCAL_AOTRITON_ENV] = "1"
     scale_desc = (
@@ -113,7 +114,7 @@ def _candidate(kernel: str, kv_layout: str = "per_token_head") -> Candidate:
             "BF16 oracle pair and the AOTriton bridge"
         ),
         strict_fallback="pure-INT8 oracle-bridge prefill (BF16 oracle + AOTriton)",
-        strict_environment={**PURE_INT8_ENV, DIRECT_ENV: "0", SLOT_LOCAL_AOTRITON_ENV: "1"},
+        strict_environment={**PURE_INT8_ENV, ORACLE_KEY: "1", SLOT_LOCAL_AOTRITON_ENV: "1"},
         environment=base,
     )
 
@@ -132,7 +133,7 @@ def _slot_local_aotriton_candidate() -> Candidate:
     packed_slot_local``: the flag has no effect on ``session.prefill``.
     """
 
-    base = {**PURE_INT8_ENV, DIRECT_ENV: "0", SLOT_LOCAL_AOTRITON_ENV: "1"}
+    base = {**PURE_INT8_ENV, ORACLE_KEY: "1", SLOT_LOCAL_AOTRITON_ENV: "1"}
     return Candidate(
         name="int8_slot_local_aotriton",
         classification="T2",
@@ -220,7 +221,9 @@ def _packed_trajectory(
 def route_environment(values: Mapping[str, str]) -> Iterator[None]:
     """Apply a complete route environment and restore the caller exactly."""
 
-    unknown = sorted(set(values) - set(ROUTE_ENV_KEYS))
+    from hipengine.runtime.qwen35_gguf_runner import gguf_int8_prefill_oracle
+
+    unknown = sorted(set(values) - {*ROUTE_ENV_KEYS, ORACLE_KEY})
     if unknown:
         raise ValueError(f"route environment has unknown keys: {unknown}")
     previous = {key: os.environ.get(key) for key in ROUTE_ENV_KEYS}
@@ -230,7 +233,8 @@ def route_environment(values: Mapping[str, str]) -> Iterator[None]:
                 os.environ[key] = str(values[key])
             else:
                 os.environ.pop(key, None)
-        yield
+        with gguf_int8_prefill_oracle(values.get(ORACLE_KEY) == "1"):
+            yield
     finally:
         for key, value in previous.items():
             if value is None:
@@ -249,7 +253,7 @@ def _rearm_bulk_workspace(session: Any) -> None:
     # The release frees the workspace buffers but keeps the cached INT8 prefill
     # lifetime plan, which was built from the FIRST arm's env. The direct route
     # only engages when the plan mode is ``chunk_outer_direct_int8``, so the plan
-    # must be rebuilt under each arm's HIPENGINE_GGUF_INT8_PREFILL_DIRECT value;
+    # must be rebuilt under each arm's oracle setting;
     # otherwise the candidate arm reuses the strict arm's oracle-bridge plan and
     # the gate measures the BF16 oracle, not the direct INT8 leaf.
     if hasattr(session, "_int8_prefill_lifetime_plan"):

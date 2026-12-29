@@ -3,7 +3,7 @@
 The graph advances the target on the device before the host cursor moves, so a
 failure between the two leaves cursors that look canonical over state that is
 not. These tests cover the launch that names it, the verifier that can undo it,
-and both adapters that decide what happens to the row.
+and the adapter that decides what happens to the row.
 """
 
 from __future__ import annotations
@@ -16,12 +16,11 @@ import hipengine.runtime.qwen35_gguf_mtp as mtp_module
 from hipengine.core.hip import HipError
 from hipengine.core.hipblaslt import HipblasLtError
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
-from hipengine.generation.qwen35_gguf_moe_mtp2 import Qwen35GGUFMoEMTP2Adapter
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 from hipengine.runtime.gguf_native_spec_cycle import _report_uncertain_commit
 from hipengine.speculative.native_cycle import NativeSpecTargetCommitUncertainError
 
-ADAPTERS = (Qwen35GGUFMTP2Adapter, Qwen35GGUFMoEMTP2Adapter)
+ADAPTERS = (Qwen35GGUFMTP2Adapter,)
 PLAN = SimpleNamespace(speculative_request_ids=(7,))
 
 
@@ -93,8 +92,8 @@ def test_restored_target_still_falls_back_to_autoregressive(cls):
     assert adapter.recover_cycle_failure(PLAN, _uncertain(restored=True)) is True
 
 
-def test_moe_cursor_past_the_published_tokens_retires_only_that_row():
-    adapter, _row = _adapter(Qwen35GGUFMoEMTP2Adapter, position=11)
+def test_cursor_past_the_published_tokens_retires_only_that_row():
+    adapter, _row = _adapter(Qwen35GGUFMTP2Adapter, position=11)
     error = RuntimeError("draft KV repair failed")
     assert adapter.recover_cycle_failure(PLAN, error) is False
     assert adapter.containment_evidence(PLAN, error) == ("partial", (7,))
@@ -103,10 +102,10 @@ def test_moe_cursor_past_the_published_tokens_retires_only_that_row():
     assert adapter.containment_evidence(PLAN, wrapped) is None
 
 
-def test_moe_published_and_unplaced_failures_keep_their_verdicts():
-    adapter, _row = _adapter(Qwen35GGUFMoEMTP2Adapter, position=11, committed=(7,))
+def test_published_and_unplaced_failures_keep_their_verdicts():
+    adapter, _row = _adapter(Qwen35GGUFMTP2Adapter, position=11, committed=(7,))
     assert adapter.containment_evidence(PLAN, RuntimeError("late")) == ("committed", (7,))
-    adapter, _row = _adapter(Qwen35GGUFMoEMTP2Adapter)
+    adapter, _row = _adapter(Qwen35GGUFMTP2Adapter)
     assert adapter.recover_cycle_failure(PLAN, RuntimeError("early")) is True
     assert adapter.containment_evidence(PLAN, RuntimeError("early")) is None
 

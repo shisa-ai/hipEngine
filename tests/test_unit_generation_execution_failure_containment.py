@@ -650,8 +650,8 @@ def test_close_during_fatal_cleanup_does_not_wait_for_abandoned_command(monkeypa
     original_fail = EngineService._fail_all
     original_put = EngineService._put_command
 
-    def fail_then_pause(self, error):
-        original_fail(self, error)
+    def fail_then_pause(self, *args, **kwargs):
+        original_fail(self, *args, **kwargs)
         published.set()
         assert shutdown_queued.wait(5)
 

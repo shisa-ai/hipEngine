@@ -508,16 +508,22 @@ def native_target_context_limit(backend: str, target: Any, *, default: int, grap
     return min(int(default), capacity)
 
 
-def native_target_graph_context_bucket(session: Any, *, rows: int) -> int | None:
-    """The reusable target graph's context bucket for one cycle, or None.
+def native_target_attention_mode(session: Any, *, rows: int) -> str:
+    """The attention schedule for verifying ``rows`` at the session's position.
 
-    None means no captured graph can run this cycle: the rows would span the
-    short/split-K transition or two split-workspace boundaries, or the cycle
-    leaves the session's positions. Callers use it to schedule the step on a
-    supported route instead of launching a cycle the graph refuses.
+    MoE uses the bulk schedule while its graph fits the short context bucket: 29 ms a cycle
+    against 37 ms on gfx1151. Longer graphs and INT8 K/V only have the native schedule. Every
+    caller asks here, because a graph captured for one schedule cannot run the other.
     """
 
-    return _native_target_graph_context_limit(session, rows=int(rows))
+    weights = getattr(getattr(session, "runner", None), "weights", None)
+    if (
+        _native_target_ffn_kind(weights) != "moe"
+        or DType.parse(getattr(session, "kv_storage_dtype", DType.BF16)) != DType.BF16
+    ):
+        return "native"
+    bucket = _native_target_graph_context_limit(session, rows=int(rows))
+    return "bulk" if bucket is not None and bucket < _NATIVE_TARGET_LONG_CONTEXT_LIMIT else "native"
 
 
 def _native_target_graph_context_limit(session: Any, *, rows: int) -> int | None:

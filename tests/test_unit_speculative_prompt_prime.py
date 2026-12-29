@@ -2,8 +2,7 @@
 
 Covers the host-side extraction only: chunk validation, split boundaries, and
 row accounting are shared, while every device call stays inside the model sink.
-The dense and MoE GGUF sinks are exercised at the end because they are the two
-real consumers of the shared contract.
+The dense GGUF sink, a real consumer of the contract, is exercised at the end.
 """
 
 from __future__ import annotations
@@ -426,104 +425,3 @@ def test_dense_sink_finish_requires_every_row(monkeypatch) -> None:
     sink.finish(request_id=7, total_rows=3, stream=3)
     with pytest.raises(RuntimeError, match="already finished"):
         sink.consume(request_id=7, chunk_start=3, hidden_ptr=0x5018, rows=0, stream=3)
-
-
-# ---------------------------------------------------------------------------
-# MoE GGUF sink: real consumer
-# ---------------------------------------------------------------------------
-
-
-class _MoeRuntime:
-    def __init__(self) -> None:
-        self.copies: list[tuple[int, int, int, int]] = []
-
-    def memcpy_async(self, dst, src, nbytes, kind, stream) -> None:
-        self.copies.append((int(dst), int(src), int(nbytes), int(stream)))
-
-
-def _moe_sink(*, total_rows: int, runtime: _MoeRuntime | None = None):
-    from hipengine.generation.qwen35_gguf_moe_mtp2 import _MoeTargetHiddenSink
-
-    runtime = runtime or _MoeRuntime()
-    target = SimpleNamespace(
-        runtime=runtime,
-        scratch=SimpleNamespace(hidden_seed_fp32=DeviceBuffer(0x7000, 16)),
-        _hidden_seed_fp32_populated=False,
-        _last_target_hidden_ptr=0,
-    )
-    norm_calls: list[int] = []
-
-    def run_norm(src, dst, *, stream, capture_hidden_seed_fp32):
-        norm_calls.append(int(src))
-
-    target._run_output_norm_hidden = run_norm
-    sink = _MoeTargetHiddenSink(
-        request_id=7,
-        hidden_size=4,
-        total_rows=total_rows,
-        target=target,
-        buffer=DeviceBuffer(0x1000, total_rows * 4 * DType.BF16.itemsize),
-        normalized=DeviceBuffer(0x2000, total_rows * 4 * DType.FP32.itemsize),
-        normalized_bf16=DeviceBuffer(0x3000, 4 * DType.BF16.itemsize),
-    )
-    return sink, runtime, target, norm_calls
-
-
-def test_moe_sink_is_a_prompt_prime_sink() -> None:
-    sink, _runtime, _target, _calls = _moe_sink(total_rows=3)
-
-    assert isinstance(sink, PromptPrimeSink)
-    assert sink.request_id == 7
-    assert sink.hidden_size == 4
-    assert sink.total_rows == 3
-
-
-def test_moe_sink_tracks_published_rows_in_position_order() -> None:
-    sink, runtime, target, norm_calls = _moe_sink(total_rows=3)
-
-    sink.consume(request_id=7, chunk_start=1, hidden_ptr=0x5000, rows=2, stream=9)
-
-    assert runtime.copies == [(0x1008, 0x5000, 16, 9)]
-    assert sink.prompt_prime_ledger.published_rows == 2
-    assert sink.prompt_prime_ledger.complete is False
-    assert target._hidden_seed_fp32_populated is False
-    assert norm_calls == []
-
-    sink.finish(request_id=7, total_rows=3, stream=9)
-    assert sink.finished is True
-    assert [call for call in norm_calls] == [0x1000, 0x1008, 0x1010]
-
-
-def test_moe_sink_refuses_an_invalid_chunk_before_copying() -> None:
-    sink, runtime, _target, _calls = _moe_sink(total_rows=3)
-
-    with pytest.raises(ValueError, match="chunk is invalid"):
-        sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=0, stream=9)
-    with pytest.raises(ValueError, match="chunk is invalid"):
-        sink.consume(request_id=7, chunk_start=2, hidden_ptr=0x5000, rows=2, stream=9)
-    with pytest.raises(RuntimeError, match="owner changed"):
-        sink.consume(request_id=8, chunk_start=0, hidden_ptr=0x5000, rows=1, stream=9)
-
-    assert runtime.copies == []
-    assert sink.prompt_prime_ledger.published_rows == 0
-
-
-def test_moe_sink_does_not_publish_a_failed_copy() -> None:
-    class RefusingRuntime(_MoeRuntime):
-        def memcpy_async(self, dst, src, nbytes, kind, stream) -> None:
-            raise RuntimeError("copy refused")
-
-    sink, runtime, _target, _calls = _moe_sink(total_rows=3, runtime=RefusingRuntime())
-
-    with pytest.raises(RuntimeError, match="copy refused"):
-        sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=2, stream=9)
-    assert sink.prompt_prime_ledger.published_rows == 0
-
-
-def test_moe_sink_keeps_its_finish_identity_checks() -> None:
-    sink, _runtime, _target, _calls = _moe_sink(total_rows=3)
-
-    with pytest.raises(RuntimeError, match="completion identity changed"):
-        sink.finish(request_id=8, total_rows=3, stream=9)
-    with pytest.raises(RuntimeError, match="completion identity changed"):
-        sink.finish(request_id=7, total_rows=2, stream=9)

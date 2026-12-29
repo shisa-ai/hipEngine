@@ -4,7 +4,7 @@ owns: OpenAI-compatible server usage, endpoint support, request/response semanti
 ---
 # OpenAI-Compatible Server API
 
-Last updated: 2026-12-18
+Last updated: 2026-12-29
 
 hipEngine ships a thin FastAPI layer that adapts OpenAI-style requests to the
 torch-free `hipengine.LLM.generate()` library API. Server dependencies are
@@ -440,12 +440,8 @@ the only active request runs MTP; a sampled request runs it when it sends
 so an automatic MTP request returns to the shared decode batch when another
 request arrives (see "Flash-Next concurrency"); an explicit one keeps MTP.
 
-Generic draft-model providers are a separate explicit-only route. The
-model-owned Laguna B4 DFlash provider has direct-library evidence, but its
-HTTP service route is disabled until it supports bounded child submission.
-`EngineService` rejects generic-only whole-request providers rather than
-executing model work on a frontend thread. The configuration below identifies
-the pinned provider; it does not enable its service route:
+Generic draft-model providers are a separate explicit-only route. Laguna's
+DFlash drafter uses it on gfx1151, for one request at a time:
 
 ```bash
 hipengine serve \
@@ -453,24 +449,94 @@ hipengine serve \
   --backend hip_gfx1151 \
   --quant gguf_q4_k_m \
   --speculative-provider dflash \
-  --draft-model /path/to/Laguna-S-2.1-DFlash/snapshot \
+  --draft-model /path/to/Laguna-S-2.1-DFlash \
   --speculative-candidate-budget 4
 ```
 
 Ordinary completion/chat requests still use target-only AR. Select the retained
 provider per request with `"speculative": true`, or with the explicit object
-`{"enabled":true,"provider":"dflash","candidate_budget":4}`. Both blocking
-and streaming c=1 provider calls were validated for the pinned Laguna target/drafter on
-gfx1151; that evidence does not qualify the disabled service route. The
-canonical ten-prompt public gate was exact against true AR
-([artifact](../benchmarks/results/2026-07-23-gfx1151-laguna-dflash-public-e2e.json)). The current Laguna adapter admits only raw
+`{"enabled":true,"provider":"dflash","candidate_budget":4}`. Blocking and
+streaming requests both work. The Laguna adapter admits only raw
 greedy target top-1 with BF16 KV; sampled/processed logits, logprobs, thinking
 budget controls, forced/suppressed tool controls, structured processors, custom
 EOS policy, non-BF16 KV, another provider, or another budget fail closed before
 resident target/drafter allocation. Token/string stops remain supported. The capabilities manifest
-reports this under `sampling.speculative`, including pinned target/drafter
-identities, exactness mode, and the D4 `0.9469x` fallback evidence. This is an
-opt-in correctness route, not a throughput claim or automatic/default policy.
+reports this under `sampling.speculative`. Drafting is slower than plain
+decoding on this model, so it runs only when a request asks for it. Laguna
+serves at most 4,096 tokens of context, with or without drafting.
+
+### Several models
+
+`hipengine serve` is a small router process in front of one worker process per
+model. Add models while it runs; all of them share its port:
+
+```bash
+hipengine serve --model /models/A                # terminal 1
+hipengine add /models/B --served-model-name b    # loads on a free GPU
+hipengine ps                                     # models, GPUs, memory, requests
+hipengine unload b                               # free the GPU; a request reloads it
+hipengine remove b                               # unload and stop listing it
+```
+
+Clients choose a model with the usual `model` field. With one listed model the
+field is optional. With several, a request without it gets HTTP 400.
+
+One GPU holds one model, and each model runs on one GPU:
+
+- `--gpu N` chooses the GPU, numbered as `HIP_VISIBLE_DEVICES` numbers it. The
+  default is a free one. A `HIP_VISIBLE_DEVICES` set for `serve` limits the
+  router to those GPUs.
+- `add` fails if no GPU is free, unless `--replace` (with `--gpu` when there are
+  several) unloads the model that holds it. If the new model then cannot load,
+  the old one is loaded again and the new one is not listed.
+- `add` takes every model option of `serve`, such as `--max-context-tokens`, and
+  the `HIPENGINE_*` variables and directory of the shell that runs it.
+- With `--no-eager-load`, `serve` and `add` only list the model. The first
+  request loads it.
+
+A POST request to an unloaded model loads it and waits. If no GPU is free, it
+takes the GPU of the idle model that was unused for longest. It never interrupts
+a request and never unloads a pinned model (`--pin`, `hipengine pin`); if that
+leaves no GPU, it gets HTTP 429 `engine_busy` with `Retry-After`. A GET request
+never loads a model: it gets HTTP 503 `model_not_loaded`.
+
+`unload` and `remove` wait for running requests; `--force` cancels them. An
+unloaded model loses its prefix cache, chat sessions and continuation handles.
+`serve --idle-unload-seconds S` unloads unpinned models that had no request for
+that long.
+
+If a worker stops unexpectedly, its open streams end with a `routing_failed`
+error event, other models go on, and the next request loads the model again.
+
+What `add` and `remove` change lasts until the router stops. For a fixed set, use
+a file:
+
+```toml
+# hipengine serve --config models.toml
+[[models]]
+model = "/models/A"
+gpu = 0
+pin = true
+
+[[models]]
+model = "/models/B"      # relative paths start at this file's directory
+name = "b"
+load = false             # load on the first request
+max-context-tokens = 65536   # any other `serve` model option
+```
+
+These endpoints answer for all models: `/health`, `/v1/models` (`loaded`, `state`
+per model), `/v1/jouzu/model-catalog`, and `/ready`, which returns 503 when a
+model failed. `/ready` and `/v1/hipengine/capabilities` describe one model when
+`?model=NAME` is given or only one is listed. Other GET endpoints need
+`?model=NAME` when several are listed.
+
+`add` and the other commands use a Unix socket that only your user can open
+(under `$XDG_RUNTIME_DIR/hipengine`). They are not available over HTTP or with
+the API key. With several routers running, choose one with `--port`.
+
+`hipengine worker` takes the options of `serve` for one model and serves it
+without the router. Use it to measure or debug the engine alone.
 
 ### Context length
 
@@ -1798,7 +1864,10 @@ slow enough to fill that model-loop buffer, its row is cancelled with
 `budget_pressure=client_backpressure` rather than stalling its neighbors.
 On process shutdown, admission closes and work drains for
 `HIPENGINE_SHUTDOWN_GRACE_SECONDS` (default 5.0) before cooperative cancellation
-and long-lived runner close. Set `HIPENGINE_MAX_CHAT_SESSIONS` or
+and long-lived runner close. Ctrl-C and SIGTERM both do this and exit with
+status 0. A second Ctrl-C cancels the running requests without waiting for the
+grace period; a third ends the process at once. A model that is still loading is
+abandoned, not finished. Set `HIPENGINE_MAX_CHAT_SESSIONS` or
 `--max-chat-sessions` to cap app-local chat transcript sessions. When a
 rejecting admission cap is full, new work fails before enqueue/generation with
 HTTP 429 `engine_busy` and `Retry-After: 1`; rejected requests do not allocate
@@ -2303,10 +2372,10 @@ when the model accepts them in streamed requests with tools.
 servers can be Jouzu sources at once. It survives restarts, but changes if the
 hostname or port does; run containers with a fixed `--hostname`.
 
-This is metadata discovery, not multi-model loading. Restart hipEngine with a
-different `--model` to serve a different checkpoint, then refresh the Jouzu
-catalog. A running server does not switch its resident model when the catalog
-changes.
+With [several models](#several-models) the snapshot offers each one, including
+unloaded models, which load on request. A model that has not loaded since it was
+listed cannot be described yet and is left out; `extensions.hipengine.withheld`
+says why. Refresh the Jouzu catalog after `hipengine add` or `remove`.
 
 To let Jouzu create a route without a local `models.json` provider entry, add a
 custom catalog source with:
@@ -2515,7 +2584,9 @@ when `invalid_tool_call_error_mode="hard_error"`.
 | `internal_error` | 500 | no | An unexpected server fault escaped request handling. The payload still carries `error.message`, `error.code`, and `error.hipengine.exception_type`, so a client never receives a bodyless or non-JSON 500; the traceback stays in the server log. |
 | `execution_failed` | 500 | yes | The request's own execution step failed before its result could be applied, so the engine contained the failure and kept serving; `error.hipengine.execution` names the phase, the affected `request_ids`, the `work_kind`, and whether the failed step may have mutated device state (`state_mutation`). A fatal failure that closes the resident service is reported separately: `/ready` turns `unhealthy` and in-flight requests fail with `engine_closed`. |
 | `model_unavailable` | 404 | no | Requested model is not served; legacy `error.code` is `model_not_found`; `error.hipengine.routing` describes the failed single-model match. |
-| `routing_failed` | 502 | yes | Reserved for future multi-model or multi-worker routing failures. |
+| `model_load_failed` | 503 | no | The model is listed but its last load failed. Fix the cause and run `hipengine load`. |
+| `model_not_loaded` | 503 | no | The request reads state from a model that is not loaded. Only a POST request loads a model. |
+| `routing_failed` | 502 | yes | The process serving the model stopped before it finished the request. The next request loads the model again. |
 
 The same table is advertised programmatically under
 `/v1/hipengine/capabilities` as `errors`.
@@ -2849,12 +2920,8 @@ instead of the text endpoints, and a text model refuses it.
   by `--speculative-provider`, `--draft-model`, and
   `--speculative-candidate-budget`. It remains explicit-only through the
   top-level `speculative` request extension; `speculative_mtp` is a separate,
-  mutually exclusive compatibility route. The Laguna DFlash provider is
-  B4/c=1/raw-greedy/BF16-only, but its service route is disabled pending bounded
-  child admission; capabilities report it unavailable through `EngineService`.
-  D4 measured `0.9469x` full-suite decode versus true AR, so capability and
-  per-choice telemetry deliberately advertise no performance claim and AR stays
-  default.
+  mutually exclusive compatibility route. The Laguna DFlash provider takes four
+  candidates, one request at a time, greedy sampling and BF16 K/V.
 - The capabilities manifest reports `parallelism.tensor_parallel` as disabled
   with `world_size=1`, `mode="single_process"`, no collective backend, and a
   stable unsupported-feature list for multi-GPU weight/KV sharding, collectives,

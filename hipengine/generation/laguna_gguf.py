@@ -34,23 +34,21 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kernels.hip_gfx1100.attention.laguna_kv import LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT
 from hipengine.kvcache.prefix_store import (
     PREFIX_CACHE_DEFAULT,
     prefix_cache_diagnostics,
     resolve_prefix_cache_mode,
 )
 from hipengine.loading.gguf import GGUFModelInfo
-from hipengine.loading.laguna_gguf import FULL_ATTENTION, laguna_gguf_config_from_metadata
+from hipengine.loading.laguna_gguf import laguna_gguf_config_from_metadata
 from hipengine.loading.laguna_gguf_materialize import (
     LagunaGGUFResidentWeights,
     materialize_laguna_gguf_weights,
 )
-from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
 from hipengine.tokenization.gguf import LagunaGGUFTokenizer
 
-# The window without a requested length where memory is short; otherwise it grows to the model's length.
-_LAGUNA_DEFAULT_CONTEXT = 4_096
 _LAGUNA_QUANT = "gguf_q4_k_m"
 _LAGUNA_EXECUTION_PATH = "laguna_eager_c1"
 _LAGUNA_RESIDENT_EXECUTION_PATH = "laguna_resident_scheduler_c1"
@@ -119,16 +117,14 @@ class LagunaGGUFGenerator:
                 "Laguna public generation is currently registered only for hip_gfx1151"
             )
         config = laguna_gguf_config_from_metadata(self.weight_index)
-        if self.context_length is None:
-            per_token = (2 * config.head_count_kv * (config.key_length + config.value_length)
-                         * config.layer_types.count(FULL_ATTENTION))
-            self.context_length = default_context_length(
-                config.context_length, per_token, weight_file_bytes(self.model_path),
-                at_least=_LAGUNA_DEFAULT_CONTEXT,
+        # The global attention kernels hold at most this many positions.
+        longest = min(config.context_length, LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT)
+        self.context_length = longest if self.context_length is None else int(self.context_length)
+        if not 0 < self.context_length <= longest:
+            raise ValueError(
+                f"Laguna context_length must be within [1, {longest}]: its global attention "
+                f"kernels support at most {LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT} positions"
             )
-        self.context_length = int(self.context_length)
-        if not 0 < self.context_length <= config.context_length:
-            raise ValueError(f"Laguna public context_length must be within [1, {config.context_length}]")
         self.tokenizer = LagunaGGUFTokenizer.from_gguf_info(self.weight_index)
         self.chat_reasoning_parser = PoolsideV1ReasoningParser(self.tokenizer)
         self.chat_tool_parser = PoolsideV1ToolParser()
@@ -1429,10 +1425,7 @@ def _validate_public_request(
         unsupported.append("logprobs")
     if request.kv_storage not in {"auto", "bf16"}:
         unsupported.append("kv_storage")
-    if request.kv_scale_dtype != "fp16":
-        unsupported.append("kv_scale_dtype")
-    if request.kv_scale_granularity != "per_token_head":
-        unsupported.append("kv_scale_granularity")
+    # BF16 K/V stores no scales, so the server's INT8 scale settings do not matter.
     if unsupported:
         raise NotImplementedError(
             "Laguna public generation currently supports greedy BF16 c=1 only; "

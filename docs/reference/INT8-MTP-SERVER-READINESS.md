@@ -69,10 +69,9 @@ Existing direct-runtime results are not HTTP completion evidence.
   kernels: the request carried the fp16 scale-dtype default while every INT8
   declaration is keyed fp32, so no declaration matched and no shared direct
   decode leaf could resolve above one row. Binding the declared dtype
-  (`declared_int8_scale_dtype`, `07e33bbb7`) opens the cell. The product default
-  is unchanged: this artifact's INT8 no-mirror contract is quality-rejected on
-  gfx1151, so a default INT8 request still falls back to BF16 and the
-  diagnostic override is what reaches the cell.
+  (`declared_int8_scale_dtype`, `07e33bbb7`) opens the cell. BF16 stays the product
+  default. An explicit INT8 request runs on gfx1151 without an override since
+  2026-12-29. This run predates that, so it used the override.
 
   The run: `scripts/gguf_mtp_c1c8_server_bench.py --kv-storage
   int8_per_token_head --mtp-request-mode automatic` with
@@ -180,23 +179,13 @@ Existing direct-runtime results are not HTTP completion evidence.
   diagnostic override and a mirror-free uniform layout the request stays fp16,
   so `resolve_kv_capability` finds no declaration and reports the generic miss.
 
-  The declared contract is refused as well, for a different reason and only on
-  this artifact. `_QWEN38_GGUF_KV_CAPABILITY_EVIDENCE` carries this artifact's
-  `(hip_gfx1151, gguf_q4_k_m, int8_per_token_head, uniform, fp32)` key with
-  `decision="rejected"` -- "complete 1K/8 transfer rejected: minimum-prompt
-  top-1 agreement 0.7778 is below the 0.90 gate" -- and a rejected row returns
-  `effective_kv_storage: bf16`. So a default INT8 request on this artifact falls
-  back to BF16, and the only route into the INT8 cell is
-  `HIPENGINE_GGUF_INT8_KV_ALLOW_UNVERIFIED=1`, which is where this row's run
-  sits. The `decision="qualified"` gfx1100 row with `max_direct_rows=4` covers a
-  different file (17,106,773,984 bytes, sha256 `7b2aec3b...`), not the artifact
-  on this host (17,106,775,008 bytes, sha256 `7e78da5d...`).
-
-  So the refusal is correct in effect and misleading in report, and the report
-  is now legible: the unmatched-key reason names the differing axis and the
-  retained verdict behind the contract it keeps the request off
-  (`_unmatched_contract_note` in `hipengine/models/kv_capabilities.py`, pinned by
-  `test_unmatched_scale_axis_names_the_declared_verdict_it_overrides`).
+  The declared contract was refused as well until 2026-12-29, for a different
+  reason: a recorded rejection for this tensor layout, based on top-1 agreement
+  with BF16 at nine positions per prompt. `scripts/quality_gate.py
+  --candidate-kv-storage` now passes for both INT8 layouts on Qwen3.8-27B
+  Q4_K_M: mean change in gold-text NLL +0.0007 (uniform) and -0.0006 (tail four)
+  against a limit of 0.005, 16 of 16 retrieval answers at 8K and 16K tokens, and
+  three identical repeats. Both rejections are removed.
 
   The fix that opened the cell: `declared_int8_scale_dtype` in
   `hipengine/generation/qwen35_gguf.py` returns the scale dtype the declarations
@@ -209,18 +198,9 @@ Existing direct-runtime results are not HTTP completion evidence.
   return `(4, kernel)`, which is the four-row shared leaf the width-2 group
   needs.
 
-  What still governs the product default is the quality rejection, and it is
-  route 2 below. Registering an fp16-keyed declaration is unnecessary: the
-  default request now resolves to the declared dtype.
-
-  1. Pass the quality gate for this artifact's INT8 no-mirror contract on
-     gfx1151 at 0.90 minimum-prompt top-1 agreement and record the pass as that
-     fp32 key's evidence row. The quality basis is
-     `benchmarks/results/2026-08-15-gfx1151-qwen38-27b-int8-kv-quality-rejected.json`
-     re-read against the gate. Until then a default INT8 request on this
-     artifact falls back to BF16, as it should.
-  2. If a future contract is meant to run fp16 scales, register an fp16-keyed
-     declaration for those axes instead of relying on the substitution.
+  Registering an fp16-keyed declaration is unnecessary: the default request
+  resolves to the declared dtype. If a future contract is meant to run fp16
+  scales, register one instead of relying on the substitution.
 
   Two earlier readings of this row are superseded and kept only as history: an
   INT8 static width bound (fixed in `7c3914162`, and it was real -- it just is

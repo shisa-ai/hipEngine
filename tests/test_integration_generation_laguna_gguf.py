@@ -186,11 +186,9 @@ def generator(monkeypatch, tmp_path):
         laguna_gguf,
         "laguna_gguf_config_from_metadata",
         lambda info: SimpleNamespace(
-            context_length=262_144, head_count_kv=8, key_length=128, value_length=128,
-            layer_types=(laguna_gguf.FULL_ATTENTION,) * 12,
+            context_length=262_144,
         ),
     )
-    monkeypatch.setattr(laguna_gguf, "default_context_length", lambda limit, *_, **__: limit)
     monkeypatch.setattr(
         laguna_gguf,
         "get_hip_runtime",
@@ -532,7 +530,7 @@ def test_laguna_blocking_generation_suppresses_eot_and_retains_weights(generator
     assert generator.weights.freed is False
     assert generator.materialize_calls[0][1]["repacked_cache"] == generator.cache
     assert [event for event in _FakeSession.events if event[0] == "open"] == [
-        ("open", 262_144, "hip_gfx1151")
+        ("open", 4_096, "hip_gfx1151")
     ]
     assert ("close",) not in _FakeSession.events
     assert output.telemetry.diagnostics is not None
@@ -991,8 +989,8 @@ def test_laguna_abandoned_stream_retires_session(generator) -> None:
 def test_laguna_expired_deadline_and_context_overflow_fail_closed(generator) -> None:
     with pytest.raises(GenerationDeadlineExceeded):
         generator.instance.generate_detailed(_request(deadline_at=time.perf_counter() - 1.0))
-    with pytest.raises(ValueError, match="262144"):
-        generator.instance.generate_detailed(_request(prompts=((1,) * 262_144,), max_tokens=2))
+    with pytest.raises(ValueError, match="public limit is 4096"):
+        generator.instance.generate_detailed(_request(prompts=((1,) * 4_096,), max_tokens=2))
 
     assert generator.materialize_calls == []
 
@@ -1145,3 +1143,27 @@ def test_laguna_public_llm_resolves_generator_and_close_releases_weights(
     assert outputs[0].generated_token_ids == (10, 11)
     llm.close()
     assert generator.weights.freed is True
+
+
+def test_context_is_limited_to_what_the_global_attention_kernels_hold(generator) -> None:
+    from hipengine.generation import laguna_gguf
+
+    def build(context_length):
+        return laguna_gguf.LagunaGGUFGenerator(
+            model_path=generator.model, weight_index=SimpleNamespace(metadata={}),
+            model_plugin=LAGUNA_GGUF, backend="hip_gfx1151", context_length=context_length)
+
+    assert build(None).context_length == build(4_096).context_length == 4_096
+    assert build(1_000).context_length == 1_000
+    with pytest.raises(ValueError, match="kernels support at most 4096 positions"):
+        build(4_097)
+
+
+def test_int8_scale_settings_do_not_refuse_a_bf16_request(generator) -> None:
+    """The server passes its INT8 K/V scale settings with every request."""
+
+    outputs = generator.instance.generate_detailed(
+        _request(max_tokens=0, kv_scale_dtype="fp32", kv_scale_granularity="hadamard_group32"))
+    assert outputs[0].generated_token_ids == ()
+    with pytest.raises(NotImplementedError, match="kv_storage"):
+        generator.instance.generate_detailed(_request(kv_storage="int8_per_token_head"))

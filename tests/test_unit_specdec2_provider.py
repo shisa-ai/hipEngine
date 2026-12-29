@@ -220,20 +220,18 @@ def test_staged_adapter_validator_rejects_each_missing_lifecycle_method() -> Non
 
 
 def test_every_production_adapter_class_declares_the_complete_staged_face() -> None:
-    """The three production adapters conform without needing a device.
+    """The production adapters conform without needing a device.
 
     Construction-time validation (``validate_staged_target_adapter(self)`` at
     each adapter ``__init__`` tail) fails loudly on a GPU host; this pins the
     same conformance CPU-only by checking the class-level method surface.
     """
 
-    from hipengine.generation.qwen35_gguf_moe_mtp2 import Qwen35GGUFMoEMTP2Adapter
     from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
     from hipengine.generation.qwen35_paro_mtp2 import Qwen35ParoMTP2Adapter
 
     for adapter_cls in (
         Qwen35GGUFMTP2Adapter,
-        Qwen35GGUFMoEMTP2Adapter,
         Qwen35ParoMTP2Adapter,
     ):
         for name in (

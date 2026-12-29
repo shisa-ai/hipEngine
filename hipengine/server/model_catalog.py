@@ -1,7 +1,7 @@
-"""Publish the loaded hipEngine model as a Jouzu model-catalog snapshot.
+"""Publish the served hipEngine models as a Jouzu model-catalog snapshot.
 
-The catalog describes metadata only.  It does not add a second model loader or
-change the server's single-resident-model routing contract.
+The catalog describes metadata only. A worker publishes its one model; the
+router (``hipengine/router``) publishes every model it lists.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -86,9 +87,9 @@ def _accepts_agent_images(multimodal: dict[str, Any]) -> bool:
     )
 
 
-def _compatibility_profile(effort_levels: list[str]) -> dict[str, Any]:
+def _compatibility_profile(profile_id: str, effort_levels: list[str]) -> dict[str, Any]:
     return {
-        "id": _PROFILE_ID,
+        "id": profile_id,
         "appliesTo": "ingress",
         "protocol": _API,
         "instructionRoles": {
@@ -119,60 +120,79 @@ def _compatibility_profile(effort_levels: list[str]) -> dict[str, Any]:
     }
 
 
-def build_model_catalog(
-    capabilities: dict[str, Any], *, catalog_id: str, loaded: bool = True
-) -> dict[str, Any]:
-    """Describe the served model, without the per-snapshot revision fields."""
-
-    features = capabilities["features"]
-    model_id = capabilities["model"]["id"]
-    context_window = capabilities["context"]["effective_max_context_tokens"]
-    levels, default_level = _thinking_levels(capabilities)
-    effort_levels = [level for level in levels if level != "off"]
-
-    withheld_reason: str | None = None
-    if not loaded:
-        withheld_reason = "model_not_loaded"
-    elif "text" not in capabilities["song_generation"]["surfaces"]:
-        withheld_reason = "non_text_surface"
-    elif context_window is None:
+def _withheld_reason(capabilities: dict[str, Any] | None) -> str | None:
+    if capabilities is None:
+        return "model_not_loaded"
+    if "text" not in capabilities["song_generation"]["surfaces"]:
+        return "non_text_surface"
+    if capabilities["context"]["effective_max_context_tokens"] is None:
         # Jouzu cannot register a new gateway offering without context and
         # output limits, so withhold it rather than emit an incomplete one.
-        withheld_reason = "context_unknown"
+        return "context_unknown"
+    return None
+
+
+def _offering(
+    model_id: str, capabilities: dict[str, Any], levels: list[str], default_level: str | None,
+    profile_id: str,
+) -> dict[str, Any]:
+    features = capabilities["features"]
+    context_window = capabilities["context"]["effective_max_context_tokens"]
+    offering_capabilities = ["text"]
+    if features["streaming"]:
+        offering_capabilities.append("streaming")
+    if features["tools"]["enabled"]:
+        offering_capabilities.append("tool_calling")
+    if levels != ["off"]:
+        offering_capabilities.append("reasoning")
+    offering: dict[str, Any] = {
+        "id": f"{_PROVIDER_ID}/{model_id}",
+        "providerId": _PROVIDER_ID,
+        "modelId": model_id,
+        "name": model_id,
+        "routeIds": [_ROUTE_ID],
+        "compatibilityProfileIds": [profile_id],
+        "api": _API,
+        "modalities": (
+            ["text", "image"] if _accepts_agent_images(features["multimodal"]) else ["text"]
+        ),
+        "capabilities": offering_capabilities,
+        "supportedThinkingLevels": levels,
+        # The server has no output ceiling below the context window:
+        # --chat-default-max-tokens only fills in an omitted limit.  Pi trims
+        # this value to the room the prompt leaves.
+        "limits": {
+            "contextWindow": context_window,
+            "maxOutputTokens": context_window,
+        },
+    }
+    if default_level is not None:
+        offering["defaultThinkingLevel"] = default_level
+    return offering
+
+
+def build_model_catalog(
+    models: Mapping[str, dict[str, Any] | None], *, catalog_id: str
+) -> dict[str, Any]:
+    """Describe the served models, without the per-snapshot revision fields.
+
+    ``models`` maps each model ID to its capabilities manifest, or to ``None``
+    while the model has not been loaded and so cannot describe itself.
+    """
 
     offerings: list[dict[str, Any]] = []
-    if withheld_reason is None:
-        offering_capabilities = ["text"]
-        if features["streaming"]:
-            offering_capabilities.append("streaming")
-        if features["tools"]["enabled"]:
-            offering_capabilities.append("tool_calling")
-        if effort_levels:
-            offering_capabilities.append("reasoning")
-        offering: dict[str, Any] = {
-            "id": f"{_PROVIDER_ID}/{model_id}",
-            "providerId": _PROVIDER_ID,
-            "modelId": model_id,
-            "name": model_id,
-            "routeIds": [_ROUTE_ID],
-            "compatibilityProfileIds": [_PROFILE_ID],
-            "api": _API,
-            "modalities": (
-                ["text", "image"] if _accepts_agent_images(features["multimodal"]) else ["text"]
-            ),
-            "capabilities": offering_capabilities,
-            "supportedThinkingLevels": levels,
-            # The server has no output ceiling below the context window:
-            # --chat-default-max-tokens only fills in an omitted limit.  Pi trims
-            # this value to the room the prompt leaves.
-            "limits": {
-                "contextWindow": context_window,
-                "maxOutputTokens": context_window,
-            },
-        }
-        if default_level is not None:
-            offering["defaultThinkingLevel"] = default_level
-        offerings.append(offering)
+    withheld: dict[str, str] = {}
+    profiles: dict[str, dict[str, Any]] = {}
+    for model_id, capabilities in models.items():
+        reason = _withheld_reason(capabilities)
+        if reason is not None or capabilities is None:
+            withheld[model_id] = reason or "model_not_loaded"
+            continue
+        levels, default_level = _thinking_levels(capabilities)
+        effort_levels = [level for level in levels if level != "off"]
+        profile_id = "/".join((_PROFILE_ID, *effort_levels))
+        profiles[profile_id] = _compatibility_profile(profile_id, effort_levels)
+        offerings.append(_offering(model_id, capabilities, levels, default_level, profile_id))
 
     return {
         "$schema": "https://jouzu.ai/schemas/model-catalog/v1.json",
@@ -183,7 +203,7 @@ def build_model_catalog(
         "source": {"id": _PROVIDER_ID, "type": "authenticated_gateway"},
         "scope": {
             # Jouzu quarantines a complete catalog that replaces a non-empty one
-            # with no offerings.  Declare incomplete while the single offering is
+            # with no offerings.  Declare incomplete while every offering is
             # withheld so stale models are retired instead of left active.
             "complete": bool(offerings),
             "accountScoped": False,
@@ -202,59 +222,32 @@ def build_model_catalog(
                 "api": _API,
             }
         ],
-        "routes": [
-            {
-                "id": _ROUTE_ID,
-                "providerId": _PROVIDER_ID,
-                "compatibilityProfileIds": [_PROFILE_ID],
-            }
-        ],
+        "routes": [{"id": _ROUTE_ID, "providerId": _PROVIDER_ID}],
         "canonicalModels": [],
         "modelOfferings": offerings,
-        "compatibilityProfiles": [_compatibility_profile(effort_levels)],
+        "compatibilityProfiles": list(profiles.values()),
         "matchRules": [],
         "evidence": [],
         "tombstones": [],
         "extensions": {
             "hipengine": {
                 "capabilities_url": "/v1/hipengine/capabilities",
-                "loaded": loaded,
-                **({} if withheld_reason is None else {"reason": withheld_reason}),
+                "withheld": withheld,
             }
         },
     }
 
 
-class ModelCatalogPublisher:
-    """Cache a snapshot until the loaded model's catalog metadata changes."""
+class CatalogRevisions:
+    """Stamp a document with a new revision only when its content changes."""
 
-    def __init__(self, config: ServerConfig, state: Any, context: ResidentContext) -> None:
-        self._config = config
-        self._state = state
-        self._context = context
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._fingerprint: str | None = None
         self._payload: dict[str, Any] = {}
         self._last_sequence = 0
 
-    def _model_loaded(self) -> bool:
-        engine = getattr(self._state, "hipengine_llm", None)
-        readiness = getattr(self._state, "hipengine_readiness", None)
-        return (
-            engine is not None
-            # An engine that has not built its generator cannot say yet what
-            # reasoning controls or image inputs the model has.
-            and getattr(engine, "_text_generator", engine) is not None
-            and bool(getattr(readiness, "model_loaded", True))
-            and getattr(readiness, "status", "ready") == "ready"
-        )
-
-    def payload(self, *, port: int | None) -> dict[str, Any]:
-        document = build_model_catalog(
-            capabilities_payload(self._config, self._state, self._context),
-            catalog_id=catalog_id(port),
-            loaded=self._model_loaded(),
-        )
+    def stamp(self, document: dict[str, Any]) -> dict[str, Any]:
         fingerprint = hashlib.sha256(
             json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -277,3 +270,35 @@ class ModelCatalogPublisher:
             self._fingerprint = fingerprint
             self._last_sequence = sequence
             return self._payload
+
+
+class ModelCatalogPublisher:
+    """Publish the one model this process serves."""
+
+    def __init__(self, config: ServerConfig, state: Any, context: ResidentContext) -> None:
+        self._config = config
+        self._state = state
+        self._context = context
+        self._revisions = CatalogRevisions()
+
+    def _model_loaded(self) -> bool:
+        engine = getattr(self._state, "hipengine_llm", None)
+        readiness = getattr(self._state, "hipengine_readiness", None)
+        return (
+            engine is not None
+            # An engine that has not built its generator cannot say yet what
+            # reasoning controls or image inputs the model has.
+            and getattr(engine, "_text_generator", engine) is not None
+            and bool(getattr(readiness, "model_loaded", True))
+            and getattr(readiness, "status", "ready") == "ready"
+        )
+
+    def payload(self, *, port: int | None) -> dict[str, Any]:
+        capabilities = (
+            capabilities_payload(self._config, self._state, self._context)
+            if self._model_loaded()
+            else None
+        )
+        return self._revisions.stamp(
+            build_model_catalog({self._config.model_id: capabilities}, catalog_id=catalog_id(port))
+        )

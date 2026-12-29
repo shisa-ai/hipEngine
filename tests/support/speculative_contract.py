@@ -341,7 +341,7 @@ def dspine(monkeypatch, tmp_path):
 
 def laguna(monkeypatch, tmp_path):
     import hipengine.generation.laguna_dflash as module
-    from tests.test_integration_generation_laguna_dflash import _identity_tree
+    from tests.test_integration_generation_laguna_dflash import _model_files
 
     drafts = Drafts()
 
@@ -400,12 +400,12 @@ def laguna(monkeypatch, tmp_path):
 
     monkeypatch.setattr(module, "LagunaDFlashResidentDrafter", Drafter)
     monkeypatch.setattr(module, "LagunaDFlashResidentCycle", Cycle)
-    model, cache, snapshot = _identity_tree(tmp_path)
+    model, cache, snapshot = _model_files(tmp_path)
     generator = _bare(
         "laguna_gguf", "LagunaGGUFGenerator", model_path=model, backend="hip_gfx1151", context_length=4096,
         tokenizer=Tokenizer(), repacked_cache_path=cache, _lock=threading.RLock(), _closed=False,
         resident_weights=None, last_generation_outputs=(), last_batch_generation=None,
-        bind_repacked_cache_source_sha256=lambda sha256: None, _prepare_locked=lambda: None,
+        _prepare_locked=lambda: None,
         _open_session_locked=Session)
     provider = module.LagunaDFlashTextProvider(generator, SpeculativeProviderConfig("dflash", snapshot, 4))
     generator._speculative_provider = provider

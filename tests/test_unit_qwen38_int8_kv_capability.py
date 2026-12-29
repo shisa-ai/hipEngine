@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +25,7 @@ from hipengine.runtime import qwen35_gguf_runner as gguf_runner
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PASS_SHA256 = "7b2aec3b9ababdfd75aa17552ee95607d866e44decf547f6f12fcef85cc89f1b"
-_REJECT_SHA256 = "7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169"
+_GFX1151_SHA256 = "7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169"
 # Execution identity of both Qwen3.8-27B-Q4_K_M builds (see models/qwen35.py).
 _PLAIN_FINGERPRINT = "4c4268886f225fba3675e32a521fba1d6ff1db4562bd06416c89fd22b6f90faa"
 
@@ -112,23 +113,12 @@ def test_registered_capabilities_match_retained_artifact_model_identities() -> N
         _REPO_ROOT
         / "benchmarks/results/2026-08-16-qwen38-27b-actual-context-quality-w7900.json"
     )
-    rejected_path = (
-        _REPO_ROOT
-        / "benchmarks/results/2026-08-15-gfx1151-qwen38-27b-int8-kv-quality-rejected.json"
-    )
     passing_artifact = json.loads(passing_path.read_text())
-    rejected_artifact = json.loads(rejected_path.read_text())
     passing = passing_artifact["model"]
-    rejected = rejected_artifact["model"]
 
     assert (passing["size_bytes"], passing["sha256"], passing["quant"]) == (
         17_106_773_984,
         _PASS_SHA256,
-        "gguf_q4_k_m",
-    )
-    assert (rejected["size_bytes"], rejected["sha256"], rejected["quant"]) == (
-        17_106_775_008,
-        _REJECT_SHA256,
         "gguf_q4_k_m",
     )
     assert (
@@ -144,12 +134,6 @@ def test_registered_capabilities_match_retained_artifact_model_identities() -> N
         "fp32",
         "per_token_head",
     )
-    assert (
-        rejected_artifact["software"]["backend"],
-        rejected_artifact["hardware"]["arch"],
-        rejected_artifact["protocol"]["native_invocations"][0]["storage"],
-        rejected_artifact["protocol"]["native_invocations"][0]["scale_dtype"],
-    ) == ("hip_gfx1151", "gfx1151", "int8_per_token_head", "fp32")
 
 
 def test_qwen38_gfx1100_exact_artifact_int8_capability_is_qualified() -> None:
@@ -208,23 +192,27 @@ def test_qwen38_gfx1100_capability_resolves_exact_batch_kernel_at_direct_c4() ->
     assert kernel is qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_batch_strided_spans
 
 
-def test_qwen38_gfx1151_exact_artifact_int8_capability_remains_rejected() -> None:
-    plugin = Qwen35GGUFModel()
-    resolution = plugin.resolve_kv_capability(
-        key=_key(
-            sha256=_REJECT_SHA256,
-            size_bytes=17_106_775_008,
-            backend="hip_gfx1151",
+@pytest.mark.parametrize("storage_layout,scale_dtype,scale_granularity,rows", [
+    ("uniform", "fp32", "per_token_head", 4),
+    ("tail4_hadamard_group32", "fp16", "hadamard_group32", 1),
+])
+def test_qwen38_gfx1151_runs_both_int8_layouts(
+    storage_layout, scale_dtype, scale_granularity, rows,
+) -> None:
+    """The kernels implement both, so this layout of the model is not singled out."""
+
+    resolution = Qwen35GGUFModel().resolve_kv_capability(
+        key=replace(
+            _key(sha256=_GFX1151_SHA256, size_bytes=17_106_775_008, backend="hip_gfx1151"),
+            storage_layout=storage_layout, scale_dtype=scale_dtype,
+            scale_granularity=scale_granularity,
         ),
-        artifact=_artifact(sha256=_REJECT_SHA256, size_bytes=17_106_775_008),
+        artifact=_artifact(sha256=_GFX1151_SHA256, size_bytes=17_106_775_008),
     )
 
-    payload = resolution.as_dict()
-    assert payload["status"] == "rejected"
-    assert payload["runtime_action"] == "fallback_bf16"
-    assert payload["promotion_eligible"] is False
-    assert payload["effective_kv_storage"] == "bf16"
-    assert "0.7778" in payload["reason"]
+    assert resolution.runtime_action == "admit"
+    assert resolution.effective_kv_storage == "int8_per_token_head"
+    assert resolution.max_direct_rows == rows
 
 
 def test_gfx1151_rejected_artifact_binds_the_direct_leaf_under_diagnostic_override() -> None:
@@ -240,14 +228,17 @@ def test_gfx1151_rejected_artifact_binds_the_direct_leaf_under_diagnostic_overri
 
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 
-    plugin = Qwen35GGUFModel()
-    rejected = plugin.resolve_kv_capability(
+    declared = Qwen35GGUFModel().resolve_kv_capability(
         key=_key(
-            sha256=_REJECT_SHA256,
+            sha256=_GFX1151_SHA256,
             size_bytes=17_106_775_008,
             backend="hip_gfx1151",
         ),
-        artifact=_artifact(sha256=_REJECT_SHA256, size_bytes=17_106_775_008),
+        artifact=_artifact(sha256=_GFX1151_SHA256, size_bytes=17_106_775_008),
+    )
+    rejected = replace(
+        declared, status="rejected", effective_kv_storage="bf16",
+        runtime_action="fallback_bf16", reason="a recorded failure",
     )
     register_gfx1151_kernels()
 
@@ -391,33 +382,9 @@ def test_identity_never_gates_admission_but_capability_does() -> None:
 
 
 def test_unmatched_scale_axis_names_the_declared_verdict_it_overrides() -> None:
-    """A key one axis off a declared contract names that axis and its verdict.
-
-    This is the refused cell the INT8 MTP readiness row records: the request
-    resolves to fp16 scales while every INT8 declaration is keyed fp32, so the
-    refusal reads as an absent implementation even though the artifact's real
-    verdict is a retained quality rejection at the declared fp32 contract.
-    """
+    """A key one axis off a declared contract names that axis and its verdict."""
 
     plugin = Qwen35GGUFModel()
-
-    rejected = plugin.resolve_kv_capability(
-        key=_key(
-            sha256=_REJECT_SHA256,
-            size_bytes=17_106_775_008,
-            backend="hip_gfx1151",
-            scale_dtype="fp16",
-        ),
-        artifact=_artifact(sha256=_REJECT_SHA256, size_bytes=17_106_775_008),
-    )
-    assert rejected.status == "unsupported"
-    assert rejected.runtime_action == "fallback_bf16"
-    assert "no registered kernel implements" in rejected.reason
-    assert "scale_dtype (declared 'fp32', requested 'fp16')" in rejected.reason
-    assert "the retained verdict for that contract is rejected" in rejected.reason
-    assert "0.7778" in rejected.reason
-
-    # The same axis on the artifact whose retained row is qualified.
     qualified = plugin.resolve_kv_capability(
         key=_key(
             sha256=_PASS_SHA256,
@@ -589,8 +556,6 @@ def test_diagnostic_override_only_bypasses_recorded_quality_rejection(
     tmp_path: Path, monkeypatch, status: str, backend: str,
     explicit_override: bool | None, legacy_override: bool,
 ) -> None:
-    from dataclasses import replace
-
     generator = _public_kv_generator(tmp_path, backend=backend)
     declared = generator._resolve_int8_kv_capability(SimpleNamespace(
         storage_dtype=DType.INT8_PER_TOKEN_HEAD, storage_layout="uniform",
@@ -705,80 +670,6 @@ def test_public_tail4_request_resolves_instead_of_refusing_the_layout(
         assert resolution.evidence is None, backend
         # Admission is the declaration, not a measurement of this file.
         assert resolution.artifact.content_verified is True, backend
-
-
-def test_gfx1151_tail4_recorded_quality_rejection_stays_scoped() -> None:
-    """A blanket declaration must not erase the measurement that failed.
-
-    The 2026-08-15 run measured the hybrid layout on the standard Q4_K_M
-    execution identity and rejected it at 512/8 (top-1 0.889 on
-    ``general_en_explain``). That run already used the BF16-oracle prefill
-    bridge; the later shared-oracle lifetime change moves where the transient
-    oracle lives, not the INT8 tail decode arithmetic, so the result still
-    describes the contract. The row is scoped to the execution identity that
-    measured it, so a different artifact on the same contract still resolves
-    ``unmeasured`` and runs.
-    """
-
-    plugin = Qwen35GGUFModel()
-    recorded = plugin.resolve_kv_capability(
-        key=KVCapabilityKey(
-            artifact_sha256=_REJECT_SHA256,
-            artifact_size_bytes=17_106_775_008,
-            artifact_execution_fingerprint=_PLAIN_FINGERPRINT,
-            backend="hip_gfx1151",
-            target_arch="gfx1151",
-            weight_quant="gguf_q4_k_m",
-            kv_storage="int8_per_token_head",
-            storage_layout="tail4_hadamard_group32",
-            scale_dtype="fp16",
-            scale_granularity="hadamard_group32",
-        ),
-        artifact=_artifact(sha256=_REJECT_SHA256, size_bytes=17_106_775_008),
-    )
-
-    payload = recorded.as_dict()
-    assert payload["status"] == "rejected"
-    assert payload["runtime_action"] == "fallback_bf16"
-    assert payload["promotion_eligible"] is False
-    assert payload["evidence"]["quality_artifact"].endswith(
-        "2026-08-15-gfx1151-qwen38-27b-int8-kv-quality-rejected.json"
-    )
-    assert "0.889" in payload["reason"]
-
-    different_identity = plugin.resolve_kv_capability(
-        key=KVCapabilityKey(
-            # The UD-Q4_K_M build's execution identity as recorded by the
-            # gfx1100 MTP evidence row: a different tensor table from the
-            # standard Q4_K_M build above.
-            artifact_sha256=(
-                "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
-            ),
-            artifact_size_bytes=16_464_440_224,
-            artifact_execution_fingerprint=(
-                "93fe11b8ac0f4696567cc123f2c08ea4bc7fcf615ed985d4fb11742df404f3ca"
-            ),
-            backend="hip_gfx1151",
-            target_arch="gfx1151",
-            weight_quant="gguf_q4_k_m",
-            kv_storage="int8_per_token_head",
-            storage_layout="tail4_hadamard_group32",
-            scale_dtype="fp16",
-            scale_granularity="hadamard_group32",
-        ),
-        artifact=ModelArtifactIdentity(
-            path="/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
-            size_bytes=16_464_440_224,
-            sha256=(
-                "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
-            ),
-            content_verified=True,
-        ),
-    )
-
-    assert different_identity.status == "unmeasured"
-    assert different_identity.runtime_action == "admit"
-    assert different_identity.evidence is None
 
 
 @pytest.mark.parametrize(

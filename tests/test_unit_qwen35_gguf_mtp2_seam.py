@@ -154,6 +154,7 @@ def test_gfx1100_target_mode_resolves_before_verifier_construction() -> None:
     assert _target_verify_mode_for_context(
         "native", backend="hip_gfx1151", end_position=96,
         target=SimpleNamespace(
+            scratch=SimpleNamespace(max_positions=16384),
             runner=SimpleNamespace(
                 weights=SimpleNamespace(config=SimpleNamespace(is_moe=True)),
             ),
@@ -162,6 +163,7 @@ def test_gfx1100_target_mode_resolves_before_verifier_construction() -> None:
     assert _target_verify_mode_for_context(
         "native", backend="hip_gfx1151", end_position=96,
         target=SimpleNamespace(
+            scratch=SimpleNamespace(max_positions=16384),
             runner=SimpleNamespace(
                 weights=SimpleNamespace(
                     config=SimpleNamespace(is_moe=False),
@@ -186,6 +188,7 @@ def test_gfx1151_dense_native_selection_ignores_quant_identity() -> None:
 
     def _target(*, file_type_name: str, is_moe: bool = False) -> SimpleNamespace:
         return SimpleNamespace(
+            scratch=SimpleNamespace(max_positions=16384),
             runner=SimpleNamespace(
                 weights=SimpleNamespace(
                     config=SimpleNamespace(is_moe=is_moe),

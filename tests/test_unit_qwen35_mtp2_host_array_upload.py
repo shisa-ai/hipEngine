@@ -14,7 +14,6 @@ from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import DeviceBuffer
 from hipengine.generation import qwen35_gguf_mtp2 as mtp2
-from hipengine.generation.qwen35_gguf_moe_mtp2 import Qwen35GGUFMoEMTP2Adapter
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +49,7 @@ def test_mtp2_generation_has_no_synchronous_raw_host_pointer_upload(
     if relative_path.endswith("qwen35_gguf_mtp2.py"):
         assert owning_calls
     else:
-        # The C1 adapter no longer uploads a private C2 accept payload.
+        # The MoE module only configures the shared adapter.
         assert not owning_calls
     for call in owning_calls:
         assert len(call.args) >= 2
@@ -140,11 +139,3 @@ def test_upload_accept_array_rejects_capacity_overflow_before_upload(
         )
 
     assert calls == []
-
-
-def test_legacy_moe_has_no_private_batch_accept_resources() -> None:
-    for name in (
-        "_upload_accept_array", "_batch_accept_resources",
-        "_accept_target_batch_on_device", "_repair_physical_provider",
-    ):
-        assert not hasattr(Qwen35GGUFMoEMTP2Adapter, name)

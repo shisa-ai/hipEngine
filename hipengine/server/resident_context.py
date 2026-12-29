@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import signal
-import threading
 import time
 from typing import Any
 
@@ -95,7 +93,6 @@ class ResidentContext:
         prepare_started = time.perf_counter()
         progress = ModelLoadProgress(self.config.model, start_memory=_device_memory_snapshot())
         prepare_task: asyncio.Task | None = None
-        previous_sigint = None
         try:
             prepare_task = asyncio.create_task(
                 asyncio.to_thread(
@@ -104,17 +101,6 @@ class ResidentContext:
                     sampling_params=sampling,
                 )
             )
-            if threading.current_thread() is threading.main_thread():
-                loop = asyncio.get_running_loop()
-                previous_sigint = signal.getsignal(signal.SIGINT)
-
-                def interrupt_startup(signum, frame) -> None:
-                    del frame
-                    loop.call_soon_threadsafe(prepare_task.cancel)
-                    if callable(previous_sigint):
-                        previous_sigint(signum, None)
-
-                signal.signal(signal.SIGINT, interrupt_startup)
             while not prepare_task.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(prepare_task), timeout=progress.interval)
@@ -169,8 +155,6 @@ class ResidentContext:
             )
             raise
         finally:
-            if previous_sigint is not None:
-                signal.signal(signal.SIGINT, previous_sigint)
             progress.finish()
         if prepared_result is not None:
             self.state.hipengine_effective_max_context_tokens = max(1, int(prepared_result))

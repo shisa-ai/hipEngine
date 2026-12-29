@@ -8,8 +8,6 @@ advertises no performance claim and admits only raw greedy target top-1.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,13 +41,6 @@ from hipengine.speculative.registry import (
     register_speculative_provider,
 )
 
-LAGUNA_DFLASH_TARGET_SHA256 = (
-    "7da520c5f44bc3c79d4eeebfd1151ba7114c5d7568e72a995638417093c5753f"
-)
-LAGUNA_DFLASH_DRAFTER_SHA256 = (
-    "f24f08781c697c19952c02fb2e7e9bdf2071b79a711c2a44b836a74b9b62a1f4"
-)
-LAGUNA_DFLASH_DRAFTER_REVISION = "b0486d1586daa0d56435c508108171fc1c8daff9"
 LAGUNA_DFLASH_CANDIDATE_BUDGET = 4
 LAGUNA_DFLASH_EXECUTION_PATH = "laguna_dflash_b4_c1"
 LAGUNA_DFLASH_ECONOMICS_EVIDENCE = (
@@ -127,10 +118,10 @@ class LagunaDFlashTextProvider:
         self._cycle: LagunaDFlashResidentCycle | None = None
         self._load_seconds: float | None = None
         self._closed = False
-        self._validate_identities()
-        self.target.bind_repacked_cache_source_sha256(
-            LAGUNA_DFLASH_TARGET_SHA256
-        )
+        # Fail before the target loads. The drafter checks its own geometry
+        # against the target, and the loader checks a repacked cache's source.
+        if not self.drafter_model.is_dir():
+            raise FileNotFoundError(f"Laguna DFlash drafter not found: {self.drafter_model}")
 
     def create_child(self, request: GenerationRequest) -> "_LagunaDFlashChild":
         self._check_open()
@@ -154,14 +145,11 @@ class LagunaDFlashTextProvider:
             "exactness_mode": "target_corrected_greedy",
             **self.controls.as_capabilities(),
             "target": {
-                "model": "poolside/Laguna-S-2.1-GGUF",
-                "sha256": LAGUNA_DFLASH_TARGET_SHA256,
+                "model": Path(self.target.model_path).name,
                 "quant": "Q4_K_M",
             },
             "drafter": {
-                "model": "poolside/Laguna-S-2.1-DFlash",
-                "revision": LAGUNA_DFLASH_DRAFTER_REVISION,
-                "sha256": LAGUNA_DFLASH_DRAFTER_SHA256,
+                "model": self.drafter_model.name,
                 "dtype": "bf16",
             },
             "fallback_reason": LAGUNA_DFLASH_FALLBACK_REASON,
@@ -335,10 +323,6 @@ class LagunaDFlashTextProvider:
         blockers = list(self.controls.unsupported(request))
         if request.kv_storage not in {"auto", "bf16"}:
             blockers.append("kv_storage")
-        if request.kv_scale_dtype != "fp16":
-            blockers.append("kv_scale_dtype")
-        if request.kv_scale_granularity != "per_token_head":
-            blockers.append("kv_scale_granularity")
         if blockers:
             raise NotImplementedError(
                 "Laguna DFlash supports raw greedy BF16 c=1 only; "
@@ -560,51 +544,6 @@ class LagunaDFlashTextProvider:
             self._close_locked(suppress_errors=True)
             raise
 
-    def _validate_identities(self) -> None:
-        cache = self.target.repacked_cache_path
-        if cache is None:
-            raise ValueError(
-                "Laguna DFlash requires the source-bound sibling repacked cache"
-            )
-        manifest_path = Path(cache) / "manifest.json"
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            target_sha = str(manifest["source"]["sha256"])
-        except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise ValueError(
-                "Laguna DFlash target cache manifest lacks source SHA-256"
-            ) from exc
-        if target_sha != LAGUNA_DFLASH_TARGET_SHA256:
-            raise ValueError(
-                "Laguna DFlash target SHA-256 does not match the admitted Q4_K_M"
-            )
-        model_file = self.drafter_model / "model.safetensors"
-        if not model_file.is_file():
-            raise FileNotFoundError(
-                f"Laguna DFlash model.safetensors not found: {model_file}"
-            )
-        resolved = model_file.resolve()
-        content_addressed = (
-            resolved.name == LAGUNA_DFLASH_DRAFTER_SHA256
-            and resolved.parent.name == "blobs"
-        )
-        if not content_addressed and _sha256_file(resolved) != LAGUNA_DFLASH_DRAFTER_SHA256:
-            raise ValueError(
-                "Laguna DFlash drafter SHA-256 does not match the pinned artifact"
-            )
-        snapshot_revision = (
-            self.drafter_model.name
-            if self.drafter_model.parent.name == "snapshots"
-            else None
-        )
-        if (
-            snapshot_revision is not None
-            and snapshot_revision != LAGUNA_DFLASH_DRAFTER_REVISION
-        ):
-            raise ValueError(
-                "Laguna DFlash drafter revision does not match the pinned artifact"
-            )
-
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("Laguna DFlash public provider is closed")
@@ -736,14 +675,6 @@ class _LagunaDFlashChild:
             raise errors[0]
 
 
-def _sha256_file(path: Path, *, chunk_bytes: int = 8 << 20) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(chunk_bytes):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def make_laguna_dflash_text_provider(
     *,
     target_generator: LagunaGGUFGenerator,
@@ -767,12 +698,9 @@ register_speculative_provider(
 
 __all__ = [
     "LAGUNA_DFLASH_CANDIDATE_BUDGET",
-    "LAGUNA_DFLASH_DRAFTER_REVISION",
-    "LAGUNA_DFLASH_DRAFTER_SHA256",
     "LAGUNA_DFLASH_ECONOMICS_EVIDENCE",
     "LAGUNA_DFLASH_EXECUTION_PATH",
     "LAGUNA_DFLASH_FALLBACK_REASON",
-    "LAGUNA_DFLASH_TARGET_SHA256",
     "LagunaDFlashTextProvider",
     "make_laguna_dflash_text_provider",
 ]

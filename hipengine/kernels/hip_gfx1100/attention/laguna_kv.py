@@ -597,7 +597,7 @@ _SYMBOL_SWA_UNION_SOFTMAX_WAVE_ROWS_F32 = (
 _LAGUNA_KV_HEADS = 8
 _LAGUNA_HEAD_DIM = 128
 _GLOBAL_BLOCK_SIZE = 256
-_MAX_EAGER_GLOBAL_CONTEXT = 4096
+LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT = 4096
 
 
 def plan_laguna_kv_attention_build(
@@ -1523,7 +1523,7 @@ def laguna_global_attention_decode_bf16_spans(
     capacity = _check_global_spans(spans, num_kv_heads, head_dim)
     if int(max_context_len) != capacity:
         raise ValueError("max_context_len must equal the global span capacity")
-    if capacity > _MAX_EAGER_GLOBAL_CONTEXT:
+    if capacity > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
         raise ValueError("eager Laguna global attention currently supports at most 4096 tokens")
     _check_laguna_attention_shape(num_q_heads, num_kv_heads, head_dim)
     library = library or build_laguna_kv_attention(load=True)
@@ -1592,7 +1592,7 @@ def laguna_global_attention_decode_single_page_bf16_spans(
     capacity = _check_global_spans(spans, num_kv_heads, head_dim)
     if int(max_context_len) != capacity:
         raise ValueError("max_context_len must equal the global span capacity")
-    if capacity > _MAX_EAGER_GLOBAL_CONTEXT:
+    if capacity > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
         raise ValueError("eager Laguna global attention currently supports at most 4096 tokens")
     _check_laguna_attention_shape(num_q_heads, num_kv_heads, head_dim)
     if int(num_q_heads) != 48:
@@ -1679,7 +1679,7 @@ def laguna_global_attention_decode_single_page_softplus_gate_bf16_spans(
     capacity = _check_global_spans(spans, num_kv_heads, head_dim)
     if int(max_context_len) != capacity:
         raise ValueError("max_context_len must equal the global span capacity")
-    if capacity > _MAX_EAGER_GLOBAL_CONTEXT:
+    if capacity > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
         raise ValueError("eager Laguna global attention currently supports at most 4096 tokens")
     _check_laguna_attention_shape(num_q_heads, num_kv_heads, head_dim)
     if int(num_q_heads) != 48:
@@ -3604,7 +3604,7 @@ def laguna_global_attention_prefill_bf16_spans(
     _check_prefill_rows(spans, rows, capacity)
     if int(max_context_len) != capacity:
         raise ValueError("max_context_len must equal the global span capacity")
-    if capacity > _MAX_EAGER_GLOBAL_CONTEXT:
+    if capacity > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
         raise ValueError("Laguna global prefill currently supports at most 4096 tokens")
     _check_laguna_attention_shape(num_q_heads, num_kv_heads, head_dim)
     library = library or build_laguna_kv_attention(load=True)
