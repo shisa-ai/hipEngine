@@ -169,11 +169,12 @@ def test_claims_reserve_the_deepest_admitted_chain(counts, most, rows):
     assert claims["provider"].units_by_pool() == {"gguf_mtp2.provider_rows": rows[1]}
 
 
-def test_a_longer_graph_follows_the_context():
-    """A graph of another context bucket is captured again, and a place that fits none is skipped."""
+def test_an_outdated_graph_is_captured_again():
+    """A graph of another context bucket or of other buffers is replaced, and a place that fits none is skipped."""
     from hipengine.runtime.gguf_native_spec_cycle import NativeSpecTargetGraphUnsupportedError
 
-    for reason in ("target_graph_configuration_miss", "target_graph_context_bucket_miss"):
+    for reason in ("target_graph_configuration_miss", "target_graph_context_bucket_miss",
+                   "target_graph_binding_generation_miss"):
         assert _extend(0.9, reasons=[reason]) == (5, [("capture", 6), ("read",), ("extend", 77, 2)])
     state = SimpleNamespace(request_id=0, verifier=_Verifier(["target_graph_context_bucket_miss"]))
 

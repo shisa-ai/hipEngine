@@ -163,10 +163,11 @@ CONFIDENT_EXTRA_DRAFTS = 2
 CONFIDENT_CHAIN_PROBABILITY = 0.6
 
 
-# The longer graphs are missing at first, and each serves one context bucket.
-_GRAPH_IS_FOR_ANOTHER_CONTEXT = frozenset((
-    "target_graph_not_cached", "target_graph_configuration_miss", "target_graph_context_bucket_miss"))
-# A lone greedy request copies this many tokens from earlier text that goes on as its answer does.
+# A graph is missing at first, serves one context bucket, and holds the addresses of the session's buffers.
+_GRAPH_IS_OUTDATED = frozenset((
+    "target_graph_not_cached", "target_graph_configuration_miss", "target_graph_context_bucket_miss",
+    "target_graph_binding_generation_miss"))
+# A lone request copies this many tokens from earlier text that goes on as its answer does.
 COPIED_DRAFTS = 7
 
 
@@ -3630,7 +3631,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         verifier, accept = state.verifier, {"sampled": True} if sampled else {}
         if verifier.device_proposal_ready(budget, remaining_decode=remaining_decode, **accept):
             return True
-        if not capture or verifier.last_device_proposal_fallback_reason not in _GRAPH_IS_FOR_ANOTHER_CONTEXT:
+        if not capture or verifier.last_device_proposal_fallback_reason not in _GRAPH_IS_OUTDATED:
             return False
         from hipengine.runtime.gguf_native_spec_cycle import NativeSpecTargetGraphUnsupportedError
 
