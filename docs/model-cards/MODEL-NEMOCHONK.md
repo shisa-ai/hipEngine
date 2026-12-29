@@ -112,6 +112,12 @@ libraries, 2026-12-18) against the pinned snapshot above:
   batched-versus-serial resident AR/MTP generation and radix prefix reuse).
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
+- Drafting on 2026-12-29 (`gfx1151`): a lone request drafts up to five tokens by the
+  head's own probability and copies up to seven where text repeats. The server drafts
+  for requests that do not ask while at most two run. Served alone: Nano 49.4 -> 66.2
+  tok/s, ternary Flash 15.6 -> 28.4
+  ([measurements](../../benchmarks/experiments/2026-12-29-nemochonk-unasked-drafts-w8Jd5TnGq3Ra.md),
+  [how it works](../reference/DRAFTING.md)).
 - Exact LM-head screening (`acc186435`): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16

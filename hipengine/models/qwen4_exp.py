@@ -229,7 +229,7 @@ class Qwen4ExpGGUFModel:
         """Find a DFlash2 drafter shipped beside the target, for a load without an MTP head.
 
         The head is the default where both exist: with UD-Q4_K_XL on a W7900 it
-        was faster on 9 of 10 prompts. On gfx1151 DFlash2 was 6 % faster over nine
+        was faster on 9 of 10 prompts. On gfx1151 DFlash2 was 11 % faster over nine
         short prompts and 10 % slower on answers about a long document.
         """
 

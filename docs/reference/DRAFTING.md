@@ -50,7 +50,7 @@ not been measured with it.
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | none: the target checks one row at a time, so a copy saves only the draft | fixed |
-| PARO MTP | none: not tried | fixed |
+| PARO MTP | none: its session holds four checked rows, and its checks can already choose other tokens than single steps do, so deeper ones need a quality check first | fixed, up to 3 |
 
 The measurements are in `benchmarks/experiments/2026-12-29-*`.
 

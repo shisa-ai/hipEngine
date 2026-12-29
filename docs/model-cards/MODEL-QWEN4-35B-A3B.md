@@ -34,8 +34,8 @@ to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter wit
 on `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
 
 On a Radeon 8060S (`gfx1151`) with UD-Q4_K_XL, DFlash2 decodes nine short prompts at
-89.7 tok/s against 84.3 for the MTP head: faster on code, math, JSON and quoting,
-slower on a story. Answers about a 5,300-token document start 0.4 to 0.6 s sooner and
+94.0 tok/s against 84.3 for the MTP head: faster on code, math, JSON, quoting and
+Japanese, slower on a story. Answers about a 5,300-token document start 0.4 to 0.6 s sooner and
 then decode about 10 % slower
 ([measurements](../../benchmarks/experiments/2026-12-29-qwen4-dflash2-gfx1151-t4Lq9WcVx2Ns.md)).
 
