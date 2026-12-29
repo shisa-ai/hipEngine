@@ -371,7 +371,7 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
         )
         assert decision.admitted
         assert decision.selected_candidate_count == 3
-        assert not decision.automatic_eligible
+        assert decision.automatic_eligible
         sampled = generator.resolve_speculative_mtp_serving_plan(
             realized_group_rows=1,
             sampling_mode="sampled",
@@ -901,7 +901,8 @@ def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
             row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3
         )
     implementation = NEMOCHONK.speculative_mtp_serving_implementations[0]
-    assert implementation.automatic_eligible is False
+    # The runner drafts unasked only while at most two requests run.
+    assert implementation.automatic_eligible is True
     decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(
         key=SpeculativeMTPServingKey(
             artifact_sha256=None,
@@ -921,7 +922,7 @@ def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
         request_mode="explicit",
     )
     assert decision.admitted is True
-    assert decision.automatic_eligible is False
+    assert decision.automatic_eligible is True
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

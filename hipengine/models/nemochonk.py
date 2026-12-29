@@ -720,8 +720,8 @@ class NemochonkModel:
     # evidence (benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json)
     # measured adaptive MTP at 1.10-1.71x AR on all-accepted prompts and
     # 0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths
-    # 5-7 below AR, width 8 1.00x). Automatic serving therefore stays off;
-    # explicit requests admit on this capability declaration.
+    # 5-7 below AR, width 8 1.00x). So the resident runner drafts for a request
+    # that did not ask only while at most two run (``_may_draft_unasked``).
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
@@ -733,7 +733,7 @@ class NemochonkModel:
             max_group_rows=8,
             group_rejection_reason="nemochonk_mtp_group_above_capacity",
             sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
-            automatic_eligible=False,
+            automatic_eligible=True,
         ),
     )
 

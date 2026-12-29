@@ -159,13 +159,15 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151 | bf16 | 1–8 active requests, depth 1–3 | greedy_fast, processed_argmax, sampled | No: mixed batches can be slower than AR | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Yes, while at most two requests run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
 MTP/target hidden rows and verification logits on the device, perform row
-argmax in a split GPU kernel, and adapt the candidate depth between the
-checkpoint depth 3 and depth 1 from recent draft acceptance; sampled and
+argmax in a split GPU kernel. A lone request drafts up to five tokens, as long
+as the head is sure of them, and copies up to seven where text repeats
+([Drafting](reference/DRAFTING.md)). Several requests share a depth between 3
+and 1, chosen from recent draft acceptance. Sampled and
 processed-argmax requests keep host logits for their sampler. Short
 real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
 and sampled 16-token requests. At widths 4–7, a row can revert to AR if

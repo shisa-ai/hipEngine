@@ -6089,3 +6089,59 @@ def test_requests_share_a_kv_pool_smaller_than_their_contexts(tmp_path: Path, mo
     actual, most = generate(together=True)
     assert actual == expected
     assert 2 <= most < 6
+
+
+def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_path: Path):
+    from dataclasses import replace
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    generator = NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+        backend="hip_gfx1151", context_length=128)
+    first, second, third = (
+        GenerationRequest(prompts=(prompt,), max_tokens=24, temperature=0.0, top_p=1.0, ignore_eos=True)
+        for prompt in (tuple(range(5, 17)), tuple(range(20, 32)), tuple(range(40, 52))))
+    unasked = lambda request, **fields: replace(request, speculative_mtp_automatic=True, **fields)
+    drafts = lambda output: (output.telemetry.diagnostics or {}).get("specdec2_mtp2")
+    adapter = None
+    try:
+        adapter = SubmitPollTextGenerator(
+            generator, capacity=3, config=EngineLoopConfig(max_active_requests=3, max_prefill_chunk_tokens=16))
+
+        def finish(submission):
+            for _ in range(400):
+                if adapter.generation_complete(submission):
+                    return adapter.take_result(submission)[0]
+                adapter.poll(max_ticks=1)
+            raise AssertionError("the request stalled")
+
+        plain = [adapter.generate_detailed(request)[0].generated_token_ids for request in (first, second, third)]
+        alone = finish(adapter.submit_speculative_detailed(unasked(first)))
+        assert alone.generated_token_ids == plain[0]
+        assert drafts(alone)["cycles"] >= 1 and drafts(alone)["first_fallback_position"] is None
+        for asks in (False, True):
+            pair = [adapter.submit_speculative_detailed(unasked(request)) for request in (first, second)]
+            for _ in range(4):
+                adapter.poll(max_ticks=1)
+            pair.append(adapter.submit_speculative_detailed(third if asks else unasked(third)))
+            outputs = [finish(submission) for submission in pair]
+            assert [output.generated_token_ids for output in outputs] == plain
+            for output in outputs[:2]:  # They drafted until the third came.
+                assert (drafts(output)["first_fallback_position"] or 0) > 1
+            assert bool(drafts(outputs[2])) == asks
+            assert not asks or drafts(outputs[2])["first_fallback_position"] is None
+        # Drafting cannot serve this one, and nobody asked for it.
+        scored = finish(adapter.submit_speculative_detailed(unasked(first, logprobs=True)))
+        assert scored.generated_token_ids == plain[0] and scored.token_logprobs and not drafts(scored)
+    finally:
+        if adapter is not None:
+            adapter.close()
+        generator.close()

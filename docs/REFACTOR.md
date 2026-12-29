@@ -773,3 +773,15 @@ Done when: the two scripts and the test choose their arm by an explicit argument
 same routes as `production` or is removed, and the three environment reads are gone. Run
 `scripts/inkling2_gguf_task_check.py <model> --backend <backend> --reverse` on both backends; its
 twelve requests in a row also guard against state left over from an earlier request.
+
+### R0538 — One lookup for repeated text in NemoChonk
+
+Owner: `hipengine/generation/nemochonk.py`.
+
+Scope: `hipengine/generation/nemochonk_suffix.py` (`SuffixDrafter`) is a second lookup for text that
+repeats. Only the two direct loops of `NemochonkGenerator` use it, which `LLM.generate()` and
+`hipengine serve` do not reach. The served loop uses `CopyDrafts` from
+`hipengine/speculative/draft_policy.py` ([Drafting](reference/DRAFTING.md)).
+
+Done when: the direct loops use `CopyDrafts` or are removed, `nemochonk_suffix.py` and
+`tests/test_unit_nemochonk_suffix.py` are gone, and `tests/test_gpu_nemochonk.py` passes.

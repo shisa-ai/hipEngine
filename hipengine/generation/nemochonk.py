@@ -99,6 +99,7 @@ _WIDE_PREFILL_TOKENS = 4096
 # How deep a lone request drafts, from the probabilities of the draft head.
 _CHAIN = ChainPolicy()
 # Most tokens that a lone request copies from earlier text for one check.
+_UNASKED_DRAFT_ROWS = 2  # Most running requests with which one that did not ask for drafts gets them.
 _COPIED_DRAFTS = 7
 
 
@@ -1853,10 +1854,8 @@ class NemochonkGenerator:
             blockers.append("resident session with multiple prompts")
         if (
             not speculative
-            and (
-                request.speculative_mtp_static_eligibility is not None
-                or request.speculative_mtp_automatic
-            )
+            and request.speculative_mtp_static_eligibility is not None
+            and not request.speculative_mtp_automatic  # Such a request can be decoded plainly.
         ):
             blockers.append("speculative MTP")
         if request.kv_storage not in {"auto", "bf16"}:
@@ -2132,11 +2131,9 @@ class NemochonkResidentModelRunner:
         prompt_rows: Sequence[Sequence[int]],
     ) -> None:
         self.prepare()
-        speculative_request = (
-            request.speculative_mtp_static_eligibility is not None
-            or request.speculative_mtp_automatic
-        )
-        self.generator._validate_request(request, speculative=speculative_request)
+        self.generator._validate_request(request, speculative=(
+            request.speculative_mtp_static_eligibility is not None and not request.speculative_mtp_automatic
+        ))
         ids = tuple(int(request_id) for request_id in request_ids)
         prompts = tuple(tuple(int(token) for token in row) for row in prompt_rows)
         if len(ids) != len(request.prompts) or len(prompts) != len(ids):
@@ -2174,6 +2171,21 @@ class NemochonkResidentModelRunner:
             return 0
         return max(1, min(int(mtp.depth), max(1, int(request.max_tokens))))
 
+    def _may_draft_unasked(self, row: _NemochonkResidentRow) -> bool:
+        """Whether drafts help a request that did not ask for them: only while few are running.
+
+        Speed with drafts over speed without on gfx1151, for one to four requests: Nano
+        1.43, 0.99, 0.72 and 0.65; ternary Flash 1.61, 1.46, 1.14 and 1.11.
+        """
+
+        if len(self._rows) > _UNASKED_DRAFT_ROWS:
+            return False
+        try:
+            self.generator._validate_request(row.request, speculative=True)
+        except NotImplementedError:
+            return False
+        return True
+
     def register_speculative_request(
         self,
         request_id: int,
@@ -2183,6 +2195,8 @@ class NemochonkResidentModelRunner:
     ) -> None:
         del static_eligibility
         row = self._row(request_id)
+        if row.request.speculative_mtp_automatic and not self._may_draft_unasked(row):
+            return  # The row is decoded plainly.
         self.generator._validate_request(row.request, speculative=True)
         mtp = self.generator.spec.mtp
         if mtp is None:
@@ -2506,6 +2520,12 @@ class NemochonkResidentModelRunner:
         mtp_runner = self._mtp_runner
         if mtp_runner is None:
             raise RuntimeError("NemoChonk speculative decode has no MTP runner")
+        unasked = [row for row in rows if row.request.speculative_mtp_automatic] if len(self._rows) > _UNASKED_DRAFT_ROWS else []
+        if unasked:
+            asked = [row for row in rows if not row.request.speculative_mtp_automatic]
+            if asked:
+                self._run_speculative_cycles(asked, device)
+            rows = unasked
         spec = self.generator.spec
         hidden = spec.hidden_size
         # Each item is [row, candidates, budget, current_mtp_position].
@@ -2535,11 +2555,12 @@ class NemochonkResidentModelRunner:
             # matches or beats depth 3 even with perfect acceptance.
             group_depth = 1
         if active_rows and any(
-            bool(row.depth_controller and row.depth_controller.ar_fallback)
+            bool(unasked or row.depth_controller and row.depth_controller.ar_fallback)
             for row, _ in active_rows
         ):
             # One row below the AR-fallback acceptance floor makes the shared
-            # target-only cycle faster than verifying drafts for the batch.
+            # target-only cycle faster than verifying drafts for the batch. Rows
+            # that did not ask for drafts stop here once there are too many.
             for row, _ in active_rows:
                 if row.depth_controller is not None:
                     row.depth_controller.ar_fallback = True
