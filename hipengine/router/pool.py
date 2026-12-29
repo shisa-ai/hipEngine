@@ -479,16 +479,18 @@ class ModelPool:
                 if model.evictable and now - model.last_used >= limit:
                     self._start_stop(model)
 
-    def begin_close(self) -> float:
+    def begin_close(self, *, cancel: bool = False) -> float:
         """Refuse new work, give up loads, and return when the last request ends.
 
-        Running requests keep their model's shutdown grace.
+        Running requests keep their model's shutdown grace, unless ``cancel``.
         """
 
         longest = 0.0
         for model in self.models.values():
             if model.state is State.LOADING and model.bring_up is not None:
                 model.bring_up.cancel()
+            elif cancel:
+                self._abort_exchanges(model)
             elif model.exchanges and not self.closing:
                 grace = model.spec.shutdown_grace_seconds
                 longest = max(longest, grace)

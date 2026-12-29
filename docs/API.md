@@ -1871,7 +1871,10 @@ slow enough to fill that model-loop buffer, its row is cancelled with
 `budget_pressure=client_backpressure` rather than stalling its neighbors.
 On process shutdown, admission closes and work drains for
 `HIPENGINE_SHUTDOWN_GRACE_SECONDS` (default 5.0) before cooperative cancellation
-and long-lived runner close. Set `HIPENGINE_MAX_CHAT_SESSIONS` or
+and long-lived runner close. Ctrl-C and SIGTERM both do this and exit with
+status 0. A second Ctrl-C cancels the running requests without waiting for the
+grace period; a third ends the process at once. A model that is still loading is
+abandoned, not finished. Set `HIPENGINE_MAX_CHAT_SESSIONS` or
 `--max-chat-sessions` to cap app-local chat transcript sessions. When a
 rejecting admission cap is full, new work fails before enqueue/generation with
 HTTP 429 `engine_busy` and `Retry-After: 1`; rejected requests do not allocate

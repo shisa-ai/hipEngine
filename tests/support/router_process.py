@@ -29,6 +29,8 @@ def _serve(argv: list[str]) -> int:
 
 
 def _worker(argv: list[str]) -> int:
+    import atexit
+
     import hipengine.server.api as api
     from hipengine.generation import GenerationOutput
     from hipengine.server.__main__ import main
@@ -40,6 +42,9 @@ def _worker(argv: list[str]) -> int:
         with journal.open("a", encoding="utf-8") as stream:
             stream.write(text + "\n")
 
+    # Stands for what waits for the GPU at exit; a signal that kills skips it.
+    atexit.register(note, "exit handlers ran")
+
     class Engine(FakeLLM):
         def __init__(self, model: str, **options) -> None:
             super().__init__(**options)
@@ -49,6 +54,15 @@ def _worker(argv: list[str]) -> int:
                 time.sleep(3)
             if "broken" in self.name:
                 raise ValueError("weights are damaged")
+
+        def prepare(self, **options):
+            if "endless" in self.name:
+                note(f"prepare {self.name}")
+                time.sleep(60)
+            return super().prepare(**options)
+
+        def close(self) -> None:
+            note(f"close {self.name}")
 
         def generate_detailed(self, prompts, sampling_params):
             return [GenerationOutput(text="hello") for _ in prompts]

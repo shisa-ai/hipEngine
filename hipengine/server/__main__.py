@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import logging
 import os
 import signal
+import socket
 import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import FrameType
+
+import uvicorn
 
 from hipengine.execution_profiles import EXECUTION_PROFILE_ENV, ExecutionProfile
 from hipengine.kvcache import (
@@ -18,10 +24,14 @@ from hipengine.kvcache import (
 )
 from hipengine.kvcache.dms_config import DMSConfig
 from hipengine.server.api import create_app
+from hipengine.server.batcher import _GenerationBatcher
 from hipengine.server.config import ServerConfig
+from hipengine.server.http_server import HTTPServer
 from hipengine.server.log_style import COLOR_MODES, build_log_config
-from hipengine.server.ready_file import clear_ready_file, publish_ready_file
+from hipengine.server.ready_file import clear_ready_file
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
+
+_LOGGER = logging.getLogger("uvicorn.error")  # The server's own log.
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -539,6 +549,54 @@ def _exit_with_supervisor(grace_seconds: float) -> None:
     threading.Thread(target=watch, name="supervisor-watch", daemon=True).start()
 
 
+# How long a cancelled request may take to close its connection.
+_CANCELLED_SECONDS = 5.0
+
+
+class _ModelServer(HTTPServer):
+    """Serves one loaded model."""
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        ready_file: Path | None,
+        *,
+        batcher: _GenerationBatcher,
+        grace_seconds: float,
+    ) -> None:
+        super().__init__(config, ready_file)
+        self._batcher = batcher
+        self._grace_seconds = grace_seconds
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        if not self.started:
+            # It serves nothing yet, so there is nothing to finish, and a model
+            # load cannot be interrupted any other way.
+            self.die(sig)
+        super().handle_exit(sig, frame)
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        # uvicorn tells the application to stop only once every connection has closed,
+        # and a stream keeps its connection open until it ends.
+        ending = asyncio.create_task(self._end_requests())
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            ending.cancel()
+
+    async def _end_requests(self) -> None:
+        deadline = time.monotonic() + self._grace_seconds
+        while not self.hurried and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        await self._batcher.shutdown(grace_seconds=0)
+        await asyncio.sleep(_CANCELLED_SECONDS)
+        if self.server_state.connections:
+            # The client stopped reading, or the request is still loading the model,
+            # which cannot be interrupted. Closing a model that loads is not safe.
+            _LOGGER.warning("Requests did not end after they were cancelled; exiting anyway")
+            self.die(signal.SIGTERM)
+
+
 def _report_failure(path: str, failure: BaseException) -> None:
     """Tell the supervisor why this worker never started serving."""
 
@@ -550,7 +608,10 @@ def _report_failure(path: str, failure: BaseException) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.supervisor_status is None:
-        return _run(args)
+        try:
+            return _run(args)
+        except KeyboardInterrupt:  # Ctrl-C before the server handles it.
+            return 130
     _exit_with_supervisor(args.shutdown_grace_seconds)
     try:
         return _run(args)
@@ -612,25 +673,6 @@ def _run(args: argparse.Namespace) -> int:
     ready_file_path = None if not config.ready_file else Path(config.ready_file).expanduser()
     clear_ready_file(ready_file_path)
     app = create_app(config, manage_ready_file=False)
-    try:
-        import uvicorn
-    except Exception as exc:  # pragma: no cover - dependency guard
-        raise RuntimeError("uvicorn is required; reinstall hipengine with its default dependencies") from exc
-
-    class _ReadyFileServer(uvicorn.Server):
-        """Publish the ready file only after the listening socket exists."""
-
-        async def startup(self, sockets=None) -> None:
-            await super().startup(sockets=sockets)
-            if self.started:
-                publish_ready_file(ready_file_path)
-
-        async def shutdown(self, sockets=None) -> None:
-            try:
-                await super().shutdown(sockets=sockets)
-            finally:
-                clear_ready_file(ready_file_path)
-
     server_config = uvicorn.Config(
         app,
         host=args.host,
@@ -641,7 +683,12 @@ def _run(args: argparse.Namespace) -> int:
         log_level=args.log_level,
         log_config=build_log_config(mode=args.log_color),
     )
-    server = _ReadyFileServer(config=server_config)
+    server = _ModelServer(
+        server_config,
+        ready_file_path,
+        batcher=app.state.hipengine_generation_batcher,
+        grace_seconds=config.shutdown_grace_seconds,
+    )
     try:
         server.run()
     finally:

@@ -53,7 +53,10 @@ def _until(check, *, timeout: float = 20.0):
 
 
 class Router:
-    def __init__(self, root: Path, *argv: str, gpus: int = 2, port: int | None = None) -> None:
+    def __init__(
+        self, root: Path, *argv: str, gpus: int = 2, port: int | None = None,
+        command: str = "serve",
+    ) -> None:
         self.port = port or _free_port()
         self.journal = root / "journal"
         self.journal.touch()
@@ -67,7 +70,7 @@ class Router:
             "PYTHONPATH": str(REPO),
         }
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "tests.support.router_process", "serve", *argv,
+            [sys.executable, "-m", "tests.support.router_process", command, *argv,
              "--port", str(self.port), "--ready-file", str(root / "ready")],
             cwd=REPO, env=self.env, stdout=self.log.open("wb"), stderr=subprocess.STDOUT,
         )
@@ -417,6 +420,89 @@ def test_interrupting_the_first_load_ends_serve_and_its_workers(start, root) -> 
     assert time.monotonic() - started < 5
     assert workers and not any(map(_alive, workers))
     assert not (root / "ready").exists()
+
+
+@pytest.mark.parametrize("command", ["serve", "worker"])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_stops_the_server_cleanly(start, root, command, sig) -> None:
+    server = start("--model", "/m/one", command=command).wait_ready()
+    server.process.send_signal(sig)
+    assert server.process.wait(20) == 0
+    assert "Traceback" not in server.log.read_text()
+    # The router stops its worker with SIGTERM, so this holds for both.
+    assert server.journal.read_text().splitlines()[-2:] == ["close one", "exit handlers ran"]
+    assert not (root / "ready").exists()
+
+
+def test_a_worker_gives_streams_their_grace_and_no_more(start) -> None:
+    worker = start(
+        "--model", "/m/one", "--shutdown-grace-seconds", "1", command="worker"
+    ).wait_ready()
+    connection, response = worker.open_stream("/m/one")
+    started = time.monotonic()
+    worker.process.send_signal(signal.SIGINT)
+    with closing(connection):
+        tail = response.read()
+    assert b"tick" in tail
+    assert worker.process.wait(20) == 0
+    assert 1 <= time.monotonic() - started < 5
+    assert "Traceback" not in worker.log.read_text()
+
+
+@pytest.mark.parametrize("command", ["serve", "worker"])
+def test_a_second_interrupt_cancels_requests_but_still_closes_the_model(start, command) -> None:
+    server = start(
+        "--model", "/m/one", "--shutdown-grace-seconds", "60", command=command
+    ).wait_ready()
+    connection, response = server.open_stream("/m/one")
+    started = time.monotonic()
+    server.process.send_signal(signal.SIGINT)
+    _until(lambda: "Waiting for connections to close" in server.log.read_text())
+    assert server.process.poll() is None
+    server.process.send_signal(signal.SIGINT)
+    with closing(connection):
+        response.read()
+    assert server.process.wait(20) == 0
+    assert time.monotonic() - started < 5
+    assert "Traceback" not in server.log.read_text()
+    assert server.journal.read_text().splitlines()[-2:] == ["close one", "exit handlers ran"]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_ends_a_loading_worker_at_once(start, root, sig) -> None:
+    worker = start("--model", "/m/slowload", command="worker")
+    _until(lambda: "load slowload" in worker.journal.read_text())
+    started = time.monotonic()
+    worker.process.send_signal(sig)
+    assert worker.process.wait(20) == -sig
+    assert time.monotonic() - started < 2
+    assert "Traceback" not in worker.log.read_text()
+    assert not (root / "ready").exists()
+
+
+@pytest.mark.parametrize("interrupts", [1, 3])
+def test_a_request_that_loads_the_model_cannot_hold_up_the_exit(start, interrupts) -> None:
+    worker = start(
+        "--model", "/m/endless", "--no-eager-load", "--shutdown-grace-seconds", "0.5",
+        command="worker",
+    ).wait_ready()
+    connection = http.client.HTTPConnection("127.0.0.1", worker.port, timeout=40)
+    with closing(connection):
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}]})
+        connection.request("POST", "/v1/chat/completions", body, {
+            "Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
+        })
+        _until(lambda: "prepare endless" in worker.journal.read_text())
+        started = time.monotonic()
+        for _ in range(interrupts):
+            worker.process.send_signal(signal.SIGINT)
+            time.sleep(0.2)
+        # The third Ctrl-C does not wait; one alone is given the grace, then a little more.
+        assert worker.process.wait(20) == (-signal.SIGINT if interrupts == 3 else -signal.SIGTERM)
+    assert time.monotonic() - started < (2 if interrupts == 3 else 9)
+    # Without a real model file, starting up logs one of its own.
+    assert "Traceback" not in worker.log.read_text().split("Application startup complete", 1)[1]
+    assert "close endless" not in worker.journal.read_text()
 
 
 def test_chat_client_picks_the_loaded_model(start, monkeypatch) -> None:

@@ -30,8 +30,9 @@ from hipengine.router.spec import (
     model_spec,
     reject_router_options,
 )
+from hipengine.server.http_server import HTTPServer
 from hipengine.server.log_style import COLOR_MODES, build_log_config
-from hipengine.server.ready_file import clear_ready_file, publish_ready_file
+from hipengine.server.ready_file import clear_ready_file
 
 
 def _positive_float(value: str) -> float:
@@ -118,11 +119,10 @@ def _bind(host: str, port: int) -> socket.socket:
     return bound
 
 
-class _RouterServer(uvicorn.Server):
+class _RouterServer(HTTPServer):
     def __init__(self, config: uvicorn.Config, pool: ModelPool, ready_file: Path | None) -> None:
-        super().__init__(config)
+        super().__init__(config, ready_file)
         self._pool = pool
-        self._ready_file = ready_file
         self._loop = asyncio.get_running_loop()
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
@@ -131,7 +131,7 @@ class _RouterServer(uvicorn.Server):
         self._loop.call_soon_threadsafe(self._begin_close)
 
     def _begin_close(self) -> None:
-        grace = self._pool.begin_close()
+        grace = self._pool.begin_close(cancel=self.hurried)
         # Only for a client that stopped reading; others end with their request.
         self.config.timeout_graceful_shutdown = math.ceil(grace) + 5
 
@@ -140,14 +140,6 @@ class _RouterServer(uvicorn.Server):
         for listening in sockets or ():
             # Lets the next server take the port right after this one.
             listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if self.started and not self.should_exit:
-            publish_ready_file(self._ready_file)
-
-    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        try:
-            await super().shutdown(sockets=sockets)
-        finally:
-            clear_ready_file(self._ready_file)
 
 
 def serve(argv: Sequence[str]) -> int:
@@ -188,7 +180,7 @@ def serve(argv: Sequence[str]) -> int:
     try:
         asyncio.run(_serve(args, specs, bound, port, directory, ready_file))
     except KeyboardInterrupt:
-        pass  # Ctrl-C is how to stop it; uvicorn repeats the signal afterwards.
+        pass  # Ctrl-C before the server handles it.
     finally:
         clear_ready_file(ready_file)
         directory.close()
