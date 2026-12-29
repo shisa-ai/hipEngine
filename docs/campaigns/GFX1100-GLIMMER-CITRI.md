@@ -103,6 +103,29 @@ The W7900 comparisons below used the same four canonical and ten held-out prompt
 | [Share INT8 scratch with the drafter](../../benchmarks/experiments/2026-12-29-glimmer-draft8-EL6X9pRgA6my.md) | 74.887 → 72.090 | Keep. Prompt injection stays unchanged. |
 | [Vector loads with lane exchange](../../benchmarks/experiments/2026-12-29-glimmer-vec-LRoVzQHvnZT2.md) | 72.229 → 72.379 | Reject. All three passes slowed down. |
 | [Store BF16 after FP32 reduction](../../benchmarks/experiments/2026-12-29-glimmer-fuse-che4Uo132JIO.md) | 72.161 → 68.816 | Keep. The verifier no longer allocates a temporary FP32 result. |
+| [Issue weight and activation reads together](../../benchmarks/experiments/2026-12-29-glimmer-early-4uPZxVJZsaOr.md) | 68.769 → 68.669 | Keep. Small gain each pass. |
+| [Interleave activation fragments](../../benchmarks/experiments/2026-12-29-glimmer-inter-pWB4i5yHxftH.md) | 68.648 → 70.516 | Reject. Slower with the same rounds. |
+| [Specialize full verification tiles](../../benchmarks/experiments/2026-12-29-glimmer-full-ERWnpBbJok27.md) | 68.634 → 67.286 | Keep bounds checks for partial tiles. |
+| [Restore full draft depth](../../benchmarks/experiments/2026-12-29-glimmer-redepth-BMPuJEHDdV0Y.md) | 67.264 → 65.957 | Keep. After fusion, fewer rounds beat adaptive depth. |
+| [Shorten prompt matches](../../benchmarks/experiments/2026-12-29-glimmer-short-RA9Me2NOPOFI.md) | 66.071 → 66.108 | Reject. More hits but more rounds. |
+| [Group transpose stores by lane](../../benchmarks/experiments/2026-12-29-glimmer-slab-PMRWcI4fgF85.md) | 66.035 → 65.909 | Keep. Small gain each pass. |
+| [Use matrix cores for draft convolution coefficients](../../benchmarks/experiments/2026-12-29-glimmer-conv-SFrpE76dBWxt.md) | 65.969 → 64.527 | Keep. Three more rounds, but lower wall time. |
+| [Load scales and sums early](../../benchmarks/experiments/2026-12-29-glimmer-meta-fqhEaPBg54Ga.md) | 64.514 → 62.443 | Keep. No arithmetic change. |
+| [Broadcast scales and sums](../../benchmarks/experiments/2026-12-29-glimmer-broadcast-IQCmE00cKbOe.md) | 62.431 → 62.173 | Keep. One pair per lane. |
+| [Cache draft bindings and queue KV copies](../../benchmarks/experiments/2026-12-29-glimmer-async-Qyq4qIDZ3Tjj.md) | 62.131 → 62.131 | Reject. No repeatable gain. |
+| [Fit ranking on fast draft paths](../../benchmarks/experiments/2026-12-29-glimmer-fitrank-UFzSfyJXYoy5.md) | 62.173 → 62.483 | Reject. Canonical gains did not generalize. |
+| [Reuse transpose storage for reduction](../../benchmarks/experiments/2026-12-29-glimmer-union-YyCJt2CsYgLj.md) | 62.234 → 62.132 | Keep. Small gain each pass. |
+| [Share draft activations across projections](../../benchmarks/experiments/2026-12-29-glimmer-reuse-3WiNJ5ZbO2Zj.md) | 62.114 → 62.050 | Keep. Reuse stops at a fallback or a new input. |
+
+**Citri still leads on all four canonical prompts.** On the W7900, the integrated `fast` route at `3f32f4a894` gave the following median decode rates in `LLM.generate_speculative_detailed` (128 tokens after the first, three warm repeats, prefix cache off). The [local controls](../../benchmarks/experiments/2026-12-29-glimmer-citri-controls-hm5SFOxDIIzi.md) used the same prompt IDs and output limit but resumed from checkpoints. Generated text differed, so these timings do not establish quality parity.
+
+| Decode tokens/s | Code | English | Japanese | Mixed JA/EN |
+| --- | ---: | ---: | ---: | ---: |
+| hipEngine fast | 91.30 | 173.18 | 105.27 | 234.43 |
+| Citri | 126.11 | 246.85 | 278.60 | 297.73 |
+| Citri with Enigma patches | 190.71 | 275.58 | 243.58 | 296.37 |
+
+In the paired draft reuse run, aggregate decode was 130.82 tokens/s on canonical prompts and 94.04 on held-out prompts. Code emitted 4.129 tokens per round. That exceeds unpatched Citri's 3.765, so acceptance alone cannot close the gap. hipEngine's 45.391 ms per code round includes drafting and host work; Citri's `verify_run` covers verification only.
 
 ### Where the time went
 
