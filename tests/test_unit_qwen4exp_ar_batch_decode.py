@@ -574,6 +574,40 @@ def test_automatic_mtp_row_rejoins_the_batch_when_a_peer_arrives(batch_env, monk
         native.close()
 
 
+def test_two_automatic_mtp_rows_both_draft_until_a_third_arrives(batch_env, monkeypatch) -> None:
+    generator, native, provider = _mtp_native(monkeypatch, capacity=3)
+    try:
+        for request_id, prompt in ((1, (1, 2)), (2, (3, 4))):
+            _register(native, request_id, prompt, max_tokens=6, speculative_mtp_automatic=True)
+            native.register_speculative_request(request_id, 2)
+            native.reserve_admission(SimpleNamespace(request_id=request_id))
+            native.prefill_batch(_prefill_work(request_id, prompt), commit=True)
+            _decode(native, (request_id,))
+        rows = [native._row(1), native._row(2)]
+        assert [row.mtp_budget for row in rows] == [2, 2]
+        assert not any(native._demotion_wanted(row) for row in rows)
+        _register(native, 3, (5, 6), speculative_mtp_automatic=True)
+        native.register_speculative_request(3, 2)
+        assert native._row(3).mtp_budget == 0
+        assert all(native._demotion_wanted(row) for row in rows)
+        _decode(native, (1, 2))
+        assert native._ar_batch.owns(1) and native._ar_batch.owns(2)
+    finally:
+        native.close()
+
+
+def test_a_second_automatic_row_does_not_draft_without_a_draft_of_its_own(batch_env, monkeypatch) -> None:
+    generator, native, provider = _mtp_native(monkeypatch)
+    try:
+        native._all_drafts = native._all_drafts[:1]
+        for request_id in (1, 2):
+            _register(native, request_id, (1, 2), speculative_mtp_automatic=True)
+            native.register_speculative_request(request_id, 2)
+        assert native._row(2).mtp_budget == 0
+    finally:
+        native.close()
+
+
 def test_explicit_mtp_row_keeps_its_route_under_load(batch_env, monkeypatch) -> None:
     generator, native, provider = _mtp_native(monkeypatch)
     try:
@@ -827,12 +861,12 @@ def test_malformed_step_output_fails_the_rows_and_blocks_a_retry(mode) -> None:
 def test_rows_that_stopped_speculating_report_no_live_depth(batch_env, monkeypatch) -> None:
     """The engine partitions only rows that still speculate.
 
-    An automatic request that arrived while others ran never speculates, and
+    An automatic request that arrived beside a plain one never speculates, and
     an MTP row about to rejoin the batch stops; both report a live depth of 0
     so the engine decodes them in one batch step with the other plain rows.
     """
 
-    generator, native, provider = _mtp_native(monkeypatch)
+    generator, native, provider = _mtp_native(monkeypatch, capacity=3)
     try:
         _register(native, 1, (1, 2), max_tokens=6, speculative_mtp_automatic=True)
         native.register_speculative_request(1, 2)
@@ -841,9 +875,10 @@ def test_rows_that_stopped_speculating_report_no_live_depth(batch_env, monkeypat
         native.prefill_batch(_prefill_work(1, (1, 2)), commit=True)
         _decode(native, (1,))
         assert native.speculative_live_candidate_count(1, 2) == 2
-        _register(native, 2, (3, 4), speculative_mtp_automatic=True)
-        native.register_speculative_request(2, 2)
-        assert native.speculative_live_candidate_count(2, 2) == 0
+        _register(native, 2, (3, 4))
+        _register(native, 3, (5, 6), speculative_mtp_automatic=True)
+        native.register_speculative_request(3, 2)
+        assert native.speculative_live_candidate_count(3, 2) == 0
         assert native.speculative_live_candidate_count(1, 2) == 0, "about to rejoin"
         assert native.speculative_live_candidate_count(99, 3) == 3
     finally:

@@ -1855,11 +1855,11 @@ class Qwen4ExpResidentServingRunner(
     def _demotion_wanted(self, row) -> bool:
         """Whether an automatic MTP row should rejoin the shared batch now.
 
-        MTP is the faster route for a request that runs alone; once another
-        request is registered the shared batch serves both better than a
-        speculative row on its own c1 runner beside the batch. Only a row the
-        server selected for MTP itself is returned; an explicit request keeps
-        its route.
+        MTP is the faster route for a request that runs alone or beside one
+        other that drafts too (``_drafts_beside``). Otherwise the shared batch
+        serves all of them better than a speculative row on its own c1 runner
+        beside the batch. Only a row the server selected for MTP itself is
+        returned; an explicit request keeps its route.
         """
 
         owner = self._ar_batch
@@ -1870,7 +1870,7 @@ class Qwen4ExpResidentServingRunner(
             or not getattr(row.request, "speculative_mtp_automatic", False)
             or not row.generated_ids
             or row.mtp_output is not None
-            or len(self._rows) < 2
+            or self._drafts_beside(row)
         ):
             return False
         extent = self._row_extent(row)

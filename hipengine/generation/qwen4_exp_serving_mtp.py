@@ -16,6 +16,9 @@ from hipengine.speculative import (
 )
 from hipengine.speculative.transaction import SpeculativeStateJournal
 
+# Most running requests with which one that did not ask for drafts gets them.
+_UNASKED_DRAFT_ROWS = 2
+
 
 class _RequestRetired(Exception):
     """Local unwind only; the scheduler owns cancellation and reclamation."""
@@ -123,10 +126,9 @@ class Qwen4ExpServingMTP:
             # and the plain path applies its own validation.
             row.mtp_budget = 0
             return
-        if automatic and len(self._rows) > 1:
-            # The server chose MTP on its own and other requests are already
-            # registered: the shared batch serves them all faster than a
-            # speculative row beside it, so this request decodes plainly.
+        if automatic and not self._drafts_beside(row):
+            # The server chose MTP on its own and the shared batch serves the
+            # requests that are registered faster, so this one decodes plainly.
             row.mtp_budget = 0
             return
         row.requires_mixed_taps = getattr(provider, 'uses_mixed_taps', False)
@@ -136,6 +138,20 @@ class Qwen4ExpServingMTP:
                 and getattr(self.generator, 'mtp_adaptive_depth', False)
                 and provider.config.adaptive_depth):
             row.mtp_next_depth = 2
+
+    def _drafts_beside(self, row) -> bool:
+        """Whether a request that did not ask for drafts gets them beside the other requests.
+
+        Two that both draft take turns, and that is faster than decoding both in
+        the shared batch. With a third, or beside one that does not draft, the
+        batch is as fast or faster.
+        """
+
+        others = [other for other in self._rows.values() if other is not row]
+        return not others or (
+            len(others) < _UNASKED_DRAFT_ROWS <= len(self._all_drafts)
+            and all(other.mtp_budget for other in others)
+        )
 
     def speculative_desired_candidate_count(self, request):
         return self.generator._speculative_provider.candidate_budget

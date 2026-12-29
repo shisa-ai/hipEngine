@@ -47,8 +47,8 @@ not been measured with it.
 | NemoChonk MTP | up to 7, one request | probability, up to 5, one request; several share 3 to 1 by acceptance |
 | Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7; shared batches only as deep as planned | probability (0.6, 0.4), up to 5 |
-| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7; shared batches only as deep as planned | probability (0.6, 0.4), up to 5; two requests take turns |
+| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; two requests take turns |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25 |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance |
