@@ -32,6 +32,7 @@ def _case(monkeypatch, *, wrong_at, on_device=True):
     native.skip_to = lambda position: setattr(native, "ctx_len", position)
     session = NS(runner=NS(hidden_size=4), position=0, last_native_spec_target_submitted=on_device)
     session.reset = lambda: setattr(session, "position", 0)
+    session.checked = []
 
     def prefill(ids, **kwargs):
         session.position = len(ids)
@@ -46,6 +47,7 @@ def _case(monkeypatch, *, wrong_at, on_device=True):
     def verify(_session, tokens, **kwargs):
         assert kwargs["capture_layer_output_hidden"] == [0, 2]
         rows = len(tokens)
+        session.checked.append(rows)
         host = {layer: np.zeros((rows, 4), np.float32) for layer in (0, 2)}
         return NS(token_ids=[tokens[0] + i + 1 for i in range(rows)], layer_output_device_dtype="fp32",
                   layer_output_hidden_device={0: 11, 2: 12} if on_device else None,
@@ -78,12 +80,29 @@ def test_cycle_emits_the_target_sequence(monkeypatch, on_device, wrong_at, budge
     assert all(dtype == "fp32" for _, dtype in appended[1:])
     if limit:
         accepted = result["diagnostics"]["accepted_draft_tokens"]
-        # Prefill supplies the first token; every block adds its accepted run plus one.
-        assert accepted + result["draft_forwards"] == limit - 1
+        # Prefill supplies the first token; every check adds its accepted run plus one.
+        assert accepted + len(session.checked) == limit - 1
+        # A last check that can add one token only has no use for drafts.
+        assert result["draft_forwards"] == len(session.checked) - (session.checked[-1:] == [1])
         # The final block needs no context: nothing drafts after it.
-        assert len(appended) == max(1, result["draft_forwards"])
+        assert len(appended) == max(1, len(session.checked))
         assert session.position == 3 + limit - 1
     assert freed and sorted(b.ptr for b in freed) == sorted(b.ptr for b in allocated)
+
+
+@pytest.mark.parametrize("copies", [False, True])
+def test_no_draft_is_checked_past_the_last_token_of_the_answer(monkeypatch, copies):
+    for limit in range(2, 20):
+        session, native, *_ = _case(monkeypatch, wrong_at=7)
+        # Text that has occurred before is copied, which has a limit of its own.
+        source = NS(propose=lambda ids, most, sure: tuple(ids[-1] + i + 1 for i in range(most)),
+                    observe=lambda *args: None) if copies else None
+        steps = cycle.iter_dflash2_cycle(
+            session, native, prompt_ids=(1, 2, 3), max_new_tokens=limit, copies=source,
+            runtime=NS(device_synchronize=lambda: None), candidate_budget=7)
+        assert list(steps)[-1]["output_ids"] == list(range(100, 100 + limit))
+        # Every draft is right, so all the rows of every check are tokens of the answer.
+        assert sum(session.checked) == limit - 1 and max(session.checked) <= 8
 
 
 def test_confident_prefix_stops_where_the_whole_prefix_becomes_unlikely():

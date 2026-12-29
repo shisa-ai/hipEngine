@@ -289,7 +289,10 @@ class DFlash2Cycle:
     def offer(self) -> Drafts:
         """What to check next. It changes nothing that a later offer depends on."""
         started = time.perf_counter()
-        limit = min(self.most, max(1, self.max_new_tokens - len(self.control.output_ids)))
+        # The check itself adds one token.
+        limit = min(self.most, self.max_new_tokens - len(self.control.output_ids) - 1)
+        if limit < 1:
+            return Drafts([], ())
         copied = () if self.copies is None else self.copies.propose(self.control.output_ids, limit, sure=True)
         if copied:
             drafts = Drafts(
@@ -300,7 +303,7 @@ class DFlash2Cycle:
             self.draft_forwards += 1
             drafts = _propose(
                 self.session, self.native, self._ids_buf, self.root, self.runtime,
-                common_tokens([*self._recent, *self.control.output_ids], self.native.vocab_size)).first(self.most)
+                common_tokens([*self._recent, *self.control.output_ids], self.native.vocab_size)).first(limit)
         self.stage_s["draft"] += time.perf_counter() - started
         return drafts
 

@@ -204,6 +204,16 @@ def test_requests_come_and_go(monkeypatch):
     assert rig.log[-1][0] == 1  # The last one goes on alone, without the memory for several.
 
 
+def test_the_last_tokens_of_several_answers_need_a_row_each(monkeypatch):
+    rig = _Rig(monkeypatch, costs=CheckCosts({64: 1.0}, request=0.0))  # Rows are free: all drafts are checked.
+    requests = [rig.request(_request(ignore_eos=True, max_tokens=2), 1.0, seed) for seed in range(4)]
+    rig.finish(list(requests))
+    for one in requests:
+        _is_what_it_gets_alone(one)
+        assert one.updates[-1]["draft_forwards"] == 0
+    assert all(rows == count for count, rows in rig.log) and max(count for count, _ in rig.log) == 4
+
+
 def test_the_same_schedule_gives_the_same_checks(monkeypatch):
     def run():
         rig = _Rig(monkeypatch)
