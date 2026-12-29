@@ -153,6 +153,25 @@ def test_laguna_dflash_accepts_direct_target_residency_options(
     assert args.iq3_selected_down_tile == 4
 
 
+@pytest.mark.parametrize("tool", ["drafter", "e2e"])
+def test_dflash_smoke_admits_the_target_before_opening_the_model(monkeypatch, tool):
+    from hipengine.runtime import laguna_gguf_runner
+    from scripts import laguna_dflash_drafter_smoke, laguna_dflash_e2e_smoke
+
+    # Exercise the real session's attention capacity checks, without a GPU or weights.
+    script = laguna_dflash_drafter_smoke if tool == "drafter" else laguna_dflash_e2e_smoke
+    monkeypatch.setattr("sys.argv", [script.__name__, "target.gguf", "draft"])
+    monkeypatch.setattr(laguna_gguf_runner, "get_hip_runtime", object)
+    monkeypatch.setattr(script, "reset_memory_stats", lambda: None)
+
+    def open_model(path):
+        raise FileNotFoundError(str(path))
+
+    monkeypatch.setattr(laguna_gguf_runner, "GGUFReader", open_model)
+    with pytest.raises(FileNotFoundError, match=r"target\.gguf"):
+        script.main()
+
+
 def test_laguna_dflash_refresh_uses_promoted_chunk_policy() -> None:
     assert RETAINED_CHUNK_SIZE == 128
     target = SimpleNamespace(

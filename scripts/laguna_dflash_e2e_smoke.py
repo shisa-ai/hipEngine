@@ -106,7 +106,6 @@ def main() -> int:
         require_cached_build=args.require_cached_build,
         repacked_cache=args.repacked_cache,
         model_sha256=args.model_sha256,
-        prefill_chunk_size=64,
     ) as target:
         target_loaded = time.perf_counter()
         baseline_started = time.perf_counter()
