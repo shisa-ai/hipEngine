@@ -163,7 +163,9 @@ Sharing [one activation tile across gate and up](../../benchmarks/experiments/20
 
 [Narrower prefill tiles](../../benchmarks/experiments/2026-12-29-glimmer-short-prefill-kjKTisuDPdOT.md) cut mean prefill time from 115.705 to 84.128 ms on the 30 short requests. All 30 improved. The 512-token prompts took the same path as before. Total wall fell from 49.746 to 48.822 s with unchanged outputs and round counts. The integrated run took 48.868 s.
 
-**Round time accounts for 5.226 s of the remaining 5.527 s gap to unpatched Citri.** On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 47.413 s at 124.61 decode tokens/s (176.69 canonical, 110.18 held-out). Its 1,155 rounds averaged 34.685 ms against 1,140 at 30.160 ms for Citri. Charging the 15 extra rounds at Citri's rate adds 0.452 s. Time outside decode offsets 0.152 s. This is an accounting breakdown, not a projected speedup. Outputs differ.
+[Spread INT8 workgroups across pairs of compute units](../../benchmarks/experiments/2026-12-29-glimmer-compute-units-Z97apgpe78B5.md), but keep exact projections and prompt processing on single compute units. Changing both slowed short prefill from 84.53 to 90.36 ms. Changing only INT8 reduced total wall time from 48.928 to 48.546 s and from 48.904 to 48.490 s in a fresh reverse-order run. All six passes improved with the same output IDs. In the warm code trace, target projections took 22.733 ms per round, including 11.428 ms for the gate and up projections and 5.760 ms for the down projection.
+
+**Round time accounts for 4.853 s of the remaining 5.136 s gap to unpatched Citri.** The integrated run took 48.461 s across 42 requests. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 47.023 s at 125.78 decode tokens/s (178.29 canonical, 111.22 held-out). Its 1,155 rounds averaged 34.362 ms against 1,140 at 30.160 ms for Citri. Charging the 15 extra rounds at Citri's rate adds 0.452 s. Time outside decode offsets 0.169 s. This is an accounting breakdown, not a projected speedup. Outputs differ.
 
 ### Reproduce the uncached hipEngine workload
 

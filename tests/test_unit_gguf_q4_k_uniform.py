@@ -117,6 +117,43 @@ def test_grouped_integer_projection_validates_all_segments_before_launch():
             project_group_bf16(1, [(2, 3, n) for n in widths], m, k)
 
 
+def test_compact_builds_pair_compute_units_only_for_integer_kernels(monkeypatch):
+    from functools import lru_cache
+    from unittest.mock import Mock
+
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_uniform as mod
+
+    builds = []
+    launches = []
+    runtime = Mock()
+
+    def build(*, sources, profile, **kwargs):
+        builds.append((profile, [source.name for source in sources]))
+        return profile
+
+    def bind(library, symbol, *args):
+        launches.append((library, symbol))
+        return lambda *args: 0
+
+    monkeypatch.setattr(mod, 'build_hip', build)
+    monkeypatch.setattr(mod, 'signed_kernel_fn', bind)
+    # Use isolated caches: never replace a live library with the test double.
+    for name in ('_library', '_dense_library'):
+        monkeypatch.setattr(mod, name, lru_cache(maxsize=1)(getattr(mod, name).__wrapped__))
+    mod.prefill(1, 2, 3, 39, 256, 32, half_input=True, runtime=runtime)
+    mod.exact(1, 2, 3, 1, 256, 32, runtime=runtime)
+    mod.prepare(1, 2, 16, 256, runtime=runtime)
+    mod.project_bf16(2, 3, 4, 16, 256, 32, runtime=runtime)
+    mod.project_group_bf16(2, [(3, 4, 32), (5, 6, 32)], 16, 256, runtime=runtime)
+    mod.exact(1, 2, 3, 2, 256, 32, runtime=runtime, library='provided')
+    assert builds == [('decode', ['gguf_q4_k_uniform_dense.hip']), ('prefill', ['gguf_q4_k_uniform.hip'])]
+    assert launches == [
+        ('decode', 'uniform_matrix_prefill'), ('decode', 'uniform_matrix_exact'),
+        ('prefill', 'uniform_prepare'), ('prefill', 'uniform_project_bf16'),
+        ('prefill', 'uniform_group_bf16'), ('provided', 'uniform_matrix_exact'),
+    ]
+
+
 def test_compact_exact_and_prefill_guard_their_launch_shapes():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import exact, prefill
 

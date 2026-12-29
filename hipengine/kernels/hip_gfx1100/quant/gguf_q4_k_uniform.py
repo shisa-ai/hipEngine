@@ -14,9 +14,17 @@ _P, _I = ctypes.c_void_p, ctypes.c_int
 
 @lru_cache(maxsize=1)
 def _library():
-    source = Path(__file__).with_suffix('.hip')
-    return build_hip(sources=[source, source.with_name('gguf_q4_k_uniform_dense.hip')],
-                     family='gguf_q4_k_uniform', profile='decode', output_name='gguf_q4_k_uniform.so', load=True)
+    # The prefill profile lets INT8 workgroups span both compute units.
+    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='gguf_q4_k_uniform',
+                     profile='prefill', output_name='gguf_q4_k_uniform.so', load=True)
+
+
+@lru_cache(maxsize=1)
+def _dense_library():
+    # Short FP16 slabs run faster within one compute unit (-mcumode).
+    return build_hip(sources=[Path(__file__).with_name('gguf_q4_k_uniform_dense.hip')],
+                     family='gguf_q4_k_uniform_dense', profile='decode',
+                     output_name='gguf_q4_k_uniform_dense.so', load=True)
 
 
 def workspace_bytes(rows, hidden):
@@ -34,22 +42,22 @@ def prepare(x, scratch, rows, hidden, *, stream=0, runtime=None):
 
 def project(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Use prepared activations and try_pack_uniform_wmma tiles; write FP32 rows."""
-    _project('uniform_project_f32', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_project_f32', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_t16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Read standard row-major T16 tiles certified by is_uniform_t16 at upload."""
-    _project('uniform_t16_project_f32', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_t16_project_f32', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_t16_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Write rounded BF16 rows directly after the FP32 split reduction."""
-    _project('uniform_t16_project_bf16', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_t16_project_bf16', 592, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Read matrix-ready tiles directly with the same split and rounding as T16."""
-    _project('uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+    _project(_library, 'uniform_project_bf16', 544, scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
 def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=None):
@@ -73,12 +81,14 @@ def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=Non
 def exact(x, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None, library=None):
     if not 1 <= rows <= 8:
         raise ValueError('expected one to eight exact projection rows')
-    _project('uniform_matrix_exact', 544, x, tiles, out, rows, hidden, outputs, stream, runtime, library)
+    _project(_dense_library, 'uniform_matrix_exact', 544, x, tiles, out, rows, hidden, outputs,
+             stream, runtime, library)
 
 
 def prefill(x, tiles, out, rows, hidden, outputs, *, half_input=False, stream=0, runtime=None, library=None):
     _validate_projection(544, rows, hidden, outputs)
-    fn = signed_kernel_fn(library or _library(), 'uniform_matrix_prefill', (_P, _P, _P, _I, _I, _I, _I, _P), _I)
+    fn = signed_kernel_fn(library or _dense_library(), 'uniform_matrix_prefill',
+                          (_P, _P, _P, _I, _I, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, int(half_input), stream)))
 
 
@@ -89,9 +99,9 @@ def _validate_projection(words, rows, hidden, outputs):
         raise ValueError('expected 16-aligned outputs and signed 32-bit tile and result indices')
 
 
-def _project(symbol, words, x, tiles, out, rows, hidden, outputs, stream, runtime, library=None):
+def _project(load, symbol, words, x, tiles, out, rows, hidden, outputs, stream, runtime, library=None):
     _validate_projection(words, rows, hidden, outputs)
-    fn = signed_kernel_fn(library or _library(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
+    fn = signed_kernel_fn(library or load(), symbol, (_P, _P, _P, _I, _I, _I, _P), _I)
     (runtime or get_hip_runtime()).check(int(fn(x, tiles, out, rows, hidden, outputs, stream)))
 
 
