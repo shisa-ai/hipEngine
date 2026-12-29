@@ -47,25 +47,26 @@ hipengine serve --model /models/gguf/TernaryNet-T-NemoChonk-Flash-422B \
   --max-context-tokens 262144 --max-active-requests 1
 ```
 
-Measured 2026-12-29 at `548022531` on the same machine in its `balanced` power
-profile. The GPU ran at 1.0 to 1.4 GHz and 35 W, so these rates are lower than
-those under [Speed](#speed) and compare only with each other:
+Measured 2026-12-29 at `03a3d6064` on the same machine with the
+[benchmark script](../../scripts/bench_nemochonk_flash.py)'s prompts, arms
+alternating. The profile was `accelerator-performance`, but the chip was held to
+45 W and the GPU to about 1.4 GHz. Compare these rates only with each other, not
+with those under [Speed](#speed):
 
 | One request, greedy | Plain | Three drafts |
 | --- | ---: | ---: |
-| Decode, six prompts, 128 tokens each | about 8.6 tok/s | 13.05 tok/s |
-| 160 tokens about a page image, whole request | 17.7 s | 11.4 s |
-| 128 tokens after 250,067 stored ones, whole request | 19.7 s | 15.4 s |
-| Reading 8,192 tokens | 255 tok/s | 237 tok/s |
-| Reading 4,096 tokens after 250,067 | 133 tok/s | 116 tok/s |
+| Decode, six prompts, 128 tokens each | 12.00 tok/s | 15.97 tok/s |
+| Reading 8,192 tokens | 325 tok/s | 303 tok/s |
 
-The plain decode rate comes from other runs of the same session. 1.66 of 3 drafts
-are accepted per step. Images take 0.8 s at 560x448 and 2.7 s at 896x896.
+1.66 of 3 drafts are accepted per step. Images take 0.8 s at 560x448, 2.7 s at
+896x896 and 14.7 s at 1540x1540.
 
 That server uses 114.4 GiB with the draft head and 117.7 GiB after the first image.
-A prompt of 250,067 tokens took it to 119.98 of the 120 GiB, left 0.9 GiB of
-system memory and took 23.5 minutes to read. A fact placed 40% into it was
-found. Close other programs before running at this size.
+A prompt of 250,067 tokens took it to 119.98 of the 120 GiB and left 0.9 GiB of
+system memory. At 35 W it took 23.5 minutes to read: 133 tok/s at its end, 116 with
+the draft head. A fact placed 40% into it was found. An answer of 128 tokens to the
+stored prompt then took 15.4 s with drafts and 19.7 s without. Close other programs
+before running at this size.
 
 ## What stays in memory
 
