@@ -224,43 +224,82 @@ def _three(monkeypatch, **kwargs):
     return rig, requests
 
 
-@pytest.mark.parametrize("part", ["_commit_deferred_packed_verify_state", "append", "draft"])
-def test_what_fails_for_one_request_is_raised_in_its_own_turn(monkeypatch, part):
-    rig, (one, two, three) = _three(monkeypatch)
+PARTS = ["_commit_deferred_packed_verify_state", "append", "draft"]
+
+
+def _break(monkeypatch, rig, part, one, error):
+    """From now on this part of a cycle fails for ``one``, whoever runs it."""
+
+    def broken(*args, **kwargs):
+        raise error
+
     if part == "append":
-        two.native.append_target_taps_device = lambda *a, **k: (_ for _ in ()).throw(fault())
+        one.native.append_target_taps_device = broken
     elif part == "draft":
         propose = rig.propose
         monkeypatch.setattr(cycle, "_propose", lambda session, *rest: (
-            (_ for _ in ()).throw(fault()) if session is two.session else propose(session, *rest)))
+            broken if session is one.session else propose)(session, *rest))
     else:
         commit = _Session._commit_deferred_packed_verify_state
+        monkeypatch.setattr(_Session, part, lambda self, state, session, **kwargs: (
+            broken if session is one.session else commit)(self, state, session, **kwargs))
 
-        def failing(self, state, session, **kwargs):
-            if session is two.session:
-                raise fault()
-            commit(self, state, session, **kwargs)
 
-        monkeypatch.setattr(_Session, part, failing)
+@pytest.mark.parametrize("part", PARTS)
+def test_what_fails_for_one_request_is_raised_in_its_own_turn(monkeypatch, part):
+    rig, (one, two, three) = _three(monkeypatch)
+    _break(monkeypatch, rig, part, two, ValueError("only this one"))
     rig.turn(one)
     assert one.error is None and two.error is None and rig.log[-1][0] == (2 if part == "draft" else 3)
     rig.turn(two)
-    assert two.error.code == 719
+    assert str(two.error) == "only this one"
     rig.finish([three, one])
     _is_what_it_gets_alone(one)
     _is_what_it_gets_alone(three)
 
 
+@pytest.mark.parametrize("part", PARTS)
+@pytest.mark.parametrize("whose", [0, 1])
+def test_a_device_fault_is_raised_at_once_whoever_it_happens_to(monkeypatch, part, whose):
+    """Its own request may never have a turn again, and nobody may go on until the device is known to be safe."""
+
+    rig, requests = _three(monkeypatch)
+    rig.turn(requests[2])  # They have checked together before.
+    for one in requests[:2]:
+        rig.turn(one)
+    checks, error = len(rig.log), RuntimeError("no draft")
+    error.__cause__ = fault()  # As a wrapper would report it.
+    _break(monkeypatch, rig, part, requests[whose], error)
+    rig.turn(requests[0])
+    assert requests[0].error is error and len(rig.log) == checks + (part != "draft")
+    assert rig.leases == ["failed"]  # The session of the checks is not used again.
+
+
 def test_a_failed_check_costs_only_the_request_that_ran_it(monkeypatch):
     rig, (one, two, three) = _three(monkeypatch)
     with monkeypatch.context() as broken:
-        broken.setattr(_Session, "verify_target_blocks_batch", lambda *a, **k: (_ for _ in ()).throw(fault()))
+        broken.setattr(_Session, "verify_target_blocks_batch",
+                       lambda *a, **k: (_ for _ in ()).throw(ValueError("no check")))
         rig.turn(one)
-    assert one.error.code == 719 and not two.done and rig.leases == ["failed"]
+    assert str(one.error) == "no check" and not two.done and rig.leases == ["failed"]
     rig.finish([two, three])
     _is_what_it_gets_alone(two)
     _is_what_it_gets_alone(three)
     assert 2 in {count for count, _ in rig.log} and rig.leases == ["failed", "returned"]
+
+
+@pytest.mark.parametrize("wrapper", [None, NotImplementedError, MemoryError])
+def test_a_device_fault_in_a_check_is_never_taken_for_a_refusal(monkeypatch, wrapper):
+    """Neither rows that the target cannot check nor a lack of memory: checking alone would go on."""
+
+    rig, (one, *_) = _three(monkeypatch)
+    error = fault()
+    if wrapper is not None:
+        inner, error = error, wrapper("no check")
+        error.__cause__ = inner
+    monkeypatch.setattr(_Session, "verify_target_blocks_batch", lambda *a, **k: (_ for _ in ()).throw(error))
+    rig.turn(one)
+    assert one.error is error and rig.leases == ["failed"] and not rig.log and rig.checks.refused is None
 
 
 @pytest.mark.parametrize(("error", "lasts"), [(NotImplementedError("no such rows"), True), (shortage(), False)])

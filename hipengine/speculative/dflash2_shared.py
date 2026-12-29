@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import time
 from typing import Any
 
-from hipengine.core.failure import is_out_of_memory
+from hipengine.core.failure import is_device_fault, is_out_of_memory
 from hipengine.speculative.dflash2_cycle import DFlash2Cycle, Drafts
 
 
@@ -65,7 +65,11 @@ class _Member:
         self.ready: deque[Any] = deque()
 
     def step(self) -> dict:
-        """The next update of this request. What went wrong for another one is raised in its own step."""
+        """The next update of this request.
+
+        What went wrong for another one is raised in its own step, but a device fault at once: it concerns
+        everybody, and the other one may never take a step again.
+        """
         if not self.ready:
             self.checks.run(self)
         result = self.ready.popleft()
@@ -104,6 +108,14 @@ class SharedChecks:
 
     def run(self, first: _Member) -> None:
         """One cycle for ``first`` and every other request that has no update waiting."""
+        try:
+            self._run(first)
+        except Exception as error:
+            if is_device_fault(error):
+                self._close_checker(error)  # Not to be used again.
+            raise
+
+    def _run(self, first: _Member) -> None:
         started = time.perf_counter()
         members = [first, *(
             member for member in self._members
@@ -116,7 +128,7 @@ class SharedChecks:
             try:
                 offers.append((member, member.cycle.offer()))
             except Exception as error:
-                if member is first:
+                if member is first or is_device_fault(error):
                     raise
                 member.ready.append(error)
         counts = rows_worth_checking(
@@ -128,6 +140,8 @@ class SharedChecks:
         except Exception as error:
             # Nothing is committed yet, so the others can try again in their own steps.
             self._close_checker(error)
+            if is_device_fault(error):
+                raise
             if isinstance(error, NotImplementedError):
                 self.refused = str(error)
             elif is_out_of_memory(error):
@@ -151,6 +165,8 @@ class SharedChecks:
             try:
                 member.ready.append(cycle.settle(drafts, verified, commit, started))
             except Exception as error:
+                if is_device_fault(error):
+                    raise
                 member.ready.append(error)
 
     def _check(self, offers: Sequence[tuple[_Member, Drafts]]) -> Sequence[Any]:
