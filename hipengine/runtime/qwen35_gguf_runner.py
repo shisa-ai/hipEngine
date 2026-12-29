@@ -108,6 +108,7 @@ from hipengine.runtime.gguf_packed_backing import acquire_packed_backing
 from hipengine.runtime.qwen35_gguf_workspace import (
     PackedSlots,
     PackedWorkspaceOwner as _PackedWorkspaceState,
+    slots_holding,
     StandalonePackedBackingLease,
 )
 from hipengine.runtime.qwen35_gguf_state import (
@@ -15939,9 +15940,8 @@ class Qwen35GGUFResidentSession:
     def _position(self, value: int) -> None:
         # Every rewind passes here. The rows after it will be decoded again, so
         # a packed slot recorded further along no longer matches this session.
-        slots = self.__dict__.get("_packed_ws_state")
-        if slots is not None:
-            slots.slots.rewind(self, value)
+        for slots in slots_holding(self):
+            slots.rewind(self, value)
         self._canonical_position = value
 
     @property
@@ -16869,7 +16869,8 @@ class Qwen35GGUFResidentSession:
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}
         self._verify_hidden_seed_rows_populated = 0
-        self._packed_slots.release(self)
+        for slots in slots_holding(self):
+            slots.release(self)
         self.last_packed_execution_manifest = {}
         self._last_packed_lm_head_decode_path = "unobserved"
         self._last_packed_sampler_decode_path = "unobserved"
@@ -18462,10 +18463,10 @@ class Qwen35GGUFResidentSession:
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}
         self._verify_hidden_seed_rows_populated = 0
-        if self._reset_current_slot_only:
-            self._packed_slots.release(self)
-        else:
+        if not self._reset_current_slot_only:
             self._packed_slots.forget()
+        for slots in slots_holding(self):
+            slots.release(self)
         self.last_packed_execution_manifest = {}
         self._last_packed_lm_head_decode_path = "unobserved"
         self._last_packed_sampler_decode_path = "unobserved"
