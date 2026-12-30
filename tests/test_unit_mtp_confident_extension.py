@@ -227,6 +227,16 @@ def test_copies_and_extensions_need_the_default_depth_and_the_paged_cache():
         assert mtp2.copied_drafts(bound) == 0 == mtp2.confident_extra_drafts(bound, 3)
 
 
+def test_a_backend_may_keep_the_fixed_default_depth(monkeypatch):
+    monkeypatch.setattr(
+        mtp2, "backend_package_capability",
+        lambda backend, name, default: 0 if backend == "hip_gfx1100" else default,
+    )
+    free = SimpleNamespace(speculative_candidate_budget_is_default=True)
+    assert mtp2.confident_extra_drafts(SimpleNamespace(**{**free.__dict__, "backend": "hip_gfx1100"}), 3) == 0
+    assert mtp2.confident_extra_drafts(SimpleNamespace(**{**free.__dict__, "backend": "hip_gfx1151"}), 3) == 2
+
+
 def test_the_hidden_rows_of_a_check_are_those_of_the_route_that_ran():
     from hipengine.runtime.qwen35_gguf_mtp import Qwen35GGUFTransactionalVerifier as Verifier
 

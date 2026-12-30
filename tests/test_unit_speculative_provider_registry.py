@@ -179,7 +179,7 @@ def test_qwen4_discrete_mtp_is_explicit_and_bounded():
         )
         plan = QWEN4_EXP_GGUF.resolve_speculative_mtp_serving_plan(key=key, request_mode='explicit')
         assert plan.admitted is (depth <= 7)
-        assert not plan.automatic_eligible
+        assert plan.automatic_eligible is (depth <= 7)
 
 
 def test_speculative_provider_config_requires_explicit_drafter_and_budget() -> None:

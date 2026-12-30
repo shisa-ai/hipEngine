@@ -522,6 +522,11 @@ def native_target_attention_mode(session: Any, *, rows: int) -> str:
         or DType.parse(getattr(session, "kv_storage_dtype", DType.BF16)) != DType.BF16
     ):
         return "native"
+    if not bool(backend_package_capability(
+        str(getattr(session, "backend", "") or ""),
+        "GGUF_MOE_VERIFY_BULK_ATTENTION", True,
+    )):
+        return "native"
     bucket = _native_target_graph_context_limit(session, rows=int(rows))
     return "bulk" if bucket is not None and bucket < _NATIVE_TARGET_LONG_CONTEXT_LIMIT else "native"
 

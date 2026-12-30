@@ -141,20 +141,24 @@ def test_moe_dense_kv_size_helper_matches_what_the_allocator_allocates(monkeypat
 
 
 @pytest.mark.parametrize(
-    ("moe", "storage", "position", "mode"),
+    ("moe", "storage", "position", "mode", "backend"),
     [
-        (True, DType.BF16, 300, "bulk"),
-        (True, DType.BF16, 1020, "bulk"),
-        (True, DType.BF16, 1021, "native"),  # These rows cross 1,024.
-        (True, DType.BF16, 1500, "native"),
-        (True, DType.INT8_PER_TOKEN_HEAD, 300, "native"),
-        (False, DType.BF16, 300, "native"),
+        (True, DType.BF16, 300, "bulk", "hip_gfx1151"),
+        (True, DType.BF16, 1020, "bulk", "hip_gfx1151"),
+        (True, DType.BF16, 1021, "native", "hip_gfx1151"),  # These rows cross 1,024.
+        (True, DType.BF16, 1500, "native", "hip_gfx1151"),
+        (True, DType.BF16, 300, "native", "hip_gfx1100"),
+        (True, DType.BF16, 1020, "native", "hip_gfx1100"),
+        (True, DType.INT8_PER_TOKEN_HEAD, 300, "native", "hip_gfx1151"),
+        (False, DType.BF16, 300, "native", "hip_gfx1151"),
     ],
 )
-def test_only_short_moe_verification_uses_bulk_attention(moe, storage, position, mode) -> None:
+def test_only_short_moe_verification_uses_bulk_attention(
+    moe, storage, position, mode, backend
+) -> None:
     config = SimpleNamespace(is_moe=moe, head_count=16, head_count_kv=2, key_length=256)
     session = SimpleNamespace(
-        backend="hip_gfx1151", position=position, kv_storage_dtype=storage,
+        backend=backend, position=position, kv_storage_dtype=storage,
         scratch=SimpleNamespace(max_positions=4096, block_size=256),
         runner=SimpleNamespace(weights=SimpleNamespace(config=config)),
     )

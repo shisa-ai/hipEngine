@@ -187,7 +187,13 @@ def confident_extra_drafts(generator: Any, budget: int) -> int:
 
     if not _free_depth(generator):
         return 0
-    return CONFIDENT_EXTRA_DRAFTS if budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH else 0
+    backend = str(getattr(generator, "backend", "") or "")
+    extra = int(backend_package_capability(
+        backend, "GGUF_MTP_CONFIDENT_EXTRA_DRAFTS", CONFIDENT_EXTRA_DRAFTS,
+    )) if backend else CONFIDENT_EXTRA_DRAFTS
+    if extra <= 0:
+        return 0
+    return extra if budget + extra <= MTP2_MAX_CANDIDATE_DEPTH else 0
 
 
 def sampled_route_qualified_for(generator: Any) -> bool:

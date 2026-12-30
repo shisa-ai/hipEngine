@@ -18,6 +18,8 @@ from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.hip_gfx1100 import (
+    GGUF_Q4_T16_BF16_MEASURED_OWNERS,
+    GGUF_Q5_T16_BF16_MEASURED_OWNERS,
     GGUF_Q4_T16_F16_MEASURED_OWNERS,
     GGUF_Q4_T16_GROUPED_ROWS8_C5C6_POLICY,
     GGUF_SPECDEC2_EXACT_C7_TARGET_ROWS_POLICY,
@@ -570,6 +572,13 @@ def gguf_q4_k_t16_wmma_prefill_lowvgpr_bf16_bf16_out(
     )
 
 
+def _bf16_measured_owner(table, shape, row_count):
+    for in_f, out_f, min_rows, max_rows, owner in table:
+        if shape == (in_f, out_f) and min_rows <= row_count <= max_rows:
+            return owner
+    return None
+
+
 def gguf_q4_k_t16_physical_c1_rowtile_gfx1100_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -582,6 +591,11 @@ def gguf_q4_k_t16_physical_c1_rowtile_gfx1100_bf16_bf16_out(
     """Select the C1-equivalent rowtile for the admitted physical R6 shapes."""
 
     shape = (int(in_features), int(out_features))
+    measured = _bf16_measured_owner(
+        GGUF_Q4_T16_BF16_MEASURED_OWNERS, shape, int(rows))
+    if measured is not None:
+        return _Q4_BF16_OWNERS[measured](
+            x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, **kwargs)
     rowtile_shapes = (
         GGUF_Q4_T16_PHYSICAL_C1_ROWTILE_SHAPES
         | GGUF_SPECDEC2_PRODUCTION_PHYSICAL_EXTRA_ROWTILE_SHAPES
@@ -1968,6 +1982,12 @@ def gguf_q5_k_t16_wmma_prefill_gfx1100_bf16_bf16_out(
     plain single, preserving the low-M owners below.
     """
 
+    shape = (int(in_features), int(out_features))
+    measured = _bf16_measured_owner(
+        GGUF_Q5_T16_BF16_MEASURED_OWNERS, shape, int(rows))
+    if measured is not None:
+        return _Q5_BF16_OWNERS[measured](
+            x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, **kwargs)
     if int(rows) >= 129:
         # 64-column blocks since the 2026-09-10 wide-N sweep: halves the
         # redundant activation traffic (each column block re-reads the same
@@ -2842,6 +2862,15 @@ gguf_q5_k_t16_wmma_prefill_shared2r1n1_bf16_bf16_out = _dense_wrapper(
 gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out = _dense_wrapper(
     "hipengine_gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out"
 )
+_Q4_BF16_OWNERS = {
+    "shared_b1r1": gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out,
+    "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out,
+    "shared_b_row64": gguf_q4_k_t16_wmma_prefill_shared_b_row64_bf16_bf16_out,
+}
+_Q5_BF16_OWNERS = {
+    "shared2r1n1": gguf_q5_k_t16_wmma_prefill_shared2r1n1_bf16_bf16_out,
+    "shared4r1": gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out,
+}
 gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out = _dense_wrapper(
     "hipengine_gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out"
 )
