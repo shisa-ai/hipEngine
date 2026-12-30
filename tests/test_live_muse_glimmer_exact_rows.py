@@ -11,10 +11,11 @@ boundary and the row-independent Q5/Q6 GEMV. Requires ROCm + the local artifact.
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 
 import numpy as np
 import pytest
+
+from tests.support.muse_glimmer_artifacts import TARGET as MODEL
 
 try:
     ctypes.CDLL("libamdhip64.so")
@@ -23,10 +24,6 @@ except OSError:
     _HIP_AVAILABLE = False
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
-
-MODEL = Path(
-    "/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
-)
 
 
 @pytest.fixture(scope="module")

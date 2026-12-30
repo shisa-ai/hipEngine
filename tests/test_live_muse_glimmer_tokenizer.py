@@ -7,10 +7,8 @@ import pytest
 
 from hipengine.loading.gguf import GGUFReader
 from hipengine.tokenization.gguf import MuseGlimmerGGUFTokenizer
+from tests.support.muse_glimmer_artifacts import TARGET as MODEL
 
-MODEL = Path(
-    "/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
-)
 FIXTURE = (
     Path(__file__).parent.parent
     / "fixtures"
