@@ -154,8 +154,20 @@ def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra, dm
         SimpleNamespace(generator=generator, capacity=1), enabled=True,
         target_verify_mode="native", candidate_budget=budget)
     assert adapter.confident_extra_drafts == extra
-    # Copies need more rows than an extended chain.
     assert adapter.max_singleton_drafts == (7 if default and not dms else budget)
+
+
+@pytest.mark.parametrize('capacity,expected', [(1, 5), (2, 7), (8, 7)])
+def test_dense_copies_fit_the_funded_verifier(monkeypatch, capacity, expected):
+    monkeypatch.setattr(mtp2, 'validate_staged_target_adapter', lambda adapter: None)
+    generator = SimpleNamespace(
+        backend='hip_gfx1151', execution_profile='production', physical_target_plan=None,
+        physical_target_width_depths=((1, 3),), speculative_candidate_budget_is_default=True,
+        model_plugin=SimpleNamespace(speculative_mtp2_adapter='dense_nextn'))
+    adapter = mtp2.Qwen35GGUFMTP2Adapter(
+        SimpleNamespace(generator=generator, capacity=capacity), enabled=True,
+        target_verify_mode='native', candidate_budget=3)
+    assert adapter.copied_drafts == adapter.max_singleton_drafts == expected
 
 
 @pytest.mark.parametrize(("counts", "most", "rows"), [
@@ -222,9 +234,10 @@ def test_other_cycles_draft_as_before(kwargs):
 
 def test_copies_and_extensions_need_the_default_depth_and_the_paged_cache():
     free = SimpleNamespace(speculative_candidate_budget_is_default=True)
-    assert mtp2.copied_drafts(free) == 7 and mtp2.confident_extra_drafts(free, 3) == 2
+    assert mtp2.copied_drafts(free, capacity=2, budget=3) == 7
+    assert mtp2.confident_extra_drafts(free, 3) == 2
     for bound in (SimpleNamespace(), SimpleNamespace(speculative_candidate_budget_is_default=True, dms_metadata_path="x")):
-        assert mtp2.copied_drafts(bound) == 0 == mtp2.confident_extra_drafts(bound, 3)
+        assert mtp2.copied_drafts(bound, capacity=1, budget=3) == 0 == mtp2.confident_extra_drafts(bound, 3)
 
 
 def test_the_hidden_rows_of_a_check_are_those_of_the_route_that_ran():

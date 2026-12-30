@@ -78,7 +78,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | Route | Copies | Depth |
 | --- | --- | --- |
 | NemoChonk MTP | up to 7, one request | up to 5 by probability for one request, up to 3 each in a pair, 1 each for [larger groups](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
-| Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
+| Qwen3.8-27B MTP | up to 5 with one configured slot, 7 with more | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
 | Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 16 rows |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 16 rows |

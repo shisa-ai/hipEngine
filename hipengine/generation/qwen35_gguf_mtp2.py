@@ -177,10 +177,16 @@ def _free_depth(generator: Any) -> bool:
                 and getattr(generator, "dms_metadata_path", None) is None)
 
 
-def copied_drafts(generator: Any) -> int:
-    """Most tokens that one cycle copies and checks without the draft layer."""
+def copied_drafts(generator: Any, *, capacity: int, budget: int) -> int:
+    """Bound singleton dense copies by the rows already used for confident drafts."""
 
-    return COPIED_DRAFTS if _free_depth(generator) else 0
+    if not _free_depth(generator):
+        return 0
+    plugin = getattr(generator, "model_plugin", None)
+    if capacity == 1 and getattr(plugin, "speculative_mtp2_adapter", None) == "dense_nextn":
+        # Wider owners already share packed rows. MoE has no confidence extension.
+        return min(COPIED_DRAFTS, budget + confident_extra_drafts(generator, budget))
+    return COPIED_DRAFTS
 
 
 def confident_extra_drafts(generator: Any, budget: int) -> int:
@@ -862,7 +868,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         self.candidate_budget = int(candidate_budget)
         # An operator's depth is exact; only the default may grow.
         self.confident_extra_drafts = confident_extra_drafts(self.generator, self.candidate_budget)
-        self.copied_drafts = copied_drafts(self.generator)
+        self.copied_drafts = copied_drafts(
+            self.generator, capacity=int(getattr(owner, "capacity", 1)), budget=self.candidate_budget,
+        )
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"

@@ -3181,7 +3181,7 @@ class Qwen35GGUFBringupGenerator:
         width = max(w for w in (1, 2, 8) if w <= capacity)
         budget = self._mtp_candidate_budget()
         extra = _qwen35_gguf_mtp2_module.confident_extra_drafts(self, budget)
-        copied = _qwen35_gguf_mtp2_module.copied_drafts(self)
+        copied = _qwen35_gguf_mtp2_module.copied_drafts(self, capacity=capacity, budget=budget)
         return width, max(width * (budget + 1), budget + extra + 1, copied + 1)
 
     def _capacity_route_terms(

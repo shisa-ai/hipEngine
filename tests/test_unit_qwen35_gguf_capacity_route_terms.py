@@ -325,9 +325,13 @@ def test_bf16_mtp_prices_verify_rows_and_scales_with_width(monkeypatch) -> None:
     assert c4["speculative_bytes_resolver"](32_768) > wide
 
 
-@pytest.mark.parametrize("capacity,extra_rows", [(1, 4), (2, 0), (8, 0)])
-def test_default_mtp_prices_adaptive_rows_only_beyond_packed_width(monkeypatch, capacity, extra_rows):
+@pytest.mark.parametrize("adapter,capacity,extra_rows", [
+    ("dense_nextn", 1, 2), ("dense_nextn", 2, 0), ("dense_nextn", 8, 0),
+    ("moe_nextn", 1, 4),
+])
+def test_default_mtp_prices_adaptive_rows_only_beyond_packed_width(monkeypatch, adapter, capacity, extra_rows):
     generator = _route_generator(monkeypatch)
+    generator.model_plugin = SimpleNamespace(speculative_mtp2_adapter=adapter)
     runner = _dense_27b_runner()
     def price(default):
         generator.speculative_candidate_budget_is_default = default
