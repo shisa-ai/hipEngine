@@ -633,6 +633,18 @@ A second rotation on the same W7900 replaced the four striped transfers with one
 
 Neither [generation run](#reproduce-the-uncached-hipengine-workload) cleared the 0.30% floor. The warm HIP `code` trace showed opposing effects. With streaming reads across all full compact tiles, the target kernels from the grouped attention projections up to but excluding gate/up took 6.284 instead of 6.671 ms per round. Gate/up itself took 0.488 ms longer. This suggests testing the attention projections separately, not adding the apparent gains from individual kernels.
 
+### Quantize aligned SwiGLU tiles
+
+**Removing 52 launches did not speed up generation.** Unlike the [earlier direct quantizer](../../benchmarks/experiments/2026-12-29-glimmer-swiglu-stats-WebASWRL1twF.md), both W7900 trials kept all 1,248 projection blocks per layer. Each block wrote 16 columns of rounded products for every row. The last of 16 blocks to finish a group could quantize it without making the others wait.
+
+| Target handoff | Graph nodes | Gate/up and quantization (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Separate quantizer at `2f662752b9` | 530 | 11.056 | 43.551 | — |
+| [Pass tile maxima to the quantizer](../../benchmarks/experiments/2026-12-30-glimmer-aligned-maxima-VsZrmNycjv5b.md) | 530 | 11.087 | 43.603 | −0.117% |
+| [Quantize in the last block](../../benchmarks/experiments/2026-12-30-glimmer-aligned-finisher-BY9AwtzQ56n7.md) | 478 | 11.118 | 43.549 | 0.013% |
+
+The warm HIP `code` trace measured 0.170 ms less elapsed time per round from the start of gate/up to the start of the down projection with the last block, despite 0.062 ms more kernel time. That saving did not carry over to the [unprofiled PM4 run](#reproduce-the-uncached-hipengine-workload). All arms reproduced the same 42 outputs and 1,179 rounds. Keep the separate quantizer.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
