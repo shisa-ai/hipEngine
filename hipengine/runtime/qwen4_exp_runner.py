@@ -4387,8 +4387,26 @@ def run_qwen4_exp_gr_read(
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
-    # The unfused fallback re-enters this function once per scalar row.
-    decode_rows = rows > 1 and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+    down_fused_weights = (
+        down_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in down_weight.allocations
+        and (inject_weight is None or (
+            inject_weight.spec.quant_key == "f32"
+            and "raw" in inject_weight.allocations
+        ))
+    )
+    up_fused_weights = (
+        up_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in up_weight.allocations
+    )
+    # The unfused fallback re-enters this function once per scalar row. Only a
+    # fused down owner can take it; a non-Q8_0 up weight keeps the batched up
+    # projection, and a non-Q8_0 down weight uses the batched path below.
+    decode_rows = (
+        rows > 1
+        and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+        and down_fused_weights
+    )
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
     if rows <= 0 or branches <= 0 or hidden <= 0 or low_rank <= 0:
@@ -4402,14 +4420,7 @@ def run_qwen4_exp_gr_read(
     residual_width = branches * hidden
     if (
         _qwen4_exp_gr_decode_fused_enabled(1 if decode_rows else rows, branches, hidden, low_rank)
-        and down_weight.spec.quant_key == "gguf_q8_0"
-        and up_weight.spec.quant_key == "gguf_q8_0"
-        and "raw" in down_weight.allocations
-        and "raw" in up_weight.allocations
-        and (inject_weight is None or (
-            inject_weight.spec.quant_key == "f32"
-            and "raw" in inject_weight.allocations
-        ))
+        and down_fused_weights
     ):
         write_norm = None
         if (pending_write is not None and (branches, hidden) == (4, 2048)
@@ -4504,7 +4515,7 @@ def run_qwen4_exp_gr_read(
                 stream=stream,
                 runtime=active_runtime,
             )
-        else:
+        elif up_fused_weights:
             up = qwen4_exp_gr_up_mean_pack8_decode
             if grid_k256:
                 key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
@@ -4522,6 +4533,30 @@ def run_qwen4_exp_gr_read(
                 low_rank,
                 stream=stream,
                 runtime=active_runtime,
+            )
+        else:
+            launch_gguf_linear(
+                up_weight,
+                scratch.low_rank.ptr,
+                scratch.gate.ptr,
+                rows,
+                low_rank,
+                residual_width,
+                activation_dtype=GGUF_ACTIVATION_F32,
+                output_dtype=GGUF_OUTPUT_F32,
+                stream=stream,
+                runtime=active_runtime,
+            )
+            qwen4_exp_gated_mean_sigmoid_f32(
+                scratch.normalized.ptr,
+                scratch.gate.ptr,
+                scratch.mixed.ptr,
+                rows,
+                branches,
+                hidden,
+                stream=stream,
+                runtime=active_runtime,
+                store_gate=False,
             )
         return Qwen4ExpGRReadDeviceResult(
             normalized=scratch.normalized,
@@ -7575,7 +7610,7 @@ def _small_block_parts(rows: int) -> list[tuple[int, int]]:
 
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
-    supported = (rows == 1 and AR_CAPTURE.get()) or (
+    supported = rows == 1 or (
         rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
     if not supported or (hidden, ffn) != (2048, 512):
         return None
