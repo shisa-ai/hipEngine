@@ -451,7 +451,9 @@ class Qwen4ExpMTPTextProvider:
             prepare_vocab = getattr(draft_runner, "prepare_draft_vocabulary", None)
             if callable(prepare_vocab):
                 prepare_vocab(committed_history, anchor=root_token)
-            copied = copies.propose(generated, min(most, remaining - 1)) if can_copy and bonus_row else ()
+            # After a short match the head is right more often than the copied text.
+            copied = copies.propose(
+                generated, min(most, remaining - 1), sure=True) if can_copy and bonus_row else ()
             if len(copied) < budget:
                 copied = ()
             if copied and int(draft_runner.position) != start_position:
