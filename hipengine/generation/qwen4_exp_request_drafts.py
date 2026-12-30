@@ -44,8 +44,10 @@ class RequestDrafts:
         self._unread: list[tuple[tuple[int, ...], np.ndarray]] = []
         self._before = hidden  # The row before the first unread token.
         self._offer, self._start = _NOTHING, None
-        self.resting = False  # Whether the next offer has to do without the drafter,
-        self.deepest = COPIED_DRAFTS  # and how many drafts it is worth making.
+        # What ``choose_drafters`` decides for the next offer: how many rows its drafts can have at most,
+        self.room = COPIED_DRAFTS
+        self.resting = False  # whether it has to do without the drafter,
+        self.deepest = COPIED_DRAFTS  # and how many drafts that one is worth asking for.
         self.cost = 0.0  # What the last offer took to draft, in rows of the target.
 
     @property
@@ -60,6 +62,7 @@ class RequestDrafts:
         if self.position != position:
             raise RuntimeError(f"the draft stands at {self.position} and the target at {position}")
         self._offer, self.cost, self._start = _NOTHING, 0.0, None
+        most = min(most, self.room)
         if most < 1:
             return self._offer
         copied = self.copies.propose(generated, most, sure=not self.resting)
@@ -140,23 +143,37 @@ class RequestDrafts:
         return {**self.copies.diagnostics(), "rests": self.pace.rests}
 
 
-def choose_drafters(drafts: Sequence[RequestDrafts], *, requests: int, most: int, waiting: int = 0) -> None:
-    """Decide which of ``drafts`` go without their drafter in a pass of ``requests`` requests.
+def choose_drafters(
+    drafts: Sequence[tuple[RequestDrafts, int]], *, requests: int, most: int, waiting: int = 0, turn: int = 0,
+) -> None:
+    """Decide who drafts, and how much, in a pass of ``requests`` requests and at most ``most`` rows.
 
-    All together, each time: several that draft side by side can be worth it where one alone is not.
+    Each request comes with the drafts it may offer. Every request of the pass has a row for its last
+    token, and nobody drafts for rows that are not there. Those who asked for a depth share what is left,
+    and take turns, by ``turn``, where it is less than a row for each. The others are decided on all
+    together, each time: several that draft side by side can be worth it where one alone is not.
     ``waiting`` more requests have a prompt to be read, and a longer pass keeps them waiting too.
     """
 
-    free = [request for request in drafts if request.policy is not None]
-    hoped = min(COPIED_DRAFTS, max(1.0, (most - requests) / requests))
+    left = max(0, most - requests)
+    asked = [(request, count) for request, count in drafts if request.policy is None]
+    start = turn % max(1, len(asked))
+    asked, sharing = asked[start:] + asked[:start], min(left, len(asked))
+    share, more = divmod(left, max(1, sharing))
+    for place, (request, count) in enumerate(asked):
+        request.room = min(count, share + (place < more)) if place < sharing else 0
+        left -= request.room
+
+    free = [request for request, _ in drafts if request.policy is not None]
+    hoped = min(COPIED_DRAFTS, max(1.0, left / requests))
     chosen = worth_drafting(
         [request.pace.expects(hoped, hoped + request.draft_cost(hoped)) for request in free],
-        requests=requests + waiting, plain=COSTS.check(requests, requests))
+        requests=requests + waiting, plain=COSTS.check(requests, requests)) if left else [False] * len(free)
     # One more than its share of the rows, as others may have less likely drafts. A block costs the same at any depth.
-    room = 1 + (most - requests) // max(1, sum(chosen))
+    deepest = min(left, 1 + left // max(1, sum(chosen)))
     for request, drafting in zip(free, chosen, strict=True):
-        request.resting = not drafting
-        request.deepest = COPIED_DRAFTS if request.drafts_blocks else max(1, room)
+        request.room, request.resting = left, not drafting
+        request.deepest = COPIED_DRAFTS if request.drafts_blocks else deepest
         request.pace.goes(drafting)
 
 

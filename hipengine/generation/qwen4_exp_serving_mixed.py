@@ -243,8 +243,9 @@ class Qwen4ExpServingMixed:
         # A server with more slots could check more rows, but what those cost is not measured.
         most = max(len(rows), min(CHECK_ROWS, batch.check_rows))
         choose_drafters(
-            [row.drafts for row in rows if row.mixed_mtp], requests=len(rows), most=most,
-            waiting=sum(not row.generated_ids for row in self._rows.values()))
+            [(row.drafts, int(count)) for row, count in zip(rows, plan.candidate_counts, strict=True) if row.mixed_mtp],
+            requests=len(rows), most=most, waiting=sum(not row.generated_ids for row in self._rows.values()),
+            turn=int(plan.cycle_id))
         for row, count in zip(rows, plan.candidate_counts, strict=True):
             self._check_request_live(row)
             lease = self._ar_batch._leases[row.request_id]

@@ -145,7 +145,7 @@ def _course(drafters, yields, *, cycles, cost=5.0, others=0, waiting=0):
 
     course = []
     for _ in range(cycles):
-        choose_drafters(drafters, requests=len(drafters) + others, most=16, waiting=waiting)
+        choose_drafters([(drafts, 5) for drafts in drafters], requests=len(drafters) + others, most=16, waiting=waiting)
         course.append([not drafts.resting for drafts in drafters])
         for drafts, accepted in zip(drafters, yields, strict=True):
             if not drafts.resting:
@@ -201,18 +201,44 @@ def test_requests_that_wait_for_their_prompt_count_as_well():
 def test_a_chain_is_no_deeper_than_the_pass_has_room():
     chains, blocks = [_request() for _ in range(4)], [_drafter() for _ in range(4)]
     for drafters, tokens in ((chains, 4), (blocks, 5)):
-        choose_drafters(drafters, requests=4, most=16)
+        choose_drafters([(drafts, 5) for drafts in drafters], requests=4, most=16)
         assert not any(drafts.resting for drafts in drafters)
         assert [len(drafts.offer([50], position=30, most=5).tokens) for drafts in drafters] == [tokens] * 4
-    choose_drafters(chains[:1], requests=1, most=16)
+    choose_drafters([(chains[0], 5)], requests=1, most=16)
     assert len(_request().offer([50], position=30, most=5).tokens) == 5
 
 
 def test_a_depth_that_was_asked_for_never_rests():
     fixed = _request(policy=None)
     fixed.draft.block_cost = 2.0
-    choose_drafters([fixed], requests=8, most=16)
+    choose_drafters([(fixed, 5)], requests=8, most=16)
     assert not fixed.resting and len(fixed.offer([50], position=30, most=5).tokens) == 5
+
+
+@pytest.mark.parametrize("policy", [ChainPolicy(), None])
+def test_nobody_drafts_for_rows_that_the_pass_does_not_have(policy):
+    drafters = [_request(policy=policy) for _ in range(3)]
+    for requests in (16, 17, 32):
+        choose_drafters([(drafts, 5) for drafts in drafters], requests=requests, most=max(16, requests))
+        for drafts in drafters:
+            assert not drafts.offer([50], position=30, most=5).tokens and drafts.draft.position == 30
+
+
+def test_requests_that_asked_for_a_depth_share_the_rows_and_take_turns():
+    drafters = [_request(policy=None) for _ in range(6)]
+    def rooms(requests, turn, depth=5):
+        choose_drafters([(drafts, depth) for drafts in drafters], requests=requests, most=16, turn=turn)
+        return [drafts.room for drafts in drafters]
+    assert rooms(6, 0) == [2, 2, 2, 2, 1, 1] and rooms(6, 5) == [2, 2, 2, 1, 1, 2]
+    assert rooms(6, 0, depth=1) == [1] * 6
+    assert np.array([rooms(12, turn) for turn in range(6)]).sum(0).tolist() == [4] * 6
+    assert rooms(12, 1) == [0, 1, 1, 1, 1, 0]
+    # What they leave goes to the others.
+    free = _request()
+    choose_drafters([(drafters[0], 3), (free, 5)], requests=2, most=16)
+    assert (drafters[0].room, free.room, free.resting) == (3, 11, False)
+    choose_drafters([(drafters[0], 3), (free, 5)], requests=2, most=5)
+    assert (drafters[0].room, free.room, free.resting) == (3, 0, True)
 
 
 def test_without_its_drafter_a_request_offers_short_copies():

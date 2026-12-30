@@ -50,7 +50,10 @@ that do not. The same file has what that takes:
   their prompt to be read count as well.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
-puts them together for one request. What it needs from a drafter beyond the table
+puts them together for one request. Its `choose_drafters` first counts the rows that the
+pass has left after one for every request. Nobody drafts for rows that are not there, and
+requests with a fixed depth share or take turns. A request that goes without drafts takes
+one row, which should cost what a plain step does. What it needs from a drafter beyond the table
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
 A drafter with a large vocabulary should score only the common part of it while

@@ -152,7 +152,7 @@ def test_drafters_beyond_the_memory_are_left_out(monkeypatch, serving):
 
 # -- one cycle ------------------------------------------------------------
 
-def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8):
+def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2):
     """Request 1 drafts 12, 13 after 11. Request 2 has no drafter and emits 17."""
 
     from hipengine.generation.qwen4_exp_gguf import _Qwen4ExpServingRow, _token_finish
@@ -169,10 +169,10 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     rows[0].mixed_mtp, rows[0].mtp_budget, rows[0].draft = True, 2, draft
     rows[0].drafts = RequestDrafts(draft, (1, 2), hidden=np.zeros(1), policy=policy)
     rows[1].request = replace(rows[1].request, max_tokens=ar_max_tokens)
-    batch = FakeBatchRunner(state_slots=2, max_positions=64, check_rows=room,
+    batch = FakeBatchRunner(state_slots=slots, max_positions=64, check_rows=room,
                             runtime=SimpleNamespace(device_synchronize=lambda: None))
     leases = {}
-    for slot in range(2):
+    for slot in range(slots):
         leases[slot + 1] = SimpleNamespace(slot=slot, owner=batch.admit(slot))
         batch._positions[slot] = 2
     # Row by row, as the pass has them: request 1's root and drafts, then request 2.
@@ -254,6 +254,36 @@ def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeyp
     monkeypatch.setattr(mixed, "rows_to_check", lambda *args, **kwargs: seen.append(kwargs["most"]) or real(*args, **kwargs))
     f.native._execute_mixed_cycle(f.plan)
     assert seen == [mixed.CHECK_ROWS]
+
+
+@pytest.mark.parametrize("policy", [ChainPolicy(), None])
+@pytest.mark.parametrize(("active", "left"), [(4, 12), (15, 1), (16, 0), (17, 0), (32, 0)])
+def test_a_full_pass_runs_no_drafter_for_nothing(active, left, policy):
+    """However many slots the server has, here 32."""
+
+    f = _cycle_fixture(room=32, slots=32)
+    first, drafters = f.rows[0], []
+    f.rows[:] = []
+    for index in range(active):
+        row = replace(first, request_id=index + 1, row_index=index, generated_ids=[11], token_logprobs=[])
+        row.draft = FakeDraft()
+        row.draft.position = 2
+        row.drafts = RequestDrafts(row.draft, (1, 2), hidden=np.zeros(1), policy=policy)
+        f.rows.append(row)
+        drafters.append(row.draft)
+    f.native._rows = {row.request_id: row for row in f.rows}
+    f.batch.answer = lambda slot, tokens: (*tokens[1:], 40)
+    f.plan.request_ids, f.plan.candidate_counts = tuple(range(1, active + 1)), (2,) * active
+    asked = []
+    for draft in drafters:
+        draft.chain = lambda start, most: asked.append(most) or tuple(start + 1 + i for i in range(most))
+    f.native._execute_mixed_cycle(f.plan)
+    (call,), = [f.batch.check_calls]
+    checked = sum(len(tokens) - 1 for _, tokens in call)
+    assert len(call) == active and checked <= left
+    assert sum(asked) == checked if policy is None or not left else checked <= sum(asked)
+    if policy is None:
+        assert checked == min(2 * active, left)
 
 
 def test_a_finished_request_without_a_drafter_takes_no_row():
