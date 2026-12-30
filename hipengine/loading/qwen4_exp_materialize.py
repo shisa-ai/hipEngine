@@ -196,7 +196,8 @@ def plan_qwen4_exp_residency(
         raw_payload_bytes=raw_payload,
         device_weight_bytes=device_bytes,
         replacement_payload_bytes=0,
-        alternate_layout_bytes=0,
+        alternate_layout_bytes=sum(
+            spec.device_nbytes // 2 for spec in specs if spec.quant_key == "f32" and has_bf16_copy(spec.slot_path)),
         ple_mmap_bytes=int(ple_spec.source.nbytes),
         staging_buffer_count=2,
         staging_row_capacity=row_capacity,
@@ -232,6 +233,7 @@ def plan_qwen4_exp_memory_admission(
     runtime_state = capacity * qwen4_exp_runtime_state_bytes(residency.config)
     required = (
         residency.device_weight_bytes
+        + residency.alternate_layout_bytes
         + residency.staging_bytes
         + kv_bytes
         + index_bytes
@@ -391,12 +393,16 @@ def materialize_qwen4_exp_weights(
     try:
         for spec in plan.device_specs:
             reader = reader_parts[spec.source_ref.part_index]
-            allocation = load(spec, reader, runtime=active_runtime)
+            stored = {"raw": load(spec, reader, runtime=active_runtime)}
             allocations[spec.slot_path] = Qwen4ExpDeviceWeight(
                 spec=spec,
                 backend=str(backend),
-                allocations=MappingProxyType({"raw": allocation}),
+                allocations=MappingProxyType(stored),
             )
+            if device_loader is None and has_bf16_copy(spec.slot_path):
+                half = materialize_bf16_copy(spec, reader, runtime=active_runtime)
+                if half is not None:
+                    stored["bf16"] = half
             if drop_behind:
                 part_index = int(spec.source_ref.part_index)
                 source = getattr(reader, "path", None)
@@ -493,6 +499,30 @@ def materialize_qwen4_exp_raw_weight(
         source_dtype=source_dtype,
         runtime=runtime,
     )
+
+
+def has_bf16_copy(slot_path: str) -> bool:
+    """Whether a tensor is wanted in BF16 too, if that loses nothing."""
+
+    return slot_path.endswith(".router")
+
+
+def materialize_bf16_copy(
+    spec: Qwen4ExpGGUFWeightSpec, reader: Any, *, runtime: HipRuntime | None = None,
+) -> DeviceTensorAllocation | None:
+    """An FP32 tensor once more in BF16, if that loses nothing: a file made from a BF16 model has such ones.
+
+    A router is read whole for every pass, however few rows it has.
+    """
+
+    array, dtype, _ = qwen4_exp_host_payload(spec, reader)
+    if dtype is not DType.FP32:
+        return None
+    bits = np.ascontiguousarray(array).view(np.uint32)
+    if (bits & 0xFFFF).any():
+        return None
+    return load_host_array_to_device_as_dtype(
+        f"{spec.source.name}.bf16", (bits >> 16).astype(np.uint16), DType.BF16, source_dtype="BF16", runtime=runtime)
 
 
 class Qwen4ExpPLEMMapTable:

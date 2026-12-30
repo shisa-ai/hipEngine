@@ -3507,6 +3507,10 @@ def _dense_small_n_dispatch(
     least 128 columns once rows reach three, and on 256+ columns at two rows
     for K <= 4096 (plus 512-column tiles at any K). Smaller 32-column
     projections and the 2-row 128-column tile stay on the scalar GEMV.
+
+    FP32 rows can be more, eight per launch, until the tile for bulk rows is
+    faster. For 24 rows of 2,048 and 8,192 columns that takes 466 us, one row
+    at a time 1,403 and the bulk tile 729.
     """
 
     small_n_enabled = _dense_small_n_session_enabled.get()
@@ -3531,8 +3535,11 @@ def _dense_small_n_dispatch(
         "f32_out": SMALL_N_VARIANT_BF16_F32,
         "f32_hidden_f32_out": SMALL_N_VARIANT_F32_BF16W_F32,
     }.get(dispatch.key.variant)
+    if rows > 8 and (variant != SMALL_N_VARIANT_F32_BF16W_F32 or rows >= _DENSE_F16_GEMM_MIN_ROWS
+                     or out_features < 512):
+        return dispatch
     if variant is None or not small_n_eligible(
-        rows=rows,
+        rows=min(rows, 8),
         in_features=in_features,
         out_features=out_features,
         threads=threads,

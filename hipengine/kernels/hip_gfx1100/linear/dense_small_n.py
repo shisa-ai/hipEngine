@@ -137,9 +137,24 @@ def dense_small_n_f32_bf16w_f32_out(
     out_features: int, *, stream: int = 0, library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None, threads: int | None = None,
 ) -> None:
-    _launch(_SYMBOL_F32_BF16W_F32_OUT, x_ptr, weight_ptr, out_ptr, rows,
-            in_features, out_features, stream=stream, library=library,
-            runtime=runtime, threads=threads)
+    """Any number of rows from two on. More than eight take several launches."""
+
+    for first, count in small_n_parts(rows):
+        _launch(_SYMBOL_F32_BF16W_F32_OUT, x_ptr + first * in_features * 4, weight_ptr, out_ptr + first * out_features * 4,
+                count, in_features, out_features, stream=stream, library=library,
+                runtime=runtime, threads=threads)
+
+
+def small_n_parts(rows: int) -> list[tuple[int, int]]:
+    """First row and number of rows of each launch: eight at a time, and never one alone."""
+
+    if rows <= SMALL_N_MAX_ROWS:
+        return [(0, rows)]
+    parts = [(first, min(SMALL_N_MAX_ROWS, rows - first)) for first in range(0, rows, SMALL_N_MAX_ROWS)]
+    if parts[-1][1] < SMALL_N_MIN_ROWS:
+        first = parts[-2][0]
+        parts[-2:] = [(first, SMALL_N_MAX_ROWS - 1), (first + SMALL_N_MAX_ROWS - 1, 2)]
+    return parts
 
 
 def small_n_eligible(

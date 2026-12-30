@@ -1,4 +1,4 @@
-// Experts of 2 to 16 rows over raw GGUF Q4_K / Q5_K / Q6_K weights, for steps of several
+// Experts of 2 to 56 rows over raw GGUF Q4_K / Q5_K / Q6_K weights, for steps of several
 // requests and checks of drafts.
 //
 // A wave decodes one weight row and multiplies it with every row that chose the expert, so an
@@ -24,7 +24,7 @@ constexpr int kExperts = 256;
 constexpr int kTopK = 8;
 constexpr int kHidden = 2048;
 constexpr int kWidth = 512;   // Of an expert.
-constexpr int kMostLanes = 128;
+constexpr int kMostLanes = 448;
 constexpr int kWaves = 5120;  // They share the outputs of all experts in use evenly.
 constexpr int kColumns = 4;   // Outputs of the projection back per wave.
 constexpr int kMostRows = 4;  // Per reading of an expert. With 8 the kernel's registers leave room for fewer waves.
@@ -278,23 +278,23 @@ __global__ void shared_experts_map_kernel(
   const int t = threadIdx.x;
   __shared__ int chosen[kMostLanes];
   __shared__ int used[kExperts / 32];
-  if (t < n) chosen[t] = static_cast<int>(selected[t]);
+  for (int l = t; l < n; l += kExperts) chosen[l] = static_cast<int>(selected[l]);
   __syncthreads();
-  const int key = t < n ? chosen[t] : kExperts;
-  int rank = 0, start = 0;
+  int start = 0;
   bool here = false;
   for (int i = 0; i < n; ++i) {
-    const int e = chosen[i];
-    start += e < t;
-    here |= e == t;
-    rank += e < key || (e == key && i < t);
+    start += chosen[i] < t;
+    here |= chosen[i] == t;
   }
   bounds[t] = start;
   if (t == 0) bounds[kExperts] = n;
-  if (t < n) {
-    lanes[rank] = t;
+  for (int l = t; l < n; l += kExperts) {
+    const int key = chosen[l];
+    int rank = 0;
+    for (int i = 0; i < n; ++i) rank += chosen[i] < key || (chosen[i] == key && i < l);
+    lanes[rank] = l;
     ids[rank] = key;
-    sorted_weights[rank] = weights[t];
+    sorted_weights[rank] = weights[l];
   }
   const unsigned mask = __ballot(here);
   if (t % 32 == 0) used[t / 32] = __popc(mask);

@@ -1,4 +1,4 @@
-"""Expert projections of 2 to 16 rows that read each expert once, over raw GGUF weights.
+"""Expert projections of 2 to 56 rows that read each expert once, over raw GGUF weights.
 
 Rows arrive and leave as BF16, sorted by expert, as with the routed F16 kernels. Every row gets
 the same bits alone and in any company. See ``qwen4_exp_shared_experts.hip``.
@@ -16,7 +16,9 @@ from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_shared_experts.hip")
 SHARED_EXPERTS_VARIANT = "shared_experts_k2048_n512_e256_top8"
-SHARED_EXPERTS_ROWS = range(2, 17)  # One row alone is faster in its own kernels.
+# One row alone is faster in its own kernels, and 64 in those for prompts: 110 ms a check against 103, and at 48
+# rows 90 against 102 (Radeon 8060S).
+SHARED_EXPERTS_ROWS = range(2, 57)
 TOP_K = 8
 
 
@@ -52,10 +54,10 @@ def shared_experts_map(
     sorted_weights_ptr: int, experts_ptr: int, count_ptr: int, lanes: int, *,
     stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """Sort up to 128 routed lanes by expert and list the experts in use."""
+    """Sort the routed lanes of all rows by expert and list the experts in use."""
 
     if not 1 <= lanes <= SHARED_EXPERTS_ROWS[-1] * TOP_K:
-        raise ValueError("the map holds 1 to 128 lanes")
+        raise ValueError(f"the map holds 1 to {SHARED_EXPERTS_ROWS[-1] * TOP_K} lanes")
     _launch("shared_experts_map", (selected_ptr, weights_ptr, bounds_ptr, lanes_ptr, ids_ptr,
                                    sorted_weights_ptr, experts_ptr, count_ptr), (lanes,), stream, library, runtime)
 

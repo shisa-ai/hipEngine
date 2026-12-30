@@ -146,12 +146,28 @@ struct Codes {
   }
 };
 
+// Two weights of a lane and their scale, from the 64 of a row that are left after eight for each lane.
+struct Rest {
+  uint16_t q, d;
+  __device__ __forceinline__ void Load(const uint8_t* blocks, int lane) {
+    const uint8_t* block = blocks + lane / 16 * kBlockBytes;
+    __builtin_memcpy(&q, block + 2 + lane % 16 * 2, 2);
+    __builtin_memcpy(&d, block, 2);
+  }
+  __device__ __forceinline__ float Scale() const {
+    return static_cast<float>(__builtin_bit_cast(half_t, d));
+  }
+  __device__ __forceinline__ float operator[](int i) const {
+    return static_cast<float>(static_cast<int8_t>(q >> (8 * i)));
+  }
+};
+
 template <int T, int H, int R, class Block>
 __launch_bounds__(kThreads, 1) __global__ void mixer_kernel(Mixer m) {
   using half4 = half_t __attribute__((ext_vector_type(4)));
   constexpr int D = kStreams * H, kColumns = H / kThreads;
   constexpr unsigned kItems = T * kStreams, kTiles = R / kWaves, kUnits = H / kLanes;
-  static_assert(H % kThreads == 0 && D % (4 * 256) == 0 && R % 32 == 0 && R >= 256 && R <= 512);
+  static_assert(H % kThreads == 0 && D % (4 * 256) == 0 && (R == 256 || R == 320));
   State* st = m.state;
   __shared__ unsigned item;
   __shared__ float part_s[kWaves];
@@ -260,16 +276,15 @@ __launch_bounds__(kThreads, 1) __global__ void mixer_kernel(Mixer m) {
   bool staged = false;
   for (unsigned unit; (unit = Take(&st->taken[2], &item)) < kUnits;) {
     constexpr int kRows = 16, kRowBytes = R / 32 * kBlockBytes;
-    constexpr bool kMore = R > 256;  // The first lanes also take the blocks past the eighth.
+    constexpr bool kMore = R > 256;
     const int s = wave / 2, first = wave % 2 * kRows, part = lane % 4;
-    const bool more = kMore && lane < (R - 256) / 8;
-    const uint8_t* weights = m.up + (static_cast<int64_t>(s) * H + unit * kLanes + first) * kRowBytes +
-                             lane / 4 * kBlockBytes;
-    Codes w[kRows], w2[kMore ? kRows : 1];
+    const uint8_t* weights = m.up + (static_cast<int64_t>(s) * H + unit * kLanes + first) * kRowBytes;
+    Codes w[kRows];
+    Rest rest[kMore ? kRows : 1];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      w[r].Load(weights + r * kRowBytes, part);
-      if constexpr (kMore) w2[r].Load(weights + r * kRowBytes + (more ? 8 * kBlockBytes : 0), part);
+      w[r].Load(weights + r * kRowBytes + lane / 4 * kBlockBytes, part);
+      if constexpr (kMore) rest[r].Load(weights + r * kRowBytes + 8 * kBlockBytes, lane);
     }
     Await(&st->done[0], kItems);
     const int column = unit * kLanes + lane;
@@ -297,7 +312,12 @@ __launch_bounds__(kThreads, 1) __global__ void mixer_kernel(Mixer m) {
     for (int from = 0; from < T; from += 4) {
       constexpr int kMost = T < 4 ? T : 4;
       const int n = T - from < kMost ? T - from : kMost;
-      float x[kMost][8], x2[kMore ? kMost : 1][8];
+      if (from) {
+        // Decode the weights again. Kept as numbers they would take 128 registers.
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) asm volatile("" : "+v"(w[r].q));
+      }
+      float x[kMost][8], x2[kMore ? kMost : 1][2];
 #pragma unroll
       for (int t = 0; t < n; ++t) {
         const float4* p = reinterpret_cast<const float4*>(low_s + (from + t) * R + lane * 8);
@@ -305,8 +325,8 @@ __launch_bounds__(kThreads, 1) __global__ void mixer_kernel(Mixer m) {
         x[t][0] = a.x, x[t][1] = a.y, x[t][2] = a.z, x[t][3] = a.w;
         x[t][4] = b.x, x[t][5] = b.y, x[t][6] = b.z, x[t][7] = b.w;
         if constexpr (kMore) {
-#pragma unroll
-          for (int i = 0; i < 8; ++i) x2[t][i] = more ? low_s[(from + t) * R + 256 + lane * 8 + i] : 0.0f;
+          x2[t][0] = low_s[(from + t) * R + 256 + lane * 2];
+          x2[t][1] = low_s[(from + t) * R + 257 + lane * 2];
         }
       }
 #pragma unroll
@@ -314,28 +334,18 @@ __launch_bounds__(kThreads, 1) __global__ void mixer_kernel(Mixer m) {
         float sum[kMost][8];
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          float q[8], q2[8];
+          float q[8];
 #pragma unroll
           for (int i = 0; i < 8; ++i) q[i] = w[g + r][i];
           const float scale = w[g + r].Scale();
-          float scale2 = 0.0f;
-          if constexpr (kMore) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) q2[i] = w2[g + r][i];
-            scale2 = w2[g + r].Scale();
-          }
 #pragma unroll
           for (int t = 0; t < n; ++t) {
             float acc = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc = fmaf(x[t][i], q[i], acc);
             sum[t][r] = scale * acc;
-            if constexpr (kMore) {
-              acc = 0.0f;
-#pragma unroll
-              for (int i = 0; i < 8; ++i) acc = fmaf(x2[t][i], q2[i], acc);
-              sum[t][r] = fmaf(scale2, acc, sum[t][r]);
-            }
+            if constexpr (kMore)
+              sum[t][r] = fmaf(rest[g + r].Scale(), fmaf(x2[t][0], rest[g + r][0], x2[t][1] * rest[g + r][1]), sum[t][r]);
           }
         }
 #pragma unroll

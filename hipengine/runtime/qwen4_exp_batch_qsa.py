@@ -673,10 +673,14 @@ def run_qwen4_exp_batch_qsa_input_projections(
         ("attn_k", scratch.key_projected, kv_width),
         ("attn_v", scratch.value_projected, kv_width),
     )
-    together = launch_few_rows(
-        [(weights.projections[slot], output.ptr, features) for slot, output, features in products],
-        mixed_ptr, rows=count, width=hidden, stream=stream, runtime=active_runtime)
-    for slot, output, out_features in () if together else products:
+    # All three in one launch, or the two small ones. The gated context is not there yet, so its place is free.
+    for some in (products, products[1:]):
+        if launch_few_rows([(weights.projections[slot], output.ptr, features) for slot, output, features in some],
+                           mixed_ptr, rows=count, width=hidden, spare_ptr=scratch.gated.ptr, stream=stream,
+                           runtime=active_runtime):
+            products = products[:-len(some)]
+            break
+    for slot, output, out_features in products:
         launch_gguf_linear(
             weights.projections[slot],
             mixed_ptr,

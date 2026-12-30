@@ -53,10 +53,20 @@ def test_a_copy_that_is_there_already_is_used(launches, rows):
     assert x == 0x900 and kwargs["f16"] is True
 
 
+def test_small_matrices_take_more_rows_eight_at_a_time(launches):
+    assert not _launch([(_weight(), 1, 8192)], 20, spare_ptr=0x500)  # Too large to stay in a cache.
+    assert not launches
+    assert _launch([(_weight(), 0x4000, 512)], 20, spare_ptr=0x500)
+    halve, *parts = launches
+    assert halve == ("halve", 0x100, 0x500, 20 * 2048)
+    assert [(x, at[0][1], kwargs["rows"]) for x, at, kwargs in parts] == [
+        (0x500 + first * 4096, 0x4000 + first * 2048, count) for first, count in ((0, 8), (8, 8), (16, 4))]
+    assert not _launch([(_weight(), 1, 512)], few.MOST_ROWS + 1, spare_ptr=0x500)
+
+
 def test_what_has_no_such_kernel_takes_the_ordinary_way(launches):
     q8 = (_weight(), 1, 8192)
     assert not few.launch_few_rows([q8], 0x100, rows=4, width=2048)  # The plan has not chosen them.
-    assert not _launch([q8], 9)
     assert not _launch([(_weight(backend="hip_gfx1100"), 1, 8192)], 4)
     assert not _launch([q8, (_weight("gguf_q6_k"), 1, 8192)], 4)
     assert not _launch([(_weight(form="tiles"), 1, 8192)], 4)

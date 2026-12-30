@@ -9,7 +9,7 @@ from tests.test_unit_qwen4exp_scratch_plan import config
 @pytest.mark.parametrize('context', [2051, 2052, 4352])
 def test_chunk_ladder_uses_real_context_admission(context):
     cfg = config()
-    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, staging_bytes=0)
+    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, alternate_layout_bytes=0, staging_bytes=0)
     def plan(model_map, *, staging_token_capacity):
         return residency
     def select(available):

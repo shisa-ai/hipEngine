@@ -89,12 +89,12 @@ def test_every_row_is_close_to_float64_and_has_the_same_bits_alone(device, gate_
     gate_ptr, up_ptr, down_ptr = map(device.put, (gate, up, down))
     gate_up = {4: shared.qwen4_exp_q4_k_shared_gate_up, 5: shared.qwen4_exp_q5_k_shared_gate_up}[gate_bits]
     project = {5: shared.qwen4_exp_q5_k_shared_down, 6: shared.qwen4_exp_q6_k_shared_down}[down_bits]
-    most = 16 * TOP_K
+    most = shared.SHARED_EXPERTS_ROWS[-1] * TOP_K
     names = dict(bounds=257 * 8, lanes=most * 8, ids=most * 8, weights=most * 4, experts=most * 4, count=4,
                  middle=most * WIDTH * 2, out=most * HIDDEN * 2)
     b = {name: device.empty(nbytes) for name, nbytes in names.items()}
     p = {name: buffer.ptr for name, buffer in b.items()}
-    for rows in (1, 2, 3, 4, 5, 8, 13, 16):
+    for rows in (1, 2, 3, 4, 5, 8, 13, 16, 33, 56):
         # From everybody choosing the same experts to nearly nobody sharing one.
         pool = IN_USE[:8] if rows == 5 else IN_USE
         selected = np.stack([rng.permutation(pool)[:TOP_K] for _ in range(rows)]).astype(np.int64)
@@ -141,8 +141,8 @@ def test_every_row_is_close_to_float64_and_has_the_same_bits_alone(device, gate_
 
 
 def test_wrappers_refuse_what_the_kernels_cannot_hold():
-    for lanes in (0, 129):
-        with pytest.raises(ValueError, match="1 to 128"):
+    for lanes in (0, 449):
+        with pytest.raises(ValueError, match="1 to 448"):
             shared.shared_experts_map(*[8] * 8, lanes)
     with pytest.raises(ValueError, match="non-null"):
         shared.qwen4_exp_q4_k_shared_gate_up(*[8] * 7, 0)

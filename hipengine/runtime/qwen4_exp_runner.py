@@ -208,7 +208,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
 )
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.loading.row_prefetch import ChunkRowPrefetcher
-from hipengine.runtime.gguf_few_rows import few_rows, few_rows_enabled, launch_few_rows
+from hipengine.runtime.gguf_few_rows import MOST_ROWS as FEW_ROWS, few_rows, few_rows_enabled, launch_few_rows
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     _batch_rowtile_width,
@@ -256,13 +256,14 @@ from hipengine.kernels.cpu_reference.qwen4_exp import (
     qsa_prepare_index_keys,
     qsa_select_positions,
 )
+from hipengine.kernels.hip_gfx1100.moe import qwen4_exp_router
 from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR_VARIANT
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
-    invalidate_f16_mirror,
+    invalidate_f16_mirror, lookup_f16_mirror,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
@@ -394,7 +395,8 @@ def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
               wide_f16_activation_session(workspace_ptr=workspace.ptr, workspace_nbytes=workspace.nbytes,
                                           streamk_nbytes=WIDE_BLOCK_PARTS_BYTES),
               wide_f16_pair_session(bool(owner.dense_f16_pair_enabled)),
-              dense_f16_gemm_session(owner.dense_f16_gemm_variants)):
+              dense_f16_gemm_session(owner.dense_f16_gemm_variants),
+              few_rows(bool(getattr(owner, 'verify_gr_decode_rows', False)))):
             yield
     finally:
         _WIDE_MIXERS.reset(token)
@@ -2435,6 +2437,7 @@ class Qwen4ExpMoEScratch:
     group_lane_to_row: DeviceBuffer
     runtime: HipRuntime
     closed: bool = False
+    router_counters: DeviceBuffer | None = None  # Of the router in one launch, zero between its launches.
     group_risk_count: DeviceBuffer | None = None
     group_risk_indices: DeviceBuffer | None = None
     risk_generation: int = 0
@@ -2488,17 +2491,21 @@ class Qwen4ExpMoEScratch:
         )
         buffers: list[DeviceBuffer] = []
         try:
-            for size in byte_sizes:
+            for size in (*byte_sizes, qwen4_exp_router.COUNTER_BYTES):
                 buffers.append(malloc(size, runtime=active_runtime))
+            active_runtime.memset(buffers[-1].ptr, 0, buffers[-1].nbytes)
         except Exception:
             for buffer in reversed(buffers):
                 free(buffer, runtime=active_runtime)
             raise
-        return cls(*buffers, runtime=active_runtime)
+        return cls(*buffers[:-1], runtime=active_runtime, router_counters=buffers[-1])
 
     def close(self) -> None:
         if self.closed:
             return
+        if self.router_counters is not None:
+            free(self.router_counters, runtime=self.runtime)
+            self.router_counters = None
         for buffer in reversed(
             (
                 self.router_logits,
@@ -7707,7 +7714,7 @@ def _small_block_parts(rows: int) -> list[tuple[int, int]]:
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     supported = rows == 1 or (
-        rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
+        rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get()) or few_rows_enabled() and rows <= FEW_ROWS
     if not supported or (hidden, ffn) != (2048, 512):
         return None
     if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
@@ -7752,6 +7759,16 @@ def _verify_combine_kernel(backend: str, rows: int, top_k: int):
     if not is_registered(key):
         return None
     return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+def _one_launch_router(weight, scratch, rows: int, hidden: int, experts: int, top_k: int):
+    """The kernel that routes a few rows in one launch, or None."""
+
+    if (not few_rows_enabled() or scratch.router_counters is None or weight.spec.layout != LAYOUT_DENSE_F32
+            or not qwen4_exp_router.supports(rows, hidden, experts, top_k)):
+        return None
+    key = KernelKey(str(weight.backend), "router", "f32", qwen4_exp_router.ROUTER_VARIANT)
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant) if is_registered(key) else None
 
 
 def _shared_experts_kernels(weights, rows: int, hidden: int, ffn: int, experts: int, top_k: int):
@@ -8763,6 +8780,13 @@ def run_qwen4_exp_moe(
             )
 
     def launch_shared_down() -> None:
+        # Up to eight rows have the bits of the kernel that also combines. The gate and up products of a pair are not
+        # stored, so their place is free.
+        if rows > 8 and launch_few_rows(
+                ((weights["shared_down"], scratch.shared_down.ptr, hidden),), scratch.shared_intermediate.ptr, rows=rows,
+                width=ffn, spare_ptr=scratch.shared_gate.ptr if shared_gate_pair is not None else 0, stream=stream,
+                runtime=active_runtime):
+            return
         launch_gguf_linear(
             weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
             rows, ffn, hidden,
@@ -8776,7 +8800,16 @@ def run_qwen4_exp_moe(
     if shared_gate_early:
         launch_shared_gate()
         overlap_next(active_runtime, stream)
-    if router_variant is not None:
+    router = _one_launch_router(weights["router"], scratch, rows, hidden, experts, top_k)
+    if router is not None:
+        half = weights["router"].allocations.get("bf16")
+        router(
+            mixed_ptr, lookup_f16_mirror(mixed_ptr, rows * hidden),
+            (half or weights["router"].allocation("raw")).tensor.ptr, scratch.router_logits.ptr, scratch.selected.ptr,
+            scratch.routing.ptr, scratch.hidden_bf16.ptr, scratch.router_counters.ptr, rows=rows, hidden=hidden,
+            experts=experts, top_k=top_k, weight_bf16=half is not None, stream=stream, runtime=active_runtime,
+        )
+    elif router_variant is not None:
         router_logits = resolve(
             backend=backend,
             layer="router_logits",
@@ -8801,14 +8834,15 @@ def run_qwen4_exp_moe(
             output_dtype=GGUF_OUTPUT_F32,
             stream=stream, runtime=active_runtime,
         )
-    select_cast = resolve(
-        backend=backend, layer="router_select+cast", quant="fp32",
-    )
-    select_cast(
-        scratch.router_logits.ptr, scratch.selected.ptr, scratch.routing.ptr,
-        mixed_ptr, scratch.hidden_bf16.ptr, rows, experts, experts, top_k, hidden,
-        stream=stream, runtime=active_runtime,
-    )
+    if router is None:
+        select_cast = resolve(
+            backend=backend, layer="router_select+cast", quant="fp32",
+        )
+        select_cast(
+            scratch.router_logits.ptr, scratch.selected.ptr, scratch.routing.ptr,
+            mixed_ptr, scratch.hidden_bf16.ptr, rows, experts, experts, top_k, hidden,
+            stream=stream, runtime=active_runtime,
+        )
     if shared_down_early:
         launch_shared_down()
         overlap_next(active_runtime, stream)
