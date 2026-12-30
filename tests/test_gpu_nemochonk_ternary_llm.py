@@ -179,5 +179,7 @@ def test_images_with_drafts_through_the_library(tmp_path):
     with closing(LLM(str(folder))) as llm:
         plain, drafted = (llm.generate_multimodal_detailed("what is it?", image, SamplingParams(
             temperature=0, max_tokens=12, ignore_eos=True, speculative_mtp=mtp)) for mtp in (False, True))
+        expected = llm.count_multimodal_tokens("what is it?", image)
+        assert expected and plain.prompt_tokens == drafted.prompt_tokens == expected
         assert _candidate_budget_owner(llm._get_text_generator())._runner is None  # The engine's one is enough.
     assert plain.generated_token_ids == drafted.generated_token_ids and "specdec2_mtp2" in drafted.telemetry.diagnostics
