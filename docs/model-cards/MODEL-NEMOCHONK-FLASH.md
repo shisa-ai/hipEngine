@@ -37,7 +37,8 @@ separate files, made by others from Mistral's checkpoint:
 Put them in the model's folder, or in a folder beside it whose name says `MTP` or
 `mmproj`. They are found by their contents. `--vision-model` names a vision
 file elsewhere. On `gfx1151` the server drafts greedy requests while at most two
-run. Others draft when they ask for it with `"speculative_mtp": true`
+slots are occupied. A paused head catches up when the batch shrinks. Requests
+waiting for a slot do not count. Others draft when they ask for it with `"speculative_mtp": true`
 (`SamplingParams(speculative_mtp=True)`), except those with tools or a JSON schema.
 Prompts with images draft too. A lone greedy request gave the same text with and without
 it in every run. Two at once sometimes part from the plain text where two tokens are almost
@@ -46,6 +47,11 @@ equally likely: 0.05 nats apart in the cases we looked at.
 A lone request drafts on while the draft head finds its drafts likely, and stops at
 one when it does not. Requests that generate together, and an explicit
 `--speculative-candidate-budget` (at most 3), use a fixed depth.
+
+The target can check up to 32 rows together. During verification it multiplies
+its dense ternary weights by up to eight rows at a time, in the same order as
+plain decoding. The wider product used for prompts can change the winning token.
+Attention and routed experts still process the whole check together.
 
 For one user, pin one slot and let the server size the context:
 

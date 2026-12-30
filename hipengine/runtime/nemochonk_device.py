@@ -1597,8 +1597,8 @@ class NemochonkDeviceWeights:
     # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
     packed_head = False
 
-    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
-        """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
+    def packed_product(self, x, weight, out, rows, in_features, out_features, *, exact_arithmetic=False) -> bool:
+        """Multiply by a packed matrix if present. Exact checks use the decode reduction order."""
         return False
 
     def packed_logits(self, x, weight, out, rows) -> bool:
@@ -2810,7 +2810,8 @@ class NemochonkDeviceRunner:
         return True
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
-        if self.weights.packed_product(x, weight, out, rows, in_features, out_features):
+        if self.weights.packed_product(x, weight, out, rows, in_features, out_features,
+                                       exact_arithmetic=self._exact_arithmetic):
             return
         lowp = self.weights.lowp_for(weight)
         if (

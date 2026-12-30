@@ -90,6 +90,43 @@ def test_batched_requests_follow_the_reference(case):
     assert worst is None or errors.max() < worst
 
 
+def test_verify_rows_match_decode_before_and_after_rewind(tmp_path):
+    """A wider check must not switch the target to prompt arithmetic."""
+    from hipengine.runtime.nemochonk_device import NemochonkBatchSegment, NemochonkDeviceRunner
+    from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
+
+    host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "model"))
+    host.add_mtp_head(write_tiny_mtp_gguf(tmp_path / "head.gguf"))
+    weights = NemochonkTernaryDeviceWeights(host, use_lowp_trunk=True)
+    runner = NemochonkDeviceRunner(host.spec, weights, context_length=64, state_slots=4)
+    tokens = [TOKENS[i:i + 10] for i in range(0, 40, 10)]
+
+    def step(starts, counts, *, verify=False):
+        segments = [NemochonkBatchSegment(i, tuple(tokens[i][start:start + count]), start)
+                    for i, (start, count) in enumerate(zip(starts, counts, strict=True))]
+        ptr, _ = runner.forward_batch(segments, all_logits=True, exact_arithmetic=verify, save_snapshots=verify)
+        rows = sum(counts)
+        return np.stack([runner.copy_logits_row(ptr, j, rows) for j in range(rows)])
+
+    try:
+        assert runner.verification_rows == 32
+        reference = np.stack([step([i] * 4, [1] * 4) for i in range(9)])
+        assert np.isfinite(reference).all()
+        for counts in ((2, 2, 2, 2), (3, 2, 2, 2), (3, 4, 2, 3), (4, 4, 3, 4), (4, 4, 4, 4),
+                       (5, 4, 4, 4), (8, 8, 8, 7), (8, 8, 8, 8)):
+            runner.reset()
+            checked = step([0] * 4, counts, verify=True)
+            expected = np.concatenate([reference[:count, i] for i, count in enumerate(counts)])
+            np.testing.assert_array_equal(checked, expected, err_msg=f"verify {counts}")
+            kept = (1, counts[1], 2, counts[3] - 1)
+            for slot, accepted in enumerate(kept):
+                runner.restore_gdp_snapshot(accepted, slot=slot)
+            np.testing.assert_array_equal(step(kept, [1] * 4), reference[kept, range(4)], err_msg=f"rewind {counts}")
+    finally:
+        runner.close()
+        weights.free()
+
+
 def test_repeated_runs_are_identical(case):
     runner, _, _ = case
     outputs = []
