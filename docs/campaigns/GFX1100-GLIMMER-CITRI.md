@@ -378,6 +378,8 @@ Standalone `fast` took 43.886 s. On the [39 matched requests](#compact-fast-veri
 
 The canonical gap outside decode fell from 0.475 to 0.160 s. Across all matched requests, hipEngine spent 0.460 s less outside decode but 1.022 s more in decode. The short prompts still offset part of the per-round deficit.
 
+**Keep the existing weight reads.** In a separate rotation against `b96b2520a8`, [fetching the next group early](../../benchmarks/experiments/2026-12-30-glimmer-prefill-next-AzfDLG5WWzBn.md) reduced 512-token prefill from 398.22 to 390.89 ms. It won all three passes, but wall time fell only from 43.934 to 43.858 s. The 0.179% median paired gain missed the 0.30% floor. [Reading codes first](../../benchmarks/experiments/2026-12-30-glimmer-prefill-codefirst-AdUZDbpPV86d.md), [expanding factors first](../../benchmarks/experiments/2026-12-30-glimmer-prefill-factors-5CUJjHj3rWTK.md) and [batching both raw fields](../../benchmarks/experiments/2026-12-30-glimmer-prefill-rawbatch-QtFRi1R8gjjY.md) all did worse. The last schedule issued 12 loads before the first wait instead of six on the four-strip kernel, but its median wall gain was only 0.046%.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
