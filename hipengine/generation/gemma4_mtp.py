@@ -477,7 +477,9 @@ class Gemma4MTPTextProvider:
             # construction, and `remaining == 1` falls through to a zero-draft
             # cycle, which is a plain single-token verify.
             budget = min(candidate_budget, remaining - 1)
-            copied = () if copies is None else copies.propose(generated, min(self.max_drafts, remaining - 1))
+            # After a short match the head is right more often than the copied text.
+            copied = () if copies is None else copies.propose(
+                generated, min(self.max_drafts, remaining - 1), sure=True)
             if len(copied) < budget:
                 copied = ()
             if not copied and policy is not None:

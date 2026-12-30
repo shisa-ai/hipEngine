@@ -629,7 +629,8 @@ def test_a_copied_draft_does_not_run_the_head(monkeypatch) -> None:
         def __init__(self, prompt, **kwargs):
             assert tuple(prompt) == tuple(_PROMPT)
 
-        def propose(self, generated, limit):
+        def propose(self, generated, limit, *, sure=False):
+            assert sure  # After a short match the head does better than the copied text.
             return tuple(_next_token(len(_PROMPT) + len(generated) - 1 + index) for index in range(limit))
 
         def observe(self, accepted):

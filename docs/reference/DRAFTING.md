@@ -16,8 +16,9 @@ another lookup or another depth rule.
   24 tokens or more it copies up to the limit. For shorter matches the default
   is four tokens, and `sure=True` leaves them to the drafter. That is right for a
   good one: with such copies Qwen4 needed 37 checks instead of 29 for JSON with
-  changed prices. Glimmer instead copies up to the depth it would check that
-  cycle, so a match can replace the neural draft without widening the check.
+  changed prices, and Gemma 4 38. Glimmer instead copies up to the depth it
+  would check that cycle, so a match can replace the neural draft without
+  widening the check.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
   one that takes the product below `check` is not checked. The thresholds belong
@@ -97,7 +98,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.8, 0.6), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
-| Gemma 4 MTP | up to 7, also in packed requests | probability (0.85, 0.7), up to 5 |
+| Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` greedy use 15 when the block allows it. An explicit budget fixes the depth on both. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
