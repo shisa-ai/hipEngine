@@ -174,9 +174,12 @@ tolerance and serving groups 6%. A metric that looks worse is re-measured once
 
 Baselines live in `benchmarks/perf-baselines/<gpu-slug>.json`, keyed by GPU
 architecture and device name; serving metric keys also carry the model slug
-and resolved quantization. The runner refuses to measure while the GPU already
-holds more than 1 GiB in VRAM/GTT unless `--skip-idle-check` is passed. Metrics
-for model files that are absent are skipped rather than failed.
+and resolved quantization. Each saved baseline records the active `hipcc` and
+compiler versions; a check refuses to compare timings recorded under a
+different toolchain, so refresh with `--save` after an SDK or compiler upgrade.
+The runner refuses to measure while the GPU already holds more than 1 GiB in
+VRAM/GTT unless `--skip-idle-check` is passed. Metrics for model files that are
+absent are skipped rather than failed.
 
 ```bash
 # refresh the baseline after an accepted win (merges into the per-GPU file)

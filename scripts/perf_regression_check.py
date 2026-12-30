@@ -9,8 +9,11 @@ tolerance is reported as a regression and exits non-zero.
 
 Baselines live in ``benchmarks/perf-baselines/<gpu-slug>.json`` and are keyed
 by GPU architecture plus device name; serving metrics also carry the model and
-quantization in their key.  Refresh a baseline after an accepted win with
-``--save``.  Metrics whose model files are absent are skipped, not failed.
+quantization in their key.  A saved baseline records the active ``hipcc`` and
+compiler versions; a check refuses to compare against a baseline recorded under
+a different toolchain.  Refresh a baseline after an accepted win or a toolchain
+upgrade with ``--save``.  Metrics whose model files are absent are skipped, not
+failed.
 
 Usage::
 
@@ -51,6 +54,7 @@ from hipengine.benchmark.perf_baseline import (  # noqa: E402
     save_baseline,
     select_best,
     slugify,
+    toolchain_mismatch,
 )
 
 KERNEL_GROUP_NAMES = (
@@ -635,6 +639,53 @@ def _git_commit() -> str | None:
         return None
 
 
+def _toolchain() -> dict[str, str] | None:
+    """Identify the active HIP compiler so timings are not compared across SDKs."""
+
+    try:
+        result = subprocess.run(
+            ["hipcc", "--version"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    toolchain = {"hipcc_version": lines[0]}
+    for line in lines[1:]:
+        if "clang version" in line:
+            toolchain["compiler_version"] = line
+            break
+    return toolchain
+
+
+def _check_toolchain(
+    baseline_path: Path,
+    baseline: Mapping[str, Any],
+    current: Mapping[str, str] | None,
+) -> None:
+    recorded = baseline.get("toolchain")
+    if recorded is None:
+        return
+    if current is None:
+        raise PerfBaselineError(
+            f"baseline {baseline_path} records a toolchain but `hipcc --version` "
+            "could not be read; set PATH to the HIP compiler or refresh with --save"
+        )
+    mismatch = toolchain_mismatch(recorded, current)
+    if mismatch:
+        changes = ", ".join(
+            f"{key}: {before!r} -> {after!r}"
+            for key, (before, after) in mismatch.items()
+        )
+        raise PerfBaselineError(
+            f"baseline {baseline_path} was measured with a different toolchain "
+            f"({changes}); refresh it with --save under this toolchain"
+        )
+
+
 def _print_report(report: Mapping[str, Any]) -> None:
     for key in sorted(report["rows"]):
         row = report["rows"][key]
@@ -716,6 +767,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.baseline if args.baseline is not None else default_baseline_path(gpu)
         )
         _check_gpu_idle(args)
+        toolchain = _toolchain()
+        if not args.save and baseline_path.exists():
+            _check_toolchain(baseline_path, load_baseline(baseline_path), toolchain)
 
         from hipengine.core.hip import get_hip_runtime
 
@@ -782,12 +836,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gpu=gpu,
                     samples=samples,
                     commit=_git_commit(),
+                    toolchain=toolchain,
                 )
                 report = {
                     "schema": "hipengine.perf_regression_save.v1",
                     "gpu": gpu,
                     "baseline_path": str(baseline_path),
                     "measured_groups": selected,
+                    "toolchain": toolchain,
                     "metrics": {key: entry["value"] for key, entry in baseline["metrics"].items()},
                 }
                 if args.json is not None:
@@ -819,6 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "baseline_path": str(baseline_path),
                     "measured_groups": selected,
                     "tolerances": tolerances,
+                    "toolchain": toolchain,
                     "host": platform.node(),
                     "command": [Path(sys.argv[0]).name, *(argv if argv is not None else sys.argv[1:])],
                 }
