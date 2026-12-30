@@ -13,7 +13,7 @@ STEP = 0.004
 
 @pytest.fixture
 def server():
-    state = {"now": 0, "most": 0, "bodies": [], "cut": 0, "fail": False, "leave_out": "", "finish": "length"}
+    state = {"now": 0, "most": 0, "bodies": [], "cut": 0, "fail": False, "calls": (), "leave_out": "", "finish": "length"}
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -42,6 +42,12 @@ def server():
                 for _ in range(body["max_tokens"] // 2):
                     time.sleep(STEP)
                     self._event({"choices": [{"delta": {"content": "ab cd "}}]})
+                for index, name, arguments in state["calls"]:  # The arguments come in pieces.
+                    self._event({"choices": [{"delta": {"tool_calls": [
+                        {"index": index, "id": f"c{index}", "function": {"name": name, "arguments": ""}}]}}]})
+                    for piece in (arguments[:5], arguments[5:]):
+                        self._event({"choices": [{"delta": {"tool_calls": [
+                            {"index": index, "function": {"arguments": piece}}]}}]})
                 if state["leave_out"] != "finish":
                     self._event({"choices": [{"delta": {}, "finish_reason": state["finish"]}]})
                 if state["leave_out"] != "usage":
@@ -105,10 +111,51 @@ def test_a_wave_and_the_report(server, tmp_path):
     assert [(c["arm"], c["in_flight"], c["run"]) for c in report["cells"]] == [
         ("a", 1, 0), ("b", 1, 0), ("a", 2, 0), ("b", 2, 0), ("b", 1, 1), ("a", 1, 1), ("b", 2, 1), ("a", 2, 1)]
     assert all(c["requests"] == c["in_flight"] and len(c["answers"]) == c["in_flight"] for c in report["cells"])
-    assert report["model"] == "fake" and report["prompts_sha256"]
+    assert report["model"] == "fake" and report["inputs"]["file"] == "load-v1.json" and report["inputs"]["sha256"]
     assert [[answer["prompt"] for answer in c["answers"]] for c in report["cells"][:4]] == [
         ["prose-0"], ["prose-0"], ["prose-0", "prose-1"], ["prose-0", "prose-1"]]
     assert sum("speculative_mtp" in body for body in server["bodies"]) == 3 + 2 * 3
+
+
+def test_an_agent_session_reports_its_own_inputs_and_the_calls_that_fit(server, tmp_path):
+    output = tmp_path / "out.json"
+    server["calls"] = [(0, "bash", '{"command": "ls"}'), (1, "bash", '{"timeout": 3}'), (2, "edit", '{"path": "a')]
+    assert load_bench.main(["--url", server["url"], "--output", str(output), "--pattern", "agent", "--requests", "2",
+                            "--turns", "3", "--tokens", "4"]) == 0
+    report = json.loads(output.read_text())
+    cell, = report["cells"]
+    assert cell["requests"] == 6 and cell["tool_calls"] == 18 and cell["valid_tool_calls"] == 6
+    assert cell["answers"][0]["tool_calls"] == ["bash", "bash", "edit"]
+    assert report["inputs"]["file"] == load_bench.SESSION.name and report["inputs"]["turns"] == 3
+    sent = [body for body in server["bodies"] if "tools" in body]
+    assert report["inputs"]["tools"] == len(sent[0]["tools"]) and all(body["tools"] == sent[0]["tools"] for body in sent)
+
+
+def test_the_inputs_change_with_what_is_sent(monkeypatch):
+    prompts, session = load_bench.inputs("steady", 8), load_bench.inputs("agent", 8)
+    assert prompts["sha256"] != session["sha256"] and session == load_bench.inputs("agent", 8)
+    assert load_bench.inputs("agent", 2)["messages_sha256"] != session["messages_sha256"]
+    build = load_bench.session_tools
+    monkeypatch.setattr(load_bench, "session_tools", lambda fixture: build(fixture)[1:])
+    other = load_bench.inputs("agent", 8)
+    assert other["tools_sha256"] != session["tools_sha256"] and other["messages_sha256"] == session["messages_sha256"]
+
+
+@pytest.mark.parametrize("name,arguments,right", [
+    ("bash", '{"command": "ls"}', True), ("bash", '{"command": "ls", "timeout": 3}', True), ("bash", "{}", False),
+    ("bash", '{"command": "ls", "shell": 1}', False), ("bash", '{"command": "l', False), ("bash", '["ls"]', False),
+    ("bash", "", False), ("bush", '{"command": "ls"}', False),
+])
+def test_a_call_fits_its_tool(name, arguments, right):
+    tools = [{"function": {"name": "bash", "parameters": {
+        "properties": {"command": {}, "timeout": {}}, "required": ["command"]}}}]
+    assert load_bench.fits({"name": name, "arguments": arguments}, tools) is right
+
+
+def test_the_spread_of_a_figure():
+    assert load_bench.spread([float(value) for value in range(1, 101)], p90=0.9, p99=0.99) == {
+        "median": 50.5, "p90": 90.0, "p99": 99.0, "worst": 100.0}
+    assert load_bench.spread([2.0], p90=0.9) == {"median": 2.0, "p90": 2.0, "worst": 2.0}
 
 
 def test_a_failing_server_ends_the_run(server):

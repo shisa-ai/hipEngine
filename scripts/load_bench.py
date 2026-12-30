@@ -24,10 +24,12 @@ without its end (a finish reason, the count and ``[DONE]``) stops the run.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import http.client
 import itertools
 import json
+import math
 from pathlib import Path
 import shlex
 import statistics
@@ -82,6 +84,7 @@ class Client:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}: {response.read()[:300]!r}")
             marks, text, tools, usage, finish = [], [], [], {}, None
+            calls: dict[int, dict[str, str]] = {}
             size, done = 0, False
             for line in response:
                 if stop is not None and stop.is_set():
@@ -97,6 +100,10 @@ class Client:
                     delta = choice.get("delta") or {}
                     new = (delta.get("reasoning_content") or delta.get("reasoning") or "") + (delta.get("content") or "")
                     call = "".join(json.dumps(item.get("function", {})) for item in delta.get("tool_calls") or ())
+                    for item in delta.get("tool_calls") or ():
+                        whole = calls.setdefault(item.get("index", 0), {"name": "", "arguments": ""})
+                        for name in whole:
+                            whole[name] += item.get("function", {}).get(name) or ""
                     finish = choice.get("finish_reason") or finish
                     if new or call:
                         size += len(new) + len(call)
@@ -117,8 +124,21 @@ class Client:
             "prompt_tokens": usage.get("prompt_tokens"),
             "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
             "tokens": usage["completion_tokens"],
+            "tool_calls": list(calls.values()),
             "accepted_drafts": details.get("accepted_prediction_tokens"),
         }
+
+
+def fits(call: dict[str, str], tools: list[dict[str, Any]]) -> bool:
+    """Whether a tool call names one of ``tools`` and has all the arguments that it needs, and no others."""
+
+    schema = next((tool["function"]["parameters"] for tool in tools if tool["function"]["name"] == call["name"]), None)
+    try:
+        arguments = json.loads(call["arguments"] or "{}")
+    except ValueError:
+        return False
+    return (schema is not None and isinstance(arguments, dict)
+            and set(schema.get("required", ())) <= set(arguments) <= set(schema.get("properties", {})))
 
 
 class Prompts:
@@ -158,6 +178,15 @@ def delivered(result: dict[str, Any], start: float, end: float) -> float:
     return result["tokens"] * (by(end) - by(start)) / whole
 
 
+def spread(values: list[float], **shares: float) -> dict[str, float]:
+    """The median, the value that each of ``shares`` of all values stays within, and the worst."""
+
+    values = sorted(values)
+    within = {name: values[max(0, math.ceil(share * len(values)) - 1)] for name, share in shares.items()}
+    return {name: round(value, 3) for name, value in
+            {"median": statistics.median(values), **within, "worst": values[-1]}.items()}
+
+
 def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[str, Any]:
     """The figures of one cell, from the answers that belong to it."""
 
@@ -169,20 +198,24 @@ def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[
     each = [(r["tokens"] - 1) / (r["marks"][-1][0] - r["marks"][0][0]) for r in results
             if len(r["marks"]) > 1 and r["tokens"] > 1]
     # The longest time without new text in each answer, as while the server reads the prompt of another request.
-    pauses = [max(b[0] - a[0] for a, b in zip(r["marks"], r["marks"][1:])) for r in results if len(r["marks"]) > 1]
+    gaps = [[b[0] - a[0] for a, b in zip(r["marks"], r["marks"][1:])] for r in results if len(r["marks"]) > 1]
     drafts = [r["accepted_drafts"] or 0 for r in results]
     tokens = sum(r["tokens"] for r in results)
     return {
         "tokens_per_second": round(sum(delivered(r, start, end) for r in results) / (end - start), 2),
         "seconds": round(end - start, 2), "requests": len(results),
-        "first_token_s": {"median": round(statistics.median(first), 3), "worst": round(max(first), 3)},
+        "first_token_s": spread(first, p90=0.9),
         "tokens_per_second_each": round(statistics.median(each), 2) if each else None,
-        "longest_pause_s": {"median": round(statistics.median(pauses), 3), "worst": round(max(pauses), 3)} if pauses else None,
+        "longest_pause_s": spread([max(some) for some in gaps], p90=0.9) if gaps else None,
+        "pause_s": spread([gap for some in gaps for gap in some], p95=0.95, p99=0.99) if gaps else None,
         "answer_s": round(statistics.median(r["end"] - r["start"] for r in results), 2),
         "prompt_tokens": round(statistics.fmean(r["prompt_tokens"] or 0 for r in results), 1),
         "cached_tokens": round(statistics.fmean(r["cached_tokens"] or 0 for r in results), 1),
         "answer_tokens": round(tokens / len(results), 1),
         "drafted_share": round(sum(drafts) / tokens, 3) if tokens and any(drafts) else 0.0,
+        # Calls that an answer began, and those that are whole and fit their tool.
+        "tool_calls": sum(len(r.get("tool_calls", ())) for r in results),
+        "valid_tool_calls": sum(r.get("valid_tool_calls", 0) for r in results),
         "empty_answers": sum(not r["text"].strip() for r in results),
         # Text that says the same over and over packs to very little. Prose and code stay above 0.3.
         "least_packed_share": round(min(
@@ -290,20 +323,43 @@ def session_tools(fixture: Any) -> list[dict[str, Any]]:
     return tools
 
 
-def agent(client: Client, body: dict, *, requests: int, turns: int, tokens: int,
-          series: int) -> tuple[list[dict], float, float]:
-    """``requests`` copies of the recorded session side by side. A server may keep each one's history."""
+def recorded_session() -> tuple[list[dict[str, Any]], Callable[[int, str], list[dict[str, Any]]]]:
+    """The tools of the recorded session, and its messages up to a turn for a session of that name."""
 
     from hipengine.benchmark.session_replay import build_session_replay_turn_messages, load_session_replay_fixture
 
     fixture = load_session_replay_fixture(SESSION)
-    tools = session_tools(fixture)
     policy = json.loads(SESSION.read_text())["workloads"][0]["system_prompt"]
+    return session_tools(fixture), lambda turn, name: build_session_replay_turn_messages(
+        fixture, "session-tail", turn_index=turn, system_policy=f"Session {name}.\n{policy}")
+
+
+def inputs(pattern: str, turns: int) -> dict[str, Any]:
+    """What the requests are made of. The hashes cover what is sent, so they change with the code that builds it."""
+
+    def digest(data: bytes | list) -> str:
+        return hashlib.sha256(data if isinstance(data, bytes) else json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    if pattern != "agent":
+        return {"file": PROMPTS.name, "sha256": digest(PROMPTS.read_bytes())}
+    tools, messages = recorded_session()
+    return {"file": SESSION.name, "sha256": digest(SESSION.read_bytes()), "tools": len(tools), "tools_sha256": digest(tools),
+            "turns": turns, "messages_sha256": digest([messages(turn, "0-0") for turn in range(turns)])}
+
+
+def agent(client: Client, body: dict, *, requests: int, turns: int, tokens: int,
+          series: int) -> tuple[list[dict], float, float]:
+    """``requests`` copies of the recorded session side by side. A server may keep each one's history."""
+
+    tools, messages = recorded_session()
+
+    def ask(index: int, turn: int) -> dict:
+        result = client.chat({"messages": messages(turn, f"{series}-{index}"), "tools": tools, "max_tokens": tokens, **body})
+        return {**result, "prompt": f"session-{index}-turn-{turn}",
+                "valid_tool_calls": sum(fits(call, tools) for call in result["tool_calls"])}
 
     def session(index: int) -> list[dict]:
-        return [{**client.chat({"messages": build_session_replay_turn_messages(
-            fixture, "session-tail", turn_index=turn, system_policy=f"Session {series}-{index}.\n{policy}"),
-            "tools": tools, "max_tokens": tokens, **body}), "prompt": f"session-{index}-turn-{turn}"} for turn in range(turns)]
+        return [ask(index, turn) for turn in range(turns)]
 
     results = [r for some in _together([lambda i=i: session(i) for i in range(requests)]) for r in some]
     return results, min(r["start"] for r in results), max(r["end"] for r in results)
@@ -362,10 +418,10 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.server_log, "w") as log:
             process = subprocess.Popen(shlex.split(args.start), stdout=log, stderr=subprocess.STDOUT)
     report = {
-        "kind": "hipengine_load_bench", "schema_version": 2, "engine": args.engine, "pattern": args.pattern,
+        "kind": "hipengine_load_bench", "schema_version": 3, "engine": args.engine, "pattern": args.pattern,
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit(),
         "command": shlex.join(sys.argv).replace(str(Path.home()), "~"), "server": args.start, "arms": arms, "request": base,
-        "tokens": args.tokens, "prompts_sha256": hashlib.sha256(PROMPTS.read_bytes()).hexdigest(), "cells": [],
+        "tokens": args.tokens, "inputs": inputs(args.pattern, args.turns), "cells": [],
     }
     try:
         wait_until_up(client, process, timeout=args.start_timeout)
@@ -389,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
                 report["cells"].append({"arm": name, "kind": kind, "in_flight": width, "run": turn, **figures, "answers": [
                     {"prompt": r["prompt"], "tokens": r["tokens"], "prompt_tokens": r["prompt_tokens"],
                      "cached_tokens": r["cached_tokens"], "finish": r["finish"],
-                     "accepted_drafts": r["accepted_drafts"], "start": round(r["start"] - start, 3),
+                     "accepted_drafts": r["accepted_drafts"], "tool_calls": [call["name"] for call in r["tool_calls"]], "start": round(r["start"] - start, 3),
                      "first": round(r["marks"][0][0] - start, 3) if r["marks"] else None, "end": round(r["end"] - start, 3),
                      "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest()[:16]} for r in results]})
                 print(f"{args.engine} {name:10} {kind:7} x{width:<3} {figures['tokens_per_second']:7.1f} tok/s"
@@ -397,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                       f" (worst {figures['first_token_s']['worst']:.2f})"
                       f"  pause {(figures['longest_pause_s'] or {}).get('median', 0):.2f} s  drafts {figures['drafted_share']:.0%}"
                       f"  {figures['requests']} answers of {figures['answer_tokens']:.0f} tokens"
+                      + (f"  {figures['valid_tool_calls']} of {figures['tool_calls']} tool calls fit" if args.pattern == "agent" else "")
                       + (f"  {figures['empty_answers']} EMPTY" if figures["empty_answers"] else ""), flush=True)
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
     finally:
