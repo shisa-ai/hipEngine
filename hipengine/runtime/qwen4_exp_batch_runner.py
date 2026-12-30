@@ -1170,6 +1170,8 @@ class Qwen4ExpGGUFBatchRunner:
         # Finds the likeliest tokens without the whole output head, where nobody asks for the logits.
         self._screen: Any = None
         self._screened = False
+        self._last_step_rows = 0
+        self._native_sampler_workspace_obj: Any = None
         self.argmax_ids: DeviceBuffer | None = None
         self.argmax_values: DeviceBuffer | None = None
         self.argmax_blocks_i32: DeviceBuffer | None = None
@@ -2134,6 +2136,7 @@ class Qwen4ExpGGUFBatchRunner:
         slots: Sequence[int] | None = None,
         owners: Sequence[int] | None = None,
         capture_logits: bool = True,
+        require_logits: bool = False,
     ) -> Qwen4ExpBatchDecodeResult:
         """Advance every row by one token and return its logits.
 
@@ -2157,12 +2160,15 @@ class Qwen4ExpGGUFBatchRunner:
 
         ``capture_logits=False`` skips the ``[rows, vocab]`` readback and
         returns only greedy ids from the committed row-wise argmax kernel.
+        ``require_logits=True`` keeps the full logits in the device buffer
+        without reading them back, for a caller that samples them on device.
         """
 
         self._require_open()
         tokens = _token_ids(token_ids)
         plan = self._plan_step(tokens, slots, owners)
-        self._screened = self._screens(plan.rows, capture_logits)
+        self._screened = self._screens(plan.rows, capture_logits or require_logits)
+        self._last_step_rows = plan.rows
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
 
     def _screens(self, rows: int, capture_logits: bool) -> bool:
@@ -2727,6 +2733,49 @@ class Qwen4ExpGGUFBatchRunner:
         self._last_residual = DeviceBuffer(residual_ptr, rows * cfg.residual_width * DType.BF16.itemsize)
         return residual_ptr
 
+    def _native_sampler_workspace(self):
+        workspace = getattr(self, "_native_sampler_workspace_obj", None)
+        if workspace is None:
+            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+            workspace = NativeSamplerWorkspace(
+                runtime=self.runtime,
+                vocab_size=int(self.config.vocab_size),
+                sampler_library=build_sampler(load=True),
+            )
+            self._native_sampler_workspace_obj = workspace
+        return workspace
+
+    def sample_native_row(self, row: int, params: Any, state: Any) -> Any:
+        """Sample one row of the last step's device logits without host readback."""
+
+        self._require_open()
+        if self.logits is None:
+            raise RuntimeError("Qwen4Exp batch runner has no logits buffer")
+        if self._screened:
+            raise RuntimeError("native sampling requires unscreened device logits")
+        if isinstance(row, bool):
+            raise ValueError("native sampler row must be an integer, got a bool")
+        try:
+            index = operator.index(row)
+        except TypeError:
+            raise ValueError(
+                f"native sampler row must be an integer, got {type(row).__name__}"
+            ) from None
+        last_step_rows = int(getattr(self, "_last_step_rows", 0))
+        if not 0 <= index < last_step_rows:
+            raise ValueError(
+                f"native sampler row {index} is outside the last step's "
+                f"{last_step_rows} row(s)"
+            )
+        offset = index * int(self.config.vocab_size) * DType.FP32.itemsize
+        return self._native_sampler_workspace().sample(
+            self.logits.ptr + offset,
+            params,
+            state,
+        )
+
     def _read_rows(self, rows: int, capture_logits: bool) -> tuple[np.ndarray, np.ndarray | None]:
         """The likeliest token after every row, and the logits if they are wanted."""
 
@@ -3091,6 +3140,10 @@ class Qwen4ExpGGUFBatchRunner:
         if self._graphs is not None:
             self._graphs.close()
             self._graphs = None
+        native_sampler = getattr(self, "_native_sampler_workspace_obj", None)
+        if native_sampler is not None:
+            native_sampler.close()
+            self._native_sampler_workspace_obj = None
         if getattr(self, '_loom_verify', None) is not None:
             self._loom_verify.close()
             self._loom_verify = None
@@ -3117,6 +3170,7 @@ class Qwen4ExpGGUFBatchRunner:
         self.ple_embedding = None
         self.residual = None
         self.logits = None
+        self._last_step_rows = 0
         self.argmax_ids = None
         self.argmax_values = None
         self.argmax_blocks_i32 = None

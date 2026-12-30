@@ -13641,6 +13641,45 @@ class Qwen4ExpGGUFResidentModelRunner:
         copy_host_array_to_device(buf, arr, runtime=self.runtime)
         return buf
 
+    def _native_sampler_workspace(self):
+        workspace = getattr(self, "_native_sampler_workspace_obj", None)
+        if workspace is None:
+            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+            workspace = NativeSamplerWorkspace(
+                runtime=self.runtime,
+                vocab_size=int(self.config.vocab_size),
+                sampler_library=build_sampler(load=True),
+            )
+            self._native_sampler_workspace_obj = workspace
+        return workspace
+
+    def sample_native(
+        self,
+        params: Any,
+        state: Any,
+        *,
+        stream: int = 0,
+    ) -> Qwen4ExpTokenResult:
+        """Select one row from ``logits_buffer`` on the native GPU sampler.
+
+        The full logits row stays on the device; only the selected token and
+        any requested logprob metadata are read back.
+        """
+        if self.closed:
+            raise RuntimeError("Qwen4Exp resident runner is closed")
+        if self.logits_buffer is None:
+            raise RuntimeError("Qwen4Exp logits buffer is unavailable")
+        workspace = self._native_sampler_workspace()
+        sample = workspace.sample(
+            self.logits_buffer.ptr,
+            params,
+            state,
+            stream=int(stream),
+        )
+        return Qwen4ExpTokenResult(int(sample.token_id), None, native_sample=sample)
+
     def sample_native_with_grammar(
         self,
         params: Any,
@@ -13666,17 +13705,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         if int(mask.size) * 32 < int(self.config.vocab_size):
             raise ValueError("grammar mask words do not cover the vocabulary")
         if float(getattr(params, "temperature", 0.0)) > 0.0:
-            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
-            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
-
-            workspace = getattr(self, "_grammar_native_workspace_obj", None)
-            if workspace is None:
-                workspace = NativeSamplerWorkspace(
-                    runtime=self.runtime,
-                    vocab_size=int(self.config.vocab_size),
-                    sampler_library=build_sampler(load=True),
-                )
-                self._grammar_native_workspace_obj = workspace
+            workspace = self._native_sampler_workspace()
             sample = workspace.sample(
                 self.logits_buffer.ptr,
                 params,
@@ -14947,10 +14976,11 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, '_verify_replay', None) is not None:
             self._verify_replay.close()
             self._verify_replay = None
-        grammar_workspace = getattr(self, "_grammar_native_workspace_obj", None)
-        if grammar_workspace is not None:
-            grammar_workspace.close()
-            self._grammar_native_workspace_obj = None
+        for attribute in ("_native_sampler_workspace_obj", "_grammar_native_workspace_obj"):
+            workspace = getattr(self, attribute, None)
+            if workspace is not None:
+                workspace.close()
+                setattr(self, attribute, None)
         grammar_mask_buf = getattr(self, "_grammar_mask_words_buf", None)
         if grammar_mask_buf is not None:
             free(grammar_mask_buf, runtime=self.runtime)
