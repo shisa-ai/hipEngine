@@ -155,6 +155,7 @@ def test_laguna_long_hipblaslt_shape_and_algorithm_bands() -> None:
     route.max_context = 131072
     route.max_q_heads = 48
     route.query_rows = 128
+    route.block_context = None
     assert route._supports_shape(
         rows=128,
         start_position=130944,
@@ -169,6 +170,14 @@ def test_laguna_long_hipblaslt_shape_and_algorithm_bands() -> None:
         num_kv_heads=8,
         head_dim=128,
     )
+    shape = dict(num_q_heads=48, num_kv_heads=8, head_dim=128)
+    assert not route._supports_shape(rows=128, start_position=100, **shape)
+    # The blocked route pads rows and keys, so it takes any of them within the context.
+    route.block_context = 1024
+    for rows, start in ((1, 0), (128, 100), (749, 5263), (2048, 131072 - 2048)):
+        assert route._supports_shape(rows=rows, start_position=start, **shape)
+    for rows, start in ((0, 0), (2049, 0), (2048, 131072 - 2047), (1, -1)):
+        assert not route._supports_shape(rows=rows, start_position=start, **shape)
     expected = {
         640: (30, 0),
         2048: (20, 19),
@@ -6980,3 +6989,92 @@ def test_only_a_cache_of_rings_skips_rows() -> None:
     with pytest.raises(ValueError, match="sliding windows"):
         cache.skip_rows(1)
     assert cache.position == 29
+
+
+@pytest.mark.skipif(not _gfx1151_available(), reason="requires gfx1151")
+def test_blocked_attention_takes_any_rows_behind_any_history() -> None:
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc)
+    from hipengine.kernels.hip_gfx1100.attention.laguna_kv import build_laguna_kv_attention
+    from hipengine.loading.materialize import float_array_to_bf16_bits
+    from hipengine.quant.gguf import bf16_to_float32
+    from hipengine.runtime.laguna_attention_hipblaslt import LagunaAttentionHipblasLt
+    from hipengine.runtime.laguna_kv import allocate_laguna_kv_cache
+
+    runtime = get_hip_runtime()
+    library = build_laguna_kv_attention(load=True, require_cached=_require_cached_build())
+    config = SimpleNamespace(
+        block_count=1, layer_types=(FULL_ATTENTION,), head_counts=(48,), head_count_kv=8,
+        key_length=128, value_length=128, sliding_window=512)
+    total, widest = 9301, 1024
+    rng = np.random.default_rng(0x4097)
+    keys, values = (rng.normal(0.0, 0.5, size=(total, 8, 128)).astype(np.float32) for _ in range(2))
+    held_keys, held_values = (
+        bf16_to_float32(float_array_to_bf16_bits(x)).astype(np.float64) for x in (keys, values))
+    queries = rng.normal(0.0, 0.5, size=(widest, 48, 128)).astype(np.float32)
+    sizes = [(0, 1), (0, 129), (0, 1024), (100, 40), (511, 200), (900, 300), (1023, 1), (1024, 128),
+             (3999, 749), (5263, 17), (8191, 1000), (9101, 200)]
+    cache = allocate_laguna_kv_cache(config, context_length=total, backend="hip_gfx1151", runtime=runtime)
+    buffers, route = [], None
+
+    def upload(host):
+        buffers.append(malloc(host.nbytes, runtime=runtime))
+        copy_host_to_device(buffers[-1], host_array_ptr(host), host.nbytes, runtime=runtime)
+        return buffers[-1]
+
+    try:
+        key_device, value_device, query_device = upload(keys), upload(values), upload(queries)
+        row_positions, out = upload(np.zeros(widest, dtype=np.int64)), upload(np.zeros_like(queries))
+        route = LagunaAttentionHipblasLt(
+            runtime=runtime, packed_queries=True, wave_rows_softmax=True, max_context=9344,
+            max_q_heads=48, block_context=1024)
+
+        def append(start, rows):
+            offset = start * keys[0].nbytes
+            cache.append_rows(0, key_device.ptr + offset, value_device.ptr + offset, rows, library=library)
+
+        for start, rows in sizes:
+            cache.reset()
+            for at in range(0, start, 512):
+                count = min(512, start - at)
+                cache.prepare_rows(range(at, at + count))
+                append(at, count)
+                cache.commit_rows()
+            cache.prepare_rows(range(start, start + rows))
+            append(start, rows)
+            positions = np.arange(start, start + rows, dtype=np.int64)
+            copy_host_to_device(row_positions, host_array_ptr(positions), positions.nbytes, runtime=runtime)
+            state, spans, first = cache.dense_history_view(0, rows, row_positions_ptr=row_positions.ptr)
+            assert first == start
+            asked = queries.copy()
+            asked[rows:] = np.nan  # Rows that only pad a tile must not reach the others.
+            copy_host_to_device(query_device, host_array_ptr(asked), asked.nbytes, runtime=runtime)
+            for contiguous in (False, True):
+                route.launch(
+                    query_device.ptr, state.key_cache.ptr, state.value_cache.ptr, out.ptr, spans,
+                    rows=rows, start_position=start, num_q_heads=48, num_kv_heads=8, head_dim=128,
+                    scale=128**-0.5, kv_library=library, dense_contiguous_cache=contiguous)
+                runtime.device_synchronize()
+                actual = np.empty((rows, 48, 128), dtype=np.float32)
+                copy_device_to_host(host_array_ptr(actual), DeviceBuffer(out.ptr, actual.nbytes), runtime=runtime)
+                end = start + rows
+                hidden = np.arange(end)[None, :] > np.arange(start, end)[:, None]
+                for head in range(0, 48, 11):
+                    scores = queries[:rows, head].astype(np.float64) @ held_keys[:end, head // 6].T * 128**-0.5
+                    scores[hidden] = -np.inf
+                    weights = np.exp(scores - scores.max(axis=1, keepdims=True))
+                    expected = weights @ held_values[:end, head // 6] / weights.sum(axis=1, keepdims=True)
+                    error = np.linalg.norm(actual[:, head] - expected) / np.linalg.norm(expected)
+                    assert error <= 1e-5, (start, rows, head, error)  # The bound for FP32 arithmetic.
+            cache.commit_rows()
+        with pytest.raises(ValueError, match="unsupported"):
+            route.launch(
+                query_device.ptr, state.key_cache.ptr, state.value_cache.ptr, out.ptr, spans,
+                rows=2049, start_position=0, num_q_heads=48, num_kv_heads=8, head_dim=128, scale=1.0)
+    finally:
+        if route is not None:
+            route.close()
+        cache.free()
+        for buffer in buffers:
+            free(buffer, runtime=runtime)

@@ -1939,6 +1939,29 @@ class LagunaKVCache:
         )
         return state, spans, int(self._pending_positions[int(row_offset)])
 
+    def dense_history_view(
+        self,
+        layer_id: int,
+        rows: int,
+        *,
+        row_offset: int = 0,
+        row_positions_ptr: int | None = None,
+    ) -> tuple[LagunaKVLayerState, KVLiveSpans, int] | None:
+        """State, spans and start of rows that a global layer appends to an intact history."""
+
+        state = self.layer(layer_id)
+        offset, count = int(row_offset), int(rows)
+        if (
+            state.attention_type != FULL_ATTENTION
+            or not self._dense_initial_metadata_valid
+            or offset < 0
+            or not 0 < count <= len(self._pending_positions) - offset
+        ):
+            return None
+        spans = self._bulk_slice_spans(
+            state.spans, row_offset=offset, rows=count, row_positions_ptr=row_positions_ptr)
+        return state, spans, int(self._pending_positions[offset])
+
     def can_rolling_swa_prefill(
         self,
         layer_id: int,
