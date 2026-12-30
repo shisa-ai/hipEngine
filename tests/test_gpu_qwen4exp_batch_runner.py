@@ -987,16 +987,13 @@ def test_failed_step_poisons_its_rows_and_spares_the_others(model, fault, monkey
         assert batch.position(0) == 0 and batch.position(2) == 0
         if fault == "gdn":
             gdn_state = batch.gdn_states[0]
-            recurrent = _download(
-                _slot_buffer(
-                    gdn_state.recurrent_slot_ptr(0),
-                    gdn_state.recurrent_bytes_per_slot,
-                ),
-                (gdn_state.recurrent_bytes_per_slot // 4,),
+            history = _download(
+                _slot_buffer(gdn_state.conv_slot_ptr(0), gdn_state.conv_bytes_per_slot),
+                (gdn_state.conv_bytes_per_slot // 4,),
                 np.float32,
                 model.runtime,
             )
-            assert np.any(recurrent), "the GDN row really was advanced before failing"
+            assert np.any(history), "the GDN row really was advanced before failing"
         else:
             assert int(batch.index_states[0].cursor_host[0]) == 1
         with pytest.raises(RuntimeError, match="poisoned"):
@@ -1363,6 +1360,7 @@ def test_pooled_slots_match_the_static_layout_and_return_their_blocks(model) -> 
 def _live_state(batch, slot: int) -> bytes:
     """The recurrent state and the convolution histories of one slot."""
 
+    batch.updates.settle([slot])
     parts = []
     for state in batch.gdn_states:
         parts += [(state.conv_slot_ptr(slot), state.conv_bytes_per_slot),

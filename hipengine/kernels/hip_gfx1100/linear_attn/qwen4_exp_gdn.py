@@ -1132,14 +1132,14 @@ def qwen4_exp_gdn_replay_rowsplit_f32(
         (runtime or get_hip_runtime()).check(int(error))
 
 
-# One job of qwen4_exp_gdn_commit_chains_f32: addresses of the live recurrent state, the update records,
-# the live convolution history and the convolution inputs of a request in a layer, then the rows it keeps.
-QWEN4_EXP_GDN_COMMIT_JOB = 5
+# One job of qwen4_exp_gdn_commit_chains_f32: addresses of the live convolution history and of the
+# convolution inputs of a request in a layer, then the rows it keeps.
+QWEN4_EXP_GDN_COMMIT_JOB = 3
 
 
 def _launch_chains(symbol: str, pointers: tuple, sizes: tuple, stream, library, runtime) -> None:
     if not all(pointers) or any(pointer % 16 for pointer in pointers):
-        raise ValueError("GDN chain operands must be non-null and 16-byte aligned")
+        raise ValueError(f"GDN chain operands must be non-null and 16-byte aligned, got {[hex(p) for p in pointers]}")
     fn = signed_kernel_fn(
         library or build_qwen4_exp_gdn_dpp(multi_column=True), symbol,
         (ctypes.c_void_p,) * len(pointers) + (ctypes.c_int64,) * len(sizes) + (ctypes.c_void_p,), ctypes.c_int)
@@ -1150,29 +1150,58 @@ def _launch_chains(symbol: str, pointers: tuple, sizes: tuple, stream, library, 
 
 def qwen4_exp_gdn_rowsplit_chains_f32(
     conv_ptr: int, output_gate_ptr: int, alpha_ptr: int, beta_logits_ptr: int, dt_bias_ptr: int, a_ptr: int,
-    norm_weight_ptr: int, recurrent_state_ptr: int, core_ptr: int, replay_records_ptr: int, chains_ptr: int,
-    chains: int, rows: int, num_k_heads: int, num_v_heads: int, *,
+    norm_weight_ptr: int, recurrent_state_ptr: int, core_ptr: int, ring_ptr: int, chains_ptr: int,
+    chains: int, rows: int, num_k_heads: int, num_v_heads: int, places: int, *,
     stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """:func:`qwen4_exp_gdn_prefill_rowsplit_f32` with replay records, for several requests in one launch.
+    """:func:`qwen4_exp_gdn_prefill_rowsplit_f32` for several requests in one launch, which notes its updates.
 
-    ``chains`` is ``int32[chains, 4]``: a request's first row, its rows, its state slot, and one unused.
+    ``chains`` is ``int32[chains, 4]``: a request's first row, its rows, its state slot, and the word that
+    says where its updates are in the layer's ring of ``places`` places per slot (GdnUpdates in the source).
     """
     _launch_chains(
         "hipengine_qwen4_exp_gdn_rowsplit_chains_f32",
         (conv_ptr, output_gate_ptr, alpha_ptr, beta_logits_ptr, dt_bias_ptr, a_ptr, norm_weight_ptr,
-         recurrent_state_ptr, core_ptr, replay_records_ptr, chains_ptr),
-        (chains, rows, num_k_heads, num_v_heads), stream, library, runtime)
+         recurrent_state_ptr, core_ptr, ring_ptr, chains_ptr),
+        (chains, rows, num_k_heads, num_v_heads, places), stream, library, runtime)
+
+
+def qwen4_exp_gdn_decode_updates_f32(
+    conv_ptr: int, output_gate_ptr: int, alpha_ptr: int, beta_logits_ptr: int, dt_bias_ptr: int, a_ptr: int,
+    norm_weight_ptr: int, recurrent_state_ptr: int, output_ptr: int, state_indices_ptr: int, ring_ptr: int,
+    words_ptr: int, *, rows: int, state_slots: int, num_k_heads: int, num_v_heads: int, places: int,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """:func:`qwen4_exp_gdn_decode_rowsplit_indexed_f32`, which notes its updates instead of writing the states.
+
+    ``words`` is ``int64[rows]`` and says for each row where its slot's updates are in the ring.
+    """
+    _launch_chains(
+        "hipengine_qwen4_exp_gdn_decode_updates_f32",
+        (conv_ptr, output_gate_ptr, alpha_ptr, beta_logits_ptr, dt_bias_ptr, a_ptr, norm_weight_ptr,
+         recurrent_state_ptr, output_ptr, state_indices_ptr, ring_ptr, words_ptr),
+        (rows, state_slots, num_k_heads, num_v_heads, places), stream, library, runtime)
+
+
+def qwen4_exp_gdn_settle_updates_f32(
+    states_ptr: int, rings_ptr: int, jobs_ptr: int, jobs: int, layers: int, num_k_heads: int, num_v_heads: int,
+    places: int, *, stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Write the states of some slots with all their updates, in every layer.
+
+    ``states`` and ``rings`` hold one address per layer, ``jobs`` is ``int64[jobs, 2]``: a slot and its word.
+    """
+    _launch_chains("hipengine_qwen4_exp_gdn_settle", (states_ptr, rings_ptr, jobs_ptr),
+                   (jobs, layers, num_k_heads, num_v_heads, places), stream, library, runtime)
 
 
 def qwen4_exp_gdn_commit_chains_f32(
-    jobs_ptr: int, jobs: int, num_k_heads: int, num_v_heads: int, channels: int, kernel_size: int, *,
+    jobs_ptr: int, jobs: int, channels: int, kernel_size: int, *,
     stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """Take the kept rows of every request into its recurrent states and convolution histories."""
-    _launch_chains(
-        "hipengine_qwen4_exp_gdn_commit_jobs_f32", (jobs_ptr,),
-        (jobs, num_k_heads, num_v_heads, channels, kernel_size), stream, library, runtime)
+    """Take the kept rows of every request into its convolution histories."""
+    _launch_chains("hipengine_qwen4_exp_gdn_commit_conv_jobs_f32", (jobs_ptr,),
+                   (jobs, channels, kernel_size), stream, library, runtime)
 
 
 def register_qwen4_exp_gdn_kernels(*, replace: bool = True) -> None:
@@ -1180,6 +1209,8 @@ def register_qwen4_exp_gdn_kernels(*, replace: bool = True) -> None:
         ("recurrence", qwen4_exp_gdn_rowsplit_chains_f32), ("commit", qwen4_exp_gdn_commit_chains_f32),
     ):
         register(KernelKey("hip_gfx1100", "gdn_chains", "f32_state", variant), launch, replace=replace)
+    for variant, launch in (("decode", qwen4_exp_gdn_decode_updates_f32), ("settle", qwen4_exp_gdn_settle_updates_f32)):
+        register(KernelKey("hip_gfx1100", "gdn_updates", "f32_state", variant), launch, replace=replace)
     register(
         KernelKey('hip_gfx1100', 'gdn_state_layout', 'f32_state', 'restore_row'),
         qwen4_exp_gdn_restore_row, replace=replace,

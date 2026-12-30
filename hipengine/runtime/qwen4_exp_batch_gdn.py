@@ -504,8 +504,13 @@ def run_qwen4_exp_batch_gdn_recurrence(
     a_ptr: int,
     norm_weight_ptr: int,
     stream: int = 0,
+    updates: tuple[object, int, int] | None = None,
 ) -> None:
-    """Advance each row's conv and recurrent state slot in place."""
+    """Advance each row's conv and recurrent state slot in place.
+
+    ``updates`` is the owner of the recurrent updates, the layer's ring and the rows' words. The recurrent
+    states then stay as they are, and the rows note what they add.
+    """
 
     qwen4_exp_linear_attn_conv_decode_indexed_f32(
         scratch.qkv.ptr,
@@ -520,6 +525,14 @@ def run_qwen4_exp_batch_gdn_recurrence(
         stream=stream,
         runtime=plan.runtime,
     )
+    if updates is not None:
+        owner, ring_ptr, words_ptr = updates
+        owner.decode(
+            scratch.conv.ptr, scratch.gate.ptr, scratch.alpha.ptr, scratch.beta.ptr, dt_bias_ptr, a_ptr,
+            norm_weight_ptr, state.recurrent_state.ptr, scratch.core.ptr, plan.indices_ptr, ring_ptr, words_ptr,
+            rows=plan.rows, state_slots=state.state_slots, num_k_heads=state.num_k_heads,
+            num_v_heads=state.num_v_heads, places=owner.places, stream=stream, runtime=plan.runtime)
+        return
     qwen4_exp_gdn_decode_rowsplit_indexed_f32(
         scratch.conv.ptr,
         scratch.gate.ptr,

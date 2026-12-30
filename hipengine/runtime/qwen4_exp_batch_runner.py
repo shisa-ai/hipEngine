@@ -126,6 +126,7 @@ from hipengine.runtime.qwen4_exp_batch_state import (
     Qwen4ExpBatchAttentionState,
     Qwen4ExpBatchStepMetadata,
 )
+from hipengine.runtime.qwen4_exp_batch_updates import RecurrentUpdates
 from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
     ExpertGridPolicy, resolve_expert_grid_policy,
@@ -324,6 +325,7 @@ def run_qwen4_exp_batch_gdn_layer(
     graph_key: Hashable | None = None,
     mixed_tap: Callable[[int, int, int], None] | None = None,
     check: Callable[..., None] | None = None,
+    updates: tuple[object, int, int] | None = None,
     q51_down_m1: bool = False,
     q51_fold128_prefill: bool = False,
     q51_fold_pair_prefill: bool = False,
@@ -496,6 +498,7 @@ def run_qwen4_exp_batch_gdn_layer(
             a_ptr=weights.mixer.a_ptr,
             norm_weight_ptr=weights.mixer.norm_weight_ptr,
             stream=stream,
+            updates=updates,
         )
     _run_segment(
         graph, graph_key, "post_mixer", post_mixer,
@@ -1149,6 +1152,7 @@ class Qwen4ExpGGUFBatchRunner:
         # so a step publishes it with one upload instead of three per layer.
         self.step_metadata: Qwen4ExpBatchStepMetadata | None = None
         self.gdn_states: tuple[Qwen4ExpBatchGdnState, ...] = ()
+        self.updates: RecurrentUpdates | None = None
         self.ple_state: Qwen4ExpBatchPleState | None = None
         self.selection: Qwen4ExpBatchQsaSelectionScratch | None = None
         self.gdn_scratch: Qwen4ExpGDNLayerScratch | None = None
@@ -1216,6 +1220,11 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self.gdn_states = gdn_states
         self._owned.extend(gdn_states)
+        if gdn_states:
+            self.updates = RecurrentUpdates(
+                gdn_states, backend=self.backend, slots=self.state_slots,
+                rows=self.row_capacity if self._builds_check else 1, runtime=self.runtime)
+            self._owned.append(self.updates)
         if self._ple_layers:
             ple_state = Qwen4ExpBatchPleState.allocate(
                 state_slots=self.state_slots,
@@ -1359,7 +1368,7 @@ class Qwen4ExpGGUFBatchRunner:
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
                 cfg, backend=self.backend, rows=self.row_capacity, slots=self.state_slots,
-                gdn_states=self.gdn_states, ple_state=self.ple_state, runtime=self.runtime)
+                gdn_states=self.gdn_states, updates=self.updates, ple_state=self.ple_state, runtime=self.runtime)
             self._owned.append(self._check)
         # The K/V and raw index-key slabs come last so a pooled layout can be
         # sized from the memory every other allocation left.
@@ -1682,6 +1691,8 @@ class Qwen4ExpGGUFBatchRunner:
         blocks = [int(block) for block in self._block_host[slot, :held]]
         for state in (*attention_states, *self.index_states, *self.gdn_states):
             state.reset_slot(slot, blocks=blocks)
+        if self.updates is not None:
+            self.updates.forget(slot)
         if self.ple_state is not None:
             self.ple_state.reset_slot(slot, blocks=blocks)
 
@@ -1951,6 +1962,7 @@ class Qwen4ExpGGUFBatchRunner:
             index_state.cursor_host[slot] = position
             index_state.pooled_count_host[slot] = 0
         if self.gdn_states:
+            self.updates.forget(slot)
             layers = len(self.gdn_states)
             conv_bytes = int(self.gdn_states[0].conv_bytes_per_slot)
             matrix_bytes = int(self.gdn_states[0].recurrent_bytes_per_slot)
@@ -2317,6 +2329,12 @@ class Qwen4ExpGGUFBatchRunner:
                 contexts=attention_plan.contexts,
                 index_positions=index_plan.positions,
             )
+        # A request's rows follow each other, and those with one row come first.
+        words: dict[int, int] = {}
+        if self.updates is not None:
+            words = self.updates.plan(
+                [(request.slot, len(request.tokens)) for request in plan.requests] or [(slot, 1) for slot in plan.slots])
+            step_metadata.update_words_host[:rows] = [words[slot] for slot in plan.slots]
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
         if self._ple_layers and not plan.requests:
@@ -2349,7 +2367,7 @@ class Qwen4ExpGGUFBatchRunner:
                 index_plan, packed=step_metadata.views(layer)
             )
         if plan.requests:
-            self._check.begin(plan.requests)
+            self._check.begin(plan.requests, words)
         elif not owner_plans.reuse_single:
             for gdn_state in self.gdn_states:
                 gdn_state.prepare(plan.slots)
@@ -2378,6 +2396,9 @@ class Qwen4ExpGGUFBatchRunner:
         else:
             replay.run(self.index_states, position, mode, policy,
                        lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True), slot=slot)
+        if self.updates is not None and not plan.requests:
+            for slot in plan.slots:
+                self.updates.keep(slot, 1)
 
     def _replay_policy(self, rows: int) -> tuple:
         return (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
@@ -2480,6 +2501,7 @@ class Qwen4ExpGGUFBatchRunner:
         qsa_scratch = self.qsa_scratch
         head_scratch = self.head_scratch
         residual_ptr = self.residual.ptr if start is None else start
+        update_words = self._require_step_metadata().update_words.ptr
         # Only whole-stack capture guarantees the next read runs before any
         # scratch reuse. A PLE stage needs the previous output materialized.
         deferred = []
@@ -2496,7 +2518,8 @@ class Qwen4ExpGGUFBatchRunner:
                     pending_write=pending, defer_write=defer,
                     mixed_tap=taps.get(layer),
                     check=None if check is None else partial(
-                        check.run_recurrence, gdn_binding.gdn_state_index),
+                        check.run_recurrence, gdn_binding.gdn_state_index, words_ptr=update_words),
+                    updates=(self.updates, self.updates.ring_ptr(gdn_binding.gdn_state_index), update_words),
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,

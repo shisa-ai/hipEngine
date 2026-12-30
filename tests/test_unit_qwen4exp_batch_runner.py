@@ -394,6 +394,26 @@ def _fake_binding(layer: int, kind: str) -> SimpleNamespace:
     )
 
 
+class _FakeUpdates:
+    """The owner of the recurrent updates: which slots planned, kept and lost some."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def plan(self, rows) -> dict[int, int]:
+        self.events.append(("plan", tuple(rows)))
+        return {slot: 100 + slot for slot, _ in rows}
+
+    def keep(self, slot: int, rows: int) -> None:
+        self.events.append(("keep", slot, rows))
+
+    def forget(self, slot: int) -> None:
+        self.events.append(("forget", slot))
+
+    def ring_ptr(self, layer: int) -> int:
+        return 0xF00000 + layer * 0x1000
+
+
 def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
     config = fixture.config()
     runner = object.__new__(Qwen4ExpGGUFBatchRunner)
@@ -439,6 +459,7 @@ def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
         ple_width=config.hidden_size if runner._ple_layers else 0,
     )
     runner.gdn_states = (_FakeGdn(slots, runner.runtime), _FakeGdn(slots, runner.runtime))
+    runner.updates = _FakeUpdates()
     runner.ple_state = _FakePle(slots, runner.runtime)
     runner.selection = SimpleNamespace(rows=slots, stride=fixture.OUTPUT_STRIDE)
     runner.gdn_scratch = SimpleNamespace(ptr=0xA00000, closed=False)
@@ -657,6 +678,30 @@ def test_step_keeps_the_persistent_state_of_unstepped_slots(monkeypatch) -> None
     assert runner.index_states[0].cursor_host.tolist() == [0, 0, 0]
     assert runner.position(1) == 1
     assert runner.free_slots == (0, 2)
+
+
+def test_a_step_plans_and_keeps_one_recurrent_update_per_row(monkeypatch) -> None:
+    _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=3)
+    owners = {slot: runner.admit(slot) for slot in (0, 2)}
+    runner.updates.events.clear()
+    runner.step([5, 6], slots=[2, 0], owners=[owners[2], owners[0]], capture_logits=False)
+    assert runner.updates.events == [("plan", ((2, 1), (0, 1))), ("keep", 2, 1), ("keep", 0, 1)]
+    # The kernels find each row's word at the row's place, next to the tokens of the same upload.
+    assert runner.step_metadata.update_words_host[:2].tolist() == [102, 100]
+    assert runner.step_metadata.update_words.ptr % 16 == runner.step_metadata.upload_buffer.ptr % 16
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("the layer failed")
+
+    monkeypatch.setattr(runner_module, "run_qwen4_exp_batch_gdn_layer", fail)
+    runner.updates.events.clear()
+    with pytest.raises(RuntimeError, match="the layer failed"):
+        runner.step([5], slots=[2], owners=[owners[2]], capture_logits=False)
+    assert [event[0] for event in runner.updates.events] == ["plan"]
+    runner.release(2, owners[2])
+    runner.admit(2)
+    assert ("forget", 2) in runner.updates.events
 
 
 def test_step_rejects_a_bad_row_set_before_any_prepare(monkeypatch) -> None:
@@ -1917,7 +1962,7 @@ class _FakeCheck:
         self.calls: list[tuple] = []
         self.fail = False
 
-    def begin(self, requests):
+    def begin(self, requests, words):
         self.calls.append(("begin", tuple((r.slot, r.first, r.position, r.tokens) for r in requests)))
 
     def run_recurrence(self, *args, **kwargs):  # pragma: no cover - the layer is a fake as well

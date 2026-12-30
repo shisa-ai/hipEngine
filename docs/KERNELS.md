@@ -912,16 +912,28 @@ workspace accounting and commit routing.
 
 ## Qwen4Exp GDN rows of several requests
 
-For a check of several requests' drafts, `gdn_chains / f32_state` has three
-launches: `conv` (`linear_attn/conv.hip`), `recurrence` and `commit`
-(`linear_attn/qwen4_exp_gdn.hip`). The rows of a request are successive tokens.
-A small table names the first row, the row count and the state slot of each
-request, so one launch per layer covers all of them. The first two leave the live
-state alone and keep the convolution's inputs and the replay records of every row.
-`commit` then takes the kept rows of all layers and requests in one launch pair.
-Results are bit-identical to each request alone
-(`tests/test_gpu_qwen4exp_gdn_chains.py`). `Qwen4ExpGGUFBatchRunner.check`,
-`commit_check` and `discard_check` use them.
+The batch runner does not write a request's recurrent state after every token.
+A pass notes what it adds to the state in a ring of records per layer and slot,
+and the next passes repeat that on the state they read. After eight tokens a pass
+writes the state with everything noted before it
+(`hipengine/runtime/qwen4_exp_batch_updates.py`). The kernels are in
+`linear_attn/qwen4_exp_gdn.hip` (`GdnUpdates`):
+
+- `gdn_updates / f32_state / decode`: a step of independent rows, as the indexed
+  decode below, which notes its update.
+- `gdn_updates / f32_state / settle`: writes the states of some slots with all
+  their updates, in every layer.
+- `gdn_chains / f32_state / recurrence`: a check of several requests' drafts. The
+  rows of a request are successive tokens, and a small table names the first row,
+  the row count, the state slot and the updates of each request, so one launch per
+  layer covers all of them. Keeping some of the rows moves a count and takes no launch.
+- `gdn_chains / f32_state / conv` (`linear_attn/conv.hip`) and `commit`: the
+  convolution of a check, which leaves the live history alone, and the launch that
+  takes the inputs of the kept rows into it.
+
+Results are bit-identical to each request alone and to steps that write the
+state (`tests/test_gpu_qwen4exp_gdn_chains.py`). `Qwen4ExpGGUFBatchRunner.check`,
+`commit_check` and `discard_check` use the check.
 
 ## Qwen4Exp indexed GDN decode primitive
 
@@ -940,9 +952,7 @@ The single-row `qwen4exp_gdn_rowsplit_decode` and
 Focused tests are `tests/test_unit_qwen4exp_gdn_indexed_decode.py` and
 `tests/test_gpu_qwen4exp_gdn_indexed_decode.py`. Evidence and hardware scope:
 [primitive worklog](../worklog/entries/20261018T000834.117311Z-lhl-qwen4exp-gdn-indexed-decode-380030.md).
-This primitive is not selected by serving. Conv/PLE history, QSA index/KV
-ownership, runner integration and C2/C4 serving qualification are separate
-requirements; no model-level numerical or throughput claim follows from it.
+The batch runner uses the form that notes its updates, `gdn_updates`.
 
 ## Qwen4Exp indexed F32 convolution decode primitive
 
