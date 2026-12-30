@@ -110,7 +110,7 @@ class Qwen4DFlash2Draft:
         head = target.resident.weight('root.lm_head')
         self.embedding = embedding.allocation('raw').tensor.ptr
         self.head = head.allocation('raw').tensor.ptr
-        self.lookup = resolve_qwen4_embedding_kernel(target.backend, embedding)
+        self.lookup = resolve_qwen4_embedding_kernel(target.backend, embedding, resolve_kernel=resolve)
         self.linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
                               variant='rowtile_bf16_f32_out')
         # The same scores, from whole-word reads of the weight that all rows share. FP32 rows only.

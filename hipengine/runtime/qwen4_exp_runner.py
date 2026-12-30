@@ -13801,7 +13801,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 runtime=self.runtime,
             )
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight)
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         embedding(
             self.token_id_buffer.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -14196,7 +14196,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
             rope_positions_ptr = self.prefill_rope_positions.ptr
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight)
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         embedding(
             self.prefill_token_ids.ptr,
             token_weight.allocation("raw").tensor.ptr,

@@ -434,7 +434,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 raise ValueError("Qwen4Exp MTP host hidden seed is required")
             self._upload_hidden_seed(hidden_seed)
         embedding_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve_qwen4_embedding_kernel(self.backend, embedding_weight)
+        embedding = resolve_qwen4_embedding_kernel(self.backend, embedding_weight, resolve_kernel=resolve)
         embedding(
             self.token_id_buffer.ptr,
             embedding_weight.allocation("raw").tensor.ptr,

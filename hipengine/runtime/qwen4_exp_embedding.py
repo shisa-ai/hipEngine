@@ -17,12 +17,14 @@ from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen35_gguf_materialize import LAYOUT_DENSE_BF16
 
 
-def resolve_qwen4_embedding_kernel(backend: str, weight: object) -> object:
+def resolve_qwen4_embedding_kernel(
+    backend: str, weight: object, *, resolve_kernel=resolve
+) -> object:
     """Return a lookup callable with the Qwen4Exp runner embedding ABI."""
 
-    if weight.spec.layout == LAYOUT_DENSE_BF16:
+    if getattr(weight.spec, "layout", None) == LAYOUT_DENSE_BF16:
         return _dense_bf16_lookup
-    return resolve(
+    return resolve_kernel(
         backend=backend,
         layer="embedding",
         quant=weight.spec.quant_key,

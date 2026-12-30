@@ -7,6 +7,7 @@ from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import copy_host_array_to_device, free, malloc
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_rmsnorm_bf16_f32_weight
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_q5_1 import qwen4_exp_gather_bf16_lanes
+from hipengine.kernels.registry import resolve
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_decode_rows
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
@@ -107,7 +108,7 @@ class Qwen4ExpMTPPrefillWorkspace:
         for name, array in (("tokens", tokens), ("indices", indices)):
             copy_host_array_to_device(self.buffers[name], array, array.nbytes, runtime=self.runtime)
         embedding = owner.resident.weight("root.token_embedding")
-        resolve_qwen4_embedding_kernel(owner.backend, embedding)(
+        resolve_qwen4_embedding_kernel(owner.backend, embedding, resolve_kernel=resolve)(
             self.buffers["tokens"].ptr, embedding.allocation("raw").tensor.ptr,
             self.buffers["embedding"].ptr, count, c.hidden_size, c.vocab_size, runtime=self.runtime)
         normalized = self.buffers["normalized"].ptr

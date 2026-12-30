@@ -2180,7 +2180,7 @@ class Qwen4ExpGGUFBatchRunner:
         ):
             raise RuntimeError("Qwen4Exp batch runner has no live decode scratch")
         token_weight = self.resident.weight("root.token_embedding")
-        embedding_kernel = resolve_qwen4_embedding_kernel(self.backend, token_weight)
+        embedding_kernel = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         owner_plans = self._plan_owners(plan)
         # Everything above is host-side validation and lookup. From here on the
         # slots' device state changes, so a failure poisons the rows: a retry
