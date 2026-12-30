@@ -621,6 +621,18 @@ Stage times include normalization, rotary and cache writes from warm HIP `code` 
 
 A second rotation on the same W7900 replaced the four striped transfers with one 64-bit transfer per lane. Against 43.620 s for the original row writer, [copying before normalization](../../benchmarks/experiments/2026-12-30-glimmer-value-wide-88QP3ILZHazK.md) took 43.512 s (0.256% paired gain). [Delaying the store](../../benchmarks/experiments/2026-12-30-glimmer-value-delayed-CpSMSLSeApql.md) removed the wait before loading the key but took 43.521 s (0.231%). Both variants passed 296 operator cases, including value pointers shifted by two, four and six bytes. Neither met the timing floor. Keep the row writer.
 
+### Mark packed weights for streaming reads
+
+**Keep ordinary cache behavior for both broad policies.** On `epyc` W7900, the compiler emitted `slc dlc` on the selected 32-bit weight loads. The source left activation and scale reads alone. The compiled kernels also differed in instruction scheduling, so these timings do not isolate cache misses.
+
+| Streaming reads | Target projections (ms/round) | Gate/up alone (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| None at `50a0072249` | 21.784 | 10.862 | 43.583 | — |
+| [All full compact tiles](../../benchmarks/experiments/2026-12-30-glimmer-cache-stream-NWqu7xDUMH7h.md) | 22.158 | 11.350 | 43.556 | 0.063% |
+| [Gate/up alone](../../benchmarks/experiments/2026-12-30-glimmer-cache-gate-KLw09bDdlvAI.md) | 21.894 | 10.811 | 43.546 | 0.076% |
+
+Neither [generation run](#reproduce-the-uncached-hipengine-workload) cleared the 0.30% floor. The warm HIP `code` trace showed opposing effects. With streaming reads across all full compact tiles, the target kernels from the grouped attention projections up to but excluding gate/up took 6.284 instead of 6.671 ms per round. Gate/up itself took 0.488 ms longer. This suggests testing the attention projections separately, not adding the apparent gains from individual kernels.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
