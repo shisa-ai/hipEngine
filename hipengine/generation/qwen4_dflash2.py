@@ -17,6 +17,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
@@ -110,8 +111,7 @@ class Qwen4DFlash2Draft:
         head = target.resident.weight('root.lm_head')
         self.embedding = embedding.allocation('raw').tensor.ptr
         self.head = head.allocation('raw').tensor.ptr
-        self.lookup = resolve(backend=target.backend, layer='embedding', quant=embedding.spec.quant_key,
-                              variant='lookup_bf16_out')
+        self.lookup = resolve_qwen4_embedding_kernel(target.backend, embedding, resolve_kernel=resolve)
         self.linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
                               variant='rowtile_bf16_f32_out')
         # The same scores, from whole-word reads of the weight that all rows share. FP32 rows only.

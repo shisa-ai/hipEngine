@@ -17,6 +17,7 @@ from hipengine.benchmark.perf_baseline import (
     run_regression_check,
     save_baseline,
     select_best,
+    toolchain_mismatch,
 )
 
 
@@ -129,16 +130,19 @@ def test_select_best_uses_metric_direction() -> None:
 def test_save_baseline_merges_and_rejects_other_arch(tmp_path: Path) -> None:
     path = tmp_path / "gfx1151.json"
     gpu = gpu_identity("gfx1151", "Radeon 8060S Graphics")
+    toolchain = {"hipcc_version": "HIP version: 7.17", "compiler_version": "clang 24"}
     save_baseline(
         path,
         gpu=gpu,
         samples={"linear.a.us": _sample("linear.a.us", "linear", 10.0)},
         commit="abc123",
+        toolchain=toolchain,
     )
     payload = load_baseline(path)
     assert payload["schema"] == "hipengine.perf_regression_baseline.v1"
     assert payload["commit"] == "abc123"
     assert payload["metrics"]["linear.a.us"]["value"] == 10.0
+    assert payload["toolchain"] == toolchain
     save_baseline(
         path,
         gpu=gpu,
@@ -150,12 +154,59 @@ def test_save_baseline_merges_and_rejects_other_arch(tmp_path: Path) -> None:
     assert set(payload["metrics"]) == {"linear.a.us", "load.m.q4.c1.tok_s"}
     assert payload["metrics"]["linear.a.us"]["value"] == 10.0
     assert payload["metrics"]["load.m.q4.c1.tok_s"]["value"] == 50.0
+    assert payload["toolchain"] == toolchain
+    save_baseline(
+        path,
+        gpu=gpu,
+        samples={"linear.a.us": _sample("linear.a.us", "linear", 11.0)},
+        toolchain={"hipcc_version": "HIP version: 7.18"},
+    )
+    payload = load_baseline(path)
+    assert payload["toolchain"] == {"hipcc_version": "HIP version: 7.18"}
     with pytest.raises(PerfBaselineError, match="belongs to"):
         save_baseline(
             path,
             gpu=gpu_identity("gfx1100", "Radeon 7900 XTX"),
             samples={"linear.a.us": _sample("linear.a.us", "linear", 11.0)},
         )
+
+
+def test_toolchain_mismatch_reports_changed_fields() -> None:
+    recorded = {"hipcc_version": "HIP version: 7.17", "compiler_version": "clang 24"}
+    assert toolchain_mismatch(recorded, recorded) == {}
+    assert toolchain_mismatch(recorded, {
+        "hipcc_version": "HIP version: 7.18",
+        "compiler_version": "clang 24",
+    }) == {"hipcc_version": ("HIP version: 7.17", "HIP version: 7.18")}
+    assert toolchain_mismatch(None, recorded) == {}
+    assert toolchain_mismatch(recorded, None) == {}
+
+
+def test_check_toolchain_refuses_changed_compiler(tmp_path: Path) -> None:
+    from scripts.perf_regression_check import _check_toolchain
+
+    path = tmp_path / "baseline.json"
+    recorded = {"hipcc_version": "HIP version: 7.17", "compiler_version": "clang 24"}
+    _check_toolchain(path, {"toolchain": recorded}, recorded)
+    _check_toolchain(path, {}, None)
+    with pytest.raises(PerfBaselineError, match="different toolchain"):
+        _check_toolchain(path, {"toolchain": recorded}, {
+            "hipcc_version": "HIP version: 7.18", "compiler_version": "clang 24"
+        })
+    with pytest.raises(PerfBaselineError, match="could not be read"):
+        _check_toolchain(path, {"toolchain": recorded}, None)
+
+
+def test_load_baseline_rejects_invalid_toolchain(tmp_path: Path) -> None:
+    path = tmp_path / "bad-toolchain.json"
+    path.write_text(json.dumps({
+        "schema": "hipengine.perf_regression_baseline.v1",
+        "gpu": {"arch": "gfx1100", "device_name": "GPU"},
+        "toolchain": "HIP 7.17",
+        "metrics": {"linear.a.us": _sample("linear.a.us", "linear", 10.0)},
+    }))
+    with pytest.raises(PerfBaselineError, match="toolchain"):
+        load_baseline(path)
 
 
 def test_load_baseline_rejects_invalid_payload(tmp_path: Path) -> None:

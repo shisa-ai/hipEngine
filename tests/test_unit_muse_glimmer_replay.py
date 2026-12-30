@@ -13,7 +13,7 @@ from hipengine.generation import register_builtin_generators
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
 
 
-def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
+def test_muse_plans_promote_gfx1100_integer_verification_to_production():
     register_builtin_generators()
     identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
     assert resolve_default_execution_profile(**identity).value == 'production'
@@ -28,7 +28,8 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
     assert resolve_default_execution_profile(**identity).value == 'production'
     for profile in ('strict', 'production', 'fast'):
         plan = resolve_runtime_profile(**identity, profile=profile)
-        assert plan.manifest['graph_policy'] == ('pm4_tree16' if profile == 'fast' else 'hipgraph')
+        assert plan.manifest['graph_policy'] == (
+            'pm4_tree16' if profile != 'strict' else 'hipgraph')
         choices = {item['scope']: item for item in plan.manifest['selections']}
         assert set(choices) == {'dflash_uniform_verify', 'dflash_uniform_t16_verify', 'dflash_t16_verify'}
         selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
@@ -39,7 +40,8 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
         assert standard['registry_quant'] == 'gguf_q4_k_t16_v1'
         assert standard['selected_variant'] == 'dense_rowtile_gemv_bf16_bf16_out'
         assert selection['selected_variant'] == (
-            'uniform_int8_bf16' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
+            'uniform_int8_bf16' if profile != 'strict'
+            else 'dense_rowtile_gemv_bf16_bf16_out')
 
 
 @pytest.mark.parametrize('size,registered,staged', [

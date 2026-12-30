@@ -27,8 +27,8 @@ class ExecutionProfile(str, Enum):
     STRICT = "strict"
     PRODUCTION = "production"
     BATCH_INVARIANT = "batch_invariant"
-    # Opt-in throughput profile: reduced-precision operand routes that are not
-    # yet certified against the production envelope. Never a shipped default.
+    # Throughput profile: reduced-precision operand routes. A model may select
+    # the same certified arithmetic in production; otherwise this stays opt-in.
     FAST = "fast"
 
 

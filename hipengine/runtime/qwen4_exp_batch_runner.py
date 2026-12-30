@@ -90,14 +90,15 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import split_qsa_fits
 from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
 from hipengine.kernels.hip_gfx1100.sampling.shortlist import SHORTLIST_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.qwen4_exp_scratch import wide_block_nbytes
 from hipengine.runtime.gguf_linear import batch_rowtile_session, resolve_q8_dense_wide_policy
 from hipengine.runtime.moe_graph import MoeGraphCache
-from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import split_qsa_fits
 from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS, CheckedRequest, Qwen4ExpBatchCheck
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan,
     Qwen4ExpBatchGdnState,
@@ -2211,12 +2212,7 @@ class Qwen4ExpGGUFBatchRunner:
         ):
             raise RuntimeError("Qwen4Exp batch runner has no live decode scratch")
         token_weight = self.resident.weight("root.token_embedding")
-        embedding_kernel = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding_kernel = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         owner_plans = self._plan_owners(plan)
         kernels = self._block_kernels(plan.rows)
         # Everything above is host-side validation and lookup, and perhaps an allocation. From here on the
