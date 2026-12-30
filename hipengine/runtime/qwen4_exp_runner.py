@@ -20,6 +20,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_step_replay import (
     AR_CAPTURE, RECORDING, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
 )
@@ -13800,12 +13801,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 runtime=self.runtime,
             )
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight)
         embedding(
             self.token_id_buffer.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -14200,12 +14196,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
             rope_positions_ptr = self.prefill_rope_positions.ptr
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight)
         embedding(
             self.prefill_token_ids.ptr,
             token_weight.allocation("raw").tensor.ptr,

@@ -8,6 +8,7 @@ which is how the runner reaches it. Needs the HIP runtime.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -24,6 +25,8 @@ from hipengine.kernels.backends import resolve_backend
 from hipengine.kernels.cpu_reference import gguf_iq4_nl_embedding
 from hipengine.kernels.registry import resolve
 from hipengine.loading.gguf import GGUFReader
+from hipengine.loading.qwen35_gguf_materialize import LAYOUT_DENSE_BF16
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.quant.gguf import GGMLQuantizationType, quant_layout
 from tests._rocm_guard import hip_runtime_available
 
@@ -92,6 +95,45 @@ def _synthetic(vocab: int, hidden: int) -> np.ndarray:
     storage[:, :, :2] = scales.view(np.uint8).reshape(vocab, hidden // 32, 2)
     storage[:, :, 2:] = rng.integers(0, 256, size=(vocab, hidden // 32, 16), dtype=np.uint8)
     return np.ascontiguousarray(storage).reshape(vocab, hidden // 32 * 18)
+
+
+def test_dense_bf16_qwen4_embedding_uses_batch_lookup_for_prompt_rows() -> None:
+    backend = resolve_backend("auto", warn=False)
+    runtime = get_hip_runtime()
+    vocab, hidden = 37, 256
+    rng = np.random.default_rng(20261230)
+    weights = _bf16_bits(rng.standard_normal((vocab, hidden)).astype(np.float32))
+    weight = SimpleNamespace(spec=SimpleNamespace(layout=LAYOUT_DENSE_BF16, quant_key="bf16"))
+    kernel = resolve_qwen4_embedding_kernel(backend, weight)
+
+    for token_ids in ([5], [0, vocab - 1, 5, 5, 17]):
+        ids = np.asarray(token_ids, dtype=np.int64)
+        out = np.full((len(ids), hidden), 0xDEAD, dtype=np.uint16)
+        buffers = {
+            "ids": malloc(ids.nbytes, runtime=runtime),
+            "weights": malloc(weights.nbytes, runtime=runtime),
+            "out": malloc(out.nbytes, runtime=runtime),
+        }
+        try:
+            copy_host_to_device(buffers["ids"], host_array_ptr(ids), runtime=runtime)
+            copy_host_to_device(
+                buffers["weights"], host_array_ptr(np.ascontiguousarray(weights)), runtime=runtime
+            )
+            copy_host_to_device(buffers["out"], host_array_ptr(out), runtime=runtime)
+            kernel(
+                buffers["ids"].ptr,
+                buffers["weights"].ptr,
+                buffers["out"].ptr,
+                len(ids),
+                hidden,
+                vocab,
+                runtime=runtime,
+            )
+            copy_device_to_host(host_array_ptr(out), buffers["out"], out.nbytes, runtime=runtime)
+        finally:
+            for buffer in buffers.values():
+                free(buffer, runtime=runtime)
+        assert np.array_equal(out, weights[ids])
 
 
 def test_iq4_nl_lookup_matches_cpu_dequant_on_synthetic_rows() -> None:

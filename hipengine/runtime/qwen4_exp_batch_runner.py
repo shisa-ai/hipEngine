@@ -96,6 +96,7 @@ from hipengine.runtime.gguf_linear import (
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
 from hipengine.runtime.qwen4_exp_batch_check import CheckedRequest, Qwen4ExpBatchCheck
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan,
     Qwen4ExpBatchGdnState,
@@ -2179,12 +2180,7 @@ class Qwen4ExpGGUFBatchRunner:
         ):
             raise RuntimeError("Qwen4Exp batch runner has no live decode scratch")
         token_weight = self.resident.weight("root.token_embedding")
-        embedding_kernel = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding_kernel = resolve_qwen4_embedding_kernel(self.backend, token_weight)
         owner_plans = self._plan_owners(plan)
         # Everything above is host-side validation and lookup. From here on the
         # slots' device state changes, so a failure poisons the rows: a retry
