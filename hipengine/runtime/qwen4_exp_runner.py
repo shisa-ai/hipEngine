@@ -75,6 +75,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
     QSA_ORDERED_ROWS_VARIANT,
     QSA_SPLIT_VARIANT,
+    split_qsa_fits,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
@@ -3465,13 +3466,16 @@ def qsa_flash_prefill_selected(
 
 def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim,
                             *, split_sparse=False):
-    if not (1 <= rows <= 8 and 1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
-            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+    if not 1 <= rows <= 8:
         return None
-    if split_sparse and stride >= 128:
+    if split_sparse and split_qsa_fits(
+            block_size=block_size, query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim, stride=stride):
         split = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
         if is_registered(split):
             return split
+    if not (1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
+            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+        return None
     key = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_ROWS_VARIANT)
     return key if is_registered(key) else None
 

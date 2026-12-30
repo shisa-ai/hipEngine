@@ -25,6 +25,9 @@ def test_split_narrow_key_requires_enablement_and_registration(monkeypatch, stri
             key = runner._ordered_narrow_qsa_key('hip_gfx1100', 4, stride, 256, 16, 2, 256,
                                                  split_sparse=enabled)
             assert (key.variant == runner.QSA_SPLIT_VARIANT) is (split and available and enabled)
+            # 24 heads have the split only.
+            wide = runner._ordered_narrow_qsa_key('hip_gfx1100', 4, stride, 256, 24, 2, 256, split_sparse=enabled)
+            assert (wide is not None) is (split and available and enabled)
 
 
 @pytest.mark.parametrize("query_heads,kv_heads", [(24, 2), (8, 2), (2, 1)])
@@ -80,3 +83,29 @@ def test_other_geometries_keep_strict_rows(changed):
     fn, variant = qsa.batch_qsa_attention_implementation(**shape)
     assert fn is qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32
     assert variant == "strict_rows_spans"
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({}, True), ({"rows": 64}, True), ({"query_heads": 24, "rows": 40}, True), ({"rows": 65}, False),
+    ({"query_heads": 8}, False), ({"head_dim": 128}, False), ({"block_size": 128}, False), ({"stride": 127}, False),
+    ({"enabled": False}, False), ({"registered": False}, False), ({"room": 63}, False),
+])
+def test_shared_steps_split_the_positions_where_the_plan_has_it(monkeypatch, change, expected):
+    from types import SimpleNamespace as NS
+
+    case = dict(rows=8, query_heads=16, kv_heads=2, head_dim=256, block_size=256, stride=2051, enabled=True,
+                registered=True, room=64) | change
+    enabled, registered, room = case.pop("enabled"), case.pop("registered"), case.pop("room")
+    asked = []
+    monkeypatch.setattr(qsa, "is_registered", lambda key: asked.append(key) or registered)
+    monkeypatch.setattr(qsa, "resolve", lambda **key: "split")
+    weights = NS(projections={"attn_output": NS(backend="hip_gfx1151")})
+    # Room for 64 rows of 16 heads, or for fewer.
+    workspace = NS(ptr=4096, nbytes=max(case["rows"], 1) * case["query_heads"] * case["stride"] * 12 * room // 64)
+    chosen = qsa._split_rows_attention(weights, NS(split_sparse=enabled, split_workspace=workspace), **case)
+    assert (chosen is not None) is expected
+    if expected:
+        kernel, options = chosen
+        stats, partials = options["workspace"]
+        assert kernel == "split" and asked[0].backend == "hip_gfx1151" and asked[0].variant == qsa.QSA_SPLIT_VARIANT
+        assert stats.ptr == 4096 and partials.ptr == 4096 + stats.nbytes and partials.nbytes == 2 * stats.nbytes

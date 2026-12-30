@@ -668,7 +668,7 @@ def build_qwen4_exp_batch_variant_manifest(
         entries.append(_registry_entry(
             'qsa_rows_attention_split_sparse',
             KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT),
-            scope='batch_decode_width_one_dense_or_device_selection',
+            scope='batch_decode_dense_or_sparse_selection',
             fallback_key=KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_C1_VARIANT),
         ))
     if config.get("qsa_ordered_dense_c1_available"):
@@ -1448,7 +1448,7 @@ def validate_batch_variant_manifest(
         key = KernelKey(normalized['backend'], 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
         if (ordered_c1 is None or split['binding'] != 'registry'
                 or split['registry_key'] != _key_payload(key)
-                or split['scope'] != 'batch_decode_width_one_dense_or_device_selection'
+                or split['scope'] != 'batch_decode_dense_or_sparse_selection'
                 or (split['strict_fallback'] or {}).get('registry_key') != ordered_c1['registry_key']):
             reasons.append('qsa_split_sparse_contract_mismatch')
 

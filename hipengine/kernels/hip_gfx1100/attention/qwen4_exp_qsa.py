@@ -16,6 +16,7 @@ from hipengine.kvcache import KVLiveSpans
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _SPLIT_SOURCE = _SOURCE.with_name('qwen4_exp_qsa_split.hip')
 QSA_SPLIT_VARIANT = 'split_sparse_h256_fp32_rows'
+QSA_SPLIT_MAX_ROWS = 64
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
 QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
@@ -930,6 +931,13 @@ def qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(*args, **kwargs) -> 
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(*args, **kwargs, _dense=True)
 
 
+def split_qsa_fits(*, block_size: int, query_heads: int, kv_heads: int, head_dim: int, stride: int) -> bool:
+    """Whether attention of this shape can be split by positions."""
+
+    return ((block_size, kv_heads, head_dim) == (256, 2, 256) and query_heads in (16, 24)
+            and 128 <= stride <= QSA_ORDERED_C1_MAX_STRIDE)
+
+
 def qwen4_exp_qsa_split_sparse_f32(
     query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, counts_ptr, output_ptr,
     spans: KVLiveSpans, *, rows, selected_stride, block_size, query_heads, kv_heads,
@@ -938,10 +946,10 @@ def qwen4_exp_qsa_split_sparse_f32(
 ) -> None:
     """Split AR (contiguous scratch) or verifier (paired scratch) attention."""
     if (spans.spans_mode != 'uniform' or spans.storage_dtype != DType.BF16
-            or not 1 <= rows <= 8 or spans.live_counts.numel != rows
+            or not 1 <= rows <= QSA_SPLIT_MAX_ROWS or spans.live_counts.numel != rows
             or spans.base_offsets.numel % rows or spans.base_offsets.dtype != DType.INT32
-            or (block_size, query_heads, kv_heads, head_dim) != (256, 16, 2, 256)
-            or not 128 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE):
+            or not split_qsa_fits(block_size=block_size, query_heads=query_heads, kv_heads=kv_heads,
+                                  head_dim=head_dim, stride=selected_stride)):
         raise ValueError('split sparse QSA requires uniform H256/page256 BF16 spans')
     plane = rows * query_heads * selected_stride * DType.FP32.itemsize
     if not positions_ptr:

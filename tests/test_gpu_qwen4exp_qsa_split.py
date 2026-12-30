@@ -7,12 +7,13 @@ from tests.test_gpu_qwen4exp_qsa_h256_wave import Fixture, bf16_to_float32, hip_
 
 
 @pytest.mark.skipif(not hip_available(), reason='HIP unavailable')
-@pytest.mark.parametrize('rows,stride,dense', [
-    (1, 128, False), (1, 2051, False), (3, 255, False), (4, 2063, False), (8, 4096, False),
-    (1, 128, True), (1, 2051, True), (1, 4096, True),
+@pytest.mark.parametrize('rows,stride,dense,heads', [
+    (1, 128, False, 16), (1, 2051, False, 16), (3, 255, False, 16), (4, 2063, False, 16), (8, 4096, False, 16),
+    (1, 128, True, 16), (1, 2051, True, 16), (1, 4096, True, 16),
+    (1, 2051, False, 24), (1, 2051, True, 24), (7, 2051, False, 24), (64, 2051, False, 16), (64, 300, False, 24),
 ])
-def test_split_sparse_attention(rows, stride, dense):
-    f = Fixture(rows, stride, page256=True, query_heads=16)
+def test_split_sparse_attention(rows, stride, dense, heads):
+    f = Fixture(rows, stride, page256=True, query_heads=heads)
     try:
         f.selected[0, :2] = [-1, 4352]
         if rows > 1:
@@ -20,10 +21,10 @@ def test_split_sparse_attention(rows, stride, dense):
             f.counts[0] = 17
         positions, counts = f.upload(f.selected), f.upload(f.counts)
         if rows > 1:
-            kwargs = dict(workspace=tuple(f.upload(np.full((i, rows, 16, stride), np.nan, np.float32))
+            kwargs = dict(workspace=tuple(f.upload(np.full((i, rows, heads, stride), np.nan, np.float32))
                                           for i in (1, 2)))
         else:
-            buf = f.upload(np.full((3, 16, stride), np.nan, np.float32))
+            buf = f.upload(np.full((3, heads, stride), np.nan, np.float32))
             kwargs = dict(workspace_ptr=buf.ptr, workspace_bytes=buf.nbytes)
         spans = f.spans
         if dense:
@@ -37,7 +38,7 @@ def test_split_sparse_attention(rows, stride, dense):
         qsa.qwen4_exp_qsa_split_sparse_f32(
             f.dq.ptr, f.dk.ptr, f.dv.ptr, 0 if dense else positions.ptr,
             0 if dense else counts.ptr, f.output.ptr, spans,
-            rows=rows, selected_stride=stride, block_size=256, query_heads=16, kv_heads=2,
+            rows=rows, selected_stride=stride, block_size=256, query_heads=heads, kv_heads=2,
             head_dim=256, runtime=f.runtime, **kwargs)
         f.runtime.device_synchronize()
         got = f.download(True)
@@ -49,10 +50,10 @@ def test_split_sparse_attention(rows, stride, dense):
             pos = pos[(pos >= 0) & (pos < 4352)]
             physical = f.tables[row, pos // 256] * 256 + pos % 256
             k, v = [bf16_to_float32(x[physical]).astype(np.float64) for x in (f.key, f.value)]
-            for head in range(16):
-                scores = k[:, head // 8] @ f.query[row, head].astype(np.float64) / 16
+            for head in range(heads):
+                scores = k[:, head // (heads // 2)] @ f.query[row, head].astype(np.float64) / 16
                 weights = np.exp(scores - scores.max())
-                ref = (weights / weights.sum()) @ v[:, head // 8]
+                ref = (weights / weights.sum()) @ v[:, head // (heads // 2)]
                 assert np.linalg.norm(got[row, head] - ref) <= 1e-5 * np.linalg.norm(ref)
     finally:
         f.close()

@@ -96,6 +96,7 @@ from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.qwen4_exp_scratch import wide_block_nbytes
 from hipengine.runtime.gguf_linear import batch_rowtile_session, resolve_q8_dense_wide_policy
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import split_qsa_fits
 from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS, CheckedRequest, Qwen4ExpBatchCheck
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan,
@@ -1267,6 +1268,9 @@ class Qwen4ExpGGUFBatchRunner:
             index_heads=cfg.indexer_head_count,
             index_dim=cfg.indexer_key_length,
             ordered_c1_backend=ordered_key.backend if ordered_key is not None else None,
+            split_heads=cfg.attention_head_count if self.kv_storage == "bf16" and split_qsa_fits(
+                block_size=self.block_size, query_heads=cfg.attention_head_count,
+                kv_heads=cfg.attention_kv_head_count, head_dim=cfg.attention_key_length, stride=selection_stride) else 0,
             runtime=self.runtime,
         )
         self.selection = selection
