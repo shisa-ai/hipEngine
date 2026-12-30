@@ -36,35 +36,45 @@ __device__ __forceinline__ uint16_t ToBf16(float value) {
   return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
 }
 
-__device__ __forceinline__ float FromF16(const uint8_t* p) {
-  const uint16_t bits = static_cast<uint16_t>(p[0] | (p[1] << 8));
-  return static_cast<float>(__builtin_bit_cast(half_t, bits));
+__device__ __forceinline__ float FromF16(uint32_t bits) {
+  return static_cast<float>(__builtin_bit_cast(half_t, static_cast<uint16_t>(bits)));
 }
 
-__device__ __forceinline__ uint8_t Scale(const uint8_t* s, int i) {
-  return i < 4 ? s[i] & 0x3Fu : (s[4 + i] & 0x0Fu) | ((s[i - 4] >> 2) & 0x30u);
-}
-
-__device__ __forceinline__ uint8_t Min(const uint8_t* s, int i) {
-  return i < 4 ? s[4 + i] & 0x3Fu : (s[4 + i] >> 4) | ((s[i] >> 2) & 0x30u);
+// Four words that the whole wave needs, from an address that is the same in every lane.
+__device__ __forceinline__ void Shared(const uint8_t* p, uint32_t (&word)[4]) {
+  const auto address = reinterpret_cast<uint64_t>(p);
+  const uint32_t high = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32));
+  const uint32_t low = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+  const uint64_t same = static_cast<uint64_t>(high) << 32 | low;
+  const auto* from = reinterpret_cast<const __attribute__((address_space(4))) uint32_t*>(same);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) word[i] = from[i];
 }
 
 // One lane's eight weights of a block: number s belongs to position 32 s + lane.
 template <int Q>
 __device__ __forceinline__ void Decode(const uint8_t* block, int lane, float (&w)[8]) {
+  uint32_t head[4];
   if constexpr (Q == 6) {
-    const float d = FromF16(block + 208);
-    const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
+    // The blocks have 210 bytes, so this read is only aligned to two.
+    __builtin_memcpy(head, block + 192, 16);
+    uint16_t bits;
+    __builtin_memcpy(&bits, block + 208, 2);
+    const float d = FromF16(bits);
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
       const unsigned lo = block[(s / 4) * 64 + (s & 1) * 32 + lane];
       const unsigned hi = block[128 + (s / 4) * 32 + lane];
       const int q = static_cast<int>(((lo >> ((s & 2) * 2)) & 15u) |
                                      (((hi >> (2 * (s & 3))) & 3u) << 4)) - 32;
-      w[s] = d * static_cast<float>(scales[s * 2 + (lane >> 4)] * q);
+      const int scale = static_cast<int8_t>(head[s / 2] >> ((s & 1) * 16 + (lane >> 4) * 8));
+      w[s] = d * static_cast<float>(scale * q);
     }
   } else {
-    const float d = FromF16(block), dm = FromF16(block + 2);
+    // Words 1 to 3: six bits each of the scales, then of the offsets. Those of the second half
+    // have their upper two bits above the ones of the first, and the lower four in the last word.
+    Shared(block, head);
+    const float d = FromF16(head[0]), dm = FromF16(head[0] >> 16);
     const unsigned high = Q == 5 ? block[16 + lane] : 0u;
     constexpr int codes = Q == 5 ? 48 : 16;
 #pragma unroll
@@ -72,8 +82,12 @@ __device__ __forceinline__ void Decode(const uint8_t* block, int lane, float (&w
       const unsigned byte = block[codes + (s / 2) * 32 + lane];
       const unsigned nibble = (byte >> ((s & 1) * 4)) & 15u;
       const float q = static_cast<float>(nibble | (((high >> s) & 1u) << 4));
-      w[s] = d * static_cast<float>(Scale(block + 4, s)) * q -
-             dm * static_cast<float>(Min(block + 4, s));
+      const int at = (s & 3) * 8;
+      const uint32_t scale = s < 4 ? head[1] >> at & 63u
+                                   : (head[3] >> at & 15u) | (head[1] >> (at + 2) & 48u);
+      const uint32_t offset = s < 4 ? head[2] >> at & 63u
+                                    : (head[3] >> (at + 4) & 15u) | (head[2] >> (at + 2) & 48u);
+      w[s] = d * static_cast<float>(scale) * q - dm * static_cast<float>(offset);
     }
   }
 }
