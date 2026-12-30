@@ -3147,17 +3147,21 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
 
 // Rank-256 GR down and inject in one launch per row grid. Each physical lane
 // owns two logical lanes so both outputs keep the pack8 parent's FMA order.
-__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(
+// COLS=1 doubles the block grid for the one-row decode, where 129 blocks left
+// the device latency-bound; COLS=2 keeps the shared-row grid for more rows.
+template <int COLS>
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col_dpp_decode_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ weight,
     const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
     float* __restrict__ inject_out) {
   constexpr int K = 8192;
+  constexpr int INJECT_BLOCK = 256 / COLS;
   x += blockIdx.y * K;
   low_rank_out += blockIdx.y * 256;
   inject_out += blockIdx.y * 4;
   constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
   const int tid = threadIdx.x;
-  if (blockIdx.x == 128) {
+  if (blockIdx.x == INJECT_BLOCK) {
     __shared__ float partial[4][256];
 #pragma unroll
     for (int group = 0; group < 2; ++group) {
@@ -3189,37 +3193,37 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode
     if (tid < 4) inject_out[tid] = partial[tid][0];
     return;
   }
-  const int col = blockIdx.x * 2;
+  const int col = blockIdx.x * COLS;
   const auto* w = weight + col * row_bytes;
-  float acc[2][2] = {};
+  float acc[2][COLS] = {};
   for (int base = 0; base < K; base += 256) {
 #pragma unroll
     for (int group = 0; group < 2; ++group) {
       const int k = base + group * 128 + tid;
       const float v = x[k];
 #pragma unroll
-      for (int c = 0; c < 2; ++c) acc[group][c] += v * q8_0_weight(w + c * row_bytes, k);
+      for (int c = 0; c < COLS; ++c) acc[group][c] += v * q8_0_weight(w + c * row_bytes, k);
     }
   }
-  h7c_reduce_wave_accumulators_dpp<2, 2>(acc);
-  __shared__ float wave[8][2];
+  h7c_reduce_wave_accumulators_dpp<2, COLS>(acc);
+  __shared__ float wave[8][COLS];
   if ((tid & 31) == 0) {
 #pragma unroll
     for (int group = 0; group < 2; ++group) {
 #pragma unroll
-      for (int c = 0; c < 2; ++c) wave[group * 4 + tid / 32][c] = acc[group][c];
+      for (int c = 0; c < COLS; ++c) wave[group * 4 + tid / 32][c] = acc[group][c];
     }
   }
   __syncthreads();
   if (tid == 0) {
-    float total[2] = {};
+    float total[COLS] = {};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
 #pragma unroll
-      for (int c = 0; c < 2; ++c) total[c] += wave[i][c];
+      for (int c = 0; c < COLS; ++c) total[c] += wave[i][c];
     }
 #pragma unroll
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < COLS; ++c) {
       const float v = total[c] * 0.25f;
       low_rank_out[col + c] = v / (1.0f + expf(-v));
     }
@@ -8542,7 +8546,10 @@ extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
     int64_t low_rank, float scale, hipStream_t stream) {
   if (!normalized || !weight || !low_rank_out || !inject_out || rows <= 0 || rows > 65535 ||
       width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
-  if (rows == 2) {
+  if (rows == 1) {
+    qwen4_exp_gr_down_k256_col_dpp_decode_kernel<1><<<dim3(257, rows), 128, 0, stream>>>(
+        normalized, weight, inject_weight, low_rank_out, inject_out);
+  } else if (rows == 2) {
     qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel<2><<<257, 128, 0, stream>>>(
         normalized, weight, inject_weight, low_rank_out, inject_out);
   } else if (rows == 3) {
@@ -8552,7 +8559,7 @@ extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
     qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel<4><<<257, 128, 0, stream>>>(
         normalized, weight, inject_weight, low_rank_out, inject_out);
   } else {
-    qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<dim3(129, rows), 128, 0, stream>>>(
+    qwen4_exp_gr_down_k256_col_dpp_decode_kernel<2><<<dim3(129, rows), 128, 0, stream>>>(
         normalized, weight, inject_weight, low_rank_out, inject_out);
   }
   return hipGetLastError();

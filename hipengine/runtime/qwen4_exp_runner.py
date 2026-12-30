@@ -4439,8 +4439,26 @@ def run_qwen4_exp_gr_read(
     """
 
     gr_wide = gr_wide or _WIDE_MIXERS.get()
-    # The unfused fallback re-enters this function once per scalar row.
-    decode_rows = rows > 1 and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+    down_fused_weights = (
+        down_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in down_weight.allocations
+        and (inject_weight is None or (
+            inject_weight.spec.quant_key == "f32"
+            and "raw" in inject_weight.allocations
+        ))
+    )
+    up_fused_weights = (
+        up_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in up_weight.allocations
+    )
+    # The unfused fallback re-enters this function once per scalar row. Only a
+    # fused down owner can take it; a non-Q8_0 up weight keeps the batched up
+    # projection, and a non-Q8_0 down weight uses the batched path below.
+    decode_rows = (
+        rows > 1
+        and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+        and down_fused_weights
+    )
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
     if rows <= 0 or branches <= 0 or hidden <= 0 or low_rank <= 0:
@@ -4454,14 +4472,7 @@ def run_qwen4_exp_gr_read(
     residual_width = branches * hidden
     if (
         _qwen4_exp_gr_decode_fused_enabled(1 if decode_rows else rows, branches, hidden, low_rank)
-        and down_weight.spec.quant_key == "gguf_q8_0"
-        and up_weight.spec.quant_key == "gguf_q8_0"
-        and "raw" in down_weight.allocations
-        and "raw" in up_weight.allocations
-        and (inject_weight is None or (
-            inject_weight.spec.quant_key == "f32"
-            and "raw" in inject_weight.allocations
-        ))
+        and down_fused_weights
     ):
         write_norm = None
         if (pending_write is not None and (branches, hidden) == (4, 2048)
@@ -4556,7 +4567,7 @@ def run_qwen4_exp_gr_read(
                 stream=stream,
                 runtime=active_runtime,
             )
-        else:
+        elif up_fused_weights:
             up = qwen4_exp_gr_up_mean_pack8_decode
             if grid_k256:
                 key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
@@ -4574,6 +4585,30 @@ def run_qwen4_exp_gr_read(
                 low_rank,
                 stream=stream,
                 runtime=active_runtime,
+            )
+        else:
+            launch_gguf_linear(
+                up_weight,
+                scratch.low_rank.ptr,
+                scratch.gate.ptr,
+                rows,
+                low_rank,
+                residual_width,
+                activation_dtype=GGUF_ACTIVATION_F32,
+                output_dtype=GGUF_OUTPUT_F32,
+                stream=stream,
+                runtime=active_runtime,
+            )
+            qwen4_exp_gated_mean_sigmoid_f32(
+                scratch.normalized.ptr,
+                scratch.gate.ptr,
+                scratch.mixed.ptr,
+                rows,
+                branches,
+                hidden,
+                stream=stream,
+                runtime=active_runtime,
+                store_gate=False,
             )
         return Qwen4ExpGRReadDeviceResult(
             normalized=scratch.normalized,
@@ -7625,7 +7660,7 @@ def _small_block_parts(rows: int) -> list[tuple[int, int]]:
 
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
-    supported = (rows == 1 and AR_CAPTURE.get()) or (
+    supported = rows == 1 or (
         rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
     if not supported or (hidden, ffn) != (2048, 512):
         return None
@@ -13687,6 +13722,45 @@ class Qwen4ExpGGUFResidentModelRunner:
         copy_host_array_to_device(buf, arr, runtime=self.runtime)
         return buf
 
+    def _native_sampler_workspace(self):
+        workspace = getattr(self, "_native_sampler_workspace_obj", None)
+        if workspace is None:
+            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+            workspace = NativeSamplerWorkspace(
+                runtime=self.runtime,
+                vocab_size=int(self.config.vocab_size),
+                sampler_library=build_sampler(load=True),
+            )
+            self._native_sampler_workspace_obj = workspace
+        return workspace
+
+    def sample_native(
+        self,
+        params: Any,
+        state: Any,
+        *,
+        stream: int = 0,
+    ) -> Qwen4ExpTokenResult:
+        """Select one row from ``logits_buffer`` on the native GPU sampler.
+
+        The full logits row stays on the device; only the selected token and
+        any requested logprob metadata are read back.
+        """
+        if self.closed:
+            raise RuntimeError("Qwen4Exp resident runner is closed")
+        if self.logits_buffer is None:
+            raise RuntimeError("Qwen4Exp logits buffer is unavailable")
+        workspace = self._native_sampler_workspace()
+        sample = workspace.sample(
+            self.logits_buffer.ptr,
+            params,
+            state,
+            stream=int(stream),
+        )
+        return Qwen4ExpTokenResult(int(sample.token_id), None, native_sample=sample)
+
     def sample_native_with_grammar(
         self,
         params: Any,
@@ -13712,17 +13786,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         if int(mask.size) * 32 < int(self.config.vocab_size):
             raise ValueError("grammar mask words do not cover the vocabulary")
         if float(getattr(params, "temperature", 0.0)) > 0.0:
-            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
-            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
-
-            workspace = getattr(self, "_grammar_native_workspace_obj", None)
-            if workspace is None:
-                workspace = NativeSamplerWorkspace(
-                    runtime=self.runtime,
-                    vocab_size=int(self.config.vocab_size),
-                    sampler_library=build_sampler(load=True),
-                )
-                self._grammar_native_workspace_obj = workspace
+            workspace = self._native_sampler_workspace()
             sample = workspace.sample(
                 self.logits_buffer.ptr,
                 params,
@@ -14996,10 +15060,11 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, '_verify_replay', None) is not None:
             self._verify_replay.close()
             self._verify_replay = None
-        grammar_workspace = getattr(self, "_grammar_native_workspace_obj", None)
-        if grammar_workspace is not None:
-            grammar_workspace.close()
-            self._grammar_native_workspace_obj = None
+        for attribute in ("_native_sampler_workspace_obj", "_grammar_native_workspace_obj"):
+            workspace = getattr(self, attribute, None)
+            if workspace is not None:
+                workspace.close()
+                setattr(self, attribute, None)
         grammar_mask_buf = getattr(self, "_grammar_mask_words_buf", None)
         if grammar_mask_buf is not None:
             free(grammar_mask_buf, runtime=self.runtime)

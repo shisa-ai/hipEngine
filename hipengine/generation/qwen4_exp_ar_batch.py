@@ -32,7 +32,7 @@ Three properties are control, not arithmetic, and are asserted exactly:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import operator
 import threading
 from typing import Any, Callable, Mapping, Sequence
@@ -376,6 +376,7 @@ class Qwen4ExpARBatchOwner:
         rows: Sequence[tuple[int, int]],
         *,
         capture_logits: bool | Sequence[float],
+        native_sampling: Sequence[tuple[Any, Any] | None] | None = None,
     ) -> Mapping[int, Qwen4ExpTokenResult]:
         """Advance every row by one token in a single N-row batch call.
 
@@ -383,6 +384,10 @@ class Qwen4ExpARBatchOwner:
         returned mapping is keyed by request id, so a row's result cannot be
         confused with its neighbour's even when the physical slots are ordered
         differently from the request order.
+
+        ``native_sampling`` optionally aligns with ``rows``: each entry is
+        ``None`` for a greedy/host-sampled row or ``(params, state)`` for a row
+        sampled from the step's device logits with the native GPU sampler.
 
         The whole row set is parsed and validated before the call. The result is
         validated before any output is attributed: a step that advances state
@@ -402,8 +407,31 @@ class Qwen4ExpARBatchOwner:
             _require_integer(token, label=f"row {index} token id")
             for index, (_, token) in enumerate(rows)
         )
+        sampling = None
+        if native_sampling is not None:
+            candidate = tuple(native_sampling)
+            if len(candidate) != len(request_ids):
+                raise ValueError("native sampling rows must align with AR batch rows")
+            if any(item is not None for item in candidate):
+                from hipengine.generation.sampling import supports_native_gpu_sampling
+
+                for index, item in enumerate(candidate):
+                    if item is None:
+                        continue
+                    params, state = item
+                    if not supports_native_gpu_sampling(params):
+                        raise NotImplementedError(
+                            f"row {index} is outside native GPU sampling support"
+                        )
+                    if state is None:
+                        raise ValueError(f"row {index} native sampling requires a state")
+                sampling = candidate
         capture = bool(capture_logits)  # Or the temperature of each row's draw.
         batch = self.ensure()
+        if sampling is not None and not callable(
+            getattr(batch, "sample_native_row", None)
+        ):
+            raise RuntimeError("AR batch runner has no native sampler integration")
         leases = tuple(self._require_lease(rid) for rid in request_ids)
         for request_id, lease in zip(request_ids, leases):
             if not lease.imported:
@@ -414,17 +442,35 @@ class Qwen4ExpARBatchOwner:
                 )
         slots = tuple(lease.slot for lease in leases)
         try:
+            step_kwargs = {"capture_logits": capture_logits}
+            if sampling is not None:
+                step_kwargs["require_logits"] = True
             result = batch.step(
                 tokens,
                 slots=slots,
                 owners=tuple(lease.owner for lease in leases),
-                capture_logits=capture_logits,
+                **step_kwargs,
             )
         except BaseException as error:
             self._fail_rows(request_ids, f"step failed: {error}")
             raise Qwen4ExpARBatchStepError(request_ids, slots, error) from error
         try:
             decoded = self._decode_rows(request_ids, slots, result, capture=capture)
+            if sampling is not None:
+                for index, item in enumerate(sampling):
+                    if item is None:
+                        continue
+                    params, state = item
+                    request_id = request_ids[index]
+                    sample = batch.sample_native_row(index, params, state)
+                    row_logits = decoded[request_id].logits
+                    if isinstance(row_logits, RowScores):
+                        row_logits.settled = True
+                    decoded[request_id] = replace(
+                        decoded[request_id],
+                        token_id=int(sample.token_id),
+                        native_sample=sample,
+                    )
         except BaseException as error:
             # The step already advanced device state, so a malformed result is
             # as unrecoverable as a failed call: fail the rows instead of

@@ -722,6 +722,35 @@ def test_only_a_step_without_logits_uses_the_screened_head(
     assert runner._replay_policy(rows) != screened
 
 
+def test_native_sampler_row_reads_device_logits_without_host_readback(monkeypatch) -> None:
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=2)
+    runner._screen = _FakeScreen(events, (7, 8))
+    owners = [runner.admit(0), runner.admit(1)]
+    runner.step(
+        [3, 4], slots=[0, 1], owners=owners,
+        capture_logits=False, require_logits=True,
+    )
+    assert "screen" not in [event[0] for event in events]
+    assert "lm_head" in [event[0] for event in events]
+    calls = []
+
+    class Workspace:
+        def sample(self, ptr, params, state):
+            calls.append((ptr, params, state))
+            return SimpleNamespace(token_id=5)
+
+    runner._native_sampler_workspace_obj = Workspace()
+    sample = runner.sample_native_row(1, "params", "state")
+    assert sample.token_id == 5
+    assert calls == [(runner.logits.ptr + fixture.VOCAB * 4, "params", "state")]
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(2, "params", "state")
+    runner._screened = True
+    with pytest.raises(RuntimeError, match="unscreened"):
+        runner.sample_native_row(0, "params", "state")
+
+
 def test_a_step_plans_and_keeps_one_recurrent_update_per_row(monkeypatch) -> None:
     _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=3)

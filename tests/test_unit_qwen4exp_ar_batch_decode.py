@@ -783,3 +783,78 @@ def test_automatic_mtp_falls_back_for_a_request_mtp_cannot_serve(batch_env, monk
             native.register_speculative_request(2, 2)
     finally:
         native.close()
+
+def test_shared_batch_native_sampler_skips_host_logits(batch_env, monkeypatch) -> None:
+    """A stochastic batch row samples its device logits without a full readback."""
+
+    def fake_c1_sample_native(self, params, state):
+        token = state.step_index + 1
+        state.observe(token)
+        return SimpleNamespace(
+            token_id=token,
+            native_sample=SimpleNamespace(
+                token_id=token, logit=1.0, logprob=-0.5,
+                top_logprobs=((token, -0.5),),
+            ),
+        )
+
+    class NativeFakeBatchRunner(FakeBatchRunner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.require_logits_calls = []
+            self.native_calls = []
+
+        def step(self, token_ids, *, slots=None, owners=None,
+                 capture_logits=True, require_logits=False):
+            self.require_logits_calls.append(bool(require_logits))
+            return super().step(
+                token_ids, slots=slots, owners=owners,
+                capture_logits=capture_logits,
+            )
+
+        def sample_native_row(self, row, params, state):
+            token = state.step_index + 1
+            state.observe(token)
+            self.native_calls.append((int(row), token))
+            return SimpleNamespace(
+                token_id=token, logit=1.0, logprob=-0.5,
+                top_logprobs=((token, -0.5),),
+            )
+
+    monkeypatch.setattr(FakeC1Runner, "sample_native", fake_c1_sample_native, raising=False)
+    monkeypatch.setattr(
+        "hipengine.runtime.qwen4_exp_batch_runner.Qwen4ExpGGUFBatchRunner",
+        NativeFakeBatchRunner,
+    )
+    generator, native = _native(monkeypatch)
+    try:
+        native.register_batch(
+            (1,),
+            GenerationRequest(
+                prompts=((1, 2),), max_tokens=3, temperature=1.0,
+                top_p=1.0, ignore_eos=True, seed=7,
+            ),
+            prompt_rows=((1, 2),),
+        )
+        native.reserve_admission(SimpleNamespace(request_id=1))
+        native.prefill_batch(_prefill_work(1, (1, 2)), commit=True)
+        row = native._row(1)
+        prefill_calls = [
+            call for runner in native._all_runners
+            for call in runner.calls if call[0] == "prefill_append"
+        ]
+        assert prefill_calls
+        assert all(call[1]["capture_logits"] is False for call in prefill_calls)
+        assert row.native_sampling is True
+        generated = []
+        for _ in range(3):
+            generated.extend(_decode(native, (1,)))
+        assert [item.token_id for item in generated] == [1, 2, 3]
+        fake = native._ar_batch.runner
+        assert fake.require_logits_calls == [True, True]
+        assert [call[3] for call in fake.step_calls] == [False, False]
+        assert fake.native_calls == [(0, 2), (0, 3)]
+        assert generated[-1].stream_chunk.finish_details.sampler_mode == "gpu_sample"
+    finally:
+        native.close()
+

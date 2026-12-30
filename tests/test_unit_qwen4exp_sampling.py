@@ -257,3 +257,36 @@ def test_unimplemented_multimodal_controls_reject_before_vision_work(controls):
             model.generate_multimodal_detailed('prompt', None, params)
     finally:
         model.close()
+
+
+def test_ordinary_stochastic_row_uses_native_gpu_sampler(owner):
+    """A supported stochastic row skips host logits and selects on device."""
+
+    model, api = owner
+    calls = []
+
+    def sample_native(params, state):
+        calls.append((state.step_index, params.temperature))
+        token = state.step_index + 1
+        state.observe(token)
+        return SimpleNamespace(
+            token_id=token,
+            native_sample=SimpleNamespace(
+                token_id=token,
+                logit=1.0,
+                logprob=-0.5,
+                top_logprobs=((token, -0.5),),
+            ),
+        )
+
+    model.runner.sample_native = sample_native
+    output = api.generate_detailed(request(max_tokens=4))[0]
+    assert output.generated_token_ids == (1, 2, 3, 4)
+    assert [token.token_id for token in output.token_logprobs] == [1, 2, 3, 4]
+    assert output.finish_details.sampler_mode == "gpu_sample"
+    assert calls == [(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]
+    calls_with_kwargs = [call for call in model.runner.calls if len(call) == 3]
+    assert calls_with_kwargs
+    assert all(call[2]["capture_logits"] is False for call in calls_with_kwargs)
+    assert all(call[2]["token_id_resident"] is False for call in calls_with_kwargs if call[0] == "step")
+

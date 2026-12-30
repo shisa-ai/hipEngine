@@ -60,7 +60,7 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
     select = runner._shared_verify_gate_kernel
     gate = weight()
     assert select(gate, gate, 3, 2048, 512) is None
-    assert select(gate, gate, 1, 2048, 512) is None
+    assert callable(select(gate, gate, 1, 2048, 512))
     token = runner.AR_CAPTURE.set(True)
     try:
         assert callable(select(gate, gate, 1, 2048, 512))
@@ -70,9 +70,9 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
     scope = runner._SMALL_BLOCK
     token = scope.set(True)
     try:
-        for rows in (2, 3, 4, 8, 9, 16):
+        for rows in (1, 2, 3, 4, 8, 9, 16):
             assert callable(select(gate, gate, rows, 2048, 512))
-        for rows in (1, 17):
+        for rows in (0, 17):
             assert select(gate, gate, rows, 2048, 512) is None
         for up in (weight('gguf_q5_k'), weight(layout='packed'), weight(backend='other')):
             assert select(gate, up, 3, 2048, 512) is None
