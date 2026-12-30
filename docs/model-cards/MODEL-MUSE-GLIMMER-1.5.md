@@ -11,18 +11,23 @@ the projector loaded, [any message can hold images](../API.md#images-in-a-conver
 
 ## Greedy DFlash on gfx1100
 
-The default `production` profile and `strict` use the same projection arithmetic
-as ordinary decode. For faster greedy verification, set `execution_profile="fast"`
-with `speculative_provider="dflash"` and a matching `draft_model`, then call
-`LLM.generate_speculative_detailed`. Look for `muse_glimmer_dflash_uniform_int8`
-in `telemetry.decode_state.execution_path`.
+The default `production` profile selects the validated INT8 verifier for greedy
+DFlash on gfx1100 when `speculative_provider="dflash"` and a matching
+`draft_model` are attached and the caller uses
+`LLM.generate_speculative_detailed`. Look for
+`muse_glimmer_dflash_uniform_int8` in
+`telemetry.decode_state.execution_path`. `execution_profile="fast"` selects the
+same route; `execution_profile="strict"` keeps the exact ordinary-decode
+arithmetic.
 
-`fast` quantizes activations to INT8 for projections whose Q4_K scales and
-minimums are uniform within each block. It reads the same weights as prefill
-and decode. **Greedy output can change.** Only the prompt remains reusable
-after generation. Ordinary generation and requests that require target sampling
-or logit processing keep their usual arithmetic. See the
-[W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md).
+The verifier quantizes activations to INT8 for projections whose Q4_K scales
+and minimums are uniform within each block. It reads the same weights as
+prefill and decode. **Greedy output can differ from strict and ordinary decode.**
+Only the prompt remains reusable after generation. Ordinary generation and
+requests that require target sampling or logit processing keep their usual
+arithmetic. See the
+[W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md) and the promotion
+gate record below it.
 
 The 16-row INT8 tree starts on a HIP graph. After 256 launches of that graph,
 hipEngine tries to replay it as a retained GPU command buffer (`pm4`). This

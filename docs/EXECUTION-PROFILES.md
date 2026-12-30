@@ -28,7 +28,7 @@ and top-1 remain diagnostics.
 | `production` | **The default.** Serving and all performance work. | Any arithmetic that passes the quality gate (§4). Width- and shape-specific kernels allowed. |
 | `strict` | Debugging, bisection, regression localization. | The registered reference arithmetic for the model/quant/KV/backend. Bit-stable for the same request and schedule. |
 | `batch_invariant` | RL, evals, reproducible serving. | Any validated arithmetic that gives the same fixed-seed result across slots, neighbors, widths, admission order, cancellation and compaction. May alias strict. |
-| `fast` | Opt-in. Routes that pass the operator gate but have not yet run the model gate. | Production plus those routes. Never a default; throughput is reported as `fast`. |
+| `fast` | Opt-in. Routes that pass the operator gate but have not yet run the model gate; may alias `production` for a model whose route was promoted. | Production plus those routes. Never a default; throughput is reported as `fast`. |
 
 Every profile keeps exact ownership (§3) and same-schedule determinism.
 Execution profile is orthogonal to model representation. Weight quant, KV
