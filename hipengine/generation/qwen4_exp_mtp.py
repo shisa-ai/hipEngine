@@ -61,8 +61,9 @@ _DEFAULT_CANDIDATE_BUDGET = 4
 _K0_STEP_REASON = "scheduler_k0"
 
 
-# How deep a request drafts at the default depth.
-CHAIN_POLICY = ChainPolicy(draft_on=0.6, check=0.4)
+# How deep a request drafts at the default depth. The head is surer than it is right: of the chains that it gives
+# 0.85, about half are right, and one more draft with its row is worth its time from about there.
+CHAIN_POLICY = ChainPolicy(draft_on=0.8, check=0.6)
 
 
 @dataclass(frozen=True)

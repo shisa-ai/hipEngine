@@ -18,7 +18,10 @@ another lookup or another depth rule.
   cycle, so a match can replace the neural draft without widening the check.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
-  one that takes the product below `check` is not checked.
+  one that takes the product below `check` is not checked. The thresholds belong
+  to a drafter: drafters are surer than they are right. Of the chains that the
+  Qwen4 head gave 0.85, about half were right. Choose them by paired runs, not as
+  if they were the odds.
 
 The target's own law selects every token, so neither changes what is sampled.
 
@@ -89,7 +92,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | NemoChonk MTP | up to 7 | probability, up to 5; several requests share [one check](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
 | Qwen3.8-27B MTP | up to 5 with one configured slot, 7 with more | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.8, 0.6), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |

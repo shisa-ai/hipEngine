@@ -19,7 +19,8 @@ from hipengine.speculative.prompt_lookup import MIN_MATCH, SAMPLED_MIN_MATCH, Pr
 class ChainPolicy:
     """Depth of a chain from what the drafter thinks of it.
 
-    ``chain`` is the product of the probabilities that the drafter gives its drafts.
+    ``chain`` is the product of the probabilities that the drafter gives its drafts. Drafters tend to be
+    surer than they are right, so the thresholds belong to a drafter and are not the odds of its drafts.
     """
 
     max_drafts: int = 5
@@ -36,8 +37,9 @@ class ChainPolicy:
 def top_probability(maxima: Any) -> float:
     """The probability of the best token, from the best score of every block of the vocabulary.
 
-    The blocks' other scores are left out, so it is a slight overestimate. An argmax that
-    works in blocks leaves these scores behind, so no pass over the vocabulary is needed.
+    The blocks' other scores are left out, so it is an overestimate, by up to 0.18 around 0.5
+    for the Qwen4 head. An argmax that works in blocks leaves these scores behind, so no pass over
+    the vocabulary is needed.
     """
 
     scores = np.asarray(maxima, dtype=np.float64)
