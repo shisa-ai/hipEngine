@@ -136,3 +136,13 @@ def test_the_prompts_hold_together():
     assert set(sets) == set(load_bench.KINDS)
     for entries in sets.values():
         assert len({entry["text"] for entry in entries}) == len(entries) >= 8
+
+
+def test_the_recorded_tools_have_the_arguments_of_their_calls():
+    from hipengine.benchmark.session_replay import load_session_replay_fixture
+
+    tools = {tool["function"]["name"]: tool["function"]["parameters"]
+             for tool in load_bench.session_tools(load_session_replay_fixture(load_bench.SESSION))}
+    assert tools["bash"]["properties"] == {"command": {"type": "string"}, "timeout": {"type": "integer"}}
+    assert tools["bash"]["required"] == ["command"]
+    assert tools["edit"]["properties"] == {"path": {"type": "string"}, "edits": {"type": "array"}}

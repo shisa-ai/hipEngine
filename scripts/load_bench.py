@@ -262,17 +262,39 @@ def wave(client: Client, prompts: Prompts, body: dict, *, requests: int, tokens:
     return results, min(r["start"] for r in results), max(r["end"] for r in results)
 
 
+def session_tools(fixture: Any) -> list[dict[str, Any]]:
+    """The tools of a recorded session, with the arguments of the recorded calls.
+
+    The recording has names only. A grammar would then allow nothing but calls without arguments.
+    """
+
+    from hipengine.benchmark.session_replay import build_session_replay_tools
+
+    kinds = {str: "string", bool: "boolean", int: "integer", float: "number", list: "array", dict: "object"}
+    calls: dict[str, list[dict]] = {}
+    for workload in fixture.workloads.values():
+        for call in (call["function"] for entry in workload["entries"] for call in entry.get("tool_calls") or ()):
+            arguments = call["arguments"]
+            calls.setdefault(call["name"], []).append(json.loads(arguments) if isinstance(arguments, str) else arguments)
+    tools = build_session_replay_tools(fixture)
+    for tool in tools:
+        function = tool["function"]
+        function.pop("strict", None)  # Not every engine knows it.
+        used = calls.get(function["name"], [])
+        properties = {name: {"type": kinds[type(value)]} for call in used for name, value in call.items()}
+        function["parameters"] = {"type": "object", "properties": properties,
+                                  "required": [name for name in properties if all(name in call for call in used)]}
+    return tools
+
+
 def agent(client: Client, body: dict, *, requests: int, turns: int, tokens: int,
           series: int) -> tuple[list[dict], float, float]:
     """``requests`` copies of the recorded session side by side. A server may keep each one's history."""
 
-    from hipengine.benchmark.session_replay import (
-        build_session_replay_tools, build_session_replay_turn_messages, load_session_replay_fixture)
+    from hipengine.benchmark.session_replay import build_session_replay_turn_messages, load_session_replay_fixture
 
     fixture = load_session_replay_fixture(SESSION)
-    tools = build_session_replay_tools(fixture)
-    for tool in tools:
-        tool["function"].pop("strict", None)  # Not every engine knows it.
+    tools = session_tools(fixture)
     policy = json.loads(SESSION.read_text())["workloads"][0]["system_prompt"]
 
     def session(index: int) -> list[dict]:
