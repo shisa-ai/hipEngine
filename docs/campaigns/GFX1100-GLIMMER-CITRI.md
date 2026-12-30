@@ -495,6 +495,19 @@ On the 39 matched requests, `fast` took **42.356 s vs 41.887 s for Citri** (1.12
 
 All six variants lost all three passes in the W7900 rotation. All returned the original output IDs. Even the closest added 18 rounds and took longer on the held-out set. Keep the full head.
 
+### Synchronization inside normalization
+
+**Fewer barriers helped the profiled kernel but not generation.** In the warm W7900 HIP trace on code, 104 normalization calls per round feed the next projections. The handoff below runs from the start of normalization to the start of its consumer. These are separate measurements from the unprofiled PM4 requests.
+
+| Reduction and staging | Barriers | Busy (ms/round) | Handoff (ms/round) | PM4 wall (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Shared sum buffer | 6 | 1.023 | 1.489 | 43.859 |
+| [Separate sum buffers](../../benchmarks/experiments/2026-12-30-glimmer-norm-banks-jutO4ngUMGRc.md) | 5 | 0.975 | 1.439 | 43.860 |
+| [Stage residuals before the second sum](../../benchmarks/experiments/2026-12-30-glimmer-norm-early-DzgEDcZ8ryPN.md) | 4 | 0.972 | 1.435 | 43.870 |
+| [Repeat the final sum in each wave](../../benchmarks/experiments/2026-12-30-glimmer-norm-waves-e8WhqchSnkrn.md) | 2 | 0.972 | 1.435 | 43.862 |
+
+Even if the largest traced handoff saving carried over, 0.055 ms/round would be below the 0.111 ms needed to clear the timing floor. In the PM4 rotation none of the variants reduced total decode time. All matched the original residuals and INT8 buffers across 103 shapes, then reproduced all 42 outputs and 1,179 rounds.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
