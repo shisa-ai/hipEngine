@@ -565,6 +565,19 @@ The standard 129-output workload measured 43.756 s before and 43.681 s after, be
 
 The stage times cover only the grouped projections in warm HIP traces of `code`. PM4 wall covers the [uncached generation workload](#reproduce-the-uncached-hipengine-workload), rotating which schedule ran first. All four reproduced the same output IDs and verification schedules with no fallback. The separate launches increased the target graph from 530 to 582 nodes.
 
+### Preserve the reduction order when splitting attention outputs
+
+**Keep eight waves for the 4,096-column input.** The [earlier sixteen-wave trial](#output-projections-and-exact-weight-factors) changed the sums and needed more rounds. Three new alternatives preserved both the fused multiply-add within each pair of groups and the order of the eight partial sums. They reproduced all 42 outputs in 1,179 rounds, but none won a generation pass on the W7900.
+
+| Schedule | Target output projection (ms/round) | Draft output projection (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Eight waves at `1b4c84dfdf` | 1.628 | 0.137 | 43.765 | — |
+| [Two four-wave blocks, then reduce](../../benchmarks/experiments/2026-12-30-glimmer-ordered-blocks-h7eG53rnWWzH.md) | 1.935 | 0.167 | 44.470 | −1.568% |
+| [Pair during reduction](../../benchmarks/experiments/2026-12-30-glimmer-ordered-pairs-s1B8v1La2M0V.md) | 1.619 | 0.133 | 43.808 | −0.095% |
+| [Pair before reduction](../../benchmarks/experiments/2026-12-30-glimmer-ordered-handoff-vjWnLbTj8kSH.md) | 1.593 | 0.129 | 43.817 | −0.108% |
+
+Two blocks could not simply add their subtotals. The first could store its sum, but the second had to store four separate partials. This added 221.512 MB of logical reads and writes per target round, not measured memory traffic. The target projection alone took 1.787 ms in the warm HIP `code` trace, before the 0.148 ms reduction. Both single-block alternatives improved trace time slightly but not [full generation](#reproduce-the-uncached-hipengine-workload).
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
