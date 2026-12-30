@@ -14,6 +14,9 @@ from ..convert.cast import bf16_to_fp16
 VARIANT = 'loom_routed_f16'
 # Each expert may contribute a partial tile in addition to full 128-route tiles.
 _RECORDS = 256 + 4096 * 8 // 128
+# Below that the experts of a small block are read once each by ``qwen4_exp_shared_experts``. From here on this is
+# the fastest: checks of 8 requests with 32 / 64 rows take 88 / 113 ms, and 93 / 121 with the routed HIP kernels.
+LEAST_ROWS = 17
 TASK_BYTES = (1 + _RECORDS * 130) * 4
 _CONFIG = {'flash_next.moe.hidden_size': 2048, 'flash_next.moe.ffn_size': 512,
            'flash_next.moe.expert_count': 256, 'flash_next.moe.top_k': 8,
@@ -45,7 +48,7 @@ class LoomExperts:
 
 
 def _run(g, d, x, ids, tasks, gate, up, down, intermediate, output, rows, *, library, stream=0):
-    if not 128 <= rows <= 4096 or not all((x, ids, tasks, gate, up, down, intermediate, output)):
+    if not LEAST_ROWS <= rows <= 4096 or not all((x, ids, tasks, gate, up, down, intermediate, output)):
         raise ValueError('invalid Loom expert rows or buffers')
 
     def launch(kernel, groups, threads, *args):

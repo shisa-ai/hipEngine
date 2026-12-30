@@ -90,14 +90,13 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
-from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
 from hipengine.kernels.hip_gfx1100.sampling.shortlist import SHORTLIST_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.runtime.gguf_linear import (
-    batch_rowtile_session,
-)
+from hipengine.loading.qwen4_exp_scratch import wide_block_nbytes
+from hipengine.runtime.gguf_linear import batch_rowtile_session, resolve_q8_dense_wide_policy
 from hipengine.runtime.moe_graph import MoeGraphCache
-from hipengine.runtime.qwen4_exp_batch_check import CheckedRequest, Qwen4ExpBatchCheck
+from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS, CheckedRequest, Qwen4ExpBatchCheck
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan,
     Qwen4ExpBatchGdnState,
@@ -153,7 +152,9 @@ from hipengine.runtime.qwen4_exp_runner import (
     resolve_q8_selected_down,
     resolve_q51_iu8_exact,
     resolve_q5k_iu8_exact,
+    SMALL_BLOCK_ROWS,
     small_block_kernels,
+    wide_block_kernels,
     resolve_q4_iu8_prefill,
     resolve_q4_iu8_layers,
     resolve_q4_iu8_planes,
@@ -1071,6 +1072,12 @@ class Qwen4ExpGGUFBatchRunner:
     verify_q5k_gate: bool = False
     screened_head: bool = False  # Whether greedy passes may find their tokens with the head's sketch.
     loom_q8_enabled: bool = False
+    # The same for passes of more rows, which run in the kernels of a prompt piece.
+    q8_dense_wide_policy: Any = None
+    gr_wide: bool = False
+    dense_f16_pair_enabled: bool = False
+    dense_f16_gemm_variants: tuple = ()
+    _wide_workspace: DeviceBuffer | None = None
     _scores: DeviceScores | None = None  # Lists the likely tokens of passes whose scores stay on the device.
 
     def __init__(
@@ -1233,7 +1240,7 @@ class Qwen4ExpGGUFBatchRunner:
         if gdn_states:
             self.updates = RecurrentUpdates(
                 gdn_states, backend=self.backend, slots=self.state_slots,
-                rows=self.row_capacity if self._builds_check else 1, runtime=self.runtime)
+                rows=min(self.row_capacity, CHAIN_ROWS) if self._builds_check else 1, runtime=self.runtime)
             self._owned.append(self.updates)
         if self._ple_layers:
             ple_state = Qwen4ExpBatchPleState.allocate(
@@ -1385,7 +1392,7 @@ class Qwen4ExpGGUFBatchRunner:
         sketch = head_sketch(self.resident, backend=self.backend, vocabulary=cfg.vocab_size, hidden=cfg.hidden_size,
                              runtime=self.runtime)
         if sketch is not None:
-            self._screen = ScreenedHead(sketch, min(self.row_capacity, SCREENED_HEAD_ROWS))
+            self._screen = ScreenedHead(sketch, self.row_capacity)
             self._owned.append(self._screen)
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
@@ -2203,13 +2210,14 @@ class Qwen4ExpGGUFBatchRunner:
             variant="lookup_bf16_out",
         )
         owner_plans = self._plan_owners(plan)
-        # Everything above is host-side validation and lookup. From here on the
+        kernels = self._block_kernels(plan.rows)
+        # Everything above is host-side validation and lookup, and perhaps an allocation. From here on the
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
             wide = bool(getattr(self, "verify_gr_decode_rows", False))
             with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows, wide=wide):
-                with small_block_kernels(self, plan.rows):
+                with kernels:
                     self._execute_step(
                         plan,
                         tokens,
@@ -2221,6 +2229,15 @@ class Qwen4ExpGGUFBatchRunner:
         except BaseException:
             self._poisoned.update(plan.slots)
             raise
+
+    def _block_kernels(self, rows: int) -> Any:
+        """The kernels for a pass of so many rows: those of a small block, or of a prompt piece if the plan has them."""
+
+        if rows <= SMALL_BLOCK_ROWS[-1] or not resolve_q8_dense_wide_policy(self).enabled:
+            return small_block_kernels(self, rows)
+        if self._wide_workspace is None:
+            self._wide_workspace = malloc(wide_block_nbytes(self.config, self.row_capacity), runtime=self.runtime)
+        return wide_block_kernels(self, rows, self._wide_workspace)
 
     def _plan_owners(self, plan: _StepPlan) -> _StepOwners:
         """Validate every QSA owner's row set without touching a device buffer.
@@ -2841,6 +2858,8 @@ class Qwen4ExpGGUFBatchRunner:
         chains = [tuple(int(token) for token in chain) for _, _, chain in requests]
         if not all(chains):
             raise ValueError("a check needs at least one token of every request")
+        if max(map(len, chains)) > CHAIN_ROWS:
+            raise ValueError(f"a check takes at most {CHAIN_ROWS} rows of one request")
         if len({slot for slot, _, _ in requests}) != len(chains):
             raise ValueError("a slot appears twice in one check")
         slots, owners, tokens, checked = [], [], [], [None] * len(chains)
@@ -3119,9 +3138,10 @@ class Qwen4ExpGGUFBatchRunner:
         if self._graphs is not None:
             self._graphs.close()
             self._graphs = None
-        if getattr(self, '_loom_verify', None) is not None:
-            self._loom_verify.close()
-            self._loom_verify = None
+        for name in ('_loom_verify', '_loom_experts'):
+            if getattr(self, name, None) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
         # Pop only after a successful free/close, so a raising owner stays
         # reachable and a retry closes the remainder exactly once.
         while self._owned:
@@ -3130,6 +3150,9 @@ class Qwen4ExpGGUFBatchRunner:
             self._owned.pop()
         if self._buffers is not None:
             self._buffers.close()
+        if self._wide_workspace is not None:
+            free(self._wide_workspace, runtime=self.runtime)
+            self._wide_workspace = None
         self.attention_states = ()
         self.index_states = ()
         self.gdn_states = ()

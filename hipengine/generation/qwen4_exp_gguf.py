@@ -64,6 +64,7 @@ from hipengine.loading.qwen4_exp_materialize import (
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.runtime.qwen4_exp_batch_check import check_kernels
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
+from hipengine.speculative.draft_policy import DraftPace
 from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
 
 
@@ -1380,6 +1381,7 @@ class Qwen4ExpResidentServingRunner(
         self._rows: dict[int, _Qwen4ExpServingRow] = {}
         self._outputs: dict[int, GenerationOutput] = {}
         self._all_runners = [generator.runner]
+        self._draft_pace = DraftPace()  # What the drafts of the last requests yielded, for new ones to start with.
         self._available = [generator.runner]
         # Full-model AR decode batch. ``_ar_batch_mode`` is pinned at the first
         # prepare() so one serving runner never mixes the c1 step path and the

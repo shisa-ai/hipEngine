@@ -48,8 +48,8 @@ QWEN4_EXP_MAX_BATCH_ROWS = 64
 QWEN4_EXP_DEFAULT_REQUEST_CAPACITY = 8
 #: c1 runners kept for prefill staging and over-long requests.
 QWEN4_EXP_STAGING_RUNNERS = 2
-#: Rows of a shared check of drafts: as many as the kernels for a few rows take.
-CHECK_ROWS = 16
+#: Rows of a shared check of drafts: eight for each of eight requests.
+CHECK_ROWS = 64
 #: Largest extent one batch slot holds. Each slot keeps per-position index
 #: slabs outside the shared pool, so a longer cap costs memory for every slot;
 #: a longer request decodes on its c1 staging runner instead.
@@ -778,11 +778,11 @@ def make_qwen4_exp_ar_batch_runner(
 
 #: The plan's decisions that ``make_qwen4_exp_ar_batch_runner`` hands over unchanged.
 _PLAN_FIELDS = (
-    "gr_dpp_reduction", "gr_wave_scale", "loom_q8_enabled",
+    "dense_f16_gemm_variants", "dense_f16_pair_enabled", "gr_dpp_reduction", "gr_wave_scale", "gr_wide", "loom_q8_enabled",
     "q4_bundle_prefill", "q4_iu8_exact_enabled", "q4_iu8_layers", "q4_iu8_planes",
     "q4_iu8_prefill_enabled", "q4_iu8_risk_mult", "q4_pair_prefill",
     "q51_iu8_exact_enabled", "q51_iu8_risk_mult", "q51_pair_prefill",
-    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult", "screened_head",
+    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult", "q8_dense_wide_policy", "screened_head",
     "verify_gr_decode_rows", "verify_q5k_gate",
 )
 

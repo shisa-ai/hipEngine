@@ -6,16 +6,16 @@ import pytest
 
 from hipengine.generation.qwen4_exp_request_drafts import (
     RequestDrafts, choose_drafters, offer_together, rows_to_check)
-from hipengine.speculative.draft_policy import ChainPolicy, CycleCosts, Drafts, rows_worth_checking, worth_drafting
+from hipengine.speculative.draft_policy import ChainPolicy, CycleCosts, DraftPace, Drafts, rows_worth_checking, worth_drafting
 from tests._qwen4exp_ar_batch_fixtures import FakeDraft
 
 PROMPT = tuple(range(1, 31))
 
 
-def _request(*, policy=ChainPolicy(), draft=None, prompt=PROMPT):
+def _request(*, policy=ChainPolicy(), draft=None, prompt=PROMPT, common=None):
     draft = draft or FakeDraft()
     draft.position = len(prompt)
-    return RequestDrafts(draft, prompt, hidden=np.zeros(1), policy=policy)
+    return RequestDrafts(draft, prompt, hidden=np.zeros(1), policy=policy, common=common)
 
 
 def _hidden(*values):
@@ -150,7 +150,7 @@ def _course(drafters, yields, *, cycles, cost=5.0, others=0, waiting=0):
         course.append([not drafts.resting for drafts in drafters])
         for drafts, accepted in zip(drafters, yields, strict=True):
             if not drafts.resting:
-                drafts.pace.saw(accepted, cost)
+                drafts.pace.saw(accepted, cost - 2.0, 2.0)
     return np.array(course)
 
 
@@ -160,22 +160,65 @@ def test_a_pass_costs_by_requests_and_rows():
 
 
 def test_one_request_drafts_whenever_that_gives_more_tokens_per_time():
-    # 5 units more on 7.5: a draft has to yield 0.67 tokens, and 0.84 with the margin.
+    # 5 units more on 8.2: a draft has to yield 0.61 tokens, and 0.78 with the margin. It is tried again now and then.
     assert _course([_drafter()], [1.0], cycles=300).all()
-    assert _course([_drafter()], [0.3], cycles=300)[100:].mean() < 0.2
+    assert _course([_drafter()], [0.3], cycles=300)[100:].mean() < 0.3
 
 
 def test_four_draft_together_where_one_of_them_alone_would_not():
-    good = (2.6, 5.7)
-    assert worth_drafting([good] * 4, requests=4, plain=12.0) == [True] * 4
-    assert worth_drafting([good], requests=4, plain=12.0) == [False]
+    good = (2.6, 3.7, 2.0)
+    assert worth_drafting([good] * 4, requests=4, check=lambda rows: 12.0 + rows) == [True] * 4
+    assert worth_drafting([good], requests=4, check=lambda rows: 12.0 + rows) == [False]
     assert _course([_drafter() for _ in range(4)], [2.6] * 4, cost=5.7, cycles=300).all()
 
 
 def test_easy_text_does_not_carry_hard_text():
-    assert worth_drafting([(3.0, 6.0), (0.2, 5.0)], requests=2, plain=9.0) == [True, False]
-    assert worth_drafting([(0.2, 5.0), (3.0, 6.0)], requests=2, plain=9.0) == [False, True]
-    assert worth_drafting([], requests=3, plain=10.5) == []
+    easy, hard = (3.0, 4.0, 2.0), (0.2, 3.0, 2.0)
+    assert worth_drafting([easy, hard], requests=2, check=lambda rows: 9.0 + rows) == [True, False]
+    assert worth_drafting([hard, easy], requests=2, check=lambda rows: 9.0 + rows) == [False, True]
+    assert worth_drafting([], requests=3, check=lambda rows: 10.5 + rows) == []
+
+
+def test_a_new_request_starts_with_what_the_others_saw():
+    common = DraftPace()
+    first = [DraftPace(common) for _ in range(4)]
+    assert first[0].expects(7.0, 2.0) == (7.0, 7.0, 2.0)
+    for pace in first * 8:
+        pace.saw(1, 2, 0.7)
+    tokens, rows, cost = DraftPace(common).expects(7.0, 2.0)
+    assert 1.0 < tokens < 1.8 and 2.0 < rows < 2.8 and 0.7 < cost < 0.9
+    easy = DraftPace(common)
+    for _ in range(4):
+        easy.saw(5, 7, 0.7)
+    assert easy.expects(7.0, 2.0)[0] > 3.5  # Its own drafts count more.
+    for _ in range(1500):
+        common.goes(False)
+    assert DraftPace(common).expects(7.0, 2.0)[0] > 6.0  # Nobody has drafted for long, so it is worth a try again.
+
+
+def test_a_new_request_tries_one_draft_where_the_others_do_without():
+    common = DraftPace()
+    drafters = [_request(common=common) for _ in range(8)]
+    for drafts in drafters[:6]:
+        for _ in range(12):
+            drafts.pace.saw(0, 2, 2.0)
+    tried = []
+    for _ in range(3):
+        choose_drafters([(drafts, 5) for drafts in drafters], requests=8, most=16)
+        tried.append([place for place, drafts in enumerate(drafters) if not drafts.resting])
+        for place in tried[-1]:
+            drafters[place].pace.saw(0, 1, 2.0)
+    assert tried == [[6], [7], []]
+
+
+def test_drafts_that_fill_a_wide_pass_are_worth_more_than_a_few():
+    """Eight requests with one good draft in three each fill the rows that cost full price, and seven go beyond them."""
+
+    wide = CycleCosts(fixed=6.7, request=0.5, even=28.0, further=0.35)
+    check = lambda rows: wide.check(8, 8 + rows)  # noqa: E731
+    assert worth_drafting([(0.8, 2.0, 0.7)] * 8, requests=8, check=check) == [False] * 8  # Prose.
+    assert worth_drafting([(2.5, 7.0, 0.7)] * 8, requests=8, check=check) == [True] * 8  # Code.
+    assert worth_drafting([(2.5, 7.0, 0.7)] * 8, requests=8, check=lambda rows: 18.7 + rows) == [False] * 8
 
 
 def test_drafts_that_do_not_pay_are_tried_again_now_and_then():
@@ -187,10 +230,11 @@ def test_drafts_that_do_not_pay_are_tried_again_now_and_then():
     assert _course(drafters, [2.8] * 4, cycles=300)[-100:].all()
 
 
-def test_eight_requests_do_not_even_try():
-    """The pass has eight rows for their drafts: one token each could not make up for the time."""
+def test_eight_requests_try_once_each_where_one_token_cannot_make_up_for_the_time():
+    """The pass has eight rows for their drafts."""
 
-    assert not _course([_drafter() for _ in range(8)], [1.0] * 8, cycles=50).any()
+    course = _course([_drafter() for _ in range(8)], [1.0] * 8, cycles=50)
+    assert np.array_equal(course[:8], np.eye(8, dtype=bool)) and not course[8:].any()
 
 
 def test_requests_that_wait_for_their_prompt_count_as_well():

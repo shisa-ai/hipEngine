@@ -261,7 +261,8 @@ class Qwen4ExpServingMTP:
                 row.drafts = RequestDrafts(
                     row.draft, row.prompt_ids, hidden=result.hidden_seed,
                     policy=CHAIN_POLICY if self._chooses_depth(row) else None,
-                    sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer)
+                    sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer,
+                    common=getattr(self, '_draft_pace', None))
                 return
             # Lifetime is checked here and around each bounded step. Never let
             # a row's cancellation exception escape through a shared poll.

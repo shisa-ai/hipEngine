@@ -115,7 +115,7 @@ def test_a_lone_request_replays_in_any_slot(hip_test_target_arch, monkeypatch):
 
 
 def test_recorded_passes_have_the_bits_of_unrecorded_ones(hip_test_target_arch, monkeypatch):
-    """Steps and checks of one to eight requests at different positions, up to sixteen rows."""
+    """Steps and checks of one to eight requests at different positions, up to 64 rows."""
 
     import numpy as np
 
@@ -132,18 +132,19 @@ def test_recorded_passes_have_the_bits_of_unrecorded_ones(hip_test_target_arch, 
         llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
         generator = llm._get_text_generator()
         with closing(make_qwen4_exp_ar_batch_runner(
-                generator, state_slots=8, max_positions=512, check_rows=16)) as batch:
+                generator, state_slots=8, max_positions=512, check_rows=64)) as batch:
             replay = batch._step_replay
             rng = np.random.default_rng(1)
             turns = []
-            for shape in ([1], [4], [2, 1], [4, 4], [1] * 4, [4] * 4, [1, 3, 1, 2], [1] * 8, [2] * 8, [5, 1, 1, 1, 6]) * 2:
+            for shape in ([1], [4], [2, 1], [4, 4], [1] * 4, [4] * 4, [1, 3, 1, 2], [1] * 8, [2] * 8, [5, 1, 1, 1, 6],
+                          [16, 8], [3] * 8, [8] * 4, [7, 1, 9, 12, 1, 2], [8] * 8) * 2:
                 slots = rng.permutation(8)[:len(shape)].tolist()
                 turns.append((slots, [rng.integers(1000, 90000, size=rows).tolist() for rows in shape],
                               [int(rng.integers(1, rows + 1)) for rows in shape]))
 
             def run(owner):
                 batch._step_replay = owner
-                tokens = [batch.admit(slot, positions=400) for slot in range(8)]
+                tokens = [batch.admit(slot, positions=500) for slot in range(8)]
                 results = []
                 for slots, texts, kept in turns:
                     out = batch.check([(slot, tokens[slot], text) for slot, text in zip(slots, texts)],

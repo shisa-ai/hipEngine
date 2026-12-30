@@ -866,7 +866,7 @@ few blocks rather than a full-context window.
 - A request longer than a batch slot (65,536 positions) or than the whole pool
   decodes on its staging runner instead of in the batch.
 - Requests that draft stay in the shared batch. One pass checks the drafts of all
-  of them, up to 16 rows, and advances the others by one token. Before each pass
+  of them, up to 64 rows, and advances the others by one token. Before each pass
   the scheduler leaves out the drafters that would slow down the requests as a
   whole ([how](reference/DRAFTING.md#several-requests-at-once)). With
   `--max-active-requests 1` a request drafts on its staging runner.

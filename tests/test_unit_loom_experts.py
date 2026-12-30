@@ -38,8 +38,8 @@ def test_routed_loom_selection(monkeypatch):
         return rr._try_loom_experts(weights, scratch, rows, 2048, ffn, 256, 8, 3, rt)
     assert not run()
     with rr._loom_prefill(owner, 4096):
-        assert not run(127) and not run(4097) and not run(ffn=768)
-        for rows in (128, 129, 1024, 4095, 4096):
+        assert not run(16) and not run(4097) and not run(ffn=768)
+        for rows in (17, 129, 1024, 4095, 4096):
             assert run(rows)
         weights['expert_up'].spec.quant_key = 'gguf_q5_k'
         assert not run()

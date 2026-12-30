@@ -1425,15 +1425,20 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         stepped.close()
 
 
-@pytest.mark.parametrize("transport", ["hipgraph", "pm4"])
-def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport) -> None:
+@pytest.mark.parametrize("transport, fills", [("hipgraph", False), ("pm4", False), ("pm4", True)])
+def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport, fills) -> None:
     """Any rows of any slots at any position, from the recording of their shape: the same bits everywhere.
 
-    This small model fills a buffer in each step, which PM4 cannot hold, so there every shape is refused.
+    PM4 holds kernels only. A step that ``fills`` a buffer in another way is refused there, and runs as usual.
     """
 
     from hipengine.core.memory import free, malloc
+    from hipengine.runtime import qwen4_exp_runner as runner_module
     from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    if fills:
+        monkeypatch.setattr(runner_module, "_fill_zero",
+                            lambda ptr, nbytes, *, stream, runtime: runtime.memset_async(ptr, 0, nbytes, stream))
 
     monkeypatch.setattr(replay_module, "ROWS_CAPTURE_STEPS", 1)
     replayed = _batch(two_qsa_model, slots=3, check_rows=10)
@@ -1481,7 +1486,7 @@ def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, mon
             for left, right in zip(replayed.index_states, eager.index_states, strict=True):
                 assert left.cursor_host.tolist() == right.cursor_host.tolist()
         stats = replayed.graph_stats
-        if transport == "pm4":
+        if fills:
             assert replayed._step_replay.refused and not stats["step_capture"]
         else:
             assert stats["step_capture"] > 5 and stats["step_replay"] > 20

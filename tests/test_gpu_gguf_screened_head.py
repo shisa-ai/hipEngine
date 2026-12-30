@@ -168,7 +168,26 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
 def test_sizes_that_do_not_fit_are_refused(device):
     raw = _head(np.random.default_rng(8), 64)
     head = device.head(raw, rows=2)
-    with pytest.raises(ValueError, match="1 to 16"):
-        module.ScreenedHead(head.sketch, 17)
+    with pytest.raises(ValueError, match="at least one"):
+        module.ScreenedHead(head.sketch, 0)
     with pytest.raises(ValueError, match="room for 2"):
         head.launch(device.put(np.zeros((3, FEATURES), np.float32)).ptr, 3)
+
+
+@pytest.mark.parametrize("rows", [17, 40, 64])
+def test_more_rows_than_a_part_give_the_tokens_of_the_whole_head(device, rows):
+    rng = np.random.default_rng(rows)
+    raw = _head(rng, 4096)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    head = device.head(raw, rows=64)
+    x = _inputs(rng, weights, rows)
+    buffer = device.put(x)
+    head.launch(buffer.ptr, rows)
+    tokens = head.tokens(rows)
+    np.testing.assert_array_equal(tokens, (x.astype(np.float64) @ weights.T).argmax(1))
+    alone = []
+    for first in range(0, rows, 16):
+        count = min(16, rows - first)
+        head.launch(buffer.ptr + first * FEATURES * 4, count)
+        alone += head.tokens(count).tolist()
+    assert tokens.tolist() == alone

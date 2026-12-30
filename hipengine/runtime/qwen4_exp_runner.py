@@ -120,6 +120,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
 )
 from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
+    LEAST_ROWS as LOOM_EXPERT_ROWS,
     LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.loom_verify import (
@@ -310,7 +311,7 @@ from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
     GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
-    dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
+    WIDE_BLOCK_PARTS_BYTES, dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
     wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
@@ -348,9 +349,9 @@ def launch_qwen4_exp_lm_head(
     weight: GGUFDeviceWeight, x_ptr: int, out_ptr: int, rows: int, in_features: int,
     out_features: int, *, stream: int = 0, runtime: HipRuntime | None = None,
 ) -> None:
-    """Project ``rows`` to the vocabulary. The kernels for a few rows end at 8, so 9 to 16 run in two parts."""
+    """Project ``rows`` to the vocabulary, in parts of up to 8 rows. The kernel for more takes 167 ms for 32 rows."""
 
-    for count, first in _small_block_parts(rows) if rows <= 16 else [(rows, 0)]:
+    for count, first in _small_block_parts(rows):
         launch_gguf_linear(
             weight, x_ptr + first * in_features * 4, out_ptr + first * out_features * 4, count,
             in_features, out_features, activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
@@ -366,11 +367,33 @@ _LOOM_VERIFY = contextvars.ContextVar('qwen4_loom_verify', default=None)
 @contextlib.contextmanager
 def _loom_prefill(owner, rows):
     enabled = getattr(owner, 'loom_q8_enabled', False)
-    token = _LOOM_PREFILL.set(owner if enabled and 128 <= rows <= 4096 else None)
+    token = _LOOM_PREFILL.set(owner if enabled and LOOM_EXPERT_ROWS <= rows <= 4096 else None)
     try:
         yield
     finally:
         _LOOM_PREFILL.reset(token)
+
+
+_WIDE_MIXERS = contextvars.ContextVar('qwen4_wide_mixers', default=False)
+
+
+@contextlib.contextmanager
+def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
+    """Run a shared pass of more rows than a small block with the kernels of a prompt piece, as the owner's plan has them.
+
+    ``workspace`` holds a converted activation and the parts of a split projection, see ``wide_block_nbytes``.
+    """
+
+    token = _WIDE_MIXERS.set(bool(owner.gr_wide))
+    try:
+        with (_loom_prefill(owner, rows), q8_dense_wide_policy_session(resolve_q8_dense_wide_policy(owner)),
+              wide_f16_activation_session(workspace_ptr=workspace.ptr, workspace_nbytes=workspace.nbytes,
+                                          streamk_nbytes=WIDE_BLOCK_PARTS_BYTES),
+              wide_f16_pair_session(bool(owner.dense_f16_pair_enabled)),
+              dense_f16_gemm_session(owner.dense_f16_gemm_variants)):
+            yield
+    finally:
+        _WIDE_MIXERS.reset(token)
 
 
 @contextlib.contextmanager
@@ -4363,6 +4386,16 @@ def _qwen4_exp_gr_small_m_wmma_route(
     return selected_down, selected_up, split_k
 
 
+def _fill_zero(ptr: int, nbytes: int, *, stream: int, runtime: HipRuntime) -> None:
+    """Clear 4-byte words on ``stream``. A recording holds kernels only, so there a kernel does it."""
+
+    if RECORDING.get():
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
+        clear_q5_counters(ptr, nbytes // 4, stream=stream, runtime=runtime)
+    else:
+        runtime.memset_async(ptr, 0, nbytes, stream)
+
+
 def run_qwen4_exp_gr_read(
     residual_ptr: int,
     norm_weight_ptr: int,
@@ -4400,6 +4433,7 @@ def run_qwen4_exp_gr_read(
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
+    gr_wide = gr_wide or _WIDE_MIXERS.get()
     # The unfused fallback re-enters this function once per scalar row.
     decode_rows = rows > 1 and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
     if scratch.closed:
@@ -4793,9 +4827,7 @@ def run_qwen4_exp_gr_read(
         )
     if inject_weight is None:
         if stream:
-            active_runtime.memset_async(
-                scratch.inject_logits.ptr, 0, rows * branches * 4, stream
-            )
+            _fill_zero(scratch.inject_logits.ptr, rows * branches * 4, stream=stream, runtime=active_runtime)
         else:
             active_runtime.memset(scratch.inject_logits.ptr, 0, rows * branches * 4)
     elif norm_inject:
@@ -8329,7 +8361,7 @@ def _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k, verify
 
 def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, stream, runtime):
     owner = _LOOM_PREFILL.get()
-    if (owner is None or not 128 <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
+    if (owner is None or not LOOM_EXPERT_ROWS <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
             or scratch.group_gate_up.nbytes < TASK_BYTES):
         return False
     gate, up, down = (weights[name] for name in ('expert_gate', 'expert_up', 'expert_down'))
@@ -8813,11 +8845,7 @@ def run_qwen4_exp_moe(
                    and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
                                          stream, active_runtime))
     def clear_counters(buffer):
-        if RECORDING.get():
-            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
-            clear_q5_counters(buffer.ptr, buffer.nbytes // 4, stream=stream, runtime=active_runtime)
-        else:
-            active_runtime.memset_async(buffer.ptr, 0, buffer.nbytes, stream)
+        _fill_zero(buffer.ptr, buffer.nbytes, stream=stream, runtime=active_runtime)
 
     if shared_experts is not None:
         sort_lanes, shared_gate_up, shared_expert_down = shared_experts
@@ -14843,10 +14871,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         """
         tokens = tuple(int(token) for token in token_ids)
         if time_budget_seconds is None:
-            # Narrow prompt tails use the non-wide dispatch family. Spend less
-            # time before peer decode there; preserve longer shares for dense
-            # chunks to avoid making prompt completion switch-bound.
-            time_budget_seconds = 0.08 if len(tokens) < 257 else 0.15
+            # Up to 160 tokens finish within one turn on a Radeon 8060S, instead of waiting for a pass in between.
+            time_budget_seconds = 0.15
         if not math.isfinite(time_budget_seconds) or time_budget_seconds <= 0:
             raise ValueError("prefill time budget must be finite and positive")
         self._require_open()

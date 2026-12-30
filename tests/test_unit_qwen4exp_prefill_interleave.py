@@ -127,8 +127,8 @@ def test_prefill_resume_rejects_a_different_chunk_before_advancing(monkeypatch):
     context.run(steps.close)
 
 
-@pytest.mark.parametrize('length, expected_segments', [(37, 2), (256, 2), (257, 4), (509, 4)])
-def test_default_share_tracks_narrow_and_dense_dispatch_cost(monkeypatch, length, expected_segments):
+@pytest.mark.parametrize('length', [37, 256, 257, 509])
+def test_a_prompt_has_the_same_share_at_any_length(monkeypatch, length):
     runner = object.__new__(Qwen4ExpGGUFResidentModelRunner)
     runner.closed = False
     clock = [0.0]
@@ -145,7 +145,7 @@ def test_default_share_tracks_narrow_and_dense_dispatch_cost(monkeypatch, length
     monkeypatch.setattr('hipengine.runtime.qwen4_exp_runner.time.perf_counter', lambda: clock[0])
     try:
         assert runner.prefill_append_resumable((1,) * length) is None
-        assert len(calls) == expected_segments
+        assert len(calls) == 4
     finally:
         context, pending, _ = runner._pending_prefill_append
         context.run(pending.close)
