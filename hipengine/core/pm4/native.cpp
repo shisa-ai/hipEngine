@@ -981,10 +981,13 @@ void quarantine_failed_submission(Executable* executable) noexcept {
 
 void launch_aql(Executable* executable, uint64_t timeout_ns) {
   std::lock_guard<std::mutex> lock(executable->context->mutex);
+  Context* context = executable->context;
+  if (context->queue == nullptr) throw Error("PM4 context has no persistent queue");
+  if (executable->aql_packets.size() > context->queue->size)
+    throw Error("direct-AQL graph exceeds persistent queue capacity");
   executable->last_transport = "aql";
   executable->last_timeout_ns = timeout_ns;
   begin_submission(executable);
-  Context* context = executable->context;
   try {
     const uint64_t first = reserve_packets(context, executable->aql_packets.size(), timeout_ns);
     executable->last_packet_id = first;
@@ -1448,8 +1451,7 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
     if (input == nullptr || count == 0) throw Error("cannot instantiate an empty graph");
     Context* context = &context_opaque->value;
     std::lock_guard<std::mutex> lock(context->mutex);
-    if (context->queue == nullptr || count > context->queue->size)
-      throw Error("direct-AQL graph exceeds persistent queue capacity");
+    if (context->queue == nullptr) throw Error("PM4 context has no persistent queue");
     if (!context->usable || !context->queue_active) throw Error("PM4 context is inactive");
     std::unique_ptr<he_pm4_executable> owner(new he_pm4_executable());
     Executable* executable = &owner->value;
