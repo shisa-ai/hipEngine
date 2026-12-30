@@ -307,6 +307,27 @@ The general calculation won all six confirmation passes: 45.210 → 44.579 s and
 
 Standalone `fast` took 44.569 s with unchanged peak allocation, gold loss, retrieval and task answers. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 43.127 s vs 41.887 s for unpatched Citri**, a 2.96% wall gap. Both ran 1,140 rounds. Decode rates were 139.48 and 145.19 tokens/s, respectively. At 31.394 vs 30.160 ms/round, hipEngine spent 1.407 s more in decode and 0.166 s less outside it. The engines produced different text.
 
+### Select reachable proposals without changing their ranking
+
+The [projection metadata](../../benchmarks/experiments/2026-12-30-glimmer-broadcast-lane-lL7uXSXf3ptM.md) trials removed all 16 indirect shuffles from the gate/up loop but lost all three generation passes. The control took 44.604 s, versus 44.673 s with `permlane16`, 44.694 s with [explicit row broadcasts](../../benchmarks/experiments/2026-12-30-glimmer-broadcast-dpp-YcQTQLoMG5ax.md) and 44.704 s with [constant shuffle indices](../../benchmarks/experiments/2026-12-30-glimmer-broadcast-shuffle-tGp78oRaKS1l.md). Keep the original loads.
+
+**The CPU was spending time on edges it never visited.** On the W7900 at `c9356cdf3c`, host timers around 489 warm PM4 trees measured 230 µs per proposal, including 27 µs to build an intermediate candidate batch. This was on code, the held-out English incident and Japanese migration prompts, and the mixed summary. A full draft scores 240 possible predecessor rows. Selection only needs to normalize the root and the next 14 rows it reaches.
+
+| Full-width selector | Wall (s) | Median paired gain |
+| --- | ---: | ---: |
+| NumPy and Python heap at `7bef50b79c` | 44.616 | — |
+| [Native scan after all NumPy normalizations](../../benchmarks/experiments/2026-12-30-glimmer-select-exact-XILpq9bvJQum.md) | 44.492 | 0.284% |
+| [GPU scan and 180-byte result](../../benchmarks/experiments/2026-12-30-glimmer-select-device-mpzydUm6z9fq.md) | 44.463 | 0.338% |
+| [CPU scan of reachable rows](../../benchmarks/experiments/2026-12-30-glimmer-select-host-WIzZRdH5q10Z.md) | 44.450 | 0.388% |
+
+Both reachable-row versions cleared the 0.30% floor against the control. The difference between them did not. The CPU version reuses the existing edge download and needs no extra GPU launch. It compares cumulative probabilities in FP64. If the top two differ by at most `2^-32` of the larger mass, it discards the partial result and lets the original heap decide the whole tree. A different reduction order can otherwise change a near tie. Calibrated trees still use the heap.
+
+The installed CPU selector won all six passes: 44.600 → 44.368 s and 44.516 → 44.335 s in reverse order. All 368 warmup trees matched the reference in each comparison. None of the 1,104 measured proposals per comparison needed the fallback. All 42 outputs and 1,179 verification rounds matched.
+
+Standalone `fast` took 44.404 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 42.965 s vs 41.887 s for unpatched Citri**, a 2.58% wall gap. Both ran 1,140 rounds. Decode was 140.12 vs 145.19 tokens/s, or 31.251 vs 30.160 ms/round. Generated text differed.
+
+The aggregate hides a prompt-length effect. On the 12 canonical requests (512 input tokens), hipEngine spent 5.071 s outside decode vs 4.604 s for Citri. On the other 27 requests, it spent 2.268 s vs 2.900 s. These differences include host and first-token costs. They do not isolate prompt projection time.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

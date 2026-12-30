@@ -504,7 +504,18 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             return project(self, weight, x, *args, **kwargs)
 
         monkeypatch.setattr(UniformVerifier, 'linear', track)
+        select = drafter.select_tree
+        assert select is not None
+
+        def track_selection(ids, scores):
+            selected = select(ids, scores)
+            if selected is not None:
+                fused.add('host_tree')
+            return selected
+
+        monkeypatch.setattr(drafter, 'select_tree', track_selection)
         first, = llm.generate_speculative_detailed([ids], params)
+        assert 'host_tree' in fused
         assert {'project', 'draft_qkv', 'draft_product', 'conv_input', 'conv_output', 'tree_attention'} <= fused
         assert 'draft' not in fused  # The fused product does not populate ff_gate or ff_up.
         assert features and all(0 < rows <= 16 for rows in features)

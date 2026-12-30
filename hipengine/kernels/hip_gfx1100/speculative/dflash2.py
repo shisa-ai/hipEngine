@@ -13,6 +13,8 @@ import ctypes
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
+
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
@@ -366,6 +368,29 @@ def dflash2_selector(
         runtime.check(int(err))
 
 
+@lru_cache(maxsize=1)
+def _tree_fn(library):
+    return signed_kernel_fn(library or build_dflash2(), 'hipengine_dflash2_host_tree_15x16',
+                            (ctypes.c_void_p,) * 3, ctypes.c_int)
+
+
+def dflash2_host_tree(ids: np.ndarray, scores: np.ndarray, *, library: ctypes.CDLL | None = None):
+    """Select 15 proposals from host arrays, or defer to the validated heap.
+
+    Return owned lists of candidate IDs, rooted parent rows and depths.
+    A partial result is never used, even if only the last decision tied.
+    """
+    if (ids.shape != (15, 16) or scores.shape != (15, 16, 16)
+            or ids.dtype != np.int32 or scores.dtype != np.float32
+            or not ids.flags.c_contiguous or not scores.flags.c_contiguous
+            or not ids.flags.aligned or not scores.flags.aligned):
+        return None
+    packet = np.empty((3, 15), dtype=np.int32)
+    if not _tree_fn(library)(ids.ctypes.data, scores.ctypes.data, packet.ctypes.data):
+        return None
+    return packet.tolist()
+
+
 def dflash2_transition_scores(
     h_ptr: int, ids_ptr: int, vals_ptr: int, anchor_ptr: int,
     predecessor_ptr: int, successor_ptr: int, scores_ptr: int,
@@ -495,6 +520,8 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         dflash2_selector,
         replace=replace,
     )
+    register(KernelKey('hip_gfx1100', 'dflash2_proposal_tree', 'fp32', 'host_15x16'),
+             dflash2_host_tree, replace=replace)
     register(
         KernelKey("hip_gfx1100", "dflash2_selector", "bf16", "transition_scores"),
         dflash2_transition_scores,
@@ -518,6 +545,7 @@ __all__ = [
     "dflash2_conv_int8",
     "dflash2_conv_add_norm",
     "dflash2_selector",
+    "dflash2_host_tree",
     "dflash2_transition_scores",
     "dflash2_top16_rows",
     "plan_dflash2_build",

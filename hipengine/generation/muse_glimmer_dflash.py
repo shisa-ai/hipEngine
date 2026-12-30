@@ -482,7 +482,7 @@ class MuseGlimmerDFlashTextProvider:
 
                     ids, scores = drafter.draft_block_edges(block, **draft_options)
                     tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
-                                         budget=width, calibrated=not integer)
+                                         budget=width, calibrated=not integer, select=drafter.select_tree)
                     draft_ids = list(tree.tokens[1:])
                     n_draft = len(draft_ids)
                     if tree.parent_rows == tuple(range(-1, n_draft)):

@@ -63,6 +63,49 @@ def _runtime():
     return get_hip_runtime()
 
 
+def test_host_tree_matches_heap_and_defers_ambiguous_edges(_dflash2_lib):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_host_tree
+    from hipengine.speculative.dflash2_tree import proposal_tree
+
+    def select(ids, scores):
+        return dflash2_host_tree(ids, scores, library=_dflash2_lib)
+
+    kwargs = dict(anchor=561, position=1331, budget=15)
+    rng = np.random.default_rng(748361)
+    ids = np.arange(240, dtype=np.int32).reshape(15, 16)
+    for scale in (.01, 1., 8., 450.):
+        for _ in range(12):
+            scores = rng.standard_normal((15, 16, 16), dtype=np.float32) * np.float32(scale)
+            expected = proposal_tree(ids, scores, **kwargs)
+            assert select(ids, scores) is not None
+            assert proposal_tree(ids, scores, select=select, **kwargs) == expected
+
+    # A tie late in an otherwise certain chain must discard the whole
+    # partial result. Even the final few bits can change the parent order.
+    scores.fill(-100)
+    scores[:, :, 5] = 0
+    for gap in (0., 1.e-15, -1.e-15, 2.**-33, 2.**-31):
+        scores[-1, 5, 0] = gap
+        assert (select(ids, scores) is None) == (abs(gap) < 2.**-32)
+        assert proposal_tree(ids, scores, select=select, **kwargs) == proposal_tree(ids, scores, **kwargs)
+    scores[-1, 5, 0] = -100
+    assert select(ids, scores) is not None
+    assert select(ids[:, ::-1], scores) is None
+    assert select(ids, scores.astype(np.float64)) is None
+    assert select(ids[:1], scores[:1]) is None
+    misaligned = np.ndarray(scores.shape, dtype=np.float32, buffer=bytearray(scores.nbytes + 1), offset=1)
+    assert select(ids, misaligned) is None
+
+    scores[-1, -1, -1] = np.nan  # Invalid even for an unreachable predecessor.
+    with pytest.raises(ValueError, match='finite'):
+        proposal_tree(ids, scores, select=select, **kwargs)
+    scores[-1, -1, -1] = 0
+    for value, error in ((-1, 'nonnegative'), (ids[-1, 0], 'duplicate')):
+        ids[-1, -1] = value
+        with pytest.raises(ValueError, match=error):
+            proposal_tree(ids, scores, select=select, **kwargs)
+
+
 def _upload(runtime, bufs, array, dtype=None):
     from hipengine.core.memory import copy_host_to_device, host_array_ptr, malloc
 

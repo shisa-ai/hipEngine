@@ -52,6 +52,35 @@ def test_calibrated_certain_chain_reaches_full_width():
     assert tree.parent_rows == tuple(range(-1, 7))
 
 
+def test_full_selection_can_defer_without_changing_ancestry():
+    ids = np.arange(240, dtype=np.int32).reshape(15, 16)
+    scores = np.full((15, 16, 16), -90, np.float32)
+    scores[:, :, 3] = 3
+    scores[0, 0, 5] = 2.5
+    scores[1, 3] = 0  # The second root child has the stronger continuation.
+    kwargs = dict(anchor=492, position=812, budget=15)
+    expected = proposal_tree(ids, scores, **kwargs)
+    assert expected.parent_rows[:4] == (-1, 0, 0, 2)
+    attempts = []
+
+    def select(x, y):
+        assert x is ids and y is scores
+        attempts.append(len(attempts))
+        if len(attempts) == 1:
+            return None
+        return expected.tokens[1:], expected.parent_rows[1:], expected.draft_depths[1:]
+
+    for _ in range(2):
+        assert proposal_tree(ids, scores, select=select, **kwargs) == expected
+    for other in (dict(budget=7), dict(calibrated=True)):
+        spec = kwargs | other
+        assert proposal_tree(ids, scores, select=select, **spec) == proposal_tree(ids, scores, **spec)
+    assert attempts == [0, 1]
+
+    with pytest.raises(ValueError, match='parent'):
+        proposal_tree(ids, scores, select=lambda *_: ((0,) * 15, (1,) * 15, (1,) * 15), **kwargs)
+
+
 def test_single_candidate_per_depth_and_invalid_inputs():
     ids = np.array([[2], [3], [4]])
     scores = np.zeros((3, 1, 1))

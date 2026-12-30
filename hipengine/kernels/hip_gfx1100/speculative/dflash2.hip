@@ -8,6 +8,7 @@
 // Kernel bodies take raw device pointers only (no torch::Tensor).
 
 #include <hip/hip_runtime.h>
+#include <cmath>
 #include <stdint.h>
 #include "../quant/gguf_q4_k_uniform.h"
 
@@ -723,6 +724,63 @@ extern "C" int hipengine_dflash2_top16_rows(
                      shared, stream,
                      logits, out_ids, out_values, rows, vocab_size, top_k);
   return 0;
+}
+
+// Host-only. Read the packed selector download and expand only reachable
+// parents. Each expansion adds one contiguous row to the frontier. Output
+// is [tokens, rooted parent indices, depths], with no row for the anchor.
+// Returning zero discards the whole result and runs the reference heap.
+extern "C" int hipengine_dflash2_host_tree_15x16(
+    const int32_t* ids, const float* scores, int32_t* out) {
+  constexpr int k = 16, count = 15;
+  // Match reference validation even for edges that are never reached.
+  for (int i = 0; i < count * k; ++i) {
+    if (ids[i] < 0) return 0;
+    for (int j = i - i % k; j < i; ++j) if (ids[i] == ids[j]) return 0;
+  }
+  for (int i = 0; i < count * k * k; ++i) if (!std::isfinite(scores[i])) return 0;
+
+  double frontier[count * k];
+  double mass = 1.;
+  int depth = 0, column = 0;
+  for (int node = 0; node < count; ++node) {
+    // Condition on the parent's selector column, not its flattened index.
+    const float* row = scores + (depth * k + column) * k;
+    double* next = frontier + node * k;
+    float high = row[0];
+    for (int j = 1; j < k; ++j) if (row[j] > high) high = row[j];
+    double sum = 0.;
+    for (int j = 0; j < k; ++j) {
+      next[j] = std::exp(double(row[j]) - high);
+      sum += next[j];
+    }
+    for (int j = 0; j < k; ++j) next[j] = mass * (next[j] / sum);
+
+    int winner = 0;
+    double second = -1.;
+    mass = -1.;
+    for (int j = 0; j < (node + 1) * k; ++j) {
+      if (frontier[j] > mass) {
+        second = mass;
+        mass = frontier[j];
+        winner = j;
+      } else if (frontier[j] > second) {
+        second = frontier[j];
+      }
+    }
+    // Leave ties and near ties to NumPy: vector exp and pairwise sums can
+    // differ in the last bits. The margin is deliberately wider than FP64
+    // rounding over 15 steps. The winner is at least (1/k)^(node+1).
+    if (mass - second <= mass * 0x1p-32) return 0;
+    frontier[winner] = -1.;
+    const int parent = winner / k;
+    column = winner % k;
+    depth = parent ? out[2 * count + parent - 1] : 0;
+    out[node] = ids[depth * k + column];
+    out[count + node] = parent;
+    out[2 * count + node] = ++depth;
+  }
+  return 1;
 }
 
 extern "C" int hipengine_dflash2_transition_scores(

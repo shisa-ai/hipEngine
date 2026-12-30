@@ -9,17 +9,32 @@ from hipengine.speculative.interfaces import TargetVerifyBatch
 
 
 def proposal_tree(ids: np.ndarray, scores: np.ndarray, *, anchor: int, position: int,
-                  budget: int, calibrated: bool = False) -> TargetVerifyBatch:
+                  budget: int, calibrated: bool = False, select=None) -> TargetVerifyBatch:
     """Select a prefix-closed tree from one request's conditional logits.
 
     ``scores[d,p,c]`` conditions column c on predecessor column p, not on
     the ordinal of a node in the flattened tree. All root edges use p=0.
     The priority is cumulative probability; break ties by parent and
     selector column so replay is independent of wall-clock timing.
+    A full-width selector returns tokens, rooted parent rows and depths,
+    or None to leave the entire decision to the reference heap.
     """
     if ids.ndim != 2 or scores.shape != (*ids.shape, ids.shape[1]):
         raise ValueError('expected [depth, k] IDs and [depth, k, k] scores')
     depth, k = ids.shape
+    if select is not None and not calibrated and budget == depth == 15 and k == 16:
+        selected = select(ids, scores)
+        if selected is not None:
+            # The selector already numbers parents from the root. Do not
+            # renumber them through a candidate-only batch and back again.
+            tokens, parents, depths = selected
+            pos = int(position)
+            return TargetVerifyBatch(
+                request_ids=(0,), tokens=(int(anchor), *tokens),
+                positions=(pos, *(pos + d for d in depths)), row_to_request=(0,) * 16,
+                parent_rows=(-1, *parents), root_rows=(0,), candidate_rows=tuple(range(1, 16)),
+                draft_depths=(0, *depths), active_mask=(True,) * 16, mode='verify_tree',
+            )
     if budget < 1 or not depth or not k or not np.isfinite(scores).all():
         raise ValueError('expected finite scores, nonempty candidates and a positive budget')
     if not np.issubdtype(ids.dtype, np.integer) or np.any(ids < 0):

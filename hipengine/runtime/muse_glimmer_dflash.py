@@ -87,6 +87,8 @@ class MuseGlimmerDFlashDrafter:
         self.backend = backend
         self._append_kv = resolve(backend=backend, layer='dflash_head_rmsnorm_rotary',
                                   quant='bf16', variant=DRAFT_ROPE_VARIANT)
+        self.select_tree = resolve(backend=backend, layer='dflash2_proposal_tree', quant='fp32',
+                                   variant='host_15x16', missing='none')
         self.max_context = int(max_context)
         self.target_weights = target_weights
         self.vocab_size = int(target_weights.config.vocab_size)
