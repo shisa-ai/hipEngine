@@ -2197,8 +2197,10 @@ class Qwen4ExpGGUFBatchRunner:
         tokens = _token_ids(token_ids)
         plan = self._plan_step(tokens, slots, owners)
         self._screened = self._screens(plan.rows, capture_logits or require_logits)
+        self._last_step_rows = 0
+        result = self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
         self._last_step_rows = plan.rows
-        return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
+        return result
 
     def _screens(self, rows: int, capture_logits: bool | Sequence[float]) -> bool:
         return self.screened_head and self._screen is not None and not capture_logits and rows <= self._screen.rows
@@ -2206,6 +2208,9 @@ class Qwen4ExpGGUFBatchRunner:
     def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
         """Execute the validated rows of a step or of a check, then ``finish``."""
 
+        # Any step or check may overwrite the device logits; sampling from the
+        # previous pass is only valid after the replacing pass succeeds.
+        self._last_step_rows = 0
         if self._scores is not None:
             self._scores.before_overwriting()
 
