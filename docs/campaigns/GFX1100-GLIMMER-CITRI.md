@@ -593,6 +593,20 @@ In warm HIP traces of `code`, target normalization, rotation and cache writes fe
 
 Standalone `fast` took 43.579 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 42.147 s vs Citri's 41.887 s (0.62% longer), at 141.84 vs 145.19 decode tokens/s. Both took 1,140 rounds but generated different text. Holding round count and prefill fixed, closing the wall gap would require 0.228 ms less per round. Matching decode alone would require 0.712 ms.
 
+### Compare draft paths before the outputs diverge
+
+**The Japanese round counts do not isolate a tree-selection problem.** On `general_ja`, hipEngine took 24 rounds and Citri took 15. They emitted the same first 28 token IDs. Both started neural drafts at offsets 0, 10 and 24 within that prefix. They accepted 9, 3 and 2 common tokens vs Citri's 9, 4 and 1. After the split, 17 of the next 98 overlapping four-token sequences in hipEngine's output also occurred in the prompt, vs 83 for Citri. The engines were completing different text with different amounts of repetition.
+
+Across [13 equal-length inputs](../../benchmarks/experiments/2026-12-30-glimmer-paths-pOKTp5l3E5Dp.md), each engine took 380 rounds per pass. Only `mixed_ja_en` had identical output IDs throughout. At 76 round starts, the generated prefixes were identical. hipEngine copied at three of them. For the other 73, compare paths by token sequence from the root, not by row number. Each engine proposed 1,095 paths, of which 690 were common. The engines accepted 281 vs 284 tokens before divergence. This comparison excludes unaligned starts and cannot predict round counts under a different policy.
+
+In hipEngine's own 360 neural rounds, eight accepted the full block and six ended at the output cap. Of the remaining 346 corrections, 145 were absent from the 16 candidate IDs at that depth. Another 201 were available but not selected under the accepted parent. Reordering candidates cannot recover absent IDs. Adding a branch also displaces another path from the fixed budget. Keep the current policy rather than tuning it to a single Japanese completion.
+
+### Measure the cost of extra target launches
+
+**Do not multiply the gap between profiled and unprofiled runs by the fraction of launches removed.** On `epyc` W7900 at `3f9c29e459`, [adding a single empty wave](../../benchmarks/experiments/2026-12-30-glimmer-dispatch-NBW5QjJMnZlA.md) before attention in every layer cost 0.082 ms per PM4 tree. Adding two per layer cost 0.096 ms relative to the same control, not twice as much.
+
+The control, 52-extra and 104-extra graphs had identical original dispatches. Device timestamps covered each verification on `code` and `heldout_general_ja_migration`, with one warm pass and six rotated passes of 74 trees per arm. The figures are medians of paired differences in mean tree time. At the [installed workload's](#normalize-and-rotate-each-128-element-head-in-one-wave) 1,029 tree launches, a tree-only improvement would need about 0.127 ms per tree to meet the 0.30% wall-time threshold. Adding empty launches does not measure the savings from removing real ones. Test fusions for reductions in computation and memory traffic as well.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
