@@ -183,9 +183,47 @@ def test_only_a_shape_of_several_rows_that_comes_often_is_recorded():
     assert [owner.often('two') for _ in range(replay.ROWS_CAPTURE_STEPS)] == [False] * (
         replay.ROWS_CAPTURE_STEPS - 1) + [True]
     assert not owner.often('three')
-    owner.rows_recordings = replay.MOST_ROWS_RECORDINGS  # No room for a new shape. The recorded ones go on.
-    owner.entries['four'] = Mock()
-    assert not owner.often('two') and owner.often('four')
+
+
+def test_a_frequent_shape_takes_the_place_of_the_rarest(monkeypatch):
+    """Else the first shapes keep all places, and a shape that comes later runs unrecorded for good."""
+
+    made = []
+
+    def submission(**kw):
+        made.append(Mock())
+        return made[-1]
+
+    monkeypatch.setattr(replay, 'create_graph_submission_context', lambda **kw: Mock())
+    monkeypatch.setattr(replay, 'create_graph_submission', submission)
+    monkeypatch.setattr(replay, 'MOST_ROWS_RECORDINGS', 3)
+    owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4')
+
+    def step(key, times=1):
+        for _ in range(times):
+            if owner.often(key):
+                owner.run_rows(key, lambda stream: key, single=False)
+
+    single = Mock()  # The recording of a single request has a place of its own.
+    owner.entries[(True, ())], owner.outputs[(True, ())] = single, None
+    step('often', 200)
+    step('rare', 30)
+    step('some', 60)
+    assert owner.recorded_rows == {'often', 'rare', 'some'} and len(made) == 3
+    step('new', 60)
+    assert 'new' not in owner.entries, "it has not come twice as often as the rarest"
+    step('new')
+    assert owner.recorded_rows == {'often', 'some', 'new'} and set(owner.outputs) == {*owner.recorded_rows, (True, ())}
+    made[1].close.assert_called_once()
+    assert not single.close.called and not made[0].close.called and not made[2].close.called
+    # What was frequent long ago gives way too.
+    monkeypatch.setattr(replay, 'ROWS_MEMORY', 100)
+    owner._until_fade = 100
+    step('new', 600)
+    step('rare', 100)
+    assert owner.recorded_rows == {'rare', 'new', 'often'} or owner.recorded_rows == {'rare', 'new', 'some'}
+    owner.close()
+    assert not owner.recorded_rows and not owner.entries
 
 
 def test_a_recorded_step_of_several_rows_says_when_the_caller_must_advance(monkeypatch):
@@ -202,7 +240,7 @@ def test_a_recorded_step_of_several_rows_says_when_the_caller_must_advance(monke
     assert owner.run_rows('two', execute, single=False) == (42, False)
     assert owner.run_rows('one', execute, single=True) == (42, True)
     assert seen == [(True, False), (True, True)] and not replay.RECORDING.get()
-    assert submission.launch.call_count == 3 and owner.rows_recordings == 2
+    assert submission.launch.call_count == 3 and owner.recorded_rows == {'one', 'two'}
 
 
 def test_a_shape_the_transport_cannot_hold_runs_unrecorded_from_then_on(monkeypatch):
@@ -213,5 +251,5 @@ def test_a_shape_the_transport_cannot_hold_runs_unrecorded_from_then_on(monkeypa
     assert owner.often('two')
     with pytest.raises(replay.CannotRecord, match='a memory fill'):
         owner.run_rows('two', lambda stream: 42, single=False)
-    assert not owner.often('two') and not owner.entries and owner.rows_recordings == 0
+    assert not owner.often('two') and not owner.entries and not owner.recorded_rows
     assert not replay.RECORDING.get()

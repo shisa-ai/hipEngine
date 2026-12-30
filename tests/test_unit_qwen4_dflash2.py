@@ -75,7 +75,7 @@ def test_held_rows_are_read_in_one_go(monkeypatch):
 
     from hipengine.generation import qwen4_dflash2 as module
 
-    copies, read, draft = [], [], _draft(capacity=16)
+    copies, read, draft = [], [], _draft(capacity=40)
     draft.captured.clear()
     draft.runtime = SimpleNamespace(
         stream_is_capturing=lambda stream: False, memcpy_async=lambda to, ptr, size, *args: copies.append((to, size)))
@@ -92,10 +92,10 @@ def test_held_rows_are_read_in_one_go(monkeypatch):
     before = draft.snapshot()
     draft.read_held()
     assert read == [4] and draft.held == 0 and draft.position == before.position == draft.model.ctx_len == 17
-    # The scratch always has room for the next check of eight rows.
+    # The scratch always has room for the longest chain of a check, 32 rows.
     for _ in range(5):
         for layer in draft.layers:
-            draft.capture(layer, 0x1, 8, 0)
+            draft.capture(layer, 0x1, 32, 0)
         draft.hold(7)
     assert read == [4, 14, 14] and draft.position == 52
     draft.restore(SimpleNamespace(position=50))

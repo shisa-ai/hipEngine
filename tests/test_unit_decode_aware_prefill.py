@@ -76,13 +76,13 @@ def test_active_budget_bounds_the_whole_round_not_only_each_chunk(monkeypatch):
     loop.submit((1,), max_new_tokens=10)
     loop.tick()
     loop.submit(tuple(range(19)), max_new_tokens=1)
-    loop.submit(tuple(range(11)), max_new_tokens=1)
+    shorter = loop.submit(tuple(range(11)), max_new_tokens=1)
     before = len(runner.chunks)
     loop.tick()
     assert sum(sum(chunk) for chunk in runner.chunks[before:]) == 3
     loop.tick()
     snapshots = loop.observability_snapshot()["scheduler_policy"]["recent_prefill_slices"]
-    assert snapshots[-1]["request_ids"] != snapshots[-2]["request_ids"]
+    assert snapshots[-1]["request_ids"] == snapshots[-2]["request_ids"] == [shorter]
 
 
 def test_cancelled_peer_no_longer_reduces_idle_prefill(monkeypatch):
@@ -134,7 +134,7 @@ def test_qwen4exp_admitted_chunk_bounds_idle_and_decode_active_work(chunk):
     )
     assert config.max_prefill_chunk_tokens == chunk
     assert config.round_prefill_token_budget == chunk
-    assert config.decode_prefill_token_budget == min(1024, chunk)
+    assert config.decode_prefill_token_budget is None, "a chunk gives way between its layers, however long it is"
     runner = _Runner()
     loop = ResidentEngineLoop(runner, config=config)
     long = loop.submit(tuple(range(2 * chunk + 13)), max_new_tokens=1)
@@ -146,7 +146,7 @@ def test_qwen4exp_admitted_chunk_bounds_idle_and_decode_active_work(chunk):
     loop.submit(tuple(range(2 * chunk + 13)), max_new_tokens=1)
     before = len(runner.chunks)
     loop.tick()
-    assert sum(sum(row) for row in runner.chunks[before:]) == min(1024, chunk)
+    assert sum(sum(row) for row in runner.chunks[before:]) == chunk
     loop.cancel(peer)
     loop.tick()
     assert runner.chunks[-1] == (chunk,)

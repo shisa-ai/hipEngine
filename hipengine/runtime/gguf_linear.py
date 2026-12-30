@@ -4519,7 +4519,13 @@ _Q8_DENSE_WIDE_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_LAYERS"
 # Qwen4Exp's short-prompt production gate admits rows 9-256 to the same
 # existing wide implementation. It is a profile-owned selector, not a global
 # threshold change: other GGUF packs retain their exact small-row owners.
-_Q8_DENSE_WIDE_SHORT_ROWS_ENV = "HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_SHORT_ROWS"
+# A wide tile reads the weights once for all of its rows, and the kernel for a few rows once for every four. On a
+# Radeon 8060S that is slower from 9 rows on. For 2,048 -> 8,192, us for 9 / 32 / 96 rows: 184 / 422 / 1,147, the small
+# tile 97 / 108 / 196. The large one is better from 128 rows, where projections also share a converted activation, and
+# for the long projections of the residual mixers, which it can split among more waves.
+DENSE_WIDE_LEAST_ROWS = 9
+_DENSE_WIDE_SMALL_TILE_ROWS = 127
+_DENSE_WIDE_LONG_PROJECTION = 8192
 
 
 _LAYER_SCOPE_PARSE_CACHE: dict[str, frozenset[int] | None] = {}
@@ -4651,12 +4657,6 @@ _Q8_DENSE_WIDE_WMMA_ABI = "wmma_raw"
 _Q8_DENSE_WIDE_WMMA_PREFIX = "wmma_"
 
 
-def _q8_dense_wide_short_rows_enabled() -> bool:
-    return os.environ.get(_Q8_DENSE_WIDE_SHORT_ROWS_ENV, "0") not in {
-        "", "0", "false", "False",
-    }
-
-
 def _q8_dense_wide_enabled() -> bool:
     """Return session enablement; unbound calls keep the exact parent."""
     bound = _q8_dense_wide_policy_bound.get()
@@ -4703,8 +4703,7 @@ def _q8_dense_wide_dispatch(
     """Select wide-row Q8_0 F32/F32 prefill from explicit session policy.
 
     Profiles and restoring diagnostic scopes own enablement and layer scope.
-    Unbound calls keep the exact parent. With short rows off, rows<=256 keep
-    their parent; the independent short-row selector can admit rows>=9.
+    Unbound calls and fewer than ``DENSE_WIDE_LEAST_ROWS`` rows keep the exact parent.
     Eligible scoped weights must have a known layer index in the scope. The
     wide route takes precedence over the F16 WMMA family it replaces.
     """
@@ -4728,11 +4727,9 @@ def _q8_dense_wide_dispatch(
             detail=dispatch.key.variant,
         )
         return dispatch
-    short_rows = _q8_dense_wide_short_rows_enabled()
     if (
         dispatch.key.quant != "gguf_q8_0"
-        or rows < (9 if short_rows else 257)
-        or (rows <= 256 and not short_rows)
+        or rows < DENSE_WIDE_LEAST_ROWS
         or in_features <= 0
         or in_features % _Q8_DENSE_WIDE_K_TILE != 0
         or out_features <= 0
@@ -4773,7 +4770,9 @@ def _q8_dense_wide_dispatch(
         dispatch.key.backend,
         dispatch.key.layer,
         dispatch.key.quant,
-        "dense_wide256_f32_f32_out",
+        "dense_wide64x128_f32_f32_out"
+        if rows <= _DENSE_WIDE_SMALL_TILE_ROWS and in_features < _DENSE_WIDE_LONG_PROJECTION
+        else "dense_wide256_f32_f32_out",
     )
     if not is_registered(key):
         # Populate the raw families before deciding so the very first launch of
@@ -6272,8 +6271,8 @@ def _launch_gguf_linear_impl(
         )
         # This must precede MMQ, pack8, and raw-rowbatch rewrites. Those
         # selectors legitimately consume the exact parent for other shapes,
-        # but they otherwise make the Qwen4Exp short-row wide route unreachable.
-        if _q8_dense_wide_enabled() and _q8_dense_wide_short_rows_enabled():
+        # but they otherwise make the wide route unreachable for short pieces of a prompt.
+        if rows <= 256 and _q8_dense_wide_enabled():
             dispatch = _q8_dense_wide_dispatch(
                 dispatch,
                 rows=rows,

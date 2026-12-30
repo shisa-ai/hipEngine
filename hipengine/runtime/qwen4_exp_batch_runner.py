@@ -79,6 +79,7 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
+from hipengine.generation.row_scores import DeviceScores, RowScores
 from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
 from hipengine.kernels.backends import load_backend_kernel_package
 from hipengine.kernels.cpu_reference.qwen4_exp import PLEHashState, ple_hash_rows
@@ -89,13 +90,14 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
-from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
-from hipengine.kernels.registry import resolve
-from hipengine.runtime.gguf_linear import (
-    batch_rowtile_session,
-)
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import split_qsa_fits
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
+from hipengine.kernels.hip_gfx1100.sampling.shortlist import SHORTLIST_VARIANT
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.loading.qwen4_exp_scratch import wide_block_nbytes
+from hipengine.runtime.gguf_linear import batch_rowtile_session, resolve_q8_dense_wide_policy
 from hipengine.runtime.moe_graph import MoeGraphCache
-from hipengine.runtime.qwen4_exp_batch_check import CheckedRequest, Qwen4ExpBatchCheck
+from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS, CheckedRequest, Qwen4ExpBatchCheck
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_batch_gdn import (
     Qwen4ExpBatchGdnMixerPlan,
@@ -152,7 +154,9 @@ from hipengine.runtime.qwen4_exp_runner import (
     resolve_q8_selected_down,
     resolve_q51_iu8_exact,
     resolve_q5k_iu8_exact,
+    SMALL_BLOCK_ROWS,
     small_block_kernels,
+    wide_block_kernels,
     resolve_q4_iu8_prefill,
     resolve_q4_iu8_layers,
     resolve_q4_iu8_planes,
@@ -167,12 +171,17 @@ from hipengine.runtime.qwen4_exp_runner import (
 QWEN4_EXP_BATCH_BLOCK_SIZE = 256
 
 
+# A recorded pass with long contexts scores as many blocks each time: these at least, or twice as many, and so on.
+LEAST_SCORED_BLOCKS = 1024
+
+
 @dataclass(frozen=True)
 class Qwen4ExpBatchDecodeResult:
     """One N-row decode step's output, indexed by batch row.
 
     ``tokens[r]`` is row ``r``'s greedy top-1 id and ``logits`` is the
-    ``[rows, vocab_size]`` FP32 logit matrix when the caller asked for it. Rows
+    ``[rows, vocab_size]`` FP32 logit matrix when the caller asked for it, or a
+    ``RowScores`` per row when it named the temperatures of the draws. Rows
     are in the caller's ``slot_ids`` order, so ``slot_ids[r]`` names the slot
     whose state this row advanced.
     """
@@ -180,7 +189,7 @@ class Qwen4ExpBatchDecodeResult:
     slot_ids: tuple[int, ...]
     positions: np.ndarray
     tokens: np.ndarray
-    logits: np.ndarray | None
+    logits: np.ndarray | list[RowScores] | None
 
     @property
     def rows(self) -> int:
@@ -201,7 +210,7 @@ class Qwen4ExpBatchCheckResult:
 
     first: tuple[int, ...]
     tokens: np.ndarray
-    logits: np.ndarray | None
+    logits: np.ndarray | list[RowScores] | None
     #: The residual after the last layer, ``float32[rows, residual_width]``, if it was asked for.
     hidden: np.ndarray | None
 
@@ -1067,7 +1076,15 @@ class Qwen4ExpGGUFBatchRunner:
     # The plan's decisions about the kernels for 2 to 8 rows, see ``small_block_kernels``.
     verify_gr_decode_rows: bool = False
     verify_q5k_gate: bool = False
+    screened_head: bool = False  # Whether greedy passes may find their tokens with the head's sketch.
     loom_q8_enabled: bool = False
+    # The same for passes of more rows, which run in the kernels of a prompt piece.
+    q8_dense_wide_policy: Any = None
+    gr_wide: bool = False
+    dense_f16_pair_enabled: bool = False
+    dense_f16_gemm_variants: tuple = ()
+    _wide_workspace: DeviceBuffer | None = None
+    _scores: DeviceScores | None = None  # Lists the likely tokens of passes whose scores stay on the device.
 
     def __init__(
         self,
@@ -1231,7 +1248,7 @@ class Qwen4ExpGGUFBatchRunner:
         if gdn_states:
             self.updates = RecurrentUpdates(
                 gdn_states, backend=self.backend, slots=self.state_slots,
-                rows=self.row_capacity if self._builds_check else 1, runtime=self.runtime)
+                rows=min(self.row_capacity, CHAIN_ROWS) if self._builds_check else 1, runtime=self.runtime)
             self._owned.append(self.updates)
         if self._ple_layers:
             ple_state = Qwen4ExpBatchPleState.allocate(
@@ -1258,6 +1275,9 @@ class Qwen4ExpGGUFBatchRunner:
             index_heads=cfg.indexer_head_count,
             index_dim=cfg.indexer_key_length,
             ordered_c1_backend=ordered_key.backend if ordered_key is not None else None,
+            split_heads=cfg.attention_head_count if self.kv_storage == "bf16" and split_qsa_fits(
+                block_size=self.block_size, query_heads=cfg.attention_head_count,
+                kv_heads=cfg.attention_kv_head_count, head_dim=cfg.attention_key_length, stride=selection_stride) else 0,
             runtime=self.runtime,
         )
         self.selection = selection
@@ -1373,10 +1393,17 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
+        shortlist = KernelKey(self.backend, "score_shortlist", "f32", SHORTLIST_VARIANT)
+        if is_registered(shortlist):
+            self._scores = DeviceScores(
+                resolve(backend=shortlist.backend, layer=shortlist.layer, quant=shortlist.quant,
+                        variant=shortlist.variant)(cfg.vocab_size, self.row_capacity, runtime=self.runtime),
+                lambda row: self._read_logits(row, 1)[0])
+            self._owned.append(self._scores)
         sketch = head_sketch(self.resident, backend=self.backend, vocabulary=cfg.vocab_size, hidden=cfg.hidden_size,
                              runtime=self.runtime)
         if sketch is not None:
-            self._screen = ScreenedHead(sketch, min(self.row_capacity, SCREENED_HEAD_ROWS))
+            self._screen = ScreenedHead(sketch, self.row_capacity)
             self._owned.append(self._screen)
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
@@ -2135,7 +2162,7 @@ class Qwen4ExpGGUFBatchRunner:
         *,
         slots: Sequence[int] | None = None,
         owners: Sequence[int] | None = None,
-        capture_logits: bool = True,
+        capture_logits: bool | Sequence[float] = True,
         require_logits: bool = False,
     ) -> Qwen4ExpBatchDecodeResult:
         """Advance every row by one token and return its logits.
@@ -2159,7 +2186,9 @@ class Qwen4ExpGGUFBatchRunner:
         :attr:`poisoned_slots`).
 
         ``capture_logits=False`` skips the ``[rows, vocab]`` readback and
-        returns only greedy ids from the committed row-wise argmax kernel.
+        returns only greedy ids from the committed row-wise argmax kernel. The
+        temperatures of the rows' draws instead of ``True`` leave the logits on
+        the device and return a ``RowScores`` for each row.
         ``require_logits=True`` keeps the full logits in the device buffer
         without reading them back, for a caller that samples them on device.
         """
@@ -2171,11 +2200,14 @@ class Qwen4ExpGGUFBatchRunner:
         self._last_step_rows = plan.rows
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
 
-    def _screens(self, rows: int, capture_logits: bool) -> bool:
-        return self._screen is not None and not capture_logits and rows <= self._screen.rows
+    def _screens(self, rows: int, capture_logits: bool | Sequence[float]) -> bool:
+        return self.screened_head and self._screen is not None and not capture_logits and rows <= self._screen.rows
 
     def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
         """Execute the validated rows of a step or of a check, then ``finish``."""
+
+        if self._scores is not None:
+            self._scores.before_overwriting()
 
         if (
             self.selection is None
@@ -2188,13 +2220,14 @@ class Qwen4ExpGGUFBatchRunner:
         token_weight = self.resident.weight("root.token_embedding")
         embedding_kernel = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         owner_plans = self._plan_owners(plan)
-        # Everything above is host-side validation and lookup. From here on the
+        kernels = self._block_kernels(plan.rows)
+        # Everything above is host-side validation and lookup, and perhaps an allocation. From here on the
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
             wide = bool(getattr(self, "verify_gr_decode_rows", False))
             with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows, wide=wide):
-                with small_block_kernels(self, plan.rows):
+                with kernels:
                     self._execute_step(
                         plan,
                         tokens,
@@ -2206,6 +2239,15 @@ class Qwen4ExpGGUFBatchRunner:
         except BaseException:
             self._poisoned.update(plan.slots)
             raise
+
+    def _block_kernels(self, rows: int) -> Any:
+        """The kernels for a pass of so many rows: those of a small block, or of a prompt piece if the plan has them."""
+
+        if rows <= SMALL_BLOCK_ROWS[-1] or not resolve_q8_dense_wide_policy(self).enabled:
+            return small_block_kernels(self, rows)
+        if self._wide_workspace is None:
+            self._wide_workspace = malloc(wide_block_nbytes(self.config, self.row_capacity), runtime=self.runtime)
+        return wide_block_kernels(self, rows, self._wide_workspace)
 
     def _plan_owners(self, plan: _StepPlan) -> _StepOwners:
         """Validate every QSA owner's row set without touching a device buffer.
@@ -2352,6 +2394,7 @@ class Qwen4ExpGGUFBatchRunner:
             words = self.updates.plan(
                 [(request.slot, len(request.tokens)) for request in plan.requests] or [(slot, 1) for slot in plan.slots])
             step_metadata.update_words_host[:rows] = [words[slot] for slot in plan.slots]
+        step_metadata.row_slots_host[:rows] = plan.slots
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
         if self._ple_layers and not plan.requests:
@@ -2425,26 +2468,47 @@ class Qwen4ExpGGUFBatchRunner:
     def _rows_replay_key(self, plan: _StepPlan) -> tuple | None:
         """What the launches of this step depend on, or None if it cannot be recorded.
 
-        With every request in the range of dense attention, slots and positions only come from tables.
+        Slots and positions only come from tables. With every request in the range of dense attention there is no
+        selection. Otherwise all rows go through it, and the number of blocks to score grows by powers of two.
         """
 
         if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
-                or (plan.rows == 1 and not plan.requests)
-                or int(plan.positions.max()) >= min(
-                    (index.dense_equivalent_limit for index in self.index_states), default=1 << 62)):
+                or (plan.rows == 1 and not plan.requests)):
             return None
+        longest, scored = int(plan.positions.max()), 0
+        if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
+            index = self.index_states[0]
+            if not self._selects_any_rows():
+                return None
+            scored = LEAST_SCORED_BLOCKS
+            while scored < (longest + 1) // index.compression_ratio:
+                scored *= 2
+            scored = min(scored, index.complete_blocks)
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
-                self._replay_policy(plan.rows))
+                self._replay_policy(plan.rows), scored)
+
+    def _selects_any_rows(self) -> bool:
+        """Whether a pass with long contexts can run without the host: selection and attention for any rows."""
+
+        selection = self.selection
+        return (selection is not None and selection.split_sparse and selection.split_workspace is not None
+                and all(index.selects_any_rows for index in self.index_states))
 
     def _replay_rows(self, plan: _StepPlan, key: tuple, replay: Any) -> None:
         """Run a step of several rows, or a check, from its recording. The layers up to the PLE stage run as usual."""
 
-        rows, checking = plan.rows, bool(plan.requests)
-        _stage_selection(
-            self.selection, rows=rows, contexts=self.attention_states[0].context_host, sparse_rows=(),
-            sparse_counts=None, sparse_positions=None, runtime=self.runtime)
+        rows, checking, scored, selection = plan.rows, bool(plan.requests), key[-1], self.selection
+        if scored:
+            for binding in self.qsa_bindings.values():
+                self.index_states[binding.qsa_state_index].pool_backlog(
+                    dict.fromkeys(plan.slots), key_norm_weight_ptr=binding.mixer.index_k_norm_weight_ptr,
+                    rotary_dim=self.config.rope_dimension_count, theta=self.config.rope_freq_base)
+        else:
+            _stage_selection(
+                selection, rows=rows, contexts=self.attention_states[0].context_host, sparse_rows=(),
+                sparse_counts=None, sparse_positions=None, runtime=self.runtime)
         first = max(self._ple_layers, default=0)
-        cursors = [index.cursor_host.copy() for index in self.index_states]
+        before = [(index.cursor_host.copy(), index.pooled_count_host.copy()) for index in self.index_states]
         start = self._execute_layers(rows, 0, self._graphs, checking=checking, stop=first)
         if first in self._ple_layers:
             start = self._run_ple_stage(first, start, rows, 0, self._check if checking else None)
@@ -2457,23 +2521,26 @@ class Qwen4ExpGGUFBatchRunner:
 
         def execute(stream: int) -> int:
             self._taps = {layer: partial(keep, place) for layer, place in places.items()}
+            selection.scored_blocks, selection.row_slots_ptr = scored, self.step_metadata.row_slots.ptr
             try:
                 return self._execute_layers(
                     rows, stream, None, chain_residuals=True, checking=checking, first=first, start=start)
             finally:
-                self._taps = taps
+                self._taps, selection.scored_blocks = taps, 0
 
         try:
             output, recorded = replay.run_rows(key, execute, single=rows == 1)
         except CannotRecord:
-            for index, before in zip(self.index_states, cursors, strict=True):
-                index.cursor_host[:] = before
+            for index, (cursors, pooled) in zip(self.index_states, before, strict=True):
+                index.cursor_host[:], index.pooled_count_host[:] = cursors, pooled
             self._execute_layers(rows, 0, self._graphs, checking=checking, first=first, start=start)
             return
         if not recorded:
             for index in self.index_states:
                 for slot in plan.slots:
                     index.cursor_host[slot] += 1
+                if scored:
+                    index.note_pooled(plan.slots)
         self._last_residual = DeviceBuffer(output, rows * self.config.residual_width * DType.BF16.itemsize)
         for layer, callback in taps.items():
             callback(places[layer], rows, 0)
@@ -2776,19 +2843,23 @@ class Qwen4ExpGGUFBatchRunner:
             state,
         )
 
-    def _read_rows(self, rows: int, capture_logits: bool) -> tuple[np.ndarray, np.ndarray | None]:
+    def _read_logits(self, first: int, rows: int) -> np.ndarray:
+        self.runtime.device_synchronize()
+        logits = np.empty((rows, self.config.vocab_size), dtype=np.float32)
+        copy_device_to_host(host_array_ptr(logits), DeviceBuffer(self.logits.ptr + first * logits[0].nbytes, logits.nbytes),
+                            logits.nbytes, runtime=self.runtime)
+        return logits
+
+    def _read_rows(
+        self, rows: int, capture_logits: bool | Sequence[float],
+    ) -> tuple[np.ndarray, np.ndarray | list[RowScores] | None]:
         """The likeliest token after every row, and the logits if they are wanted."""
 
         cfg = self.config
         if capture_logits:
-            self.runtime.device_synchronize()
-            logits = np.empty((rows, cfg.vocab_size), dtype=np.float32)
-            copy_device_to_host(
-                host_array_ptr(logits),
-                self.logits,
-                logits.nbytes,
-                runtime=self.runtime,
-            )
+            if capture_logits is not True and self._scores is not None:
+                return self._scores.rows(self.logits.ptr, capture_logits)
+            logits = self._read_logits(0, rows)
             tokens_out = np.ascontiguousarray(
                 np.argmax(logits, axis=1), dtype=np.int64
             )
@@ -2822,7 +2893,7 @@ class Qwen4ExpGGUFBatchRunner:
             tokens_out = np.ascontiguousarray(ids, dtype=np.int64)
         return tokens_out, logits
 
-    def _finish_step(self, plan: _StepPlan, capture_logits: bool) -> Qwen4ExpBatchDecodeResult:
+    def _finish_step(self, plan: _StepPlan, capture_logits: bool | Sequence[float]) -> Qwen4ExpBatchDecodeResult:
         tokens, logits = self._read_rows(plan.rows, capture_logits)
         positions = np.ascontiguousarray(plan.positions)
         for slot, position in zip(plan.slots, positions, strict=True):
@@ -2847,7 +2918,7 @@ class Qwen4ExpGGUFBatchRunner:
         requests: Sequence[tuple[int, int, Sequence[int]]],
         *,
         taps: Sequence[Mapping[int, Callable[[int, int, int], None]] | None] = (),
-        capture_logits: bool = False,
+        capture_logits: bool | Sequence[float] = False,
         capture_hidden: bool = False,
     ) -> Qwen4ExpBatchCheckResult:
         """Run several successive tokens of each request, and keep none of the drafts yet.
@@ -2856,7 +2927,7 @@ class Qwen4ExpGGUFBatchRunner:
         A request without drafts advances at once, as in :meth:`step`.
         :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
         ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
-        ``(ptr, rows, stream)``.
+        ``(ptr, rows, stream)``. ``capture_logits`` may be the temperature of each request's draws, as in :meth:`step`.
         """
 
         self._require_open()
@@ -2865,6 +2936,8 @@ class Qwen4ExpGGUFBatchRunner:
         chains = [tuple(int(token) for token in chain) for _, _, chain in requests]
         if not all(chains):
             raise ValueError("a check needs at least one token of every request")
+        if max(map(len, chains)) > CHAIN_ROWS:
+            raise ValueError(f"a check takes at most {CHAIN_ROWS} rows of one request")
         if len({slot for slot, _, _ in requests}) != len(chains):
             raise ValueError("a slot appears twice in one check")
         slots, owners, tokens, checked = [], [], [], [None] * len(chains)
@@ -2874,6 +2947,9 @@ class Qwen4ExpGGUFBatchRunner:
             slots += [slot] * len(chain)
             owners += [owner] * len(chain)
             tokens += chain
+        if capture_logits and capture_logits is not True:
+            capture_logits = [capture_logits[index] for index in sorted(
+                range(len(chains)), key=lambda index: checked[index].first) for _ in chains[index]]
         host = _token_ids(tokens)
         plan = self._plan_step(host, slots, owners, requests=tuple(checked))
         width = int(self.config.hidden_size) * DType.FP32.itemsize
@@ -3144,9 +3220,10 @@ class Qwen4ExpGGUFBatchRunner:
         if native_sampler is not None:
             native_sampler.close()
             self._native_sampler_workspace_obj = None
-        if getattr(self, '_loom_verify', None) is not None:
-            self._loom_verify.close()
-            self._loom_verify = None
+        for name in ('_loom_verify', '_loom_experts'):
+            if getattr(self, name, None) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
         # Pop only after a successful free/close, so a raising owner stays
         # reachable and a retry closes the remainder exactly once.
         while self._owned:
@@ -3155,6 +3232,9 @@ class Qwen4ExpGGUFBatchRunner:
             self._owned.pop()
         if self._buffers is not None:
             self._buffers.close()
+        if self._wide_workspace is not None:
+            free(self._wide_workspace, runtime=self.runtime)
+            self._wide_workspace = None
         self.attention_states = ()
         self.index_states = ()
         self.gdn_states = ()
@@ -3171,6 +3251,7 @@ class Qwen4ExpGGUFBatchRunner:
         self.residual = None
         self.logits = None
         self._last_step_rows = 0
+        self._scores = None
         self.argmax_ids = None
         self.argmax_values = None
         self.argmax_blocks_i32 = None

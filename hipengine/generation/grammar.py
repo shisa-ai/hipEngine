@@ -606,22 +606,31 @@ class GrammarSession:
         Bit ``i`` of word ``i // 32`` is set iff token ``i`` is allowed by the
         current matcher state. Does not consume a token or advance state.
         """
-        allowed = np.frombuffer(self.matcher.compute_logit_bias(),dtype=np.uint8)
-        if self.matcher.is_error() or allowed.size == 0:
-            raise ValueError("grammar mask failed: "+self.matcher.get_error())
-        packed = np.packbits(allowed != 0, bitorder="little")
+        allowed = self.allowed_tokens()
+        packed = np.packbits(allowed, bitorder="little")
         pad = (-int(packed.size)) % 4
         if pad:
             packed = np.pad(packed, (0, pad))
         return packed.view(np.uint32).copy()
 
+    def allowed_tokens(self):
+        """Whether each token may come next. The matcher stays where it is.
+
+        Its ``validate_tokens`` is no substitute: where only one text can follow, it also accepts the
+        beginning of that text in tokens that a model does not continue from.
+        """
+        allowed = np.frombuffer(self.matcher.compute_logit_bias(),dtype=np.uint8)
+        if self.matcher.is_error() or allowed.size == 0:
+            raise ValueError("grammar mask failed: "+self.matcher.get_error())
+        return allowed != 0
+
     def mask_logits(self, logits):
         """Return a masked copy without consuming a token or advancing state."""
         scores = np.asarray(logits,dtype=np.float32).copy()
-        allowed = np.frombuffer(self.matcher.compute_logit_bias(),dtype=np.uint8)
-        if self.matcher.is_error() or len(allowed)!=len(scores):
+        allowed = self.allowed_tokens()
+        if len(allowed)!=len(scores):
             raise ValueError("grammar mask failed: "+self.matcher.get_error())
-        scores[allowed==0] = -np.inf
+        scores[~allowed] = -np.inf
         return scores
 
     def accept_token(self, token):

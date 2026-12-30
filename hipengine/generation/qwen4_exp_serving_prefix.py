@@ -25,7 +25,6 @@ from hipengine.kvcache.prompt_parts import Answer, CopiedArrays, CopiedRows, Hos
 from hipengine.kvcache.prompt_reuse import STORED_PROMPT_BYTES, PromptReuse, PromptRun
 
 PAGE_TOKENS = 256  # Of a K/V block. A shorter beginning saves nothing.
-WIDE_ROWS = 512  # A narrower rest of a prompt switches to projections that are slower and round differently.
 SPLIT_CYCLE = 12  # The row-split recurrence cycles through three windows of four tokens.
 HOST_BYTES = 8 << 30
 _LIMIT_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES"
@@ -65,19 +64,15 @@ def _rows(attention: Any, index: Any) -> list[KVRows]:
 
 
 class FlashNextStops(Stops):
-    """A prompt can go on, and a call can stop early, where enough of the prompt is left for a wide step."""
+    """A prompt goes on from any stored state. A call stops early at whole cycles of the row-split recurrence."""
 
     least = PAGE_TOKENS
 
     def __init__(self, runner: Any):
         self.call = max(1, int(runner.prefill_chunk_size))
 
-    def resumes(self, at: int, prompt_tokens: int, whole: bool) -> bool:
-        return whole or prompt_tokens - at >= WIDE_ROWS
-
     def split(self, start: int, limit: int, end: int) -> int:
-        limit = min(limit, end - WIDE_ROWS)
-        return max(start, limit - (limit - start) % SPLIT_CYCLE)
+        return limit - (limit - start) % SPLIT_CYCLE
 
 
 class FlashNextPrompt:

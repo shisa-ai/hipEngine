@@ -248,7 +248,7 @@ def test_the_likeliest_drafts_get_the_rows_of_a_full_pass():
 
 
 def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeypatch):
-    f = _cycle_fixture(room=32)
+    f = _cycle_fixture(room=128)
     seen = []
     from hipengine.generation import qwen4_exp_serving_mixed as mixed
     real = mixed.rows_to_check
@@ -259,9 +259,10 @@ def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeyp
 
 @pytest.mark.parametrize("policy", [ChainPolicy(), None])
 @pytest.mark.parametrize(("active", "left"), [(4, 12), (15, 1), (16, 0), (17, 0), (32, 0)])
-def test_a_full_pass_runs_no_drafter_for_nothing(active, left, policy):
+def test_a_full_pass_runs_no_drafter_for_nothing(monkeypatch, active, left, policy):
     """However many slots the server has, here 32."""
 
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_serving_mixed.CHECK_ROWS", 16)
     f = _cycle_fixture(room=32, slots=32)
     first, drafters = f.rows[0], []
     f.rows[:] = []
@@ -289,7 +290,9 @@ def test_a_full_pass_runs_no_drafter_for_nothing(active, left, policy):
 
 @pytest.mark.parametrize('adaptive', [False, True])
 @pytest.mark.parametrize('slots,width', [(32, 4), (32, 15), (16, 16), (32, 16), (32, 17), (32, 32)])
-def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, slots, width):
+def test_drafts_fit_the_check_and_resume_after_a_full_pass(monkeypatch, serving, adaptive, slots, width):
+    for module in ("qwen4_exp_serving_mixed", "qwen4_exp_gguf"):
+        monkeypatch.setattr(f"hipengine.generation.{module}.CHECK_ROWS", 16)
     native = serving(slots)
     native.generator._speculative_provider.chooses_depth = adaptive
     batch, calls = native._ar_batch.runner, []
@@ -311,7 +314,8 @@ def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, sl
             describe=lambda rid: SpeculativeRequestSemantics(
                 request_id=rid, sampling_mode='greedy', mode='verify_chain', context_tokens=2 + number,
                 remaining_decode=8 - number))
-        assert group.drafts and group.plan.candidate_counts == (2,) * len(active)
+        # The drafter has two tokens. Copied text could have as many as the answer has left.
+        assert group.drafts and group.plan.candidate_counts == (8 - number - 1 if adaptive else 2,) * len(active)
         native.execute_speculative_cycle(group.plan, commit=True)
         assert len(batch.check_calls) == len(batch.commits) == number and not batch.step_calls
         return native._last_mixed_pass
@@ -384,7 +388,7 @@ def test_logits_are_read_back_only_for_a_request_that_needs_them():
             f.rows[0].sampling_state = RowSamplingState(
                 prompt_tokens=(1, 2), generated_tokens=(11,), step_index=1, seed=1)
         f.native._execute_mixed_cycle(f.plan)
-    assert [kwargs['capture_logits'] for kwargs in seen] == [False, True]
+    assert [kwargs['capture_logits'] for kwargs in seen] == [False, [1.0, 1.0]]  # The temperatures of their draws.
     assert all(kwargs['capture_hidden'] for kwargs in seen)
 
 

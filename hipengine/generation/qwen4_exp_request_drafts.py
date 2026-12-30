@@ -10,17 +10,23 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
 from hipengine.speculative.draft_policy import (
     COPIED_DRAFTS, ChainPolicy, CopyDrafts, CycleCosts, DraftPace, Drafts, rows_worth_checking,
     worth_drafting,
 )
 
-# Radeon 8060S, 1 to 4 requests with 1 to 7 rows each: 16.5 ms + 1.5 ms per request + 2.8 ms per row on
-# Qwen4-35B-A3B, and 38 ms + 1.5 ms + 5.3 ms on Qwen3.8-Flash-Next (UD-Q4_K_XL both).
-COSTS = CycleCosts(fixed=6.0, request=0.5)
+# Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S, recorded passes with a different text per request, 2.1 ms per row. One
+# request takes 16 / 34 / 49 ms for 1 / 8 / 16 rows, four 27 / 53 / 80 / 103 for 4 / 16 / 32 / 64, and eight
+# 39 / 56 / 84 / 105 / 108 for 8 / 16 / 32 / 48 / 64. Qwen3.8-Flash-Next takes about 5 ms per row in the same proportions,
+# eight requests 113 / 166 / 198 / 262 / 280 ms.
+COSTS = CycleCosts(fixed=6.7, request=0.5, even=28.0, further=0.35)
 
-# A shorter copy is left to the drafter, which has more to offer.
+SMALL_BLOCK = 16  # Rows of a pass that runs in the kernels for a few rows.
+
+# A shorter copy is left to the drafter, which has more to offer. A long one fills a chain of the check.
 SHORTEST_COPY = 4
+LONGEST_COPY = CHAIN_ROWS - 1
 
 _NOTHING = Drafts((), ())
 
@@ -34,11 +40,13 @@ class RequestDrafts:
     """
 
     def __init__(self, draft: Any, prompt_ids: Sequence[int], *, hidden: Any, policy: ChainPolicy | None,
-                 sampled: bool = False, tokenizer: Any = None) -> None:
+                 sampled: bool = False, tokenizer: Any = None, common: DraftPace | None = None,
+                 most: int = COPIED_DRAFTS) -> None:
         self.draft, self.hidden, self.policy = draft, hidden, policy
+        self.most = most  # The drafter's own tokens in one go. Copies can be longer.
         self.taps = getattr(draft, "taps", None)
         self.copies = CopyDrafts(prompt_ids, sampled=sampled, tokenizer=tokenizer)
-        self.pace = DraftPace()
+        self.pace = DraftPace(common)
         self._history = [int(token) for token in prompt_ids]
         self._prompt_tokens = len(self._history)
         self._unread: list[tuple[tuple[int, ...], np.ndarray]] = []
@@ -48,7 +56,7 @@ class RequestDrafts:
         # What ``choose_drafters`` decides for the next offer: how many rows its drafts can have at most,
         self.room = COPIED_DRAFTS
         self.resting = False  # whether it has to do without the drafter,
-        self.deepest = COPIED_DRAFTS  # and how many drafts that one is worth asking for.
+        self.deepest = most  # and how many drafts that one is worth asking for.
         self.cost = 0.0  # What the last offer took to draft, in rows of the target.
 
     @property
@@ -87,7 +95,7 @@ class RequestDrafts:
         if callable(prepare):
             prepare(self._history, anchor=int(generated[-1]))
         self._start = self.draft.snapshot()
-        self._ask = int(generated[-1]), most if self.policy is None else min(most, self.deepest)
+        self._ask = int(generated[-1]), min(most, self.most if self.policy is None else self.deepest)
         return True
 
     def propose(self, answer: tuple[Sequence[int], Sequence[float], float]) -> None:
@@ -120,7 +128,7 @@ class RequestDrafts:
             if checked:
                 self.copies.observe(accepted, checked)
         elif drafted and self.policy is not None:
-            self.pace.saw(accepted, self.cost + checked)
+            self.pace.saw(accepted, checked, self.cost)
         self._offer, self._start = _NOTHING, None
 
     @property
@@ -197,34 +205,45 @@ def choose_drafters(
     asked, sharing = asked[start:] + asked[:start], min(left, len(asked))
     share, more = divmod(left, max(1, sharing))
     for place, (request, count) in enumerate(asked):
-        request.room = min(count, share + (place < more)) if place < sharing else 0
+        request.room = min(count, share + (place < more), CHAIN_ROWS - 1) if place < sharing else 0
         left -= request.room
 
     free = [request for request, _ in drafts if request.policy is not None]
     hoped = min(COPIED_DRAFTS, max(1.0, left / requests))
     chosen = worth_drafting(
-        [request.pace.expects(hoped, hoped + request.draft_cost(hoped, beside=len(free))) for request in free],
-        requests=requests + waiting, plain=COSTS.check(requests, requests)) if left else [False] * len(free)
+        [request.pace.expects(hoped, request.draft_cost(hoped, beside=len(free))) for request in free],
+        requests=requests + waiting, check=lambda rows: COSTS.check(requests, requests + rows), most=left,
+    ) if left else [False] * len(free)
+    if not waiting and left >= requests and not any(chosen):
+        # Its first draft says more about a request than what others saw. One at a time costs the pass little.
+        new = next((place for place, request in enumerate(free) if request.pace.untried), None)
+        if new is not None:
+            chosen[new] = True
     # One more than its share of the rows, as others may have less likely drafts. A block costs the same at any depth.
     deepest = min(left, 1 + left // max(1, sum(chosen)))
     for request, drafting in zip(free, chosen, strict=True):
-        request.room, request.resting = left, not drafting
-        request.deepest = COPIED_DRAFTS if request.drafts_blocks else deepest
+        request.room, request.resting = min(left, LONGEST_COPY), not drafting
+        request.deepest = request.most if request.drafts_blocks else min(request.most, deepest)
         request.pace.goes(drafting)
+    for common in {id(request.pace.common): request.pace.common for request in free}.values():
+        if common is not None:
+            common.goes(any(chosen))
 
 
 def rows_to_check(offers: Sequence[tuple[Drafts, float]], *, requests: int, most: int) -> list[int]:
     """How many drafts of each offer to check, in a pass of ``requests`` requests and at most ``most`` rows.
 
-    Each offer comes with the cost of drafting it, which is spent already.
+    Each offer comes with the cost of drafting it, which is spent already. A pass runs from a recording once
+    others have had as many rows. So large ones come in steps of eight, where a row more costs little.
     """
 
     spent = sum(cost for _, cost in offers)
     alone = [()] * (requests - len(offers))  # They have a row, which yields a token, and no drafts.
     counts = rows_worth_checking(
         [*(drafts.likely for drafts, _ in offers), *alone],
-        lambda rows: spent + COSTS.check(requests, rows), most=most)
+        lambda rows: spent + COSTS.check(requests, rows), most=most,
+        fits=lambda rows: rows <= SMALL_BLOCK or rows % 8 == 0)
     return counts[:len(offers)]
 
 
-__all__ = ["COSTS", "RequestDrafts", "choose_drafters", "offer_together", "rows_to_check"]
+__all__ = ["COSTS", "LONGEST_COPY", "RequestDrafts", "choose_drafters", "offer_together", "rows_to_check"]

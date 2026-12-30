@@ -2,8 +2,8 @@
 
 Every device call here is a behavioral fake, and every bookkeeping decision is
 the real implementation: the serving runner's ``prefill_batch_resumable`` and
-``_prefill_row``, the scheduler's ``defer_prefill_work`` and round-robin
-prefill rotation, the token-budget round, the AR batch owner, and the resident
+``_prefill_row``, the scheduler's ``defer_prefill_work`` and order of
+waiting prompts, the token-budget round, the AR batch owner, and the resident
 model runner's suspended-segment context. The fakes keep the state the real
 code reads (prompt cursor, ``_pending_prefill_append``, staging-runner
 ownership, batch import) and do no arithmetic.
@@ -22,7 +22,7 @@ Each test pins one lifecycle edge:
 * each prefill slice and the round's prefill token counter report committed
   prompt tokens, not the planned tokens a suspension repeats;
 * deferring a segment tolerates a work row the runner already retired;
-* the operator's prefill budget and the round-robin prefill rotation survive
+* the operator's prefill budget and the order of waiting prompts survive
   suspensions;
 * the AR batch imports a resumed prefill exactly once.
 """
@@ -482,8 +482,8 @@ def test_defer_prefill_work_skips_a_row_the_runner_retired():
     assert scheduler.active_batch.requests[1].next_prompt_index == 0
 
 
-def test_prefill_budget_and_round_robin_rotation_survive_suspensions(monkeypatch):
-    """Suspension does not break the operator budget or the prefill rotation."""
+def test_prefill_budget_and_order_survive_suspensions(monkeypatch):
+    """Suspension does not break the operator budget, and equal prompts end one after the other."""
 
     generator, created = _generator(monkeypatch, segments=2, capacity=3)
     # This fixture specifically measures three concurrent c1 owners, rather
@@ -522,21 +522,12 @@ def test_prefill_budget_and_round_robin_rotation_survive_suspensions(monkeypatch
             assert sample["tokens"] <= sample["token_budget"]
             assert sample["committed_tokens"] <= sample["tokens"]
             assert sample["decode_rows"] <= 3
-        # One prefill work item per round, rotating over the three owners: no
-        # row takes two turns in a row, and no row waits longer than one full
-        # rotation for its next chunk.
-        rotation = [sample["request_ids"][0] for sample in slices]
-        assert set(rotation) == set(ids)
-        assert all(first != second for first, second in zip(rotation, rotation[1:])), (
-            f"prefill rotation repeated an owner: {rotation}"
+        # One prefill work item per round. A prompt that has begun goes on to its end.
+        order = [sample["request_ids"][0] for sample in slices]
+        assert [owner for place, owner in enumerate(order) if place == 0 or order[place - 1] != owner] == ids, (
+            f"prompts gave way to equal ones: {order}"
         )
-        for request_id in ids:
-            turns = [index for index, picked in enumerate(rotation) if picked == request_id]
-            assert len(turns) >= 2, f"request {request_id} got only one prefill turn"
-            assert all(later - earlier <= len(ids)
-                       for earlier, later in zip(turns, turns[1:])), (
-                f"request {request_id} waited past a full rotation: {rotation}"
-            )
+        assert all(order.count(request_id) >= 2 for request_id in ids)
         # Each staging runner only ever resumed its own row's chunk.
         resumable = 0
         for request_id, prompt in zip(ids, prompts):
@@ -639,7 +630,7 @@ def test_resident_runner_closes_a_failed_segment_and_reissues_cleanly(monkeypatc
         del kwargs
         attempts.append(tuple(tokens))
         try:
-            yield None
+            yield 1
             if len(attempts) == 1:
                 raise RuntimeError("simulated device fault inside the layer stack")
             return SimpleNamespace(token_id=7)
@@ -681,7 +672,7 @@ def test_reset_closes_a_suspended_prefill_before_the_runner_is_reused(monkeypatc
         try:
             for layer in range(3):
                 runner.calls.append((tuple(tokens), layer))
-                yield None
+                yield 3 - layer
         finally:
             closed.append(tuple(tokens))
         return SimpleNamespace(token_id=7)

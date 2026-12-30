@@ -58,13 +58,15 @@ class Drafts:
 
 def rows_worth_checking(
     likely: Sequence[Sequence[float]], cost: Callable[[int], float], *, most: int | None = None,
+    fits: Callable[[int], bool] | None = None,
 ) -> list[int]:
     """How many drafts of each request to check, for the most tokens per time.
 
     ``likely`` holds the chance of every draft that it and all before it are right, which falls along
     a request. ``cost`` is the time of a cycle by the target rows of all requests together. Each request
     has a row for its last token, which yields one more, and the likeliest drafts of all come next.
-    A pass holds at most ``most`` rows.
+    A pass holds at most ``most`` rows. ``fits`` says which numbers of rows it should have, unless there are
+    no more drafts.
     """
 
     order = sorted((-chance, place, request) for request, chances in enumerate(likely)
@@ -75,6 +77,8 @@ def rows_worth_checking(
     best, best_rate, tokens = 0, least / cost(least), float(least)
     for count, (chance, _, _) in enumerate(order, 1):
         tokens -= chance
+        if fits is not None and count < len(order) and not fits(least + count):
+            continue
         rate = tokens / cost(least + count)
         if rate > best_rate:
             best, best_rate = count, rate
@@ -90,9 +94,11 @@ class CycleCosts:
 
     fixed: float  # Before the first row.
     request: float  # For each request: what is read and committed for it.
+    even: float = math.inf  # Up to so many rows each costs the same. After that most weights are read anyway,
+    further: float = 1.0  # and one more row costs this.
 
-    def check(self, requests: int, rows: int) -> float:
-        return self.fixed + self.request * requests + rows
+    def check(self, requests: int, rows: float) -> float:
+        return self.fixed + self.request * requests + min(rows, self.even) + self.further * max(0.0, rows - self.even)
 
 
 class DraftPace:
@@ -101,28 +107,39 @@ class DraftPace:
     Few cycles say little, as the accepted tokens differ much from one to the next. So a request starts
     as if it had seen ``TRUST`` drafts that were all right, and what it sees outweighs that with time.
     While it does without drafts, that fades again, so it gets another try: the later, the worse they were.
+    With ``common``, the pace of all requests of a server, it starts with what the others see instead of with hope.
     """
 
     TRUST = 2.0
     MEMORY = 32.0  # Drafts after which an observation has faded,
     IDLE_MEMORY = 256.0  # and cycles without a draft.
 
-    def __init__(self) -> None:
-        self._seen = self._accepted = self._cost = 0.0
+    def __init__(self, common: DraftPace | None = None) -> None:
+        self.common = common
+        self._seen = self._accepted = self._rows = self._cost = 0.0
         self._drafting = True
         self.rests = 0
 
-    def expects(self, hoped: float, price: float) -> tuple[float, float]:
-        """Accepted tokens and cost of the next draft. One that is all right yields ``hoped`` for ``price``."""
+    @property
+    def untried(self) -> bool:
+        return self._seen == 0.0
+
+    def expects(self, hoped: float, price: float) -> tuple[float, float, float]:
+        """Accepted tokens, rows to check and drafting cost of the next draft. ``hoped`` drafts for ``price`` may all be right."""
 
         weight = self.TRUST + self._seen
-        return (self.TRUST * hoped + self._accepted) / weight, (self.TRUST * price + self._cost) / weight
+        hopes = (hoped, hoped, price) if self.common is None else self.common.expects(hoped, price)
+        return tuple((self.TRUST * hope + seen) / weight
+                     for hope, seen in zip(hopes, (self._accepted, self._rows, self._cost)))
 
-    def saw(self, accepted: int, cost: float) -> None:
-        """A draft that took ``cost`` with its rows added ``accepted`` tokens."""
+    def saw(self, accepted: int, rows: float, cost: float) -> None:
+        """A draft that took ``cost`` had ``rows`` tokens checked and ``accepted``."""
 
         self._fade(self.MEMORY)
-        self._seen, self._accepted, self._cost = self._seen + 1.0, self._accepted + accepted, self._cost + cost
+        self._seen, self._accepted = self._seen + 1.0, self._accepted + accepted
+        self._rows, self._cost = self._rows + rows, self._cost + cost
+        if self.common is not None:
+            self.common.saw(accepted, rows, cost)
 
     def goes(self, drafting: bool) -> None:
         """Whether the request drafts in this cycle. To be told once per cycle."""
@@ -134,7 +151,8 @@ class DraftPace:
 
     def _fade(self, memory: float) -> None:
         keep = 1.0 - 1.0 / memory
-        self._seen, self._accepted, self._cost = self._seen * keep, self._accepted * keep, self._cost * keep
+        self._seen, self._accepted = self._seen * keep, self._accepted * keep
+        self._rows, self._cost = self._rows * keep, self._cost * keep
 
 
 # By how much drafting has to win, as a share of each request's speed. The estimates are hopeful at first, and
@@ -142,19 +160,25 @@ class DraftPace:
 MARGIN = 0.1
 
 
-def worth_drafting(expected: Sequence[tuple[float, float]], *, requests: int, plain: float) -> list[bool]:
+def worth_drafting(
+    expected: Sequence[tuple[float, float, float]], *, requests: int, check: Callable[[float], float],
+    most: float = math.inf,
+) -> list[bool]:
     """Which requests should draft, so that the product of the speeds of all ``requests`` is the highest.
 
-    ``expected`` holds the accepted tokens and the cost of a draft of each request that could, and a pass
-    without drafts costs ``plain``. The cost falls on everybody. For one request this is the most tokens
-    per time. Of several, those with easy text have to gain more than they take from the others.
+    ``expected`` holds for each request that could draft how many tokens are accepted, how many rows are checked
+    for them, and what the draft costs. ``check`` is the cost of a pass by the rows it has for drafts, ``most`` at
+    most. The cost falls on everybody. For one request this is the most tokens per time. Of several, those with easy text have to gain
+    more than they take from the others.
     """
 
-    order = sorted(range(len(expected)), key=lambda i: -math.log1p(expected[i][0]) / expected[i][1])
-    best, best_gain, own, cost = 0, 0.0, 0.0, 0.0
+    order = sorted(range(len(expected)), key=lambda i: -math.log1p(expected[i][0]) / (expected[i][1] + expected[i][2]))
+    best, best_gain, rows, cost, plain = 0, 0.0, 0.0, 0.0, check(0.0)
     for count, i in enumerate(order, 1):
-        own, cost = own + math.log1p(expected[i][0]), cost + expected[i][1]
-        gain = own - requests * (math.log1p(cost / plain) + MARGIN)
+        rows, cost = rows + expected[i][1], cost + expected[i][2]
+        room = min(1.0, most / rows) if rows else 1.0  # They share the rows that there are.
+        own = sum(math.log1p(room * expected[j][0]) for j in order[:count])
+        gain = own - requests * (math.log((check(min(rows, most)) + cost) / plain) + MARGIN)
         if gain > best_gain:
             best, best_gain = count, gain
     chosen = set(order[:best])

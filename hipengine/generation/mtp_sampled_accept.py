@@ -25,9 +25,8 @@ import numpy as np
 
 from hipengine.generation.sampling import (
     RowSamplingState,
-    processed_distribution,
+    drawn_token_id,
     reported_logprob,
-    sample_support,
 )
 from hipengine.speculative.interfaces import TargetAcceptSummary, TargetVerifyBatch
 
@@ -380,14 +379,14 @@ def sampled_accept_summary(
             draw = row_state.random_unit()
         else:
             draw = 0.0
-        token_ids, probabilities = processed_distribution(
+        selected.append(drawn_token_id(
             logits[row],
             params_for(request_id),
             row_state,
+            draw,
             token_text_for_id=token_text_for_id,
             forced_token_id=forced_ids[row],
-        )
-        selected.append(sample_support(token_ids, probabilities, draw)[0])
+        ))
     result = batch.accept_from_top1(
         [max(token, 0) for token in selected],
         transaction_id=transaction_id,

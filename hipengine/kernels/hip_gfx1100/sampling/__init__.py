@@ -15,8 +15,11 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
     topk_partition_blocks_per_row,
     topk_sampler_scratch_bytes,
 )
+from hipengine.kernels.hip_gfx1100.sampling.shortlist import ShortlistKernel, register_shortlist_kernels
 
 __all__ = [
+    "ShortlistKernel",
+    "register_shortlist_kernels",
     "apply_grammar_mask_f32_rows",
     "apply_processors_f32_rows",
     "apply_processors_inplace_f32_rows",

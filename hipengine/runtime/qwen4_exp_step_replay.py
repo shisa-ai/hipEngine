@@ -25,6 +25,8 @@ VERIFY_CAPTURE_CHECKS = 8
 # A step of several rows saves less, and comes in more shapes. Each recording takes 0.15 s on gfx1151.
 ROWS_CAPTURE_STEPS = 24
 MOST_ROWS_RECORDINGS = 32
+# The uses of a shape fade: after so many steps of several rows they count half.
+ROWS_MEMORY = 2048
 # Whether the launches are being recorded, for a transport that may only hold kernels.
 RECORDING = ContextVar('qwen4_recording', default=False)
 _OVERLAPS = ContextVar('qwen4_replay_overlaps', default=None)
@@ -141,7 +143,8 @@ class StepReplay:
         self.outputs = {}
         self.captures = self.replays = 0
         self.checks = Counter()
-        self.rows_recordings = 0
+        self.recorded_rows = set()  # The keys of ``entries`` that are steps of several rows or checks.
+        self._until_fade = ROWS_MEMORY
         self.refused = set()  # Shapes whose launches the transport cannot hold.
         self.tap_key = None
 
@@ -167,11 +170,34 @@ class StepReplay:
         return output
 
     def often(self, key) -> bool:
-        """Whether a step of several rows of this shape is recorded, or comes often enough to be."""
+        """Whether a step of several rows of this shape is recorded, or comes often enough to be.
 
+        With no room left it has to come twice as often as the recorded shape that comes least, which then gives way.
+        """
+
+        self._until_fade -= 1
+        if not self._until_fade:
+            self._until_fade = ROWS_MEMORY
+            for seen in list(self.checks):
+                self.checks[seen] //= 2
         self.checks[key] += 1
-        return key not in self.refused and (key in self.entries or (
-            self.checks[key] >= ROWS_CAPTURE_STEPS and self.rows_recordings < MOST_ROWS_RECORDINGS))
+        if key in self.refused:
+            return False
+        if key in self.entries:
+            return True
+        return self.checks[key] >= ROWS_CAPTURE_STEPS and (
+            len(self.recorded_rows) < MOST_ROWS_RECORDINGS or self.checks[key] > 2 * self.checks[self._rarest()])
+
+    def _rarest(self):
+        return min(self.recorded_rows, key=self.checks.__getitem__)
+
+    def _forget(self, key) -> None:
+        """Drop the recording of ``key``. The device may still run it."""
+
+        self.runtime.device_synchronize()
+        self.entries[key].close()
+        del self.entries[key], self.outputs[key]
+        self.recorded_rows.discard(key)
 
     def run_rows(self, key, execute, *, single: bool) -> tuple:
         """Run a step of any rows whose shape is ``key``. Returns its output, and whether ``execute`` ran for it.
@@ -179,12 +205,14 @@ class StepReplay:
         ``CannotRecord`` says that nothing has run: the transport has no way to replay one of the launches.
         """
 
+        if key not in self.entries and len(self.recorded_rows) >= MOST_ROWS_RECORDINGS:
+            self._forget(self._rarest())
         try:
             output, recorded = self._play(key, execute, (), single=single)
         except Pm4InspectionError as error:
             self.refused.add(key)
             raise CannotRecord(str(error)) from error
-        self.rows_recordings += recorded
+        self.recorded_rows.add(key)
         return output, recorded
 
     def _play(self, key, execute, indices, *, single: bool) -> tuple:
@@ -276,6 +304,7 @@ class StepReplay:
             self.entries[key].close()
             del self.entries[key]
             del self.outputs[key]
+        self.recorded_rows.clear()
         if self.context is not None:
             self.context.close()
             self.context = None

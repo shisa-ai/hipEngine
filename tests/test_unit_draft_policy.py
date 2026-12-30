@@ -112,3 +112,21 @@ def test_probability_of_the_best_token_from_the_best_score_of_every_block():
     assert top_probability([5.0]) == 1.0
     assert top_probability([1.0, 1.0]) == pytest.approx(0.5)
     assert top_probability([1000.0, 0.0, -float("inf")]) == pytest.approx(1.0)
+
+
+def test_a_wide_pass_makes_further_rows_cheap_and_comes_in_steps():
+    from hipengine.speculative.draft_policy import CycleCosts, rows_worth_checking
+
+    costs = CycleCosts(fixed=6.0, request=0.5, even=24.0, further=0.25)
+    assert [costs.check(8, rows) for rows in (8, 24, 64)] == [18.0, 34.0, 44.0]
+    likely = [[0.8**n for n in range(1, 8)]] * 8
+    even = CycleCosts(fixed=6.0, request=0.5)
+    alone = rows_worth_checking(likely, lambda rows: even.check(8, rows), most=64)
+    wide = rows_worth_checking(likely, lambda rows: costs.check(8, rows), most=64)
+    assert sum(alone) < 24 and wide == [7] * 8
+    # Between the steps nothing is chosen, unless there are no more drafts.
+    steps = lambda rows: rows <= 16 or rows % 8 == 0  # noqa: E731
+    odd = [[0.9, 0.8, 0.7, 0.6, 0.5], [0.9, 0.85, 0.8, 0.75, 0.7], [0.95, 0.9, 0.85, 0.8, 0.75, 0.7]]
+    assert sum(rows_worth_checking(odd, lambda rows: 1.0 + 0.01 * rows, most=64, fits=steps)) + 3 == 19
+    assert sum(rows_worth_checking(odd, lambda rows: 1.0 + 0.01 * rows, most=18, fits=steps)) + 3 == 18
+    assert (sum(rows_worth_checking(likely, lambda rows: 6.0 + 0.5 * rows, most=64, fits=steps)) + 8) % 8 == 0

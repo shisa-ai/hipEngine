@@ -67,9 +67,9 @@ def test_declines_when_the_route_is_not_enabled():
     )
 
 
-@pytest.mark.parametrize("rows", [1, 4, 64, 255, 256])
-def test_declines_at_and_below_the_sub_256_row_path(rows, wide_policy):
-    """The kernel stages 256 rows per block; smaller shapes stay exact."""
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_declines_below_nine_rows(rows, wide_policy):
+    """The kernels for a few rows are faster there."""
 
     wide_policy(enabled=True)
     parent = _parent()
@@ -447,7 +447,7 @@ def test_records_the_reason_it_declined(wide_policy):
     rec: list[dict] = []
     with wmma_prefill_dispatch_recorder(rec):
         _q8_dense_wide_dispatch(
-            _parent(), rows=128, in_features=PACKET_K, out_features=PACKET_N
+            _parent(), rows=8, in_features=PACKET_K, out_features=PACKET_N
         )
     assert [r["reason"] for r in rec] == ["ineligible shape"]
 

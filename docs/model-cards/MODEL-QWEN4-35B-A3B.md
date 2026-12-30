@@ -120,8 +120,11 @@ sparse attention in request-owned single-sequence decode. The shared serving
 batch has its own decode attention path.
 
 Production uses routed F16 experts, the F16 router, wide Q8 projections and
-row-split recurrence. The 16-head dense and sparse attention kernels use WMMA
-when the current chunk has at least 512 rows and the mask fits. On gfx1100,
+row-split recurrence. The wide Q8 projections, the fused residual mixers and
+the 16-head WMMA attention for dense and sparse windows start at 9 rows of the
+current chunk. Until 2026-12-30 they started at 257, 257 and 512, so that 256
+tokens took longer than 512
+([measurements](../../benchmarks/experiments/2026-12-30-qwen4-short-prompt-pieces-Ymdc3AAIG6vT.md)). On gfx1100,
 single-slot AR and narrow sparse verification (1–8 rows) use partitioned FP32
 softmax with 256-token pages and selection strides of 128–4,096. Sparse AR
 keeps the ordered score reduction. Other short chunks retain the reference path.

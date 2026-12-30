@@ -39,7 +39,7 @@ def _run(fn, x, w, rows, k, n, runtime, library):
             free(b, runtime=runtime)
 
 
-@pytest.mark.parametrize("rows,k,n", [(512, 1280, 320), (300, 640, 320), (1024, 2560, 320)])
+@pytest.mark.parametrize("rows,k,n", [(512, 1280, 320), (300, 640, 320), (1024, 2560, 320), (9, 8192, 256), (100, 8192, 256)])
 def test_down_tile_128x128_matches_the_padded_256_row_tile(rows, k, n):
     runtime = get_hip_runtime()
     library = dw.build_gguf_q8_0_dense_wide(load=True)
@@ -53,7 +53,7 @@ def test_down_tile_128x128_matches_the_padded_256_row_tile(rows, k, n):
     np.testing.assert_array_equal(direct.view(np.uint32), padded.view(np.uint32))
 
 
-@pytest.mark.parametrize("rows,k,n", [(512, 320, 2560), (300, 320, 1280)])
+@pytest.mark.parametrize("rows,k,n", [(512, 320, 2560), (300, 320, 1280), (9, 256, 8192), (100, 256, 8192)])
 def test_up_with_a_converted_activation_matches_the_f32_input_tile(rows, k, n):
     runtime = get_hip_runtime()
     library = dw.build_gguf_q8_0_dense_wide(load=True)

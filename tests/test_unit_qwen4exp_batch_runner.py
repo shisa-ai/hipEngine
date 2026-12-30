@@ -19,6 +19,7 @@ tests pin the parts a device test cannot isolate cheaply.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from types import SimpleNamespace
 
@@ -696,16 +697,18 @@ class _FakeScreen:
         return None if self.found is None else np.array(self.found[:rows], dtype=np.int64)
 
 
-@pytest.mark.parametrize("rows,logits,found,heads", [
-    (2, False, (7, 8), ["screen"]),
-    (2, True, (7, 8), ["lm_head"]),  # Somebody samples and needs all logits.
-    (3, False, (7, 8, 9), ["lm_head", "argmax"]),  # More rows than the screen has room for.
-    (2, False, None, ["screen", "lm_head", "argmax"]),
+@pytest.mark.parametrize("production,rows,logits,found,heads", [
+    (True, 2, False, (7, 8), ["screen"]),
+    (True, 2, True, (7, 8), ["lm_head"]),  # Somebody samples and needs all logits.
+    (True, 3, False, (7, 8, 9), ["lm_head", "argmax"]),  # More rows than the screen has room for.
+    (True, 2, False, None, ["screen", "lm_head", "argmax"]),
+    (False, 2, False, (7, 8), ["lm_head", "argmax"]),  # Strict is the reference.
 ])
-def test_only_a_step_without_logits_uses_the_screened_head(monkeypatch, rows, logits, found, heads) -> None:
+def test_only_a_step_without_logits_uses_the_screened_head(
+        monkeypatch, production, rows, logits, found, heads) -> None:
     events = _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=3)
-    runner._screen = _FakeScreen(events, found)
+    runner._screen, runner.screened_head = _FakeScreen(events, found), production
     owners = [runner.admit(slot) for slot in range(rows)]
     result = runner.step([3] * rows, slots=list(range(rows)), owners=owners, capture_logits=logits)
     assert [event[0] for event in events if event[0] in ("screen", "lm_head", "argmax")] == heads
@@ -2156,3 +2159,32 @@ def test_each_request_of_a_check_taps_its_own_rows(monkeypatch) -> None:
     assert seen == [("a", 0x1000 + width, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
     runner.discard_check()
     assert not runner._taps
+
+
+def test_a_wide_pass_gets_its_memory_before_any_state_changes(monkeypatch) -> None:
+    """More rows than a small block run in the kernels of a prompt piece, if the plan has them."""
+
+    from hipengine.runtime.gguf_linear import Q8DenseWidePolicy
+
+    _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=20)
+    owners = [runner.admit(slot) for slot in range(20)]
+    allocated, wide = [], []
+    monkeypatch.setattr(runner_module, "wide_block_nbytes", lambda config, rows: rows)
+    monkeypatch.setattr(runner_module, "wide_block_kernels", lambda owner, rows, workspace: wide.append((rows, workspace.nbytes)) or contextlib.nullcontext())
+    monkeypatch.setattr(runner_module, "malloc", lambda nbytes, runtime: allocated.append(nbytes) or DeviceBuffer(0xF00000, nbytes))
+    runner.step([5] * 20, slots=range(20), owners=owners, capture_logits=False)
+    assert not allocated and not wide  # This plan has no wide kernels.
+    runner.q8_dense_wide_policy = Q8DenseWidePolicy(True, None)
+
+    def full(nbytes, runtime):
+        raise MemoryError("the device is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module, "malloc", full)
+        with pytest.raises(MemoryError):
+            runner.step([5] * 20, slots=range(20), owners=owners, capture_logits=False)
+    assert runner.poisoned_slots == ()
+    for rows in (20, 16, 17):
+        runner.step([5] * rows, slots=range(rows), owners=owners[:rows], capture_logits=False)
+    assert allocated == [20] and wide == [(20, 20), (17, 20)]

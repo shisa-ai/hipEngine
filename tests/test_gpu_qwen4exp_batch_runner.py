@@ -282,7 +282,7 @@ def _build_bundle(monkey, backend, config):
     weights, allocations = _build_weights(runtime, backend, config)
     table = fixture.FakePleTable()
     staging = Qwen4ExpPLEStagingRing.create(
-        table, row_capacity=16 * fixture.PLE_HEAD_COUNT, runtime=None
+        table, row_capacity=64 * fixture.PLE_HEAD_COUNT, runtime=None
     )
     resident = SimpleNamespace(
         plan=SimpleNamespace(config=config),
@@ -1425,15 +1425,51 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         stepped.close()
 
 
-@pytest.mark.parametrize("transport", ["hipgraph", "pm4"])
-def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport) -> None:
+def test_the_longest_chains_match_single_steps(two_qsa_model) -> None:
+    """Copied text has up to 32 rows in a check, all of which can be kept, before and after a write of the state."""
+
+    checked = _batch(two_qsa_model, slots=2, check_rows=64, max_positions=160)
+    stepped = _batch(two_qsa_model, slots=2, max_positions=160)
+    texts = np.random.default_rng(11).integers(1, fixture.VOCAB - 2, size=(2, 160)).tolist()
+    try:
+        owners = [checked.admit(slot) for slot in range(2)], [stepped.admit(slot) for slot in range(2)]
+        at, worst = [0, 0], 0.0
+        for widths, kept in (((1, 32), (1, 32)), ((32, 32), (32, 7)), ((9, 32), (5, 32)), ((32, 1), (1, 1)), ((32, 20), (31, 20))):
+            result = checked.check([(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]])
+                                    for slot in range(2)], capture_logits=True)
+            checked.commit_check(kept)
+            for slot in range(2):
+                for row in range(kept[slot]):
+                    alone = stepped.step([texts[slot][at[slot] + row]], slots=[slot], owners=[owners[1][slot]],
+                                         capture_logits=True)
+                    worst = max(worst, _max_abs(result.logits[result.first[slot] + row], alone.logits[0]))
+                at[slot] += kept[slot]
+        assert at == [70, 92]
+        left, right = (batch.step([5, 6], slots=[0, 1], owners=owned, capture_logits=True)
+                       for batch, owned in zip((checked, stepped), owners, strict=True))
+        print(f"chains vs steps: {worst:.3e}, step after them: {_max_abs(left.logits, right.logits):.3e}")
+        assert worst <= LOGIT_ATOL and _max_abs(left.logits, right.logits) <= LOGIT_ATOL
+        with pytest.raises(ValueError, match="at most 32 rows"):
+            checked.check([(0, owners[0][0], [5] * 33)])
+    finally:
+        checked.close()
+        stepped.close()
+
+
+@pytest.mark.parametrize("transport, fills", [("hipgraph", False), ("pm4", False), ("pm4", True)])
+def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport, fills) -> None:
     """Any rows of any slots at any position, from the recording of their shape: the same bits everywhere.
 
-    This small model fills a buffer in each step, which PM4 cannot hold, so there every shape is refused.
+    PM4 holds kernels only. A step that ``fills`` a buffer in another way is refused there, and runs as usual.
     """
 
     from hipengine.core.memory import free, malloc
+    from hipengine.runtime import qwen4_exp_runner as runner_module
     from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    if fills:
+        monkeypatch.setattr(runner_module, "_fill_zero",
+                            lambda ptr, nbytes, *, stream, runtime: runtime.memset_async(ptr, 0, nbytes, stream))
 
     monkeypatch.setattr(replay_module, "ROWS_CAPTURE_STEPS", 1)
     replayed = _batch(two_qsa_model, slots=3, check_rows=10)
@@ -1481,7 +1517,7 @@ def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, mon
             for left, right in zip(replayed.index_states, eager.index_states, strict=True):
                 assert left.cursor_host.tolist() == right.cursor_host.tolist()
         stats = replayed.graph_stats
-        if transport == "pm4":
+        if fills:
             assert replayed._step_replay.refused and not stats["step_capture"]
         else:
             assert stats["step_capture"] > 5 and stats["step_replay"] > 20
@@ -1564,3 +1600,43 @@ def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_mode
             assert _max_abs(together.logits[first:first + len(chains[slot])], alone[slot].logits) <= LOGIT_ATOL
     finally:
         batch.close()
+
+
+def test_scores_for_draws_are_the_logits_and_outlive_the_next_pass_until_a_token_is_chosen(two_qsa_model) -> None:
+    """Two runners take the same passes. One returns whole rows, the other lists for each request's temperature."""
+
+    whole, listed = (_batch(two_qsa_model, slots=3, check_rows=8) for _ in range(2))
+    try:
+        owners = [[batch.admit(slot) for slot in range(3)] for batch in (whole, listed)]
+        results = []
+        for tokens in ([3, 9, 27], [5, 6, 7]):
+            left = whole.step(tokens, slots=[2, 0, 1], owners=[owners[0][slot] for slot in (2, 0, 1)])
+            right = listed.step(tokens, slots=[2, 0, 1], owners=[owners[1][slot] for slot in (2, 0, 1)],
+                                capture_logits=(0.7, 1.0, 0.3))
+            np.testing.assert_array_equal(left.tokens, right.tokens)
+            for row, (scores, temperature) in enumerate(zip(right.logits, (0.7, 1.0, 0.3), strict=True)):
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                if scores.shortlist is not None:
+                    np.testing.assert_array_equal(scores.shortlist.scores, left.logits[row][scores.shortlist.ids])
+            results.append((left, right))
+            if len(results) == 1:
+                right.logits[1].settled = True
+        for row in (0, 2):  # The second pass has overwritten the first one's scores on the device.
+            np.testing.assert_array_equal(np.asarray(results[0][1].logits[row]), results[0][0].logits[row])
+        with pytest.raises(RuntimeError, match="overwritten"):
+            np.asarray(results[0][1].logits[1])
+        chains = {0: [3, 9, 27], 1: [4], 2: [8, 2]}
+        checks = [batch.check([(slot, owned[slot], chains[slot]) for slot in (2, 1, 0)], capture_logits=capture)
+                  for batch, owned, capture in ((whole, owners[0], True), (listed, owners[1], (0.4, 0.5, 0.6)))]
+        assert checks[0].first == checks[1].first
+        np.testing.assert_array_equal(checks[0].tokens, checks[1].tokens)
+        for first, slot, temperature in zip(checks[1].first, (2, 1, 0), (0.4, 0.5, 0.6), strict=True):
+            for row in range(first, first + len(chains[slot])):
+                scores = checks[1].logits[row]
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                np.testing.assert_array_equal(np.asarray(scores), checks[0].logits[row])
+        for batch in (whole, listed):
+            batch.discard_check()
+    finally:
+        for batch in (listed, whole):
+            batch.close()

@@ -170,6 +170,43 @@ def _parameter_value(text,schema):
         return text
 
 
+class Qwen4ExpTextStream:
+    """The text of an answer while the model writes it, up to the first tool call.
+
+    Yields ``(field, tool_index, name, text)``. Thinking has been split off before. From a call on it is ``buffered``:
+    the rest waits for ``Qwen4ExpToolParser.parse`` over the finished output. Space at both ends of the text is left out,
+    as it is there.
+    """
+
+    _MARKS = ("<tool_call>", "</tool_call>")
+    state = "text"
+
+    def __init__(self):
+        self.content,self.buffered,self._held = "",False,""
+
+    def feed(self,text):
+        if self.buffered:
+            return
+        text = self._held+text
+        starts = [text.index(mark) for mark in self._MARKS if mark in text]
+        self.buffered = bool(starts)
+        end = min(starts) if starts else len(text)-max(
+            (n for mark in self._MARKS for n in range(1,len(mark)) if text.endswith(mark[:n])),default=0)
+        end = len(text[:end].rstrip())
+        self._held = text[end:]
+        yield from self._say(text[:end])
+
+    def finish(self):
+        held,self._held = self._held,""
+        yield from self._say(held.rstrip())
+
+    def _say(self,text):
+        text = text if self.content else text.lstrip()
+        if text:
+            self.content += text
+            yield "content",-1,"",text
+
+
 class Qwen4ExpToolParser:
     name = "qwen4exp_xml_parameters"
     requires_declared_tools = True
@@ -182,6 +219,9 @@ class Qwen4ExpToolParser:
         "strict_tool_schema_prefix_anchor":False,
         "tool_call_close_repair":False,
     }
+
+    def tool_stream(self,names):
+        return Qwen4ExpTextStream()
 
     def parse_with_initial_reasoning(self,text,*,tools=None,initially_open=False):
         result = self.parse("<think>"+text if initially_open else text,tools=tools)

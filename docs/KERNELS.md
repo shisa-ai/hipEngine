@@ -243,6 +243,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `linear_attn/gdn.hip` | Gated delta recurrence, output normalization, and state snapshots. |
 | `runtime/state.hip` | Device token, position, graph, and commit bookkeeping. |
 | `sampling/sampler.hip` | Greedy and probabilistic token sampling and draft top-k selection. |
+| `sampling/shortlist.hip` | The tokens near the best score of each row and the weight of the whole row, for draws on the host. |
 | `smoke/smoke_add.hip` | Vector addition for build/runtime smoke tests. |
 
 ### GGUF projections and quantization
@@ -286,7 +287,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
 | `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
 | `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 16 rows, each expert in use read once. |
-| `quant/gguf_screened_head.hip` | Decode. The likeliest token of up to 16 rows from a sketch of a Q6_K output head, with exact products of the few tokens that can win. |
+| `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K output head, 16 rows at a time, with exact products of the few tokens that can win. |
 | `quant/gguf_k_wave.h` | The decoder and the reduction that `qwen4_exp_shared_experts` and `gguf_screened_head` share: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
 | `quant/gguf_dense_unpack.hip` | Prefill. Unpacks one Q4_K, Q5_K, Q6_K or Q8_0 matrix to FP16 in storage the runner lends, then multiplies with `linear/dense_f16_gemm`. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
@@ -597,7 +598,8 @@ hipengine/kernels/hip_gfx1100/
 │   ├── laguna_launch_batch.hip
 │   └── state.hip
 ├── sampling/
-│   └── sampler.hip
+│   ├── sampler.hip
+│   └── shortlist.hip
 ├── smoke/
 │   └── smoke_add.hip
 ├── speculative/
@@ -720,8 +722,8 @@ take the routes below.
 
 ## Screened output head
 
-`quant/gguf_screened_head.{hip,py}` finds the likeliest token after up to 16
-rows without reading the whole output head, for Q6_K heads of 2,048 features.
+`quant/gguf_screened_head.{hip,py}` finds the likeliest token after each row, 16 rows
+at a time, without reading the whole output head, for Q6_K heads of 2,048 features.
 The key `head_sketch / gguf_q6_k / two_signs_k2048` resolves to the class
 `HeadSketch`, which belongs to the weights: 130 MB for 248,320 tokens, made on the
 device by its first user (`hipengine/runtime/qwen4_exp_head.py`). Each user has a
@@ -732,12 +734,15 @@ of the signs gives each token an upper bound for its logit. The 64 best estimate
 are computed exactly, and the tokens whose bounds reach the best of them are looked at
 again with a second sign per weight. The few that are still left are computed
 exactly, with the bits of the one-row head. A bound lies 6.5 standard deviations
-above its estimate, so the result is that of the whole head but for about one
-token in 10^10. If a pass leaves more candidates than the list holds, the caller
-runs the whole head.
+above its estimate, so in theory the result is that of the whole head but for about
+one token in 10^10. Observed: no difference in 90,720 positions of real text
+(`scripts/qualify_screened_head.py`, on gfx1151). If a pass leaves more candidates
+than the list holds, the caller runs the whole head. That happens with random tokens
+and at uncertain positions in some languages, such as Thai and Korean.
 
-The Qwen4 batch runner uses it for steps and checks in which nobody asks for
-logits. Sampled requests need them, and so do all others in the same pass.
+The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
+which nobody asks for logits. Sampled requests need them, and so do all others in
+the same pass. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it.

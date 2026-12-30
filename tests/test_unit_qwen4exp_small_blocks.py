@@ -146,8 +146,9 @@ def test_batched_gdn_inputs_use_the_fused_kernel_in_a_small_block(monkeypatch, r
 
 
 @pytest.mark.parametrize("rows, parts", [
-    (1, [(1, 0)]), (8, [(8, 0)]), (9, [(7, 0), (2, 7)]), (16, [(8, 0), (8, 8)]), (17, [(17, 0)])])
-def test_the_output_head_of_nine_to_sixteen_rows_runs_in_two_parts(monkeypatch, rows, parts):
+    (1, [(1, 0)]), (8, [(8, 0)]), (9, [(7, 0), (2, 7)]), (16, [(8, 0), (8, 8)]), (17, [(8, 0), (7, 8), (2, 15)]),
+    (64, [(8, first) for first in range(0, 64, 8)])])
+def test_the_output_head_runs_in_parts_of_up_to_eight_rows(monkeypatch, rows, parts):
     seen = []
     monkeypatch.setattr(runtime, "launch_gguf_linear", lambda weight, x, out, count, k, n, **kwargs: seen.append(
         (count, (x - 1000) // (2048 * 4), (out - 9000) // (248320 * 4), kwargs["registered_variant"])))

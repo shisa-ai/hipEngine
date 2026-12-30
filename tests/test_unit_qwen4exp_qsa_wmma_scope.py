@@ -9,13 +9,12 @@ from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 
 
 @pytest.mark.parametrize('heads,rows,expected', [
-    (16, 1, False), (16, 511, False), (16, 512, True), (16, 513, True),
-    (16, 4089, True), (24, 33, True), (12, 1024, False),
+    (16, 1, False), (16, 8, False), (16, 9, True), (16, 512, True), (16, 4089, True), (24, 1, True), (24, 33, True),
+    (12, 1024, False),
 ])
 def test_wmma_scope_uses_chunk_not_total_context(heads, rows, expected):
     assert runtime.qsa_wmma_geometry_supported(
-        query_heads=heads, kv_heads=2, head_dim=256, compression_ratio=4,
-        context_tokens=8192, query_rows=rows,
+        query_heads=heads, kv_heads=2, head_dim=256, compression_ratio=4, context_tokens=8192, query_rows=rows,
     ) is expected
 
 

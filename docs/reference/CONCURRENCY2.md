@@ -2669,7 +2669,7 @@ pages and refuses those of another generation, codec or prompt.
       model/hardware production profile remains part of C2-6 default promotion.
 
 Exit: no admission/response/memory cliff at c2/c4/c8/c9/c16/c17/c32 and c1
-retains its direct route. A token-budget round rotates prefill by stable slot,
+retains its direct route. A token-budget round reads the shortest waiting prompt first,
 bounds prompt tokens, and then advances every due decode row exactly once.
 `ExecutionCompatibilityKey` includes backend, layout, kernel bundle, work class,
 context bucket, workspace, and physical widths. Lowering reports

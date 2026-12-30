@@ -44,8 +44,13 @@ that do not. The same file has what that takes:
   can end up with no draft in a pass, never with no row.
 - **`CycleCosts`** says what a pass costs by requests and rows. Take fixed
   proportions from a measurement, not live times, or answers differ from run to run.
-- **`DraftPace`** remembers what the drafts of a request yield and cost. It is
-  hopeful at first, and again after a while without drafts.
+  Beyond some number of rows most weights are read anyway, and a row more costs less
+  (`even`, `further`). `fits` keeps the passes to a few sizes, so that they run from
+  recordings.
+- **`DraftPace`** remembers what the drafts of a request yield and cost. A request
+  starts with what the last ones of the server saw (`common`), and the first one with
+  hope, which comes back after a while without drafts. Each request may try one draft
+  where nobody else drafts.
 - **`worth_drafting`** decides in each pass, for all requests together, who runs its
   drafter: those with which the product of all speeds is the highest. Total tokens
   are not enough, as easy text then slows down the others. Requests that wait for
@@ -82,8 +87,8 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | NemoChonk MTP | up to 7 | probability, up to 5; several requests share a pass of 8 rows |
 | Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 16 rows |
-| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 16 rows |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
+| Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` greedy use 15 when the block allows it. An explicit budget fixes the depth on both. |

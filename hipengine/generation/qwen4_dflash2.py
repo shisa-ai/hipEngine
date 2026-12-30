@@ -16,6 +16,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DEN
 from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
+from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
@@ -83,10 +84,10 @@ class Qwen4DFlash2Draft:
     def cost_beside(self, blocks):
         """The time of each of so many blocks that draft together, in rows of the target.
 
-        Radeon 8060S, UD-Q4_K_XL, where a row takes 2.9 ms: 3.5, 4.7, 7.1 and 12.2 ms for 1, 2, 4 and 8 blocks,
+        Radeon 8060S, UD-Q4_K_XL, where a row takes 2.1 ms: 3.5, 4.7, 7.1 and 12.2 ms for 1, 2, 4 and 8 blocks,
         and 5.5 ms for each where they run one after another.
         """
-        return 2.0 if self._first.batch is None else 0.42 + 0.8 / min(max(1, blocks), self.BLOCKS)
+        return 2.6 if self._first.batch is None else 0.6 + 1.0 / min(max(1, blocks), self.BLOCKS)
 
     def __init__(self, target, path, *, adaptive=False, lender=None):
         self.scored_tokens = None  # All of them.
@@ -99,7 +100,7 @@ class Qwen4DFlash2Draft:
         cfg, weights = (lender.model.config, None) if lender is not None else load_qwen4_dflash2(path, target.config)
         self.layers = cfg.target_layer_ids
         self.max_sequence_length = target.max_sequence_length
-        self.capacity = max(8, min(target.prefill_chunk_size, self.max_sequence_length))
+        self.capacity = max(CHAIN_ROWS, min(target.prefill_chunk_size, self.max_sequence_length))
         self.captured = {}
         self.held = 0  # Accepted rows at the start of the tap scratch that the context has not read yet.
         self.taps = MixedTaps({layer: partial(self.capture, layer) for layer in self.layers}, self.captured)
@@ -237,7 +238,7 @@ class Qwen4DFlash2Draft:
             raise RuntimeError('invalid DFlash2 capture for committed prefix')
         self.held += rows
         self.captured.clear()
-        if self.held + 8 > self.capacity:
+        if self.held + CHAIN_ROWS > self.capacity:
             self.read_held()
 
     def read_held(self):

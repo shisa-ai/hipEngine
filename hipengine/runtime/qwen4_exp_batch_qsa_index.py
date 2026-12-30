@@ -96,7 +96,7 @@ from __future__ import annotations
 import itertools
 import math
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,8 +116,10 @@ from hipengine.core.memory import (
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_pool_norm_rope_f32,
+    qwen4_exp_qsa_pool_rows_f32,
     qwen4_exp_qsa_scatter_index_key_device_position_f32,
     qwen4_exp_qsa_score_f32,
+    qwen4_exp_qsa_score_slots_h4_d128_f32,
     qwen4_exp_qsa_topk_expand_rows_f32_i64,
 )
 from hipengine.runtime.qwen4_exp_batch_state import (
@@ -898,31 +900,7 @@ class Qwen4ExpBatchQsaIndexState:
                 )
                 self.pooled_count_host[slot] = wanted
                 continue
-            if wanted <= first:
-                continue
-            qwen4_exp_qsa_pool_norm_rope_f32(
-                self.raw_keys.ptr,
-                self.member_indices.ptr
-                + (slot * self.complete_blocks + first)
-                * self.compression_ratio
-                * DType.INT32.itemsize,
-                self.block_starts.ptr
-                + (slot * self.complete_blocks + first) * DType.INT64.itemsize,
-                norm,
-                self.pooled_keys.ptr
-                + (slot * self.complete_blocks + first)
-                * self.index_dim
-                * DType.FP32.itemsize,
-                wanted - first,
-                self.compression_ratio,
-                self.index_dim,
-                rotate,
-                theta_value,
-                eps_value,
-                stream=stream,
-                runtime=self.runtime,
-            )
-            self.pooled_count_host[slot] = wanted
+            self._pool(slot, first, wanted, norm, rotate, theta_value, eps_value, stream)
 
         # Per-row score against that row's own slot keys (one dispatch per row).
         query_stride = self.index_heads * self.index_dim * DType.FP32.itemsize
@@ -962,6 +940,80 @@ class Qwen4ExpBatchQsaIndexState:
             stride=self.output_stride,
             slot_ids=active.slot_ids,
         )
+
+    def _pool(self, slot: int, first: int, wanted: int, norm: int, rotary_dim: int, theta: float, eps: float,
+              stream: int) -> None:
+        """Pool the complete blocks ``first`` to ``wanted - 1`` of ``slot``."""
+
+        if wanted <= first:
+            return
+        place = slot * self.complete_blocks + first
+        qwen4_exp_qsa_pool_norm_rope_f32(
+            self.raw_keys.ptr,
+            self.member_indices.ptr + place * self.compression_ratio * DType.INT32.itemsize,
+            self.block_starts.ptr + place * DType.INT64.itemsize,
+            norm,
+            self.pooled_keys.ptr + place * self.index_dim * DType.FP32.itemsize,
+            wanted - first, self.compression_ratio, self.index_dim, rotary_dim, theta, eps,
+            stream=stream, runtime=self.runtime,
+        )
+        self.pooled_count_host[slot] = wanted
+
+    def pool_backlog(self, slots: Iterable[int], *, key_norm_weight_ptr: int, rotary_dim: int, theta: float,
+                     eps: float = 1e-6, stream: int = 0) -> None:
+        """Pool what is complete in these slots before a step. Requests in the range of dense attention do without."""
+
+        self._require_open()
+        for slot in slots:
+            slot = self._require_slot(slot)
+            self._pool(slot, int(self.pooled_count_host[slot]), int(self.cursor_host[slot]) // self.compression_ratio,
+                       key_norm_weight_ptr, rotary_dim, theta, eps, stream)
+
+    @property
+    def selects_any_rows(self) -> bool:
+        """Whether ``select_rows_device`` has kernels for this shape."""
+
+        return (self.index_heads, self.index_dim) == (4, 128)
+
+    def select_rows_device(
+        self, prepared_queries_ptr: int, *, slots_ptr: int, scored_blocks: int, key_norm_weight_ptr: int,
+        rotary_dim: int, theta: float, eps: float = 1e-6, stream: int = 0,
+    ) -> Qwen4ExpBatchQsaDeviceSelection:
+        """The selection of every active row, short contexts included, with launches that do not depend on the rows.
+
+        Slots and positions come from device tables, so a recording of the launches fits any requests. A row
+        with no more complete blocks than the budget gets all of its positions. ``pool_backlog`` comes before,
+        and ``scored_blocks`` covers the longest row.
+        """
+
+        self._require_open()
+        active = self._require_active()
+        if not self.selects_any_rows:
+            raise NotImplementedError("selection for any rows needs four index heads of 128")
+        if not int(active.blocks.max()) <= scored_blocks <= self.complete_blocks:
+            raise ValueError(f"{scored_blocks} scored blocks do not cover {int(active.blocks.max())}")
+        positions = active.positions_device.ptr
+        qwen4_exp_qsa_pool_rows_f32(
+            self.raw_keys.ptr, self.member_indices.ptr, self.block_starts.ptr, key_norm_weight_ptr,
+            self.pooled_keys.ptr, positions, slots_ptr, active.rows, self.complete_blocks, self.compression_ratio,
+            self.index_dim, rotary_dim, theta, eps, stream=stream, runtime=self.runtime)
+        qwen4_exp_qsa_score_slots_h4_d128_f32(
+            prepared_queries_ptr, self.pooled_keys.ptr, self.scores.ptr, positions, slots_ptr, active.rows,
+            scored_blocks, self.complete_blocks, self.compression_ratio, stream=stream, runtime=self.runtime)
+        qwen4_exp_qsa_topk_expand_rows_f32_i64(
+            self.scores.ptr, positions, self.selected_positions.ptr, self.selected_counts.ptr, active.rows,
+            self.complete_blocks, self.output_stride, self.compression_ratio, self.block_budget,
+            stream=stream, runtime=self.runtime)
+        self.note_pooled(active.slot_ids)
+        return Qwen4ExpBatchQsaDeviceSelection(
+            counts_ptr=self.selected_counts.ptr, positions_ptr=self.selected_positions.ptr, rows=active.rows,
+            stride=self.output_stride, slot_ids=active.slot_ids)
+
+    def note_pooled(self, slots: Iterable[int]) -> None:
+        """A step of ``select_rows_device``, or its recording, has pooled every complete block of these slots."""
+
+        for slot in slots:
+            self.pooled_count_host[slot] = int(self.cursor_host[slot]) // self.compression_ratio
 
     def begin_rollback(self) -> Qwen4ExpBatchQsaIndexRollback:
         """Issue the single rollback token for the next speculative step.
@@ -1342,6 +1394,8 @@ def batch_qsa_index_call_table() -> dict[str, Callable[..., Any]]:
     return {
         "qsa_index_append": qwen4_exp_qsa_scatter_index_key_device_position_f32,
         "qsa_index_pool_norm_rope": qwen4_exp_qsa_pool_norm_rope_f32,
+        "qsa_index_pool_rows": qwen4_exp_qsa_pool_rows_f32,
         "qsa_index_score": qwen4_exp_qsa_score_f32,
+        "qsa_index_score_rows": qwen4_exp_qsa_score_slots_h4_d128_f32,
         "qsa_index_select": qwen4_exp_qsa_topk_expand_rows_f32_i64,
     }

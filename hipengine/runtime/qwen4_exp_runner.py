@@ -76,6 +76,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
     QSA_ORDERED_ROWS_VARIANT,
     QSA_SPLIT_VARIANT,
+    split_qsa_fits,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
@@ -121,6 +122,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
 )
 from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
+    LEAST_ROWS as LOOM_EXPERT_ROWS,
     LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.loom_verify import (
@@ -212,6 +214,8 @@ from hipengine.runtime.gguf_linear import (
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
     _wide_packed_key,
+    DENSE_WIDE_LEAST_ROWS,
+    batch_rowtile_session,
     dense_f16_gemm_session,
     dense_small_n_session,
     dense_unpack_session,
@@ -309,7 +313,7 @@ from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
     GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
-    dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
+    WIDE_BLOCK_PARTS_BYTES, dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
     wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
@@ -347,9 +351,9 @@ def launch_qwen4_exp_lm_head(
     weight: GGUFDeviceWeight, x_ptr: int, out_ptr: int, rows: int, in_features: int,
     out_features: int, *, stream: int = 0, runtime: HipRuntime | None = None,
 ) -> None:
-    """Project ``rows`` to the vocabulary. The kernels for a few rows end at 8, so 9 to 16 run in two parts."""
+    """Project ``rows`` to the vocabulary, in parts of up to 8 rows. The kernel for more takes 167 ms for 32 rows."""
 
-    for count, first in _small_block_parts(rows) if rows <= 16 else [(rows, 0)]:
+    for count, first in _small_block_parts(rows):
         launch_gguf_linear(
             weight, x_ptr + first * in_features * 4, out_ptr + first * out_features * 4, count,
             in_features, out_features, activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
@@ -365,11 +369,43 @@ _LOOM_VERIFY = contextvars.ContextVar('qwen4_loom_verify', default=None)
 @contextlib.contextmanager
 def _loom_prefill(owner, rows):
     enabled = getattr(owner, 'loom_q8_enabled', False)
-    token = _LOOM_PREFILL.set(owner if enabled and 128 <= rows <= 4096 else None)
+    token = _LOOM_PREFILL.set(owner if enabled and LOOM_EXPERT_ROWS <= rows <= 4096 else None)
     try:
         yield
     finally:
         _LOOM_PREFILL.reset(token)
+
+
+_WIDE_MIXERS = contextvars.ContextVar('qwen4_wide_mixers', default=False)
+
+
+@contextlib.contextmanager
+def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
+    """Run a shared pass of more rows than a small block with the kernels of a prompt piece, as the owner's plan has them.
+
+    ``workspace`` holds a converted activation and the parts of a split projection, see ``wide_block_nbytes``.
+    """
+
+    token = _WIDE_MIXERS.set(bool(owner.gr_wide))
+    try:
+        with (_loom_prefill(owner, rows), q8_dense_wide_policy_session(resolve_q8_dense_wide_policy(owner)),
+              wide_f16_activation_session(workspace_ptr=workspace.ptr, workspace_nbytes=workspace.nbytes,
+                                          streamk_nbytes=WIDE_BLOCK_PARTS_BYTES),
+              wide_f16_pair_session(bool(owner.dense_f16_pair_enabled)),
+              dense_f16_gemm_session(owner.dense_f16_gemm_variants)):
+            yield
+    finally:
+        _WIDE_MIXERS.reset(token)
+
+
+@contextlib.contextmanager
+def _small_piece(owner, rows):
+    """Read a piece of up to 16 tokens with the kernels of a shared step, where the plan has F16 projections anyway."""
+    if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:
+        yield
+        return
+    with small_block_kernels(owner, rows), batch_rowtile_session(rows):
+        yield
 
 
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
@@ -437,6 +473,9 @@ def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, head
     if not is_registered(key):
         return None
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+WIDE_MIXER_ROWS = DENSE_WIDE_LEAST_ROWS  # From here on a residual mixer runs in its fused and wide kernels.
 
 
 def try_qwen4_exp_gdn_coeff_pair(
@@ -3428,13 +3467,16 @@ def qsa_flash_prefill_selected(
 
 def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim,
                             *, split_sparse=False):
-    if not (1 <= rows <= 8 and 1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
-            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+    if not 1 <= rows <= 8:
         return None
-    if split_sparse and stride >= 128:
+    if split_sparse and split_qsa_fits(
+            block_size=block_size, query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim, stride=stride):
         split = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
         if is_registered(split):
             return split
+    if not (1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
+            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+        return None
     key = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_ROWS_VARIANT)
     return key if is_registered(key) else None
 
@@ -3666,8 +3708,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             kv_heads=kv_heads,
             head_dim=head_dim,
             compression_ratio=index_state.compression_ratio,
-            context_tokens=start + count,
-            query_rows=count,
+            context_tokens=start + count, query_rows=count,
         )
     )
     if qsa_wmma:
@@ -4350,6 +4391,16 @@ def _qwen4_exp_gr_small_m_wmma_route(
     return selected_down, selected_up, split_k
 
 
+def _fill_zero(ptr: int, nbytes: int, *, stream: int, runtime: HipRuntime) -> None:
+    """Clear 4-byte words on ``stream``. A recording holds kernels only, so there a kernel does it."""
+
+    if RECORDING.get():
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
+        clear_q5_counters(ptr, nbytes // 4, stream=stream, runtime=runtime)
+    else:
+        runtime.memset_async(ptr, 0, nbytes, stream)
+
+
 def run_qwen4_exp_gr_read(
     residual_ptr: int,
     norm_weight_ptr: int,
@@ -4381,12 +4432,13 @@ def run_qwen4_exp_gr_read(
     ``gr_wave_scale`` and ``gr_dpp_reduction`` are the owning runner's
     plan-published GR-up decisions (see :func:`gr_wave_scale` and
     :func:`gr_dpp_reduction`). They select only inside the fused-up branch, at
-    rows>256 and four branches, and only after ``gr_wide`` and the iu8 route
+    at least ``WIDE_MIXER_ROWS`` rows and four branches, and only after ``gr_wide`` and the iu8 route
     have declined: those two preempt the branch, so a published wide or iu8
     route leaves the DPP and wave-scale owners unselected rather than
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
+    gr_wide = gr_wide or _WIDE_MIXERS.get()
     down_fused_weights = (
         down_weight.spec.quant_key == "gguf_q8_0"
         and "raw" in down_weight.allocations
@@ -4815,9 +4867,7 @@ def run_qwen4_exp_gr_read(
         )
     if inject_weight is None:
         if stream:
-            active_runtime.memset_async(
-                scratch.inject_logits.ptr, 0, rows * branches * 4, stream
-            )
+            _fill_zero(scratch.inject_logits.ptr, rows * branches * 4, stream=stream, runtime=active_runtime)
         else:
             active_runtime.memset(scratch.inject_logits.ptr, 0, rows * branches * 4)
     elif norm_inject:
@@ -6259,7 +6309,7 @@ def _qwen4_exp_gr_wave_scale_key(
     :func:`gr_wave_scale`) and ``dpp`` is its plan-published DPP decision (see
     :func:`gr_dpp_reduction`). Neither is a process-wide switch, so an unbound
     caller keeps the fused exact parent. The guards stay dispatch-time: a read
-    at or below 256 rows, or off four branches, selects nothing.
+    below ``WIDE_MIXER_ROWS`` rows, or off four branches, selects nothing.
 
     DPP is an exact replacement for the wave-scale owner, so it preempts a
     published wave-scale owner. The wave-scale owner stays the first fallback
@@ -6270,7 +6320,7 @@ def _qwen4_exp_gr_wave_scale_key(
     this selector never widens or re-routes them.
     """
 
-    if rows <= 256 or branches != 4:
+    if rows < WIDE_MIXER_ROWS or branches != 4:
         return key
     if not published and not dpp:
         return key
@@ -6292,7 +6342,7 @@ def _qwen4_exp_gr_k256_full_rows_key(
     """Select the exact DPP sibling for complete native rank-256 tiles."""
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or not 256 < rows <= 4096
+        or not WIDE_MIXER_ROWS <= rows <= 4096
         or rows % 4 != 0
         or (low_rank, hidden, branches) != (256, 2048, 4)
     ):
@@ -6316,7 +6366,7 @@ def _qwen4_exp_gr_k320_full_rows_key(
     """
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or rows <= 256
+        or rows < WIDE_MIXER_ROWS
         or rows % 4 != 0
         or branches != 4
         or low_rank != 320
@@ -6355,7 +6405,7 @@ def _qwen4_exp_gr_wide_enabled(
     below them, and no process key selects this leaf. The UD-Q4_K_XL recovery
     keeps it off; that composition repair campaign was closed on 2026-11-07.
     """
-    return rows > 256 and low_rank % 64 == 0 and published
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and published
 
 
 _GR_F16_DIRECT = contextvars.ContextVar("qwen4_exp_gr_f16_direct", default=True)
@@ -6373,7 +6423,7 @@ def gr_f16_direct(enabled: bool):
 
 def _qwen4_exp_gr_f16_direct_enabled(rows: int, low_rank: int) -> bool:
     """Exact direct launches, subject to each caller's workspace/consumer guards."""
-    return rows > 256 and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
 
 
 @contextlib.contextmanager
@@ -6592,7 +6642,7 @@ def _qwen4_exp_gr_f16_mirror_enabled() -> bool:
 
 
 def _qwen4_exp_gr_up_sigmoid_mean_enabled(rows: int) -> bool:
-    return rows > 256
+    return rows >= WIDE_MIXER_ROWS
 
 
 def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> bool:
@@ -6610,7 +6660,7 @@ def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> b
 def _qwen4_exp_gr_sigmoid_mean_fused(rows: int) -> bool:
     """Select the exact launch-contracted GR epilogue in its measured row range."""
 
-    return rows <= 256
+    return rows < WIDE_MIXER_ROWS
 
 
 @contextlib.contextmanager
@@ -7080,7 +7130,7 @@ def gr_wide(owner: Any, enabled: bool):
     The runner field is the owner: the profile binder publishes the plan's
     route to it, the constructor and clone inheritance can set it, and this
     scope is one way a gate arm names the other route for the work it measures.
-    The rows>256 and low_rank%64==0 guards stay at the dispatch consumer.
+    The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch consumer.
     """
 
     targets = _gr_owner_targets(owner)
@@ -7101,7 +7151,7 @@ def gr_wide(owner: Any, enabled: bool):
 
 
 # GR-up DPP reduction. The production UD plan publishes the exact DPP sibling
-# for the rows>256/four-branch fused GR-up read; the binder publishes that
+# for the wide/four-branch fused GR-up read; the binder publishes that
 # decision to the owning runner, and the dispatch-time selector keeps the row
 # and branch guards with the wave-scale owner as its first fallback and the
 # fused exact parent below it. It is request-local state, so a diagnostic arm
@@ -7129,7 +7179,7 @@ def gr_dpp_reduction(
 
     The runner field is the owner: the profile binder publishes the plan's
     decision to it, the constructor and clone inheritance copy it, and this
-    scope is how a gate arm names the other route. The rows>256 and branch==4
+    scope is how a gate arm names the other route. The ``WIDE_MIXER_ROWS`` and branch==4
     guards and the DPP-to-wave-scale-to-parent fallback stay at the dispatch.
     """
 
@@ -8351,7 +8401,7 @@ def _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k, verify
 
 def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, stream, runtime):
     owner = _LOOM_PREFILL.get()
-    if (owner is None or not 128 <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
+    if (owner is None or not LOOM_EXPERT_ROWS <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
             or scratch.group_gate_up.nbytes < TASK_BYTES):
         return False
     gate, up, down = (weights[name] for name in ('expert_gate', 'expert_up', 'expert_down'))
@@ -8835,11 +8885,7 @@ def run_qwen4_exp_moe(
                    and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
                                          stream, active_runtime))
     def clear_counters(buffer):
-        if RECORDING.get():
-            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
-            clear_q5_counters(buffer.ptr, buffer.nbytes // 4, stream=stream, runtime=active_runtime)
-        else:
-            active_runtime.memset_async(buffer.ptr, 0, buffer.nbytes, stream)
+        _fill_zero(buffer.ptr, buffer.nbytes, stream=stream, runtime=active_runtime)
 
     if shared_experts is not None:
         sort_lanes, shared_gate_up, shared_expert_down = shared_experts
@@ -12249,14 +12295,14 @@ class Qwen4ExpGGUFResidentModelRunner:
     gr_wave_scale: bool = False
     # The GR-up wide tile is the owning runner's plan decision: the F16 route
     # composition publishes it on, and every other plan publishes the fused
-    # exact parent. The rows>256 and low_rank%64==0 guards stay at the dispatch
+    # exact parent. The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch
     # consumer, so a published route never widens below them, and a diagnostic
     # arm binds this field on the runner it measures.
     gr_wide: bool = False
     # GR-up DPP reduction, published by the profile binder from the plan's own
     # ``qwen4exp_rows_gt256_gr_up`` row: True on the plan that selects the exact
     # DPP sibling, False on every plan that keeps the wave-scale owner. The
-    # dispatch-time selector keeps the rows>256/branch==4 guards, preempts the
+    # dispatch-time selector keeps the ``WIDE_MIXER_ROWS``/branch==4 guards, preempts the
     # wave-scale owner only when both are published, and falls back DPP ->
     # wave-scale -> fused exact parent. A diagnostic scope may outrank it.
     gr_dpp_reduction: bool = False
@@ -14408,9 +14454,8 @@ class Qwen4ExpGGUFResidentModelRunner:
                 prefetcher.close()
                 ple_prefetch["prefetch"] = None
         if yield_layers:
-            # Final hidden readback and head projection run outside the last layer window.
             self.runtime.device_synchronize()
-            yield 'prefill_layers_complete'
+            yield 0
             invalidate_f16_mirror()
         if last_layer_consumed_rows == ():
             self.position += count
@@ -14454,7 +14499,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 # Complete the residual before returning to the scheduler.
                 flush_pending(residual_ptr)
                 self.runtime.device_synchronize()
-                yield None
+                yield len(cfg.layer_types) - layer
                 invalidate_f16_mirror()
             deferred: list = []
             if layer in cfg.ple_layers:
@@ -14803,6 +14848,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 self._wide_f16_activation_context(),
                 _loom_prefill(self, size),
                 _qwen4_exp_q8_tile_scope(self),
+                _small_piece(self, size),
             ):
                 chunk_kwargs = dict(
                     capture_hidden_seeds=capture_hidden_seeds and hidden_seed_consumer is None,
@@ -14874,19 +14920,21 @@ class Qwen4ExpGGUFResidentModelRunner:
             ),
         )
 
-    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, final_chunk=True, **kwargs):
+    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, finish_seconds=0.0,
+                                 final_chunk=True, **kwargs):
         """Advance prepared prompt work to a quiescent layer boundary.
 
         The saved Python context isolates dispatch sessions while suspended.
         Device state and scratch remain owned by this request's staging runner.
         A layer cannot be interrupted; the time budget is a target, not a bound.
+        A piece that ends within ``finish_seconds``, judged by the pace of its
+        layers so far, goes on to its end: every turn more costs its request a
+        pass of the others.
         """
         tokens = tuple(int(token) for token in token_ids)
         if time_budget_seconds is None:
-            # Narrow prompt tails use the non-wide dispatch family. Spend less
-            # time before peer decode there; preserve longer shares for dense
-            # chunks to avoid making prompt completion switch-bound.
-            time_budget_seconds = 0.08 if len(tokens) < 257 else 0.15
+            # A Radeon 8060S reads 1,000 tokens in 0.4 s. The others wait no longer for them than in two turns together.
+            time_budget_seconds, finish_seconds = 0.15, 0.4
         if not math.isfinite(time_budget_seconds) or time_budget_seconds <= 0:
             raise ValueError("prefill time budget must be finite and positive")
         self._require_open()
@@ -14901,12 +14949,13 @@ class Qwen4ExpGGUFResidentModelRunner:
         context, steps, expected = pending
         if tokens != expected:
             raise ValueError("resumed prefill must name the same prompt chunk")
-        started = time.perf_counter()
+        started, ran = time.perf_counter(), 0
         try:
             while True:
-                boundary = context.run(next, steps)
-                if (boundary == "prefill_layers_complete"
-                        or time.perf_counter() - started >= time_budget_seconds):
+                left = context.run(next, steps)  # Layers that this piece still has to go through.
+                ran += 1
+                spent = time.perf_counter() - started
+                if left and spent >= time_budget_seconds and spent * (1 + left / ran) > finish_seconds:
                     return None
         except StopIteration as done:
             self._pending_prefill_append = None

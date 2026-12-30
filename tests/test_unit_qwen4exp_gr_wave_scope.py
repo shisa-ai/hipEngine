@@ -16,13 +16,13 @@ DPP = "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
 
 @pytest.mark.parametrize("published", [False, True])
 @pytest.mark.parametrize("stale", ["0", "1"])
-@pytest.mark.parametrize("rows,branches", [(64, 4), (256, 4), (257, 4), (513, 4), (512, 2)])
+@pytest.mark.parametrize("rows,branches", [(1, 4), (8, 4), (9, 4), (64, 4), (513, 4), (512, 2)])
 def test_selector_uses_published_choice(monkeypatch, published, stale, rows, branches):
     monkeypatch.setenv(ENV, stale)
     monkeypatch.setattr(module, "is_registered", lambda key: True)
     selected = module._qwen4_exp_gr_wave_scale_key(
         BASE, rows=rows, branches=branches, published=published)
-    assert selected.variant == (WAVE if published and rows > 256 and branches == 4 else BASE.variant)
+    assert selected.variant == (WAVE if published and rows >= 9 and branches == 4 else BASE.variant)
 
 
 @pytest.mark.parametrize("published", [False, True])

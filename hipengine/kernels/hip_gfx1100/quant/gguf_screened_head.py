@@ -104,7 +104,8 @@ class HeadSketch(_Owner):
 class ScreenedHead(_Owner):
     """The launches that find likely tokens with a sketch, and their scratch for up to ``rows`` rows at once.
 
-    They run kernels only, always the same for a number of rows, so they can be recorded.
+    They run kernels only, always the same for a number of rows, so they can be recorded. More than
+    ``SCREENED_HEAD_ROWS`` rows run one part after the other, each with results of its own.
     """
 
     ROOM = 1 << 19  # Tokens that the first sign may leave in a pass: about 600 per input, and 79,000 at most seen.
@@ -112,12 +113,14 @@ class ScreenedHead(_Owner):
     DRAFT_DEVIATIONS = 1.0  # The same for proposals: 99.9% of the best 16 are found, and the target checks them.
 
     def __init__(self, sketch: HeadSketch, rows: int) -> None:
-        if not 1 <= rows <= SCREENED_HEAD_ROWS:
-            raise ValueError(f"a screened head takes 1 to {SCREENED_HEAD_ROWS} rows")
+        if rows < 1:
+            raise ValueError("a screened head needs at least one row")
         super().__init__(sketch.runtime)
         self.sketch, self.rows = sketch, int(rows)
         try:
-            sizes, self._most_kept = self._sizes(sketch.vocabulary, self.rows)
+            sizes, self._most_kept = self._sizes(sketch.vocabulary, min(self.rows, SCREENED_HEAD_ROWS))
+            self._result_bytes = sizes[8]
+            sizes[8] *= (self.rows + SCREENED_HEAD_ROWS - 1) // SCREENED_HEAD_ROWS
             (self._queries, self._upper, self._nominees, self._exact, self._results, self._kept,
              self._logits) = map(self._own, sizes[4:])
             self._list = self._own(self.ROOM * 4)
@@ -125,10 +128,10 @@ class ScreenedHead(_Owner):
             self.close()
             raise
 
-    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int) -> None:
+    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0) -> None:
         sketch = self.sketch
         self._call("", (x_ptr, *sketch.pointers, self._queries.ptr, self._upper.ptr, self._nominees.ptr,
-                        self._exact.ptr, self._list.ptr, self._kept.ptr, self._results.ptr, *lists),
+                        self._exact.ptr, self._list.ptr, self._kept.ptr, self._results.ptr + part * self._result_bytes, *lists),
                    (sketch.bits, sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
 
     def launch(self, x_ptr: int, rows: int, *, stream: int = 0) -> None:
@@ -136,7 +139,9 @@ class ScreenedHead(_Owner):
 
         if not 1 <= rows <= self.rows:
             raise ValueError(f"this screened head has room for {self.rows} rows, got {rows}")
-        self._launch(x_ptr, rows, self.DEVIATIONS, (0, 0, 0), stream)
+        for part, first in enumerate(range(0, rows, SCREENED_HEAD_ROWS)):
+            self._launch(x_ptr + first * _FEATURES * 4, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
+                         (0, 0, 0), stream, part)
 
     def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0) -> None:
         """Write the 16 likeliest tokens after each input, best first, as ``int32`` and their FP32 logits.
@@ -145,8 +150,9 @@ class ScreenedHead(_Owner):
         in parts.
         """
 
-        for first in range(0, rows, self.rows):
-            self._launch(x_ptr + first * _FEATURES * 4, min(self.rows, rows - first), self.DRAFT_DEVIATIONS,
+        most = min(self.rows, SCREENED_HEAD_ROWS)
+        for first in range(0, rows, most):
+            self._launch(x_ptr + first * _FEATURES * 4, min(most, rows - first), self.DRAFT_DEVIATIONS,
                          (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
 
     @property
@@ -161,13 +167,15 @@ class ScreenedHead(_Owner):
         The caller then needs the full head.
         """
 
-        words = np.empty(SCREENED_HEAD_ROWS * 3 + 2, dtype=np.uint32)
+        parts = (rows + SCREENED_HEAD_ROWS - 1) // SCREENED_HEAD_ROWS
+        words = np.empty((parts, self._result_bytes // 4), dtype=np.uint32)
         copy_device_to_host(host_array_ptr(words), self._results, words.nbytes, runtime=self.runtime)
-        self.candidates, left = int(words[2 * SCREENED_HEAD_ROWS]), words[2 * SCREENED_HEAD_ROWS + 2:][:rows]
+        self.candidates = int(words[:, 2 * SCREENED_HEAD_ROWS].max())
+        left = words[:, 2 * SCREENED_HEAD_ROWS + 2:][:, :SCREENED_HEAD_ROWS].reshape(-1)[:rows]
         self.left = int(left.sum())
         if self.candidates > self.ROOM or int(left.max()) > self._most_kept:
             return None
-        return (~words[:2 * rows:2]).astype(np.int64)
+        return (~words[:, :2 * SCREENED_HEAD_ROWS:2].reshape(-1)[:rows]).astype(np.int64)
 
 
 def register_gguf_screened_head_kernels(*, replace: bool = False) -> None:

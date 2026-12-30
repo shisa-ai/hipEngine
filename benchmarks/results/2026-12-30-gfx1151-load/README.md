@@ -2,7 +2,7 @@
 
 Ryzen AI Max+ 395, `gfx1151`, TheRock 10.2, `hipengine serve`, measured with
 [`scripts/load_bench.py`](../../../scripts/load_bench.py) and its fresh prompts. Each cell is one window
-of 12 s or 3 s per request, whichever is longer, after all requests have begun to answer. Greedy, at most
+of 12 s or 3 s per request, whichever is longer, after each of the first requests has had its answer. Greedy, at most
 192 tokens per answer. Every pair is tok/s with drafts / without. It counts all tokens that arrive in the
 window, while new prompts are read in between.
 
@@ -22,7 +22,9 @@ Edits have prompts of about 800 tokens, documents of 4,200 to 4,900. Reasoning o
 | 16 |  | 137 / 141 |  |  | 87 / 83 |
 
 The recorded coding session, eight turns with the whole history each time (answers of about 20 tokens, so
-this is mostly prompt reading): one session 22.8 / 24.2, four side by side 24.5 / 25.5.
+this is mostly prompt reading): one session 22.8 / 24.2, four side by side 24.5 / 25.5. In these runs the tools
+were declared without arguments, as the recording has them, and the output grammar then allows only empty calls.
+Later runs declare the arguments of the recorded calls and cannot be compared with these.
 
 ## NemoChonk Nano, MXFP4
 

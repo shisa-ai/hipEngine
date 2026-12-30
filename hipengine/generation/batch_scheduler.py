@@ -1017,7 +1017,8 @@ class ResidentBatchScheduler:
         self._reclaimed_total = 0
         self._work_counts: Counter[str] = Counter()
         self._recent_completed: deque[CompletedRequest] = deque(maxlen=1024)
-        self._prefill_round_robin_slot = 0
+        self._prefill_turn = 0
+        self._last_prefill_id: int | None = None
 
     @property
     def pending_count(self) -> int:
@@ -1244,40 +1245,44 @@ class ResidentBatchScheduler:
                 )
         return None
 
-    def next_round_robin_prefill_work(
+    def next_waiting_prefill_work(
         self,
         *,
         chunk_size: int,
         ready: Callable[[int], bool] | None = None,
         quantum: Callable[[RequestState, int], int] | None = None,
     ) -> WorkItem | None:
-        """Emit one fair quantum. The owner may shorten but not extend it."""
+        """The next piece of a prompt. The owner may shorten but not extend it.
+
+        The shortest rest goes first, as turns in rotation would end all prompts late. A prompt that has begun
+        only gives way to one of less than half its rest. Every fourth turn belongs to the request that waits the
+        longest, so that short prompts cannot hold up a long one for good.
+        """
 
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
-        for offset in range(self.capacity):
-            slot = (self._prefill_round_robin_slot + offset) % self.capacity
-            slot_state = self.active_batch.slots[slot]
-            if slot_state is None or not slot_state.active:
-                continue
-            request = self.active_batch.requests[slot_state.request_id]
-            if request.remaining_prefill <= 0:
-                continue
-            if ready is not None and not ready(request.request_id):
-                continue
-            limit = int(chunk_size)
-            if quantum is not None:
-                limit = quantum(request, chunk_size)
-                if not 0 < int(limit) <= int(chunk_size):
-                    raise ValueError(
-                        "prefill quantum must be positive and within the chunk budget"
-                    )
-            self._prefill_round_robin_slot = (slot + 1) % self.capacity
-            return self._take_prefill_work(
-                request.request_id,
-                chunk_size=int(limit),
-            )
-        return None
+        active = set(self.active_batch.active_request_ids)
+        waiting = [  # In the order in which they were admitted.
+            request for request_id, request in self.active_batch.requests.items()
+            if request_id in active and request.remaining_prefill > 0 and (ready is None or ready(request_id))
+        ]
+        if not waiting:
+            return None
+        turn = self._prefill_turn + 1
+        if turn % 4 == 0:
+            chosen = waiting[0]
+        else:
+            chosen = min(waiting, key=lambda request: request.remaining_prefill * (
+                1 if request.request_id == self._last_prefill_id else 2))
+        limit = int(chunk_size)
+        if quantum is not None:
+            limit = quantum(chosen, chunk_size)
+            if not 0 < int(limit) <= int(chunk_size):
+                raise ValueError(
+                    "prefill quantum must be positive and within the chunk budget"
+                )
+        self._prefill_turn, self._last_prefill_id = turn, chosen.request_id
+        return self._take_prefill_work(chosen.request_id, chunk_size=int(limit))
 
     def defer_prefill_work(self, work: WorkItem, request_ids: Sequence[int]) -> None:
         """Keep an unfinished bounded segment out of decode readiness.

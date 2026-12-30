@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Sequence
 
+import numpy as np
+
 from hipengine.chat.qwen4_exp import GeneratedTextStream, decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
@@ -17,7 +19,7 @@ from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, visible_tokens
 from hipengine.generation.sampling import (
     RowSamplingState, SamplingMode, plan_sampler, row_sampling_state,
-    select_token, supports_native_gpu_sampling,
+    select_listed_token, select_token, supports_native_gpu_sampling,
 )
 from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP, _RequestRetired
@@ -42,6 +44,7 @@ from hipengine.generation.qwen4_exp_multimodal import (
     render_qwen4_exp_multimodal_prompt,
 )
 from hipengine.generation.logprobs import token_bytes_for_id
+from hipengine.generation.row_scores import RowScores, draw_temperatures
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -61,6 +64,7 @@ from hipengine.loading.qwen4_exp_materialize import (
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.runtime.qwen4_exp_batch_check import check_kernels
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
+from hipengine.speculative.draft_policy import DraftPace
 from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
 
 
@@ -610,15 +614,14 @@ class Qwen4ExpGGUFTextGenerator:
         # decode tick or the AR batch step. Fair alternation still prefilled
         # one request to completion before the next, so a short request that
         # arrived behind a long prompt waited for its whole prefill. The
-        # token-budget round rotates prefill chunks across requests and steps
+        # token-budget round reads a chunk of the shortest prompt and steps
         # every decoding row in the same round; its prefill budget is this
-        # runner's admitted chunk, including the per-slice limit. The smaller
-        # decode-active round budget still bounds prefill when decode is due.
+        # runner's admitted chunk, including the per-slice limit. Also beside
+        # decoding rows, as a chunk gives way between its layers.
         return {
             "prefill_decode_policy": "token_budget",
             "max_prefill_chunk_tokens": int(self.runner.prefill_chunk_size),
             "round_prefill_token_budget": int(self.runner.prefill_chunk_size),
-            "decode_prefill_token_budget": min(1024, int(self.runner.prefill_chunk_size)),
             "round_decode_row_budget": max(32, int(self._configured_resident_capacity)),
         }
 
@@ -640,8 +643,6 @@ class Qwen4ExpGGUFTextGenerator:
         if sampling_state is not None:
             native_sample = getattr(result, "native_sample", None)
             if native_sample is not None:
-                import numpy as np
-
                 token_id = int(native_sample.token_id)
                 if grammar is not None:
                     if not np.isfinite(native_sample.logit):
@@ -671,12 +672,20 @@ class Qwen4ExpGGUFTextGenerator:
             params = request if request.eos_token_id is not None else replace(
                 request, eos_token_id=self.tokenizer.eos_token_id,
             )
-            scores = result.logits if grammar is None else grammar.mask_logits(result.logits)
+            scores, sampled = result.logits, None
             token_text = lambda token: self.tokenizer.decode((int(token),), skip_special=False)
-            sampled = select_token(scores, params, sampling_state, token_text_for_id=token_text)
             if grammar is not None:
-                import numpy as np
-                if not np.isfinite(scores[sampled.token_id]):
+                if isinstance(scores, RowScores):
+                    sampled = select_listed_token(scores.shortlist, params, sampling_state,
+                                                  token_text_for_id=token_text, allows=grammar.allowed_tokens().__getitem__)
+                if sampled is None:
+                    scores = grammar.mask_logits(np.asarray(scores))
+            if sampled is None:
+                sampled = select_token(scores, params, sampling_state, token_text_for_id=token_text)
+            if isinstance(result.logits, RowScores):
+                result.logits.settled = True
+            if grammar is not None:
+                if scores is not result.logits and not np.isfinite(scores[sampled.token_id]):
                     raise ValueError("thinking close token violates output grammar")
                 grammar.accept_token(sampled.token_id)
             if sampling_state.has_token_text_constraint:
@@ -1421,6 +1430,7 @@ class Qwen4ExpResidentServingRunner(
         self._rows: dict[int, _Qwen4ExpServingRow] = {}
         self._outputs: dict[int, GenerationOutput] = {}
         self._all_runners = [generator.runner]
+        self._draft_pace = DraftPace()  # What the drafts of the last requests yielded, for new ones to start with.
         self._available = [generator.runner]
         # Full-model AR decode batch. ``_ar_batch_mode`` is pinned at the first
         # prepare() so one serving runner never mixes the c1 step path and the
@@ -1606,11 +1616,6 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if owner is None or (row.mtp_budget and not owner.checks_drafts):
             return False
-        if row.grammar is not None and not row.mtp_budget:
-            # Plain grammar rows select on their c1 runner with device masks;
-            # the shared AR batch has no grammar-mask sampling path. Grammar
-            # rows with an MTP provider keep their existing speculative route.
-            return False
         return bool(owner.fits(self._row_extent(row)))
 
     def _native_sampling_available(self, row) -> bool:
@@ -1786,7 +1791,11 @@ class Qwen4ExpResidentServingRunner(
         # A wider round can finish the suspended append and use the rest of
         # its planned slice, but must not cut through an in-flight append.
         pending = getattr(row.runner, "_pending_prefill_append", None)
-        return planned if pending is None else min(cap, max(planned, len(pending[2])))
+        if pending is not None:
+            return min(cap, max(planned, len(pending[2])))
+        # What follows a boundary of the stored prompts is another piece, with a turn of its own.
+        run = row.prompt_run
+        return planned if run is None else max(1, run.take(row.prefill_tokens_seen, planned))
 
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         if not commit:
@@ -2082,7 +2091,6 @@ class Qwen4ExpResidentServingRunner(
         if owner is None:
             raise RuntimeError("Qwen4Exp AR batch step without a batch owner")
         sampling = []
-        capture_logits = False
         any_native_sampling = False
         for row, _ in rows:
             if getattr(row, "native_sampling", False):
@@ -2093,12 +2101,16 @@ class Qwen4ExpResidentServingRunner(
                 any_native_sampling = True
             else:
                 sampling.append(None)
-                capture_logits = capture_logits or row.controlled
-        step_kwargs = {
-            # One readback serves the whole row set: a host-controlled row
-            # needs its full logits, a greedy row only the committed argmax.
-            "capture_logits": capture_logits,
-        }
+        if any_native_sampling:
+            non_native = [row for row, _ in rows if not getattr(row, "native_sampling", False)]
+            capture_logits = draw_temperatures(non_native) if non_native else False
+            if isinstance(capture_logits, list):
+                # Keep one temperature per batch row; native-sampled rows are
+                # marked settled by the owner and are never read back to host.
+                capture_logits = draw_temperatures([row for row, _ in rows])
+        else:
+            capture_logits = draw_temperatures([row for row, _ in rows])
+        step_kwargs = {"capture_logits": capture_logits}
         if any_native_sampling:
             step_kwargs["native_sampling"] = sampling
         results = owner.step(

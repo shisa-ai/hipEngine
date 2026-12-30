@@ -119,11 +119,11 @@ DENSE_WIDE_STREAMK_SYMBOL = (
 def dense_wide_streamk_slots_needed(rows: int, in_features: int, out_features: int) -> int:
     """Return the slot bytes needed for the stream-K route, or 0 if ineligible.
 
-    Eligibility is geometry-only: prefill row counts in [128, 1024], a flat
+    Eligibility is geometry-only: prefill row counts in [9, 1024], a flat
     tile grid below the 40-CTA part, at least two K-tiles, and a valid K step.
     The same plan is mirrored by the runner's scratch reservation.
     """
-    if rows < 128 or rows > _WGP_BUILD_MAX_ROWS:
+    if rows < 9 or rows > _WGP_BUILD_MAX_ROWS:
         return 0
     if in_features <= 0 or in_features % K_TILE != 0 or out_features <= 0:
         return 0
