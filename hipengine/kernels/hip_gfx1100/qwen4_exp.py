@@ -95,6 +95,8 @@ def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
          k.gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out),
         ('linear', 'gguf_q6_k', k.Q6_VOCAB_FIXED_DECODE_VARIANT,
          k.gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out),
+        ('linear', 'gguf_q8_0', k.Q8_FIXED_DECODE_VARIANT,
+         k.gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out),
         ('linear', 'gguf_q8_0', k.Q8_BLOCK_STAGE_PREFILL_VARIANT,
          k.gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out),
         ('linear', 'gguf_q8_0', k.Q8_FIXED_PREFILL_VARIANT,
