@@ -118,9 +118,10 @@ class LagunaGGUFGenerator:
             )
         config = laguna_gguf_config_from_metadata(self.weight_index)
         longest = int(config.context_length)
-        self.context_length = (
-            self._default_context(config) if self.context_length is None else int(self.context_length)
-        )
+        self._context_requested = self.context_length is not None
+        self.context_length = int(self.context_length) if self._context_requested else longest
+        self._slots = max(1, int(self.server_plain_ar_max_active_requests))
+        self._fit_context()
         if not 0 < self.context_length <= longest:
             raise ValueError(f"Laguna context_length must be within [1, {longest}], the model's own length")
         self.tokenizer = LagunaGGUFTokenizer.from_gguf_info(self.weight_index)
@@ -168,6 +169,7 @@ class LagunaGGUFGenerator:
             if self._speculative_provider is not None:
                 raise RuntimeError("a speculative provider is already attached")
             self._speculative_provider = provider
+            self._fit_context()
 
     def bind_repacked_cache_source_sha256(self, sha256: str) -> None:
         """Require a source-bound sibling cache before later target loading."""
@@ -247,15 +249,30 @@ class LagunaGGUFGenerator:
             add_generation_prompt=bool(add_generation_prompt),
         )
 
-    def _default_context(self, config: Any) -> int:
-        # Sliding layers keep only their window. Every slot has a history of its own.
+    def declare_serving_capacity(self, max_active_requests: int | None) -> None:
+        if max_active_requests is not None:
+            self._slots = max(1, int(max_active_requests))
+            self._fit_context()
+
+    def _fit_context(self) -> None:
+        """Without a requested length, take what fits. Runs again as slots and drafter get known."""
+
+        if self._context_requested:
+            return
+        config = laguna_gguf_config_from_metadata(self.weight_index)
+        # Every slot has a history of its own, and so does the request that drafts.
+        histories, weights = self._slots, weight_file_bytes(self.model_path)
+        if self._speculative_provider is not None:
+            histories += 1
+            weights += weight_file_bytes(self._speculative_provider.config.draft_model)
+        # Sliding layers keep only their window.
         per_token = sum(
             2 * config.head_count_kv * (config.key_length + config.value_length)
             for layer in config.layer_types if layer == "full_attention"
         )
-        return default_context_length(
-            config.context_length, per_token * max(1, int(self.server_plain_ar_max_active_requests)),
-            weight_file_bytes(self.model_path), at_least=min(4096, int(config.context_length)),
+        self.context_length = default_context_length(
+            config.context_length, per_token * histories, weights,
+            at_least=min(4096, int(config.context_length)),
         )
 
     def prepare(

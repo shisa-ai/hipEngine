@@ -1162,17 +1162,32 @@ def test_context_goes_up_to_the_length_of_the_model_and_defaults_to_what_fits(ge
         with pytest.raises(ValueError, match=r"within \[1, 262144\]"):
             build(length)
 
-    def default(free_gib):
+    def default(free_gib, slots=None, draft=False):
         monkeypatch.setattr(sizing, "get_hip_runtime", lambda: SimpleNamespace(
             mem_get_info=lambda: (free_gib << 30, 128 << 30)))
-        return build(None).context_length
+        built = build(None)
+        built.declare_serving_capacity(slots)
+        if draft:
+            built.attach_speculative_provider(SimpleNamespace(
+                config=SimpleNamespace(draft_model="draft"), generate_detailed=print,
+                stream_detailed=print, capabilities=print, close=print))
+        return built.context_length
 
     # A token takes 4 KiB in each of 12 layers, for each of two slots, and half the memory beside
     # the weights and 4 GiB is for them. The rest of the memory may be short of 4,096.
-    monkeypatch.setattr(laguna_gguf, "weight_file_bytes", lambda path: 70 << 30)
+    monkeypatch.setattr(laguna_gguf, "weight_file_bytes", lambda path: (2 if path == "draft" else 70) << 30)
     assert default(98) == (12 << 30) // (2 * 12 * 4096)
+    assert default(98, slots=4) == default(98) // 2
+    assert default(90, slots=1) == (8 << 30) // (12 * 4096)
+    # A request that drafts keeps a history beside those of the slots.
+    assert default(98, draft=True) == (11 << 30) // (3 * 12 * 4096)
     assert default(128) == 262_144
     assert default(70) == 4_096
+
+    # A requested length stays.
+    built = build(100_000)
+    built.declare_serving_capacity(64)
+    assert built.context_length == 100_000
 
 
 def test_int8_scale_settings_do_not_refuse_a_bf16_request(generator) -> None:
