@@ -732,9 +732,11 @@ of the signs gives each token an upper bound for its logit. The 64 best estimate
 are computed exactly, and the tokens whose bounds reach the best of them are looked at
 again with a second sign per weight. The few that are still left are computed
 exactly, with the bits of the one-row head. A bound lies 6.5 standard deviations
-above its estimate, so the result is that of the whole head but for about one
-token in 10^10. If a pass leaves more candidates than the list holds, the caller
-runs the whole head.
+above its estimate, so in theory the result is that of the whole head but for about
+one token in 10^10. Observed: no difference in 90,720 positions of real text
+(`scripts/qualify_screened_head.py`, on gfx1151). If a pass leaves more candidates
+than the list holds, the caller runs the whole head. That happens with random tokens
+and at uncertain positions in some languages, such as Thai and Korean.
 
 The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
 which nobody asks for logits. Sampled requests need them, and so do all others in
