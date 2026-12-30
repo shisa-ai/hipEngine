@@ -395,6 +395,17 @@ The canonical gap outside decode fell from 0.475 to 0.160 s. Across all matched 
 
 The handoff column averages 26 transitions on the warm code prompt under HIP graph tracing. The wall column covers the full PM4 rotation. The 77.8 µs reduction in the trace did not carry over in full. All five variants matched the 42 outputs, 1,179 rounds and 1,029 trees. Separate tests compared accepted cache rows and taps against chain verification at four prefix lengths, including noncontiguous paths and ambiguous siblings.
 
+### Read adjacent compact weight words together
+
+**Keep the current layout.** Grouping words along the input dimension reduced the INT8 kernel's weight loads from 32 per lane to 16 or eight. It did not reduce the bytes read. On the warm W7900 code trace, target projections took 21.858 ms/round at `4b7f291014`, 21.838 with pairs and 21.861 with groups of four.
+
+Each layout ran against its own control in two `fast` sessions with the drafter attached. Both won all three speculative passes but missed the 0.30% threshold. Ordinary decode needs adjacent output columns instead: the compiler replaced one vector read with four scalar reads. All speculative and ordinary outputs matched their respective controls.
+
+| Words per column | Speculative wall (s) | Median paired gain | Ordinary decode (ms/token) |
+| --- | ---: | ---: | ---: |
+| [Two](../../benchmarks/experiments/2026-12-30-glimmer-code-pair-snjeNbFTPJTs.md) | 43.778 → 43.722 | 0.131% | 27.053 → 27.225 |
+| [Four](../../benchmarks/experiments/2026-12-30-glimmer-code-quad-m9h50HlJuwbu.md) | 43.914 → 43.802 | 0.239% | 27.049 → 27.923 |
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
