@@ -246,6 +246,16 @@ def test_the_likeliest_drafts_get_the_rows_of_a_full_pass():
     assert result.accept_result.target_cursor_deltas == (1, 3)
 
 
+def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeypatch):
+    f = _cycle_fixture(room=32)
+    seen = []
+    from hipengine.generation import qwen4_exp_serving_mixed as mixed
+    real = mixed.rows_to_check
+    monkeypatch.setattr(mixed, "rows_to_check", lambda *args, **kwargs: seen.append(kwargs["most"]) or real(*args, **kwargs))
+    f.native._execute_mixed_cycle(f.plan)
+    assert seen == [mixed.CHECK_ROWS]
+
+
 def test_a_finished_request_without_a_drafter_takes_no_row():
     f = _cycle_fixture(ar_max_tokens=2)
     result = f.native._execute_mixed_cycle(f.plan)

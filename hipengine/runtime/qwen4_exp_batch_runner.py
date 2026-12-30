@@ -1108,6 +1108,7 @@ class Qwen4ExpGGUFBatchRunner:
         # A step has one row per slot. With ``check_rows`` a pass may check that
         # many rows of drafts, several per slot.
         self.row_capacity = max(slots, int(check_rows))
+        self._builds_check = int(check_rows) > 0
         self._taps: dict[int, Callable[[int, int, int], None]] = {}
         self._last_residual: DeviceBuffer | None = None
         self.max_positions = positions
@@ -1359,7 +1360,7 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
-        if self.row_capacity > self.state_slots:
+        if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
                 cfg, backend=self.backend, rows=self.row_capacity, slots=self.state_slots,
                 gdn_states=self.gdn_states, ple_state=self.ple_state, runtime=self.runtime)

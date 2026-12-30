@@ -1425,6 +1425,28 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         stepped.close()
 
 
+def test_a_runner_with_as_many_slots_as_rows_still_checks_drafts(two_qsa_model) -> None:
+    """The slots of a wide server fill the rows only when all of them are in use."""
+
+    batch = _batch(two_qsa_model, slots=6, check_rows=6)
+    try:
+        assert batch.check_rows == 6
+        owners = {slot: batch.admit(slot) for slot in (1, 4)}
+        alone = batch.check([(1, owners[1], [3, 9, 27])], capture_logits=True)
+        batch.commit_check([2])
+        assert batch.position(1) == 2 and batch.position(4) == 0
+        full = batch.check([(4, owners[4], [3, 9, 27]), (1, owners[1], [27, 5])], capture_logits=True)
+        batch.discard_check()
+        assert _max_abs(full.logits[full.first[0]:full.first[0] + 3], alone.logits) <= LOGIT_ATOL
+    finally:
+        batch.close()
+    plain = _batch(two_qsa_model, slots=6)
+    try:
+        assert plain.check_rows == 0
+    finally:
+        plain.close()
+
+
 def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_model) -> None:
     """The rows of one request do not depend on who else is checked in the pass."""
 

@@ -23,6 +23,7 @@ output, so a duplicated or dropped publication fails.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -365,6 +366,77 @@ def test_cancelled_peer_rolls_back_the_pass_then_the_survivor_reuses_its_slot(mo
         assert (peer_slot, reused[1]) in lifecycle.fake.release_calls
     finally:
         lifecycle.close()
+
+
+def test_the_others_go_on_when_the_only_drafting_request_is_cancelled_beside_an_arrival(monkeypatch):
+    """The pass loses its last drafter while a third request still waits for its first token."""
+
+    lifecycle = _Lifecycle(monkeypatch, capacity=3)
+    try:
+        token = GenerationCancellationToken()
+        # Three tokens leave no room for a draft in the second pass, so the group decodes plainly.
+        drafting = lifecycle.submit_speculative((1, 2), max_tokens=5, cancellation_token=token)
+        peer = lifecycle.submit_plain((3, 4), max_tokens=9)
+        for _ in range(12):
+            lifecycle.poll()
+            if len(lifecycle.native._row(drafting).generated_ids) == 4:
+                break
+        else:
+            raise AssertionError("the drafting request never came to its last token")
+        arrival = lifecycle.submit_plain((5, 6), max_tokens=4)
+        lifecycle.poll()  # reads the prompt of the arrival
+        assert not lifecycle.native._row(arrival).generated_ids
+
+        def cancel(target):
+            assert target.request_ids == (drafting, peer) and target.candidate_counts == (0, 0)
+            lifecycle.on_verify = None
+            token.cancel()
+
+        lifecycle.on_verify = cancel
+        lifecycle.poll_until_complete((peer, arrival))
+        assert lifecycle.on_verify is None and lifecycle.passes[-1].aborted
+        assert lifecycle.output(drafting).finish_details.cancelled
+        for request_id, count in ((peer, 9), (arrival, 4)):
+            output = lifecycle.output(request_id)
+            assert len(output.generated_token_ids) == count
+            lifecycle.assert_published_once(request_id, output)
+    finally:
+        lifecycle.close()
+
+
+@pytest.mark.parametrize("drafts", [True, False])
+@pytest.mark.parametrize("max_tokens", [3, 4, 5, 7])
+def test_a_stream_ends_with_the_report_of_the_complete_answer(monkeypatch, max_tokens, drafts):
+    """Whether the last token comes from a pass with drafts, from one without, or from a pass where others draft."""
+
+    from hipengine.generation.engine_service import EngineService
+
+    def request(prompt, tokens):
+        return GenerationRequest(prompts=(prompt,), max_tokens=tokens, temperature=0.0, top_p=1.0, ignore_eos=True)
+
+    lifecycle = _Lifecycle(monkeypatch, capacity=2)
+    service = EngineService(lifecycle.driver, idle_wait_seconds=0.0)
+
+    def wait_for_the_second_request(_):
+        lifecycle.on_verify = None
+        end = time.monotonic() + 5
+        while service._commands.empty() and time.monotonic() < end:
+            time.sleep(0.0005)
+
+    lifecycle.on_verify = wait_for_the_second_request
+    try:
+        service.submit_speculative_child(request((1, 2), 12))
+        if drafts:
+            handle = service.submit_speculative_child(request((3, 4), max_tokens), streaming=True)
+        else:
+            handle, = service.submit_children((request((3, 4), max_tokens),), streaming=True)
+        last = list(handle.iter_chunks())[-1]
+        report = handle.result().telemetry.diagnostics
+        assert last.finish_details.reason == "length"
+        assert report["physical_target_rows"] > 0
+        assert last.telemetry.diagnostics == report
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("terminal", ["eos", "stop"])

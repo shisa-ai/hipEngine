@@ -7,6 +7,7 @@ import time
 
 from hipengine.chat.qwen4_exp import decode_generated_text
 from hipengine.generation.decode_groups import decode_work_subset
+from hipengine.generation.qwen4_exp_ar_batch import CHECK_ROWS
 from hipengine.generation.qwen4_exp_mtp_stages import (
     Qwen4ExpMTPProposal, Qwen4ExpMTPTargetRows, consume_proposal_rows,
 )
@@ -239,8 +240,10 @@ class Qwen4ExpServingMixed:
 
         from hipengine.generation.qwen4_exp_gguf import _token_finish
         entries, ar_tokens, ar_finishes = [], {}, {}
+        # A server with more slots could check more rows, but what those cost is not measured.
+        most = max(len(rows), min(CHECK_ROWS, batch.check_rows))
         choose_drafters(
-            [row.drafts for row in rows if row.mixed_mtp], requests=len(rows), most=batch.check_rows,
+            [row.drafts for row in rows if row.mixed_mtp], requests=len(rows), most=most,
             waiting=sum(not row.generated_ids for row in self._rows.values()))
         for row, count in zip(rows, plan.candidate_counts, strict=True):
             self._check_request_live(row)
@@ -265,7 +268,7 @@ class Qwen4ExpServingMixed:
         drafting = [entry for entry in entries if entry.offer is not None]
         counts = rows_to_check(
             [(entry.offer, entry.row.drafts.cost) for entry in drafting],
-            requests=len(entries), most=batch.check_rows)
+            requests=len(entries), most=most)
         for entry, count in zip(drafting, counts, strict=True):
             entry.candidates = tuple(entry.offer.tokens[:count])
         return entries, ar_tokens, ar_finishes
@@ -371,6 +374,9 @@ class Qwen4ExpServingMixed:
         plan_reasons = dict(zip(plan.request_ids, getattr(plan, 'reasons', ()) or ()))
         for row in rows:
             entry = by_request.get(row.request_id)
+            if entry is not None:
+                row.mixed_widths[width] = row.mixed_widths.get(width, 0) + 1
+                row.mixed_target_rows += target_rows
             if row.mixed_mtp:
                 acceptance = accepted[row.request_id]
                 tokens, count = acceptance.tokens, acceptance.accepted
@@ -421,9 +427,6 @@ class Qwen4ExpServingMixed:
             kept = 0 if entry is None else entry.kept
             target_deltas.append(kept)
             provider_deltas.append(kept if row.mixed_mtp else 0)
-            if entry is not None:
-                row.mixed_widths[width] = row.mixed_widths.get(width, 0) + 1
-                row.mixed_target_rows += target_rows
         self._mixed_passes = getattr(self, '_mixed_passes', 0) + 1
         accepted_by_request = dict(zip(plan.request_ids, accept_counts, strict=True))
         self._last_mixed_pass = dict(
@@ -485,6 +488,8 @@ class Qwen4ExpServingMixed:
                 return None
             ready_set = set(ready)
             mixed = self._mixed_k0_decode(decode_work_subset(work, ready))
+            if mixed is None:
+                return None  # The last drafting request was cancelled, and nothing has run yet.
             remaining = tuple(rid for rid in work.request_ids if rid not in ready_set)
             rest = self.decode_batch(decode_work_subset(work, remaining), commit=True)
             return (*mixed, *rest)

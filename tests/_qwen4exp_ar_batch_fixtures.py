@@ -396,6 +396,9 @@ class FakeMTPProvider:
     def close(self):
         self.draft.close()
 
+    def capabilities(self):
+        return {}
+
     def _validate_sampling(self, request):
         del request
 
