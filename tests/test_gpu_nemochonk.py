@@ -1554,7 +1554,7 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
         nemochonk.CopyDrafts, "propose",
         lambda self, generated, limit, *, first=None: tuple(copies.get(len(generated), ()))[:limit],
     )
-    monkeypatch.setattr(nemochonk.CopyDrafts, "observe", lambda self, accepted: seen.append(accepted))
+    monkeypatch.setattr(nemochonk.CopyDrafts, "observe", lambda self, accepted, checked: seen.append(accepted))
     seen = []
 
     def run(probabilities, *, default):
@@ -1601,6 +1601,78 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
     # An explicit depth holds for copies.
     copied, widths = run([], default=False)
     assert copied == expected and max(map(int, widths)) == 3
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+@pytest.mark.parametrize("count", [2, 3, 5, 8])
+def test_requests_that_draft_side_by_side_share_one_pass(tmp_path: Path, monkeypatch, count: int, temperature: float):
+    """Its few rows go to the likeliest drafts of all, and every request gets the text of plain decoding."""
+
+    from hipengine.generation import nemochonk
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner, NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    rng = np.random.default_rng(count)
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "draft_probabilities",
+                        lambda self, rows: rng.choice([0.2, 0.6, 0.9, 0.99], size=rows).tolist())
+    monkeypatch.setattr(NemochonkDeviceRunner, "verification_rows", property(lambda self: 8))
+    texts, observed = {}, []
+
+    def copy(self, generated, limit, *, first=None):
+        """Sometimes the text that will follow, or that with a mistake in it."""
+        self.confidence = 0.97
+        text = next((t for t in texts.values() if len(t) > len(generated) and t[:len(generated)] == tuple(generated)), ())
+        copied = list(text[len(generated):][:limit]) if rng.random() < 0.3 else []
+        if copied and rng.random() < 0.5:
+            copied[rng.integers(len(copied))] = 1
+        return tuple(copied)
+
+    passes = []
+    forward = NemochonkDeviceRunner.forward_batch
+
+    def counted(self, segments, **kwargs):
+        if kwargs.get("return_hidden") and kwargs.get("all_logits"):
+            passes.append([len(segment.token_ids) for segment in segments])
+        return forward(self, segments, **kwargs)
+
+    generator = nemochonk.NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK, backend="hip_gfx1151",
+        context_length=256)
+    generator.speculative_candidate_budget, generator.speculative_candidate_budget_is_default = 3, True
+    adapter = SubmitPollTextGenerator(generator, capacity=8, config=EngineLoopConfig(max_active_requests=8))
+    try:
+        requests = [GenerationRequest(
+            prompts=(tuple(range(5 + 3 * i, 17 + 3 * i)),), max_tokens=20 + 7 * i, temperature=temperature, top_p=1.0,
+            seed=i, ignore_eos=True) for i in range(count)]
+        for index, request in enumerate(requests):
+            texts[index] = adapter.generate_detailed(request)[0].generated_token_ids
+        monkeypatch.setattr(nemochonk.CopyDrafts, "propose", copy)
+        monkeypatch.setattr(nemochonk.CopyDrafts, "observe",
+                            lambda self, accepted, checked=None: observed.append((accepted, checked)))
+        monkeypatch.setattr(NemochonkDeviceRunner, "forward_batch", counted)
+        submissions = [adapter.submit_speculative_detailed(request) for request in requests]
+        for _ in range(4000):
+            if all(adapter.generation_complete(submission) for submission in submissions):
+                break
+            adapter.poll(max_ticks=1)
+        outputs = [adapter.take_result(submission)[0] for submission in submissions]
+    finally:
+        adapter.close()
+        generator.close()
+    assert [output.generated_token_ids for output in outputs] == list(texts.values())
+    together = [rows for rows in passes if len(rows) > 1]
+    assert together and max(map(sum, together)) == 8 and max(map(len, together)) == count
+    if count < 8:  # Not everybody has the same number of rows, and copies were right and wrong.
+        assert any(len(set(rows)) > 1 for rows in together)
+        assert any(right == checked for right, checked in observed) and any(right < checked for right, checked in observed)
+    # Nobody has gone over to plain decoding for good.
+    assert all(output.telemetry.diagnostics["specdec2_mtp2"]["first_fallback_position"] is None for output in outputs)
 
 
 @pytest.mark.parametrize("temperature", [0.0, 0.8])  # The verifier on the device, and on the host.
@@ -6108,15 +6180,15 @@ def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_
     generator = NemochonkGenerator(
         model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
         backend="hip_gfx1151", context_length=128)
-    first, second, third = (
+    first, second, third, last = (
         GenerationRequest(prompts=(prompt,), max_tokens=24, temperature=0.0, top_p=1.0, ignore_eos=True)
-        for prompt in (tuple(range(5, 17)), tuple(range(20, 32)), tuple(range(40, 52))))
+        for prompt in (tuple(range(5, 17)), tuple(range(20, 32)), tuple(range(40, 52)), tuple(range(60, 72))))
     unasked = lambda request, **fields: replace(request, speculative_mtp_automatic=True, **fields)
     drafts = lambda output: (output.telemetry.diagnostics or {}).get("specdec2_mtp2")
     adapter = None
     try:
         adapter = SubmitPollTextGenerator(
-            generator, capacity=3, config=EngineLoopConfig(max_active_requests=3, max_prefill_chunk_tokens=16))
+            generator, capacity=4, config=EngineLoopConfig(max_active_requests=4, max_prefill_chunk_tokens=16))
 
         def finish(submission):
             for _ in range(400):
@@ -6125,21 +6197,21 @@ def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_
                 adapter.poll(max_ticks=1)
             raise AssertionError("the request stalled")
 
-        plain = [adapter.generate_detailed(request)[0].generated_token_ids for request in (first, second, third)]
+        plain = [adapter.generate_detailed(request)[0].generated_token_ids for request in (first, second, third, last)]
         alone = finish(adapter.submit_speculative_detailed(unasked(first)))
         assert alone.generated_token_ids == plain[0]
         assert drafts(alone)["cycles"] >= 1 and drafts(alone)["first_fallback_position"] is None
         for asks in (False, True):
-            pair = [adapter.submit_speculative_detailed(unasked(request)) for request in (first, second)]
-            for _ in range(4):
+            group = [adapter.submit_speculative_detailed(unasked(request)) for request in (first, second, third)]
+            for _ in range(5):
                 adapter.poll(max_ticks=1)
-            pair.append(adapter.submit_speculative_detailed(third if asks else unasked(third)))
-            outputs = [finish(submission) for submission in pair]
+            group.append(adapter.submit_speculative_detailed(last if asks else unasked(last)))
+            outputs = [finish(submission) for submission in group]
             assert [output.generated_token_ids for output in outputs] == plain
-            for output in outputs[:2]:  # They drafted until the third came.
+            for output in outputs[:3]:  # They drafted until the last came.
                 assert (drafts(output)["first_fallback_position"] or 0) > 1
-            assert bool(drafts(outputs[2])) == asks
-            assert not asks or drafts(outputs[2])["first_fallback_position"] is None
+            assert bool(drafts(outputs[3])) == asks
+            assert not asks or drafts(outputs[3])["first_fallback_position"] is None
         # Drafting cannot serve this one, and nobody asked for it.
         scored = finish(adapter.submit_speculative_detailed(unasked(first, logprobs=True)))
         assert scored.generated_token_ids == plain[0] and scored.token_logprobs and not drafts(scored)

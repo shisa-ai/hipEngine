@@ -700,7 +700,7 @@ reply. Send tool results back with the matching `tool_call_id`.
   [Images in a conversation](#images-in-a-conversation). The first image loads
   Pixtral.
 - **Drafting:** on `gfx1151`, a greedy request uses the built-in draft head while
-  at most two requests run. Set `"speculative_mtp": true` to use it for other
+  at most three requests run. Set `"speculative_mtp": true` to use it for other
   requests, or `false` to turn it off. Leave it out for grammar constraints
   (tools, JSON), JSON close forcing and logprobs: those use ordinary decoding.
 - **Capacity:** the default context is the model's 1,048,576 tokens or
