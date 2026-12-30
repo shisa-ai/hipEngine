@@ -324,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "kind": "hipengine_load_bench", "schema_version": 1, "engine": args.engine, "pattern": args.pattern,
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit(),
-        "command": shlex.join(sys.argv), "server": args.start, "arms": arms, "request": base,
+        "command": shlex.join(sys.argv).replace(str(Path.home()), "~"), "server": args.start, "arms": arms, "request": base,
         "tokens": args.tokens, "prompts_sha256": hashlib.sha256(PROMPTS.read_bytes()).hexdigest(), "cells": [],
     }
     try:
