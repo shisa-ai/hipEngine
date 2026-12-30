@@ -102,6 +102,20 @@ def project_swiglu_bf16(scratch, gate, up, out, rows, hidden, outputs, *, stream
     (runtime or get_hip_runtime()).check(int(fn(scratch, gate, up, out, hidden, outputs, stream)))
 
 
+def project_narrow_batch_bf16(scratch, segments, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Project equal-width compact matrices with the single reader's sixteen partials."""
+    _validate_projection(rows, hidden, outputs)
+    count = len(segments)
+    if rows > 16 or outputs > 1024 or not 2 <= count <= 16:
+        raise ValueError('expected up to 16 rows and two to sixteen narrow projections')
+    weights, dests = zip(*segments)
+    if len(set(dests)) != count or not set(dests).isdisjoint((scratch, *weights)):
+        raise ValueError('expected separate output planes')
+    fn = signed_kernel_fn(_library(), 'uniform_narrow_batch_bf16', (_P, _P, _P, _I, _I, _I, _I, _P), _I)
+    (runtime or get_hip_runtime()).check(int(fn(scratch, (_P * count)(*weights), (_P * count)(*dests),
+                                               count, rows, hidden, outputs, stream)))
+
+
 def project_group_bf16(scratch, segments, rows, hidden, *, stream=0, runtime=None):
     """Project two to four compact matrices sharing a prepared 16-row input."""
     count = len(segments)
@@ -160,6 +174,8 @@ for variant, kernel in (
 ):
     register(KernelKey('hip_gfx1100', 'linear', UNIFORM_WMMA, variant), kernel, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_group', UNIFORM_WMMA, RESIDENT_VARIANT), project_group_bf16, replace=True)
+register(KernelKey('hip_gfx1100', 'linear_narrow_batch', UNIFORM_WMMA, RESIDENT_VARIANT),
+         project_narrow_batch_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_swiglu', UNIFORM_WMMA, RESIDENT_VARIANT), project_swiglu_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', RESIDENT_VARIANT), project_t16_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear', 'gguf_q4_k_t16_v1', 'uniform_int8_f32'), project_t16, replace=True)

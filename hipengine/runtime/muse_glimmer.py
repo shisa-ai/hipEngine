@@ -127,6 +127,9 @@ class UniformVerifier:
     prepare_conv: Callable | None = None
     conv_add_norm: Callable | None = None
     prepare_attention: Callable | None = None
+    project_narrow: Callable | None = None
+    append_keys: Callable | None = None
+    draft_candidates: Callable | None = None
 
     def project_for(self, weight):
         """The workspace is shared; a weight's byte order selects its reader."""
@@ -274,6 +277,9 @@ class MuseGlimmerResidentSession:
             self._uniform_workspace = UniformVerifier(
                 prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n,
                 project_group=optional('linear_group', variant),
+                project_narrow=optional('linear_narrow_batch', variant),
+                append_keys=optional('dflash_head_rmsnorm_rotary', 'muse_glimmer_draft_keys', 'bf16'),
+                draft_candidates=optional('dflash2_selector', 'bf16_candidates', 'bf16'),
                 prepare_silu=optional('quantize', 'silu_group_int8'),
                 prepare_norm=optional('quantize', 'norm_group_int8'),
                 prepare_attention=optional('attention_decode', 'muse_glimmer_gated_int8', 'bf16'),

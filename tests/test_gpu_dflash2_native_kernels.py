@@ -261,6 +261,66 @@ def test_top16_preserves_thread_order_on_ties(_dflash2_lib, _runtime, vocab, top
         _free_all(_runtime, bufs)
 
 
+@pytest.mark.parametrize('vocab', [4096, 8191, 8192, 8193, 202048, 262144])
+def test_bf16_candidates_preserve_ties_across_chunks(hip_test_target_arch, _dflash2_lib, _runtime, vocab):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('requires the gfx1100 compact drafter')
+    from hipengine.kernels.registry import resolve
+
+    candidates = resolve(backend='hip_gfx1100', layer='dflash2_selector', quant='bf16', variant='bf16_candidates')
+    rng = np.random.default_rng(3427)
+    rows, width, rank = 5, 256, 8
+    x = rng.integers(-4, 5, (rows, vocab)).astype('f')
+    x[0, 253::256] = 15
+    x[1] = -0.
+    x[1, ::512] = 0.
+    x[2, ::3] = -np.inf
+    x[2, 1::7] = np.nan
+    x[4, -16:] = 11
+    x[3] = -np.inf
+    x[3, -9:] = 1
+    ids = np.arange(vocab)
+    expected = np.full((rows, 16), np.iinfo(np.int32).max, np.int32)
+    unary = np.full((rows, 16), -np.finfo('f').max, 'f')
+    for i, row in enumerate(x):
+        live = ids[row > -np.finfo('f').max]
+        best = live[np.lexsort((live, live % 256, -row[live]))[:16]]
+        expected[i, :len(best)] = best
+        unary[i, :len(best)] = row[best]
+    bufs = []
+    try:
+        def upload(a):
+            return _upload(_runtime, bufs, a)
+
+        h, w = [_to_bf16_bits(rng.normal(size=(n, width)).astype('f')) for n in (rows, rank)]
+        out = upload(np.zeros_like(expected))
+        scores = upload(np.zeros_like(unary))
+        projection = upload(np.zeros((rows, rank), 'f'))
+        scratch = upload(np.full(rows * ((vocab + 8191) // 8192) * 16, -1, np.int32))
+        candidates(upload(_to_bf16_bits(x)).ptr, upload(h).ptr, upload(w).ptr, out.ptr, scores.ptr,
+                   projection.ptr, scratch.ptr, rows, vocab, width, rank, library=_dflash2_lib, runtime=_runtime)
+        np.testing.assert_array_equal(_download(_runtime, out, expected.shape, np.int32), expected)
+        got = _download(_runtime, scores, unary.shape, np.float32)
+        np.testing.assert_array_equal(got.view('u4'), unary.view('u4'))
+        ref = _from_bf16_bits(h).astype('d') @ _from_bf16_bits(w).astype('d').T
+        actual = _download(_runtime, projection, ref.shape, np.float32)
+        assert np.linalg.norm(actual - ref) <= 1e-5 * np.linalg.norm(ref)
+        # An empty slot must not become a successor or predecessor codebook address.
+        from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_transition_scores
+
+        codebook = upload(np.zeros((vocab, rank), 'u2'))
+        edges = upload(np.zeros((rows, 16, 16), 'f'))
+        dflash2_transition_scores(projection.ptr, out.ptr, scores.ptr, upload(np.zeros(1, 'i')).ptr,
+                                  codebook.ptr, codebook.ptr, edges.ptr, rows, rank, 16, runtime=_runtime)
+        result = _download(_runtime, edges, (rows, 16, 16), np.float32)
+        assert np.isneginf(result[3, :, 9:]).all()
+        assert np.isneginf(result[4, 9:, :]).all()
+        np.testing.assert_array_equal(result[3, :, :9], 1.)
+        np.testing.assert_array_equal(result[4, :9, :], 11.)
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_top16_rows_red(_dflash2_lib, _runtime):
     from hipengine.kernels.cpu_reference.dflash2 import dflash2_topk
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows

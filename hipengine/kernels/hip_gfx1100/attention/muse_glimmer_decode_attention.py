@@ -157,6 +157,25 @@ def muse_glimmer_qk_norm_rope_kv_append(
     )))
 
 
+def muse_glimmer_draft_key_batch(k, planes, cos, sin, *, eps, n_kv_heads, head_dim, position_offset,
+                                 max_positions, tokens, stream=0, runtime=None):
+    """Normalize consecutive K planes into (weight, reserved cache slice) pairs."""
+    count = len(planes)
+    if not 1 <= count <= 8 or not 1 <= tokens <= 16 or not 0 <= position_offset <= max_positions - tokens:
+        raise ValueError('invalid draft key batch or rotary positions')
+    if n_kv_heads <= 0 or head_dim <= 0 or head_dim % 2 or n_kv_heads * head_dim > 1024:
+        raise ValueError('expected narrow key planes with even head dimensions')
+    weights, outputs = zip(*planes)
+    if len(set(outputs)) != count or not set(outputs).isdisjoint((k, cos, sin, *weights)):
+        raise ValueError('expected separate key cache slices')
+    fn = signed_kernel_fn(_library(), 'hipengine_muse_glimmer_draft_key_batch',
+                          (_P, _P, _P, ctypes.c_int, _P, _P, _F, _I64, _I64, _I64, _I64, _I64, _P), ctypes.c_int)
+    (runtime or get_hip_runtime()).check(int(fn(
+        k, (_P * count)(*weights), (_P * count)(*outputs), count, cos, sin, eps,
+        n_kv_heads, head_dim, position_offset, max_positions, tokens, stream,
+    )))
+
+
 def muse_glimmer_draft_rope_kv_append(
     q_ptr: int, k_ptr: int, v_ptr: int, q_weight_ptr: int, k_weight_ptr: int,
     cos_ptr: int, sin_ptr: int, q_out_ptr: int, k_cache_ptr: int, v_cache_ptr: int,
@@ -214,6 +233,8 @@ def muse_glimmer_add_rmsnorm_rmsnorm(
 def register_muse_glimmer_decode_attention_kernels():
     register(KernelKey('hip_gfx1100', 'attention_decode', 'bf16', 'muse_glimmer_gated_int8'),
              muse_glimmer_attention_int8, replace=True)
+    register(KernelKey('hip_gfx1100', 'dflash_head_rmsnorm_rotary', 'bf16', 'muse_glimmer_draft_keys'),
+             muse_glimmer_draft_key_batch, replace=True)
     for backend in ('hip_gfx1100', 'hip_gfx1151'):
         register(KernelKey(backend, 'dflash_head_rmsnorm_rotary', 'bf16', DRAFT_ROPE_VARIANT),
                  muse_glimmer_draft_rope_kv_append, replace=True)

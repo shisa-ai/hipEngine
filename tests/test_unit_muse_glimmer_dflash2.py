@@ -438,6 +438,27 @@ def test_injection_publishes_only_completed_rows_after_slide(monkeypatch, fail):
     assert events == ['append'] * cfg.n_layers + ['sync']
 
 
+def test_failed_key_launch_retires_value_writes_without_publication(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from hipengine.runtime import muse_glimmer_dflash as module
+
+    d = object.__new__(module.MuseGlimmerDFlashDrafter)
+    d.config, d.runtime = _config(), Mock()
+    d.max_context, d._kv_capacity, d._kv_start, d._ctx_len = 120, 48, 51, 80
+    d._inj_hidden, d._inj_normed, d._inj_k_bf16, d._inj_v_bf16, d.cos_table, d.sin_table = (
+        SimpleNamespace(ptr=i) for i in range(1, 7)
+    )
+    d._kv = [(Mock(ptr=100), Mock(ptr=200)) for _ in range(d.config.n_layers)]
+    d._inject_features, d._ptr, d._weight, d._append_kv = Mock(), Mock(return_value=3), Mock(), Mock()
+    monkeypatch.setattr(module, 'gemma4_rmsnorm_f32w_bf16', Mock())
+    d._inject_batch = Mock(side_effect=RuntimeError('key launch failed'))
+    with pytest.raises(RuntimeError, match='key launch failed'):
+        d.inject_staged(3, 80, verifier=Mock())
+    d.runtime.stream_synchronize.assert_called_once_with(0)
+    assert d.context_length == 80
+
+
 @pytest.mark.parametrize('start,rows,queries', [(-1, 16, 0), (49, 16, 32), (1, 0, 0), (0, 1, -1)])
 def test_draft_rope_rejects_invalid_extent_before_launch(start, rows, queries):
     from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (

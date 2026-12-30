@@ -175,6 +175,22 @@ def test_grouped_integer_projection_validates_all_segments_before_launch():
             project_group_bf16(1, [(2, 3, n) for n in widths], m, k)
 
 
+def test_narrow_projection_rejects_incompatible_planes_before_launch():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, project_narrow_batch_bf16
+    from hipengine.kernels.registry import resolve
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    assert resolve(backend='hip_gfx1100', layer='linear_narrow_batch', quant=UNIFORM_WMMA,
+                   variant=RESIDENT_VARIANT) is project_narrow_batch_bf16
+    for count, rows, k, n in [(1, 1, 256, 16), (17, 1, 256, 16), (8, 17, 256, 16),
+                              (3, 7, 255, 1024), (10, 4, 6656, 1040), (10, 4, 6656, 17)]:
+        with pytest.raises(ValueError):
+            project_narrow_batch_bf16(1, [(2, 10 + i) for i in range(count)], rows, k, n)
+    for last in (1, 2, 3, 4):
+        with pytest.raises(ValueError):
+            project_narrow_batch_bf16(1, [(2, 3), (4, last)], 4, 6656, 1024)
+
+
 def test_compact_builds_pair_compute_units_only_for_integer_kernels(monkeypatch):
     from functools import lru_cache
     from unittest.mock import Mock

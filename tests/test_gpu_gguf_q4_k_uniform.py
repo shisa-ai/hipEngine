@@ -98,11 +98,23 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
     (256, (1040, 1040)), (2304, (1280, 1280)), (6912, (1536, 1536)),
 ])
 def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths):
+    _check_group(hip_test_target_arch, k, widths, 16, narrow=False)
+
+
+@pytest.mark.parametrize('rows,k,n,count', [
+    (1, 256, 16, 2), (7, 768, 128, 16), (8, 512, 256, 6), (9, 2304, 128, 4),
+    (15, 512, 1008, 10), (16, 6656, 1024, 10),
+])
+def test_narrow_batch_preserves_each_plane(hip_test_target_arch, rows, k, n, count):
+    _check_group(hip_test_target_arch, k, [n] * count, rows, narrow=True)
+
+
+def _check_group(hip_test_target_arch, k, widths, m, *, narrow):
     if hip_test_target_arch != 'gfx1100':
         pytest.skip('gfx1100 compact verifier')
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, malloc
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import (
-        prepare, project_bf16, project_group_bf16, workspace_bytes,
+        prepare, project_bf16, project_group_bf16, project_narrow_batch_bf16, workspace_bytes,
     )
     from hipengine.loading.materialize import float_array_to_bf16_bits
     from hipengine.quant.gguf import _dequant_q4_k_blocks
@@ -110,10 +122,10 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
     from hipengine.quant.gguf_q4_k_uniform import try_pack_uniform_wmma
 
     rng = np.random.default_rng(k + sum(widths))
-    x = float_array_to_bf16_bits(rng.standard_normal((16, k)).astype(np.float32))
-    rows = (x.astype(np.uint32) << 16).view(np.float32).reshape(16, -1, 256)
+    x = float_array_to_bf16_bits(rng.standard_normal((m, k)).astype(np.float32))
+    rows = (x.astype(np.uint32) << 16).view(np.float32).reshape(m, -1, 256)
     scales = np.abs(rows).max(axis=2, keepdims=True) / np.float32(127)
-    quantized = (np.rint(rows / scales).astype(np.float64) * scales).reshape(16, k)
+    quantized = (np.rint(rows / scales).astype(np.float64) * scales).reshape(m, k)
     with ExitStack() as stack:
         def upload(a):
             buf = malloc(a.nbytes)
@@ -121,8 +133,8 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
             copy_host_array_to_device(buf, a)
             return buf
 
-        scratch = upload(np.zeros(workspace_bytes(16, k), np.uint8))
-        prepare(upload(x).ptr, scratch.ptr, 16, k)
+        scratch = upload(np.zeros(workspace_bytes(m, k), np.uint8))
+        prepare(upload(x).ptr, scratch.ptr, m, k)
         segments, checks = [], []
         for n in widths:
             raw = rng.integers(256, size=(n, k // 256, 144), dtype=np.uint8)
@@ -132,16 +144,19 @@ def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths
             tiles = try_pack_uniform_wmma(raw.reshape(1, n, -1))
             weights = _dequant_q4_k_blocks(raw.reshape(-1, 144))
             reference = quantized @ weights.reshape(n, k).astype(np.float64).T
-            w, y = upload(tiles), upload(np.zeros((16, n), np.uint16))
-            project_bf16(scratch.ptr, w.ptr, y.ptr, 16, k, n)
-            baseline = np.empty((16, n), np.uint16)
+            w, y = upload(tiles), upload(np.zeros((m, n), np.uint16))
+            project_bf16(scratch.ptr, w.ptr, y.ptr, m, k, n)
+            baseline = np.empty((m, n), np.uint16)
             copy_device_to_host(baseline.ctypes.data, y)
             segments.append((w.ptr, y.ptr, n))
             checks.append((y, baseline, reference))
         for poison in (0xffff, 0):
             for y, baseline, _ in checks:
                 copy_host_array_to_device(y, np.full_like(baseline, poison))
-            project_group_bf16(scratch.ptr, segments, 16, k)
+            if narrow:
+                project_narrow_batch_bf16(scratch.ptr, [(w, y) for w, y, _ in segments], m, k, widths[0])
+            else:
+                project_group_bf16(scratch.ptr, segments, m, k)
             for y, baseline, reference in checks:
                 got = np.empty_like(baseline)
                 copy_device_to_host(got.ctypes.data, y)

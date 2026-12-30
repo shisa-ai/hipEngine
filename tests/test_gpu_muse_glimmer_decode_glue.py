@@ -260,6 +260,22 @@ def test_draft_rope_appends_to_reserved_rows(hip_test_target_arch, queries, toke
             np.testing.assert_array_equal(read(dst), expected.ravel())
         if queries:
             np.testing.assert_array_equal(read(dst_q), read(ref_q))
+        elif hip_test_target_arch == 'gfx1100' and tokens <= 16:
+            batch = resolve(backend='hip_gfx1100', layer='dflash_head_rmsnorm_rotary',
+                            quant='bf16', variant='muse_glimmer_draft_keys')
+            # Three consecutive input planes feed separate cache allocations.
+            sources = _bf16(rng.standard_normal((3, tokens, kv_heads, D)))
+            planes, checks = [], []
+            for source in sources:
+                weight = up(rng.uniform(.3, 1.7, D).astype('f'))
+                target = up(poison)
+                append(0, up(source).ptr, v.ptr, 0, weight.ptr, cos.ptr, sin.ptr, 0,
+                       dst_k.ptr + offset, dst_v.ptr + offset, n_q_heads=0, position_offset=start, **args)
+                planes.append((weight.ptr, target.ptr + offset))
+                checks.append((target, read(dst_k)))
+            batch(up(sources).ptr, planes, cos.ptr, sin.ptr, position_offset=start, **args)
+            for target, expected in checks:
+                np.testing.assert_array_equal(read(target), expected)
 
 
 @pytest.mark.parametrize("hidden", [6656, 4096, 300, 9000])

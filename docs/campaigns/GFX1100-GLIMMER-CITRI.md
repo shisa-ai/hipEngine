@@ -420,7 +420,31 @@ Each layout ran against its own control in two `fast` sessions with the drafter 
 | [16,384](../../benchmarks/experiments/2026-12-30-glimmer-candidates-t64-OG9UZu30mTWL.md) | Separate | 137.4 | 43.917 | 0.200% |
 | [16,384](../../benchmarks/experiments/2026-12-30-glimmer-candidates-p64-qMAYS3zsLKMy.md) | Concurrent | 122.5 | 43.911 | 0.198% |
 
-Running the selector projection alongside the scan saved another 12.6 µs at 8,192 entries in the warm HIP code trace, but did not improve full PM4 requests. The simpler separate projection saved 83.5 µs per draft in decode across both prompt sets. The full workload needed 119.2 µs per draft. All six variants won all three passes, so the separate 8,192-entry scan is worth testing alongside batched draft cache updates.
+Running the selector projection alongside the scan saved another 12.6 µs at 8,192 entries in the warm HIP code trace, but did not improve full PM4 requests. The simpler separate projection saved 83.5 µs per draft in decode across both prompt sets. The full workload needed 119.2 µs per draft. All six variants won all three passes, so we tested the separate 8,192-entry scan alongside batched draft cache updates.
+
+### Batch generated draft cache updates
+
+**The two changes together cleared the 0.30% floor.** After verification, all five draft layers read the same normalized features. Project their ten key and value matrices in one launch, writing values directly into reserved cache rows. A second launch normalizes and rotates the keys. Only the rotary tables use absolute positions after a cache slide. If any matrix needs a different reader, use the original per-layer path for the whole update. A failed launch must finish outstanding writes before the verifier can reuse its buffers. It must not advance the context.
+
+We rotated four schedules on the W7900 using the [uncached workload](#reproduce-the-uncached-hipengine-workload) and one PM4 target graph. The scan reads unscaled, uncapped BF16 logits for tree proposals only. It stores partial winners in the unused FP32 logit buffer. The prompt and other logit consumers keep their previous paths.
+
+| Draft schedule | Full wall (s) | Median pass (s) | Median paired gain |
+| --- | ---: | ---: | ---: |
+| Control at `d1f0dc5441` | 43.977 | 14.676 | — |
+| [BF16 candidate scan](../../benchmarks/experiments/2026-12-30-glimmer-draft-kv-t32-fmDfyNOhTHZT.md) | 43.876 | 14.639 | 0.254% |
+| [Batched cache update](../../benchmarks/experiments/2026-12-30-glimmer-draft-kv-batch-DynQ5eTL2Ciy.md) | 43.892 | 14.642 | 0.199% |
+| [Both](../../benchmarks/experiments/2026-12-30-glimmer-draft-kv-both-N0g8PTgShkpx.md) | 43.803 | 14.612 | 0.424% |
+
+The installed pair won all six passes against the control: 43.794 → 43.626 s, then 43.857 → 43.682 s in reverse order. The 42 outputs, 1,179 rounds and 1,029 trees matched. In separate warm HIP traces on code, the span from the first cache projection to the last key write fell from 186.5 to 69.4 µs. From the end of the draft head to the end of edge scoring it fell from 224.6 to 122.0 µs. Those intervals occur at different rates. Unprofiled PM4 decode saved 143.6 µs per round across both orders.
+
+Standalone `fast` took 43.733 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 42.298 s vs 41.887 s for unpatched Citri**, a 0.98% wall gap. Both used 1,140 rounds. Decode was 141.62 vs 145.19 tokens/s, or 30.920 vs 30.160 ms/round. The engines generated different text.
+
+| Matched requests | hipEngine wall (s) | Citri wall (s) | hipEngine rounds | Citri rounds |
+| --- | ---: | ---: | ---: | ---: |
+| 12 canonical | 12.459 | 11.971 | 246 | 240 |
+| 27 held-out | 29.838 | 29.916 | 894 | 900 |
+
+hipEngine saved 0.455 s outside decode but spent 0.866 s more in decode. That explains why the smaller wall gap does not mean the engines decode equally fast.
 
 ### Reproduce the uncached hipEngine workload
 

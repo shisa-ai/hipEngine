@@ -540,6 +540,35 @@ extern "C" int hipengine_muse_glimmer_kv_append(
 // the cache rows are bit-identical to the seven-launch chain it replaces.
 #define GLIMMER_QK_ROPE_THREADS 256
 
+// The single-layer and batched writers must reduce the same 256 partials
+// in the same order, including when a head is smaller than the workgroup.
+__device__ __forceinline__ void glimmer_rope_head(
+    const uint16_t* src, const float* weight, const float* cos, const float* sin,
+    uint16_t* dst, float eps, int64_t head_dim) {
+  __shared__ float partial[GLIMMER_QK_ROPE_THREADS];
+  const int tid = threadIdx.x;
+  float sum = 0.0f;
+  for (int64_t dim = tid; dim < head_dim; dim += blockDim.x) {
+    const float value = bf16_to_f32(src[dim]);
+    sum += value * value;
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float inv_rms = rsqrtf(partial[0] / static_cast<float>(head_dim) + eps);
+  const int64_t half_rotary = head_dim / 2;
+  for (int64_t dim = tid; dim < head_dim; dim += blockDim.x) {
+    const float value = bf16_to_f32(src[dim]) * inv_rms * weight[dim];
+    const int64_t pair_dim = dim < half_rotary ? dim + half_rotary : dim - half_rotary;
+    const float paired = bf16_to_f32(src[pair_dim]) * inv_rms * weight[pair_dim];
+    const float rotated = dim < half_rotary ? -paired : paired;
+    dst[dim] = f32_to_bf16(value * cos[dim] + rotated * sin[dim]);
+  }
+}
+
 template<bool Draft>
 __global__ __launch_bounds__(GLIMMER_QK_ROPE_THREADS)
 void muse_glimmer_qk_norm_rope_kv_append_kernel(
@@ -551,7 +580,6 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
     uint16_t* __restrict__ v_cache, float eps, int64_t n_q_heads,
     int64_t n_kv_heads, int64_t head_dim, int64_t max_positions, int tree,
     int64_t position_offset) {
-  __shared__ float partial[GLIMMER_QK_ROPE_THREADS];
   const int64_t head = blockIdx.x;
   // The target graph reads device positions. The draft already points at
   // the reserved cache slice; only its rotary tables use absolute positions.
@@ -575,29 +603,48 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
   const float* weight = is_query ? q_weight : k_weight;
   uint16_t* dst = is_query ? q_out + row * q_dim + local_head * head_dim
                            : k_cache + slot * kv_dim + local_head * head_dim;
-  const float* cos = cos_table + position * head_dim;
-  const float* sin = sin_table + position * head_dim;
+  glimmer_rope_head(src, weight, cos_table + position * head_dim, sin_table + position * head_dim,
+                    dst, eps, head_dim);
+}
 
-  float sum = 0.0f;
-  for (int64_t dim = tid; dim < head_dim; dim += blockDim.x) {
-    const float value = bf16_to_f32(src[dim]);
-    sum += value * value;
+// V has already been projected into the reserved cache slots. K planes are
+// consecutive in the injection scratch, but each cache has its own base.
+struct DraftKeyBatch {
+  const float* weights[8];
+  uint16_t* keys[8];
+};
+
+__global__ __launch_bounds__(GLIMMER_QK_ROPE_THREADS)
+void muse_glimmer_draft_key_batch_kernel(
+    const uint16_t* k, DraftKeyBatch batch, const float* cos_table,
+    const float* sin_table, float eps, int64_t head_dim, int64_t position_offset) {
+  const int layer = blockIdx.z;
+  const int64_t position = position_offset + blockIdx.y;
+  const int64_t offset = (blockIdx.y * gridDim.x + blockIdx.x) * head_dim;
+  const auto src = k + layer * gridDim.y * gridDim.x * head_dim + offset;
+  glimmer_rope_head(src, batch.weights[layer], cos_table + position * head_dim,
+                    sin_table + position * head_dim, batch.keys[layer] + offset, eps, head_dim);
+}
+
+extern "C" int hipengine_muse_glimmer_draft_key_batch(
+    const uint16_t* k, const float* const* weights, uint16_t* const* keys, int count,
+    const float* cos_table, const float* sin_table, float eps, int64_t n_kv_heads,
+    int64_t head_dim, int64_t position_offset, int64_t max_positions, int64_t tokens,
+    hipStream_t stream) {
+  if (!k || !weights || !keys || count <= 0 || count > 8 || !cos_table || !sin_table ||
+      n_kv_heads <= 0 || head_dim <= 0 || head_dim % 2 || position_offset < 0 || tokens <= 0 ||
+      tokens > 16 || max_positions < tokens || position_offset > max_positions - tokens)
+    return hipErrorInvalidValue;
+  DraftKeyBatch batch{};
+  for (int i = 0; i < count; ++i) {
+    if (!weights[i] || !keys[i] || k == keys[i]) return hipErrorInvalidValue;
+    batch.weights[i] = weights[i];
+    batch.keys[i] = keys[i];
   }
-  partial[tid] = sum;
-  __syncthreads();
-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) partial[tid] += partial[tid + stride];
-    __syncthreads();
-  }
-  const float inv_rms = rsqrtf(partial[0] / static_cast<float>(head_dim) + eps);
-  const int64_t half_rotary = head_dim / 2;
-  for (int64_t dim = tid; dim < head_dim; dim += blockDim.x) {
-    const float value = bf16_to_f32(src[dim]) * inv_rms * weight[dim];
-    const int64_t pair_dim = dim < half_rotary ? dim + half_rotary : dim - half_rotary;
-    const float paired = bf16_to_f32(src[pair_dim]) * inv_rms * weight[pair_dim];
-    const float rotated = dim < half_rotary ? -paired : paired;
-    dst[dim] = f32_to_bf16(value * cos[dim] + rotated * sin[dim]);
-  }
+  const dim3 grid(n_kv_heads, tokens, count);
+  muse_glimmer_draft_key_batch_kernel<<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
+      k, batch, cos_table, sin_table, eps, head_dim, position_offset);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_muse_glimmer_qk_norm_rope_kv_append(

@@ -484,14 +484,54 @@ class MuseGlimmerDFlashDrafter:
         if not tokens:
             return
         cfg, rt = self.config, self.runtime
-        h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
-        physical = self._reserve(tokens)
-        self._inject_features(tokens, len(cfg.target_layers) * h, h, verifier)
-        gemma4_rmsnorm_f32w_bf16(
-            self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
-            tokens, h, cfg.rms_eps, runtime=rt,
+        h = cfg.n_embd
+        offset = self._reserve(tokens) * cfg.n_kv_heads * cfg.head_dim * 2
+        try:
+            self._inject_features(tokens, len(cfg.target_layers) * h, h, verifier)
+            gemma4_rmsnorm_f32w_bf16(
+                self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
+                tokens, h, cfg.rms_eps, runtime=rt,
+            )
+            if verifier is None or not self._inject_batch(verifier, tokens, position_offset, offset):
+                self._inject_layers(verifier, tokens, position_offset, offset)
+        finally:
+            # Even a failed key launch can leave V writes and borrowed target
+            # scratch in flight. Publish nothing until all layers have finished.
+            rt.stream_synchronize(0)
+        self._ctx_len += tokens
+
+    def _inject_batch(self, verifier, tokens, position_offset, offset):
+        """Prepare once, project all K/V planes and rotate only K before publication."""
+        cfg, rt = self.config, self.runtime
+        h, n = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim
+        stride = tokens * n * 2
+        if (verifier.project_narrow is None or verifier.append_keys is None
+                or tokens > 16 or not 1 <= cfg.n_layers <= 8 or n > 1024 or n % 16
+                or cfg.n_layers * stride > self._inj_k_bf16.nbytes):
+            return False
+        # Check every reader before the first write. A mixed layout needs the
+        # per-matrix fallback. Only the rotary table sees the absolute position.
+        segments, keys = [], []
+        for i, (k, v) in enumerate(self._kv):
+            prefix = f'blk.{i}.attn_'
+            for name, out in (('k', self._inj_k_bf16.ptr + i * stride), ('v', v.ptr + offset)):
+                w = self._weight(prefix + name + '.weight')
+                if not verifier.fits(w, tokens, h, n) or verifier.project_for(w) is not verifier.project:
+                    return False
+                segments.append((w.allocation('tiles').tensor.ptr, out))
+            keys.append((self._ptr(prefix + 'k_norm.weight'), k.ptr + offset))
+        verifier.prepare(self._inj_normed.ptr, verifier.work, tokens, h, runtime=rt)
+        verifier.project_narrow(verifier.work, segments, tokens, h, n, runtime=rt)
+        verifier.append_keys(
+            self._inj_k_bf16.ptr, keys, self.cos_table.ptr, self.sin_table.ptr,
+            eps=cfg.rms_eps, n_kv_heads=cfg.n_kv_heads, head_dim=cfg.head_dim,
+            position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
         )
-        offset = physical * kv_dim * 2
+        return True
+
+    def _inject_layers(self, verifier, tokens, position_offset, offset):
+        cfg, rt = self.config, self.runtime
+        h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
         # Only generated taps borrow the verifier. Every layer reads the same
         # normalized features, so one preparation covers consecutive K/V tiles.
         prepared = False
@@ -518,10 +558,6 @@ class MuseGlimmerDFlashDrafter:
                 eps=cfg.rms_eps, n_q_heads=0, n_kv_heads=cfg.n_kv_heads, head_dim=d,
                 position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
             )
-        # Finish all layers before publishing the rows and returning the
-        # borrowed tap and verifier buffers to the target's separate stream.
-        rt.stream_synchronize(0)
-        self._ctx_len += tokens
 
     def _inject_linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int) -> None:
         # Injection owes no bit-exactness (it builds the draft KV from target
@@ -536,11 +572,10 @@ class MuseGlimmerDFlashDrafter:
         )
 
     # -- token mode --------------------------------------------------------
-    def _draft_forward(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None) -> int:
-        """Run [anchor, MASK...] at the context edge; populate device logits.
-
-        Leaves the final RMSNorm hidden in ``self.normed`` and FP32 logits in
-        ``self.logits_f32`` for ``tokens`` rows. Returns the token count.
+    def _draft_forward(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None,
+                       raw_logits: bool = False) -> int:
+        """Run [anchor, MASK...] and return its width. Only the raw tree scan
+        stops at BF16 logits; other consumers require transformed FP32 logits.
         """
 
         cfg, rt = self.config, self.runtime
@@ -634,6 +669,8 @@ class MuseGlimmerDFlashDrafter:
                                 tokens, verifier, conv_prefix=ffn_conv)
             src, dst = dst, src
         self._project_head(tokens, verifier=verifier)
+        if raw_logits:
+            return tokens
         logit_scale = float(cfg.logit_scale) if cfg.logit_scale != 0.0 else 1.0
         logit_cap = float(cfg.final_logit_softcapping)
         if logit_scale != 1.0 or logit_cap != 0.0:
@@ -726,9 +763,21 @@ class MuseGlimmerDFlashDrafter:
         transition = resolve(backend=self.backend, layer='dflash2_selector', quant='bf16',
                              variant='transition_scores')
         block = np.asarray(token_ids, dtype=np.int64)
-        tokens = self._draft_forward(block, verifier=verifier)
-        self._run_selector(tokens, walk=False)
+        cfg = self.config
+        scan = verifier.draft_candidates if verifier is not None else None
+        raw = (scan is not None and k == 16 and 4096 <= self.vocab_size <= 262144
+               and cfg.logit_scale in (0., 1.) and cfg.final_logit_softcapping == 0.)
+        tokens = self._draft_forward(block, verifier=verifier, raw_logits=raw)
         rows = tokens - 1
+        if raw:
+            # The idle FP32 allocation holds 16 partial winners per 8,192
+            # vocabulary entries. Skip the anchor for both logits and hidden.
+            scan(self.logits_bf16.ptr + 2 * self.vocab_size, self.normed.ptr + 2 * cfg.n_embd,
+                 self._ptr('selector_hidden.weight'), self.topk_ids.ptr, self.topk_vals.ptr,
+                 self.selector_h.ptr, self.logits_f32.ptr, rows, self.vocab_size, cfg.n_embd,
+                 cfg.selector_rank, runtime=self.runtime)
+        else:
+            self._run_selector(tokens, walk=False)
         count = rows * k
         transition(self.selector_h.ptr, self.topk_ids.ptr, self.topk_vals.ptr,
                    self.token_ids.ptr, self._ptr('selector_predecessor.weight'),

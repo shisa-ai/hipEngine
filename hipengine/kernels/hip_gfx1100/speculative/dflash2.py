@@ -241,6 +241,26 @@ def dflash2_conv_add_norm(x, dyn, base, residual, scale, out, norm, rows, hidden
     (runtime or get_hip_runtime()).check(int(fn(x, dyn, base, residual, scale, out, norm, rows, hidden, eps, stream)))
 
 
+def dflash2_bf16_candidates(logits, hidden, projection, ids, values, projected, scratch,
+                            rows, vocab, width, rank, *, stream=0, library=None, runtime=None):
+    """Select 16 raw BF16 logits per row and project the selector hidden state.
+
+    Scratch holds 16 uint32 entries per row per started chunk of 8,192 logits.
+    It may replace unused FP32 logits, but not the source or any output.
+    """
+    if not 4096 <= vocab <= 262144 or not 1 <= rows <= 65535 or rows * vocab >= 2**31:
+        raise ValueError('expected up to 32 vocabulary chunks and signed 32-bit row offsets')
+    if width <= 0 or not 1 <= rank <= DFLASH2_SELECTOR_MAX_RANK:
+        raise ValueError('invalid selector projection dimensions')
+    pointers = (logits, hidden, projection, ids, values, projected, scratch)
+    if not all(pointers) or len(set(pointers)) != len(pointers):
+        raise ValueError('expected separate BF16 candidate buffers')
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(library or build_dflash2(), 'hipengine_dflash2_bf16_candidates',
+                          (p,) * 7 + (i, i, ctypes.c_int64, i, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(*pointers, rows, vocab, width, rank, stream)))
+
+
 def dflash2_top16_rows(
     logits_f32_ptr: int,
     out_ids_i32_ptr: int,
@@ -520,6 +540,8 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         dflash2_selector,
         replace=replace,
     )
+    register(KernelKey('hip_gfx1100', 'dflash2_selector', 'bf16', 'bf16_candidates'),
+             dflash2_bf16_candidates, replace=replace)
     register(KernelKey('hip_gfx1100', 'dflash2_proposal_tree', 'fp32', 'host_15x16'),
              dflash2_host_tree, replace=replace)
     register(
@@ -545,6 +567,7 @@ __all__ = [
     "dflash2_conv_int8",
     "dflash2_conv_add_norm",
     "dflash2_selector",
+    "dflash2_bf16_candidates",
     "dflash2_host_tree",
     "dflash2_transition_scores",
     "dflash2_top16_rows",

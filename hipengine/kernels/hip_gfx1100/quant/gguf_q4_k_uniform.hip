@@ -185,6 +185,24 @@ void uniform_project_swiglu(const signed char* a, const unsigned* gate, const un
     product[row * n + blockIdx.x * 16 + col] = round_bf16(g * (1.f / (1.f + expf(-g))) * u);
 }
 
+// Narrow, equal-width projections of the same rows. Copy the pointers into
+// the launch arguments: no device table to update, even for short tails.
+struct NarrowBatch {
+    const unsigned* weights[16];
+    uint16_t* outputs[16];
+};
+
+template<int Pairs, bool Full>
+__global__ __launch_bounds__(512, 1)
+void uniform_project_narrow_batch(const signed char* a, NarrowBatch batch, int m, int k, int n) {
+    __shared__ __align__(16) WaveStorage<Pairs, false> storage[16];
+    const auto sums = reinterpret_cast<const int*>(a + m * k);
+    const auto scales = reinterpret_cast<const float*>(sums + m * (k / 256));
+    const int plane = blockIdx.z;
+    uniform_tile<16, Pairs, false, Full>(a, sums, scales, batch.weights[plane], batch.outputs[plane],
+                                        m, k, n, blockIdx.x, storage);
+}
+
 struct Segment {
     const unsigned* weights;
     uint16_t* out;
@@ -252,6 +270,28 @@ extern "C" int uniform_t16_project_bf16(const signed char* a, const unsigned* w,
 extern "C" int uniform_swiglu_bf16(const signed char* a, const unsigned* gate, const unsigned* up,
                                     uint16_t* product, int k, int n, hipStream_t stream) {
     uniform_project_swiglu<<<n / 16, 512, 0, stream>>>(a, gate, up, product, k, n);
+    return hipGetLastError();
+}
+
+extern "C" int uniform_narrow_batch_bf16(const signed char* a, const unsigned* const* weights,
+                                          uint16_t* const* outputs, int count, int m, int k, int n,
+                                          hipStream_t stream) {
+    if (!a || !weights || !outputs || count < 2 || count > 16 || m <= 0 || m > 16 ||
+        k <= 0 || k % 256 || n <= 0 || n > 1024 || n % 16) return hipErrorInvalidValue;
+    NarrowBatch batch{};
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || !outputs[i]) return hipErrorInvalidValue;
+        batch.weights[i] = weights[i];
+        batch.outputs[i] = outputs[i];
+    }
+    // Match launch<16>: keep the full tile and the two partial-row schedules.
+    const dim3 grid(n / 16, 1, count);
+    if (m == 16)
+        uniform_project_narrow_batch<8, true><<<grid, 512, 0, stream>>>(a, batch, m, k, n);
+    else if (m <= 8)
+        uniform_project_narrow_batch<4, false><<<grid, 512, 0, stream>>>(a, batch, m, k, n);
+    else
+        uniform_project_narrow_batch<8, false><<<grid, 512, 0, stream>>>(a, batch, m, k, n);
     return hipGetLastError();
 }
 

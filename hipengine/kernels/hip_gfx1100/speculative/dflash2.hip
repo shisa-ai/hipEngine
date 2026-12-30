@@ -319,6 +319,96 @@ __global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
   }
 }
 
+// The FP32 scan breaks ties by (index % 256, index / 256). Keep that
+// order across chunks. The upper half sorts BF16 values, the lower half
+// reverses thread and local position so a maximum selects the first tie.
+constexpr int candidate_chunk = 256 * 32;
+
+__device__ inline unsigned candidate_key(unsigned bits, unsigned local) {
+  if ((bits & 0x7fffu) > 0x7f80u || bits == 0xff80u) return 0;  // NaN or -inf
+  if (bits == 0x8000u) bits = 0;  // Both zeros tie. Read the original bits on output.
+  const unsigned order = bits ^ (bits & 0x8000u ? 0xffffu : 0x8000u);
+  const unsigned tie = ((local & 255u) << 8) | (local >> 8);
+  return (order << 16) | (0xffffu - tie);
+}
+
+__device__ inline unsigned candidate_max(unsigned value) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) value = max(value, __shfl_xor(value, d, 32));
+  return value;
+}
+
+__global__ __launch_bounds__(256) void draft_candidates_parts(
+    const uint16_t* logits, unsigned* parts, int vocab, int chunks) {
+  const int row = blockIdx.y, chunk = blockIdx.x;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  __shared__ unsigned winners[16][8];
+  unsigned items[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int local = 256 * i + tid;
+    const int at = chunk * candidate_chunk + local;
+    items[i] = at < vocab ? candidate_key(logits[row * vocab + at], local) : 0;
+  }
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    unsigned local = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) local = max(local, items[i]);
+    const unsigned best = candidate_max(local);
+    if (lane == j) winners[j][wave] = best;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) if (items[i] == best) items[i] = 0;
+  }
+  __syncthreads();
+  if (wave) return;
+  // Merge eight sorted lists, advancing only the lane that supplied the winner.
+  unsigned list[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) list[j] = lane < 8 ? winners[j][lane] : 0;
+  unsigned mine = 0;
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    const unsigned best = candidate_max(list[0]);
+    if (lane == j) mine = best;
+    if (list[0] == best) {
+#pragma unroll
+      for (int i = 0; i < 15; ++i) list[i] = list[i + 1];
+    }
+  }
+  if (lane < 16) parts[(row * chunks + chunk) * 16 + lane] = mine;
+}
+
+__global__ void draft_candidates_merge(const uint16_t* logits, const unsigned* parts,
+                                       int32_t* ids, float* values, int vocab, int chunks) {
+  const int lane = threadIdx.x, row = blockIdx.x;
+  unsigned list[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) list[j] = lane < chunks ? parts[(row * chunks + lane) * 16 + j] : 0;
+  unsigned mine = 0;
+  int index = 0;
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    // For equal scores and thread IDs, an earlier chunk always comes first.
+    const unsigned key = list[0] ? (list[0] & 0xffffff00u) | (255 - lane) : 0;
+    const unsigned best = candidate_max(key);
+    const int chunk = 255 - (best & 255);
+    const unsigned entry = __shfl(list[0], chunk % 32, 32);
+    if (lane == j) {
+      mine = entry;
+      index = chunk * candidate_chunk + (~entry & 255) * 256 + ((~entry >> 8) & 255);
+    }
+    if (lane == chunk) {
+#pragma unroll
+      for (int i = 0; i < 15; ++i) list[i] = list[i + 1];
+    }
+  }
+  if (lane < 16) {
+    ids[row * 16 + lane] = mine ? index : INT32_MAX;
+    values[row * 16 + lane] = mine ? bf16_bits_to_float(logits[row * vocab + index]) : -3.4028234663852886e+38F;
+  }
+}
+
 __global__ void dflash2_top16_rows_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -417,6 +507,12 @@ __global__ void dflash2_transition_scores_kernel(
   const int64_t row = blockIdx.x;
   const int64_t next = row * k + edge % k;
   const int64_t prev = row ? ids[(row - 1) * k + edge / k] : anchor[0];
+  // Both scans mark empty slots with INT32_MAX. Let the host reject the
+  // non-finite lattice instead of using a sentinel as a codebook index.
+  if (prev == INT32_MAX || ids[next] == INT32_MAX) {
+    scores[row * k * k + edge] = -INFINITY;
+    return;
+  }
   scores[row * k * k + edge] = transition_score(
       h + row * rank, vals[next], a + prev * rank,
       b + static_cast<int64_t>(ids[next]) * rank, rank);
@@ -698,6 +794,23 @@ extern "C" int hipengine_dflash2_conv_add_norm(
       out == norm || out == x || norm == x || out == residual || norm == residual) return hipErrorInvalidValue;
   draft_conv_add_norm<<<rows, 1024, 0, stream>>>(
       x, dyn + 2 * (hidden / 16), base, residual, scale, out, norm, hidden, eps);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_dflash2_bf16_candidates(
+    const uint16_t* logits, const uint16_t* hidden, const uint16_t* projection,
+    int32_t* ids, float* values, float* projected, unsigned* scratch,
+    int rows, int vocab, int64_t width, int rank, hipStream_t stream) {
+  if (!logits || !hidden || !projection || !ids || !values || !projected || !scratch ||
+      rows <= 0 || rows > 65535 || vocab < 4096 || vocab > 32 * candidate_chunk ||
+      rows > INT32_MAX / vocab || width <= 0 || rank <= 0 || rank > 256) return hipErrorInvalidValue;
+  const int chunks = (vocab + candidate_chunk - 1) / candidate_chunk;
+  draft_candidates_parts<<<dim3(chunks, rows), 256, 0, stream>>>(logits, scratch, vocab, chunks);
+  if (auto err = hipGetLastError()) return err;
+  draft_candidates_merge<<<rows, 32, 0, stream>>>(logits, scratch, ids, values, vocab, chunks);
+  if (auto err = hipGetLastError()) return err;
+  dflash2_selector_proj_kernel<<<dim3(rows, rank), 32, 0, stream>>>(
+      hidden, projection, projected, rows, width, rank);
   return hipGetLastError();
 }
 

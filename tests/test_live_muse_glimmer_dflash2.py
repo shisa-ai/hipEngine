@@ -489,8 +489,22 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             fused.add('tree_attention' if kwargs['paths_ptr'] else 'chain_attention')
             return workspace.prepare_attention(q, k, v, work, partials, **kwargs)
 
+        def track_batch(work, segments, rows, k, n, **kwargs):
+            assert work == workspace.work and rows == features[-1]
+            assert len(segments) == 2 * drafter.config.n_layers
+            assert (k, n) == (drafter.config.n_embd, drafter.config.n_kv_heads * drafter.config.head_dim)
+            fused.add('batch_kv')
+            return workspace.project_narrow(work, segments, rows, k, n, **kwargs)
+
+        def track_candidates(logits, hidden, projection, out, values, scores, scratch, *args, **kwargs):
+            assert logits == drafter.logits_bf16.ptr + 2 * drafter.vocab_size
+            assert scratch == drafter.logits_f32.ptr
+            fused.add('candidates')
+            return workspace.draft_candidates(logits, hidden, projection, out, values, scores, scratch, *args, **kwargs)
+
         traced = replace(workspace, project_swiglu=track_swiglu, project_group=track_group,
-                         prepare_conv=track_input, conv_add_norm=track_output, prepare_attention=track_attention)
+                         prepare_conv=track_input, conv_add_norm=track_output, prepare_attention=track_attention,
+                         project_narrow=track_batch, draft_candidates=track_candidates)
         monkeypatch.setattr(session, '_uniform_workspace', traced)
 
         def track(self, weight, x, *args, **kwargs):
@@ -521,7 +535,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert features and all(0 < rows <= 16 for rows in features)
         # Only rounds with another draft ahead need generated features.
         assert sum(features) < len(first.generated_token_ids) - 1
-        assert injections and not injections[0] and any(injections)
+        assert not injections and {'batch_kv', 'candidates'} <= fused
         assert 'uniform_int8' in first.telemetry.decode_state.execution_path
         assert tuple(session.history) == ids
         assert session._int8_verify is None
@@ -549,7 +563,11 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         # Exercise the same promotion at the next request, without hundreds of warmup rounds.
         monkeypatch.setattr(session, '_TREE_WARMUP', cold.launches)
         assert pointers == [w.allocation('tiles').tensor.ptr for w in weights]
-        repeated, = llm.generate_speculative_detailed([ids], params)
+        # Repeat with individual projections and the FP32 selector, keeping the same target tree.
+        with monkeypatch.context() as control:
+            control.setattr(session, '_uniform_workspace', replace(traced, project_narrow=None, draft_candidates=None))
+            repeated, = llm.generate_speculative_detailed([ids], params)
+        assert injections and not injections[0] and any(injections)
         assert first.generated_token_ids == repeated.generated_token_ids
         native = session._verify_graph_exec[key]
         stats = repeated.telemetry.diagnostics['verify_graph']
@@ -588,7 +606,7 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
             actual = drafter.draft_block_edges(block, verifier=session._int8_verify)
             assert {'draft_qkv', 'draft_product', 'conv_input', 'conv_output'} <= fused and 'draft' not in fused
             unfused = replace(session._int8_verify, project_group=None, project_swiglu=None,
-                              prepare_conv=None, conv_add_norm=None)
+                              prepare_conv=None, conv_add_norm=None, draft_candidates=None)
             expected = drafter.draft_block_edges(block, verifier=unfused)
             assert 'draft' in fused
             for a, b in zip(actual, expected, strict=True):

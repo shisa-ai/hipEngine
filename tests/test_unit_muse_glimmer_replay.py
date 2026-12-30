@@ -180,6 +180,100 @@ def test_generated_feature_scratch_capacity(extra, uniform, used):
     assert d._inject_linear.called
 
 
+@pytest.mark.parametrize('rows,layers,width,short,mixed,expected', [
+    (1, 1, 16, False, False, True), (8, 5, 1024, False, False, True),
+    (16, 8, 128, False, False, True), (17, 5, 128, False, False, False),
+    (7, 9, 128, False, False, False), (4, 2, 1040, False, False, False),
+    (4, 2, 128, True, False, False), (3, 5, 1024, False, True, False),
+])
+def test_generated_kv_checks_every_layer_before_writing(monkeypatch, rows, layers, width, short, mixed, expected):
+    from hipengine.runtime.muse_glimmer import UniformVerifier
+    from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
+
+    d = object.__new__(MuseGlimmerDFlashDrafter)
+    d.runtime, d.max_context = Mock(), 4096
+    d.config = SimpleNamespace(n_layers=layers, n_embd=256, n_kv_heads=1, head_dim=width, rms_eps=1e-6)
+    stride = rows * width * 2
+    d._inj_k_bf16 = SimpleNamespace(ptr=300, nbytes=stride * layers - short)
+    d._inj_normed, d.cos_table, d.sin_table = (SimpleNamespace(ptr=p) for p in (4, 5, 6))
+    d._kv = [(SimpleNamespace(ptr=1000000 + 2*i), SimpleNamespace(ptr=1000001 + 2*i)) for i in range(layers)]
+    d._ptr = lambda name: 100 + int(name.split('.')[1])
+    d._weights = {}
+    for i in range(2 * layers):
+        w = Mock()
+        w.spec.uniform_t16 = True
+        w.allocation.return_value.tensor.ptr = 20 + i
+        d._weights[f"blk.{i // 2}.attn_{'kv'[i % 2]}.weight"] = w
+    v = UniformVerifier(Mock(), Mock(), 7, 32, 256, 2048, project_narrow=Mock(), append_keys=Mock())
+    monkeypatch.setattr(UniformVerifier, 'project_for', lambda self, t: Mock() if mixed and t is w else v.project)
+    assert d._inject_batch(v, rows, 2048, 128) is expected
+    if not expected:
+        v.prepare.assert_not_called()
+        v.project_narrow.assert_not_called()
+        v.append_keys.assert_not_called()
+        return
+    segments, keys = [], []
+    for i, (k, val) in enumerate(d._kv):
+        segments.extend([(20 + 2*i, 300 + stride*i), (21 + 2*i, val.ptr + 128)])
+        keys.append((100 + i, k.ptr + 128))
+    v.prepare.assert_called_once_with(4, 7, rows, 256, runtime=d.runtime)
+    v.project_narrow.assert_called_once_with(7, segments, rows, 256, width, runtime=d.runtime)
+    v.append_keys.assert_called_once_with(300, keys, 5, 6, eps=1e-6, n_kv_heads=1, head_dim=width,
+                                         position_offset=2048, max_positions=4096, tokens=rows, runtime=d.runtime)
+
+
+def test_draft_key_batch_rejects_bad_extents_and_reused_slices():
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import muse_glimmer_draft_key_batch
+
+    valid = dict(planes=[(2, 3), (4, 5)], tokens=16, n_kv_heads=8, head_dim=128,
+                 position_offset=4096, max_positions=4112, eps=1e-6)
+    for change in (dict(planes=[]), dict(planes=[(2, 10 + i) for i in range(9)]),
+                   dict(planes=[(2, 3), (4, 3)]), dict(planes=[(2, 1)]), dict(planes=[(2, 4), (4, 5)]),
+                   dict(tokens=0), dict(tokens=17, position_offset=0), dict(n_kv_heads=9),
+                   dict(head_dim=63), dict(position_offset=-1), dict(position_offset=4097)):
+        with pytest.raises(ValueError):
+            muse_glimmer_draft_key_batch(1, cos=6, sin=7, **(valid | change))
+
+
+def test_draft_candidates_reject_bad_offsets_and_scratch_aliases():
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_bf16_candidates
+
+    valid = dict(rows=15, vocab=202048, width=6656, rank=256, scratch=7)
+    for change in (dict(rows=0), dict(rows=65536, vocab=4096), dict(rows=8192, vocab=262144),
+                   dict(vocab=4095), dict(vocab=262145), dict(width=0), dict(rank=0), dict(rank=257),
+                   *(dict(scratch=p) for p in range(7))):
+        with pytest.raises(ValueError):
+            dflash2_bf16_candidates(1, 2, 3, 4, 5, 6, **(valid | change))
+
+
+@pytest.mark.parametrize('vocab,k,scale,cap,raw', [
+    (4095, 16, 0., 0., False), (4096, 16, 0., 0., True), (202048, 16, 1., 0., True),
+    (262144, 16, 1., 0., True), (262145, 16, 1., 0., False), (8192, 8, 1., 0., False),
+    (8192, 16, .5, 0., False), (8192, 16, 1., 30., False),
+])
+def test_only_raw_tree_rows_borrow_draft_logits(monkeypatch, vocab, k, scale, cap, raw):
+    from hipengine.runtime import muse_glimmer_dflash as draft
+
+    d = object.__new__(draft.MuseGlimmerDFlashDrafter)
+    d.config = SimpleNamespace(n_embd=256, selector_rank=16, selector_top_k=k, logit_scale=scale,
+                               final_logit_softcapping=cap)
+    d.backend, d.vocab_size, d.runtime = 'hip_gfx1100', vocab, Mock()
+    d._ptr = lambda name: 9
+    d._draft_forward, d._run_selector = Mock(return_value=4), Mock()
+    d.logits_bf16, d.logits_f32, d.normed, d.topk_ids, d.topk_vals, d.selector_h, d.token_ids = (
+        SimpleNamespace(ptr=i) for i in range(1, 8))
+    v = SimpleNamespace(draft_candidates=Mock())
+    monkeypatch.setattr(draft, 'resolve', Mock(return_value=Mock()))
+    monkeypatch.setattr(draft, 'copy_device_to_host', Mock())
+    d.draft_block_edges(np.arange(4), verifier=v)
+    assert d._draft_forward.call_args.kwargs['raw_logits'] is raw
+    assert d._run_selector.called is not raw
+    assert v.draft_candidates.called is raw
+    if raw:
+        v.draft_candidates.assert_called_once_with(1 + 2*vocab, 3 + 512, 9, 4, 5, 6, 2,
+                                                   3, vocab, 256, 16, runtime=d.runtime)
+
+
 @pytest.mark.parametrize('layers', [0, 1, 5])
 def test_draft_norm_schedule_ends_at_the_head(layers):
     from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
