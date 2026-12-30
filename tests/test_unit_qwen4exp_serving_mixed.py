@@ -384,7 +384,7 @@ def test_logits_are_read_back_only_for_a_request_that_needs_them():
             f.rows[0].sampling_state = RowSamplingState(
                 prompt_tokens=(1, 2), generated_tokens=(11,), step_index=1, seed=1)
         f.native._execute_mixed_cycle(f.plan)
-    assert [kwargs['capture_logits'] for kwargs in seen] == [False, True]
+    assert [kwargs['capture_logits'] for kwargs in seen] == [False, [1.0, 1.0]]  # The temperatures of their draws.
     assert all(kwargs['capture_hidden'] for kwargs in seen)
 
 

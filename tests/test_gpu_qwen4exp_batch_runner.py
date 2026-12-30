@@ -1564,3 +1564,43 @@ def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_mode
             assert _max_abs(together.logits[first:first + len(chains[slot])], alone[slot].logits) <= LOGIT_ATOL
     finally:
         batch.close()
+
+
+def test_scores_for_draws_are_the_logits_and_outlive_the_next_pass_until_a_token_is_chosen(two_qsa_model) -> None:
+    """Two runners take the same passes. One returns whole rows, the other lists for each request's temperature."""
+
+    whole, listed = (_batch(two_qsa_model, slots=3, check_rows=8) for _ in range(2))
+    try:
+        owners = [[batch.admit(slot) for slot in range(3)] for batch in (whole, listed)]
+        results = []
+        for tokens in ([3, 9, 27], [5, 6, 7]):
+            left = whole.step(tokens, slots=[2, 0, 1], owners=[owners[0][slot] for slot in (2, 0, 1)])
+            right = listed.step(tokens, slots=[2, 0, 1], owners=[owners[1][slot] for slot in (2, 0, 1)],
+                                capture_logits=(0.7, 1.0, 0.3))
+            np.testing.assert_array_equal(left.tokens, right.tokens)
+            for row, (scores, temperature) in enumerate(zip(right.logits, (0.7, 1.0, 0.3), strict=True)):
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                if scores.shortlist is not None:
+                    np.testing.assert_array_equal(scores.shortlist.scores, left.logits[row][scores.shortlist.ids])
+            results.append((left, right))
+            if len(results) == 1:
+                right.logits[1].settled = True
+        for row in (0, 2):  # The second pass has overwritten the first one's scores on the device.
+            np.testing.assert_array_equal(np.asarray(results[0][1].logits[row]), results[0][0].logits[row])
+        with pytest.raises(RuntimeError, match="overwritten"):
+            np.asarray(results[0][1].logits[1])
+        chains = {0: [3, 9, 27], 1: [4], 2: [8, 2]}
+        checks = [batch.check([(slot, owned[slot], chains[slot]) for slot in (2, 1, 0)], capture_logits=capture)
+                  for batch, owned, capture in ((whole, owners[0], True), (listed, owners[1], (0.4, 0.5, 0.6)))]
+        assert checks[0].first == checks[1].first
+        np.testing.assert_array_equal(checks[0].tokens, checks[1].tokens)
+        for first, slot, temperature in zip(checks[1].first, (2, 1, 0), (0.4, 0.5, 0.6), strict=True):
+            for row in range(first, first + len(chains[slot])):
+                scores = checks[1].logits[row]
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                np.testing.assert_array_equal(np.asarray(scores), checks[0].logits[row])
+        for batch in (whole, listed):
+            batch.discard_check()
+    finally:
+        for batch in (listed, whole):
+            batch.close()

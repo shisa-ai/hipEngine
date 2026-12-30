@@ -39,6 +39,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from hipengine.generation.row_scores import RowScores
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpTokenResult
 
 #: Rows the indexed GDN, conv, and PLE decode kernels accept in one step.
@@ -374,7 +375,7 @@ class Qwen4ExpARBatchOwner:
         self,
         rows: Sequence[tuple[int, int]],
         *,
-        capture_logits: bool,
+        capture_logits: bool | Sequence[float],
     ) -> Mapping[int, Qwen4ExpTokenResult]:
         """Advance every row by one token in a single N-row batch call.
 
@@ -401,7 +402,7 @@ class Qwen4ExpARBatchOwner:
             _require_integer(token, label=f"row {index} token id")
             for index, (_, token) in enumerate(rows)
         )
-        capture = bool(capture_logits)
+        capture = bool(capture_logits)  # Or the temperature of each row's draw.
         batch = self.ensure()
         leases = tuple(self._require_lease(rid) for rid in request_ids)
         for request_id, lease in zip(request_ids, leases):
@@ -417,7 +418,7 @@ class Qwen4ExpARBatchOwner:
                 tokens,
                 slots=slots,
                 owners=tuple(lease.owner for lease in leases),
-                capture_logits=capture,
+                capture_logits=capture_logits,
             )
         except BaseException as error:
             self._fail_rows(request_ids, f"step failed: {error}")
@@ -480,6 +481,11 @@ class Qwen4ExpARBatchOwner:
                     "the batch runner returned no logits for a row set that "
                     "needs the full readback"
                 )
+            if isinstance(logits, list) and all(isinstance(row, RowScores) for row in logits):
+                if len(logits) != rows:
+                    raise ValueError(f"the batch runner returned the scores of {len(logits)} row(s) for {rows}")
+                return {request_id: Qwen4ExpTokenResult(token_id=token, logits=scores)
+                        for request_id, token, scores in zip(request_ids, tokens, logits, strict=True)}
             array = np.asarray(logits)
             if array.ndim != 2 or array.shape[0] != rows or array.shape[1] <= 0:
                 raise ValueError(

@@ -13,6 +13,7 @@ from hipengine.generation.qwen4_exp_mtp_stages import (
 )
 from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, offer_together, rows_to_check
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
+from hipengine.generation.row_scores import RowScores, draw_temperatures
 from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.speculative import (
@@ -332,7 +333,7 @@ class Qwen4ExpServingMixed:
             result = batch.check(
                 [(entry.lease.slot, entry.lease.owner, (entry.root, *entry.candidates)) for entry in entries],
                 taps=[entry.row.drafts.taps if entry.row.mixed_mtp else None for entry in entries],
-                capture_logits=any(entry.row.controlled for entry in entries),
+                capture_logits=draw_temperatures([entry.row for entry in entries]),
                 capture_hidden=any(entry.row.mixed_mtp and entry.row.drafts.taps is None for entry in entries),
             )
             finish_stage('verify')
@@ -354,6 +355,9 @@ class Qwen4ExpServingMixed:
         except BaseException as error:
             for row, (state, grammar, log_count) in zip(rows, checkpoints, strict=True):
                 row.sampling_state, row.grammar = state, grammar
+                scores = getattr(row.next_result, 'logits', None)
+                if isinstance(scores, RowScores):
+                    scores.settled = False  # Its token is chosen again.
                 del row.token_logprobs[log_count:]
                 if row.mixed_mtp:
                     row.drafts.withdraw()

@@ -243,6 +243,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `linear_attn/gdn.hip` | Gated delta recurrence, output normalization, and state snapshots. |
 | `runtime/state.hip` | Device token, position, graph, and commit bookkeeping. |
 | `sampling/sampler.hip` | Greedy and probabilistic token sampling and draft top-k selection. |
+| `sampling/shortlist.hip` | The tokens near the best score of each row and the weight of the whole row, for draws on the host. |
 | `smoke/smoke_add.hip` | Vector addition for build/runtime smoke tests. |
 
 ### GGUF projections and quantization
@@ -597,7 +598,8 @@ hipengine/kernels/hip_gfx1100/
 │   ├── laguna_launch_batch.hip
 │   └── state.hip
 ├── sampling/
-│   └── sampler.hip
+│   ├── sampler.hip
+│   └── shortlist.hip
 ├── smoke/
 │   └── smoke_add.hip
 ├── speculative/

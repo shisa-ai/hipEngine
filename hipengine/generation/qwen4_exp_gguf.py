@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Sequence
 
+import numpy as np
+
 from hipengine.chat.qwen4_exp import GeneratedTextStream, decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
@@ -17,7 +19,7 @@ from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, visible_tokens
 from hipengine.generation.sampling import (
     RowSamplingState, SamplingMode, plan_sampler, row_sampling_state,
-    select_token,
+    select_listed_token, select_token,
 )
 from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP, _RequestRetired
@@ -42,6 +44,7 @@ from hipengine.generation.qwen4_exp_multimodal import (
     render_qwen4_exp_multimodal_prompt,
 )
 from hipengine.generation.logprobs import token_bytes_for_id
+from hipengine.generation.row_scores import RowScores, draw_temperatures
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -606,8 +609,6 @@ class Qwen4ExpGGUFTextGenerator:
         if sampling_state is not None:
             native_sample = getattr(result, "native_sample", None)
             if native_sample is not None:
-                import numpy as np
-
                 token_id = int(native_sample.token_id)
                 if grammar is not None:
                     if not np.isfinite(native_sample.logit):
@@ -637,12 +638,20 @@ class Qwen4ExpGGUFTextGenerator:
             params = request if request.eos_token_id is not None else replace(
                 request, eos_token_id=self.tokenizer.eos_token_id,
             )
-            scores = result.logits if grammar is None else grammar.mask_logits(result.logits)
+            scores, sampled = result.logits, None
             token_text = lambda token: self.tokenizer.decode((int(token),), skip_special=False)
-            sampled = select_token(scores, params, sampling_state, token_text_for_id=token_text)
             if grammar is not None:
-                import numpy as np
-                if not np.isfinite(scores[sampled.token_id]):
+                if isinstance(scores, RowScores):
+                    sampled = select_listed_token(scores.shortlist, params, sampling_state,
+                                                  token_text_for_id=token_text, allows=grammar.allowed_tokens().__getitem__)
+                if sampled is None:
+                    scores = grammar.mask_logits(np.asarray(scores))
+            if sampled is None:
+                sampled = select_token(scores, params, sampling_state, token_text_for_id=token_text)
+            if isinstance(result.logits, RowScores):
+                result.logits.settled = True
+            if grammar is not None:
+                if scores is not result.logits and not np.isfinite(scores[sampled.token_id]):
                     raise ValueError("thinking close token violates output grammar")
                 grammar.accept_token(sampled.token_id)
             if sampling_state.has_token_text_constraint:
@@ -1556,11 +1565,6 @@ class Qwen4ExpResidentServingRunner(
         owner = self._ar_batch
         if owner is None or (row.mtp_budget and not owner.checks_drafts):
             return False
-        if row.grammar is not None and not row.mtp_budget:
-            # Plain grammar rows select on their c1 runner with device masks;
-            # the shared AR batch has no grammar-mask sampling path. Grammar
-            # rows with an MTP provider keep their existing speculative route.
-            return False
         return bool(owner.fits(self._row_extent(row)))
 
     def _cohort_eligible_row(self, row) -> bool:
@@ -2000,9 +2004,7 @@ class Qwen4ExpResidentServingRunner(
             raise RuntimeError("Qwen4Exp AR batch step without a batch owner")
         results = owner.step(
             [(row.request_id, token) for row, token in rows],
-            # One readback serves the whole row set: a controlled row needs its
-            # full logits, an uncontrolled row only needs the committed argmax.
-            capture_logits=any(row.controlled for row, _ in rows),
+            capture_logits=draw_temperatures([row for row, _ in rows]),
         )
         for row, _ in rows:
             row.next_result = results[row.request_id]
