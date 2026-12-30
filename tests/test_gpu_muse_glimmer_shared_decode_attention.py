@@ -286,6 +286,71 @@ def test_full_tree_shares_prefix_but_not_branch_keys(blocks, group_rows):
         assert group.gridDim.z * group_rows == n
 
 
+@pytest.mark.parametrize('dim', [64, 126, 128, 130])
+def test_tree_rotary_replays_physical_slots_and_repeated_positions(dim):
+    """Siblings share rotary positions, not cache slots. Move the tree without recapture."""
+    from contextlib import ExitStack
+
+    from hipengine.core.memory import copy_host_array_to_device
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_qk_norm_rope_kv_append,
+    )
+
+    rng = np.random.default_rng(341)
+    tokens, capacity, queries = 16, 64, 7
+    q, k, v = [_bf16(rng.standard_normal((tokens, h, dim))) for h in (queries, N_KV, N_KV)]
+    qw, kw = [rng.uniform(.1, 1.8, dim).astype('f') for _ in range(2)]
+    angles = rng.uniform(-3, 3, (capacity, dim)).astype('f')
+    poison = np.full((capacity, N_KV, dim), 0x7fc0, np.uint16)
+
+    def rotated(src, weights, positions):
+        x = _f32(src).astype(np.float64)
+        x *= weights / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5)
+        paired = np.concatenate((-x[..., dim // 2:], x[..., :dim // 2]), axis=-1)
+        phase = angles[positions, None].astype(np.float64)
+        return x * np.cos(phase) + paired * np.sin(phase)
+
+    with ExitStack() as stack:
+        bufs = _Bufs()
+        stack.callback(bufs.close)
+        rt = bufs.rt
+        inputs = [bufs.up(a).ptr for a in (q, k, v, qw, kw, np.cos(angles), np.sin(angles))]
+        pos = bufs.up(np.zeros(tokens, np.int64))
+        out, kc, vc = map(bufs.up, (np.zeros_like(q), poison, poison))
+        stream = rt.stream_create(nonblocking=True)
+        stack.callback(rt.stream_destroy, stream)
+        rt.stream_begin_capture(stream)
+        try:
+            muse_glimmer_qk_norm_rope_kv_append(
+                *inputs, pos.ptr, out.ptr, kc.ptr, vc.ptr, eps=1e-5, n_q_heads=queries,
+                n_kv_heads=N_KV, head_dim=dim, max_positions=capacity, tokens=tokens,
+                tree=True, stream=stream, runtime=rt,
+            )
+        finally:
+            graph = rt.stream_end_capture(stream)
+        stack.callback(rt.graph_destroy, graph)
+        node, = rt.graph_nodes(graph)
+        assert rt.graph_kernel_node_params(node).blockDim.x == (32 if dim == 128 else 256)
+        exe = rt.graph_instantiate(graph)
+        stack.callback(rt.graph_exec_destroy, exe)
+        for start in (capacity - tokens, 0):
+            positions = start + (np.arange(tokens, dtype=np.int64) + 1) // 2
+            copy_host_array_to_device(pos, positions, runtime=rt)
+            for cache in (kc, vc):
+                copy_host_array_to_device(cache, poison, runtime=rt)
+            rt.graph_launch(exe, stream)
+            used = slice(start, start + tokens)
+            cached = bufs.read(kc, poison.shape)
+            for got, ref in ((bufs.read(out, q.shape), rotated(q, qw, positions)),
+                             (cached[used], rotated(k, kw, positions))):
+                assert np.linalg.norm(_f32(got) - ref) <= .008 * np.linalg.norm(ref)
+            cached[used] = poison[used]
+            np.testing.assert_array_equal(cached, poison)
+            expected = poison.copy()
+            expected[used] = v
+            np.testing.assert_array_equal(bufs.read(vc, poison.shape), expected)
+
+
 @pytest.mark.parametrize('tokens,prefix,window,blocks,tree', [
     (1, 0, 0, 16, False), (7, 62, 17, 16, True), (16, 512, 0, 16, False),
     (16, 1023, 2048, 32, True), (16, 4095, 2048, 64, True), (17, 2049, 2048, 64, False),

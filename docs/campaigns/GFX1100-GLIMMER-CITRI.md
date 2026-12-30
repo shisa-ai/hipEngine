@@ -578,6 +578,21 @@ The stage times cover only the grouped projections in warm HIP traces of `code`.
 
 Two blocks could not simply add their subtotals. The first could store its sum, but the second had to store four separate partials. This added 221.512 MB of logical reads and writes per target round, not measured memory traffic. The target projection alone took 1.787 ms in the warm HIP `code` trace, before the 0.148 ms reduction. Both single-block alternatives improved trace time slightly but not [full generation](#reproduce-the-uncached-hipengine-workload).
 
+### Normalize and rotate each 128-element head in one wave
+
+**Prefill accounted for 89% of the wall time saved** across both W7900 confirmation runs. The [installed kernel](../../benchmarks/experiments/2026-12-30-glimmer-rotary-both-BydNWHjfUUbx.md) won all six passes on the [uncached workload](#reproduce-the-uncached-hipengine-workload). Each lane holds two rotary pairs. It adds the squares at strides 64 and 32 before exchanging partials with other lanes. This preserves the 256-thread reduction order without shared memory or a block barrier. Other head sizes and the batched draft key writer retain the original reduction.
+
+| PM4 order | Original wall (s) | One wave (s) | Median paired gain | Prefill saved (s) | Decode saved (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alternating | 43.795 | 43.646 | 0.359% | 0.133 | 0.015 |
+| Reversed | 43.672 | 43.536 | 0.298% | 0.120 | 0.015 |
+
+The first run cleared the 0.30% floor and the reverse run cleared the 0.15% confirmation threshold. In the initial rotation, [target only](../../benchmarks/experiments/2026-12-30-glimmer-rotary-target-vSPInWXUhvRo.md) gained 0.431%, target and draft gained 0.489%, and [four heads per block](../../benchmarks/experiments/2026-12-30-glimmer-rotary-packed-uZ81MXJAwlnq.md) gained 0.283%. The difference between the first two does not establish a separate draft gain.
+
+In warm HIP traces of `code`, target normalization, rotation and cache writes fell from 3.879 to 0.788 ms for the 512-token prefill and from 0.315 to 0.223 ms per decode round. The corresponding draft work rose from 0.028 to 0.031 ms per round. **The paired PM4 runs saved only 0.013 ms per round in decode.** They reproduced every output and verification schedule, including 1,179 rounds per arm per order. Peak tracked allocation remained 17,527,548,036 bytes.
+
+Standalone `fast` took 43.579 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 42.147 s vs Citri's 41.887 s (0.62% longer), at 141.84 vs 145.19 decode tokens/s. Both took 1,140 rounds but generated different text. Holding round count and prefill fixed, closing the wall gap would require 0.228 ms less per round. Matching decode alone would require 0.712 ms.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
