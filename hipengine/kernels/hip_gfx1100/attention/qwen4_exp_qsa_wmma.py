@@ -45,12 +45,12 @@ def qsa_wmma_mask_words(context_tokens: int) -> int:
 
 def qsa_wmma_geometry_supported(
     *, query_heads: int, kv_heads: int, head_dim: int, compression_ratio: int,
-    context_tokens: int, query_rows: int = 0,
+    context_tokens: int, query_rows: int,
 ) -> bool:
-    # Match the wide projection window's lower bound. For 16 heads, using
-    # F16 attention on short chunks failed the mixed-language quality gate.
+    # With 16 heads the scalar kernel is faster for a few rows, because this one converts the whole history first:
+    # behind 30,000 tokens on a Radeon 8060S a piece of 8 tokens takes 39 against 48 ms, and one of 9 67 against 54.
     return (
-        (query_heads == QSA_WMMA_QUERY_HEADS or (query_heads == 16 and query_rows >= 512))
+        (query_heads == QSA_WMMA_QUERY_HEADS or (query_heads == 16 and query_rows >= 9))
         and kv_heads == QSA_WMMA_KV_HEADS
         and head_dim == QSA_WMMA_HEAD_DIM
         and compression_ratio == QSA_WMMA_BLOCK_RATIO

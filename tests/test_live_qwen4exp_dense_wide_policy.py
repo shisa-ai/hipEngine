@@ -27,16 +27,7 @@ def test_public_explicit_wide_policy_restores_after_requests(monkeypatch, interf
     before = memory_stats()
     captures = []
     _install_logit_capture(monkeypatch, captures)
-    policies, route_choices = [], []
-    monkeypatch.setenv('HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_SHORT_ROWS', '0')
-    real_route = gl._record_route_engagement
-
-    def record_route(selector, **kwargs):
-        if selector == 'dense_wide':
-            route_choices.append(kwargs)
-        return real_route(selector, **kwargs)
-
-    monkeypatch.setattr(gl, '_record_route_engagement', record_route)
+    policies = []
     real = gl._record_gguf_linear_dispatch
 
     def dispatch(**kwargs):
@@ -120,18 +111,12 @@ def test_public_explicit_wide_policy_restores_after_requests(monkeypatch, interf
                 results = []
                 for _ in range(2):
                     policies.clear()
-                    route_choices.clear()
                     captures.clear()
                     output = llm.generate_detailed([[1] * length], params)
                     assert policies
                     assert all(item[:2] == (enabled, policy.layers) for item in policies), set(policies)
                     wide = [item for item in policies if 'dense_wide' in item[2]]
-                    assert bool(wide) is (enabled and length > 256), set(policies)
-                    if enabled and length <= 256:
-                        prefill_choices = [row for row in route_choices if row['rows'] == length]
-                        assert prefill_choices
-                        assert all(not row['engaged'] and row['reason'] == 'ineligible shape'
-                                   for row in prefill_choices), prefill_choices
+                    assert bool(wide) is enabled, set(policies)
                     assert captures and all(np.isfinite(row).all() for row in captures)
                     results.append((tuple(output[0].generated_token_ids),
                                     [row.copy() for row in captures]))

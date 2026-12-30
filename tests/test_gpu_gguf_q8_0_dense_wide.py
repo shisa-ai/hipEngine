@@ -220,6 +220,7 @@ def test_dense_wide_is_aliased_under_the_gfx1151_backend() -> None:
         (256, 256, 128),  # exactly one row block and one column block
         (512, 256, 256),  # multiple row and column blocks
         (300, 192, 200),  # tails in rows and output columns
+        (9, 2048, 512), (63, 256, 200), (127, 512, 256),  # short pieces of a prompt
     ],
 )
 def test_dense_wide_matches_the_f16_reference(

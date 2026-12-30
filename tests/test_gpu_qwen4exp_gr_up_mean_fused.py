@@ -72,7 +72,7 @@ def run_pair(rows, k, hidden, *, iters=0):
             free(b, runtime=runtime)
 
 
-@pytest.mark.parametrize("rows,k,hidden", [(512, 320, 2560), (300, 64, 96), (257, 320, 64)])
+@pytest.mark.parametrize("rows,k,hidden", [(512, 320, 2560), (300, 64, 96), (257, 320, 64), (9, 256, 2048), (100, 256, 2048)])
 def test_fused_up_mean_is_bit_identical_and_bounded(rows, k, hidden):
     parent, fused, guard, _ = run_pair(rows, k, hidden)
     np.testing.assert_array_equal(fused.view(np.uint32), parent.view(np.uint32))

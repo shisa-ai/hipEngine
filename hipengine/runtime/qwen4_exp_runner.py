@@ -211,6 +211,8 @@ from hipengine.runtime.gguf_linear import (
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
     _wide_packed_key,
+    DENSE_WIDE_LEAST_ROWS,
+    batch_rowtile_session,
     dense_f16_gemm_session,
     dense_small_n_session,
     dense_unpack_session,
@@ -371,6 +373,16 @@ def _loom_prefill(owner, rows):
         _LOOM_PREFILL.reset(token)
 
 
+@contextlib.contextmanager
+def _small_piece(owner, rows):
+    """Read a piece of up to 16 tokens with the kernels of a shared step, where the plan has F16 projections anyway."""
+    if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:
+        yield
+        return
+    with small_block_kernels(owner, rows), batch_rowtile_session(rows):
+        yield
+
+
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
     owner = _LOOM_PREFILL.get()
     if (owner is not None and prefer_loom_q8(rows, k, n)
@@ -436,6 +448,9 @@ def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, head
     if not is_registered(key):
         return None
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+WIDE_MIXER_ROWS = DENSE_WIDE_LEAST_ROWS  # From here on a residual mixer runs in its fused and wide kernels.
 
 
 def try_qwen4_exp_gdn_coeff_pair(
@@ -3665,8 +3680,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             kv_heads=kv_heads,
             head_dim=head_dim,
             compression_ratio=index_state.compression_ratio,
-            context_tokens=start + count,
-            query_rows=count,
+            context_tokens=start + count, query_rows=count,
         )
     )
     if qsa_wmma:
@@ -4380,7 +4394,7 @@ def run_qwen4_exp_gr_read(
     ``gr_wave_scale`` and ``gr_dpp_reduction`` are the owning runner's
     plan-published GR-up decisions (see :func:`gr_wave_scale` and
     :func:`gr_dpp_reduction`). They select only inside the fused-up branch, at
-    rows>256 and four branches, and only after ``gr_wide`` and the iu8 route
+    at least ``WIDE_MIXER_ROWS`` rows and four branches, and only after ``gr_wide`` and the iu8 route
     have declined: those two preempt the branch, so a published wide or iu8
     route leaves the DPP and wave-scale owners unselected rather than
     competing with them. An unbound caller keeps the fused exact parent.
@@ -6223,7 +6237,7 @@ def _qwen4_exp_gr_wave_scale_key(
     :func:`gr_wave_scale`) and ``dpp`` is its plan-published DPP decision (see
     :func:`gr_dpp_reduction`). Neither is a process-wide switch, so an unbound
     caller keeps the fused exact parent. The guards stay dispatch-time: a read
-    at or below 256 rows, or off four branches, selects nothing.
+    below ``WIDE_MIXER_ROWS`` rows, or off four branches, selects nothing.
 
     DPP is an exact replacement for the wave-scale owner, so it preempts a
     published wave-scale owner. The wave-scale owner stays the first fallback
@@ -6234,7 +6248,7 @@ def _qwen4_exp_gr_wave_scale_key(
     this selector never widens or re-routes them.
     """
 
-    if rows <= 256 or branches != 4:
+    if rows < WIDE_MIXER_ROWS or branches != 4:
         return key
     if not published and not dpp:
         return key
@@ -6256,7 +6270,7 @@ def _qwen4_exp_gr_k256_full_rows_key(
     """Select the exact DPP sibling for complete native rank-256 tiles."""
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or not 256 < rows <= 4096
+        or not WIDE_MIXER_ROWS <= rows <= 4096
         or rows % 4 != 0
         or (low_rank, hidden, branches) != (256, 2048, 4)
     ):
@@ -6280,7 +6294,7 @@ def _qwen4_exp_gr_k320_full_rows_key(
     """
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or rows <= 256
+        or rows < WIDE_MIXER_ROWS
         or rows % 4 != 0
         or branches != 4
         or low_rank != 320
@@ -6319,7 +6333,7 @@ def _qwen4_exp_gr_wide_enabled(
     below them, and no process key selects this leaf. The UD-Q4_K_XL recovery
     keeps it off; that composition repair campaign was closed on 2026-11-07.
     """
-    return rows > 256 and low_rank % 64 == 0 and published
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and published
 
 
 _GR_F16_DIRECT = contextvars.ContextVar("qwen4_exp_gr_f16_direct", default=True)
@@ -6337,7 +6351,7 @@ def gr_f16_direct(enabled: bool):
 
 def _qwen4_exp_gr_f16_direct_enabled(rows: int, low_rank: int) -> bool:
     """Exact direct launches, subject to each caller's workspace/consumer guards."""
-    return rows > 256 and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
 
 
 @contextlib.contextmanager
@@ -6556,7 +6570,7 @@ def _qwen4_exp_gr_f16_mirror_enabled() -> bool:
 
 
 def _qwen4_exp_gr_up_sigmoid_mean_enabled(rows: int) -> bool:
-    return rows > 256
+    return rows >= WIDE_MIXER_ROWS
 
 
 def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> bool:
@@ -6574,7 +6588,7 @@ def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> b
 def _qwen4_exp_gr_sigmoid_mean_fused(rows: int) -> bool:
     """Select the exact launch-contracted GR epilogue in its measured row range."""
 
-    return rows <= 256
+    return rows < WIDE_MIXER_ROWS
 
 
 @contextlib.contextmanager
@@ -7044,7 +7058,7 @@ def gr_wide(owner: Any, enabled: bool):
     The runner field is the owner: the profile binder publishes the plan's
     route to it, the constructor and clone inheritance can set it, and this
     scope is one way a gate arm names the other route for the work it measures.
-    The rows>256 and low_rank%64==0 guards stay at the dispatch consumer.
+    The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch consumer.
     """
 
     targets = _gr_owner_targets(owner)
@@ -7065,7 +7079,7 @@ def gr_wide(owner: Any, enabled: bool):
 
 
 # GR-up DPP reduction. The production UD plan publishes the exact DPP sibling
-# for the rows>256/four-branch fused GR-up read; the binder publishes that
+# for the wide/four-branch fused GR-up read; the binder publishes that
 # decision to the owning runner, and the dispatch-time selector keeps the row
 # and branch guards with the wave-scale owner as its first fallback and the
 # fused exact parent below it. It is request-local state, so a diagnostic arm
@@ -7093,7 +7107,7 @@ def gr_dpp_reduction(
 
     The runner field is the owner: the profile binder publishes the plan's
     decision to it, the constructor and clone inheritance copy it, and this
-    scope is how a gate arm names the other route. The rows>256 and branch==4
+    scope is how a gate arm names the other route. The ``WIDE_MIXER_ROWS`` and branch==4
     guards and the DPP-to-wave-scale-to-parent fallback stay at the dispatch.
     """
 
@@ -12213,14 +12227,14 @@ class Qwen4ExpGGUFResidentModelRunner:
     gr_wave_scale: bool = False
     # The GR-up wide tile is the owning runner's plan decision: the F16 route
     # composition publishes it on, and every other plan publishes the fused
-    # exact parent. The rows>256 and low_rank%64==0 guards stay at the dispatch
+    # exact parent. The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch
     # consumer, so a published route never widens below them, and a diagnostic
     # arm binds this field on the runner it measures.
     gr_wide: bool = False
     # GR-up DPP reduction, published by the profile binder from the plan's own
     # ``qwen4exp_rows_gt256_gr_up`` row: True on the plan that selects the exact
     # DPP sibling, False on every plan that keeps the wave-scale owner. The
-    # dispatch-time selector keeps the rows>256/branch==4 guards, preempts the
+    # dispatch-time selector keeps the ``WIDE_MIXER_ROWS``/branch==4 guards, preempts the
     # wave-scale owner only when both are published, and falls back DPP ->
     # wave-scale -> fused exact parent. A diagnostic scope may outrank it.
     gr_dpp_reduction: bool = False
@@ -14748,6 +14762,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 self._wide_f16_activation_context(),
                 _loom_prefill(self, size),
                 _qwen4_exp_q8_tile_scope(self),
+                _small_piece(self, size),
             ):
                 chunk_kwargs = dict(
                     capture_hidden_seeds=capture_hidden_seeds and hidden_seed_consumer is None,

@@ -16,7 +16,8 @@ def test_streamk_plan_is_geometry_only_and_covers_the_long_k_window():
     assert dw.dense_wide_streamk_slots_needed(512, 10240, 512) == slots
     assert dw.dense_wide_streamk_slots_needed(128, 4096, 128) == slots
     # Row window, K threshold and underfilled-grid gate.
-    assert dw.dense_wide_streamk_slots_needed(127, 10240, 320) == 0
+    assert dw.dense_wide_streamk_slots_needed(9, 10240, 320) == slots
+    assert dw.dense_wide_streamk_slots_needed(8, 10240, 320) == 0
     assert dw.dense_wide_streamk_slots_needed(1025, 10240, 320) == 0
     assert dw.dense_wide_streamk_slots_needed(512, 2048, 320) == 0
     assert dw.dense_wide_streamk_slots_needed(512, 10240, 2560) == 0
