@@ -170,6 +170,10 @@ from hipengine.runtime.qwen4_exp_runner import (
 QWEN4_EXP_BATCH_BLOCK_SIZE = 256
 
 
+# A recorded pass with long contexts scores as many blocks each time: these at least, or twice as many, and so on.
+LEAST_SCORED_BLOCKS = 1024
+
+
 @dataclass(frozen=True)
 class Qwen4ExpBatchDecodeResult:
     """One N-row decode step's output, indexed by batch row.
@@ -2388,6 +2392,7 @@ class Qwen4ExpGGUFBatchRunner:
             words = self.updates.plan(
                 [(request.slot, len(request.tokens)) for request in plan.requests] or [(slot, 1) for slot in plan.slots])
             step_metadata.update_words_host[:rows] = [words[slot] for slot in plan.slots]
+        step_metadata.row_slots_host[:rows] = plan.slots
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
         if self._ple_layers and not plan.requests:
@@ -2461,26 +2466,47 @@ class Qwen4ExpGGUFBatchRunner:
     def _rows_replay_key(self, plan: _StepPlan) -> tuple | None:
         """What the launches of this step depend on, or None if it cannot be recorded.
 
-        With every request in the range of dense attention, slots and positions only come from tables.
+        Slots and positions only come from tables. With every request in the range of dense attention there is no
+        selection. Otherwise all rows go through it, and the number of blocks to score grows by powers of two.
         """
 
         if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
-                or (plan.rows == 1 and not plan.requests)
-                or int(plan.positions.max()) >= min(
-                    (index.dense_equivalent_limit for index in self.index_states), default=1 << 62)):
+                or (plan.rows == 1 and not plan.requests)):
             return None
+        longest, scored = int(plan.positions.max()), 0
+        if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
+            index = self.index_states[0]
+            if not self._selects_any_rows():
+                return None
+            scored = LEAST_SCORED_BLOCKS
+            while scored < (longest + 1) // index.compression_ratio:
+                scored *= 2
+            scored = min(scored, index.complete_blocks)
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
-                self._replay_policy(plan.rows))
+                self._replay_policy(plan.rows), scored)
+
+    def _selects_any_rows(self) -> bool:
+        """Whether a pass with long contexts can run without the host: selection and attention for any rows."""
+
+        selection = self.selection
+        return (selection is not None and selection.split_sparse and selection.split_workspace is not None
+                and all(index.selects_any_rows for index in self.index_states))
 
     def _replay_rows(self, plan: _StepPlan, key: tuple, replay: Any) -> None:
         """Run a step of several rows, or a check, from its recording. The layers up to the PLE stage run as usual."""
 
-        rows, checking = plan.rows, bool(plan.requests)
-        _stage_selection(
-            self.selection, rows=rows, contexts=self.attention_states[0].context_host, sparse_rows=(),
-            sparse_counts=None, sparse_positions=None, runtime=self.runtime)
+        rows, checking, scored, selection = plan.rows, bool(plan.requests), key[-1], self.selection
+        if scored:
+            for binding in self.qsa_bindings.values():
+                self.index_states[binding.qsa_state_index].pool_backlog(
+                    dict.fromkeys(plan.slots), key_norm_weight_ptr=binding.mixer.index_k_norm_weight_ptr,
+                    rotary_dim=self.config.rope_dimension_count, theta=self.config.rope_freq_base)
+        else:
+            _stage_selection(
+                selection, rows=rows, contexts=self.attention_states[0].context_host, sparse_rows=(),
+                sparse_counts=None, sparse_positions=None, runtime=self.runtime)
         first = max(self._ple_layers, default=0)
-        cursors = [index.cursor_host.copy() for index in self.index_states]
+        before = [(index.cursor_host.copy(), index.pooled_count_host.copy()) for index in self.index_states]
         start = self._execute_layers(rows, 0, self._graphs, checking=checking, stop=first)
         if first in self._ple_layers:
             start = self._run_ple_stage(first, start, rows, 0, self._check if checking else None)
@@ -2493,23 +2519,26 @@ class Qwen4ExpGGUFBatchRunner:
 
         def execute(stream: int) -> int:
             self._taps = {layer: partial(keep, place) for layer, place in places.items()}
+            selection.scored_blocks, selection.row_slots_ptr = scored, self.step_metadata.row_slots.ptr
             try:
                 return self._execute_layers(
                     rows, stream, None, chain_residuals=True, checking=checking, first=first, start=start)
             finally:
-                self._taps = taps
+                self._taps, selection.scored_blocks = taps, 0
 
         try:
             output, recorded = replay.run_rows(key, execute, single=rows == 1)
         except CannotRecord:
-            for index, before in zip(self.index_states, cursors, strict=True):
-                index.cursor_host[:] = before
+            for index, (cursors, pooled) in zip(self.index_states, before, strict=True):
+                index.cursor_host[:], index.pooled_count_host[:] = cursors, pooled
             self._execute_layers(rows, 0, self._graphs, checking=checking, first=first, start=start)
             return
         if not recorded:
             for index in self.index_states:
                 for slot in plan.slots:
                     index.cursor_host[slot] += 1
+                if scored:
+                    index.note_pooled(plan.slots)
         self._last_residual = DeviceBuffer(output, rows * self.config.residual_width * DType.BF16.itemsize)
         for layer, callback in taps.items():
             callback(places[layer], rows, 0)

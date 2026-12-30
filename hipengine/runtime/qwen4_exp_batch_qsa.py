@@ -158,6 +158,9 @@ class Qwen4ExpBatchQsaSelectionScratch:
     ordered_c1_backend: str | None = None
     split_sparse: bool = False
     split_workspace: DeviceBuffer | None = None  # Three planes of ``rows * heads * stride`` floats.
+    # In a pass that is recorded for any contexts: how many blocks each row scores at most, and the rows' slots.
+    scored_blocks: int = 0
+    row_slots_ptr: int = 0
 
     @classmethod
     def allocate(
@@ -774,7 +777,7 @@ def run_qwen4_exp_batch_qsa_attention(
     slot_ids = active.slot_ids
     sparse_counts: np.ndarray | None = None
     sparse_positions: np.ndarray | None = None
-    if sparse_rows:
+    if sparse_rows or selection.scored_blocks:
         index_rope = (
             qwen4_exp_qsa_norm_mrope_rows_f32
             if rope_positions_ptr is not None
@@ -806,7 +809,13 @@ def run_qwen4_exp_batch_qsa_attention(
             stream=stream,
             runtime=active_runtime,
         )
-        if len(sparse_rows) == count:
+        if selection.scored_blocks:
+            index_state.reuse_attention_positions_after_append()
+            device_selection = index_state.select_rows_device(
+                scratch.index_query.ptr, slots_ptr=selection.row_slots_ptr, scored_blocks=selection.scored_blocks,
+                key_norm_weight_ptr=weights.index_k_norm_weight_ptr, rotary_dim=index_rotary_dim, theta=theta,
+                eps=eps, stream=stream)
+        elif len(sparse_rows) == count:
             # The sparse group already matches the query and attention row order.
             # Reuse their device buffers instead of copying or republishing rows.
             index_state.reuse_attention_positions_after_append()

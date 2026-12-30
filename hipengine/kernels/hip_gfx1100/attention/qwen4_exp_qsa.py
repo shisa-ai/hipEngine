@@ -1243,6 +1243,51 @@ def qwen4_exp_qsa_score_h4_d128_reg_f32(
         queries_ptr, pooled_keys_ptr, scores_ptr, query_count, blocks, stream))
 
 
+def qwen4_exp_qsa_pool_rows_f32(
+    raw_keys_ptr: int, member_indices_ptr: int, block_starts_ptr: int, weight_ptr: int, output_ptr: int,
+    positions_ptr: int, slots_ptr: int, rows: int, blocks: int, ratio: int, index_dim: int, rotary_dim: int,
+    theta: float, eps: float = 1e-6, *,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Pool the block that each row's position completes, if any, in the ``blocks`` keys of its slot.
+
+    Every launch argument is the same in every step, as a recording needs. Rows of one slot have
+    successive positions, and the raw keys of all of them are there already.
+    """
+
+    if min(rows, blocks, ratio, index_dim) <= 0:
+        raise ValueError("rows, blocks, ratio, and index_dim must be positive")
+    if rotary_dim <= 0 or rotary_dim > index_dim or rotary_dim % 2:
+        raise ValueError("rotary_dim must be positive, even, and <= index_dim")
+    library = library or build_qwen4_exp_qsa(load=True)
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_exp_qsa_pool_rows_f32",
+        (ctypes.c_void_p,) * 7 + (ctypes.c_int64,) * 5 + (ctypes.c_float,) * 2 + (ctypes.c_void_p,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(
+        raw_keys_ptr, member_indices_ptr, block_starts_ptr, weight_ptr, output_ptr, positions_ptr, slots_ptr,
+        rows, blocks, ratio, index_dim, rotary_dim, float(theta), float(eps), stream))
+
+
+def qwen4_exp_qsa_score_slots_h4_d128_f32(
+    queries_ptr: int, pooled_keys_ptr: int, scores_ptr: int, positions_ptr: int, slots_ptr: int,
+    rows: int, blocks: int, slot_blocks: int, ratio: int, *,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Score each row's four queries of 128 against the complete blocks of its slot, at most ``blocks`` of them.
+
+    ``scores`` has ``slot_blocks`` places per row. The scores have the bits of ``qwen4_exp_qsa_score_f32``.
+    """
+
+    if min(rows, blocks, ratio) <= 0 or blocks > slot_blocks:
+        raise ValueError("rows, blocks and ratio must be positive, and blocks within those of a slot")
+    library = library or build_qwen4_exp_qsa(load=True)
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32",
+        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(
+        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, stream))
+
+
 def qwen4_exp_qsa_score_f32(
     queries_ptr: int,
     pooled_keys_ptr: int,
@@ -1750,7 +1795,9 @@ __all__ = [
     "qwen4_exp_qsa_norm_mrope_f32",
     "qwen4_exp_qsa_norm_mrope_rows_f32",
     "qwen4_exp_qsa_pool_norm_rope_f32",
+    "qwen4_exp_qsa_pool_rows_f32",
     "qwen4_exp_qsa_score_f32",
+    "qwen4_exp_qsa_score_slots_h4_d128_f32",
     "qwen4_exp_qsa_score_h4_d128_reg_f32",
     "qwen4_exp_qsa_score_rows_f32",
     "qwen4_exp_qsa_score_rows_wmma_f16_f32",

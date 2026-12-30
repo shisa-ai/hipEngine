@@ -1284,16 +1284,20 @@ __global__ void qsa_pool_norm_rope_f32_kernel(
     float theta,
     float eps,
     const int64_t* position,
-    int64_t blocks) {
+    int64_t blocks,
+    const int64_t* slots) {
   extern __shared__ float shared[];
   float* pooled = shared;
   float* partial = shared + index_dim;
   int64_t block = blockIdx.x;
   if (position) {
-    const int64_t cursor = *position + 1;
+    // One group per row: the block that the row's own position completes, if it does.
+    const int64_t row = blockIdx.x;
+    const int64_t cursor = position[row] + 1;
     if (cursor <= 0 || cursor % ratio) return;
     block = cursor / ratio - 1;
     if (block >= blocks) return;
+    if (slots) block += slots[row] * blocks;
   }
   for (int64_t dimension = threadIdx.x; dimension < index_dim; dimension += blockDim.x) {
     float value = 0.0f;
@@ -1401,6 +1405,45 @@ __global__ __launch_bounds__(32) void qsa_score_h4_d128_single_query_f32_kernel(
     const float sum = (vals[base] + vals[base + 2])
         + (vals[base + 1] + vals[base + 3]);
     scores[block] = sum * rsqrtf(128.0f);
+  }
+}
+
+// The single-query kernel for several rows, each against the keys of its own slot. A row scores
+// the blocks that are complete at its position. ``blocks`` only bounds the grid.
+__global__ __launch_bounds__(32) void qsa_score_h4_d128_slots_f32_kernel(
+    const float* __restrict__ queries,
+    const float* __restrict__ pooled_keys,
+    float* __restrict__ scores,
+    const int64_t* __restrict__ positions,
+    const int64_t* __restrict__ slots,
+    int64_t blocks,
+    int64_t slot_blocks,
+    int64_t ratio) {
+  const int64_t row = blockIdx.y;
+  const int64_t complete = (positions[row] + 1) / ratio;
+  const int64_t live = complete < blocks ? complete : blocks;
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * 8;
+  if (first >= live) return;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int head = lane & 3;
+  const int64_t block = first + (lane >> 2);
+  const bool valid = block < live;
+  float value = 0.0f;
+  if (valid) {
+    const float* __restrict__ q = queries + (row * 4 + head) * 128;
+    const float* __restrict__ k = pooled_keys + (slots[row] * slot_blocks + block) * 128;
+    float dot = 0.0f;
+    for (int dimension = 0; dimension < 128; ++dimension) {
+      dot += q[dimension] * k[dimension];
+    }
+    value = fmaxf(dot, 0.0f);
+  }
+  __shared__ float vals[32];
+  vals[lane] = value;
+  __syncwarp();
+  if (valid && head == 0) {
+    const float sum = (vals[lane] + vals[lane + 2]) + (vals[lane + 1] + vals[lane + 3]);
+    scores[row * slot_blocks + block] = sum * rsqrtf(128.0f);
   }
 }
 
@@ -2063,10 +2106,12 @@ __global__ __launch_bounds__(1024) void qsa_topk_expand_f32_i64_kernel(
   if (tid == 0) {
     const int64_t tail_start = blocks * ratio;
     const int64_t tail_count = query_position + 1 - tail_start;
+    // A row with fewer blocks than the budget has picked all of them, so it keeps every position.
+    const int64_t picked = (blocks < budget ? blocks : budget) * ratio;
     for (int64_t tail = 0; tail < tail_count; ++tail) {
-      selected_positions[budget * ratio + tail] = tail_start + tail;
+      selected_positions[picked + tail] = tail_start + tail;
     }
-    selected_count[0] = static_cast<int32_t>(budget * ratio + tail_count);
+    selected_count[0] = static_cast<int32_t>(picked + tail_count);
   }
 }
 
@@ -2954,7 +2999,43 @@ extern "C" int hipengine_qwen4_exp_qsa_pool_norm_rope_f32(
       dim3(position ? 1u : static_cast<uint32_t>(blocks)), dim3(threads), shared, stream,
       static_cast<const float*>(raw_keys), static_cast<const int32_t*>(member_indices),
       static_cast<const int64_t*>(block_starts), static_cast<const float*>(weight),
-      static_cast<float*>(output), ratio, index_dim, rotary_dim, theta, eps, position, blocks);
+      static_cast<float*>(output), ratio, index_dim, rotary_dim, theta, eps, position, blocks,
+      static_cast<const int64_t*>(nullptr));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_qsa_pool_rows_f32(
+    const void* raw_keys, const void* member_indices, const void* block_starts, const void* weight,
+    void* output, const int64_t* positions, const int64_t* slots, int64_t rows, int64_t blocks,
+    int64_t ratio, int64_t index_dim, int64_t rotary_dim, float theta, float eps, hipStream_t stream) {
+  if (!raw_keys || !member_indices || !block_starts || !weight || !output || !positions || !slots ||
+      rows <= 0 || blocks <= 0 || ratio <= 0 || index_dim <= 0 || rotary_dim <= 0 ||
+      rotary_dim > index_dim || (rotary_dim & 1) || theta <= 0.0f) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int threads = 256;
+  const size_t shared = static_cast<size_t>(index_dim + threads) * sizeof(float);
+  hipLaunchKernelGGL(
+      qsa_pool_norm_rope_f32_kernel, dim3(static_cast<uint32_t>(rows)), dim3(threads), shared, stream,
+      static_cast<const float*>(raw_keys), static_cast<const int32_t*>(member_indices),
+      static_cast<const int64_t*>(block_starts), static_cast<const float*>(weight),
+      static_cast<float*>(output), ratio, index_dim, rotary_dim, theta, eps, positions, blocks, slots);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32(
+    const void* queries, const void* pooled_keys, void* scores, const int64_t* positions,
+    const int64_t* slots, int64_t rows, int64_t blocks, int64_t slot_blocks, int64_t ratio,
+    hipStream_t stream) {
+  if (!queries || !pooled_keys || !scores || !positions || !slots || rows <= 0 || blocks <= 0 ||
+      blocks > slot_blocks || ratio <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      qsa_score_h4_d128_slots_f32_kernel,
+      dim3(static_cast<uint32_t>((blocks + 7) / 8), static_cast<uint32_t>(rows)), dim3(32), 0, stream,
+      static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+      static_cast<float*>(scores), positions, slots, blocks, slot_blocks, ratio);
   return static_cast<int>(hipGetLastError());
 }
 
