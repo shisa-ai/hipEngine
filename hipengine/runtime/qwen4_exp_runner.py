@@ -4439,25 +4439,32 @@ def run_qwen4_exp_gr_read(
     """
 
     gr_wide = gr_wide or _WIDE_MIXERS.get()
-    down_fused_weights = (
-        down_weight.spec.quant_key == "gguf_q8_0"
+    down_is_q8 = (
+        down_weight is not None
+        and down_weight.spec.quant_key == "gguf_q8_0"
         and "raw" in down_weight.allocations
-        and (inject_weight is None or (
+    )
+    down_fused_weights = down_is_q8 and (
+        inject_weight is None
+        or (
             inject_weight.spec.quant_key == "f32"
             and "raw" in inject_weight.allocations
-        ))
+        )
     )
     up_fused_weights = (
-        up_weight.spec.quant_key == "gguf_q8_0"
+        up_weight is not None
+        and up_weight.spec.quant_key == "gguf_q8_0"
         and "raw" in up_weight.allocations
     )
     # The unfused fallback re-enters this function once per scalar row. Only a
     # fused down owner can take it; a non-Q8_0 up weight keeps the batched up
-    # projection, and a non-Q8_0 down weight uses the batched path below.
+    # projection, and a non-Q8_0 down weight uses the batched path below. A
+    # missing placeholder weight keeps the legacy fallback so callers that
+    # stub only the norm launch still exercise that path.
     decode_rows = (
         rows > 1
         and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
-        and down_fused_weights
+        and (down_is_q8 or down_weight is None)
     )
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
@@ -4608,7 +4615,6 @@ def run_qwen4_exp_gr_read(
                 hidden,
                 stream=stream,
                 runtime=active_runtime,
-                store_gate=False,
             )
         return Qwen4ExpGRReadDeviceResult(
             normalized=scratch.normalized,

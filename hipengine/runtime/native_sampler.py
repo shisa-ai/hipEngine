@@ -48,6 +48,11 @@ from hipengine.kernels.hip_gfx1100.sampling import (
 )
 
 
+_CACHED_UPLOAD_MAX_ENTRIES = 64
+_CACHED_UPLOAD_MAX_BYTES = 1 << 20
+_MIN_REUSABLE_BUFFER_BYTES = 256
+
+
 def native_sampler_provenance(full_vocab_algorithm: str = "sorted") -> dict[str, Any]:
     """Report the sampler arithmetic axis independently of model arithmetic.
 
@@ -138,8 +143,10 @@ class NativeSamplerWorkspace:
         self.vocab_size = int(vocab_size)
         self.sampler_library = sampler_library
         self._buffers: list[DeviceBuffer] = []
+        self._retired_buffers: list[DeviceBuffer] = []
         self._named_buffers: dict[str, DeviceBuffer] = {}
         self._cached_uploads: dict[tuple[Any, ...], DeviceBuffer] = {}
+        self._cached_upload_bytes = 0
         self.closed = False
         self._last_selection: dict[str, Any] | None = None
 
@@ -234,15 +241,18 @@ class NativeSamplerWorkspace:
                     "native sampler does not admit dynamic forced-token queues"
                 )
 
-        sample_logits_ptr, restore_logits = self._prepare_logits_rows(
-            int(logits_f32_ptr),
-            params_tuple,
-            state_tuple,
-            grammar_masks=grammar_masks,
-            stream=int(stream),
-        )
+        self._prune_cached_uploads()
+        self._release_retired()
+        restore_logits = None
         try:
-            return self._sample_stochastic_rows(
+            sample_logits_ptr, restore_logits = self._prepare_logits_rows(
+                int(logits_f32_ptr),
+                params_tuple,
+                state_tuple,
+                grammar_masks=grammar_masks,
+                stream=int(stream),
+            )
+            results = self._sample_stochastic_rows(
                 sample_logits_ptr,
                 params_tuple,
                 state_tuple,
@@ -257,17 +267,26 @@ class NativeSamplerWorkspace:
         except BaseException:
             if restore_logits is not None:
                 restore_logits()
-                self._synchronize(int(stream))
+            self._synchronize(int(stream))
+            self._prune_cached_uploads()
+            self._release_retired()
             raise
+        self._prune_cached_uploads()
+        self._release_retired()
+        return results
 
     def close(self) -> None:
         if self.closed:
             return
         for buffer in reversed(self._buffers):
             free(buffer, runtime=self.runtime)
+        for buffer in reversed(self._retired_buffers):
+            free(buffer, runtime=self.runtime)
         self._buffers.clear()
+        self._retired_buffers.clear()
         self._named_buffers.clear()
         self._cached_uploads.clear()
+        self._cached_upload_bytes = 0
         self.closed = True
 
     def _sample_stochastic_rows(
@@ -926,11 +945,28 @@ class NativeSamplerWorkspace:
         self._buffers.append(buffer)
         return buffer
 
+    def _retire_buffer(self, buffer: DeviceBuffer) -> None:
+        try:
+            self._buffers.remove(buffer)
+        except ValueError:
+            pass
+        self._retired_buffers.append(buffer)
+
+    def _release_retired(self) -> None:
+        for buffer in self._retired_buffers:
+            free(buffer, runtime=self.runtime)
+        self._retired_buffers.clear()
+
     def _buffer(self, name: str, nbytes: int) -> DeviceBuffer:
         required = max(4, int(nbytes))
         current = self._named_buffers.get(name)
         if current is None or int(current.nbytes) < required:
-            current = self._alloc(required)
+            if current is None:
+                capacity = max(required, _MIN_REUSABLE_BUFFER_BYTES)
+            else:
+                capacity = max(required, int(current.nbytes) * 2)
+                self._retire_buffer(current)
+            current = self._alloc(capacity)
             self._named_buffers[name] = current
         return current
 
@@ -958,16 +994,31 @@ class NativeSamplerWorkspace:
             host.tobytes(),
         )
         buffer = self._cached_uploads.get(key)
-        if buffer is None:
-            buffer = self._alloc(int(host.nbytes))
-            copy_host_array_to_device(
-                buffer,
-                host,
-                int(host.nbytes),
-                runtime=self.runtime,
-            )
+        if buffer is not None:
+            # Refresh insertion order so pruning evicts the least recently used.
+            del self._cached_uploads[key]
             self._cached_uploads[key] = buffer
+            return buffer
+        buffer = self._alloc(int(host.nbytes))
+        copy_host_array_to_device(
+            buffer,
+            host,
+            int(host.nbytes),
+            runtime=self.runtime,
+        )
+        self._cached_uploads[key] = buffer
+        self._cached_upload_bytes += int(buffer.nbytes)
         return buffer
+
+    def _prune_cached_uploads(self) -> None:
+        while self._cached_uploads and (
+            len(self._cached_uploads) > _CACHED_UPLOAD_MAX_ENTRIES
+            or self._cached_upload_bytes > _CACHED_UPLOAD_MAX_BYTES
+        ):
+            oldest = next(iter(self._cached_uploads))
+            buffer = self._cached_uploads.pop(oldest)
+            self._cached_upload_bytes -= int(buffer.nbytes)
+            self._retire_buffer(buffer)
 
     def _read_pointer(
         self,

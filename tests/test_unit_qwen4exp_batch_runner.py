@@ -751,6 +751,41 @@ def test_native_sampler_row_reads_device_logits_without_host_readback(monkeypatc
         runner.sample_native_row(0, "params", "state")
 
 
+def test_native_sampler_row_is_invalidated_by_a_failed_step(monkeypatch) -> None:
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=1)
+    owner = runner.admit(0)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+
+    def failing_qsa_layer(*args, **kwargs):
+        raise RuntimeError("injected failure before the head")
+
+    monkeypatch.setattr(runner_module, "run_qwen4_exp_batch_qsa_layer", failing_qsa_layer)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        runner.step([3], slots=[0], owners=[owner], capture_logits=False, require_logits=True)
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+
+
+def test_native_sampler_row_is_invalidated_by_a_speculative_check(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+    runner.step([3], slots=[0], owners=[owners[0]], capture_logits=False, require_logits=True)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+    runner.check([(0, owners[0], [7, 8])])
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    runner.discard_check()
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    runner.step([3], slots=[0], owners=[owners[0]], capture_logits=False, require_logits=True)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+
+
 def test_a_step_plans_and_keeps_one_recurrent_update_per_row(monkeypatch) -> None:
     _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=3)
