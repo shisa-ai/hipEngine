@@ -181,14 +181,12 @@ def test_dflash2_grouped_conv_f32base_matches_oracle(
 
 @pytest.mark.parametrize('rows,k', [(1, 256), (5, 512), (15, 6400), (16, 6656), (17, 6912), (16, 8192)])
 def test_draft_conv_producers_match_unfused(hip_test_target_arch, _runtime, rows, k):
-    if hip_test_target_arch != 'gfx1100':
-        pytest.skip('requires the gfx1100 Glimmer draft producers')
     from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_bf16_add
     from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import gemma4_rmsnorm_f32w_bf16
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
     from hipengine.kernels.registry import resolve
 
-    spec = dict(backend='hip_gfx1100', layer='dflash2_grouped_conv_f32base', quant='bf16')
+    spec = dict(backend=f'hip_{hip_test_target_arch}', layer='dflash2_grouped_conv_f32base', quant='bf16')
     conv = resolve(**spec)
     before = resolve(**spec, variant='group_int8')
     after = resolve(**spec, variant='add_norm')

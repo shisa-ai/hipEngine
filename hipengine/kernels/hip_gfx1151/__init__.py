@@ -2160,11 +2160,13 @@ _GFX1151_OVERRIDES = {
 _GFX1100_MODULES = (
     "hipengine.kernels.hip_gfx1100.attention",
     "hipengine.kernels.hip_gfx1100.attention.maple_attention",
+    "hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention",
     "hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma",
     "hipengine.kernels.hip_gfx1100.convert",
     "hipengine.kernels.hip_gfx1100.fused",
     "hipengine.kernels.hip_gfx1100.linear",
     "hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm",
+    "hipengine.kernels.hip_gfx1100.linear.dense_small_n",
     "hipengine.kernels.hip_gfx1100.linear_attn",
     "hipengine.kernels.hip_gfx1100.moe",
     "hipengine.kernels.hip_gfx1100.moe.maple_moe",

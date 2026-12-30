@@ -107,6 +107,7 @@ class MuseGlimmerGGUFGenerator:
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
     uniform_verify_variant: str | None = None
+    verify_fallback: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.model_path = Path(self.weight_index.path).expanduser().resolve()
@@ -424,6 +425,11 @@ class MuseGlimmerGGUFGenerator:
         except Exception:
             loaded.free()
             raise
+        # Only materialization knows whether any target projection can
+        # consume INT8 activations. Keep ordinary drafting on other layouts.
+        if loaded.compact_uniform and not any(w.spec.uniform_t16 for w in loaded.weights.values()):
+            self.uniform_verify_variant = None
+            self.verify_fallback = 'no uniform Q4_K target projections; using exact verification'
         self._loaded = loaded
         self._session = session
         self._reuse.context = self.context_length
@@ -660,7 +666,7 @@ class MuseGlimmerGGUFGenerator:
 def prefix_cache_telemetry(
     *, mode: str, prompt_tokens: int, generated_tokens: int, reused_tokens: int,
     execution_path: str, decode_graph: dict | None = None, verify_graph: dict | None = None,
-    drafts: dict | None = None,
+    drafts: dict | None = None, verify_fallback: str | None = None,
 ) -> GenerationTelemetry:
     """Per-request prefix-cache block (``usage.prompt_tokens_details.cached_tokens``)."""
 
@@ -675,6 +681,7 @@ def prefix_cache_telemetry(
         diagnostics={
             **({'decode_graph': decode_graph} if decode_graph is not None else {}),
             **({'verify_graph': verify_graph} if verify_graph is not None else {}),
+            **({'verify_fallback': verify_fallback} if verify_fallback else {}),
             **({'specdec2_mtp2': drafts} if drafts is not None else {}),
             "prefix_cache": prefix_cache_diagnostics(
                 mode=mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
@@ -757,9 +764,8 @@ def register_muse_glimmer_profiles() -> None:
     )
     from hipengine.kernels.registry import KernelKey, is_registered
 
-    backend = 'hip_gfx1151'
     variant = 'muse_glimmer_shared'
-    if not is_registered(KernelKey(backend, 'attention_decode', 'bf16', variant)):
+    if not is_registered(KernelKey('hip_gfx1151', 'attention_decode', 'bf16', variant)):
         register_muse_glimmer_decode_attention_kernels()
     registered = registered_runtime_profile_keys()
     # The fast verifier changes greedy sequences. Strict and production
@@ -779,38 +785,33 @@ def register_muse_glimmer_profiles() -> None:
             if item['scope'] == 'dflash_uniform_verify'
         )
 
-    identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1100', quant=_MUSE_GLIMMER_QUANT)
-    for profile in ('strict', 'production', 'fast'):
-        if RuntimeProfileKey(**identity, profile=profile) in registered:
-            continue
-        fast = profile == 'fast'
-        fallback = None if profile == 'strict' else exact
-        # A scope has one storage key across profiles. The compact fallback
-        # must read compact tiles, including for target draws on a fast load.
-        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(
-                VariantSelection('linear', 'dflash_uniform_verify',
-                                 gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
-                                 fallback, registry_quant=UNIFORM_WMMA),
-                VariantSelection('linear', 'dflash_uniform_t16_verify',
-                                 gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
-                                 fallback, registry_quant=quant),
+    def register_plans(backend, factory, *, ordinary, fast_graph, resident_ar=False):
+        identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
+        for profile, graph in (('strict', 'hipgraph'), ('production', ordinary), ('fast', fast_graph)):
+            if RuntimeProfileKey(**identity, profile=profile) in registered:
+                continue
+            fast = profile == 'fast'
+            fallback = None if profile == 'strict' else exact
+            uniform = gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact
+            selections = []
+            if resident_ar:
+                selections.append(VariantSelection('attention_decode', 'resident_ar', variant,
+                                                   None if profile == 'strict' else variant, registry_quant='bf16'))
+            # A fallback must read the same layout, including for target draws on a fast load.
+            selections.extend((
+                VariantSelection('linear', 'dflash_uniform_verify', uniform, fallback, registry_quant=UNIFORM_WMMA),
+                VariantSelection('linear', 'dflash_uniform_t16_verify', uniform, fallback, registry_quant=quant),
                 VariantSelection('linear', 'dflash_t16_verify', exact, fallback, registry_quant=quant),
-            ),
-            kv_policy='contiguous_bf16', graph_policy='pm4_tree16' if fast else 'hipgraph',
-            factory=make_muse_glimmer_gguf_generator_gfx1100, binder=bind_fast if fast else None,
-        ))
-    identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
-    for profile in ('strict', 'fast', 'production'):
-        if RuntimeProfileKey(**identity, profile=profile) in registered:
-            continue
-        strict = profile == 'strict'
-        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(VariantSelection('attention_decode', 'resident_ar', variant,
-                                         None if strict else variant, registry_quant='bf16'),),
-            kv_policy='contiguous_bf16', graph_policy='hipgraph' if strict else 'pm4_min32',
-            factory=make_muse_glimmer_gguf_generator_gfx1151,
-        ))
+            ))
+            register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
+                selections=tuple(selections), kv_policy='contiguous_bf16', graph_policy=graph,
+                factory=factory, binder=bind_fast if fast else None,
+            ))
+
+    register_plans('hip_gfx1100', make_muse_glimmer_gguf_generator_gfx1100,
+                   ordinary='hipgraph', fast_graph='pm4_tree16')
+    register_plans('hip_gfx1151', make_muse_glimmer_gguf_generator_gfx1151,
+                   ordinary='pm4_min32', fast_graph='pm4_min32_tree16', resident_ar=True)
 
 
 register_text_generator(

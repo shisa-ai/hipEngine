@@ -1,10 +1,9 @@
 """Live tier: Muse Glimmer DFlash exactness — greedy output == true AR.
 
-Speculative decoding is exact by construction (target-corrected greedy); this
-gate proves the implementation: on the ten-prompt public mtp-bench suite, the
+The original 30B pair uses exact verification. On the public mtp-bench suite, the
 DFlash provider's generated IDs must equal the plain AR generator's IDs
 token-for-token. Also reports acceptance economics (accepted/proposed) and
-exercises the public LLM.generate_speculative_detailed surface once.
+checks the public LLM.generate_speculative_detailed surface on both profiles.
 
 Requires ROCm + the local target/draft artifacts.
 """
@@ -92,23 +91,31 @@ def test_dflash_ids_equal_true_ar_on_ten_prompt_suite(generator) -> None:
           f"target forwards {c.target_forwards}, draft forwards {c.draft_forwards}")
 
 
-def test_public_llm_speculative_surface(generator) -> None:
+@pytest.mark.parametrize('profile', ['production', 'fast'])
+def test_public_llm_speculative_surface(generator, profile) -> None:
     import hipengine
     from hipengine import SamplingParams
 
     llm = hipengine.LLM(
         model=str(TARGET), speculative_provider="dflash",
-        draft_model=str(DRAFT), max_sequence_length=2048,
+        draft_model=str(DRAFT), execution_profile=profile, max_sequence_length=2048,
     )
     try:
         assert llm.supports_speculative
         caps = llm.speculative_capabilities
         assert caps.get("provider") == "dflash"
-        outputs = llm.generate_speculative_detailed(
-            ["The capital of France is"], SamplingParams(temperature=0.0, max_tokens=24)
-        )
-        assert len(outputs) == 1
-        assert outputs[0].generated_token_ids[0] == 13796  # oracle argmax " Paris"
-        assert "Paris" in outputs[0].text
+        params = SamplingParams(temperature=0.0, max_tokens=24)
+        prompts = ["The capital of France is"]
+        output, = llm.generate_speculative_detailed(prompts, params)
+        assert output.generated_token_ids[0] == 13796  # oracle argmax " Paris"
+        assert "Paris" in output.text
+        if profile == 'fast':
+            # This nonuniform Q4_K_M target cannot use the integer verifier.
+            assert llm.resolved_execution_profile == 'fast'
+            assert llm.speculative_capabilities['exactness_mode'] == 'target_corrected'
+            assert 'no uniform Q4_K' in output.telemetry.diagnostics['verify_fallback']
+            assert output.telemetry.diagnostics['specdec2_mtp2']['cycles'] > 0
+            ordinary, = llm.generate_detailed(prompts, params)
+            assert output.generated_token_ids == ordinary.generated_token_ids
     finally:
         llm.close()

@@ -9,25 +9,33 @@ its GGUF artifact with the embedded chat template rendered directly. See the
 [server setup](../API.md#muse-glimmer-15) for launch and vision commands. With
 the projector loaded, [any message can hold images](../API.md#images-in-a-conversation).
 
-## Greedy DFlash on gfx1100
+## Greedy DFlash on gfx1100 and gfx1151
 
 The default `production` profile and `strict` use the same projection arithmetic
 as ordinary decode. For faster greedy verification, set `execution_profile="fast"`
 with `speculative_provider="dflash"` and a matching `draft_model`, then call
 `LLM.generate_speculative_detailed`. Look for `muse_glimmer_dflash_uniform_int8`
-in `telemetry.decode_state.execution_path`.
+in `telemetry.decode_state.execution_path`. For a plain decoding control,
+set `speculative_mtp_serving="off"` and omit both draft arguments when
+constructing `LLM`. Otherwise the loader can find a drafter beside the target.
 
-`fast` quantizes activations to INT8 for projections whose Q4_K scales and
-minimums are uniform within each block. It reads the same weights as prefill
-and decode. **Greedy output can change.** Only the prompt remains reusable
-after generation. Ordinary generation and requests that require target sampling
-or logit processing keep their usual arithmetic. See the
-[W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md).
+**Greedy output can change.** `fast` quantizes activations to INT8 for
+projections whose Q4_K scales and minimums are uniform within each block.
+The verifier, prefill and ordinary decode share one copy of each weight.
+Only the prompt remains reusable after INT8 verification. Ordinary generation,
+sampling and logit processing keep their usual target arithmetic. If no target
+projection qualifies, DFlash uses exact verification and reports the reason in
+`telemetry.diagnostics['verify_fallback']`.
 
-The 16-row INT8 tree starts on a HIP graph. After 256 launches of that graph,
+With a matching DFlash2 selector and automatic depth, `fast` can check a
+16-row tree. Setting `speculative_candidate_budget` instead fixes the depth
+and disables branching. See the [W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md).
+
+The INT8 tree starts on a HIP graph. After 256 launches of that graph,
 hipEngine tries to replay it as a retained GPU command buffer (`pm4`). This
 keeps the setup cost off short sessions. A successful switch keeps one queue
-across attention mode changes. Chains still use HIP. Check per-request
+across attention mode changes. On gfx1151, ordinary decode can share that
+queue without skipping the tree warmup. Chains still use HIP. Check per-request
 launch counts and any fallback in `telemetry.diagnostics['verify_graph']`.
 Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph` to keep HIP replay.
 

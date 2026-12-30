@@ -598,16 +598,19 @@ class MuseGlimmerResidentSession:
             resolve_submission_transport_factory, select_submission_transport,
         )
 
-        if policy not in ('hipgraph', 'pm4_min32', 'pm4_tree16'):
+        if policy not in ('hipgraph', 'pm4_min32', 'pm4_tree16', 'pm4_min32_tree16'):
             raise ValueError(f'unknown Muse Glimmer graph policy {policy!r}')
         automatic = 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
         selected = ('hipgraph' if policy == 'hipgraph' else
                     select_submission_transport(default_transport='pm4'))
         resolve_submission_transport_factory(self.backend, selected)
-        self._transport = selected if policy == 'pm4_min32' else 'hipgraph'
-        self._auto_native = automatic and policy == 'pm4_min32'
-        self._tree_transport = selected if policy == 'pm4_tree16' else 'hipgraph'
-        self._auto_tree = automatic and policy == 'pm4_tree16'
+        native_ar = policy in ('pm4_min32', 'pm4_min32_tree16')
+        native_tree = policy in ('pm4_tree16', 'pm4_min32_tree16')
+        self._transport = selected if native_ar else 'hipgraph'
+        self._auto_native = automatic and native_ar
+        self._tree_transport = selected if native_tree else 'hipgraph'
+        self._auto_tree = automatic and native_tree
+        self._tree_warmed = False
         self._verify_graph_fallback = None
         self.verify_launches = dict(hipgraph=0, pm4=0, aql=0)
         self._graph_context = self._graph_exec = None
@@ -893,7 +896,8 @@ class MuseGlimmerResidentSession:
 
         cache = self._verify_graph_exec
         previous = cache.get(key)
-        defer = native and self._auto_tree and previous is None and self._graph_context is None
+        # A queue opened by ordinary decode doesn't pay for lowering a tree.
+        defer = native and self._auto_tree and previous is None and not self._tree_warmed
         retain = False
         try:
             if native and not defer:
@@ -913,6 +917,7 @@ class MuseGlimmerResidentSession:
                             self._decode_poisoned = True
                             submission.close()
                             raise
+                    self._tree_warmed = True
                     cache[key] = submission
                     return submission
             submission = transport.create_graph_submission(

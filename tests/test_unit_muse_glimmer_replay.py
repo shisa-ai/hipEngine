@@ -13,23 +13,26 @@ from hipengine.generation import register_builtin_generators
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
 
 
-def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
+@pytest.mark.parametrize('backend,policies', [
+    ('hip_gfx1100', ('hipgraph', 'hipgraph', 'pm4_tree16')),
+    ('hip_gfx1151', ('hipgraph', 'pm4_min32', 'pm4_min32_tree16')),
+])
+def test_muse_plans_scope_arithmetic_to_fast_verification(backend, policies):
     register_builtin_generators()
-    identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    identity = dict(model='muse_glimmer_gguf', backend=backend, quant='gguf_q4_k_m')
     assert resolve_default_execution_profile(**identity).value == 'production'
-    plans = [resolve_runtime_profile(**identity, profile=p) for p in ('strict', 'production', 'fast')]
-    assert [p.manifest['graph_policy'] for p in plans] == [
-        'hipgraph', 'pm4_min32', 'pm4_min32']
-    for p in plans:
-        assert not p.fell_back_to_strict
-        assert p.manifest['selections'][0]['selected_variant'] == 'muse_glimmer_shared'
-        assert p.strict_manifest_sha256 == plans[0].manifest_sha256
-    identity['backend'] = 'hip_gfx1100'
-    assert resolve_default_execution_profile(**identity).value == 'production'
-    for profile in ('strict', 'production', 'fast'):
+    strict = resolve_runtime_profile(**identity, profile='strict')
+    for profile, policy in zip(('strict', 'production', 'fast'), policies, strict=True):
         plan = resolve_runtime_profile(**identity, profile=profile)
-        assert plan.manifest['graph_policy'] == ('pm4_tree16' if profile == 'fast' else 'hipgraph')
+        assert not plan.fell_back_to_strict
+        assert plan.strict_manifest_sha256 == strict.manifest_sha256
+        assert plan.manifest['graph_policy'] == policy
+        owner = SimpleNamespace(uniform_verify_variant=None)
+        plan._bind_generator(owner)
+        assert owner.uniform_verify_variant == ('uniform_int8_bf16' if profile == 'fast' else None)
         choices = {item['scope']: item for item in plan.manifest['selections']}
+        if backend == 'hip_gfx1151':
+            assert choices.pop('resident_ar')['selected_variant'] == 'muse_glimmer_shared'
         assert set(choices) == {'dflash_uniform_verify', 'dflash_uniform_t16_verify', 'dflash_t16_verify'}
         selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
         assert selection['registry_quant'] == 'gguf_q4_k_uniform_20_v1'
@@ -40,6 +43,23 @@ def test_muse_plans_scope_arithmetic_to_gfx1100_fast_verification():
         assert standard['selected_variant'] == 'dense_rowtile_gemv_bf16_bf16_out'
         assert selection['selected_variant'] == (
             'uniform_int8_bf16' if profile == 'fast' else 'dense_rowtile_gemv_bf16_bf16_out')
+
+
+def test_gfx1151_glimmer_operators_register_before_generator_import():
+    # conftest imports every operator before refreshing aliases. Check a
+    # fresh process too: regular users don't get that second registration.
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, '-c', """
+from hipengine.kernels.backends import load_backend_kernel_package
+from hipengine.kernels.registry import resolve
+load_backend_kernel_package('hip_gfx1151')
+for layer, variant in (('attention_decode', 'muse_glimmer_gated_int8'),
+                       ('dflash_head_rmsnorm_rotary', 'muse_glimmer_draft_keys'),
+                       ('dense_gemv', 'wmma16_split_k_bf16_out')):
+    resolve(backend='hip_gfx1151', layer=layer, quant='bf16', variant=variant)
+"""], check=True)
 
 
 @pytest.mark.parametrize('size,registered,staged', [
@@ -705,6 +725,15 @@ def test_budget_ends_at_split_change(monkeypatch, length, steps, native):
     assert s._want_native(steps) is native
     s._attn_split_cfg = (64, 64)  # full mode stays sticky across shorter prompts
     assert s._want_native(steps) is (steps >= 32)
+
+
+@pytest.mark.parametrize('override,expected', [(None, 'pm4'), ('hipgraph', 'hipgraph'), ('aql', 'aql')])
+def test_fast_plan_preserves_ordinary_replay_and_tree_selection(monkeypatch, override, expected):
+    session = _session(monkeypatch, override=override, policy='pm4_min32_tree16')
+    assert session._transport == session._tree_transport == expected
+    assert session._auto_native == session._auto_tree == (override is None)
+    assert session._want_native(32) == (expected != 'hipgraph')
+    assert session._want_native(31) == (override == 'aql')
 
 
 def test_upgrade_keeps_capture_and_queue_until_session_close(monkeypatch):
