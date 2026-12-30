@@ -68,6 +68,7 @@ class Qwen4ExpBatchCheck:
         self.direct = 0  # Rows that advance in place, one per request, before those of the requests with drafts.
         self._ple: dict | None = None
         self._buffers: list[DeviceBuffer] = []
+        self._tap_rows: dict[int, DeviceBuffer] = {}
         layers = len(self.gdn_states)
         jobs = max(1, layers * self.slots)
         try:
@@ -84,6 +85,19 @@ class Qwen4ExpBatchCheck:
     def _own(self, nbytes: int) -> DeviceBuffer:
         self._buffers.append(malloc(nbytes, runtime=self.runtime))
         return self._buffers[-1]
+
+    def tap_rows(self, layer: int, row_bytes: int) -> int:
+        """A place for the mixer inputs of ``layer``, the same in every pass, as a recording needs."""
+
+        if layer not in self._tap_rows:
+            self._tap_rows[layer] = self._own(self.rows * row_bytes)
+        return self._tap_rows[layer].ptr
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """What the launches of a pass depend on besides its rows."""
+
+        return self.direct, len(self.requests) - self.direct
 
     def begin(self, requests: Sequence[CheckedRequest]) -> None:
         self.requests, self._ple = tuple(requests), None
@@ -184,6 +198,7 @@ class Qwen4ExpBatchCheck:
         self.requests, self._ple = (), None
 
     def close(self) -> None:
+        self._tap_rows.clear()
         while self._buffers:
             free(self._buffers[-1], runtime=self.runtime)
             self._buffers.pop()

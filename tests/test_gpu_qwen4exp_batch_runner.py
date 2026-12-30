@@ -22,6 +22,7 @@ a Q8_0 embedding table. Every assertion is separated by contract
 from __future__ import annotations
 
 import ctypes
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,7 +31,7 @@ import pytest
 
 from hipengine.core.dtype import DType
 from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipMemcpyKind as MemcpyKind, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -1424,6 +1425,79 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
     finally:
         checked.close()
         stepped.close()
+
+
+@pytest.mark.parametrize("transport", ["hipgraph", "pm4"])
+def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport) -> None:
+    """Any rows of any slots at any position, from the recording of their shape: the same bits everywhere.
+
+    This small model fills a buffer in each step, which PM4 cannot hold, so there every shape is refused.
+    """
+
+    from hipengine.core.memory import free, malloc
+    from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    monkeypatch.setattr(replay_module, "ROWS_CAPTURE_STEPS", 1)
+    replayed = _batch(two_qsa_model, slots=3, check_rows=10)
+    eager = _batch(two_qsa_model, slots=3, check_rows=10)
+    replayed._step_replay = replay_module.StepReplay(replayed.runtime, replayed.backend, transport)
+    limit = min(index.dense_equivalent_limit for index in replayed.index_states)
+    rng, width = np.random.default_rng(3), fixture.HIDDEN * 4
+    taken = {id(batch): {layer: malloc(10 * width, runtime=batch.runtime) for layer in (0, 2)} for batch in (replayed, eager)}
+    turns = 0
+    try:
+        owners = [[batch.admit(slot) for slot in range(3)] for batch in (replayed, eager)]
+        assert limit >= 4
+        while turns < 60:
+            turns += 1
+            for slot in range(3):  # A request that comes near the end of the range makes room for a new one.
+                if eager.position(slot) + 3 > limit:
+                    for batch, tokens in zip((replayed, eager), owners, strict=True):
+                        batch.release(slot, tokens[slot])
+                        tokens[slot] = batch.admit(slot)
+            slots = rng.permutation(3)[:rng.integers(1, 4)].tolist()
+            texts = {slot: rng.integers(1, fixture.VOCAB - 2, size=rng.integers(1, 4)).tolist() for slot in slots}
+            results = []
+            for batch, tokens in zip((replayed, eager), owners, strict=True):
+                if turns % 4 == 0:  # A plain step, now and then.
+                    out = batch.step([texts[slot][0] for slot in slots], slots=slots,
+                                     owners=[tokens[slot] for slot in slots])
+                    results.append([out.logits, out.tokens])
+                    continue
+                places, at = taken[id(batch)], 0
+                taps = []
+                for slot in slots:
+                    def tap(ptr, rows, stream, *, layer, at=at, batch=batch):
+                        batch.runtime.memcpy_async(taken[id(batch)][layer].ptr + at * width, ptr, rows * width,
+                                                   MemcpyKind.DEVICE_TO_DEVICE, stream)
+                    taps.append({layer: partial(tap, layer=layer) for layer in places})
+                    at += len(texts[slot])
+                out = batch.check([(slot, tokens[slot], texts[slot]) for slot in slots], taps=taps,
+                                  capture_logits=True, capture_hidden=True)
+                batch.commit_check([1 + turns % len(texts[slot]) for slot in slots])
+                results.append([out.logits, out.tokens, out.hidden, np.array(out.first), *(
+                    _download(places[layer], (at, width), np.uint8, batch.runtime) for layer in places)])
+            for left, right in zip(*results, strict=True):
+                assert np.array_equal(left, right)
+            assert [_live_state(replayed, slot) for slot in range(3)] == [_live_state(eager, slot) for slot in range(3)]
+            for left, right in zip(replayed.index_states, eager.index_states, strict=True):
+                assert left.cursor_host.tolist() == right.cursor_host.tolist()
+        stats = replayed.graph_stats
+        if transport == "pm4":
+            assert replayed._step_replay.refused and not stats["step_capture"]
+        else:
+            assert stats["step_capture"] > 5 and stats["step_replay"] > 20
+        # Past the range of dense attention nothing is recorded, and the steps go on from the same state.
+        for batch, tokens in zip((replayed, eager), owners, strict=True):
+            for token in range(8):
+                last = batch.step([5 + token] * 3, slots=[0, 1, 2], owners=tokens)
+            results.append(last.logits)
+        assert np.array_equal(results[-1], results[-2])
+    finally:
+        for batch in (replayed, eager):
+            for buffer in taken[id(batch)].values():
+                free(buffer, runtime=batch.runtime)
+            batch.close()
 
 
 def test_a_check_without_drafts_is_a_plain_step(two_qsa_model) -> None:

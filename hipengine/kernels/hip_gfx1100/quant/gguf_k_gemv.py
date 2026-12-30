@@ -2127,7 +2127,10 @@ def qwen4_exp_gr_down_inject_wmma_small_m(
             threads=256, stream=stream, runtime=runtime,
         )
     elif stream:
-        runtime.memset_async(inject_ptr, 0, rows * 4 * 4, stream)
+        # A recorded step may only hold kernels.
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
+
+        clear_q5_counters(inject_ptr, rows * 4, stream=stream, runtime=runtime)
     else:
         runtime.memset(inject_ptr, 0, rows * 4 * 4)
 

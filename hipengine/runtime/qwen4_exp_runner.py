@@ -21,7 +21,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from hipengine.runtime.qwen4_exp_step_replay import (
-    AR_CAPTURE, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
+    AR_CAPTURE, RECORDING, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -8774,7 +8774,7 @@ def run_qwen4_exp_moe(
                    and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
                                          stream, active_runtime))
     def clear_counters(buffer):
-        if VERIFY_CAPTURE.get():
+        if RECORDING.get():
             from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
             clear_q5_counters(buffer.ptr, buffer.nbytes // 4, stream=stream, runtime=active_runtime)
         else:

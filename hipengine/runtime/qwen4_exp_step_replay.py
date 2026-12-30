@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from contextvars import ContextVar
 
+from hipengine.core.pm4.errors import Pm4InspectionError
 from hipengine.core.pm4.transport import (
     create_graph_submission, create_graph_submission_context, resolve_submission_transport_factory,
     select_submission_transport,
@@ -21,6 +22,11 @@ AR_CAPTURE = ContextVar('qwen4_ar_capture', default=False)
 VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=0)
 # Recording a check costs as much as 10 to 15 replays save. The rare widths, at the end of an answer, seldom get there.
 VERIFY_CAPTURE_CHECKS = 8
+# A step of several rows saves less, and comes in more shapes. Each recording takes 0.15 s on gfx1151.
+ROWS_CAPTURE_STEPS = 24
+MOST_ROWS_RECORDINGS = 32
+# Whether the launches are being recorded, for a transport that may only hold kernels.
+RECORDING = ContextVar('qwen4_recording', default=False)
 _OVERLAPS = ContextVar('qwen4_replay_overlaps', default=None)
 
 
@@ -117,6 +123,10 @@ def capture_mode(indices, position: int, slot: int = 0) -> bool | None:
     return mode
 
 
+class CannotRecord(RuntimeError):
+    """A step has a launch that cannot be replayed. It has not run."""
+
+
 class StepReplay:
     """One persistent transport context with one generation per attention mode, and per slot in sparse mode."""
 
@@ -131,6 +141,8 @@ class StepReplay:
         self.outputs = {}
         self.captures = self.replays = 0
         self.checks = Counter()
+        self.rows_recordings = 0
+        self.refused = set()  # Shapes whose launches the transport cannot hold.
         self.tap_key = None
 
     @staticmethod
@@ -142,7 +154,44 @@ class StepReplay:
 
     def run(self, indices, position, sparse, policy, execute, *, slot: int = 0):
         key = self._key(sparse, policy, slot)
-        if key not in self.entries:
+        output, recorded = self._play(key, execute, indices, single=bool(indices))
+        if recorded:
+            return output
+        # Never retry an issued native step: the runner poisons the slot on
+        # failure. Only successful replay needs an explicit host-side append.
+        for ix in indices:
+            ix.cursor_host[slot] = position + 1
+            if sparse:
+                ix.reuse_attention_positions_after_append()
+                ix.pooled_count_host[slot] = (position + 1) // ix.compression_ratio
+        return output
+
+    def often(self, key) -> bool:
+        """Whether a step of several rows of this shape is recorded, or comes often enough to be."""
+
+        self.checks[key] += 1
+        return key not in self.refused and (key in self.entries or (
+            self.checks[key] >= ROWS_CAPTURE_STEPS and self.rows_recordings < MOST_ROWS_RECORDINGS))
+
+    def run_rows(self, key, execute, *, single: bool) -> tuple:
+        """Run a step of any rows whose shape is ``key``. Returns its output, and whether ``execute`` ran for it.
+
+        ``CannotRecord`` says that nothing has run: the transport has no way to replay one of the launches.
+        """
+
+        try:
+            output, recorded = self._play(key, execute, (), single=single)
+        except Pm4InspectionError as error:
+            self.refused.add(key)
+            raise CannotRecord(str(error)) from error
+        self.rows_recordings += recorded
+        return output, recorded
+
+    def _play(self, key, execute, indices, *, single: bool) -> tuple:
+        """Launch the recording of ``key``, which ``execute`` makes the first time."""
+
+        recorded = key not in self.entries
+        if recorded:
             if self.stream is None:
                 self.stream = self.runtime.stream_create(nonblocking=True)
             if self.context is None:
@@ -150,14 +199,16 @@ class StepReplay:
             graph = None
             try:
                 self.runtime.stream_begin_capture(self.stream, 2)
-                token = AR_CAPTURE.set(bool(indices))
+                token = AR_CAPTURE.set(single)
                 overlaps = set() if self.options['transport'] == 'pm4' else None
                 overlap_token = _OVERLAPS.set(overlaps)
+                recording_token = RECORDING.set(True)
                 try:
                     for ix in indices:
                         ix.capture_step = True
                     output = execute(self.stream)
                 finally:
+                    RECORDING.reset(recording_token)
                     _OVERLAPS.reset(overlap_token)
                     AR_CAPTURE.reset(token)
                     for ix in indices:
@@ -174,18 +225,10 @@ class StepReplay:
             # Capture advanced the host mirrors but did not execute any kernels.
             submission.launch(0)
             self.captures += 1
-            return output
-
-        self.entries[key].launch(0)
-        # Never retry an issued native step: the runner poisons the slot on
-        # failure. Only successful replay needs an explicit host-side append.
-        for ix in indices:
-            ix.cursor_host[slot] = position + 1
-            if sparse:
-                ix.reuse_attention_positions_after_append()
-                ix.pooled_count_host[slot] = (position + 1) // ix.compression_ratio
-        self.replays += 1
-        return self.outputs[key]
+        else:
+            self.entries[key].launch(0)
+            self.replays += 1
+        return self.outputs[key], recorded
 
     def pays(self, sparse, policy) -> bool:
         """Whether this kind of draft check is there to replay, or comes often enough to record it."""

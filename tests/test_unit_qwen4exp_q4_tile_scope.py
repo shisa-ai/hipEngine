@@ -287,8 +287,10 @@ def test_the_batch_capture_key_carries_the_tile_pair() -> None:
     owner.q4_tile_m = 64
     assert owner._q4_tile_policy() == (64, 16)
 
-    assert 'self._q4_tile_policy()' in inspect.getsource(
-        batch_module.Qwen4ExpGGUFBatchRunner._execute_step)
+    runner = batch_module.Qwen4ExpGGUFBatchRunner
+    assert 'self._q4_tile_policy()' in inspect.getsource(runner._replay_policy)
+    for recorded in (runner._execute_step, runner._rows_replay_key):
+        assert 'self._replay_policy(' in inspect.getsource(recorded)
     source = inspect.getsource(
         batch_module.Qwen4ExpGGUFBatchRunner._execute_layers)
     key = re.sub(r"\s+", " ", source)
