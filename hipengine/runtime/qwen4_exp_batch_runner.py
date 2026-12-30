@@ -633,15 +633,8 @@ def _run_layer_ffn(
     """
 
     attention_inject = scratch.attention_gr.inject_logits
-    pending_write = None
-    if (rows, branches, hidden) == (1, 4, 2048):
-        pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
-    else:
-        qwen4_exp_gr_write_bf16_f32(
-            residual_ptr, mixer_output_ptr, attention_inject.ptr,
-            scratch.after_attention.ptr, rows, branches, hidden,
-            stream=stream, runtime=runtime,
-        )
+    # The read launches this write, in one kernel with its norm where there is one for the shape.
+    pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
     ffn_read = run_qwen4_exp_gr_read(
         scratch.after_attention.ptr,
         weights.ffn_gr.norm_weight_ptr,
