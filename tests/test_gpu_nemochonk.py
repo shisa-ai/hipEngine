@@ -5761,7 +5761,7 @@ def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.nda
     ("hip_gfx1151", 256, 2, 384, 3e-3, 1, 32),
     ("hip_gfx1151", 256, 2, 384, 3e-3, 1 << 17, 32),  # Gated values above the FP16 range, as for some photos.
     ("hip_gfx1151", 256, 2, 384, 3e-3, 1, 10),  # An adapter that cannot be packed.
-    ("hip_gfx1100", 256, 2, 384, 3e-3, 1, 32),  # It has no fused attention and no packed products.
+    ("other", 256, 2, 384, 3e-3, 1, 32),  # A backend with no fused attention and no packed products.
 ])
 def test_vision_runner_matches_numpy_reference(
     shape: tuple[int, int], bf16: bool, backend: str, h: int, heads: int, inter: int, error: float, gain: int,
@@ -5771,6 +5771,12 @@ def test_vision_runner_matches_numpy_reference(
     from hipengine.models.nemochonk import NemochonkVisionConfig
     from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
 
+    if backend == "other":
+        backend = "hip_gfx1151"
+        monkeypatch.setattr("hipengine.runtime.nemochonk_vision._FUSED_ATTENTION", "absent")
+        fused = False
+    else:
+        fused = h == 256
     config = NemochonkVisionConfig(
         hidden_size=h,
         num_hidden_layers=2,
@@ -5838,7 +5844,7 @@ def test_vision_runner_matches_numpy_reference(
         actual = runner.encode(preprocessed)
         assert actual.shape == (preprocessed.num_soft_tokens, text_hidden)
         np.testing.assert_allclose(actual, reference, atol=error * np.abs(reference).max(), rtol=error)
-        assert (runner._attention is not None) == (backend == "hip_gfx1151" and h == 256)
+        assert (runner._attention is not None) == fused
         assert (runner._products is not None) == (runner._attention is not None and text_hidden == 32)
     finally:
         runner.close()

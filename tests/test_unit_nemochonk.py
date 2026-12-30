@@ -1511,3 +1511,19 @@ def test_nemochonk_admits_a_prompt_once_it_can_go_on_from_an_earlier_one(monkeyp
     assert resident.plan_admission(pending, max_items=2) == (0, 3)  # Others may overtake them.
     waits.clear()
     assert resident.plan_admission(pending[1:3], max_items=2) == (1, 2)
+
+
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx1151"])
+def test_the_image_kernels_are_built_for_the_backend_that_asks(monkeypatch, arch):
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as vision
+    from hipengine.kernels.registry import resolve
+
+    vision.register_hy4_vision_kernels()
+    built = []
+    monkeypatch.setattr(vision, "_library", lambda target: built.append(target))
+    monkeypatch.setattr(vision, "signed_kernel_fn", lambda library, name, *types: lambda *args: 0)
+    runtime = type("Runtime", (), {"check": staticmethod(lambda status: None)})()
+    for name, args in (("pack", (1, 2, 3, 16)), ("product", (1, 2, 3, 4, 16, 16)), ("gated", (1, 2, 3, 4, 5, 16, 16)),
+                       ("attention", (1, 2, 3, 4, 5, 6, 2, 128))):
+        resolve(backend=f"hip_{arch}", layer=f"vision_{name}", quant="fp16", variant=vision.VARIANT)(*args, runtime=runtime)
+    assert built == [arch] * 4
