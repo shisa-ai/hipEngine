@@ -129,22 +129,52 @@ def _as_tokens(committed: Sequence[int]) -> tuple[int, ...]:
     return tuple(tokens)
 
 
+#: ``12<TAB>code``, ``12:code``, ``12 | code`` and similar, as tools list a file.
+_NUMBERED_LINE = re.compile(r"[ \t]*(\d{1,9})(?:\t|[ ]*(?:->|[:|\u2192]))")
+#: Consecutive numbers that make a listing. A short enumeration is just text.
+_LISTING_LINES = 3
+
+
+def without_line_numbers(text: str) -> str:
+    """Drop the line numbers of file listings, but keep the indentation of the code."""
+
+    lines = text.splitlines(keepends=True)
+    found = [_NUMBERED_LINE.match(line) for line in lines]
+    start = 0
+    while start < len(lines):
+        end = start + 1
+        while end < len(lines) and found[end - 1] and found[end] and int(found[end][1]) == int(found[end - 1][1]) + 1:
+            end += 1
+        if end - start >= _LISTING_LINES:
+            rest = [line[match.end():] for line, match in zip(lines[start:end], found[start:end])]
+            if all(line.startswith(" ") for line in rest if line.strip()):  # It belongs to the number.
+                rest = [line.removeprefix(" ") for line in rest]
+            lines[start:end] = rest
+        start = end
+    return "".join(lines)
+
+
 def shadow_view_texts(prompt_text: str) -> tuple[tuple[str, str], ...]:
-    """Return JSON-escaped and +/- diff-prefixed renderings of prompt text.
+    """Return the renderings of prompt text that an answer may repeat it in.
 
     Shadow views let a token-level lookup see copies whose token sequence is
-    transformed by an agent's output format: a JSON string escapes newlines,
-    quotes and backslashes, and a unified diff prefixes lines with ``+`` or a
-    space. Views are gated by prompt content so ordinary prose does not pay
-    tokenization cost or risk spurious matches from an unrelated format.
+    transformed by an agent's formats: a tool numbers the lines of a file it
+    reads, a JSON string escapes newlines, quotes and backslashes, and a
+    unified diff prefixes lines with ``+`` or a space. Views are gated by prompt
+    content so ordinary prose does not pay tokenization cost or risk spurious
+    matches from an unrelated format.
     """
 
     text = str(prompt_text)
     if not text:
         return ()
     lower = text.lower()
-    lines = text.splitlines(keepends=True)
     views: list[tuple[str, str]] = []
+    plain = without_line_numbers(text)
+    if plain != text:
+        views.append(("lines", plain))
+        text = plain  # Nobody writes the numbers back into JSON or a diff.
+    lines = text.splitlines(keepends=True)
 
     def mentions(words: tuple[str, ...]) -> bool:
         pattern = r"(?<![a-z0-9])(" + "|".join(map(re.escape, words)) + r")(?![a-z0-9])"
@@ -657,4 +687,5 @@ __all__ = [
     "SAMPLED_MIN_MATCH",
     "SHADOW_MIN_MATCH",
     "shadow_view_texts",
+    "without_line_numbers",
 ]

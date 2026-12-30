@@ -10,7 +10,9 @@ make this faster for any model. Use them in a new drafter's cycle. Do not write
 another lookup or another depth rule.
 
 - **`CopyDrafts`** proposes tokens from the prompt or the answer when the last
-  tokens stood there before. The drafter does not run for them. After a match of
+  tokens stood there before. The drafter does not run for them. It also finds a
+  prompt that the answer repeats in another form: a file listing without its line
+  numbers, text escaped for JSON, or the lines of a diff. After a match of
   24 tokens or more it copies up to the limit. For shorter matches the default
   is four tokens. Glimmer instead copies up to the depth it would check that
   cycle, so a match can replace the neural draft without widening the check.
