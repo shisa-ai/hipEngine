@@ -21710,6 +21710,7 @@ class Qwen35GGUFResidentSession:
         capture_layer_output_hidden: list[int] | tuple[int, ...] | set[int] | None = None,
         capture_layer_boundary_hidden: list[int] | tuple[int, ...] | set[int] | None = None,
         capture_lm_head_logits: bool = False,
+        require_logits: bool = False,
         record_stage_timings: bool = False,
         sync_stage_timings: bool = False,
         defer_linear_state_commit: bool = False,
@@ -21749,6 +21750,9 @@ class Qwen35GGUFResidentSession:
         are discarded here: only the linear/KV state advance and the FP32 hidden
         rows (returned and used for decode continuity) are needed.  ``token_ids``
         in the result echoes the input in this mode and must not be consumed.
+
+        ``require_logits`` keeps the target rows on device for selection via
+        ``result.logits`` without requesting a diagnostic host copy.
 
         ``capture_linear_state_rows`` materializes per-row linear-attention
         Conv/GDN states for a later :meth:`_commit_verify_linear_state_row`
@@ -21801,6 +21805,8 @@ class Qwen35GGUFResidentSession:
         rows = int(len(input_token_ids))
         if rows <= 0:
             raise ValueError("input_token_ids must be non-empty")
+        if require_logits and advance_state_only:
+            raise ValueError("require_logits needs an LM head; advance_state_only skips it")
         if _enqueue_only:
             if stream == 0:
                 raise ValueError("enqueue-only target verification requires a non-default capture stream")
@@ -22399,12 +22405,12 @@ class Qwen35GGUFResidentSession:
                 # (vs the per-row loop re-reading it per row). Bit-exact; the env
                 # flag can still force it for other row counts.
                 t_sample0 = time.perf_counter() if stage_timings is not None else 0.0
-                row_lm_head = _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
+                row_lm_head = require_logits or _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
                 direct_top1 = False
                 if row_lm_head:
                     # The direct shortcut is c1-only; multirow heads need the
                     # BF16 mirror consumed by the rowtile/logits fallback.
-                    direct_top1 = rows == 1 and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
+                    direct_top1 = rows == 1 and not require_logits and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
                     logits_materialized = not direct_top1
                     sample_hidden_ptr = hidden_seed_buf.ptr if direct_top1 else final_scratch.norm.ptr
                     sample_dtype = GGUF_ACTIVATION_F32 if direct_top1 else GGUF_ACTIVATION_BF16
@@ -22451,6 +22457,7 @@ class Qwen35GGUFResidentSession:
                             rows,
                             activation_dtype=sample_dtype,
                             stream=stream,
+                            require_logits=require_logits,
                         )
                 else:
                     token_host = np.empty((rows,), dtype=np.int64)

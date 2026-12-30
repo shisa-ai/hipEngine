@@ -366,12 +366,15 @@ def test_verify_lm_head_q6_top1_dp4a_requires_sidecar(monkeypatch: pytest.Monkey
         )
 
 
-@pytest.mark.parametrize("rows,enqueue_only", [(1, False), (2, False), (3, False), (7, False), (9, False), (2, True), (3, True), (7, True)])
+@pytest.mark.parametrize("rows,enqueue_only,require_logits", [
+    (1, False, False), (2, False, False), (3, False, False), (7, False, False), (9, False, False),
+    (2, True, False), (3, True, False), (7, True, False), (1, False, True),
+])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("capture_logits", [False, True])
 def test_block_verifier_lm_head_dtype_matches_singleton_shortcut(
     monkeypatch: pytest.MonkeyPatch, rows: int, enqueue_only: bool, enabled: bool,
-    capture_logits: bool,
+    capture_logits: bool, require_logits: bool,
 ) -> None:
     """Run the real block caller and head dispatcher with host-only device stubs."""
     session = object.__new__(runner_mod.Qwen35GGUFResidentSession)
@@ -470,18 +473,37 @@ def test_block_verifier_lm_head_dtype_matches_singleton_shortcut(
         assert session.position == 0
         return
 
-    result = session.verify_target_block(
-        [1] * rows, stream=7 if enqueue_only else 0,
-        capture_lm_head_logits=capture_logits,
-        _enqueue_only=enqueue_only,
-        _pre_staged_token_ids_ptr=0xC000 if enqueue_only else None,
-        _target_top1_i32_ptr=0xD000 if enqueue_only else None,
-    )
+    if require_logits:
+        from hipengine.runtime.gguf_native_spec_cycle import verify_qwen35_gguf_native_b2_target
 
-    direct = enabled and rows == 1
-    assert [label for label, args in calls] == (["quant_f32", "top1"] if direct else ["rowtile", "argmax"])
+        # The last check has no draft. Neither the scalar default nor the
+        # optional fused top-1 head may discard the row the sampler needs.
+        monkeypatch.setenv("HIPENGINE_GGUF_VERIFY_ROW_LM_HEAD", str(int(enabled)))
+        # The tiled kernel needs at least two rows. Use the generic projection.
+        session._verify_lm_head_rowtile_chunked = lambda *args, **kwargs: False
+        monkeypatch.setattr(runner_mod, "launch_gguf_linear",
+                            lambda weight, *args, **kwargs: calls.append(("linear", args)))
+        with pytest.raises(ValueError, match="advance_state_only"):
+            session.verify_target_block([1], require_logits=True, advance_state_only=True)
+        assert session.position == 0 and not calls
+        result = verify_qwen35_gguf_native_b2_target(
+            session, [1], require_logits=True, capture_lm_head_logits=capture_logits)
+        assert result.logits is not None and result.logits.token_ids == (0,)
+    else:
+        result = session.verify_target_block(
+            [1] * rows, stream=7 if enqueue_only else 0,
+            capture_lm_head_logits=capture_logits,
+            _enqueue_only=enqueue_only,
+            _pre_staged_token_ids_ptr=0xC000 if enqueue_only else None,
+            _target_top1_i32_ptr=0xD000 if enqueue_only else None,
+        )
+
+    direct = enabled and rows == 1 and not require_logits
+    projection = "linear" if require_logits else "rowtile"
+    assert [label for label, args in calls] == (["quant_f32", "top1"] if direct else [projection, "argmax"])
     assert calls[0][1][0] == (0x6000 if direct else 0xB000)
-    assert session._last_packed_lm_head_decode_path == ("direct_top1_rows" if direct else "q6_rowtile_f32_logits")
+    path = "row_linear_f32_logits" if require_logits else "q6_rowtile_f32_logits"
+    assert session._last_packed_lm_head_decode_path == ("direct_top1_rows" if direct else path)
     assert session._last_packed_sampler_decode_path == ("fused_top1_i32_rows" if direct else "argmax_i32_rows")
     if enqueue_only:
         assert result is None
