@@ -89,7 +89,9 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
-from hipengine.kernels.registry import resolve
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, SCREENED_HEAD_VARIANT
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.loading.qwen4_exp_materialize import LAYOUT_RAW_GGUF
 from hipengine.runtime.gguf_linear import (
     batch_rowtile_session,
 )
@@ -1164,6 +1166,9 @@ class Qwen4ExpGGUFBatchRunner:
         self.ple_embedding: DeviceBuffer | None = None
         self.residual: DeviceBuffer | None = None
         self.logits: DeviceBuffer | None = None
+        # Finds the likeliest tokens without the whole output head, where nobody asks for the logits.
+        self._screen: Any = None
+        self._screened = False
         self.argmax_ids: DeviceBuffer | None = None
         self.argmax_values: DeviceBuffer | None = None
         self.argmax_blocks_i32: DeviceBuffer | None = None
@@ -1365,6 +1370,9 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
+        self._screen = self._build_screen()
+        if self._screen is not None:
+            self._owned.append(self._screen)
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
                 cfg, backend=self.backend, rows=self.row_capacity, slots=self.state_slots,
@@ -2151,7 +2159,23 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         tokens = _token_ids(token_ids)
         plan = self._plan_step(tokens, slots, owners)
+        self._screened = self._screens(plan.rows, capture_logits)
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
+
+    def _build_screen(self) -> Any:
+        """The sketch of the output head, or None if there are no kernels for its shape and format."""
+
+        head, cfg = self.resident.weight("root.lm_head"), self.config
+        key = KernelKey(self.backend, "lm_head_argmax", head.spec.quant_key, SCREENED_HEAD_VARIANT)
+        if (head.spec.layout != LAYOUT_RAW_GGUF or tuple(head.spec.source.shape) != (cfg.vocab_size, cfg.hidden_size)
+                or cfg.hidden_size != 2048 or not is_registered(key)):
+            return None
+        return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+            head.allocation("raw").tensor.ptr, quant=head.spec.quant_key, vocabulary=cfg.vocab_size,
+            rows=min(self.row_capacity, SCREENED_HEAD_ROWS), runtime=self.runtime)
+
+    def _screens(self, rows: int, capture_logits: bool) -> bool:
+        return self._screen is not None and not capture_logits and rows <= self._screen.rows
 
     def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
         """Execute the validated rows of a step or of a check, then ``finish``."""
@@ -2403,7 +2427,7 @@ class Qwen4ExpGGUFBatchRunner:
     def _replay_policy(self, rows: int) -> tuple:
         return (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
                 self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
-                self.router_producer_variant, self.selection.split_sparse)
+                self.router_producer_variant, self.selection.split_sparse, self._screened)
 
     def _rows_replay_key(self, plan: _StepPlan) -> tuple | None:
         """What the launches of this step depend on, or None if it cannot be recorded.
@@ -2661,6 +2685,7 @@ class Qwen4ExpGGUFBatchRunner:
         head_down = self.resident.weight("root.head_hc_down")
         head_up = self.resident.weight("root.head_hc_up")
         lm_head = self.resident.weight("root.lm_head")
+        screened = self._screened
 
         def head_unit(segment_stream: int) -> None:
             """Final GR read plus the tied lm_head projection, as one unit."""
@@ -2680,6 +2705,9 @@ class Qwen4ExpGGUFBatchRunner:
                 stream=segment_stream,
                 runtime=self.runtime,
             )
+            if screened:
+                self._screen.launch(head_read.mixed.ptr, rows, stream=segment_stream)
+                return
             launch_qwen4_exp_lm_head(
                 lm_head, head_read.mixed.ptr, self.logits.ptr, rows,
                 cfg.hidden_size, cfg.vocab_size, stream=segment_stream, runtime=self.runtime,
@@ -2704,10 +2732,10 @@ class Qwen4ExpGGUFBatchRunner:
             "head",
             head_unit,
             outputs=(
-                (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
+                self._screen.result if screened else (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
             ),
             stream=stream,
-            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows)),
+            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows), screened),
         )
         self._last_residual = DeviceBuffer(residual_ptr, rows * cfg.residual_width * DType.BF16.itemsize)
         return residual_ptr
@@ -2730,6 +2758,14 @@ class Qwen4ExpGGUFBatchRunner:
             )
         else:
             logits = None
+            if self._screened:
+                tokens_out = self._screen.tokens(rows)
+                if tokens_out is not None:
+                    return tokens_out, None
+                # Too many tokens could win. The input of the head is still there.
+                launch_qwen4_exp_lm_head(
+                    self.resident.weight("root.lm_head"), self.head_scratch.mixed.ptr, self.logits.ptr, rows,
+                    cfg.hidden_size, cfg.vocab_size, runtime=self.runtime)
             argmax_f32_rows_i32(
                 self.logits.ptr,
                 self.argmax_values.ptr,
@@ -2815,6 +2851,7 @@ class Qwen4ExpGGUFBatchRunner:
                 callback(ptr + offset, count, stream)
 
         self._taps = {layer: partial(show, calls) for layer, calls in callbacks.items()}
+        self._screened = self._screens(plan.rows, capture_logits)
 
         def finish() -> Qwen4ExpBatchCheckResult:
             tokens_out, logits = self._read_rows(plan.rows, capture_logits)

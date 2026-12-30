@@ -11,6 +11,7 @@ from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip
 from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import k_wave_flag
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_shared_experts.hip")
@@ -31,7 +32,7 @@ def build_qwen4_exp_shared_experts(
     return build_hip(
         sources=[_SOURCE], family="qwen4_exp_shared_experts", profile=profile, cache_root=cache_root,
         compiler_version=compiler_version, output_name="qwen4_exp_shared_experts.so",
-        dry_run=dry_run, load=load, require_cached=require_cached,
+        dry_run=dry_run, load=load, require_cached=require_cached, extra_flags=[k_wave_flag()],
     )
 
 

@@ -2179,6 +2179,7 @@ _GFX1100_MODULES = (
     "hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_gemv",
     "hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16",
     "hipengine.kernels.hip_gfx1100.quant.qwen4_exp_shared_experts",
+    "hipengine.kernels.hip_gfx1100.quant.gguf_screened_head",
     "hipengine.kernels.hip_gfx1100.quant.maple_ternary",
     "hipengine.kernels.hip_gfx1100.rotary",
     "hipengine.kernels.hip_gfx1100.runtime",
