@@ -6,13 +6,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import shutil
+import socket
 import threading
+import time
 from urllib import error
 
 from fastapi.testclient import TestClient
 import pytest
 
-from hipengine.benchmark.evals import code_answers, runner
+from hipengine.benchmark.evals import code_answers, runner, speed
 from hipengine.benchmark.evals.client import ChatClient
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Reply, Task, Verdict
@@ -47,7 +49,9 @@ def service():
                 with server.lock:
                     server.bodies.append(body)
             self._send(status, {"choices": [{"message": message, "finish_reason": finish}],
-                                "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
+                                "usage": {"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 2},
+                                          "completion_tokens": 7,
+                                          "completion_tokens_details": {"accepted_prediction_tokens": 3}}})
 
         def log_message(self, *args):
             pass
@@ -104,7 +108,7 @@ def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path
     assert len(runner.load_records(tmp_path / "run")) == 4
 
 
-@pytest.mark.parametrize("status, message", [(400, "refused"), (404, "refused"), (500, "HTTP 500")])
+@pytest.mark.parametrize("status, message", [(400, "HTTP 400"), (404, "HTTP 404"), (500, "HTTP 500")])
 def test_settings_the_server_cannot_serve_stop_before_the_first_item(service, tmp_path, capsys, status, message):
     service.answer_probe = (status, {}, "")
     assert _cli(service, tmp_path / "run") == 2
@@ -156,6 +160,76 @@ def test_stored_replies_can_be_scored_again(service, tmp_path):
     assert all(record["verdict"]["passed"] for record in runner.load_records(tmp_path / "run"))
 
 
+def test_a_run_reports_what_it_cost(service, tmp_path, monkeypatch, capsys):
+    gpu, other = tmp_path / "hwmon" / "hwmon0", tmp_path / "hwmon" / "hwmon1"
+    for device, name, microwatts in ((gpu, "amdgpu", "50000000"), (other, "k10temp", "7000000")):
+        device.mkdir(parents=True)
+        (device / "name").write_text(name + "\n")
+        (device / "power1_average").write_text(microwatts + "\n")
+    monkeypatch.setattr(speed, "HWMON", tmp_path / "hwmon")
+
+    def slow(body):
+        time.sleep(0.1)
+        return _answer_correctly(body)
+
+    monkeypatch.setattr(speed, "SAMPLE_S", 0.02)
+    service.answer = slow
+    assert _cli(service, tmp_path / "run", "--concurrency", "4") == 0
+    cost = json.loads((tmp_path / "run" / "summary.json").read_text())["speed"]
+    assert (cost["prompt_tokens"], cost["cached_tokens"]) == (20, 8)
+    assert (cost["completion_tokens"], cost["accepted_draft_tokens"]) == (28, 12)
+    assert cost["mean_watts"] == 50 and cost["energy_wh"] == pytest.approx(50 * cost["seconds"] / 3600)
+    # Four requests at once take about as long as one.
+    assert 0.1 <= cost["seconds"] < 0.35
+    assert "output tokens/s" in capsys.readouterr().out
+
+
+def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
+    service.answer = _answer_correctly
+    assert _cli(service, tmp_path / "good") == 0
+    service.answer = lambda body: (200, {"content": "#### -1"}, "stop")
+    assert _cli(service, tmp_path / "bad") == 0
+    assert _cli(service, tmp_path / "fewer", "--limit", "2") == 0
+    assert _cli(service, tmp_path / "more", "--tasks", "math", "code") == 0
+    assert _cli(service, tmp_path / "code", "--tasks", "code") == 0
+    capsys.readouterr()
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "bad")]) == 0
+    out = capsys.readouterr().out
+    assert "bad: fake, production" in out and "that every run has" not in out
+    row = next(line for line in out.splitlines() if line.startswith("math"))
+    assert row.split() == ["math", "4/4", "0/4"]
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "fewer")]) == 0
+    out = capsys.readouterr().out
+    assert "cover the 2 items" in out and ["math", "2/2", "0/2"] in [line.split() for line in out.splitlines()]
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "more")]) == 0
+    out = capsys.readouterr().out
+    assert "cover the 4 items" in out and "code" not in out
+    assert next(line for line in out.splitlines() if line.startswith("all")).split() == ["all", "4/4", "0/4"]
+    assert model_evals.main(["show", str(tmp_path / "good"), str(tmp_path / "code")]) == 2
+    assert model_evals.main(["show", str(tmp_path / "missing")]) == 2
+
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_vision_is_left_out_only_when_nobody_asked_for_it(service, tmp_path, capsys, status):
+    def text_only(body):
+        pictures = any(isinstance(message["content"], list) for message in body["messages"])
+        return (status, {}, "") if pictures else (200, {"content": "#### 1"}, "stop")
+
+    service.answer = text_only
+    root = f"http://127.0.0.1:{service.server_port}"
+    everything = ["run", "--base-url", root, "--model", "fake", "--limit", "1", "--output"]
+    assert model_evals.main([*everything, str(tmp_path / "all")]) == 0
+    assert "vision left out" in capsys.readouterr().err
+    run = json.loads((tmp_path / "all" / "run.json").read_text())
+    assert "vision" in run["skipped"] and "vision" not in run["settings"]["tasks"]
+    assert _cli(service, tmp_path / "asked", tasks="vision") == 2
+    assert f"HTTP {status}" in capsys.readouterr().err
+
+    service.answer = lambda body: (200, {"content": "Red."}, "stop")
+    assert model_evals.main([*everything, str(tmp_path / "seeing")]) == 0
+    assert "vision          1 of 1" in capsys.readouterr().out
+
+
 def test_one_run_never_mixes_two_profiles(service, tmp_path, capsys):
     service.answer = lambda body: (500, {}, "")
     assert _cli(service, tmp_path / "run") == 1
@@ -192,6 +266,10 @@ def test_hipengine_accepts_every_request_shape(reasoning):
     client = _AppClient(FakeLLM(outputs=["#### 1"]))
     settings = runner.Settings("fake", tuple(TASKS), reasoning=reasoning)
     for task in TASKS.values():
+        if task.optional:
+            # The fake model is blind, and the server says so.
+            assert "text only" in runner.refusal(client, settings, task.load()[0])
+            continue
         for item in {item.category: item for item in task.load()}.values():
             assert isinstance(client.chat(settings.body(item)), Reply), (task.name, item.id)
     assert client.identity()["model"]["id"] == "fake"
@@ -228,5 +306,11 @@ def test_code_answers_cannot_reach_host_files_or_network(tmp_path):
     secret.write_text("x")
     source = f"def f():\n    return open({str(secret)!r}).read()"
     assert code_answers.run(source, "f", [{"args": [], "expected": "x"}])["status"] == "failed"
-    source = "def f():\n    import socket\n    return 1"
-    assert code_answers.run(source, "f", [{"args": [], "expected": 1}])["status"] == "failed"
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        address = server.getsockname()
+        socket.create_connection(address).close()
+        source = f"import socket\ndef f():\n    socket.create_connection({address!r}, 1)\n    return 1"
+        assert code_answers.run(source, "f", [{"args": [], "expected": 1}])["failure"]["kind"] == "exception"
+    # Any module of the standard library is allowed.
+    source = "from numbers import Integral\ndef f():\n    return isinstance(1, Integral)"
+    assert code_answers.run(source, "f", [{"args": [], "expected": True}])["status"] == "passed"

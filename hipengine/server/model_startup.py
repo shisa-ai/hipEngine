@@ -18,10 +18,11 @@ from hipengine.server.config import (
     ServerConfig,
     _LOGGER,
     _chat_default_max_tokens_label,
+    _model_chat_protocol_target,
     _resolved_generation_surfaces,
     _startup_generation_surfaces,
 )
-from hipengine.server.engine_probes import _configured_provider_is_loaded, _engine_supports_speculative_mtp
+from hipengine.server.engine_probes import _engine_supports_speculative_mtp, _independent_provider_is_loaded
 from hipengine.server.error_payloads import _resident_prepare_guidance
 from hipengine.server.generation_service import GenerationService
 from hipengine.server.load_progress import model_weight_bytes
@@ -51,6 +52,7 @@ from hipengine.server.startup import (
     _startup_probe_width_reduction,
     _warmup_realized_route,
 )
+from hipengine.server.thinking import _reasoning_control_spec_for_target
 
 _READY_FILE_GUIDANCE = "Check the --ready-file path and its directory permissions."
 # Published for every startup; a stage that did not run stays ``None``.
@@ -131,7 +133,7 @@ class ModelStartup:
         )
         # A configured independent provider loads its drafter and captures its
         # graphs on first use, so it is warmed at startup like the MTP route.
-        speculative_route = mtp_route or _configured_provider_is_loaded(self.config, engine)
+        speculative_route = mtp_route or _independent_provider_is_loaded(self.config, engine)
         self._announce_smoke_checks(mtp_route=speculative_route)
         self._check_free_memory()
         self._become_ready()
@@ -688,13 +690,14 @@ class ModelStartup:
         return prompt, sampling, intent, prompt_tokens
 
     async def _smoke_mtp(self, engine: Any, token: GenerationCancellationToken) -> dict[str, Any]:
-        # Providers that verify only raw argmax refuse a thinking budget, so the
-        # provider warmup asks for a plain answer.
-        fields: dict[str, Any] = (
-            {"speculative": True, "chat_template_kwargs": {"enable_thinking": False}}
-            if _configured_provider_is_loaded(self.config, engine)
-            else {"speculative_mtp": True}
-        )
+        fields: dict[str, Any] = {"speculative_mtp": True}
+        if _independent_provider_is_loaded(self.config, engine):
+            fields = {"speculative": True}
+            # Providers that verify only raw argmax refuse a thinking budget, so the
+            # warmup asks for a plain answer where the model can give one.
+            spec = _reasoning_control_spec_for_target(_model_chat_protocol_target(engine))
+            if spec is None or spec.supports_off:
+                fields["chat_template_kwargs"] = {"enable_thinking": False}
         async with self._service.preparation_lock:
             prompt, sampling, intent, prompt_tokens = self._prepare_smoke(
                 engine,

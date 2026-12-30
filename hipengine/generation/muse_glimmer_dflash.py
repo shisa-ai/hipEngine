@@ -17,7 +17,7 @@ gate lands.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -279,7 +279,7 @@ class MuseGlimmerDFlashTextProvider:
             "tree_supported": False,
             "transaction_mode": "kv_truncate",
             "resource_ownership": "provider draft weights/KV; target session shared",
-            "policy": "explicit_attach",
+            "policy": "automatic",
             "streaming_compatible": True,
             "candidate_budget": self.candidate_budget,
             "adaptive_depth": self.adaptive_depth,
@@ -323,6 +323,7 @@ class MuseGlimmerDFlashTextProvider:
             max_budget_cap=dcfg.block_size - 1,
         )
         stop_ids = self.target.stop_ids(request)
+        before = replace(self.counters)
 
         started = time.perf_counter()
         reused = self._resume(session, drafter, prompt_ids)
@@ -494,8 +495,20 @@ class MuseGlimmerDFlashTextProvider:
                 mode=self.target.prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
                 execution_path=MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
+                drafts=self._draft_counts(before, len(generated)),
             ),
         )
+
+    def _draft_counts(self, before: _CycleCounters, output_tokens: int) -> dict[str, int]:
+        """What one request drafted, as the server reports it for every drafter."""
+
+        now = self.counters
+        return {
+            "cycles": now.draft_forwards + now.lookup_forwards - before.draft_forwards - before.lookup_forwards,
+            "generated_draft_tokens": now.proposed - before.proposed,
+            "accepted_draft_tokens": min(now.accepted - before.accepted, output_tokens),
+            "mtp_output_tokens": output_tokens,
+        }
 
     # -- provider protocol -------------------------------------------------
     def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:

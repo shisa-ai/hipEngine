@@ -6,11 +6,12 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from hipengine.benchmark.evals import speed
 from hipengine.benchmark.evals.types import EvalError
 from hipengine.benchmark.paired_task_eval import compare_task_eval, wilson_interval
 
 KIND = "hipengine_task_evals"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def allowed_loss(items: int) -> int:
@@ -19,13 +20,14 @@ def allowed_loss(items: int) -> int:
     return max(1, items * 2 // 100)
 
 
-def summarize(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+def summarize(records: Iterable[Mapping[str, Any]], power: Iterable[Mapping[str, float]] = ()) -> dict[str, Any]:
     tasks: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
         tasks.setdefault(record["task"], []).append(record)
     return {"kind": KIND, "schema_version": SCHEMA_VERSION,
             "complete": all(r["error"] is None for rows in tasks.values() for r in rows),
-            "tasks": {name: _count(rows) for name, rows in tasks.items()}}
+            "speed": speed.measure([row for rows in tasks.values() for row in rows], power),
+            "tasks": {name: {**_count(rows), "speed": speed.measure(rows, power)} for name, rows in tasks.items()}}
 
 
 def _count(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -40,8 +42,7 @@ def _count(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
             "pass_rate": passed / len(scored) if scored else None,
             "ci95": list(wilson_interval(passed, len(scored))) if scored else None,
             "failures": dict(Counter(r["verdict"]["reason"] for r in scored if not r["verdict"]["passed"])),
-            "by_category": {name: {"passed": p, "items": n} for name, (p, n) in sorted(categories.items())},
-            "completion_tokens": sum(row["reply"]["completion_tokens"] for row in scored)}
+            "by_category": {name: {"passed": p, "items": n} for name, (p, n) in sorted(categories.items())}}
 
 
 def compare(candidate: Iterable[Mapping[str, Any]], reference: Iterable[Mapping[str, Any]]) -> dict[str, Any]:

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+from dataclasses import asdict
 from decimal import Decimal, ROUND_HALF_UP
 import json
 
 import pytest
 
-from hipengine.benchmark.evals import instructions, math_answers, report, runner, tool_calls
+from hipengine.benchmark.evals import instructions, math_answers, report, runner, speed, tool_calls
 from hipengine.benchmark.evals.code_answers import find_function
 from hipengine.benchmark.evals.tasks import TASKS
 from hipengine.benchmark.evals.types import EvalError, Item, Reply, ToolCall, Verdict
-from scripts.build_eval_data import reference_calls
+from scripts import build_fresh_math
+from scripts.build_eval_data import BAD_KEYS, _one_call_would_do, reference_calls
 
 TOOL = {"type": "function", "function": {"name": "book", "parameters": {
     "type": "object", "required": ["city", "nights"],
@@ -155,10 +158,41 @@ def test_every_committed_item_can_be_asked_and_scored():
                 reply = Reply(content="" if calls else answer, tool_calls=calls)
             elif task.name == "math":
                 reply = Reply(content=f"#### {item.check['answer']}")
+            elif task.name == "vision":
+                reply = Reply(content=f"{item.check['accept'][0]}.")
             else:
                 assert all(c["kind"] in instructions.CONSTRAINTS for c in item.check.get("constraints", ()))
                 continue
             assert task.score(item, reply).passed, item.id
+
+
+@pytest.mark.parametrize("content, accept, reject, reason", [
+    ("Red.", ["red"], ["blue"], ""), ("**red**", ["red"], ["blue"], ""), ("It is bored", ["red"], [], "wrong_answer"),
+    ("red or blue", ["red"], ["blue"], "several_answers"), ("50", ["5", "five"], [], "wrong_answer"),
+    ("Five circles", ["5", "five"], [], ""), ("5.5", ["5"], [], "wrong_answer"), ("There are 5.", ["5"], [], ""),
+    ("$12.85", ["12.85"], [], ""), ("112.85", ["12.85"], [], "wrong_answer"), ("出口は 左です。", ["出口は左です"], [], ""),
+    ("Ｋ7P-42X", ["k7p-42x"], [], ""), ("", ["red"], [], "empty_reply"),
+])
+def test_picture_answers(content, accept, reject, reason):
+    item = _item({"accept": accept, "reject": reject}, tools=())
+    assert TASKS["vision"].score(item, Reply(content=content)).reason == reason
+
+
+def test_pictures_are_png_within_common_limits():
+    for item in TASKS["vision"].load():
+        urls = [part["image_url"]["url"] for part in item.messages[0]["content"] if part["type"] == "image_url"]
+        assert urls and all(url.startswith("data:image/png;base64,") for url in urls)
+        for url in urls:
+            header = base64.b64decode(url.partition(",")[2])[:26]
+            width, height = (int.from_bytes(header[at:at + 4], "big") for at in (16, 20))
+            assert header[1:4] == b"PNG" and max(width, height) <= 2048 and max(width, height) <= 3 * min(width, height)
+
+
+def test_fresh_math_is_what_its_script_writes():
+    committed = [json.loads(line) for line in build_fresh_math.OUTPUT.read_text(encoding="utf-8").splitlines()]
+    assert committed == build_fresh_math.build()
+    other = build_fresh_math.build(seed=1)
+    assert len({item["messages"][0]["content"] for item in committed + other}) >= 2 * len(committed) - 2
 
 
 def test_no_code_item_expects_float_rounding_of_long_numbers():
@@ -182,6 +216,18 @@ def test_no_tool_definition_contradicts_itself():
                 assert all(tool_calls.has_type(value, node["type"]) for value in node.get("enum", ())), item.id
 
 
+def test_no_tool_item_wants_calls_that_one_call_could_make():
+    movies = [{"find": {"city": ["Oslo"], "movie": [[name]], "time": [[time]]}} for name, time in (("A", "5"), ("B", "7"))]
+    parameters = {"properties": {"city": {"type": "string"}, "movie": {"type": "array"}, "time": {"type": "array"}}}
+    item = {"tools": [{"function": {"name": "find", "parameters": parameters}}], "check": {"calls": movies}}
+    assert _one_call_would_do(item)
+    movies[1]["find"]["city"] = ["Rome"]
+    assert not _one_call_would_do(item)
+    assert not BAD_KEYS.keys() & {item.id for item in TASKS["tools"].load()}
+    assert not [item.id for item in TASKS["tools"].load() if _one_call_would_do(
+        {"tools": item.tools, "check": item.check})]
+
+
 def test_reasoning_settings_reach_the_request():
     item = _item({}, tools=())
     off = runner.Settings("m", ("math",)).body(item)
@@ -197,10 +243,37 @@ def test_inline_reasoning_is_not_scored():
 
 
 def _record(index, passed=True, *, reason="wrong_number", error=None, request="same"):
-    reply = {"completion_tokens": 10, "seconds": 1.0}
+    reply = asdict(Reply(prompt_tokens=20, completion_tokens=10, seconds=1.0))
     verdict = {"passed": passed, "reason": "" if passed else reason, "detail": ""}
-    return {"task": "math", "id": str(index), "category": "arithmetic", "request_sha256": request,
+    return {"task": "math", "id": str(index), "category": "arithmetic", "request_sha256": request, "started_at": float(index),
             "reply": None if error else reply, "verdict": None if error else verdict, "error": error}
+
+
+def test_cost_counts_overlaps_once_and_skips_pauses():
+    def row(start, seconds, passed=True, tokens=100):
+        reply = {"prompt_tokens": 50, "cached_tokens": 10, "completion_tokens": tokens, "accepted_draft_tokens": 40,
+                 "seconds": seconds}
+        return {"started_at": start, "reply": reply, "verdict": {"passed": passed}}
+
+    # Two at once for 10 s, a pause of 90 s, then one for 5 s, and two that cost nothing.
+    rows = [row(0, 10), row(2, 6, passed=False), row(100, 5), row(200, 0, passed=False, tokens=0),
+            {"started_at": 300, "reply": None, "verdict": None}]
+    power = [{"time": t, "watts": 60 if t <= 10 or t >= 100 else 5} for t in range(0, 106)]
+    cost = speed.measure(rows, power)
+    assert (cost["answers"], cost["passed"], cost["seconds"]) == (3, 2, 15)
+    assert cost["output_tokens_per_s"] == 20 and cost["mean_watts"] == 60
+    assert cost["energy_wh"] == pytest.approx(0.25) and cost["per_pass"]["seconds"] == 7.5
+    assert "20%" in speed.table({"all": cost}) and "40%" in speed.table({"all": cost})
+    empty = speed.table({"none": speed.measure([])})
+    assert "-" in empty and speed.measure(rows)["energy_wh"] is None
+
+
+def test_scoring_again_keeps_the_verdict_of_a_withdrawn_item():
+    item = next(iter(TASKS["math"].load()))
+    record = {"task": "math", "id": item.id, "reply": asdict(Reply(content="#### -1")), "error": None,
+              "verdict": asdict(Verdict(True))}
+    again, withdrawn = runner.rescore([TASKS["math"]], [record, {**record, "id": "gone"}])
+    assert not again["verdict"]["passed"] and withdrawn["verdict"]["passed"]
 
 
 def test_truncated_replies_count_as_losses():

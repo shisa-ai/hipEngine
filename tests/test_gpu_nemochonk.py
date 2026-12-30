@@ -5668,13 +5668,15 @@ def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.nda
 
 @pytest.mark.parametrize("bf16", [False, True])
 @pytest.mark.parametrize("shape", [(8, 8), (8, 4)])
-@pytest.mark.parametrize("backend,h,heads,inter,error", [
-    ("hip_gfx1151", 12, 3, 20, 2e-5),  # No matrix-unit shape: FP32 throughout.
-    ("hip_gfx1151", 256, 2, 384, 3e-3),
-    ("hip_gfx1100", 256, 2, 384, 3e-3),  # It has no fused attention.
+@pytest.mark.parametrize("backend,h,heads,inter,error,gain", [
+    ("hip_gfx1151", 12, 3, 20, 2e-5, 1),  # No matrix-unit shape: FP32 throughout.
+    ("hip_gfx1151", 256, 2, 384, 3e-3, 1),
+    ("hip_gfx1151", 256, 2, 384, 3e-3, 1 << 17),  # Gated values above the FP16 range, as for some photos.
+    ("hip_gfx1100", 256, 2, 384, 3e-3, 1),  # It has no fused attention.
 ])
 def test_vision_runner_matches_numpy_reference(
-    shape: tuple[int, int], bf16: bool, backend: str, h: int, heads: int, inter: int, error: float, monkeypatch
+    shape: tuple[int, int], bf16: bool, backend: str, h: int, heads: int, inter: int, error: float, gain: int,
+    monkeypatch
 ):
     from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
     from hipengine.models.nemochonk import NemochonkVisionConfig
@@ -5721,7 +5723,7 @@ def test_vision_runner_matches_numpy_reference(
         for projection in ("wq", "wk", "wv", "wo"):
             weights[f"{p}.attention.{projection}.weight"] = rand(h, h)
         weights[f"{p}.feed_forward.w1.weight"] = rand(inter, h)
-        weights[f"{p}.feed_forward.w3.weight"] = rand(inter, h)
+        weights[f"{p}.feed_forward.w3.weight"] = rand(inter, h) * np.float32(gain)
         weights[f"{p}.feed_forward.w2.weight"] = rand(h, inter)
 
     stored = weights

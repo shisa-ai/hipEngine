@@ -63,6 +63,9 @@ from hipengine.models.nemochonk import NemochonkSpec, NemochonkVisionConfig
 _VISION_NORM_EPS = 1e-5
 _ATTENTION_QUERY_BLOCK = 256
 _FFN_ROWS = 2048
+# The gated values are divided by this for their product, which rounds them to
+# FP16: a photo of a bicycle reached 69,172 in the last layer, above its 65,504.
+_GATED_SCALE = 64.0
 
 
 class NemochonkVisionRunner:
@@ -349,7 +352,9 @@ class NemochonkVisionRunner:
                     linear(normed + at, f"{prefix}.feed_forward.w3.weight", up, rows=rows, width=h, out=inter)
                     element(gate, 0, gate, rows * inter, 1)  # silu
                     element(gate, up, gate, rows * inter, 2)  # silu(gate) * up
+                    element(gate, 0, gate, rows * inter, 4, 1 / _GATED_SCALE)
                     linear(gate, f"{prefix}.feed_forward.w2.weight", work + at, rows=rows, width=inter, out=h)
+                    element(work + at, 0, work + at, rows * h, 4, _GATED_SCALE)
                 element(x, work, x, n * h, 0)
 
             norm(x, "pre_mm_projector_norm.weight", normed)

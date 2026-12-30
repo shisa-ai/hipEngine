@@ -143,10 +143,16 @@ def _engine_speculative_capabilities(engine: Any | None) -> dict[str, Any]:
     return deepcopy(dict(capabilities))
 
 
-def _configured_provider_is_loaded(config: ServerConfig, engine: Any | None) -> bool:
-    """Whether the operator chose an independent provider and this engine runs it."""
+def _independent_provider(config: ServerConfig, engine: Any | None) -> str | None:
+    """The provider that serves ``speculative`` requests: configured, or found by the engine."""
 
-    return config.speculative_provider is not None and _engine_supports_speculative(engine)
+    return config.speculative_provider or getattr(engine, "independent_speculative_provider", None)
+
+
+def _independent_provider_is_loaded(config: ServerConfig, engine: Any | None) -> bool:
+    """Whether this engine runs an independent provider."""
+
+    return _independent_provider(config, engine) is not None and _engine_supports_speculative(engine)
 
 
 def _provider_max_active_requests(engine: Any | None) -> int:
@@ -243,10 +249,16 @@ def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
     relaxing the budget buys no route and only drops enforcement.
     """
 
+    return _mtp_provider_verifies(engine, "thinking_budget")
+
+
+def _mtp_provider_verifies(engine: Any | None, control: str) -> bool:
+    """Whether the loaded MTP provider declares that it verifies ``control``."""
+
     for name in ("speculative_mtp_verifier_capabilities", "speculative_capabilities"):
         raw = getattr(engine, name, None) if engine is not None else None
         capabilities = raw() if callable(raw) else raw
-        if isinstance(capabilities, Mapping) and "thinking_budget" in (
+        if isinstance(capabilities, Mapping) and control in (
             _provider_control_support(capabilities).fields
         ):
             return True

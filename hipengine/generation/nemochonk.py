@@ -2231,6 +2231,12 @@ class NemochonkResidentModelRunner:
         row.draft_next_token = None
         row.draft_hidden_buf = 0
 
+    def speculative_live_candidate_count(self, request_id: int, registered: int) -> int:
+        """The registered depth, or 0 for a row that decodes plainly."""
+
+        row = self._rows.get(int(request_id))
+        return registered if row is None or row.speculative else 0
+
     def bind_request_lifetime(
         self,
         request_ids: Sequence[int],

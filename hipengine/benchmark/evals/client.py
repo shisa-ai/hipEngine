@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import json
 import time
 from typing import Any
-from urllib import error, request
+from urllib import error, parse, request
 
 from hipengine.benchmark.evals.types import EvalError, Reply, ToolCall
 
@@ -28,6 +28,10 @@ class ChatClient:
         if api_key:
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._timeout_s = timeout_s
+
+    @property
+    def is_local(self) -> bool:
+        return parse.urlsplit(self.root).hostname in ("127.0.0.1", "localhost", "::1")
 
     def _open(self, path: str, body: Mapping[str, Any] | None = None) -> Any:
         data = None if body is None else json.dumps(body).encode()
@@ -69,9 +73,12 @@ def _reply(payload: Mapping[str, Any], seconds: float) -> Reply:
     choice = payload["choices"][0]
     message = choice["message"]
     usage = payload.get("usage") or {}
+    prompt, completion = (usage.get(f"{name}_tokens_details") or {} for name in ("prompt", "completion"))
     calls = tuple(ToolCall(call["function"]["name"], call["function"]["arguments"])
                   for call in message.get("tool_calls") or ())
     return Reply(content=message.get("content") or "", reasoning=message.get("reasoning_content") or "",
                  tool_calls=calls, finish_reason=choice.get("finish_reason") or "",
                  prompt_tokens=int(usage.get("prompt_tokens", 0)),
-                 completion_tokens=int(usage.get("completion_tokens", 0)), seconds=seconds)
+                 cached_tokens=int(prompt.get("cached_tokens") or 0),
+                 completion_tokens=int(usage.get("completion_tokens", 0)),
+                 accepted_draft_tokens=int(completion.get("accepted_prediction_tokens") or 0), seconds=seconds)

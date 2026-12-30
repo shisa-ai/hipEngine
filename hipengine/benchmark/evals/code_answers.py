@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 import tempfile
 
 from hipengine.benchmark.agentic_quality2_sandbox import AgenticQuality2Sandbox, SandboxLimits
@@ -16,9 +17,7 @@ from hipengine.benchmark.evals.types import EvalError, Item, Reply, Verdict
 _FENCE = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
 #: The sandbox has no network, no host files and no other processes. This list
 #: only keeps a missing package from reading as a wrong answer.
-IMPORTS = ("bisect", "cmath", "collections", "copy", "dataclasses", "datetime", "decimal", "enum", "fractions",
-           "functools", "hashlib", "heapq", "itertools", "math", "operator", "random", "re", "statistics",
-           "string", "sys", "time", "typing", "unicodedata")
+IMPORTS = tuple(sorted(sys.stdlib_module_names))
 LIMITS = SandboxLimits(wall_seconds=5.0, cpu_seconds=3, memory_bytes=512 << 20)
 
 

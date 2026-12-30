@@ -56,15 +56,15 @@ class Qwen4ExpGGUFModel:
     vision_scope: str = "one_32x32_rgb_image_to_one_token"
     mtp_supported: bool = True
     speculative_mtp_provider: str = "qwen4_exp_mtp"
-    # The MTP sidecar drafts with its own NextN block and verifies the chain in
-    # one prefill-shaped target pass on a request-owned c1 runner, so a
-    # speculative request is always physically one row. These declarations are
+    # The drafts of all requests are checked in one pass of the batch, or on the
+    # request's own runner where the server has one slot. These declarations are
     # the whole admission scope: no artifact hash or model-name axis. Greedy and
-    # processed-argmax requests are automatic-eligible because MTP is faster
-    # than plain decoding for a request that runs alone (1.26x served, single
-    # request, gfx1151); the resident runner returns an automatic MTP request to
-    # the batched decode path when other requests arrive. Sampled requests run
-    # MTP when they ask for it, but are not selected automatically.
+    # processed-argmax requests are automatic-eligible because drafts are faster
+    # for a request that runs alone (1.26x served, gfx1151); beside others the
+    # resident runner decides before each pass who drafts. Sampled requests run
+    # MTP when they ask for it, but are not selected automatically. One with a
+    # grammar (tools, JSON) plans as processed_argmax at any temperature, so it
+    # is: tool calls at 0.8 took 27 s instead of 34 (10 requests, gfx1151).
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (

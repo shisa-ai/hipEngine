@@ -159,7 +159,7 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Yes, while at most two requests run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most two run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the

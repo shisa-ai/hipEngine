@@ -720,11 +720,23 @@ class NemochonkModel:
     # evidence (benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json)
     # measured adaptive MTP at 1.10-1.71x AR on all-accepted prompts and
     # 0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths
-    # 5-7 below AR, width 8 1.00x). So the resident runner drafts for a request
-    # that did not ask only while at most two run (``_may_draft_unasked``).
+    # 5-7 below AR, width 8 1.00x). Greedy requests on gfx1151 therefore draft
+    # without asking only while few run, which the resident runner sees to
+    # (``_may_draft_unasked``). Other requests, and gfx1100, where that is not
+    # measured, draft when they ask for it.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
+        SpeculativeMTPServingImplementation(
+            name="nemochonk_mtp_bf16_batched_chain_automatic",
+            kv_storage="bf16",
+            backends=(("hip_gfx1151", "gfx1151"),),
+            max_candidate_count=3,
+            max_group_rows=8,
+            group_rejection_reason="nemochonk_mtp_group_above_capacity",
+            sampling_modes=("greedy_fast",),
+            automatic_eligible=True,
+        ),
         SpeculativeMTPServingImplementation(
             name="nemochonk_mtp_bf16_batched_chain",
             kv_storage="bf16",
@@ -733,7 +745,7 @@ class NemochonkModel:
             max_group_rows=8,
             group_rejection_reason="nemochonk_mtp_group_above_capacity",
             sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
-            automatic_eligible=True,
+            automatic_eligible=False,
         ),
     )
 

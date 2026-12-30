@@ -57,6 +57,11 @@ def _user(text: str) -> list[dict[str, str]]:
 
 BFCL = {"simple_python": 10, "multiple": 10, "parallel": 8, "parallel_multiple": 8, "live_simple": 8,
         "live_multiple": 12, "irrelevance": 8}
+#: Rows whose answer key a person found wrong on reading it.
+BAD_KEYS = {
+    "parallel_183": "wants the length of each point, where the question asks for the distances between them",
+    "live_simple_49-21-1": "accepts the aroma 'chocolatey', but not the 'rich, chocolatey' that the user asked for",
+}
 _JSON_TYPES = {"dict": "object", "float": "number", "tuple": "array", "any": "string"}
 _SCHEMA_KEYS = ("description", "enum", "default", "required")
 
@@ -102,7 +107,20 @@ def _coherent(schema: Mapping[str, Any]) -> bool:
             and all(map(_coherent, children)))
 
 
+def _one_call_would_do(item: Mapping[str, Any]) -> bool:
+    """Whether the expected calls differ only in lists, so that one call with longer lists says the same."""
+
+    calls = [next(iter(call.items())) for call in item["check"]["calls"]]
+    if len(calls) < 2 or len({name for name, _ in calls}) > 1:
+        return False
+    schema = next(tool["function"]["parameters"] for tool in item["tools"] if tool["function"]["name"] == calls[0][0])
+    differ = {key for _, given in calls for key in given if any(other.get(key) != given[key] for _, other in calls)}
+    return bool(differ) and all(schema["properties"][key]["type"] == "array" for key in differ)
+
+
 def _tool_row_usable(row: Mapping[str, Any]) -> bool:
+    if row["id"] in BAD_KEYS:
+        return False
     try:
         item = _bfcl_item(row)
         names = [tool["function"]["name"] for tool in item["tools"]]
@@ -112,7 +130,8 @@ def _tool_row_usable(row: Mapping[str, Any]) -> bool:
         coherent = all(_coherent(tool["function"]["parameters"]) for tool in item["tools"])
     except (KeyError, TypeError, StopIteration):
         return False
-    return (scored.passed and coherent and len(set(names)) == len(names) and len(json.dumps(item["tools"])) < 20_000
+    return (scored.passed and coherent and not _one_call_would_do(item)
+            and len(set(names)) == len(names) and len(json.dumps(item["tools"])) < 20_000
             and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names))
 
 
@@ -266,7 +285,7 @@ def build_instructions(sources: Path) -> list[dict[str, Any]]:
             for row in _draw(rows, 40, "instructions", _ifeval_usable)]
 
 
-BUILDERS = {"tools-v1": build_tools, "code-v1": build_code, "math-v1": build_math,
+BUILDERS = {"tools-v3": build_tools, "code-v1": build_code, "math-v1": build_math,
             "instructions-v1": build_instructions}
 
 

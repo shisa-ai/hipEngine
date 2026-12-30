@@ -4,8 +4,10 @@
     python scripts/model_evals.py run --base-url http://127.0.0.1:8000 --model NAME --output runs/production
     python scripts/model_evals.py compare --candidate runs/production --reference runs/strict
 
+    python scripts/model_evals.py show runs/*
+
 ``run`` continues an interrupted run in the same directory. ``score`` judges
-stored replies again. Exit status: 0 passed or complete, 1 a task lost more than
+stored replies again. ``show`` puts any number of runs side by side. Exit status: 0 passed or complete, 1 a task lost more than
 its limit or items have no reply, 2 cannot run or cannot compare.
 """
 
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
@@ -23,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hipengine.benchmark.evals import report, runner  # noqa: E402
+from hipengine.benchmark.evals import report, runner, speed  # noqa: E402
 from hipengine.benchmark.evals.client import ChatClient  # noqa: E402
 from hipengine.benchmark.evals.tasks import TASKS  # noqa: E402
 from hipengine.benchmark.evals.types import EvalError  # noqa: E402
@@ -31,12 +34,20 @@ from hipengine.benchmark.provenance import collect_repo_state  # noqa: E402
 
 
 def _run(args: argparse.Namespace) -> int:
-    settings = runner.Settings(model=args.model, tasks=tuple(dict.fromkeys(args.tasks)), reasoning=args.reasoning,
+    names = tuple(dict.fromkeys(args.tasks or TASKS))
+    settings = runner.Settings(model=args.model, tasks=names, reasoning=args.reasoning,
                                max_tokens=args.max_tokens, limit=args.limit, concurrency=args.concurrency,
                                extra_body=args.extra_body)
     client = ChatClient(args.base_url, api_key=os.environ.get("OPENAI_API_KEY"), timeout_s=args.timeout)
+    skipped = {name: reason for name in names if TASKS[name].optional
+               and (reason := runner.refusal(client, settings, TASKS[name].load()[0]))}
+    for name, reason in skipped.items():
+        if args.tasks:
+            raise EvalError(f"the server does not take the {name} task: {reason}")
+        print(f"{name} left out, the server does not take it: {reason}", file=sys.stderr)
+    settings = replace(settings, tasks=tuple(name for name in names if name not in skipped))
     details = {"base_url": args.base_url, "started_at": datetime.now(timezone.utc).isoformat(),
-               "runner": collect_repo_state(ROOT)}
+               "skipped": skipped, "runner": collect_repo_state(ROOT)}
 
     def progress(record: dict) -> None:
         outcome = record["error"] or (record["verdict"]["reason"] or "passed")
@@ -54,12 +65,16 @@ def _score(args: argparse.Namespace) -> int:
 
 
 def _finish(output: Path, records: list[dict]) -> int:
-    summary = report.summarize(records)
+    summary = report.summarize(records, runner.load_power(output))
     (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     for name, task in summary["tasks"].items():
         failures = ", ".join(f"{count} {reason}" for reason, count in task["failures"].items())
         errors = f", {task['errors']} without a reply" if task["errors"] else ""
         print(f"{name:13} {task['passed']:3} of {task['items']}{errors}" + (f"  ({failures})" if failures else ""))
+        if len(task["by_category"]) > 1:
+            print("    " + ", ".join(f"{kind} {n['passed']}/{n['items']}" for kind, n in task["by_category"].items()))
+    print("\n" + speed.table({**{name: task["speed"] for name, task in summary["tasks"].items()},
+                              "all": summary["speed"]}))
     return 0 if summary["complete"] else 1
 
 
@@ -68,7 +83,7 @@ def _describe(run: dict) -> str:
 
     model = run["server"].get("model")
     if not isinstance(model, dict):
-        return run["settings"]["model"]
+        return ", ".join(filter(None, (run["settings"]["model"], run["server"].get("build_info"))))
     profile = model.get("execution_profile")
     names = (model.get("id"), model.get("quant"), profile.get("resolved") if isinstance(profile, dict) else profile)
     return ", ".join(name for name in names if name)
@@ -76,8 +91,10 @@ def _describe(run: dict) -> str:
 
 def _compare(args: argparse.Namespace) -> int:
     result = report.compare(runner.load_records(args.candidate), runner.load_records(args.reference))
-    result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8"))
-                      for name, path in (("candidate", args.candidate), ("reference", args.reference))}
+    arms = {"candidate": args.candidate, "reference": args.reference}
+    result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8")) for name, path in arms.items()}
+    result["speed"] = {name: speed.measure(runner.load_records(path), runner.load_power(path))
+                       for name, path in arms.items()}
     for name, run in result["runs"].items():
         print(f"{name}: {_describe(run)}")
     if result["runs"]["candidate"]["settings"]["limit"]:
@@ -91,9 +108,39 @@ def _compare(args: argparse.Namespace) -> int:
     for name in ("lost", "gained"):
         if result[name]:
             print(f"{name}: {' '.join(result[name])}")
+    print("\n" + speed.table(result["speed"]))
+    if len({run["settings"]["concurrency"] for run in result["runs"].values()}) > 1:
+        print("different --concurrency: the speeds cannot be compared")
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0 if result["passed"] else 1
+
+
+def _show(args: argparse.Namespace) -> int:
+    loaded = {path.name: runner.load_records(path) for path in args.runs}
+    if len(loaded) < len(args.runs) or not all(loaded.values()):
+        raise EvalError("every run needs its own directory name and at least one record")
+    meta = {path.name: json.loads((path / "run.json").read_text(encoding="utf-8")) for path in args.runs}
+    # A slow model may have done fewer items or no vision. Count what every run has.
+    shared = set.intersection(*({(r["task"], r["id"]) for r in records} for records in loaded.values()))
+    if not shared:
+        raise EvalError("the runs have no item in common")
+    summaries = {path.name: report.summarize([r for r in loaded[path.name] if (r["task"], r["id"]) in shared],
+                                             runner.load_power(path)) for path in args.runs}
+    for name, run in meta.items():
+        print(f"{name}: {_describe(run)}, reasoning {run['settings']['reasoning']}, "
+              f"{len(loaded[name])} items, {run['settings']['concurrency']} at once")
+    if any(len(records) > len(shared) for records in loaded.values()):
+        print(f"counts and cost cover the {len(shared)} items that every run has")
+    for task in dict.fromkeys(task for task, _ in shared):
+        if len({run["data_sha256"][task] for run in meta.values()}) > 1:
+            print(f"{task}: the runs used different versions of the items")
+    tasks = next(iter(summaries.values()))["tasks"]
+    counts = {name: [f"{s['tasks'][name]['passed']}/{s['tasks'][name]['items']}" for s in summaries.values()]
+              for name in tasks}
+    counts["all"] = [f"{sum(task['passed'] for task in s['tasks'].values())}/{len(shared)}" for s in summaries.values()]
+    print("\n" + speed.table({name: summary["speed"] for name, summary in summaries.items()}, counts))
+    return 0
 
 
 def _positive(text: str) -> int:
@@ -116,9 +163,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--base-url", required=True)
     run.add_argument("--model", required=True, help="served model name")
     run.add_argument("--output", type=Path, required=True, help="run directory, outside the repository")
-    run.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
+    run.add_argument("--tasks", nargs="+", choices=TASKS,
+                     help="default: all, without vision when the server takes no pictures")
     run.add_argument("--reasoning", choices=runner.REASONING_LEVELS, default="off")
-    run.add_argument("--concurrency", type=_positive, default=4)
+    run.add_argument("--concurrency", type=_positive, default=runner.Settings.concurrency)
     run.add_argument("--max-tokens", type=_positive, help="replaces the cap of every item")
     run.add_argument("--limit", type=_positive, help="items per task: a smoke test, not a gate result")
     run.add_argument("--extra-body", type=_json_object, default={},
@@ -133,6 +181,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare.add_argument("--reference", type=Path, required=True)
     compare.add_argument("--output", type=Path, help="write the full comparison as JSON")
     compare.set_defaults(action=_compare)
+    show = commands.add_parser("show", help="put runs side by side: passed items and cost")
+    show.add_argument("runs", type=Path, nargs="+")
+    show.set_defaults(action=_show)
     args = parser.parse_args(argv)
     try:
         return args.action(args)

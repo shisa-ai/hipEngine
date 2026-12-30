@@ -30,8 +30,9 @@ A drafter in the repository's `MTP` folder, beside the target, or in a nearby fo
 named after `MTP` or `DFlash` is loaded without options. To choose one, pass its file as
 `draft_model` to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
 `SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
-`gfx1151` also drafts greedy requests that do not ask for it, while at most two run;
-on `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
+`gfx1151` also drafts requests that do not ask for it: greedy ones, and any with tools or a
+JSON schema. Several draft side by side, and each pass leaves out those whose drafts do not
+pay for all. On `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
 
 On `gfx1151` DFlash2 is loaded first where both files are there; on `gfx1100` the head is.
 On a Radeon 8060S (`gfx1151`) with UD-Q4_K_XL, DFlash2 decodes 12 % faster than the head on

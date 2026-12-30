@@ -514,6 +514,7 @@ class LLM:
         # because the registry holds no provider for the loaded layout. Plain
         # decoding is unaffected; an explicit request still fails by name.
         self.speculative_auto_attach: dict[str, Any] | None = None
+        self._attached_provider: str | None = None
         # An omitted budget resolves from capability data when the resident
         # generator loads; ``requested`` keeps the caller's intent for reporting.
         self.speculative_candidate_budget_requested = candidate_budget
@@ -1275,10 +1276,21 @@ class LLM:
                 close()
 
     @property
-    def supports_speculative(self) -> bool:
-        """Whether an explicit public speculative provider is attached."""
+    def independent_speculative_provider(self) -> str | None:
+        """The drafter behind ``speculative`` requests: the one named, or one found beside the model.
 
-        if self.speculative_provider is None:
+        A drafter found for a model with an MTP route serves that route instead.
+        """
+
+        if self.speculative_provider is not None:
+            return self.speculative_provider
+        return None if self.supports_speculative_mtp else self._attached_provider
+
+    @property
+    def supports_speculative(self) -> bool:
+        """Whether a public speculative provider is attached."""
+
+        if self.independent_speculative_provider is None:
             return False
         generator = self._get_text_generator()
         supports = getattr(generator, "supports_speculative", None)
@@ -1290,7 +1302,7 @@ class LLM:
     def speculative_capabilities(self) -> dict[str, Any]:
         """Return truthful provider metadata without loading model weights."""
 
-        if self.speculative_provider is None:
+        if self.independent_speculative_provider is None:
             return {}
         generator = self._get_text_generator()
         capabilities = getattr(generator, "speculative_capabilities", None)
@@ -1829,6 +1841,7 @@ class LLM:
                 attach(provider)
                 # Successful attachment makes the target the provider's owner.
                 provider_ownership.release()
+        self._attached_provider = effective_provider
         loop_config = _engine_loop_config_with_generator_defaults(
             engine_loop_config_from_env(),
             generator,

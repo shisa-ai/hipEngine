@@ -126,6 +126,18 @@ def test_discovery_attaches_the_head_unless_mtp_serving_is_off() -> None:
     assert _owner(_Plugin(None, head="/models/head.gguf")) == (None, None)
 
 
+@pytest.mark.parametrize(("named", "found", "own_mtp", "serves"), [
+    ("dflash", None, False, "dflash"), (None, "dflash", False, "dflash"),
+    # A head found for a model that drafts with it itself belongs to its MTP route.
+    (None, "qwen4_exp_mtp", True, None), (None, None, False, None),
+])
+def test_which_drafter_serves_speculative_requests(monkeypatch, named, found, own_mtp, serves) -> None:
+    monkeypatch.setattr(llm.LLM, "supports_speculative_mtp", property(lambda self: own_mtp))
+    engine = llm.LLM.__new__(llm.LLM)
+    engine.speculative_provider, engine._attached_provider = named, found
+    assert engine.independent_speculative_provider == serves
+
+
 def test_explicit_pair_is_used_as_given() -> None:
     plugin = _Plugin("qwen4_exp_mtp", head="/models/head.gguf")
     assert _owner(plugin, provider="dflash", draft_model="d") == ("dflash", "d")
