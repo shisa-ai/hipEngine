@@ -200,3 +200,30 @@ def test_rows_are_not_committed_into_another_session(monkeypatch, path) -> None:
     with pytest.raises(RuntimeError, match="no longer belong"):
         group.commit(path, group.results[:1], (group.b,))
     assert group.writes == []
+
+
+@pytest.mark.parametrize("change", ["reset", "clone", "rewind"])
+def test_a_session_checked_in_foreign_slots_leaves_them_when_its_rows_change(monkeypatch, change) -> None:
+    """A pool gives the same object to the next request, whose rows are other ones."""
+
+    group = _Group(monkeypatch)
+    # ``visitor`` has slots of its own, and is checked in those of ``group.owner``.
+    visitor = group._session("visitor")
+    visitor.__dict__["_packed_ws_state"] = gguf_runner._PackedWorkspaceState()
+    slots = group.owner._packed_slots
+    slots.hold((group.a, visitor), (START, START), linear_current=True)
+    visitor._position = START + ROWS
+    visitor._position = START  # A rejected draft: the committed rows are the same.
+    assert slots.rows_held(1, visitor) == START
+
+    if change == "reset":
+        visitor.reset()
+        visitor._position = START
+    elif change == "clone":
+        visitor._commit_prefix_state_clone(START, stream=0)
+    else:
+        visitor._position = START - 1
+        visitor._position = START
+
+    assert slots.rows_held(1, visitor) == 0 and not slots.linear_held(1, visitor, START)
+    assert slots.rows_held(0, group.a) == START

@@ -341,31 +341,65 @@ __global__ void dense_rows_kernel(const uint8_t* __restrict__ x, const uint8_t* 
   }
 }
 
+// Finds jobs that use one matrix. pairs[2 * j ..] names job j and the other one, or -1, that share its reads.
+// fours lists the runs of three (then -1) or four, so jobs / 3 of them at most, padded with -1. The rest of
+// both tables is -1.
+__global__ void share_jobs_kernel(const int32_t* __restrict__ ids, int32_t* __restrict__ pairs,
+                                  int32_t* __restrict__ fours, int jobs) {
+  __shared__ int runs;
+  if (threadIdx.x == 0) runs = 0;
+  for (int i = threadIdx.x; i < jobs / 3 * 4; i += kThreads) fours[i] = -1;
+  __syncthreads();
+  for (int job = threadIdx.x; job < jobs; job += kThreads) {
+    int before = 0, count = 1, run[4] = {job, -1, -1, -1};
+    for (int i = 0; i < job; ++i) before += ids[i] == ids[job];
+    if (before % 4 == 0) {
+      for (int i = job + 1; i < jobs && count < 4; ++i) {
+        if (ids[i] == ids[job]) run[count++] = i;
+      }
+    }
+    const bool alone_or_two = before % 4 == 0 && count < 3;
+    pairs[2 * job] = alone_or_two ? job : -1;
+    pairs[2 * job + 1] = alone_or_two ? run[1] : -1;
+    if (count < 3) continue;
+    const int at = atomicAdd(&runs, 1);
+    for (int i = 0; i < 4; ++i) fours[4 * at + i] = run[i];
+  }
+}
+
 // The same for formats with few bytes per weight, where unpacking limits the rate. A lane takes a whole
 // 128-weight group and a wave shares R rows, so that R * k / 128 groups leave no lane idle.
-template <typename F, int R>
-__global__ void grouped_product_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
-                                       const float* __restrict__ row_scale, const int32_t* __restrict__ ids,
-                                       const int32_t* __restrict__ map, const float* __restrict__ job_weight,
-                                       void* __restrict__ out, int n, int k, int jobs_per_x, int mode, float clamp) {
-  const int job = blockIdx.y, id = !ids ? 0 : map ? map[ids[job]] : ids[job];
+// X jobs of one matrix share each weight read; only the first `used` of them are stored.
+template <typename F, int R, int X>
+__device__ __forceinline__ void grouped_product(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                                const float* __restrict__ row_scale, const int32_t* __restrict__ ids,
+                                                const int32_t* __restrict__ map, const float* __restrict__ job_weight,
+                                                void* __restrict__ out, int n, int k, int jobs_per_x, int mode,
+                                                float clamp, const int (&job)[X], int used, float (*part)[kThreads]) {
+  const int id = !ids ? 0 : map ? map[ids[job[0]]] : ids[job[0]];
   if (id < 0) return;
-  const uint8_t* act = x + staged_bytes(k) * (job / jobs_per_x);
-  const uint32_t* q = reinterpret_cast<const uint32_t*>(act);
-  const float* xs = reinterpret_cast<const float*>(act + k);
-  const int32_t* sums = reinterpret_cast<const int32_t*>(act + k + k / kSub * 4);
+  const uint32_t* q[X];
+  const float* xs[X];
+  const int32_t* sums[X];
+#pragma unroll
+  for (int j = 0; j < X; ++j) {
+    const uint8_t* act = x + staged_bytes(k) * (job[j] / jobs_per_x);
+    q[j] = reinterpret_cast<const uint32_t*>(act);
+    xs[j] = reinterpret_cast<const float*>(act + k);
+    sums[j] = reinterpret_cast<const int32_t*>(act + k + k / kSub * 4);
+  }
   const size_t row_bytes = size_t(k / (kSub * F::kGroup)) * F::kBytes;
-  const int groups = k / kSub, lane = threadIdx.x & 31;
+  const int width = k / kSub, lane = threadIdx.x & 31;
   const int row0 = (blockIdx.x * (kThreads / 32) + threadIdx.x / 32) * R;
-  float acc[R] = {};
-  for (int slot = lane; slot < R * groups; slot += 32) {
-    const int r = slot / groups, group = slot - r * groups, s = group % F::kGroup;
+  float acc[X][R] = {};
+  for (int slot = lane; slot < R * width; slot += 32) {
+    const int r = slot / width, group = slot - r * width, s = group % F::kGroup;
     if (row0 + r >= n) break;
     const uint8_t* b = w + (size_t(id) * n + row0 + r) * row_bytes + group / F::kGroup * F::kBytes;
     GroupTrits g[F::kParts];
 #pragma unroll
     for (int part = 0; part < F::kParts; ++part) g[part].load(F::trits(b, s, part), F::heads(b, s, part));
-    int dot = 0;
+    int dot[X] = {};
     auto add_chunk = [&](auto index) {
       constexpr int c = decltype(index)::value;
       Trits t[F::kParts];
@@ -373,31 +407,66 @@ __global__ void grouped_product_kernel(const uint8_t* __restrict__ x, const uint
       for (int part = 0; part < F::kParts; ++part) t[part] = g[part].template chunk<c>();
       uint32_t d[8] = {};
       F::unpack(t, c, d);
-      dot -= F::kOffset * sums[group * 4 + c];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        dot = __builtin_amdgcn_sudot4(false, d[i], true, q[group * 32 + c * 8 + i], dot, false);
+      for (int j = 0; j < X; ++j) {
+        dot[j] -= F::kOffset * sums[j][group * 4 + c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          dot[j] = __builtin_amdgcn_sudot4(false, d[i], true, q[j][group * 32 + c * 8 + i], dot[j], false);
+        }
       }
     };
     add_chunk(Int<0>());
     add_chunk(Int<1>());
     add_chunk(Int<2>());
     add_chunk(Int<3>());
-    const float y = F::scale(b, s) * xs[group] * float(dot);
+    const float scale = F::scale(b, s);
 #pragma unroll
-    for (int i = 0; i < R; ++i) acc[i] += i == r ? y : 0.f;  // constant indices keep acc in registers
+    for (int j = 0; j < X; ++j) {
+      const float y = scale * xs[j][group] * float(dot[j]);
+#pragma unroll
+      for (int i = 0; i < R; ++i) acc[j][i] += i == r ? y : 0.f;  // constant indices keep acc in registers
+    }
   }
-  __shared__ float part[R][kThreads];
 #pragma unroll
-  for (int i = 0; i < R; ++i) part[i][threadIdx.x] = acc[i];
+  for (int i = 0; i < X * R; ++i) part[i][threadIdx.x] = acc[i / R][i % R];
   __syncthreads();
-  const int row = row0 + lane;
-  if (lane >= R || row >= n) return;
+  const int row = row0 + lane % R, to = lane / R;
+  if (to >= used || row >= n) return;
   float y = 0;
   for (int i = 0; i < 32; ++i) y += part[lane][threadIdx.x - lane + i];
   if (row_scale) y *= row_scale[size_t(id) * n + row];
-  if (job_weight) y *= job_weight[job];
-  store(out, size_t(job) * n + row, y, mode, clamp);
+  if (job_weight) y *= job_weight[job[to]];
+  store(out, size_t(job[to]) * n + row, y, mode, clamp);
+}
+
+// kMost 1: every job for itself. 2: `runs` has pairs. 4: it has runs of three and four. A kernel that can share
+// more needs more registers, which slows down jobs that are alone.
+template <typename F, int R, int kMost>
+__global__ void grouped_product_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                       const float* __restrict__ row_scale, const int32_t* __restrict__ ids,
+                                       const int32_t* __restrict__ map, const float* __restrict__ job_weight,
+                                       void* __restrict__ out, int n, int k, int jobs_per_x, int mode, float clamp,
+                                       const int32_t* __restrict__ runs) {
+  __shared__ float part[kMost * R][kThreads];
+  const auto product = [&](auto&& job, int used) {
+    grouped_product<F, R>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs_per_x, mode, clamp, job, used, part);
+  };
+  if constexpr (kMost == 1) {
+    const int job[1] = {int(blockIdx.y)};
+    product(job, 1);
+  } else {
+    const int32_t* run = runs + blockIdx.y * kMost;
+    if (run[0] < 0) return;
+    if constexpr (kMost == 2) {
+      const int one[1] = {run[0]}, two[2] = {run[0], run[1]};
+      if (run[1] < 0) product(one, 1);
+      else product(two, 2);
+    } else {
+      const int four[4] = {run[0], run[1], run[2], run[3] < 0 ? run[0] : run[3]};
+      product(four, run[3] < 0 ? 3 : 4);
+    }
+  }
 }
 
 // Rows of a panel tile: a run of `count` rows of one matrix. Without tables the rows are 0..rows-1 of matrix 0.
@@ -603,17 +672,28 @@ __global__ __launch_bounds__(256) void routed_panel_kernel(const uint8_t* __rest
 template <typename F>
 void launch(const void* x, const void* w, const void* row_scale, const void* ids, const void* map,
             const void* job_weight, void* out, int n, int k, int jobs, int jobs_per_x, int mode, float clamp,
-            hipStream_t stream) {
-  const auto run = [&](auto kernel, int rows_per_wave) {
+            const void* groups, int jobs_per_row, hipStream_t stream) {
+  const auto run = [&](auto kernel, int rows_per_wave, int jobs, auto... more) {
     const int rows = kThreads / 32 * rows_per_wave;
     kernel<<<dim3((n + rows - 1) / rows, jobs), kThreads, 0, stream>>>(
         static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale),
         static_cast<const int32_t*>(ids), static_cast<const int32_t*>(map), static_cast<const float*>(job_weight), out,
-        n, k, jobs_per_x, mode, clamp);
+        n, k, jobs_per_x, mode, clamp, more...);
   };
-  if constexpr (F::kParts == 3) run(product_kernel<F>, 1);
-  else if (k / kSub % 8) run(grouped_product_kernel<F, 8>, 8);
-  else run(grouped_product_kernel<F, 4>, 4);
+  if constexpr (F::kParts == 3) {
+    run(product_kernel<F>, 1, jobs);
+  } else {
+    const auto* pairs = static_cast<const int32_t*>(groups);
+    const auto sizes = [&](auto rows) {
+      constexpr int R = decltype(rows)::value;
+      if (!groups) return run(grouped_product_kernel<F, R, 1>, R, jobs, pairs);
+      run(grouped_product_kernel<F, R, 2>, R, jobs, pairs);
+      // One input row never uses a matrix twice.
+      if (jobs >= 3 * jobs_per_row) run(grouped_product_kernel<F, R, 4>, R, jobs / 3, pairs + 2 * jobs);
+    };
+    if (k / kSub % 8) sizes(Int<8>());
+    else sizes(Int<4>());
+  }
 }
 
 template <typename Launch>
@@ -644,15 +724,25 @@ extern "C" int hipengine_ternary_stage(const void* x, const void* signs, void* o
   return hipGetLastError();
 }
 
+// Finds the jobs with equal ids, for `groups` of the product: 4 int32 per job.
+extern "C" int hipengine_ternary_share_jobs(const void* ids, void* groups, int jobs, hipStream_t stream) {
+  if (!ids || !groups || jobs < 1) return hipErrorInvalidValue;
+  auto* pairs = static_cast<int32_t*>(groups);
+  share_jobs_kernel<<<1, kThreads, 0, stream>>>(static_cast<const int32_t*>(ids), pairs, pairs + 2 * jobs, jobs);
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_ternary_product(int type, const void* x, const void* w, const void* row_scale,
                                          const void* ids, const void* map, const void* job_weight, void* out, int n,
-                                         int k, int jobs, int jobs_per_x, int mode, float clamp, hipStream_t stream) {
+                                         int k, int jobs, int jobs_per_x, int mode, float clamp, const void* groups,
+                                         int jobs_per_row, hipStream_t stream) {
   if (!x || !w || !out || n < 1 || k < 1 || jobs < 1 || jobs_per_x < 1 || mode < 0 || mode > 3 ||
-      ((mode & kClampedRelu2) && !(clamp > 0)) || (map && !ids)) {
+      ((mode & kClampedRelu2) && !(clamp > 0)) || (map && !ids) || (groups && (!ids || type == 66 || jobs_per_row < 1))) {
     return hipErrorInvalidValue;
   }
   return with_format(type, k, [&](auto format) {
-    launch<decltype(format)>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs, jobs_per_x, mode, clamp, stream);
+    launch<decltype(format)>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs, jobs_per_x, mode, clamp, groups,
+                             jobs_per_row, stream);
   });
 }
 

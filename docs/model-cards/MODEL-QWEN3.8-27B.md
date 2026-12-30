@@ -32,9 +32,11 @@ hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
   --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
 ```
 
-Requests use it by default. It serves one request at a time: a request that
-arrives while others are running joins the ordinary AR batch instead of waiting,
-as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
+Requests use it by default, up to four at a time. They share its weights and
+one check of the target per cycle, and each takes about 220 MB for its own draft
+context. The shared check holds up to 4 GB while two or more are running; without
+that much memory they take turns. A request that arrives while
+four are running joins the ordinary AR batch instead of waiting, as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
 `"speculative": true` insists on it, and queues or fails rather than fall back.
 Startup loads the drafter. Sampling, penalties, thinking budgets, stops,
 logprobs, JSON mode and tool calls are supported: each verified position is
@@ -52,7 +54,13 @@ before it lacks. All of them together stay within a quarter of the free memory, 
 `usage.prompt_tokens_details.cached_tokens` reports the reused tokens.
 Resuming rounds differently from one full prefill, as any other chunk split does.
 
-Not implemented: grammars, and more than one active DFlash2 request.
+Not implemented: drafting for requests with a grammar.
+
+It is faster than the built-in MTP head for one short request (31.8 against 26.6
+tok/s) and for edits of given code with up to four requests (63.7 against 49.3 at
+four). The MTP head is faster for four short questions (45.8 against 40.7), for
+two or more long prompts, and for eight requests of any kind, so it is the default.
+Measured on a Radeon 8060S (`gfx1151`) in total tok/s with prompt reading.
 
 Without a drafter, the built-in MTP head drafts three tokens per cycle. A lone
 greedy request drafts two more when the first three are likely right: 29.2

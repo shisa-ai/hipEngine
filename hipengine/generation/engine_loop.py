@@ -1308,6 +1308,13 @@ class SubmitPollTextGenerator:
                             ))
                 except Exception as exc:
                     self._close_generic_child(request_id, child, reason="error")
+                    if is_device_fault(exc):
+                        # What the device holds is uncertain now, for the other requests too.
+                        raise GenerationExecutionFailed(
+                            phase="speculative_cycle", request_ids=(request_id,),
+                            work_kind=WorkKind.VERIFY_CHAIN.value,
+                            mutation="unknown", reason=f"{type(exc).__name__}: {exc}", error=exc,
+                        ) from exc
                     generic_events.append(EngineLoopEvent(
                         kind="failed", request_id=request_id,
                         request_ids=(request_id,), error=exc,

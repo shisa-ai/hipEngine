@@ -939,8 +939,8 @@ def test_mtp_serving_evidence_artifact_supports_the_automatic_decision():
 
 
 @pytest.mark.parametrize("automatic", [True, False])
-def test_only_a_request_that_runs_alone_drafts_without_asking(automatic):
-    """One that asks always drafts; a second that does not joins the plain batch."""
+def test_only_two_requests_draft_without_asking(automatic):
+    """One that asks always drafts; a third that does not joins the plain batch."""
 
     from types import SimpleNamespace
 
@@ -961,7 +961,7 @@ def test_only_a_request_that_runs_alone_drafts_without_asking(automatic):
             request_id=request_id, request=request, prompt_ids=(1,), row_index=0, sampling=None, grammar=None)
         resident.register_speculative_request(request_id, 3)
     depths = [resident.speculative_live_candidate_count(request_id, 3) for request_id in range(3)]
-    assert depths == ([3, 0, 0] if automatic else [3, 3, 3])
+    assert depths == ([3, 3, 0] if automatic else [3, 3, 3])
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

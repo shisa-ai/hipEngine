@@ -650,9 +650,10 @@ def discover_qwen4_exp_mtp_sidecar(
     ``MTP/`` subdirectory, the parent directory and its ``MTP/``, then sibling
     directories of the target directory and of the parent whose names mention
     ``mtp``. A candidate is admitted only when its header passes one declared
-    MTP GGUF contract, so a file name never decides what loads. Within one tier
-    the first valid file in sorted order wins. Returns ``None`` when no valid
-    head is found.
+    MTP GGUF contract, so a file name never decides what loads. A head whose
+    width differs from the target's belongs to another model and is passed over.
+    Within one tier the first valid file in sorted order wins. Returns ``None``
+    when no valid head is found.
     """
 
     from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
@@ -664,6 +665,15 @@ def discover_qwen4_exp_mtp_sidecar(
     target_set = {path.resolve() for path in targets}
     artifact_dir = targets[0].resolve().parent
     parent = artifact_dir.parent
+
+    def width(info: Any) -> Any:
+        metadata = getattr(info, "metadata", None) or {}
+        return metadata.get(f"{metadata.get('general.architecture')}.embedding_length")
+
+    try:
+        target_width = width(load_gguf_index(targets[0]))
+    except Exception:
+        target_width = None  # The target's own load says what is wrong with it.
 
     def mtp_children(root: Path) -> list[Path]:
         try:
@@ -692,7 +702,10 @@ def discover_qwen4_exp_mtp_sidecar(
                     continue
                 seen.add(resolved)
                 try:
-                    if accept(load_gguf_index(resolved)):
+                    info = load_gguf_index(resolved)
+                    if None not in (target_width, width(info)) and width(info) != target_width:
+                        continue
+                    if accept(info):
                         return resolved
                 except Exception:
                     continue

@@ -675,27 +675,16 @@ Keep map rebuild and capacity checks.
 Done when: paged index storage clears the cap with boundary/resource/reuse checks;
 interference policy meets the frozen campaign criteria.
 
-### R0010 — Flash-Next physical MTP ownership and shared-target regression
+### R0010 — Flash-Next resident sessions without drafts
 
-Owner: `hipengine/generation/qwen4_exp_gguf.py`.
+Owner: `hipengine/generation/qwen4_exp_serving_mtp.py`.
 
 Scope: `tests/test_integration_server_controlled_speculation.py`,
 `tests/test_unit_qwen4exp_mtp_submission.py`.
 
-Done when: Deferred ownership design: replace single-cycle exclusive target/draft ownership only with a
-snapshotable multi-request frontier that can restore surviving peers independently. Logical
-concurrency and candidate rows are not physical request width. Resident-session reuse separately
-requires explicit session ownership and rollback; explicit unsupported requests must fail before
-work, not silently switch to K0. Verify cancellation, isolation and recovery through public requests
-before changing either contract.
-
-**Observed regression, deferred optimization:** `HIPENGINE_QWEN4_EXP_SHARED_MTP_TARGET` remains
-opt-in because the measured gfx1151 eager shared pass was slower than separate execution. Python
-layer submission, per-row/depth GDN copying and loss of AR graph replay are the recorded costs, not
-proof that shared execution is unimplemented. Clearing command: `scripts/qwen38fn_mixed_economics.py
---widths 1,2,4,8 --arms ar,mixed` against `hipengine serve` with the variable set and unset. Retire
-the rollback and enable the shared default once it meets or beats separate execution at every width,
-with control/ownership gates intact.
+Done when: A resident session keeps the state of its drafter with that of the target, both are put
+back when a turn fails, and a session request that asks for drafts runs with them. Until then it
+must fail before work, not silently decode plainly.
 
 ### R0188 — SPECDEC2 whole-request compatibility seam
 
@@ -774,3 +763,15 @@ Done when: the two scripts and the test choose their arm by an explicit argument
 same routes as `production` or is removed, and the three environment reads are gone. Run
 `scripts/inkling2_gguf_task_check.py <model> --backend <backend> --reverse` on both backends; its
 twelve requests in a row also guard against state left over from an earlier request.
+
+### R0538 — One lookup for repeated text in NemoChonk
+
+Owner: `hipengine/generation/nemochonk.py`.
+
+Scope: `hipengine/generation/nemochonk_suffix.py` (`SuffixDrafter`) is a second lookup for text that
+repeats. Only the two direct loops of `NemochonkGenerator` use it, which `LLM.generate()` and
+`hipengine serve` do not reach. The served loop uses `CopyDrafts` from
+`hipengine/speculative/draft_policy.py` ([Drafting](reference/DRAFTING.md)).
+
+Done when: the direct loops use `CopyDrafts` or are removed, `nemochonk_suffix.py` and
+`tests/test_unit_nemochonk_suffix.py` are gone, and `tests/test_gpu_nemochonk.py` passes.

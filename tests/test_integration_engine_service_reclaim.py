@@ -13,6 +13,8 @@ from dataclasses import replace
 
 import pytest
 
+from hipengine.core.failure import is_device_fault
+from hipengine.core.hip import HipError
 from hipengine.generation import (
     EngineService,
     EngineServiceClosed,
@@ -28,6 +30,7 @@ from tests.test_integration_generation_engine_service import _FakeSoleDriver, _w
 from tests.test_integration_generation_engine_service import _request as _fake_request
 
 REFUSED = 99
+FAULTY = 98
 MANY = 1_000_000  # Still running when the test ends it.
 
 
@@ -254,6 +257,10 @@ class _ChildInner:
             def advance(self):
                 if owner.fail == "error":
                     raise RuntimeError("step failed")
+                if owner.fail == "fault" and prompt == (FAULTY,):
+                    raise RuntimeError("no draft") from HipError(719, "unspecified launch failure")
+                if owner.fail == "fault":
+                    return None
                 return GenerationOutput(text="ok", generated_token_ids=(17,))
 
             def close(self, *, reason):
@@ -285,6 +292,29 @@ def test_a_provider_child_that_cannot_be_released_stops_the_engine(closing) -> N
         assert inner.closes == [closing]
     finally:
         service.close()
+
+
+def test_a_device_fault_of_one_provider_child_stops_the_engine() -> None:
+    """What the device holds is uncertain then, for the other requests too."""
+
+    inner = _ChildInner("fault")
+    service = EngineService(SubmitPollTextGenerator(inner, capacity=2))
+    try:
+        other = service.submit_speculative_child(_request(1))
+        faulty = service.submit_speculative_child(_request(FAULTY))
+        with pytest.raises(RuntimeError, match="no draft") as caught:
+            faulty.result()
+        assert is_device_fault(caught.value)
+        unhealthy = service.health()["unhealthy"]
+        assert unhealthy is not None, "the engine goes on with the other request"
+        assert unhealthy["cause_type"] == "HipError" and len(unhealthy["request_ids"]) == 1
+        with pytest.raises(RuntimeError, match="no draft"):
+            other.result()
+        with pytest.raises(EngineServiceClosed, match="no draft"):
+            service.submit_speculative_child(_request(2))
+    finally:
+        service.close()
+    assert inner.closes == ["error", "cancel"]
 
 
 def test_a_release_that_fails_during_shutdown_leaves_nobody_waiting(engine) -> None:

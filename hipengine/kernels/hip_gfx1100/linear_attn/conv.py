@@ -342,6 +342,25 @@ def qwen4_exp_linear_attn_conv_decode_indexed_f32(
     _check_launch(runtime, error)
 
 
+def qwen4_exp_linear_attn_conv_chains_f32(
+    hidden_states_ptr: int, conv_state_ptr: int, conv_weight_ptr: int, out_ptr: int, inputs_ptr: int,
+    row_table_ptr: int, rows: int, channels: int, kernel_size: int, *,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """The decode convolution of successive rows of several requests. The histories are only read.
+
+    ``row_table`` is ``int32[rows, 4]``: the first row of the row's request, its state slot, and two unused.
+    ``inputs`` receives the rows that a commit appends to the histories.
+    """
+    pointers = (hidden_states_ptr, conv_state_ptr, conv_weight_ptr, out_ptr, inputs_ptr, row_table_ptr)
+    if not all(pointers) or row_table_ptr % 16:
+        raise ValueError("chained conv operands must be non-null and the row table 16-byte aligned")
+    fn = signed_kernel_fn(
+        library or build_qwen35_linear_attn_conv(load=True), "hipengine_qwen4_exp_linear_attn_conv_chains_f32",
+        (ctypes.c_void_p,) * 6 + (ctypes.c_int64,) * 3 + (ctypes.c_void_p,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(*pointers, rows, channels, kernel_size, stream))
+
+
 def qwen35_linear_attn_conv_decode_fp16(
     hidden_states_ptr: int,
     conv_state_ptr: int,
@@ -1060,6 +1079,11 @@ def register_qwen35_linear_attn_conv_kernels(*, replace: bool = True) -> None:
             "f32_decode_exact_k4",
         ),
         qwen4_exp_linear_attn_conv_prefill_exact_f32,
+        replace=replace,
+    )
+    register(
+        KernelKey("hip_gfx1100", "gdn_chains", "f32_state", "conv"),
+        qwen4_exp_linear_attn_conv_chains_f32,
         replace=replace,
     )
     register(

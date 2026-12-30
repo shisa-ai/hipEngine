@@ -35,18 +35,25 @@ def ternary_stage(x, signs, out, rows, k, block, *, bf16=False, stream=0, librar
           stream, library, runtime)
 
 
+def ternary_share_jobs(ids, groups, jobs, *, stream=0, library=None, runtime=None):
+    """Find the jobs of a product with equal ids. ``groups`` takes 4 int32 per job."""
+    _call('hipengine_ternary_share_jobs', (_P, _P, _I), (ids, groups, jobs), stream, library, runtime)
+
+
 def ternary_product(ggml_type, x, weights, out, n, k, *, row_scale=0, ids=0, id_map=0, job_weight=0, jobs=1,
-                    jobs_per_x=1, bf16_out=False, clamp=0., stream=0, library=None, runtime=None):
+                    jobs_per_x=1, bf16_out=False, clamp=0., groups=0, jobs_per_row=1, stream=0, library=None, runtime=None):
     """``out[j] = W[id_map[ids[j]]] x[j // jobs_per_x] * job_weight[j]`` for staged ``x``.
 
     Jobs with a negative matrix leave their output rows alone, so two tiers can
     share ``out``. The output is FP32, or BF16 with ``bf16_out``; ``clamp`` applies
-    ``relu(clamp * tanh(y / clamp))^2`` to it.
+    ``relu(clamp * tanh(y / clamp))^2`` to it. With ``groups`` from ``ternary_share_jobs``
+    up to four jobs of one matrix read it together, with the same results (T3_2 and U9_2).
+    Of ``jobs_per_row`` jobs in a row no two may have the same id.
     """
     mode = int(bf16_out) | 2 * bool(clamp)
-    _call('hipengine_ternary_product', (_I,) + (_P,) * 7 + (_I,) * 5 + (ctypes.c_float,),
+    _call('hipengine_ternary_product', (_I,) + (_P,) * 7 + (_I,) * 5 + (ctypes.c_float, _P, _I),
           (int(ggml_type), x, weights, row_scale or 0, ids or 0, id_map or 0, job_weight or 0, out, n, k, jobs,
-           jobs_per_x, mode, clamp), stream, library, runtime)
+           jobs_per_x, mode, clamp, groups or 0, jobs_per_row), stream, library, runtime)
 
 
 def ternary_dense_rows(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,

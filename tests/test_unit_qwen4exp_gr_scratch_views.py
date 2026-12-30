@@ -25,7 +25,7 @@ def test_scale_views_preserve_fallback_capacity_and_single_ownership(monkeypatch
     assert scratch.gate.nbytes == scratch.normalized.nbytes == rows * 4 * 2560 * 4
     assert len(allocated) == 6
     assert scratch.wmma_partial == allocated[-1]
-    assert scratch.wmma_partial.nbytes == 8 * 8 * 320 * 4
+    assert scratch.wmma_partial.nbytes == 16 * 8 * 320 * 4
     for kwargs in ({"rows": 0, "branches": 4}, {"rows": rows, "branches": -1},
                    {"rows": rows * 2560 + 1, "branches": 4}):
         with pytest.raises(ValueError):

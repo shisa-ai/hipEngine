@@ -1471,15 +1471,15 @@ class _DispatchRoute:
             _SPECULATIVE_PROVIDER_ROUTE,
         }
 
-    def beside(self, active_requests: int) -> "_DispatchRoute":
+    def beside(self, active_requests: int, *, provider_limit: int = 1) -> "_DispatchRoute":
         """Decode as usual rather than wait for a provider nobody asked for.
 
-        A provider serves one request at a time. A request that named it waits
-        its turn; one the server put there joins the ordinary batch instead.
+        A provider serves ``provider_limit`` requests at a time. A request that named it
+        waits its turn; one the server put there joins the ordinary batch instead.
         """
 
         if (
-            active_requests > 0
+            active_requests >= provider_limit
             and self.route == _SPECULATIVE_PROVIDER_ROUTE
             and self.intent.provider is None
         ):

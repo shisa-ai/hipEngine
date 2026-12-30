@@ -304,3 +304,48 @@ def test_gpu_lowp_expand_tile_product_matches_dequantized(bits: int) -> None:
     finally:
         for ptr in buffers:
             runtime.free(ptr)
+
+
+def test_draft_head_reports_the_probability_of_its_winner() -> None:
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1151.nemochonk_lowp import nemochonk_lowp_draft_argmax
+    from hipengine.quant.nemochonk_lowp import dequantize_g32, float32_to_bf16_bits, pack_g32
+
+    rng = np.random.default_rng(7)
+    width, vocab, prefix = 128, 4096, 2048
+    tail = (vocab - prefix) // 32
+    packed = pack_g32(rng.standard_normal((vocab, width)).astype(np.float32), 4)
+    prior = rng.standard_normal(vocab).astype(np.float32)
+    buffers = []
+
+    def put(array):
+        array = np.ascontiguousarray(array)
+        buffers.append(malloc(array.nbytes))
+        copy_host_to_device(buffers[-1], host_array_ptr(array), array.nbytes)
+        return buffers[-1]
+
+    try:
+        codes, scales, prior_buffer = put(packed.codes), put(packed.scales), put(prior)
+        scratch = [put(np.zeros(size, np.float32)) for size in (prefix, tail, tail)]
+        for sharpness in (0.0, 0.05, 0.3, 2.0, 40.0):  # From all alike to certain.
+            x = float32_to_bf16_bits((rng.standard_normal(width) * sharpness).astype(np.float32))
+            row = put(x)
+            ids, probs = put(np.zeros(1, np.int32)), put(np.zeros(1, np.float32))
+            nemochonk_lowp_draft_argmax(
+                row.ptr, codes.ptr, scales.ptr, prior_buffer.ptr, 1, width, vocab, prefix=prefix, tail_count=tail,
+                prefix_logits_ptr=scratch[0].ptr, tail_ids_ptr=scratch[1].ptr, tail_scores_ptr=scratch[2].ptr,
+                out_ids_ptr=ids.ptr, out_probs_ptr=probs.ptr,
+            )
+            token, probability = np.zeros(1, np.int32), np.zeros(1, np.float32)
+            copy_device_to_host(host_array_ptr(token), ids, 4)
+            copy_device_to_host(host_array_ptr(probability), probs, 4)
+            listed = np.r_[np.arange(prefix), prefix + 32 * np.arange(tail) + prior[prefix:].reshape(tail, 32).argmax(1)]
+            activations = (x.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            scores = dequantize_g32(packed).astype(np.float64)[listed] @ activations
+            expected = 1.0 / np.exp(scores - scores.max()).sum()
+            assert probability[0] == pytest.approx(expected, rel=2e-4)
+            if sharpness:
+                assert token[0] == listed[scores.argmax()]
+    finally:
+        for buffer in buffers:
+            free(buffer)

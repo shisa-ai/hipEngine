@@ -1955,7 +1955,6 @@ def test_server_auto_quant_keeps_gguf_route_group_limits() -> None:
     batcher = app.state.hipengine_generation_batcher
 
     assert batcher._route_max_active_requests == {
-        "speculative": 1,
         _SPECULATIVE_MTP_DEFAULT_ROUTE: 4,
         _SPECULATIVE_MTP_BATCH_ROUTE: 4,
         _SPECULATIVE_MTP_AUTO_ROUTE: 4,
@@ -1991,7 +1990,6 @@ def test_server_production_gguf_uses_backend_physical_mtp_route_limit() -> None:
         batcher = app.state.hipengine_generation_batcher
 
         assert batcher._route_max_active_requests == {
-            "speculative": 1,
             _SPECULATIVE_MTP_DEFAULT_ROUTE: 4,
             _SPECULATIVE_MTP_BATCH_ROUTE: 8,
             _SPECULATIVE_MTP_AUTO_ROUTE: 4,
@@ -2036,7 +2034,6 @@ def test_server_production_gguf_width_ignores_retired_override(
     )
 
     assert app.state.hipengine_generation_batcher._route_max_active_requests == {
-        "speculative": 1,
         _SPECULATIVE_MTP_DEFAULT_ROUTE: 4,
         _SPECULATIVE_MTP_BATCH_ROUTE: 8,
         _SPECULATIVE_MTP_AUTO_ROUTE: 4,

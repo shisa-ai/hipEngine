@@ -720,12 +720,10 @@ class NemochonkModel:
     # evidence (benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json)
     # measured adaptive MTP at 1.10-1.71x AR on all-accepted prompts and
     # 0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths
-    # 5-7 below AR, width 8 1.00x). On 2026-12-29 two served requests made 32.5
-    # tok/s with drafts and 43.1 without. One alone took 979 s instead of 1,107
-    # for 45 questions of scripts/model_evals.py, and up to 9% longer on prose.
-    # Greedy requests on gfx1151 therefore draft without asking only while they
-    # run alone (the resident runner sees to that). Other requests, and
-    # gfx1100, where that is not measured, draft when they ask for it.
+    # 5-7 below AR, width 8 1.00x). Greedy requests on gfx1151 therefore draft
+    # without asking only while few run, which the resident runner sees to
+    # (``_may_draft_unasked``). Other requests, and gfx1100, where that is not
+    # measured, draft when they ask for it.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (

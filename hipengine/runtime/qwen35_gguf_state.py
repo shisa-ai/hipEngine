@@ -158,6 +158,31 @@ class VerifyBlockStorage:
 
 
 @dataclass
+class LayerRowStorage:
+    """BF16 outputs of chosen layers for every row of the last shared check."""
+
+    buffers: dict[int, object] = field(default_factory=dict)
+    rows: int = 0
+    row_bytes: int = 0
+
+    def ensure(self, layers, *, rows: int, row_bytes: int, memory: StateMemory) -> None:
+        layers = sorted({int(layer) for layer in layers})
+        if rows <= self.rows and row_bytes == self.row_bytes and self.buffers.keys() >= set(layers):
+            return
+        layers = sorted(self.buffers.keys() | set(layers))
+        rows = max(int(rows), self.rows)
+        new = memory.allocate_all((rows * int(row_bytes),) * len(layers))
+        previous = tuple(self.buffers.values())
+        self.buffers, self.rows, self.row_bytes = dict(zip(layers, new, strict=True)), rows, int(row_bytes)
+        memory.free_all(previous)
+
+    def close(self, memory: StateMemory) -> None:
+        previous = tuple(self.buffers.values())
+        self.buffers, self.rows = {}, 0
+        memory.free_all(previous)
+
+
+@dataclass
 class VerifyHeadStorage:
     """LM-head output of the last verified block: its logits and top tokens.
 
@@ -384,6 +409,7 @@ class ResidentStateStorage:
     canonical: CanonicalResidentState = field(default_factory=CanonicalResidentState)
     block: VerifyBlockStorage = field(default_factory=VerifyBlockStorage)
     head: VerifyHeadStorage = field(default_factory=VerifyHeadStorage)
+    layer_rows: LayerRowStorage = field(default_factory=LayerRowStorage)
     linear_rows: LinearStateStorage = field(default_factory=LinearStateStorage)
     initial: LinearStateStorage = field(default_factory=LinearStateStorage)
     rollback: LinearRollbackStorage = field(default_factory=LinearRollbackStorage)

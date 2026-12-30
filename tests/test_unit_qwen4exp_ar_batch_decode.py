@@ -11,7 +11,7 @@ about the wiring contracts and never about device arithmetic:
   gets a fresh owner token;
 * a poisoned step releases every participating slot, fails the tick, and leaves
   nothing that could silently continue on the c1 path;
-* MTP rows never hold a batch slot and never join a batch step.
+* In a server for one request, a drafting row never holds a batch slot.
 """
 
 from __future__ import annotations
@@ -501,7 +501,7 @@ def test_failed_import_releases_the_slot_and_fails_closed(batch_env, monkeypatch
         native.close()
 
 
-def test_mtp_row_never_holds_a_batch_slot(batch_env, monkeypatch) -> None:
+def test_a_lone_drafting_row_never_holds_a_batch_slot(batch_env, monkeypatch) -> None:
     """An MTP row stays on its request-owned c1 runner and draft at width 1."""
 
     _patch_extra_runners(monkeypatch)
@@ -534,73 +534,13 @@ def _mtp_native(monkeypatch, *, capacity=2):
         "hipengine.generation.qwen4_exp_serving_mtp.Qwen4ExpGGUFMTPDraftRunner",
         lambda *args, **kwargs: FakeDraft(),
     )
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.check_kernels", lambda *args: ("kernels",))
     generator = make_generator()
     native = generator.create_resident_model_runner(capacity=capacity)
     provider = FakeMTPProvider()
     generator._speculative_provider = provider
     native.prepare()
     return generator, native, provider
-
-
-def test_automatic_mtp_row_rejoins_the_batch_when_a_peer_arrives(batch_env, monkeypatch) -> None:
-    """MTP for a lone request; plain batch decode once another one registers."""
-
-    generator, native, provider = _mtp_native(monkeypatch)
-    try:
-        _register(native, 1, (1, 2), max_tokens=6, speculative_mtp_automatic=True)
-        native.register_speculative_request(1, 2)
-        assert native._row(1).mtp_budget == 2
-        native.reserve_admission(SimpleNamespace(request_id=1))
-        native.prefill_batch(_prefill_work(1, (1, 2)), commit=True)
-        assert not native._ar_batch.owns(1)
-        assert [item.token_id for item in _decode(native, (1,))] == [provider.root_token]
-        row = native._row(1)
-        assert not native._demotion_wanted(row), "alone, the MTP row keeps its route"
-        runner = row.runner
-        _register(native, 2, (3, 4))
-        assert native._demotion_wanted(row)
-        assert native._mtp_capability((SimpleNamespace(request_id=1),)) is None
-        generated = _decode(native, (1,))
-        assert row.mtp_budget == 0 and row.draft is None and row.runner is None
-        assert native._ar_batch.owns(1) and native._ar_batch.imported(1)
-        # The demotion fed the already-published root token on c1 once, then the
-        # row stepped in the shared batch.
-        assert [name for name, _ in runner.calls][-1] == "step"
-        assert runner in native._available
-        assert [item.request_id for item in generated] == [1]
-        assert row.generated_ids[0] == provider.root_token
-        assert native.decode_telemetry()["mtp_demotions"] == 1
-    finally:
-        native.close()
-
-
-def test_explicit_mtp_row_keeps_its_route_under_load(batch_env, monkeypatch) -> None:
-    generator, native, provider = _mtp_native(monkeypatch)
-    try:
-        _register(native, 1, (1, 2), max_tokens=6)
-        native.register_speculative_request(1, 2)
-        native.reserve_admission(SimpleNamespace(request_id=1))
-        native.prefill_batch(_prefill_work(1, (1, 2)), commit=True)
-        _decode(native, (1,))
-        _register(native, 2, (3, 4))
-        assert not native._demotion_wanted(native._row(1))
-        assert native._row(1).mtp_budget == 2
-    finally:
-        native.close()
-
-
-def test_automatic_mtp_is_skipped_when_the_server_is_busy(batch_env, monkeypatch) -> None:
-    generator, native, provider = _mtp_native(monkeypatch)
-    try:
-        _register(native, 1, (1, 2))
-        _register(native, 2, (3, 4), speculative_mtp_automatic=True)
-        native.register_speculative_request(2, 2)
-        assert native._row(2).mtp_budget == 0
-        _register(native, 3, (5, 6))
-        native.register_speculative_request(3, 2)
-        assert native._row(3).mtp_budget == 2, "an explicit request still runs MTP"
-    finally:
-        native.close()
 
 
 def test_owner_reservation_checks_the_position_bound() -> None:
@@ -680,8 +620,8 @@ def test_owner_lease_shares_physical_admission_identity() -> None:
     slot = owner.reserve(17, positions=8)
     lease = owner._leases[17]
     assert lease.admission is batch.admission(slot, lease.owner)
-    batch.publish_position(slot, lease.owner, 3)
-    assert lease.admission.position == 3
+    lease.admission.position = 3
+    assert batch.position(slot) == 3
     assert owner.release(17)
     owner.reserve(18, positions=8)
     assert owner._leases[18].admission is not lease.admission
@@ -822,32 +762,6 @@ def test_malformed_step_output_fails_the_rows_and_blocks_a_retry(mode) -> None:
         assert len(fake.step_calls) == 1
     finally:
         owner.close()
-
-
-def test_rows_that_stopped_speculating_report_no_live_depth(batch_env, monkeypatch) -> None:
-    """The engine partitions only rows that still speculate.
-
-    An automatic request that arrived while others ran never speculates, and
-    an MTP row about to rejoin the batch stops; both report a live depth of 0
-    so the engine decodes them in one batch step with the other plain rows.
-    """
-
-    generator, native, provider = _mtp_native(monkeypatch)
-    try:
-        _register(native, 1, (1, 2), max_tokens=6, speculative_mtp_automatic=True)
-        native.register_speculative_request(1, 2)
-        assert native.speculative_live_candidate_count(1, 2) == 2
-        native.reserve_admission(SimpleNamespace(request_id=1))
-        native.prefill_batch(_prefill_work(1, (1, 2)), commit=True)
-        _decode(native, (1,))
-        assert native.speculative_live_candidate_count(1, 2) == 2
-        _register(native, 2, (3, 4), speculative_mtp_automatic=True)
-        native.register_speculative_request(2, 2)
-        assert native.speculative_live_candidate_count(2, 2) == 0
-        assert native.speculative_live_candidate_count(1, 2) == 0, "about to rejoin"
-        assert native.speculative_live_candidate_count(99, 3) == 3
-    finally:
-        native.close()
 
 
 def test_automatic_mtp_falls_back_for_a_request_mtp_cannot_serve(batch_env, monkeypatch) -> None:

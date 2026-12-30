@@ -381,11 +381,3 @@ def test_ar_batch_carrier_forwards_the_owner_field(monkeypatch):
     )
     batch = ar.make_qwen4_exp_ar_batch_runner(generator, state_slots=2)
     assert batch.production_moe_prefill_enabled is False
-
-
-def test_mixed_target_forwards_the_owner_field():
-    from hipengine.runtime import qwen4_exp_mixed_target as mixed
-
-    source = inspect.getsource(mixed)
-    assert "production_moe_prefill_enabled=getattr(" in source
-    assert 'batch, "production_moe_prefill_enabled", None' in source

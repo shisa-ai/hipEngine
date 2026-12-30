@@ -97,7 +97,7 @@ class Gemma4ResidentModelRunner:
             return
         self.provider._ensure_drafter()
         source = self.generator._ensure_runner()
-        width = self.provider.candidate_budget + 1
+        width = self.provider.max_drafts + 1
         try:
             self._workspace = self._new_runner(source, logits_rows=min(4, self.capacity) * width)
             for _ in range(self.capacity):
@@ -157,7 +157,7 @@ class Gemma4ResidentModelRunner:
             # AR INT8 remains executable, but cannot join a BF16 packed verify.
             # Allocate before releasing the old owner so failure is reversible.
             try:
-                row.runner = self._new_runner(old, logits_rows=self.provider.candidate_budget + 1,
+                row.runner = self._new_runner(old, logits_rows=self.provider.max_drafts + 1,
                                               storage=storage, scale_dtype=scale_dtype)
             except BaseException:
                 row.runner = None
@@ -214,8 +214,11 @@ class Gemma4ResidentModelRunner:
                   for op in operations]
         tokens = [op.token for op in operations]
         drafts = [[] for _ in rows]
+        ended = set()
         for depth in range(max(op.budget for op in operations)):
-            active = [index for index, op in enumerate(operations) if depth < op.budget]
+            active = [index for index, op in enumerate(operations) if depth < op.budget and index not in ended]
+            if not active:
+                break
             logits, next_states = head.forward_batch(
                 [tokens[index] for index in active],
                 positions=[operations[index].runner.position for index in active],
@@ -227,8 +230,14 @@ class Gemma4ResidentModelRunner:
                 row = rows[index]
                 row.proposal_widths.append(len(active))
                 states[index] = next_states[offset]
-                tokens[index] = int(operations[index].select(logits[offset]))
+                chosen = operations[index].select(logits[offset])
+                if chosen is None:
+                    ended.add(index)
+                    continue
+                tokens[index] = int(chosen)
                 drafts[index].append(tokens[index])
+                if operations[index].goes_on is not None and not operations[index].goes_on():
+                    ended.add(index)
         for row, proposed in zip(rows, drafts, strict=True):
             self._advance(row, proposed)
 
@@ -272,7 +281,7 @@ class Gemma4ResidentModelRunner:
             # phase forever. Allow one bounded cycle of queued output when a
             # peer needs work; never advance a terminal request. Each queue is
             # bounded by this allowance plus one cycle's committed output.
-            allowance = self.provider.candidate_budget + 1
+            allowance = self.provider.max_drafts + 1
             ready = [row for row in rows if row.latest is not None
                      and row.operation is not None and not row.operation.terminal
                      and len(row.latest.generated_token_ids) - row.published <= allowance]

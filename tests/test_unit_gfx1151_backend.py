@@ -728,13 +728,11 @@ def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
 
 def test_gfx1151_target_verifier_admits_scoped_rowtile_rows_and_shapes() -> None:
     assert _capability("GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT") == {
-        "gguf_q5_k_t16_v1": frozenset({9, 12}),
-        "gguf_q6_k_t16_v1": frozenset({9, 12, 16}),
-        "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 12, 16}),
+        "gguf_q5_k_t16_v1": frozenset(range(9, 16)),
+        "gguf_q6_k_t16_v1": frozenset(range(9, 17)),
+        "gguf_q6_k_t16_qmicro_planar_v1": frozenset(range(9, 17)),
     }
-    assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS") == frozenset(
-        {6, 8, 9, 12}
-    )
+    assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS") == frozenset(range(2, 9))
     assert _capability("GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_SHAPES") == frozenset(
         {
             (5_120, 6_144),
@@ -1306,6 +1304,9 @@ def test_gfx1151_q6_planar_prefill_lowvgpr_bands_route_by_rows_and_shape(
 def test_gfx1151_q5_prefill_lowvgpr_bands_and_registry_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The measured owners have a routing test of their own; this one covers the ladder below them.
+    monkeypatch.setattr(
+        gfx1151_backend, "GGUF_Q5_T16_BF16_MEASURED_OWNERS", frozenset(), raising=False)
     calls: list[str] = []
     for name, tag in (
         ("gguf_q5_k_t16_wmma_prefill_bf16_bf16_out", "plain"),
@@ -1407,6 +1408,86 @@ def test_gfx1151_registers_y1_q4_single_sweep_variant() -> None:
     )
 
 
+def _q4_bf16_owner(monkeypatch, rows, shape):
+    """Name of the kernel the BF16 Q4 router launches for one shape and row count."""
+
+    calls = []
+    prefix, suffix = "gguf_q4_k_t16_wmma_prefill_", "_bf16_bf16_out"
+    for name in dir(gfx1151_backend):
+        if name.startswith(prefix) and name.endswith(suffix) and "gfx1151" not in name:
+            owner = name[len(prefix):-len(suffix)]
+            record = (lambda owner: lambda *a, **k: calls.append(owner))(owner)
+            monkeypatch.setattr(gfx1151_backend, name, record)
+            if owner in gfx1151_backend._Q4_BF16_OWNERS:
+                monkeypatch.setitem(gfx1151_backend._Q4_BF16_OWNERS, owner, record)
+    gfx1151_backend.gguf_q4_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(1, 2, 3, rows, *shape)
+    (owner,) = calls
+    return owner
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        (9, (17_408, 5_120), "shared_b1r1"),
+        (16, (6_144, 5_120), "shared_b1r1"),
+        (17, (5_120, 6_144), "shared_b2r1"),
+        (20, (17_408, 5_120), "shared_b2r1"),
+        (32, (17_408, 5_120), "shared_b2r1"),
+        (33, (17_408, 5_120), "shared_b_row64"),
+        (128, (17_408, 5_120), "shared_b_row64"),
+        (24, (6_144, 5_120), "shared_b2r1"),
+        (24, (5_120, 6_144), "shared_b2r1"),
+        (96, (5_120, 1_024), "shared_b2r1"),
+        (97, (5_120, 1_024), "shared_b_row64"),
+        (17, (5_120, 10_240), "shared_b2r1"),
+        (64, (5_120, 12_288), "shared_b_row64"),
+        (64, (5_120, 17_408), "shared_b_row64"),
+        # Outside the measured bands the ladder keeps its owner.
+        (8, (17_408, 5_120), "shared_b2w2"),
+        (129, (17_408, 5_120), "lowvgpr48"),
+        (16, (5_120, 10_240), "lowvgpr"),
+        (32, (5_120, 17_408), "lowvgpr"),
+        (97, (5_120, 10_240), "lowvgpr"),
+        (24, (4_096, 4_096), "shared_b"),
+    ],
+)
+def test_gfx1151_q4_bf16_router_takes_the_measured_owner(monkeypatch, rows, shape, expected):
+    assert _q4_bf16_owner(monkeypatch, rows, shape) == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [(16, "plain"), (17, "shared2r1n1"), (32, "shared2r1n1"), (33, "shared4r1"), (64, "shared4r1"),
+     (65, "lowvgpr48")],
+)
+def test_gfx1151_q5_bf16_router_takes_the_measured_owner(monkeypatch, rows, expected):
+    calls = []
+    record = lambda owner: lambda *a, **k: calls.append(owner)
+    for name in ("", "lowvgpr_", "lowvgpr48_"):
+        monkeypatch.setattr(
+            gfx1151_backend, f"gguf_q5_k_t16_wmma_prefill_{name}bf16_bf16_out",
+            record(name.rstrip("_") or "plain"))
+    monkeypatch.setattr(
+        gfx1151_backend, "_Q5_BF16_OWNERS", {k: record(k) for k in gfx1151_backend._Q5_BF16_OWNERS})
+    gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(1, 2, 3, rows, 6_144, 5_120)
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize(
+    ("table", "owners"),
+    [("GGUF_Q4_T16_BF16_MEASURED_OWNERS", "_Q4_BF16_OWNERS"),
+     ("GGUF_Q5_T16_BF16_MEASURED_OWNERS", "_Q5_BF16_OWNERS")],
+)
+def test_gfx1151_bf16_measured_owner_bands_do_not_overlap(table, owners):
+    bands: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for in_features, out_features, low, high, owner in _capability(table):
+        assert low <= high and owner in getattr(gfx1151_backend, owners)
+        bands.setdefault((in_features, out_features), []).append((low, high))
+    for shape, rows in bands.items():
+        rows.sort()
+        assert all(a[1] < b[0] for a, b in zip(rows, rows[1:])), shape
+
+
 def test_gfx1151_highrow_prefill_bands_route_by_family_and_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1445,6 +1526,9 @@ def test_gfx1151_highrow_prefill_bands_route_by_family_and_shape(
             (lambda tag: lambda *a, **k: calls.append(tag))(tag),
         )
 
+    # The measured owners have a routing test of their own; this one covers the ladder below them.
+    monkeypatch.setattr(
+        gfx1151_backend, "GGUF_Q4_T16_BF16_MEASURED_OWNERS", frozenset(), raising=False)
     shapes = sorted(_capability("GGUF_Q4_T16_DENSE_LOWM_SHAPES"))
 
     def assert_routes(fn, rows: tuple[int, ...], expected: dict[tuple[int, int], str]):
@@ -1806,6 +1890,9 @@ def test_gfx1151_backend_routes_admitted_physical_q4_shapes_to_smallm_wmma(
             (17_408, 5_120),
         }
     )
+    # The measured owners have a routing test of their own; this one covers the ladder below them.
+    monkeypatch.setattr(
+        gfx1151_backend, "GGUF_Q4_T16_BF16_MEASURED_OWNERS", frozenset(), raising=False)
     calls: list[str] = []
     monkeypatch.setattr(
         gfx1151_backend,
@@ -1896,6 +1983,9 @@ def test_gfx1151_backend_routes_admitted_lowm_rows_to_single_wave_wmma(
     )
     assert lowvgpr64_shapes == lowm_shapes - {(5_120, 17_408)}
     assert lowvgpr80_shapes == frozenset({(17_408, 5_120)})
+    # The measured owners have a routing test of their own; this one covers the ladder below them.
+    monkeypatch.setattr(
+        gfx1151_backend, "GGUF_Q4_T16_BF16_MEASURED_OWNERS", frozenset(), raising=False)
     calls: list[str] = []
     monkeypatch.setattr(
         gfx1151_backend,

@@ -125,7 +125,6 @@ def _patch(
         "_resolve_use_q4k_rowtile": lambda kwarg: True,
         "_ensure_linear_kernel_registered": lambda key: None,
         "is_registered": lambda key: registered,
-        "_target_verifier_production_q4_pair_key": lambda *args, **kwargs: None,
         "_target_verifier_production_q4_rowtile_scope_enabled": (
             lambda *args, **kwargs: False
         ),

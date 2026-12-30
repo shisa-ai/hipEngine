@@ -574,3 +574,70 @@ def test_each_cycle_forwards_one_row_per_drafted_token_plus_the_seed() -> None:
             "the verify asked for a row count that does not match its block; a "
             "row is the target's distribution after processing that row's token"
         )
+
+
+def _run_free(runner, drafter, max_tokens: int):
+    generator = _FakeGenerator(runner)
+    generator.speculative_candidate_budget_is_default = True
+    provider = Gemma4MTPTextProvider(
+        target_generator=generator,
+        config=SpeculativeProviderConfig(
+            provider="gemma4_mtp", draft_model="/nonexistent/sidecar.gguf", candidate_budget=4),
+        drafter=drafter,
+    )
+    output, = provider.generate_detailed(GenerationRequest(
+        prompts=(_PROMPT,), max_tokens=max_tokens, temperature=0.0, top_p=1.0, ignore_eos=True))
+    assert list(output.generated_token_ids) == _greedy_reference(len(_PROMPT), max_tokens)
+
+
+@pytest.mark.parametrize(("scores", "drafts"), [
+    ((9.0, 9.0, 9.0, 9.0, 9.0, 9.0), 5),  # Sure of each: as deep as the policy goes.
+    ((9.0, 0.5, 9.0), 1),  # The second is dropped.
+    ((0.0, 9.0), 0),  # None is worth a check: a plain step.
+])
+def test_the_head_ends_its_draft_by_its_own_probability(scores, drafts) -> None:
+    runner = _FakeRunner(position=0)
+    seen = []
+
+    class Drafter:
+        max_drafts = 4
+
+        def draft(self, token, *, hidden_row=-1, select=None, goes_on=None):
+            chosen = []
+            for index, score in enumerate(scores[:self.max_drafts]):
+                row = np.zeros((_VOCAB,), dtype=np.float32)
+                row[_next_token(runner.position + index)] = score
+                token = select(row)
+                if token is None:
+                    break
+                chosen.append(int(token))
+                if not goes_on():
+                    break
+            seen.append(len(chosen))
+            return chosen
+
+    _run_free(runner, Drafter(), 8)
+    assert seen[0] == drafts
+
+
+def test_a_copied_draft_does_not_run_the_head(monkeypatch) -> None:
+    from hipengine.generation import gemma4_mtp
+
+    observed = []
+
+    class Copies:
+        def __init__(self, prompt, **kwargs):
+            assert tuple(prompt) == tuple(_PROMPT)
+
+        def propose(self, generated, limit):
+            return tuple(_next_token(len(_PROMPT) + len(generated) - 1 + index) for index in range(limit))
+
+        def observe(self, accepted):
+            observed.append(accepted)
+
+    monkeypatch.setattr(gemma4_mtp, "CopyDrafts", Copies)
+    runner = _FakeRunner(position=0)
+    drafter = _FakeDrafter(runner=runner)
+    _run_free(runner, drafter, 12)
+    assert observed[0] == 7 and sum(observed) + len(observed) + 1 == 12
+    assert not drafter.calls

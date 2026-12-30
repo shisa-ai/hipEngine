@@ -81,7 +81,7 @@ def test_fixed_k2048_gate_decode_matches_generic_and_cpu():
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
-@pytest.mark.parametrize("q,rows", [(5, 8), (6, 8), (6, 9), (6, 16), (6, 64), (6, 65)])
+@pytest.mark.parametrize("q,rows", [(5, 8), (6, 8), (6, 9), (6, 16), (6, 64), (6, 65), (6, 128), (6, 512)])
 def test_fixed_k512_down_decode_matches_pack8_and_cpu(q, rows):
     k, n = 512, 2048
     if q == 5:

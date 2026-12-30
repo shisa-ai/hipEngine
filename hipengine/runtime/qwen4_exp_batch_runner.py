@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import operator
 from dataclasses import dataclass, fields, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, Sequence
 
@@ -89,13 +90,12 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
 )
 from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
-    GGUF_ACTIVATION_F32,
-    GGUF_OUTPUT_F32,
     batch_rowtile_session,
-    launch_gguf_linear,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.runtime.qwen4_exp_batch_check import CheckedRequest, Qwen4ExpBatchCheck
 from hipengine.runtime.qwen4_exp_batch_gdn import (
+    Qwen4ExpBatchGdnMixerPlan,
     Qwen4ExpBatchGdnState,
     run_qwen4_exp_batch_gdn_input_projections,
     run_qwen4_exp_batch_gdn_output_projection,
@@ -139,12 +139,13 @@ from hipengine.runtime.qwen4_exp_runner import (
     bind_qwen4_exp_qsa_layer,
     qwen4_exp_gr_write_bf16_bf16,
     qwen4_exp_gr_write_bf16_f32,
-    qwen4_exp_lm_head_variant,
+    launch_qwen4_exp_lm_head,
     run_qwen4_exp_gr_read,
     run_qwen4_exp_moe,
     resolve_q8_selected_down,
     resolve_q51_iu8_exact,
     resolve_q5k_iu8_exact,
+    small_block_kernels,
     resolve_q4_iu8_prefill,
     resolve_q4_iu8_layers,
     resolve_q4_iu8_planes,
@@ -188,10 +189,23 @@ class _SlotAdmission:
 
 
 @dataclass(frozen=True)
+class Qwen4ExpBatchCheckResult:
+    """What the target says after every row of a check. Rows ``first[i]`` on belong to request ``i``."""
+
+    first: tuple[int, ...]
+    tokens: np.ndarray
+    logits: np.ndarray | None
+    #: The residual after the last layer, ``float32[rows, residual_width]``, if it was asked for.
+    hidden: np.ndarray | None
+
+
+@dataclass(frozen=True)
 class _StepPlan:
     rows: int
     slots: tuple[int, ...]
     positions: np.ndarray
+    #: The requests of a check, whose rows are successive tokens. Empty for a step.
+    requests: tuple[CheckedRequest, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -250,185 +264,6 @@ def _release_owners(owners: list[object], runtime: HipRuntime) -> None:
         owners.pop()
 
 
-class Qwen4ExpMixedTargetScratch:
-    """Reusable stateless scratch for one mixed target pass.
-
-    A mixed target pass is built and closed once per serving cycle. Its stateless
-    half -- the token/embedding/residual/logits slabs and the per-layer GDN, QSA
-    and head stage scratch -- depends only on the physical row count and the
-    model geometry, never on which requests a layout holds, and every byte of it
-    is rewritten before it is read. Allocating that set per pass charged every
-    cycle a device allocation and free for buffers whose contents were already
-    dead.
-
-    The batch runner keeps one such set alive and every pass borrows it. A pass
-    wider than ``capacity_rows`` replaces the set with a larger one, so retained
-    memory is a single capacity-bounded set rather than a per-layout cache. The
-    pass's provisional state -- depth-wave adapters, their per-row state slabs,
-    and the QSA runs -- stays with the pass and is never cached here.
-
-    ``borrow``/``release`` make that reuse a single-owner lease: the row slabs
-    hold one pass's rows, so a second live pass would overwrite the first's
-    token, residual, logit and stage bytes mid-verification. A second borrow is
-    therefore refused whatever its row count, and growth is refused while the
-    lease is held, because replacing the set would free buffers that pass still
-    names. A borrow is dropped even by a close that leaves the pass retryable,
-    because a pass that refuses work can never read those buffers again. A pass
-    is expected to close before the runner: the runner's close releases the set
-    regardless, and a pass over a closed runner refuses work.
-    """
-
-    def __init__(
-        self,
-        *,
-        capacity_rows: int,
-        token_ids: DeviceBuffer,
-        embedding: DeviceBuffer,
-        ple_embedding: DeviceBuffer,
-        residual: DeviceBuffer,
-        logits: DeviceBuffer,
-        gdn: Qwen4ExpGDNLayerScratch,
-        qsa: Qwen4ExpQSALayerScratch,
-        head: Qwen4ExpGRScratch,
-        runtime: HipRuntime,
-    ) -> None:
-        self.capacity_rows = int(capacity_rows)
-        self.token_ids = token_ids
-        self.embedding = embedding
-        self.ple_embedding = ple_embedding
-        self.residual = residual
-        self.logits = logits
-        self.gdn = gdn
-        self.qsa = qsa
-        self.head = head
-        self.runtime = runtime
-        self.borrowers = 0
-        self.closed = False
-        self.closing = False
-        self._owned: list[object] = [
-            token_ids, embedding, ple_embedding, residual, logits, gdn, qsa, head,
-        ]
-
-    @classmethod
-    def allocate(
-        cls, *, rows: int, config: object, runtime: HipRuntime
-    ) -> "Qwen4ExpMixedTargetScratch":
-        """Allocate one capacity-``rows`` set, releasing partials on failure."""
-
-        capacity = int(rows)
-        if capacity <= 0:
-            raise ValueError("mixed target scratch rows must be positive")
-        owners: list[object] = []
-        try:
-            token_ids = malloc(capacity * 8, runtime=runtime)
-            owners.append(token_ids)
-            embedding = malloc(capacity * config.hidden_size * 2, runtime=runtime)
-            owners.append(embedding)
-            ple_embedding = malloc(capacity * config.hidden_size * 4, runtime=runtime)
-            owners.append(ple_embedding)
-            residual = malloc(capacity * config.residual_width * 2, runtime=runtime)
-            owners.append(residual)
-            logits = malloc(capacity * config.vocab_size * 4, runtime=runtime)
-            owners.append(logits)
-            gdn = Qwen4ExpGDNLayerScratch.allocate(
-                rows=capacity,
-                branches=config.residual_branch_count,
-                hidden=config.hidden_size,
-                low_rank=config.residual_low_rank,
-                qkv_width=(
-                    2 * config.gdn_group_count * config.gdn_state_size
-                    + config.gdn_inner_size
-                ),
-                core_width=config.gdn_inner_size,
-                scalar_width=config.gdn_time_step_rank,
-                ffn=config.expert_feed_forward_length,
-                experts=config.expert_count,
-                top_k=config.expert_used_count,
-                runtime=runtime,
-            )
-            owners.append(gdn)
-            qsa = Qwen4ExpQSALayerScratch.allocate(
-                rows=capacity,
-                branches=config.residual_branch_count,
-                hidden=config.hidden_size,
-                low_rank=config.residual_low_rank,
-                query_heads=config.attention_head_count,
-                kv_heads=config.attention_kv_head_count,
-                head_dim=config.attention_key_length,
-                index_heads=config.indexer_head_count,
-                index_dim=config.indexer_key_length,
-                ffn=config.expert_feed_forward_length,
-                experts=config.expert_count,
-                top_k=config.expert_used_count,
-                runtime=runtime,
-            )
-            owners.append(qsa)
-            head = Qwen4ExpGRScratch.allocate(
-                rows=capacity,
-                branches=config.residual_branch_count,
-                hidden=config.hidden_size,
-                low_rank=config.residual_low_rank,
-                runtime=runtime,
-            )
-            owners.append(head)
-        except BaseException as error:
-            try:
-                _release_owners(owners, runtime)
-            except Exception as cleanup:
-                error.add_note(
-                    f"mixed target scratch allocation cleanup failed: {cleanup!r}"
-                )
-            raise
-        return cls(
-            capacity_rows=capacity,
-            token_ids=token_ids,
-            embedding=embedding,
-            ple_embedding=ple_embedding,
-            residual=residual,
-            logits=logits,
-            gdn=gdn,
-            qsa=qsa,
-            head=head,
-            runtime=runtime,
-        )
-
-    def borrow(self) -> "Qwen4ExpMixedTargetScratch":
-        """Take the single-owner lease on the row slabs, or refuse.
-
-        The set holds one pass's rows at a time, so a second live pass is
-        rejected before it allocates or writes anything: sharing the slabs would
-        have both passes reading and overwriting the same token, residual, logit
-        and stage bytes. The refusal does not depend on the requested row count,
-        because a narrower pass aliases the same buffers.
-        """
-
-        if self.closed or self.closing:
-            raise RuntimeError("mixed target scratch is closed")
-        if self.borrowers:
-            raise RuntimeError(
-                "mixed target scratch is already leased by a live mixed target "
-                "pass; a second pass would overwrite the row slabs it is using"
-            )
-        self.borrowers = 1
-        return self
-
-    def release(self) -> None:
-        """Drop the lease; the batch runner keeps the buffers for the next pass."""
-
-        if self.borrowers <= 0:
-            raise RuntimeError("mixed target scratch released without a borrow")
-        self.borrowers = 0
-
-    def close(self) -> None:
-        """Release every buffer, retryable: a failed free stays pending."""
-
-        if self.closed:
-            return
-        self.closing = True
-        _release_owners(self._owned, self.runtime)
-        self.closed = True
-
-
 class _BufferGroup:
     """Own plain device buffers with a retry-safe reverse free."""
 
@@ -484,6 +319,8 @@ def run_qwen4_exp_batch_gdn_layer(
     runtime: HipRuntime | None = None,
     graph_cache: MoeGraphCache | None = None,
     graph_key: Hashable | None = None,
+    mixed_tap: Callable[[int, int, int], None] | None = None,
+    check: Callable[..., None] | None = None,
     q51_down_m1: bool = False,
     q51_fold128_prefill: bool = False,
     q51_fold_pair_prefill: bool = False,
@@ -531,22 +368,26 @@ def run_qwen4_exp_batch_gdn_layer(
     active_runtime = runtime or scratch.runtime
     if active_runtime is not scratch.runtime:
         raise ValueError("runtime must match GDN layer scratch owner")
-    plan = validate_qwen4_exp_batch_gdn_mixer(
-        weights.mixer.projections,
-        state=state,
-        scratch=scratch.gdn,
-        rows=rows,
-        hidden=hidden,
-        num_k_heads=num_k_heads,
-        num_v_heads=num_v_heads,
-        head_dim=head_dim,
-        conv_kernel=conv_kernel,
-        conv_weight_ptr=weights.mixer.conv_weight_ptr,
-        dt_bias_ptr=weights.mixer.dt_bias_ptr,
-        a_ptr=weights.mixer.a_ptr,
-        norm_weight_ptr=weights.mixer.norm_weight_ptr,
-        runtime=active_runtime,
-    )
+    if check is None:
+        plan = validate_qwen4_exp_batch_gdn_mixer(
+            weights.mixer.projections,
+            state=state,
+            scratch=scratch.gdn,
+            rows=rows,
+            hidden=hidden,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_dim=head_dim,
+            conv_kernel=conv_kernel,
+            conv_weight_ptr=weights.mixer.conv_weight_ptr,
+            dt_bias_ptr=weights.mixer.dt_bias_ptr,
+            a_ptr=weights.mixer.a_ptr,
+            norm_weight_ptr=weights.mixer.norm_weight_ptr,
+            runtime=active_runtime,
+        )
+    else:
+        plan = Qwen4ExpBatchGdnMixerPlan(
+            active_runtime, rows, state.qkv_width, state.core_width, 0)
     graph = _layer_graph(graph_cache, graph_key, weights)
 
     def pre_mixer(segment_stream: int) -> None:
@@ -638,16 +479,21 @@ def run_qwen4_exp_batch_gdn_layer(
         ),
         stream=stream,
     )
-    run_qwen4_exp_batch_gdn_recurrence(
-        plan,
-        state=state,
-        scratch=scratch.gdn,
-        conv_weight_ptr=weights.mixer.conv_weight_ptr,
-        dt_bias_ptr=weights.mixer.dt_bias_ptr,
-        a_ptr=weights.mixer.a_ptr,
-        norm_weight_ptr=weights.mixer.norm_weight_ptr,
-        stream=stream,
-    )
+    if mixed_tap is not None:
+        mixed_tap(scratch.attention_gr.mixed.ptr, rows, stream)
+    if check is not None:
+        check(weights.mixer, scratch.gdn, rows, stream=stream)
+    else:
+        run_qwen4_exp_batch_gdn_recurrence(
+            plan,
+            state=state,
+            scratch=scratch.gdn,
+            conv_weight_ptr=weights.mixer.conv_weight_ptr,
+            dt_bias_ptr=weights.mixer.dt_bias_ptr,
+            a_ptr=weights.mixer.a_ptr,
+            norm_weight_ptr=weights.mixer.norm_weight_ptr,
+            stream=stream,
+        )
     _run_segment(
         graph, graph_key, "post_mixer", post_mixer,
         outputs=((scratch.output.ptr, rows * branches * hidden * DType.BF16.itemsize),),
@@ -912,6 +758,7 @@ def run_qwen4_exp_batch_qsa_layer(
     runtime: HipRuntime | None = None,
     graph_cache: MoeGraphCache | None = None,
     graph_key: Hashable | None = None,
+    mixed_tap: Callable[[int, int, int], None] | None = None,
     q51_down_m1: bool = False,
     q51_fold128_prefill: bool = False,
     q51_fold_pair_prefill: bool = False,
@@ -1069,6 +916,8 @@ def run_qwen4_exp_batch_qsa_layer(
         ),
         stream=stream,
     )
+    if mixed_tap is not None:
+        mixed_tap(scratch.attention_gr.mixed.ptr, rows, stream)
     run_qwen4_exp_batch_qsa_attention(
         plan,
         scratch.attention_gr.mixed.ptr,
@@ -1113,10 +962,9 @@ class Qwen4ExpGGUFBatchRunner:
     the index compression ratio (one complete index block).
     """
 
-    # This owner can execute one shared target pass holding autoregressive rows
-    # and prepared speculative chains, so serving may route a speculative batch
-    # row here. Owners that do not declare it keep the c1 MTP path.
-    supports_mixed_target = True
+    # Without ``check_rows`` a runner has no check, and none ever waits.
+    _check: Qwen4ExpBatchCheck | None = None
+    _checking: _StepPlan | None = None
 
     # The expert-down decisions are the owning runner's plan-published
     # selections. They are class defaults so an owner built without the binder's
@@ -1214,6 +1062,10 @@ class Qwen4ExpGGUFBatchRunner:
     q4_iu8_exact_enabled: bool | None = None
     q51_iu8_exact_enabled: bool | None = None
     q5k_iu8_exact_enabled: bool | None = None
+    # The plan's decisions about the kernels for 2 to 8 rows, see ``small_block_kernels``.
+    verify_gr_decode_rows: bool = False
+    verify_q5k_gate: bool = False
+    loom_q8_enabled: bool = False
 
     def __init__(
         self,
@@ -1229,6 +1081,7 @@ class Qwen4ExpGGUFBatchRunner:
         pool_reserve_bytes: int = 3 * 1024**3,
         storage: object | None = None,
         kv_storage: str = "bf16",
+        check_rows: int = 0,
     ) -> None:
         plan = getattr(resident, "plan")
         config = plan.config
@@ -1252,6 +1105,12 @@ class Qwen4ExpGGUFBatchRunner:
         self.backend = str(backend)
         self.runtime = runtime or get_hip_runtime()
         self.state_slots = slots
+        # A step has one row per slot. With ``check_rows`` a pass may check that
+        # many rows of drafts, several per slot.
+        self.row_capacity = max(slots, int(check_rows))
+        self._builds_check = int(check_rows) > 0
+        self._taps: dict[int, Callable[[int, int, int], None]] = {}
+        self._last_residual: DeviceBuffer | None = None
         self.max_positions = positions
         self.block_size = int(block_size)
         # ``None`` keeps the static layout (one full-context window per slot).
@@ -1282,9 +1141,6 @@ class Qwen4ExpGGUFBatchRunner:
         self.closing = False
         self._owned: list[Any] = []
         self._buffers: _BufferGroup | None = None
-        # The stateless half of a mixed target pass, kept at the widest capacity
-        # admitted so far. Created on the first pass and released by ``close``.
-        self._mixed_target_scratch: Qwen4ExpMixedTargetScratch | None = None
         self._admissions: list[_SlotAdmission | None] = [None] * slots
         self._poisoned: set[int] = set()
         self._next_owner = 0
@@ -1385,7 +1241,7 @@ class Qwen4ExpGGUFBatchRunner:
             kv_heads=cfg.attention_kv_head_count, workspace_bytes=16 * selection_stride * 12,
         )
         selection = Qwen4ExpBatchQsaSelectionScratch.allocate(
-            rows=self.state_slots, stride=selection_stride,
+            rows=self.row_capacity, stride=selection_stride,
             index_heads=cfg.indexer_head_count,
             index_dim=cfg.indexer_key_length,
             ordered_c1_backend=ordered_key.backend if ordered_key is not None else None,
@@ -1394,7 +1250,7 @@ class Qwen4ExpGGUFBatchRunner:
         self.selection = selection
         self._owned.append(selection)
         gdn_scratch = Qwen4ExpGDNLayerScratch.allocate(
-            rows=self.state_slots,
+            rows=self.row_capacity,
             branches=cfg.residual_branch_count,
             hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank,
@@ -1409,7 +1265,7 @@ class Qwen4ExpGGUFBatchRunner:
         self.gdn_scratch = gdn_scratch
         self._owned.append(gdn_scratch)
         qsa_scratch = Qwen4ExpQSALayerScratch.allocate(
-            rows=self.state_slots,
+            rows=self.row_capacity,
             branches=cfg.residual_branch_count,
             hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank,
@@ -1425,9 +1281,13 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self.qsa_scratch = qsa_scratch
         self._owned.append(qsa_scratch)
+        for layer_scratch in (gdn_scratch, qsa_scratch):
+            layer_scratch.moe.keep_risk_buffers(
+                rows=self.row_capacity, top_k=cfg.expert_used_count, hidden=cfg.hidden_size,
+                ffn=cfg.expert_feed_forward_length)
         if self._ple_layers:
             ple_scratch = Qwen4ExpPLEScratch.allocate(
-                rows=self.state_slots,
+                rows=self.row_capacity,
                 branches=cfg.residual_branch_count,
                 hidden=cfg.hidden_size,
                 runtime=self.runtime,
@@ -1435,7 +1295,7 @@ class Qwen4ExpGGUFBatchRunner:
             self.ple_scratch = ple_scratch
             self._owned.append(ple_scratch)
         head_scratch = Qwen4ExpGRScratch.allocate(
-            rows=self.state_slots,
+            rows=self.row_capacity,
             branches=cfg.residual_branch_count,
             hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank,
@@ -1448,7 +1308,7 @@ class Qwen4ExpGGUFBatchRunner:
         # the packed decode input and metadata views outlive their consumers.
         step_metadata = Qwen4ExpBatchStepMetadata.allocate(
             layers=cfg.qsa_layer_count,
-            state_slots=self.state_slots,
+            state_slots=self.row_capacity,
             runtime=self.runtime,
             ple_width=cfg.hidden_size if self._ple_layers else 0,
         )
@@ -1460,32 +1320,32 @@ class Qwen4ExpGGUFBatchRunner:
         buffers = _BufferGroup(
             [
                 malloc(
-                    self.state_slots * cfg.hidden_size * DType.BF16.itemsize,
+                    self.row_capacity * cfg.hidden_size * DType.BF16.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
-                    self.state_slots
+                    self.row_capacity
                     * cfg.residual_branch_count
                     * cfg.hidden_size
                     * DType.BF16.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
-                    self.state_slots * cfg.vocab_size * DType.FP32.itemsize,
+                    self.row_capacity * cfg.vocab_size * DType.FP32.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
-                    self.state_slots * DType.INT32.itemsize,
+                    self.row_capacity * DType.INT32.itemsize,
                     runtime=self.runtime,
                 ),
                 # The row-wise argmax writes one stage-1 partial per row and
-                # block, so the scratch scales with the slot count.
+                # block, so the scratch scales with the row count.
                 malloc(
-                    self.state_slots * argmax_blocks * DType.FP32.itemsize,
+                    self.row_capacity * argmax_blocks * DType.FP32.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
-                    self.state_slots * argmax_blocks * DType.INT32.itemsize,
+                    self.row_capacity * argmax_blocks * DType.INT32.itemsize,
                     runtime=self.runtime,
                 ),
             ],
@@ -1500,6 +1360,11 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
+        if self._builds_check:
+            self._check = Qwen4ExpBatchCheck(
+                cfg, backend=self.backend, rows=self.row_capacity, slots=self.state_slots,
+                gdn_states=self.gdn_states, ple_state=self.ple_state, runtime=self.runtime)
+            self._owned.append(self._check)
         # The K/V and raw index-key slabs come last so a pooled layout can be
         # sized from the memory every other allocation left.
         pool_blocks = self._resolve_pool_blocks()
@@ -1517,6 +1382,7 @@ class Qwen4ExpGGUFBatchRunner:
                 context_view=step_metadata.views(layer).context,
                 storage=None if self.storage is None else self.storage.attention_states[layer],
                 kv_storage=self.kv_storage,
+                row_capacity=self.row_capacity,
             )
             for layer in range(cfg.qsa_layer_count)
         )
@@ -1687,23 +1553,6 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_admitted(parsed)
         return self._admissions[parsed].position
 
-    def publish_position(self, slot: int, owner: int, position: int) -> None:
-        """Publish a committed cursor only for the current physical admission."""
-
-        self._require_open()
-        parsed = self._require_slot(slot)
-        self._require_owner(parsed, owner)
-        self._require_healthy(parsed)
-        if isinstance(position, (bool, np.bool_)):
-            raise ValueError("position must be an integer")
-        try:
-            cursor = operator.index(position)
-        except TypeError:
-            raise ValueError("position must be an integer") from None
-        if not 0 <= cursor <= min(self.max_positions, self.slot_capacity(parsed)):
-            raise ValueError("committed position exceeds the slot capacity")
-        self._admissions[parsed].position = cursor
-
     @property
     def ple_hash_states(self) -> Mapping[int, PLEHashState]:
         """Per-slot PLE n-gram history, keyed by physical slot."""
@@ -1800,6 +1649,8 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         parsed = self._require_slot(slot)
         self._require_owner(parsed, owner)
+        if self._checking is not None and parsed in self._checking.slots:
+            raise RuntimeError(f"slot {parsed} is part of a check that waits for its commit")
         self._zero_slot(parsed)
         self._poisoned.discard(parsed)
         self._admissions[parsed] = None
@@ -2252,6 +2103,9 @@ class Qwen4ExpGGUFBatchRunner:
             resolve_q5k_iu8_exact(self),
             resolve_q5k_iu8_risk_mult(self),
             resolve_q51_iu8_risk_mult(self),
+            # The kernels of a small block. The output head bakes the second one in too.
+            bool(getattr(self, 'loom_q8_enabled', False)),
+            bool(getattr(self, 'verify_gr_decode_rows', False)),
         )
 
     def step(
@@ -2289,6 +2143,11 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         tokens = _token_ids(token_ids)
         plan = self._plan_step(tokens, slots, owners)
+        return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
+
+    def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
+        """Execute the validated rows of a step or of a check, then ``finish``."""
+
         if (
             self.selection is None
             or self.gdn_scratch is None
@@ -2310,14 +2169,15 @@ class Qwen4ExpGGUFBatchRunner:
         # would append and advance on top of a half-applied step.
         try:
             with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
-                return self._execute_step(
-                    plan,
-                    tokens,
-                    owner_plans=owner_plans,
-                    embedding_kernel=embedding_kernel,
-                    token_weight=token_weight,
-                    capture_logits=capture_logits,
-                )
+                with small_block_kernels(self, plan.rows):
+                    self._execute_step(
+                        plan,
+                        tokens,
+                        owner_plans=owner_plans,
+                        embedding_kernel=embedding_kernel,
+                        token_weight=token_weight,
+                    )
+                    return finish()
         except BaseException:
             self._poisoned.update(plan.slots)
             raise
@@ -2338,14 +2198,15 @@ class Qwen4ExpGGUFBatchRunner:
                 f"{len(attention_states)} attention owners do not match "
                 f"{len(index_states)} index owners"
             )
-        if plan.rows == 1 and self._can_refresh_single(plan):
+        chains = {"chains": True} if plan.requests else {}
+        if plan.rows == 1 and not chains and self._can_refresh_single(plan):
             return _StepOwners((), (), reuse_single=True)
         return _StepOwners(
             attention=tuple(
-                state.validate_rows(plan.slots, plan.positions)
+                state.validate_rows(plan.slots, plan.positions, **chains)
                 for state in attention_states
             ),
-            index=tuple(state.validate_rows(plan.slots) for state in index_states),
+            index=tuple(state.validate_rows(plan.slots, **chains) for state in index_states),
         )
 
     def _can_refresh_single(self, plan: _StepPlan) -> bool:
@@ -2404,10 +2265,10 @@ class Qwen4ExpGGUFBatchRunner:
                 f"the packed step metadata holds {metadata.layers} layers for "
                 f"{len(self.attention_states)} attention owners"
             )
-        if metadata.state_slots != self.state_slots:
+        if metadata.state_slots != self.row_capacity:
             raise RuntimeError(
                 f"the packed step metadata holds {metadata.state_slots} slots for "
-                f"a {self.state_slots}-slot runner"
+                f"a {self.row_capacity}-row runner"
             )
         return metadata
 
@@ -2419,8 +2280,7 @@ class Qwen4ExpGGUFBatchRunner:
         owner_plans: _StepOwners,
         embedding_kernel: object,
         token_weight: object,
-        capture_logits: bool,
-    ) -> Qwen4ExpBatchDecodeResult:
+    ) -> None:
         """Run one validated step. Callers must poison ``plan.slots`` on failure.
 
         Every owner's row set arrives already validated in ``owner_plans``. This
@@ -2463,7 +2323,7 @@ class Qwen4ExpGGUFBatchRunner:
             )
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
-        if self._ple_layers:
+        if self._ple_layers and not plan.requests:
             self._ple_hash_states = ple_states
         embedding_kernel(
             self.token_ids.ptr,
@@ -2492,7 +2352,9 @@ class Qwen4ExpGGUFBatchRunner:
             self.index_states[layer].publish(
                 index_plan, packed=step_metadata.views(layer)
             )
-        if not owner_plans.reuse_single:
+        if plan.requests:
+            self._check.begin(plan.requests)
+        elif not owner_plans.reuse_single:
             for gdn_state in self.gdn_states:
                 gdn_state.prepare(plan.slots)
             if self.ple_state is not None:
@@ -2514,15 +2376,16 @@ class Qwen4ExpGGUFBatchRunner:
                 if not replay.can_run(mode, policy, remaining):
                     mode = None
         if mode is None:
-            self._execute_layers(rows, 0, self._graphs)
+            self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
         else:
             replay.run(self.index_states, position, mode, policy,
                        lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True))
-        return self._finish_step(plan, position_host, capture_logits)
 
     def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None,
-                        *, chain_residuals: bool = False) -> None:
+                        *, chain_residuals: bool = False, checking: bool = False) -> None:
         cfg = self.config
+        check = self._check if checking else None
+        taps = self._taps if checking else {}
         attention_states = self._require_attention_states()
         selection = self.selection
         gdn_scratch = self.gdn_scratch
@@ -2566,6 +2429,7 @@ class Qwen4ExpGGUFBatchRunner:
                     dilation=cfg.ple_ngram_size,
                     stream=stream,
                     runtime=self.runtime,
+                    check=check,
                 ).ptr
             if kind == "gdn":
                 gdn_binding = self.gdn_bindings[layer]
@@ -2573,6 +2437,9 @@ class Qwen4ExpGGUFBatchRunner:
                     residual_ptr,
                     gdn_binding,
                     pending_write=pending, defer_write=defer,
+                    mixed_tap=taps.get(layer),
+                    check=None if check is None else partial(
+                        check.run_recurrence, gdn_binding.gdn_state_index),
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,
@@ -2639,6 +2506,7 @@ class Qwen4ExpGGUFBatchRunner:
                     residual_ptr,
                     qsa_binding,
                     pending_write=pending, defer_write=defer,
+                    mixed_tap=taps.get(layer),
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,
@@ -2730,18 +2598,9 @@ class Qwen4ExpGGUFBatchRunner:
                 stream=segment_stream,
                 runtime=self.runtime,
             )
-            launch_gguf_linear(
-                lm_head,
-                head_read.mixed.ptr,
-                self.logits.ptr,
-                rows,
-                cfg.hidden_size,
-                cfg.vocab_size,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32,
-                registered_variant=qwen4_exp_lm_head_variant(lm_head, rows, cfg.hidden_size, cfg.vocab_size),
-                stream=segment_stream,
-                runtime=self.runtime,
+            launch_qwen4_exp_lm_head(
+                lm_head, head_read.mixed.ptr, self.logits.ptr, rows,
+                cfg.hidden_size, cfg.vocab_size, stream=segment_stream, runtime=self.runtime,
             )
 
         # The head is stateless: it reads the final residual, writes its own
@@ -2766,11 +2625,14 @@ class Qwen4ExpGGUFBatchRunner:
                 (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
             ),
             stream=stream,
-            key=("head", rows, residual_ptr),
+            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows)),
         )
+        self._last_residual = DeviceBuffer(residual_ptr, rows * cfg.residual_width * DType.BF16.itemsize)
 
-    def _finish_step(self, plan, position_host, capture_logits) -> Qwen4ExpBatchDecodeResult:
-        cfg, rows = self.config, plan.rows
+    def _read_rows(self, rows: int, capture_logits: bool) -> tuple[np.ndarray, np.ndarray | None]:
+        """The likeliest token after every row, and the logits if they are wanted."""
+
+        cfg = self.config
         if capture_logits:
             self.runtime.device_synchronize()
             logits = np.empty((rows, cfg.vocab_size), dtype=np.float32)
@@ -2803,14 +2665,133 @@ class Qwen4ExpGGUFBatchRunner:
                 runtime=self.runtime,
             )
             tokens_out = np.ascontiguousarray(ids, dtype=np.int64)
-        for slot, position in zip(plan.slots, position_host, strict=True):
+        return tokens_out, logits
+
+    def _finish_step(self, plan: _StepPlan, capture_logits: bool) -> Qwen4ExpBatchDecodeResult:
+        tokens, logits = self._read_rows(plan.rows, capture_logits)
+        positions = np.ascontiguousarray(plan.positions)
+        for slot, position in zip(plan.slots, positions, strict=True):
             self._admissions[slot].position = int(position) + 1
         return Qwen4ExpBatchDecodeResult(
             slot_ids=plan.slots,
-            positions=position_host,
-            tokens=tokens_out,
+            positions=positions,
+            tokens=tokens,
             logits=logits,
         )
+
+    # -- checks of drafts -------------------------------------------------
+
+    @property
+    def check_rows(self) -> int:
+        """Rows that one check may have, 0 if this runner was not built for checks."""
+
+        return 0 if self._check is None else self.row_capacity
+
+    def check(
+        self,
+        requests: Sequence[tuple[int, int, Sequence[int]]],
+        *,
+        taps: Sequence[Mapping[int, Callable[[int, int, int], None]] | None] = (),
+        capture_logits: bool = False,
+        capture_hidden: bool = False,
+    ) -> Qwen4ExpBatchCheckResult:
+        """Run several successive tokens of each request, and keep none of them yet.
+
+        ``requests`` holds ``(slot, owner, tokens)``: the last token of the request, then its drafts.
+        :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
+        ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
+        ``(ptr, rows, stream)``.
+        """
+
+        self._require_open()
+        if self._check is None:
+            raise RuntimeError("this batch runner was built without room for checks")
+        slots, owners, tokens, checked = [], [], [], []
+        for slot, owner, chain in requests:
+            chain = [int(token) for token in chain]
+            if not chain:
+                raise ValueError("a check needs at least one token of every request")
+            if slot in {request.slot for request in checked}:
+                raise ValueError(f"slot {slot} appears twice in one check")
+            checked.append(CheckedRequest(int(slot), len(tokens), self.position(slot), tuple(chain)))
+            slots += [slot] * len(chain)
+            owners += [owner] * len(chain)
+            tokens += chain
+        host = _token_ids(tokens)
+        plan = self._plan_step(host, slots, owners, requests=tuple(checked))
+        width = int(self.config.hidden_size) * DType.FP32.itemsize
+        callbacks: dict[int, list] = {}
+        for request, tap in zip(checked, taps or [None] * len(checked), strict=True):
+            for layer, callback in (tap or {}).items():
+                callbacks.setdefault(int(layer), []).append((callback, request.first * width, len(request.tokens)))
+
+        def show(calls: list, ptr: int, rows: int, stream: int) -> None:
+            for callback, offset, count in calls:
+                callback(ptr + offset, count, stream)
+
+        self._taps = {layer: partial(show, calls) for layer, calls in callbacks.items()}
+
+        def finish() -> Qwen4ExpBatchCheckResult:
+            tokens_out, logits = self._read_rows(plan.rows, capture_logits)
+            hidden = None
+            if capture_hidden:
+                bits = np.empty((plan.rows, self.config.residual_width), dtype=np.uint16)
+                copy_device_to_host(host_array_ptr(bits), self._last_residual, bits.nbytes, runtime=self.runtime)
+                hidden = np.ascontiguousarray((bits.astype(np.uint32) << 16).view(np.float32))
+            self._checking = plan
+            return Qwen4ExpBatchCheckResult(
+                tuple(request.first for request in checked), tokens_out, logits, hidden)
+
+        try:
+            return self._run(plan, host, finish)
+        finally:
+            self._taps = {}
+
+    def commit_check(self, kept: Sequence[int]) -> None:
+        """Advance request ``i`` of the last check by its first ``kept[i]`` rows, at least one."""
+
+        plan, cfg = self._require_checking(), self.config
+        if len(kept) != len(plan.requests) or any(
+                not 1 <= int(count) <= len(request.tokens) for count, request in zip(kept, plan.requests)):
+            raise ValueError("a check keeps at least the first row of each request, and no more than all of them")
+        counts = [int(count) for count in kept]
+        self._checking = None
+        try:
+            self._check.commit(counts)
+            self._rewind_index(plan, counts)
+            for request, count in zip(plan.requests, counts, strict=True):
+                if self._ple_layers:
+                    _, states = ple_hash_rows(
+                        list(request.tokens[:count]),
+                        positions=list(range(request.position, request.position + count)),
+                        sequence_ids=[request.slot] * count, states=self._ple_hash_states,
+                        eos_token_id=cfg.ple_eos_token_id, layer_multipliers=cfg.ple_layer_multipliers,
+                        head_offsets=cfg.ple_head_offsets, head_vocab_sizes=cfg.ple_head_vocab_sizes,
+                        heads_per_ngram=cfg.ple_heads_per_ngram, ngram_size=cfg.ple_ngram_size)
+                    self._ple_hash_states = states
+                self._admissions[request.slot].position = request.position + count
+        except BaseException:
+            self._poisoned.update(request.slot for request in plan.requests)
+            raise
+
+    def discard_check(self) -> None:
+        """Forget the last check, if there is one: every request stands where it stood before."""
+
+        plan, self._checking = self._checking, None
+        if plan is not None:
+            self._check.discard()
+            self._rewind_index(plan, [0] * len(plan.requests))
+
+    def _rewind_index(self, plan: _StepPlan, counts: Sequence[int]) -> None:
+        for index in self.index_states:
+            for request, count in zip(plan.requests, counts, strict=True):
+                index.rewind_slot(request.slot, request.position + count)
+
+    def _require_checking(self) -> _StepPlan:
+        self._require_open()
+        if self._checking is None:
+            raise RuntimeError("no check is waiting for a commit")
+        return self._checking
 
     # -- validation -------------------------------------------------------
 
@@ -2819,6 +2800,8 @@ class Qwen4ExpGGUFBatchRunner:
         tokens: np.ndarray,
         slots: Sequence[int] | None,
         owners: Sequence[int] | None,
+        *,
+        requests: tuple[CheckedRequest, ...] = (),
     ) -> _StepPlan:
         """Validate the whole row set before the step mutates anything.
 
@@ -2827,13 +2810,16 @@ class Qwen4ExpGGUFBatchRunner:
         """
 
         self._require_attention_states()
+        if self._checking is not None:
+            raise RuntimeError("the last check waits for its commit")
         cfg = self.config
         rows = int(tokens.size)
         if rows <= 0:
             raise ValueError("a batch decode step needs at least one token")
-        if rows > self.state_slots:
+        most = self.row_capacity if requests else self.state_slots
+        if rows > most:
             raise ValueError(
-                f"step admits at most {self.state_slots} rows, got {rows}"
+                f"step admits at most {most} rows, got {rows}"
             )
         if slots is None:
             if owners is not None:
@@ -2870,7 +2856,7 @@ class Qwen4ExpGGUFBatchRunner:
                 f"owners and token_ids must have equal length, got "
                 f"{len(granted)} and {rows}"
             )
-        if len(set(chosen)) != len(chosen):
+        if len(set(chosen)) != (len(requests) or len(chosen)):
             raise ValueError("a slot appears twice in one step's row set")
         for row, slot in enumerate(chosen):
             if not 0 <= slot < self.state_slots:
@@ -2883,7 +2869,9 @@ class Qwen4ExpGGUFBatchRunner:
             self._require_healthy(slot)
         if np.any(tokens < 0) or np.any(tokens >= int(cfg.vocab_size)):
             raise ValueError("token ids must be inside the model vocabulary")
-        positions = np.ascontiguousarray([self.position(slot) for slot in chosen], dtype=np.int64)
+        positions = np.ascontiguousarray(
+            [request.position + place for request in requests for place in range(len(request.tokens))]
+            or [self.position(slot) for slot in chosen], dtype=np.int64)
         if np.any(positions < 0) or np.any(positions >= self.max_positions):
             raise ValueError(
                 "a step position reached the per-slot decode capacity "
@@ -2901,7 +2889,7 @@ class Qwen4ExpGGUFBatchRunner:
                     f"context {int(positions.max()) + 1} exceeds the index "
                     f"capacity {int(index_state.capacity)}"
                 )
-        return _StepPlan(rows=rows, slots=chosen, positions=positions)
+        return _StepPlan(rows=rows, slots=chosen, positions=positions, requests=requests)
 
     def _require_matching_config(self, source_config: object) -> None:
         if source_config is self.config:
@@ -2976,46 +2964,6 @@ class Qwen4ExpGGUFBatchRunner:
             raise RuntimeError("Qwen4Exp batch runner has no attention state")
         return states
 
-    # -- mixed target scratch ---------------------------------------------
-
-    def mixed_target_scratch(self, rows: int) -> Qwen4ExpMixedTargetScratch:
-        """The batch-owned stateless scratch for a ``rows``-row mixed pass.
-
-        A pass at or below the installed capacity reuses it unchanged. A wider
-        pass allocates the larger set first and releases the smaller one after,
-        so a failed allocation leaves the previous capacity installed and the
-        retry starts from it. Growth is refused while the set is leased by a live
-        pass, because replacing it would free buffers that pass names.
-        """
-
-        self._require_open()
-        count = int(rows)
-        if count <= 0:
-            raise ValueError("mixed target scratch rows must be positive")
-        installed = self._mixed_target_scratch
-        if (
-            installed is not None
-            and not installed.closing
-            and installed.capacity_rows >= count
-        ):
-            return installed
-        if installed is not None and installed.borrowers:
-            raise RuntimeError(
-                f"mixed target scratch is still leased by a live mixed target pass, "
-                f"so it cannot grow from {installed.capacity_rows} to {count} rows"
-            )
-        grown = Qwen4ExpMixedTargetScratch.allocate(
-            rows=count, config=self.config, runtime=self.runtime
-        )
-        self._mixed_target_scratch = grown
-        self._owned.append(grown)
-        if installed is not None:
-            # Pop the replaced set only after its free returns, so a failed
-            # release stays reachable for the runner's own retry.
-            installed.close()
-            self._owned.remove(installed)
-        return grown
-
     # -- lifecycle --------------------------------------------------------
 
     def close(self) -> None:
@@ -3029,6 +2977,9 @@ class Qwen4ExpGGUFBatchRunner:
         if self._graphs is not None:
             self._graphs.close()
             self._graphs = None
+        if getattr(self, '_loom_verify', None) is not None:
+            self._loom_verify.close()
+            self._loom_verify = None
         # Pop only after a successful free/close, so a raising owner stays
         # reachable and a retry closes the remainder exactly once.
         while self._owned:
@@ -3047,7 +2998,6 @@ class Qwen4ExpGGUFBatchRunner:
         self.qsa_scratch = None
         self.ple_scratch = None
         self.head_scratch = None
-        self._mixed_target_scratch = None
         self.token_ids = None
         self.embedding = None
         self.ple_embedding = None
@@ -3153,7 +3103,6 @@ __all__ = [
     "QWEN4_EXP_BATCH_BLOCK_SIZE",
     "Qwen4ExpBatchDecodeResult",
     "Qwen4ExpGGUFBatchRunner",
-    "Qwen4ExpMixedTargetScratch",
     "batch_runner_call_table",
     "run_qwen4_exp_batch_gdn_layer",
     "run_qwen4_exp_batch_qsa_layer",

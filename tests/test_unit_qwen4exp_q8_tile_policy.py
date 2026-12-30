@@ -47,7 +47,6 @@ from hipengine.generation.qwen4_exp_profiles import (
 from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_prefill as q8
 from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 from hipengine.runtime import qwen4_exp_batch_runner as batch_module
-from hipengine.runtime import qwen4_exp_mixed_target as mixed_module
 from hipengine.runtime import qwen4_exp_runner as runner_module
 
 RETIRED_KEYS = (
@@ -513,10 +512,13 @@ def test_verifier_q5_gate_is_local_to_narrow_blocks(monkeypatch, rows):
 
 
 def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
-    step_source = inspect.getsource(
-        batch_module.Qwen4ExpGGUFBatchRunner.step)
-    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in step_source
-    assert "self._execute_step(" in step_source
+    runner = batch_module.Qwen4ExpGGUFBatchRunner
+    # A step and a check of drafts run their rows through the same entry.
+    for entry in (runner.step, runner.check):
+        assert "self._run(plan, " in inspect.getsource(entry)
+    run_source = inspect.getsource(runner._run)
+    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in run_source
+    assert "self._execute_step(" in run_source
 
     owner = object.__new__(batch_module.Qwen4ExpGGUFBatchRunner)
     owner.q8_wmma_tiles = QWEN_PAIR
@@ -529,12 +531,6 @@ def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     assert "self._q8_tile_policy()" in execute_source
     assert inspect.getsource(batch_module.Qwen4ExpGGUFBatchRunner._execute_layers).count(
         'self._q8_tile_policy()') == 2
-
-
-def test_the_mixed_target_pass_binds_the_batch_pair() -> None:
-    source = inspect.getsource(mixed_module.Qwen4ExpMixedTargetPass.verify)
-    assert f"{SCOPE}(self.batch)" in source
-    assert "self._verify_rows()" in source
 
 
 @pytest.mark.parametrize(

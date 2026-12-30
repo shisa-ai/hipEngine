@@ -1796,3 +1796,11 @@ def test_a_command_keeps_its_place_while_moving_to_the_held_list(held_engine) ->
     # Its place is free again once it has run.
     assert service.generate_multimodal_detailed("b", None, _request("b")).text == "b"
     assert service._waiting_generations == 0
+
+
+def test_a_model_without_the_scratch_hook_is_not_a_failed_startup_check() -> None:
+    service = EngineService(_FakeSoleDriver())
+    try:
+        assert service.prepare_request_scratch(max_prompt_tokens=64) is None
+    finally:
+        service.close()

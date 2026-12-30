@@ -184,6 +184,7 @@ def _executor(*, max_requests: int = 2, runtime: _Runtime | None = None) -> obje
         max_entries=nextn._PROPOSAL_GRAPH_CACHE_MAX_ENTRIES * int(max_requests)
     )
     executor._proposal_graph_partials = []
+    executor._copied_proposal = None
     executor._proposal_graph_captures = 0
     executor._proposal_graph_replays = 0
     executor._proposal_graph_last_status = "ready"

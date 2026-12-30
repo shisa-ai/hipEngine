@@ -358,7 +358,6 @@ def test_every_gr_read_that_carries_the_wave_scale_owner_also_carries_the_dpp_ow
     for name in (
         "qwen4_exp_runner.py",
         "qwen4_exp_batch_runner.py",
-        "qwen4_exp_mixed_target.py",
     ):
         for call in _calls_named(
             (runtime / name).read_text(), (GR_READ,)

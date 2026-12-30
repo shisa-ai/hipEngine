@@ -196,12 +196,12 @@ class _FakeCapture:
 
 
 class _FakeTarget:
-    prefill_chunk_size = 8
     prefill = LagunaGGUFResidentSession.prefill
 
     def __init__(self) -> None:
         self.position = 4
         self.closed = False
+        self.prefill_chunk_size = 64
         self.verify_calls: list[tuple] = []
 
     def verifier_address_signature(self) -> dict[str, int]:
@@ -402,6 +402,35 @@ def test_laguna_resident_cycle_normalizes_chain_and_commits_capture_prefix() -> 
 
     cycle.close()
     assert cycle.closed
+
+
+@pytest.mark.parametrize("target_rows,append_rows,expected", [(5, 128, 4), (128, 6, 5), (128, 128, 7)])
+def test_prompt_and_copy_captures_fit_both_sessions(target_rows, append_rows, expected):
+    target = _FakeTarget()
+    target.prefill_chunk_size = target_rows
+    drafter = _FakeDrafter(target)
+    drafter.candidate_budget = 4
+    drafter.max_append_rows = append_rows
+    cycle = LagunaDFlashResidentCycle(target, drafter)
+    try:
+        assert cycle._context_capture.rows == cycle.prefill_chunk_size == min(target_rows, append_rows)
+        assert cycle.max_copied == expected
+        assert cycle._verify_capture.rows == expected + 1  # The root also needs a row.
+    finally:
+        cycle.close()
+
+
+def test_laguna_resident_cycle_checks_copies_without_the_drafter() -> None:
+    target = _FakeTarget()
+    drafter = _FakeDrafter(target)  # It has no propose(), so asking it fails.
+    cycle = LagunaDFlashResidentCycle(target, drafter)
+    assert cycle.max_copied == 2  # The three rows that this drafter can read at once.
+    with pytest.raises(ValueError, match="at most 2 copied"):
+        cycle.run_cycle(10, copied=(20, 30, 40))
+    result = cycle.run_cycle(10, copied=(20, 30))
+    assert result.proposal is None and result.visible_output_ids == (20, 99)
+    assert drafter.append_calls[-1][1] == (5, 6) and drafter.committed_context_tokens == 7
+    cycle.close()
 
 
 def test_laguna_resident_cycle_truncates_at_eos_correction_without_bonus() -> None:

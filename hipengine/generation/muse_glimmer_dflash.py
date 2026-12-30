@@ -34,7 +34,7 @@ from hipengine.generation.registry import (
 )
 from hipengine.kvcache.prompt_parts import CopiedRows
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
-from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
+from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -353,14 +353,9 @@ class MuseGlimmerDFlashTextProvider:
         pending_root: int | None = None
 
         generated: list[int] = []
-        shadow_tokenizer = getattr(self.target, 'tokenizer', None)
-        if not (
-            callable(getattr(shadow_tokenizer, 'encode', None))
-            and callable(getattr(shadow_tokenizer, 'decode', None))
-        ):
-            shadow_tokenizer = None
-        lookup = PromptLookup(shadow_tokenizer=shadow_tokenizer)
-        indexed = 0
+        copies = CopyDrafts(prompt_ids, tokenizer=getattr(self.target, 'tokenizer', None))
+        # An explicit depth without adaptation bounds the copies too.
+        most_copied = dcfg.block_size - 1 if self.adaptive_depth else 0
         finish_reason = "length"
         eos_token_id: int | None = None
 
@@ -392,17 +387,13 @@ class MuseGlimmerDFlashTextProvider:
                 _stop_check(prev_argmax)
                 break
             n_draft = min(depth_controller.begin_cycle(), room - 1)
-            # Index only committed text, never speculative KV. Defer the prompt
-            # scan until the answer is long enough to match a copy source.
-            copied = ()
-            if len(generated) >= MIN_MATCH:
-                if not indexed:
-                    lookup.propose(prompt_ids + (generated[0],), n_draft)
-                    indexed = 1
-                copied = lookup.propose_extension(generated[indexed:], n_draft, require_full=True)
-                indexed = len(generated)
+            # Copies come from committed text only, never from speculative KV.
+            copied = copies.propose(generated, max(n_draft, min(most_copied, room - 1)))
+            if len(copied) < n_draft:
+                copied = ()
             if copied:
                 draft_ids = list(copied)
+                n_draft = len(draft_ids)
                 self.counters.lookup_forwards += 1
             else:
                 block = np.asarray(
@@ -436,7 +427,7 @@ class MuseGlimmerDFlashTextProvider:
                 accepted += 1
             self.counters.accepted += accepted
             if copied:
-                lookup.observe(accepted)
+                copies.observe(accepted)
                 self.counters.lookup_accepted += accepted
             # The pending root and accepted candidates form a contiguous
             # prefix. Neither rejected rows nor the next root have valid taps.

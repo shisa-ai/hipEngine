@@ -434,11 +434,9 @@ its `MTP/` subdirectory, the parent and its `MTP/`, then neighbouring
 directories whose names contain `mtp`), loads only a file that passes the MTP
 head's GGUF contract, and needs no `--speculative-provider` or `--draft-model`.
 `--draft-model <head.gguf>` alone pins a specific head. Under the default
-`--speculative-mtp-serving auto`, a greedy or processed-argmax request that is
-the only active request runs MTP; a sampled request runs it when it sends
-`speculative_mtp: true`. A Flash-Next MTP request verifies on its own c1 runner,
-so an automatic MTP request returns to the shared decode batch when another
-request arrives (see "Flash-Next concurrency"); an explicit one keeps MTP.
+`--speculative-mtp-serving auto`, greedy and processed-argmax requests draft
+without asking; a sampled request drafts when it sends `speculative_mtp: true`.
+Several requests draft side by side (see "Flash-Next concurrency").
 
 Generic draft-model providers are a separate route. Some draft by default (Muse
 Glimmer's DFlash, Qwen3.8-27B's DFlash2); Laguna's is explicit-only. Laguna's
@@ -672,7 +670,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 
 | Target | What to pass | Request limits |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2` on `gfx1100` only) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
 | [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` | The drafter serves one request at a time; others join the ordinary batch. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
@@ -704,7 +702,7 @@ reply. Send tool results back with the matching `tool_call_id`.
   [Images in a conversation](#images-in-a-conversation). The first image loads
   Pixtral.
 - **Drafting:** on `gfx1151`, a greedy request uses the built-in draft head while
-  it runs alone. Set `"speculative_mtp": true` to use it for other
+  at most two requests run. Set `"speculative_mtp": true` to use it for other
   requests, or `false` to turn it off. Leave it out for grammar constraints
   (tools, JSON), JSON close forcing and logprobs: those use ordinary decoding.
 - **Capacity:** the default context is the model's 1,048,576 tokens or
@@ -867,11 +865,11 @@ few blocks rather than a full-context window.
   slot or not enough pool blocks are free.
 - A request longer than a batch slot (65,536 positions) or than the whole pool
   decodes on its staging runner instead of in the batch.
-- Speculative MTP rows also decode on a staging runner. When the server selects
-  MTP automatically for a request that is running alone, that request returns
-  to the shared batch as soon as another request arrives, and a request that
-  arrives while others are running is not given MTP. A request that asks for
-  `speculative_mtp: true` keeps MTP for its whole life.
+- Requests that draft stay in the shared batch. One pass checks the drafts of all
+  of them, up to 16 rows, and advances the others by one token. Before each pass
+  the scheduler leaves out the drafters that would slow down the requests as a
+  whole ([how](reference/DRAFTING.md#several-requests-at-once)). With
+  `--max-active-requests 1` a request drafts on its staging runner.
 - `HIPENGINE_QWEN4_EXP_AR_BATCH=0` restores one c1 runner per request (two
   requests by default).
 

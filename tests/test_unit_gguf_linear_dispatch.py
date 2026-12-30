@@ -5729,8 +5729,7 @@ def test_gfx1151_q4_t16_dense_pair_q8x2_quantizes_workspace(
     ("rows", "chunks"),
     (
         (6, ((6, 0),)),
-        (9, ((7, 0), (2, 7))),
-        (12, ((8, 0), (4, 8))),
+        (8, ((8, 0),)),
     ),
 )
 def test_gfx1151_production_verifier_q4_scope_chunks_single_rowtiles(
@@ -5993,12 +5992,19 @@ def test_gfx1151_production_verifier_q5_true_rowtile_uses_one_launch(
 
 
 @pytest.mark.parametrize(
-    ("in_features", "out_features"),
-    ((17_408, 5_120), (5_120, 1_024)),
+    ("rows", "in_features", "out_features", "variant"),
+    (
+        (9, 17_408, 5_120, "t16_wmma_prefill_bf16_bf16_out"),
+        (12, 5_120, 17_408, "t16_wmma_prefill_bf16_bf16_out"),
+        (16, 17_408, 5_120, "t16_wmma_prefill_bf16_bf16_out"),
+        (16, 5_120, 1_024, "t16_wmma_prefill_shared_b2r1_bf16_bf16_out"),
+    ),
 )
-def test_gfx1151_production_verifier_q4_true_r16_uses_shared_b2r1(
+def test_gfx1151_production_verifier_q4_uses_wmma_above_eight_rows(
+    rows: int,
     in_features: int,
     out_features: int,
+    variant: str,
 ) -> None:
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 
@@ -6011,7 +6017,7 @@ def test_gfx1151_production_verifier_q4_true_r16_uses_shared_b2r1(
         "hip_gfx1151",
         "linear",
         "gguf_q4_k_t16_v1",
-        "t16_wmma_prefill_shared_b2r1_bf16_bf16_out",
+        variant,
     )
     original = resolve(
         backend=candidate_key.backend,
@@ -6034,13 +6040,13 @@ def test_gfx1151_production_verifier_q4_true_r16_uses_shared_b2r1(
                 weight,
                 x_ptr=100,
                 out_ptr=400,
-                rows=16,
+                rows=rows,
                 in_features=in_features,
                 out_features=out_features,
                 backend="hip_gfx1151",
                 stream=7,
                 runtime="runtime-sentinel",
-                use_wmma_prefill=False,
+                use_wmma_prefill=True,
             )
     finally:
         register(candidate_key, original, replace=True)
@@ -6048,7 +6054,7 @@ def test_gfx1151_production_verifier_q4_true_r16_uses_shared_b2r1(
 
     assert calls == [
         (
-            (100, 14, 400, 16, in_features, out_features),
+            (100, 14, 400, rows, in_features, out_features),
             {"stream": 7, "runtime": "runtime-sentinel"},
         )
     ]
@@ -6058,7 +6064,7 @@ def test_gfx1151_production_verifier_q4_true_r16_uses_shared_b2r1(
     ("rows", "chunks"),
     (
         (6, ((6, 0),)),
-        (9, ((7, 0), (2, 7))),
+        (8, ((8, 0),)),
     ),
 )
 def test_gfx1151_production_verifier_q4_scope_chunks_gate_up_rowtiles(
@@ -6126,78 +6132,6 @@ def test_gfx1151_production_verifier_q4_scope_chunks_gate_up_rowtiles(
         )
         for chunk_rows, row_base in chunks
     ]
-
-
-def test_gfx1151_production_verifier_q4_r12_uses_smallm_dual_wmma() -> None:
-    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
-
-    register_gfx1151_kernels(replace=True)
-    weight_a = _fake_weight(
-        layout=LAYOUT_GGUF_Q4_K_T16,
-        quant_key="gguf_q4_k_t16_v1",
-    )
-    weight_b = _fake_weight(
-        layout=LAYOUT_GGUF_Q4_K_T16,
-        quant_key="gguf_q4_k_t16_v1",
-    )
-    candidate_key = KernelKey(
-        "hip_gfx1151",
-        "linear_pair_silu",
-        "gguf_q4_k_t16_v1",
-        "dense_dual_wmma_smallm_bf16_bf16_out",
-    )
-    fallback_key = KernelKey(
-        "hip_gfx1151",
-        "linear_pair_silu",
-        "gguf_q4_k_t16_v1",
-        "dense_dual_rowtile_bf16_bf16_out",
-    )
-    originals = {
-        key: resolve(
-            backend=key.backend,
-            layer=key.layer,
-            quant=key.quant,
-            variant=key.variant,
-        )
-        for key in (candidate_key, fallback_key)
-    }
-    candidate_calls: list[tuple[tuple, dict]] = []
-    fallback_calls: list[tuple[tuple, dict]] = []
-    register(
-        candidate_key,
-        lambda *args, **kwargs: candidate_calls.append((args, kwargs)),
-        replace=True,
-    )
-    register(
-        fallback_key,
-        lambda *args, **kwargs: fallback_calls.append((args, kwargs)),
-        replace=True,
-    )
-    try:
-        with target_verifier_production_q4_rowtile_session(True):
-            assert launch_gguf_linear_pair_silu(
-                weight_a,
-                weight_b,
-                x_ptr=100,
-                out_ptr=400,
-                rows=12,
-                in_features=5_120,
-                out_features=17_408,
-                backend="hip_gfx1151",
-                stream=7,
-                runtime="runtime-sentinel",
-            )
-    finally:
-        for key, fn in originals.items():
-            register(key, fn, replace=True)
-
-    assert candidate_calls == [
-        (
-            (100, 14, 14, 400, 12, 5_120, 17_408),
-            {"stream": 7, "runtime": "runtime-sentinel"},
-        )
-    ]
-    assert fallback_calls == []
 
 
 def test_gfx1151_qmicro_q8x2_rowbatch_quantizes_once(

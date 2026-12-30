@@ -26,6 +26,9 @@ PROMPTS = {
 }
 
 
+AUTO = -1
+
+
 def sensors() -> str:
     values = []
     for name, unit, scale in (("freq1_input", "MHz", 1e6), ("power1_average", "W", 1e6)):
@@ -34,11 +37,16 @@ def sensors() -> str:
     return " ".join(values)
 
 
+def label(depth: int) -> str:
+    return {0: "plain", AUTO: "default"}.get(depth, f"{depth} drafts")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("model")
     parser.add_argument("--parts", nargs="+", choices=("decode", "read", "image"), default=["decode"])
-    parser.add_argument("--depths", nargs="*", type=int, default=[1, 2, 3], help="draft depths compared with plain decoding")
+    parser.add_argument("--depths", nargs="*", type=int, default=[3, AUTO],
+                        help=f"draft depths compared with plain decoding; {AUTO} is the default, which the draft head varies")
     parser.add_argument("--prompts", nargs="+", choices=PROMPTS, default=list(PROMPTS))
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--context", type=int, default=262144)
@@ -53,7 +61,8 @@ def main() -> None:
 
     def run(prompt, tokens: int, depth: int):
         if depth:
-            llm.speculative_candidate_budget = depth
+            llm.speculative_candidate_budget_requested = None if depth == AUTO else depth
+            llm.speculative_candidate_budget = 3 if depth == AUTO else depth
         started = time.perf_counter()
         output, = llm.generate_detailed([prompt], SamplingParams(
             temperature=0, max_tokens=tokens, ignore_eos=True, speculative_mtp=bool(depth)))
@@ -75,18 +84,18 @@ def main() -> None:
                     line[depth] = f"{args.tokens / seconds:6.2f}"
                     totals[depth] = np.add(totals.get(depth, 0), (args.tokens, seconds, accepted, cycles))
                 same = "same tokens" if len(answers) == 1 else "TOKENS DIFFER"
-                print(f"{name:9s}", *(f"{depth or 'plain'}: {line[depth]}" for depth in arms), same, sensors(), flush=True)
+                print(f"{name:9s}", *(f"{label(depth)}: {line[depth]}" for depth in arms), same, sensors(), flush=True)
             for depth, (tokens, seconds, accepted, cycles) in totals.items():
                 cycle = f", {accepted / cycles:.3f} accepted and {1000 * seconds / cycles:.1f} ms per cycle" if cycles else ""
-                print(f"  {f'{depth} drafts' if depth else 'plain'}: {tokens / seconds:.2f} tok/s{cycle}", flush=True)
+                print(f"  {label(depth)}: {tokens / seconds:.2f} tok/s{cycle}", flush=True)
         if "read" in args.parts:
             text = "\n\n".join(path.read_text(errors="ignore") for path in sorted(Path(__file__).parents[1].glob("docs/*.md")))
             ids = [int(token) for token in generator.tokenize(text)]
             before, at = ids[:args.after], args.after
             if before:
-                seconds, _ = run(before, 1, 3)
+                seconds, _ = run(before, 1, AUTO)
                 print(f"read the first {len(before)}: {len(before) / seconds:.0f} tok/s {sensors()}", flush=True)
-            for depth in (0, 3, 3, 0):
+            for depth in (0, AUTO, AUTO, 0):
                 part, at = ids[at:at + args.read_tokens], at + args.read_tokens
                 if len(part) < args.read_tokens:
                     raise SystemExit(f"docs/ has only {len(ids)} tokens")

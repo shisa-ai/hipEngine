@@ -939,7 +939,7 @@ def test_attention_allocate_rejects_a_packed_view_of_the_wrong_width() -> None:
     )
     try:
         views = metadata.views(0)
-        with pytest.raises(ValueError, match="one int64 per state slot"):
+        with pytest.raises(ValueError, match="one int64 per row"):
             Qwen4ExpBatchAttentionState.allocate(
                 state_slots=SLOTS,
                 max_positions=MAX_POSITIONS,
@@ -1073,3 +1073,23 @@ def test_packed_metadata_upload_rejects_an_oversized_source_before_any_copy() ->
         assert len(runtime.copies) == copies_before
     finally:
         metadata.close()
+
+
+def test_a_check_admits_successive_rows_of_a_slot_and_a_step_does_not() -> None:
+    state, _ = _allocate(row_capacity=6)
+    try:
+        active = state.publish(state.validate_rows([2, 2, 2, 0, 3, 3], [7, 8, 9, 0, 255, 256], chains=True))
+        assert active.rows == 6 > state.state_slots
+        assert state.position_host.tolist() == [7, 8, 9, 0, 255, 256]
+        assert state.context_host.tolist() == [8, 9, 10, 1, 256, 257]
+        assert state.block_table_host[1].tolist() == state.block_host[2].tolist()
+        with pytest.raises(ValueError, match="appears twice"):
+            state.validate_rows([2, 2], [7, 8])
+        with pytest.raises(ValueError, match="does not follow"):
+            state.validate_rows([2, 2], [7, 9], chains=True)
+        with pytest.raises(ValueError, match="not next to each other"):
+            state.validate_rows([2, 0, 2], [7, 0, 8], chains=True)
+        with pytest.raises(ValueError, match="at most 6"):
+            state.validate_rows([2] * 7, list(range(7)), chains=True)
+    finally:
+        state.close()

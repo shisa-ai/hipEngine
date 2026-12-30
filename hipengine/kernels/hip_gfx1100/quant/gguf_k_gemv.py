@@ -2103,8 +2103,8 @@ def qwen4_exp_gr_down_inject_wmma_small_m(
     runtime: HipRuntime | None = None,
 ) -> None:
     """Small-M GR down+inject: WMMA split-K down plus shared FP32 inject GEMV."""
-    if not 2 <= rows <= 8 or width <= 0 or width % 32 or low_rank <= 0 or low_rank % 16:
-        raise ValueError("small-M GR down WMMA requires rows 2..8, width % 32, low_rank % 16")
+    if not 2 <= rows <= 16 or width <= 0 or width % 32 or low_rank <= 0 or low_rank % 16:
+        raise ValueError("small-M GR down WMMA requires rows 2..16, width % 32, low_rank % 16")
     if not 1 <= split_k <= 32 or split_k > width // 32:
         raise ValueError("small-M GR down WMMA split_k is outside the K block range")
     library = library or build_gguf_k_gemv(load=True)
@@ -2139,8 +2139,8 @@ def qwen4_exp_gr_up_mean_wmma_small_m(
     runtime: HipRuntime | None = None,
 ) -> None:
     """Small-M GR up+mix: WMMA up projection followed by the exact gated-mean epilogue."""
-    if not 2 <= rows <= 8 or branches != 4 or hidden <= 0 or hidden % 16:
-        raise ValueError("small-M GR up WMMA requires rows 2..8, four branches, hidden % 16")
+    if not 2 <= rows <= 16 or branches != 4 or hidden <= 0 or hidden % 16:
+        raise ValueError("small-M GR up WMMA requires rows 2..16, four branches, hidden % 16")
     if low_rank <= 0 or low_rank % 32:
         raise ValueError("small-M GR up WMMA requires low_rank % 32 == 0")
     runtime = runtime or get_hip_runtime()

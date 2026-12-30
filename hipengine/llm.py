@@ -2126,8 +2126,8 @@ def _resolve_speculative_owner(
     plugin's declared MTP provider, and a plugin that declares none refuses it
     by name. With neither, a plugin that declares a provider may discover the
     head shipped beside the target artifact, unless MTP serving is ``off``. A
-    plugin with a block drafter for this backend may name that one when there is
-    no head.
+    plugin with a block drafter may name that one when there is no head, or first
+    where it says that the block drafter is the faster one on this backend.
     """
 
     declared_provider = getattr(model_plugin, "speculative_mtp_provider", None)
@@ -2146,15 +2146,20 @@ def _resolve_speculative_owner(
         return provider, draft_model
     if speculative_mtp_serving == "off" or not declared_provider:
         return None, None
-    discover_head = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
-    discovered_head = discover_head(model) if callable(discover_head) else None
-    if discovered_head is not None:
-        return str(declared_provider), str(discovered_head)
-    discover_block = getattr(model_plugin, "resolve_block_draft", None)
-    block_draft = discover_block(model, backend=str(backend)) if callable(discover_block) else None
-    if block_draft is not None:
-        return str(model_plugin.speculative_provider_for(str(block_draft))), str(block_draft)
-    return None, None
+
+    def head():
+        discover = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
+        found = discover(model) if callable(discover) else None
+        return None if found is None else (str(declared_provider), str(found))
+
+    def block():
+        discover = getattr(model_plugin, "resolve_block_draft", None)
+        found = discover(model, backend=str(backend)) if callable(discover) else None
+        return None if found is None else (str(model_plugin.speculative_provider_for(str(found))), str(found))
+
+    prefers_block = getattr(model_plugin, "prefers_block_draft", None)
+    order = (block, head) if callable(prefers_block) and prefers_block(str(backend)) else (head, block)
+    return next((found for find in order if (found := find()) is not None), (None, None))
 
 
 def _generation_request(prompt_tuple: tuple[Any, ...], params: SamplingParams):

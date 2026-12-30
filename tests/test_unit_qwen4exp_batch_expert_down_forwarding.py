@@ -179,7 +179,8 @@ def test_step_keys_each_capture_on_the_expert_down_policy(monkeypatch):
              resolve_q4_iu8_layers(runner),
              resolve_q4_iu8_planes(runner), resolve_q4_iu8_risk_mult(runner),
              resolve_q4_iu8_exact(runner), resolve_q51_iu8_exact(runner),
-             resolve_q5k_iu8_exact(runner), 16.0, 16.0)
+             resolve_q5k_iu8_exact(runner), 16.0, 16.0,
+             runner.loom_q8_enabled, runner.verify_gr_decode_rows)
             + runner._q4_tile_policy() + runner._q8_tile_policy()
             + (runner._q4_dp4a_policy(width),)
             + (runner._production_moe_policy(width),))
@@ -236,7 +237,7 @@ def test_an_unbound_runner_forwards_every_parent():
     # or dropping to the output1 base.
     runner = object.__new__(Qwen4ExpGGUFBatchRunner)
     assert runner._expert_down_policy() == _capture_decisions(tuple(
-        UNBOUND_DEFAULTS[field] for field in POLICY_FIELDS)) + (frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        UNBOUND_DEFAULTS[field] for field in POLICY_FIELDS)) + (frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0, False, False)
     assert runner._expert_down_policy()[POLICY_FIELDS.index(CHAIN_GATE_FIELD)]
 
 
@@ -258,12 +259,12 @@ def test_the_policy_tuple_is_boolean_normalized():
     assert runner._expert_down_policy() == (
         True, False, True, False, False, True, False, True, True, False, False,
         resolve_expert_grid_policy(None), False, False, False,
-        False, True, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        False, True, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0, False, False)
     # The tuple is the capture key's tail, so its length is the contract a
     # reader of a recorded segment relies on.
     assert runner._expert_down_policy() == _capture_decisions(tuple(
         bool(getattr(runner, field)) for field in POLICY_FIELDS)) + (
-            frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+            frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0, False, False)
 
 
 # --- target/draft sharing: one publication, every owner reads it -------------
@@ -291,42 +292,3 @@ def test_an_unbound_generator_publishes_the_parents_to_a_late_clone():
     clone = _inherit_lane_decisions(SimpleNamespace(), SimpleNamespace())
     for field in POLICY_FIELDS:
         assert getattr(clone, field) is UNBOUND_DEFAULTS[field], field
-
-
-def test_the_mixed_pass_reads_the_rungs_from_the_shared_batch_runner():
-    # ``verify`` runs the draft and the target rows through the same batch
-    # owner, so the selection has to come from that owner rather than from a
-    # second copy on the pass.
-    import ast
-    import inspect
-    import textwrap
-
-    from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetPass
-
-    # ``verify`` is the execution entry and binds the batch's Q8_0 tile pair
-    # around the row work; the rung forwarding itself lives in ``_verify_rows``.
-    assert "self._verify_rows()" in inspect.getsource(
-        Qwen4ExpMixedTargetPass.verify)
-    tree = ast.parse(textwrap.dedent(
-        inspect.getsource(Qwen4ExpMixedTargetPass._verify_rows)))
-    forwarded: list[set[str]] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call)
-                and getattr(node.func, "id", None) == "_run_layer_ffn"):
-            continue
-        names = set()
-        for keyword in node.keywords:
-            if keyword.arg not in POLICY_FIELDS:
-                continue
-            value = keyword.value
-            assert isinstance(value, ast.Call), keyword.arg
-            assert getattr(value.func, "id", None) == "getattr", keyword.arg
-            assert getattr(value.args[0], "id", None) == "batch", keyword.arg
-            assert value.args[1].value == keyword.arg, keyword.arg
-            assert value.args[2].value is UNBOUND_DEFAULTS[keyword.arg], (
-                keyword.arg)
-            names.add(keyword.arg)
-        forwarded.append(names)
-    assert forwarded, "the pass no longer calls the layer FFN"
-    for names in forwarded:
-        assert names >= set(POLICY_FIELDS), names

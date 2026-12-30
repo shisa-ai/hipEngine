@@ -112,6 +112,12 @@ libraries, 2026-12-18) against the pinned snapshot above:
   batched-versus-serial resident AR/MTP generation and radix prefix reuse).
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
+- Drafting on 2026-12-29 (`gfx1151`): a lone request drafts up to five tokens by the
+  head's own probability and copies up to seven where text repeats. The server drafts
+  for requests that do not ask while at most two run. Served alone: Nano 49.4 -> 66.2
+  tok/s, ternary Flash 15.6 -> 28.4
+  ([measurements](../../benchmarks/experiments/2026-12-29-nemochonk-unasked-drafts-w8Jd5TnGq3Ra.md),
+  [how it works](../reference/DRAFTING.md)).
 - Exact LM-head screening (`acc186435`): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16
@@ -549,8 +555,13 @@ and MTP token IDs match per prompt. Outputs differ from the earlier
 `2026-12-19-nemochonk-mtp-bench-full-{ar,mtp}.json` run (1,551 tokens, AR
 26.81 tok/s, MTP 32.62 tok/s), which is retained as history.
 
+Since 2026-12-29 the draft head's probabilities choose the depth of a lone request, one
+to five drafts instead of three. On `gfx1151`, six prompts of 128 tokens each
+(`scripts/bench_nemochonk_flash.py`, context 8192): 49.46 tok/s plain, 59.74 with
+three drafts, 62.77 with the default, same tokens.
+
 Rejected MTP policy experiments (recorded in `benchmarks/EXPERIMENTS.md`):
-draft-confidence gating from the fused W8 draft head's top-1 logit (mixed
+draft-confidence gating from the fused W8 draft head's top-1 logit, which is no probability (mixed
 prompt A/B slightly slower overall, 29.12 to 28.94 tok/s); context-length-only
 depth thresholds (4K-32K probes showed no monotonic rule; acceptance path
 dominates); and depth 4-5 or tree speculation (depth 4-5 slower than depth 3

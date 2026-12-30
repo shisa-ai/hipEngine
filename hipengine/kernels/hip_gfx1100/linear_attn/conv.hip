@@ -1107,7 +1107,54 @@ __global__ void qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel(
   out[row * channels + channel] = silu_f32(acc);
 }
 
+// The check of several requests in one pass: row r is successive token r - first of
+// its request, and no launch before the commit writes live state.
+//
+// The decode convolution of every row, in its order of operations: a value
+// from before the request's first row comes from its history. Also keeps the
+// inputs, which are all that the commit needs.
+__global__ void qwen4_exp_linear_attn_conv_chains_f32_kernel(
+    const float* __restrict__ hidden_states, const float* __restrict__ conv_state,
+    const float* __restrict__ conv_weight, float* __restrict__ out,
+    float* __restrict__ inputs, const int4* __restrict__ rows, int64_t channels,
+    int kernel_size) {
+  const int64_t row = blockIdx.y;
+  const int64_t channel = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (channel >= channels) return;
+  const int64_t first = rows[row].x;
+  const float* history = conv_state +
+      (rows[row].y * channels + channel) * kernel_size;
+  const float* weight = conv_weight + channel * kernel_size;
+  const float newest = hidden_states[row * channels + channel];
+  float acc = 0.0f;
+  for (int i = 0; i < kernel_size - 1; ++i) {
+    const int64_t source = row - (kernel_size - 1) + i;
+    const float value = source >= first
+        ? hidden_states[source * channels + channel]
+        : history[kernel_size + (source - first)];
+    acc += value * weight[i];
+  }
+  acc += newest * weight[kernel_size - 1];
+  out[row * channels + channel] = silu_f32(acc);
+  inputs[row * channels + channel] = newest;
+}
+
 }  // namespace
+
+extern "C" int hipengine_qwen4_exp_linear_attn_conv_chains_f32(
+    const float* hidden_states, const float* conv_state, const float* conv_weight,
+    float* out, float* inputs, const int4* row_table, int64_t rows,
+    int64_t channels, int64_t kernel_size, hipStream_t stream) {
+  if (!hidden_states || !conv_state || !conv_weight || !out || !inputs || !row_table ||
+      rows <= 0 || rows > 65535 || channels <= 0 || kernel_size <= 0 || kernel_size > 1024) {
+    return hipErrorInvalidValue;
+  }
+  qwen4_exp_linear_attn_conv_chains_f32_kernel<<<
+      dim3((channels + 255) / 256, rows), 256, 0, stream>>>(
+      hidden_states, conv_state, conv_weight, out, inputs, row_table, channels,
+      static_cast<int>(kernel_size));
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_qwen4_exp_linear_attn_conv_decode_indexed_f32(
     const float* hidden_states,

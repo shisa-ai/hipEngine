@@ -86,6 +86,7 @@ from hipengine.speculative.accounting import (
     speculative_output_accounting,
 )
 from hipengine.generation.speculative_controls import ControlSupport
+from hipengine.speculative.draft_policy import COPIED_DRAFTS, ChainPolicy, CopyDrafts, top_probability
 from hipengine.speculative.registry import (
     QUANT_AGNOSTIC,
     SpeculativeProviderConfig,
@@ -105,6 +106,8 @@ _MAX_CANDIDATES = 8
 # The depth an omitted caller gets. The adapter accepts 1.._MAX_CANDIDATES; the
 # registration carries this default so server capability reads need no load.
 _DEFAULT_CANDIDATE_BUDGET = 4
+# How deep a request drafts at the default depth, from the probabilities of the head.
+_CHAIN = ChainPolicy(draft_on=0.7, check=0.5)
 
 
 @dataclass(frozen=True)
@@ -127,7 +130,8 @@ class Gemma4MTPOperation:
     token: int = 0
     hidden_row: int = -1
     budget: int = 0
-    select: Any = None
+    select: Any = None  # The token drafted from a row of the head, or None to end the draft without it.
+    goes_on: Any = None  # Whether to draft a further token.
     output: GenerationOutput | None = None
     terminal: bool = False
 
@@ -253,13 +257,20 @@ class Gemma4MTPTextProvider:
         )
         return self._drafter
 
+    @property
+    def max_drafts(self) -> int:
+        """Most drafts of one check: the text and the head choose how many at the default depth."""
+
+        free = getattr(self.target_generator, "speculative_candidate_budget_is_default", False)
+        return max(self.candidate_budget, COPIED_DRAFTS) if free else self.candidate_budget
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "provider_name": self.provider_name,
             "attachment_mode": "model_attached",
             "supported_modes": ["verify_chain"],
             # The verify forwards the sampled token plus every draft.
-            "max_verifier_rows": self.candidate_budget + 1,
+            "max_verifier_rows": self.max_drafts + 1,
             "transaction_mode": "batched_exact_target_verify",
             "strict_fallback": "target_ar",
             "candidate_budget": self.candidate_budget,
@@ -321,7 +332,8 @@ class Gemma4MTPTextProvider:
             drafter.runner = operation.runner
             drafter.max_drafts = operation.budget
             return drafter.draft(operation.token, hidden_row=operation.hidden_row,
-                                 select=operation.select)
+                                 select=operation.select,
+                                 **({} if operation.goes_on is None else {"goes_on": operation.goes_on}))
         return operation.runner.forward(
             operation.tokens,
             logits_rows=len(operation.tokens) if operation.kind == "verify" else 1,
@@ -449,6 +461,9 @@ class Gemma4MTPTextProvider:
                 accounting=accounting,
             )
 
+        free = candidate_budget > 0 and self.max_drafts > self.candidate_budget
+        copies = CopyDrafts(token_ids, sampled=not sampler.greedy, tokenizer=tokenizer) if free else None
+        policy = _CHAIN if free else None
         yield Gemma4MTPOperation("commit", runner, output=output(),
                                 terminal=reason == "stop" or len(generated) >= request.max_tokens)
         while len(generated) < request.max_tokens and reason != "stop":
@@ -461,13 +476,24 @@ class Gemma4MTPTextProvider:
             # construction, and `remaining == 1` falls through to a zero-draft
             # cycle, which is a plain single-token verify.
             budget = min(candidate_budget, remaining - 1)
+            copied = () if copies is None else copies.propose(generated, min(self.max_drafts, remaining - 1))
+            if len(copied) < budget:
+                copied = ()
+            if not copied and policy is not None:
+                budget = min(policy.max_drafts, remaining - 1)
+            chain = 1.0
             start_position = int(runner.position)
 
             proposal_started = time.perf_counter()
             draft_laws: list[Gemma4Distribution] = []
             controls_before_cycle = sampler.checkpoint_controls()
 
-            def propose(head_logits: np.ndarray) -> int:
+            def propose(head_logits: np.ndarray) -> int | None:
+                nonlocal chain
+                if policy is not None:
+                    chain *= top_probability(head_logits)
+                    if not policy.keeps(chain):
+                        return None
                 # The law is the request's own sampler applied to the head's
                 # row, conditioned on the drafts before it. A sampled request
                 # draws its draft from that law. A greedy request's law is
@@ -485,16 +511,23 @@ class Gemma4MTPTextProvider:
                 sampler.observe(drafted)
                 return drafted
 
-            drafts = (yield Gemma4MTPOperation(
-                "draft", runner, token=token, hidden_row=seed_row, budget=budget, select=propose
-            )) if budget > 0 else []
-            # The drafts were observed only to condition the next draft's law;
-            # the accept walk observes the ones it keeps.
-            for drafted in reversed(drafts):
-                sampler.unobserve(drafted)
+            if copied:
+                # The head keeps nothing between drafts, so it misses nothing. A copy is
+                # certain of its tokens: a sampled one is taken with the target's probability.
+                drafts = list(copied)
+                draft_laws.extend(Gemma4Distribution.point_mass(drafted) for drafted in drafts)
+            else:
+                drafts = (yield Gemma4MTPOperation(
+                    "draft", runner, token=token, hidden_row=seed_row, budget=budget, select=propose,
+                    goes_on=None if policy is None else lambda: policy.goes_on(chain, len(draft_laws)),
+                )) if budget > 0 else []
+                # The drafts were observed only to condition the next draft's law;
+                # the accept walk observes the ones it keeps.
+                for drafted in reversed(drafts):
+                    sampler.unobserve(drafted)
             sampler.restore_controls(controls_before_cycle)
             proposal_ms = record("proposal", proposal_started)
-            if not drafts and budget > 0:
+            if not drafts and budget > 0 and policy is None:
                 break
 
             # One forward for the whole draft. `drafts[i]` is tested against
@@ -558,6 +591,8 @@ class Gemma4MTPTextProvider:
                         f"token is {consumed}"
                     )
             sampler.observe(token)
+            if copied:
+                copies.observe(accepted)
             accept_ms = record("accept", accept_started)
             committed = [*drafts[:accepted], token]
             observed_tokens = list(committed)

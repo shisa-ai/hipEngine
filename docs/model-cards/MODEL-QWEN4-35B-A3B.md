@@ -23,15 +23,23 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
   up experts, Q6_K / Q5_K down experts, Q8_0 dense weights, IQ4_NL token
   embedding, Q6_K output head
 - shard 2: the n-gram table only (`per_layer_token_embd.weight`, IQ4_NL)
-- optional: a Q8 MTP head or, on `gfx1100`, a matching DFlash2 GGUF
+- optional: a Q8 MTP head or a matching DFlash2 GGUF
 - optional: a BF16 vision encoder (untested for this model)
 
-An MTP head in the repository's `MTP` folder, or beside the target, is loaded
-without options. To draft with DFlash2 on `gfx1100`, pass its file as `draft_model`
-to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
+A drafter in the repository's `MTP` folder, beside the target, or in a nearby folder
+named after `MTP` or `DFlash` is loaded without options. To choose one, pass its file as
+`draft_model` to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
 `SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
-`gfx1151` also drafts requests that do not ask for it, while they run alone: greedy
-ones, and any with tools or a JSON schema. On `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
+`gfx1151` also drafts requests that do not ask for it: greedy ones, and any with tools or a
+JSON schema. Several draft side by side, and each pass leaves out those whose drafts do not
+pay for all. On `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
+
+On `gfx1151` DFlash2 is loaded first where both files are there; on `gfx1100` the head is.
+On a Radeon 8060S (`gfx1151`) with UD-Q4_K_XL, DFlash2 decodes 12 % faster than the head on
+short prompts, 5 to 8 % faster behind 1,000 to 3,000 tokens and as fast behind 8,000. It sees
+only the last 2,048 tokens, so answers about a document of 4,000 tokens or more decode 7 to
+11 % slower, although they start sooner. For those, pass the head as `draft_model`
+([measurements](../../benchmarks/experiments/2026-12-29-qwen4-drafter-crossover-Hn2vC8sYpD4m.md)).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of

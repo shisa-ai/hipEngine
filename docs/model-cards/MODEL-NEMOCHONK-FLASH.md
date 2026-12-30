@@ -31,15 +31,21 @@ separate files, made by others from Mistral's checkpoint:
 
 | File | Size | Adds |
 | --- | ---: | --- |
-| [MTP](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) (BF16, experts MXFP4) | 6.5 GB | up to three drafts per step |
+| [MTP](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) (BF16, experts MXFP4) | 6.5 GB | one to five drafts per step |
 | [mmproj](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF), BF16 | 3.4 GB | images in any message |
 
 Put them in the model's folder, or in a folder beside it whose name says `MTP` or
 `mmproj`. They are found by their contents. `--vision-model` names a vision
-file elsewhere. On `gfx1151` the server drafts a greedy request while it runs
-alone. Others draft when they ask for it with `"speculative_mtp": true`
+file elsewhere. On `gfx1151` the server drafts greedy requests while at most two
+run. Others draft when they ask for it with `"speculative_mtp": true`
 (`SamplingParams(speculative_mtp=True)`), except those with tools or a JSON schema.
-Prompts with images draft too. Greedy output was the same with and without it in every run.
+Prompts with images draft too. A lone greedy request gave the same text with and without
+it in every run. Two at once sometimes part from the plain text where two tokens are almost
+equally likely: 0.05 nats apart in the cases we looked at.
+
+A lone request drafts on while the draft head finds its drafts likely, and stops at
+one when it does not. Requests that generate together, and an explicit
+`--speculative-candidate-budget` (at most 3), use a fixed depth.
 
 For one user, pin one slot and let the server size the context:
 
@@ -49,14 +55,24 @@ hipengine serve --model /models/gguf/TernaryNet-T-NemoChonk-Flash-422B \
 ```
 
 Check `context.effective_max_context_tokens` on `/ready` for the selected
-length. The measurements below used an explicit `--max-context-tokens 262144`
-instead. That setting bypasses the memory check.
+length. An explicit `--max-context-tokens` bypasses the memory check.
 
-Measured 2026-12-29 at `03a3d6064` on the same machine with the
+Measured 2026-12-29 on a Strix Halo desktop at about 2.9 GHz and
+140 W, one greedy request through the served loop, context 32,768 or less:
+
+| Workload | Plain | Three drafts | Default depth |
+| --- | ---: | ---: | ---: |
+| Decode, twelve prompts, 256 tokens each | not run | 24.99 tok/s | 26.32 tok/s |
+| Decode, six of them, 128 tokens each | 15.65 tok/s | 26.37 tok/s | not run |
+| Reading 8,192 tokens | 601 tok/s | 551 tok/s | same |
+
+The default depth was faster on 11 of the 12 prompts and 2.7% slower on the arithmetic one.
+
+The laptop measurements used the same chip with `--max-context-tokens 262144`.
+They ran on 2026-12-29 at `03a3d6064` with the
 [benchmark script](../../scripts/bench_nemochonk_flash.py)'s prompts, arms
 alternating. The profile was `accelerator-performance`, but the chip was held to
-45 W and the GPU to about 1.4 GHz. Compare these rates only with each other, not
-with those under [Speed](#speed):
+45 W and the GPU to about 1.4 GHz. Compare these rates only with each other:
 
 | One request, greedy | Plain | Three drafts |
 | --- | ---: | ---: |

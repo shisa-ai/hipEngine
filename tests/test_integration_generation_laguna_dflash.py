@@ -97,6 +97,7 @@ class _Cycle:
     prefill_chunk_size = 3
     events: list[str] = []
     sequence = (10, 11, 24, 13)
+    max_copied = 7
 
     def __init__(self, target, drafter) -> None:
         self.target = target
@@ -110,7 +111,7 @@ class _Cycle:
         self.index = 1
         return SimpleNamespace(next_token_id=self.sequence[0], next_token_logit=1.0)
 
-    def run_cycle(self, root_token_id, *, remaining_decode, stop_token_ids=()):
+    def run_cycle(self, root_token_id, *, remaining_decode, stop_token_ids=(), copied=()):
         assert int(root_token_id) == int(self.sequence[self.index - 1])
         stops = set(int(token) for token in stop_token_ids)
         visible = []
@@ -527,3 +528,24 @@ def test_laguna_dflash_provider_rejects_missing_drafter_budget_and_sampling_befo
     with pytest.raises(NotImplementedError, match="raw greedy"):
         list(provider.stream_detailed(_request(eos_token_id=2)))
     assert target.prepared == 0
+
+
+@pytest.mark.parametrize("default, adaptive, most", [(True, True, 7), (False, True, 4), (True, False, 4)])
+def test_laguna_copies_no_more_tokens_than_were_asked_for(tmp_path, default, adaptive, most):
+    from hipengine.generation.laguna_dflash import LagunaDFlashTextProvider
+    from hipengine.speculative.draft_policy import CopyDrafts
+
+    model, _, drafter = _model_files(tmp_path)
+    target = SimpleNamespace(model_path=model, speculative_candidate_budget_is_default=default)
+    provider = LagunaDFlashTextProvider(target, SpeculativeProviderConfig(
+        provider="dflash", draft_model=drafter, candidate_budget=4, adaptive_depth=adaptive))
+    checked = []
+
+    def run_cycle(root, *, copied, remaining_decode, stop_token_ids):
+        checked.append(tuple(copied))
+        return SimpleNamespace(target_result=SimpleNamespace(accepted_draft_count=len(copied)))
+
+    cycle = SimpleNamespace(max_copied=7, run_cycle=run_cycle)
+    text = tuple(range(100, 160))
+    provider._run_cycle(cycle, CopyDrafts(text), text[39], list(text[:40]), 20, ())
+    assert checked == [text[40:40 + most]]
