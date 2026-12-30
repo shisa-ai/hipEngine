@@ -6099,6 +6099,11 @@ def test_laguna_kv_owner_defaults_bounded_split_workspace_and_retains_rollback()
         context_length=4096,
         sliding_window=512,
     ) == (127, 65)
+    # The kernels for fewer tokens hold no more than 4,096 positions, however few are live.
+    for backend in ("hip_gfx1100", "hip_gfx1151"):
+        for context_length in (4097, 262_144):
+            assert resolve_laguna_split_thresholds(
+                backend, context_length=context_length, sliding_window=512) == (1, 65)
     assert resolve_laguna_swa_split_tile16_threshold(
         "hip_gfx1100", sliding_window=512
     ) == 257
@@ -6834,3 +6839,67 @@ def test_laguna_kv_owner_defaults_bounded_split_workspace_and_retains_rollback()
             runtime=_FakeRuntime(),
             swa_split_tile16_min_live=513,
         )
+
+
+@pytest.mark.skipif(not _gfx1151_available(), reason="requires gfx1151")
+@pytest.mark.parametrize("gated", [False, True])
+def test_a_context_beyond_4096_attends_to_any_number_of_live_tokens(gated) -> None:
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc)
+    from hipengine.kernels.hip_gfx1100.attention.laguna_kv import build_laguna_kv_attention
+    from hipengine.loading.materialize import float_array_to_bf16_bits
+    from hipengine.quant.gguf import bf16_to_float32
+    from hipengine.runtime.laguna_kv import allocate_laguna_kv_cache
+
+    runtime = get_hip_runtime()
+    library = build_laguna_kv_attention(load=True, require_cached=_require_cached_build())
+    config = SimpleNamespace(
+        block_count=1, layer_types=(FULL_ATTENTION,), head_counts=(48,), head_count_kv=8,
+        key_length=128, value_length=128, sliding_window=512)
+    cache = allocate_laguna_kv_cache(config, context_length=8192, backend="hip_gfx1151", runtime=runtime)
+    rng = np.random.default_rng(0x4097)
+    total = 5000
+    keys, values = (rng.normal(0.0, 0.3, size=(total, 8, 128)).astype(np.float32) for _ in range(2))
+    query, gate = rng.normal(0.0, 0.3, size=(48, 128)).astype(np.float32), rng.normal(size=48).astype(np.float32)
+    held_keys, held_values = (bf16_to_float32(float_array_to_bf16_bits(x)) for x in (keys, values))
+    buffers = []
+
+    def upload(host):
+        buffers.append(malloc(host.nbytes, runtime=runtime))
+        copy_host_to_device(buffers[-1], host_array_ptr(host), host.nbytes, runtime=runtime)
+        return buffers[-1]
+
+    try:
+        query_device, gate_device = upload(query), upload(gate)
+        out, gated_out = upload(np.zeros_like(query)), upload(np.zeros(query.shape, dtype=np.uint16))
+        written = 0
+        for live in (1, 2, 5, 126, 127, 600, 4096, 4097, total):
+            while written < live - 1:
+                rows = min(128, live - 1 - written)
+                key_rows, value_rows = (np.ascontiguousarray(x[written:written + rows]) for x in (keys, values))
+                cache.prepare_rows(tuple(range(written, written + rows)))
+                cache.append_rows(0, upload(key_rows).ptr, upload(value_rows).ptr, rows, library=library)
+                cache.commit_rows()
+                written += rows
+            last = [upload(np.ascontiguousarray(x[written])).ptr for x in (keys, values)]
+            cache.prepare_position(written)
+            cache.append(0, *last, library=library)
+            written += 1
+            fused = cache.attend(
+                0, query_device.ptr, out.ptr, library=library,
+                **(dict(gate_ptr=gate_device.ptr, gated_out_ptr=gated_out.ptr) if gated else {}))
+            assert fused == gated
+            runtime.device_synchronize()
+            actual = np.empty_like(query)
+            copy_device_to_host(host_array_ptr(actual), out, actual.nbytes, runtime=runtime)
+            grouped = query.reshape(8, 6, 128)
+            scores = np.einsum("gqd,tgd->gqt", grouped, held_keys[:live], dtype=np.float64) * 128**-0.5
+            weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+            weights /= weights.sum(axis=-1, keepdims=True)
+            expected = np.einsum("gqt,tgd->gqd", weights, held_values[:live]).reshape(48, 128)
+            np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-5, err_msg=f"{live} live tokens")
+    finally:
+        for buffer in buffers:
+            free(buffer, runtime=runtime)
+        cache.free()

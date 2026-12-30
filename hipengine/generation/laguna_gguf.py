@@ -34,7 +34,6 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.kernels.backends import resolve_backend
-from hipengine.kernels.hip_gfx1100.attention.laguna_kv import LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT
 from hipengine.kvcache.prefix_store import (
     PREFIX_CACHE_DEFAULT,
     prefix_cache_diagnostics,
@@ -46,6 +45,7 @@ from hipengine.loading.laguna_gguf_materialize import (
     LagunaGGUFResidentWeights,
     materialize_laguna_gguf_weights,
 )
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
 from hipengine.tokenization.gguf import LagunaGGUFTokenizer
 
@@ -117,14 +117,12 @@ class LagunaGGUFGenerator:
                 "Laguna public generation is currently registered only for hip_gfx1151"
             )
         config = laguna_gguf_config_from_metadata(self.weight_index)
-        # The global attention kernels hold at most this many positions.
-        longest = min(config.context_length, LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT)
-        self.context_length = longest if self.context_length is None else int(self.context_length)
+        longest = int(config.context_length)
+        self.context_length = (
+            self._default_context(config) if self.context_length is None else int(self.context_length)
+        )
         if not 0 < self.context_length <= longest:
-            raise ValueError(
-                f"Laguna context_length must be within [1, {longest}]: its global attention "
-                f"kernels support at most {LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT} positions"
-            )
+            raise ValueError(f"Laguna context_length must be within [1, {longest}], the model's own length")
         self.tokenizer = LagunaGGUFTokenizer.from_gguf_info(self.weight_index)
         self.chat_reasoning_parser = PoolsideV1ReasoningParser(self.tokenizer)
         self.chat_tool_parser = PoolsideV1ToolParser()
@@ -247,6 +245,17 @@ class LagunaGGUFGenerator:
             tools=tools,
             enable_thinking=enable_thinking,
             add_generation_prompt=bool(add_generation_prompt),
+        )
+
+    def _default_context(self, config: Any) -> int:
+        # Sliding layers keep only their window. Every slot has a history of its own.
+        per_token = sum(
+            2 * config.head_count_kv * (config.key_length + config.value_length)
+            for layer in config.layer_types if layer == "full_attention"
+        )
+        return default_context_length(
+            config.context_length, per_token * max(1, int(self.server_plain_ar_max_active_requests)),
+            weight_file_bytes(self.model_path), at_least=min(4096, int(config.context_length)),
         )
 
     def prepare(

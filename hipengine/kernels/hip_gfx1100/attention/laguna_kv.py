@@ -597,6 +597,7 @@ _SYMBOL_SWA_UNION_SOFTMAX_WAVE_ROWS_F32 = (
 _LAGUNA_KV_HEADS = 8
 _LAGUNA_HEAD_DIM = 128
 _GLOBAL_BLOCK_SIZE = 256
+# For the kernels that keep a score per position in shared memory. The split and online ones have no such limit.
 LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT = 4096
 
 

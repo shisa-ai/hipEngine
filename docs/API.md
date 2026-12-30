@@ -461,8 +461,7 @@ budget controls, forced/suppressed tool controls, structured processors, custom
 EOS policy, non-BF16 KV, another provider, or another budget fail closed before
 resident target/drafter allocation. Token/string stops remain supported. The capabilities manifest
 reports this under `sampling.speculative`. Drafting is slower than plain
-decoding on this model, so it runs only when a request asks for it. Laguna
-serves at most 4,096 tokens of context, with or without drafting.
+decoding on this model, so it runs only when a request asks for it.
 
 ### Several models
 

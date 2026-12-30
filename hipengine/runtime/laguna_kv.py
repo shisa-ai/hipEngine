@@ -16,6 +16,7 @@ from hipengine.kernels.backends import (
     backend_package_capability,
     load_backend_kernel_package,
 )
+from hipengine.kernels.hip_gfx1100.attention.laguna_kv import LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.runtime.laguna_prefill_policy import (
     LagunaCachedPrefillPolicy, resolve_laguna_cached_prefill_policy,
@@ -2544,6 +2545,9 @@ def resolve_laguna_split_thresholds(
     )
     parsed_global = None if global_default is None else int(global_default)
     parsed_swa = None if swa_default is None else int(swa_default)
+    if parsed_global is not None and context > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
+        # The kernels for few live tokens keep a score for the whole context in shared memory.
+        parsed_global = 1
     return (
         parsed_global if parsed_global is not None and parsed_global <= context else None,
         parsed_swa if parsed_swa is not None and parsed_swa <= window else None,
