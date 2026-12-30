@@ -406,6 +406,22 @@ Each layout ran against its own control in two `fast` sessions with the drafter 
 | [Two](../../benchmarks/experiments/2026-12-30-glimmer-code-pair-snjeNbFTPJTs.md) | 43.778 → 43.722 | 0.131% | 27.053 → 27.225 |
 | [Four](../../benchmarks/experiments/2026-12-30-glimmer-code-quad-m9h50HlJuwbu.md) | 43.914 → 43.802 | 0.239% | 27.049 → 27.923 |
 
+### Select draft candidates from BF16 logits
+
+**No selector alone cleared the 0.30% wall-time floor.** The fastest full run split each vocabulary row into chunks of 8,192, selected the best 16 entries per chunk directly from BF16 and merged those lists. Equal scores keep the original thread order, then token index. This avoided the full FP32 conversion without changing any of the 42 outputs or 1,179 rounds.
+
+| Entries per chunk | Selector projection | Draft head end to edge scores (µs) | Wall (s) | Median paired gain |
+| --- | --- | ---: | ---: | ---: |
+| Control at `2163293d29` | Separate | 224.3 | 43.999 | — |
+| [4,096](../../benchmarks/experiments/2026-12-30-glimmer-candidates-t16-RkqSbtbh5Oee.md) | Separate | 125.6 | 43.906 | 0.205% |
+| [4,096](../../benchmarks/experiments/2026-12-30-glimmer-candidates-p16-OFNWTWdTvDVV.md) | Concurrent | 111.3 | 43.908 | 0.191% |
+| [8,192](../../benchmarks/experiments/2026-12-30-glimmer-candidates-t32-XyvRI32ACJWN.md) | Separate | 123.0 | 43.903 | 0.213% |
+| [8,192](../../benchmarks/experiments/2026-12-30-glimmer-candidates-p32-ENy9H342pd2h.md) | Concurrent | 110.4 | 43.903 | 0.205% |
+| [16,384](../../benchmarks/experiments/2026-12-30-glimmer-candidates-t64-OG9UZu30mTWL.md) | Separate | 137.4 | 43.917 | 0.200% |
+| [16,384](../../benchmarks/experiments/2026-12-30-glimmer-candidates-p64-qMAYS3zsLKMy.md) | Concurrent | 122.5 | 43.911 | 0.198% |
+
+Running the selector projection alongside the scan saved another 12.6 µs at 8,192 entries in the warm HIP code trace, but did not improve full PM4 requests. The simpler separate projection saved 83.5 µs per draft in decode across both prompt sets. The full workload needed 119.2 µs per draft. All six variants won all three passes, so the separate 8,192-entry scan is worth testing alongside batched draft cache updates.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
