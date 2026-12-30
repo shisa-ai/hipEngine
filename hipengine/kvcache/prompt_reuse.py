@@ -216,6 +216,14 @@ class PromptRun:
 
         return [] if self._sparse is None else self._sparse.plan(ends, self._state.size, self._reuse.budget)
 
+    def caught_up(self) -> None:
+        """A late part reached the restored boundary. The session won't cross it again."""
+
+        with self._reuse._lock:
+            entry = self._reuse._store.peek(self._names.get(self.start))
+            if entry is not None:
+                self._reuse._add_late(self._state, entry, self.start - self._state.step, self.start)
+
     def done(self, end: int, answer: Answer | None = None) -> None:
         """The prefill has reached ``end``. ``answer`` is what the model answered to the whole prompt."""
 

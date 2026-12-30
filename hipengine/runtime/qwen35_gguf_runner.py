@@ -19810,6 +19810,17 @@ class Qwen35GGUFResidentSession:
         ):
             yield
 
+    @contextmanager
+    def _packed_prefill_projections(self):
+        """Bind the projections used by packed target layers and their live NextN sink."""
+
+        with (
+            launch_decision_session(getattr(self, "launch_decision_owner", None)),
+            wmma_prefill_session(self.use_wmma_prefill),
+            gemv_decode_session(self.use_gemv_decode),
+        ):
+            yield
+
     def _q6_dp4a_grouped_target_context(self, scratch, *, request_count: int):
         """Expose the C8-P4 grouped-dp4a q8_1 workspace to the Q6 decode."""
 
@@ -24634,7 +24645,7 @@ class Qwen35GGUFResidentSession:
             layer_recurrent_states=packed_state.layer_recurrent_states,
         )
         full_kv_row_nbytes = self._packed_full_kv_row_nbytes()
-        with launch_decision_session(getattr(self, "launch_decision_owner", None)), wmma_prefill_session(self.use_wmma_prefill), gemv_decode_session(self.use_gemv_decode):
+        with self._packed_prefill_projections():
             for layer_id in range(layer_start, layer_end):
                 layer_type = state.layer_types[layer_id]
                 for entry in chunk_plans:
@@ -24933,9 +24944,11 @@ class Qwen35GGUFResidentSession:
             for slot_index in range(len(session_tuple))
         ]
 
-    def _packed_prompt_gdn_scratch(self, scratch):
-        """Select the frozen prompt variant without changing shared verifier state."""
+    def _packed_prompt_gdn_scratch(self, scratch, *, sinks=()):
+        """Keep the plain prompt recurrence when a sink only records rows for later."""
         if not getattr(scratch, "gdn_c1_prompt_rowsplit", False):
+            return scratch
+        if any(sink is not None and not getattr(sink, "capture_only", False) for sink in sinks):
             return scratch
         owner = getattr(self, "_resident_batch_owner", None) or self
         if (
@@ -25273,8 +25286,8 @@ class Qwen35GGUFResidentSession:
             copy_kv=not slot_local_full_prefill,
         )
         packed_scratch = packed_scratch_base.for_packed_verify_layout(layout, runtime=runtime, stream=stream)
-        if not return_hidden_seeds and not any(sink is not None for sink in sink_tuple):
-            packed_scratch = self._packed_prompt_gdn_scratch(packed_scratch)
+        if not return_hidden_seeds:
+            packed_scratch = self._packed_prompt_gdn_scratch(packed_scratch, sinks=sink_tuple)
         linear_state_plan = _packed_ar_prefill_linear_state_plan(layout)
         prefix_snapshot = None
         if len(session_tuple) == 1 and int(layout.slot_count) == 1:
@@ -25331,7 +25344,7 @@ class Qwen35GGUFResidentSession:
             layer_recurrent_states=packed_state.layer_recurrent_states,
         )
         full_kv_row_nbytes = self._packed_full_kv_row_nbytes()
-        with launch_decision_session(getattr(self, "launch_decision_owner", None)), wmma_prefill_session(self.use_wmma_prefill), gemv_decode_session(self.use_gemv_decode):
+        with self._packed_prefill_projections():
             for layer_id, layer_type in enumerate(self.runner.weights.config.layer_types):
                 last_tail_skip = bool(skip_last_tail and layer_id == last_layer_id)
                 if layer_type == LINEAR_ATTENTION:

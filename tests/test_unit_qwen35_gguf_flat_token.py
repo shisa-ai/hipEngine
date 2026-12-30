@@ -198,6 +198,27 @@ def test_qwen35_flat_token_batch_runs_prefill_and_decode_rows_together(monkeypat
     assert runner._last_flat_token_plan["prefill_final"] is False
 
 
+def test_flat_token_batch_captures_only_the_prefill_rows_for_later_drafting(monkeypatch):
+    runner = _runner(monkeypatch)
+    prefill, decode, prefill_work, decode_work = _rows(runner)
+    sink = object()
+    owner = runner._packed_execution_owner(runner._prefill_session)
+    runner._plain_prompt_sink = lambda row: sink if row is prefill else pytest.fail("decode row captured")
+    seen = {}
+
+    def packed(prompts, **kwargs):
+        seen.update(kwargs)
+        return [SimpleNamespace(token_id=7), SimpleNamespace(token_id=8)]
+
+    owner.prefill_batch_native = packed
+    result = runner.flat_token_batch(prefill_work, decode_work, commit=True)
+    assert result[0].token_id == 8
+    assert seen["target_hidden_chunk_sinks"] == (sink, None)
+    assert seen["target_hidden_request_ids"] == (prefill.request_id, decode.request_id)
+    assert seen["target_hidden_chunk_starts"] == (0, 0)
+    assert seen["finish_target_hidden_sinks"] is False
+
+
 def test_qwen35_flat_token_batch_declines_strict_and_malformed_shapes(monkeypatch) -> None:
     runner = _runner(monkeypatch, profile="strict")
     prefill_row, decode_row, prefill_work, decode_work = _rows(runner)

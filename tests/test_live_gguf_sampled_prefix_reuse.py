@@ -9,6 +9,7 @@ rounds differently from the same tokens inside a longer one.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +37,8 @@ PLAIN = {"speculative_mtp": False}
 # Who fills the cache, and who reuses it. Penalties count the whole prompt, cached or not.
 KINDS = {
     "drafting": (SAMPLED, RESEEDED),
+    "plain then drafting": (PLAIN, {"speculative_mtp": True}),
+    "sampled plain then drafting": ({**SAMPLED, **PLAIN}, {**RESEEDED, "speculative_mtp": True}),
     "greedy, then sampled": (PLAIN, {**RESEEDED, **PLAIN, "repetition_penalty": 1.2}),
     "host sampler, then greedy": (
         {**SAMPLED, **PLAIN, "top_k": 100, "presence_penalty": 0.8, "frequency_penalty": 0.4},
@@ -83,27 +86,53 @@ def test_a_seed_picks_the_same_tokens_from_a_cached_prefix(monkeypatch):
                 time.sleep(0.01)
             (row, tokens), = rows
             assert row.native_sampled == ("temperature" in options)
-            return cached, tokens, tuple(row.mtp2_accepted_counts)
+            return cached, tokens, tuple(row.mtp2_accepted_counts), row.mtp2_prompt_prime_rows, len(row.prompt_ids)
+
+        def clear():
+            empty_cache.append(True)
+            run([{"role": "user", "content": "Hello"}], {}, 1)
+            assert not empty_cache
+
+        def checkpoint():
+            # Even if the answers and accepted counts match, different K/V
+            # can change a later draft length at a confidence threshold.
+            (copy,) = [state.kept["drafter"] for state in loops[0]._prompts.states()
+                       if "drafter" in state.kept and state.kept["drafter"].prefix_len == 512]
+            return tuple(hashlib.sha256(part).hexdigest() for part in (*copy.rows, *copy.states, copy.hidden))
 
         for name, (options, others) in KINDS.items():
             first = [{"role": "user", "content": f"Log {name}. {NOTES}\nDescribe the harbour."}]
             other = [{"role": "user", "content": f"Log {name}. {NOTES}\nName three ships."},
                      {"role": "assistant", "content": "It is quiet and grey. " * 20},
                      {"role": "user", "content": "Now describe it at night, in the rain. " * 12}]
+            plain_to_draft = name.endswith("plain then drafting")
+            if plain_to_draft:
+                clear()  # Leave exactly one cached conversation for the checkpoint comparison.
             miss, repeat = run(first, options), run(first, options)
             assert (miss[0], repeat[0]) == (0, 512), name
             branch = run(other, others)
-            empty_cache.append(True)
-            run([{"role": "user", "content": "Hello"}], {}, 1)
-            assert not empty_cache
+            replay = checkpoint() if plain_to_draft else None
+            clear()
             uncached = run(other, others)
             assert (branch[0], uncached[0]) == (512, 0), name
             assert repeat[1] == miss[1], name
             assert branch[1] == uncached[1], name
             if name == "drafting":
+                assert repeat[2] == miss[2] and sum(repeat[2]) > 0
+            if name.endswith("drafting"):
                 # A restored drafter that lost its place would still give the right text.
-                assert repeat[2] == miss[2] and branch[2] == uncached[2]
-                assert sum(repeat[2]) > 0 and sum(branch[2]) > 0
+                assert branch[2] == uncached[2] and sum(branch[2]) > 0
+                if plain_to_draft:
+                    assert not miss[2] and not repeat[2]
+                    # The target skipped the prefix. NextN still read every row,
+                    # then left a real checkpoint for the next matching request.
+                    assert branch[3] == branch[4]
+                    assert not miss[3] and not repeat[3]
+                    # Prime the same prefix directly with the original split.
+                    clear()
+                    cold = run(first, {**options, "speculative_mtp": True})
+                    assert cold[0] == 0 and cold[3] == cold[4]
+                    assert checkpoint() == replay, name
 
         # Requests that arrive together wait for one of them to reach the shared boundary.
         together = [[{"role": "user", "content": f"Shift. {NOTES}\nQuestion {n}: what is item {n}?"}]

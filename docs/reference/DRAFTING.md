@@ -106,6 +106,8 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
   one alone does not. When each took its own pauses, they never drafted together again.
 - **More drafts are not free.** From three requests on, NemoChonk Nano is faster
   without drafts, so a request that did not ask for them stops drafting there.
-- **Prompts read without the drafter.** If a plain request reads a prompt first,
-  a later drafting request reuses it, but its drafter has not read it and is
-  accepted less. Do not start a benchmark with the plain arm.
+- **Prompts read without the drafter.** A target cache hit alone used to leave
+  the Qwen GGUF NextN head without the prompt, reducing acceptance. Plain prefill
+  now [saves the missing rows](QWEN-GGUF-RUNTIME.md) when the host budget allows.
+  The first drafting request replays them and saves a checkpoint. Measure that
+  first hit separately from later hits, and clear the cache between comparisons.

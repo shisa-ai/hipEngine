@@ -87,6 +87,7 @@ from hipengine.generation.qwen35_gguf_prompts import (
     PAGE_TOKENS,
     DrafterPrompt,
     PlacementRefused,
+    PlainPromptSink,
     PromptPages,
     PromptSlot,
     snapshots,
@@ -481,7 +482,7 @@ _GGUF_PREFIX_RETAINED_STATE_BYTES_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BY
 
 
 def _host_bytes(states: Sequence[StoredState]) -> int:
-    """What stored prompts have on the host. Those with pages of the pool have nothing there."""
+    """Host bytes, including the drafter's checkpoints and the rows waiting for it."""
 
     return sum(sum(state.nbytes()) for state in states)
 
@@ -8779,13 +8780,13 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         prefix = prompt[:boundary]
         tail = prompt[boundary:]
         start = time.perf_counter()
-        sink = None
+        sink = self._plain_prompt_sink(row)
         if int(getattr(row, "mtp2_candidate_budget", 0)) > 0:
             streaming_sinks = self._begin_mtp2_prompt_streaming((row,))
             sink = streaming_sinks[0] if streaming_sinks else None
 
         def _stream_kwargs(chunk_start: int, finish: bool) -> dict[str, Any]:
-            if sink is None:
+            if sink is None or isinstance(sink, PlainPromptSink) and not sink.pending:
                 return {}
             return {
                 "target_hidden_chunk_sinks": (sink,),
@@ -9038,7 +9039,12 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row.prefill_ms += float(elapsed_ms)
         row.prefill_chunk_count += int(calls)
         if row.prompt_run is not None and row.lease is not None:
-            row.prompt_run.done(int(getattr(row.lease.session, "position", 0)))
+            position = int(getattr(row.lease.session, "position", 0))
+            row.prompt_run.done(position)
+            drafter = getattr(row, "drafter", None)
+            if drafter is not None and (position >= len(row.prompt_ids)
+                                        or drafter.capture is not None and not drafter.capture.pending):
+                drafter.capture = drafter.inputs = drafter.copy = None
 
     def _begin_in_kernel_prefix_snapshot(
         self,
@@ -9895,7 +9901,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 success=False,
             )
             for row, sink in zip(rows, streaming_sinks, strict=True):
-                if sink is not None:
+                if sink is not None and not isinstance(sink, PlainPromptSink):
                     # The adapter already closed this row's streaming sink as
                     # failed; keep the budget consistent with that so the
                     # serial path does not open a second stream for the row.
@@ -10224,6 +10230,13 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._mark_execution_stepped(stepped_ids)
             self._execution_step_request_id = int(prefill_row.request_id)
             started = time.perf_counter()
+            sink = self._plain_prompt_sink(prefill_row)
+            capture = {} if sink is None else {
+                "target_hidden_chunk_sinks": (sink, *(None for _ in step_decode_rows)),
+                "target_hidden_request_ids": tuple(stepped_ids),
+                "target_hidden_chunk_starts": (start, *(0 for _ in step_decode_rows)),
+                "finish_target_hidden_sinks": final_chunk,
+            }
             try:
                 results = prefill_batch(
                     prompts,
@@ -10232,6 +10245,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     return_logits=False,
                     return_hidden_seeds=False,
                     sample_output=True,
+                    **capture,
                 )
             except NotImplementedError:
                 # Packed route refusal is a capability miss, not a request
@@ -10758,6 +10772,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row.prompt_run is not None:
             row.prompt_run.close()
             row.prompt_run = None
+        if getattr(row, "drafter", None) is not None:
+            row.drafter.capture = row.drafter.inputs = row.drafter.copy = None
+            row.drafter.copies.clear()
+            row.drafter.ends = tuple
         lease = row.lease
         if lease is None:
             if row.kv_allocation is not None:
@@ -10923,6 +10941,37 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         return False
 
+    def _plain_prompt_sink(self, row: _GGUFResidentLoopRow) -> PlainPromptSink | None:
+        """Keep optional NextN inputs only where a later request can reuse them."""
+
+        run = getattr(row, "prompt_run", None)
+        if (getattr(row, "mtp2_candidate_budget", 0) or run is None
+                or not isinstance(getattr(run, "session", None), PromptSlot)):
+            return None
+        drafter = row.drafter
+        if drafter.capture is not None:
+            return drafter.capture if drafter.capture.pending else None
+        start = run.start
+        if (run.last <= start or getattr(row.lease.session, "position", start) != start
+                or not getattr(self.generator, "supports_speculative_mtp", False)
+                or getattr(self._engine_loop_config, "speculative_mtp_serving", "auto") == "off"
+                or self._resolved_mtp2_adapter() is None):
+            return None
+        if drafter.inputs is None and start and (drafter.copy is None or drafter.copy.prefix_len != start):
+            return None  # Appending to a gap would publish a false checkpoint.
+        width = int(row.lease.session.runner.hidden_size)
+        previous = drafter.inputs or drafter.copy
+        needed = (run.last - start) * width * DType.BF16.itemsize
+        # Retained copies are charged by PromptReuse. Bound the staging
+        # space as well, across all rows still reading a prompt.
+        pending = sum(other.drafter.capture.reserved_bytes for other in self._rows.values()
+                      if other.drafter.capture is not None)
+        if (needed + (previous.nbytes if previous is not None else 0) > self._prefix_host_bytes_limit
+                or needed + pending + self._prompts.nbytes > self._prefix_host_bytes_limit):
+            return None
+        drafter.capture = PlainPromptSink(row, width)
+        return drafter.capture
+
     def _begin_mtp2_prompt_streaming(
         self,
         rows: Sequence[_GGUFResidentLoopRow],
@@ -10930,10 +10979,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         resolver = getattr(self, "_resolved_mtp2_adapter", None)
         adapter = resolver() if callable(resolver) else None
         selected = tuple(row for row in rows if row.mtp2_candidate_budget > 0)
-        if not selected:
-            return (None,) * len(tuple(rows))
         if adapter is None:
-            return (None,) * len(tuple(rows))
+            return (None,) * len(rows)
+        if not selected:
+            return tuple(self._plain_prompt_sink(row) for row in rows)
         checkpoints = {
             int(row.request_id): (
                 lambda row=row: raise_if_generation_deadline_expired(row.request)
@@ -10944,13 +10993,15 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             tuple(row.request_id for row in selected),
             checkpoints=checkpoints,
         )
-        if sinks is None:
-            return (None,) * len(tuple(rows))
+        if sinks is None or all(sink is None for sink in sinks):
+            # Do not suppress the group's host-hidden fallback for a passive copy.
+            return (None,) * len(rows)
         by_id = {
             int(row.request_id): sink
             for row, sink in zip(selected, sinks, strict=True)
         }
-        return tuple(by_id.get(int(row.request_id)) for row in rows)
+        return tuple(by_id[int(row.request_id)] if int(row.request_id) in by_id else self._plain_prompt_sink(row)
+                     for row in rows)
 
     def _finish_mtp2_prompt_streaming(
         self,
@@ -10960,10 +11011,14 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         success: bool,
         stream: int = 0,
     ) -> None:
+        if not success:
+            for row, sink in zip(rows, sinks, strict=True):
+                if isinstance(sink, PlainPromptSink):
+                    row.drafter.capture = None
         ids = tuple(
             int(row.request_id)
             for row, sink in zip(rows, sinks, strict=True)
-            if sink is not None
+            if sink is not None and not isinstance(sink, PlainPromptSink)
         )
         if not ids:
             return
@@ -11345,13 +11400,14 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         sinks = (
             self._begin_mtp2_prompt_streaming((row,))
             if row.mtp2_candidate_budget > 0
-            else (None,)
+            else (self._plain_prompt_sink(row),)
         )
         streaming = sinks[0] is not None
         position = int(getattr(session, "position", 0))
         cut = self._prefix_prompt_boundary(row) - position
-        # One token takes a decode step, which has no hidden rows to stream.
-        cuts = 0 < cut < len(chunk) and (len(chunk) - cut > 1 or not streaming)
+        # Only a live drafter needs the hidden row of a one-token suffix.
+        capturing = isinstance(sinks[0], PlainPromptSink)
+        cuts = 0 < cut < len(chunk) and (len(chunk) - cut > 1 or not streaming or capturing)
         segments = tuple(
             segment
             for part in ((chunk[:cut], chunk[cut:]) if cuts else (chunk,))
@@ -11364,6 +11420,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             for index, segment in enumerate(segments):
                 last = bool(final_chunk and index == len(segments) - 1)
                 host_logits = last and not row.native_sampler
+                if capturing and not sinks[0].pending:
+                    streaming = False
                 scalar = (
                     position == 0
                     and (len(segment) == len(row.prompt_ids) or not callable(prefill_batch))
@@ -11390,7 +11448,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                                 "target_hidden_chunk_sinks": sinks,
                                 "target_hidden_request_ids": (row.request_id,),
                                 "target_hidden_chunk_starts": (
-                                    position - int(row.prefix_reused_tokens),
+                                    position - int(getattr(sinks[0], "start_position", row.prefix_reused_tokens)),
                                 ),
                                 # The adapter closes the sink after the last chunk.
                                 "finish_target_hidden_sinks": False,
@@ -11484,12 +11542,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row.prefix_reused_tokens:
             start = time.perf_counter()
             session = lease.session
-            # A restorable hit row primes its provider from the checkpoint at
-            # the boundary and then streams the suffix rows it is about to
-            # prefill, which is the only source of provider state a reused
-            # prefix can have: the reused tokens never run the target here.
-            reused_prefix = int(row.prefix_reused_tokens)
-            sink = None
+            # The sink may already have consumed stored rows. Its timeline
+            # then starts before the target's unmatched suffix.
+            sink = self._plain_prompt_sink(row)
             if row.mtp2_candidate_budget > 0:
                 streaming_sinks = self._begin_mtp2_prompt_streaming((row,))
                 sink = streaming_sinks[0] if streaming_sinks else None
@@ -11521,14 +11576,15 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 try:
                     for segment_index, segment in enumerate(segments):
                         last_segment = segment_index == len(segments) - 1
-                        # The sink carries the suffix, so its chunk start is the
-                        # suffix-relative row index the engine reports as absolute.
+                        if isinstance(sink, PlainPromptSink) and not sink.pending:
+                            sink = None
                         streaming_kwargs = (
                             {
                                 "target_hidden_chunk_sinks": (sink,),
                                 "target_hidden_request_ids": (row.request_id,),
                                 "target_hidden_chunk_starts": (
-                                    chunk_abs_start - reused_prefix + segment_offset,
+                                    chunk_abs_start + segment_offset
+                                    - int(getattr(sink, "start_position", row.prefix_reused_tokens)),
                                 ),
                                 # A suffix is prefilled in chunks, so this call does
                                 # not own the sink's whole timeline: the adapter
@@ -11840,6 +11896,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row.prefix_reused_tokens:
             raise RuntimeError("GGUF shared-prefix admission requires incremental prefill support")
         row.incremental_prefill = False
+        if getattr(row, "drafter", None) is not None:
+            row.drafter.capture = None
         self._fallback_reasons["incremental_prefill_unsupported"] += 1
         if row.lease is not None:
             row.lease.session.reset()

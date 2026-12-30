@@ -335,6 +335,12 @@ def test_dense_prompt_uses_its_own_frozen_recurrence(monkeypatch, case, expected
         assert view.gdn_effective_mode == "chain_peer_cluster8"
         assert scratch.allocation_mode == "dedicated"
         assert prompt.prefill_query_scale.ptr and prompt.prefill_key_scale.ptr
+        # Recording rows for later must not select a different recurrence
+        # for a plain request. An active provider keeps its original route.
+        from hipengine.generation.qwen35_gguf_prompts import PlainPromptSink
+        capture = object.__new__(PlainPromptSink)
+        assert session._packed_prompt_gdn_scratch(view, sinks=(capture,)).gdn_effective_mode == expected
+        assert session._packed_prompt_gdn_scratch(view, sinks=(object(),)) is view
     else:
         assert prompt is view
 
