@@ -65,7 +65,7 @@ def _router_name(text, visit):
 
 
 def test_short_device_routes_keep_each_rows_hidden_input():
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         owner = text.projection
@@ -95,7 +95,7 @@ def test_prompt_block_routes_on_the_device_like_the_host(monkeypatch):
     model = _skip_unless_runnable()
     monkeypatch.setenv("HIPENGINE_INKLING2_RESIDENT_DECODE", "1")
     monkeypatch.setenv("HIPENGINE_INKLING2_DEVICE_ROUTES", "1")
-    with closing(LLM(model=model, backend="hip_gfx1100", execution_profile="fast", max_sequence_length=2048,
+    with closing(LLM(model=model, execution_profile="fast", max_sequence_length=2048,
                      prefix_cache="off", speculative_mtp_serving="off")) as llm:
         text = llm._get_text_generator().model
         projection = text.projection

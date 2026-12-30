@@ -116,7 +116,7 @@ TILES = [("fast", DENSE_WIDE, DENSE_WIDE, 2e-3), ("production", DENSE_WIDE_RESID
 @pytest.mark.parametrize(("profile", "tile", "selected", "tolerance"), TILES)
 def test_the_model_weights_project_within_the_f16_envelope_of_the_exact_tile(profile, tile, selected, tolerance):
     model = _skip_unless_runnable()
-    with closing(LLM(model=model, backend="hip_gfx1100", execution_profile=profile, max_sequence_length=512,
+    with closing(LLM(model=model, backend=_backend(), execution_profile=profile, max_sequence_length=512,
                      prefix_cache="off", speculative_mtp_serving="off")) as llm:
         text = llm._get_text_generator().model
         projection = text.projection

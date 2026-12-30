@@ -282,21 +282,28 @@ def test_production_sampling_route_and_repeatability(route_environment, top_k, m
         assert a.generated_token_ids == b.generated_token_ids
 
 
-def test_production_decode_groups_q8_attention(route_environment):
+@pytest.mark.parametrize('force_four', [False, True])
+def test_production_decode_groups_q8_attention(route_environment, force_four):
     with closing(_open(_skip_unless_runnable())) as llm:
         if not _shipped(llm):
             pytest.skip("test requires the Inkling production route")
         projection = llm._get_text_generator().model.projection
-        grouped = projection._q8_group
+        if force_four:
+            projection._five = None
+        use_five = projection._five is not None
+        grouped = projection._five if use_five else projection._q8_group
         calls = []
 
         def count(projections, width):
             calls.append(len(projections))
             return grouped(projections, width)
 
-        projection._q8_group = count
+        if use_five:
+            projection._five = count
+        else:
+            projection._q8_group = count
         assert len(_generate(llm, tokens=8)) == 8
-        assert set(calls) == {4}
+        assert set(calls) == {5 if use_five else 4}
 
 
 def test_production_down_mix_matches_unfused_decode(route_environment, monkeypatch):
