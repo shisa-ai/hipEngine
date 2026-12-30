@@ -645,6 +645,12 @@ Neither [generation run](#reproduce-the-uncached-hipengine-workload) cleared the
 
 The warm HIP `code` trace measured 0.170 ms less elapsed time per round from the start of gate/up to the start of the down projection with the last block, despite 0.062 ms more kernel time. That saving did not carry over to the [unprofiled PM4 run](#reproduce-the-uncached-hipengine-workload). All arms reproduced the same 42 outputs and 1,179 rounds. Keep the separate quantizer.
 
+### Merge short tree attention splits
+
+**Staging up to four live splits helped on short inputs, but not enough to change the default.** On `epyc` W7900 at `22c6706eac`, the held-out trees used one to four splits and the canonical trees used nine to eleven. The [bounded merge](../../benchmarks/experiments/2026-12-30-glimmer-merge-bounded-C4qOrNIqr3l3.md) loaded the short rows once and kept the two scans for longer rows. It preserved the order of both reductions. Held-out decode took 28.594 instead of 28.663 s. The [full PM4 comparison](#reproduce-the-uncached-hipengine-workload) went from 43.584 to 43.528 s, a median paired gain of 0.141% against a 0.30% floor.
+
+[Letting the last active split finish the merge](../../benchmarks/experiments/2026-12-30-glimmer-merge-finisher-AQfGSXybOrVs.md) removed 52 launches but left only eight blocks to merge the results instead of 256. On the warm HIP `code` trace, tree attention and merge time rose from 1.530 to 4.892 ms per round, averaged over all rounds. PM4 generation took 45.542 s. Both alternatives reproduced all 42 outputs, including after reusing the graph for shorter inputs. Keep the separate merge.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
