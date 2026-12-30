@@ -68,6 +68,17 @@ Measured 2026-12-29 on a Strix Halo desktop at about 2.9 GHz and
 
 The default depth was faster on 11 of the 12 prompts and 2.7% slower on the arithmetic one.
 
+Images on the same desktop, 2026-12-31, context 8,192. The first token includes the
+encoder and reading the image's tokens:
+
+| Image | Prompt tokens | Encoder | First token |
+| --- | ---: | ---: | ---: |
+| 560x448 | 352 | 0.20 s | 1.0 s |
+| 896x896 | 1,072 | 0.8 s | 3.0 s |
+| 1540x1540 | 3,096 | 3.3 to 3.6 s | 8.8 to 9.2 s |
+
+Before that day the encoder took 0.74, 2.5 and 12.7 s.
+
 The laptop measurements used the same chip with `--max-context-tokens 262144`.
 They ran on 2026-12-29 at `03a3d6064` with the
 [benchmark script](../../scripts/bench_nemochonk_flash.py)'s prompts, arms
@@ -79,8 +90,9 @@ alternating. The profile was `accelerator-performance`, but the chip was held to
 | Decode, six prompts, 128 tokens each | 12.00 tok/s | 15.97 tok/s |
 | Reading 8,192 tokens | 325 tok/s | 303 tok/s |
 
-1.66 of 3 drafts are accepted per step. Images take 0.8 s at 560x448, 2.7 s at
-896x896 and 14.7 s at 1540x1540.
+1.66 of 3 drafts are accepted per step. The image encoder took 0.8 s at 560x448 and
+2.7 s at 896x896, before it became 3 to 4 times as fast on 2026-12-31. The 14.7 s noted at
+1540x1540 fit the encoder alone as well.
 
 That server uses 114.4 GiB with the draft head and 117.7 GiB after the first image.
 A prompt of 250,067 tokens took it to 119.98 of the 120 GiB and left 0.9 GiB of

@@ -35,6 +35,16 @@ def vision_linear(x, weight, bias, y, scratch, rows, width, out, *, gelu=False, 
     _launch("linear", (_P,) * 5 + (_I,) * 4, (x, weight, bias, y, scratch, rows, width, out, gelu), runtime, stream)
 
 
+def vision_product(x, weight, y, rows, width, out, *, scale=1.0, add=False, runtime=None, stream=0):
+    """``y = x @ weight.T * scale``, or that added to ``y``, for operands of :func:`vision_pack`."""
+    _launch("product", (_P,) * 3 + (_I,) * 3 + (_F, _I), (x, weight, y, rows, width, out, scale, add), runtime, stream)
+
+
+def vision_gated(x, gate, up, packed, rows, width, out, *, scale=1.0, runtime=None, stream=0):
+    """``silu(x @ gate.T) * (x @ up.T) * scale`` as an operand of :func:`vision_product`, all operands packed."""
+    _launch("gated", (_P,) * 4 + (_I,) * 3 + (_F,), (x, gate, up, packed, rows, width, out, scale), runtime, stream)
+
+
 def attention_supports(dim):
     return (dim + 15) // 16 in HEAD_TILES
 
@@ -62,8 +72,8 @@ def vision_merge(x, y, height, width, hidden, merge, *, runtime=None, stream=0):
     _launch("merge", (_P, _P) + (_I,) * 4, (x, y, height, width, hidden, merge), runtime, stream)
 
 
-KERNELS = dict(pack=vision_pack, linear=vision_linear, attention=vision_attention, norm=vision_norm,
-               add=vision_add, merge=vision_merge)
+KERNELS = dict(pack=vision_pack, linear=vision_linear, product=vision_product, gated=vision_gated,
+               attention=vision_attention, norm=vision_norm, add=vision_add, merge=vision_merge)
 
 
 def register_hy4_vision_kernels():

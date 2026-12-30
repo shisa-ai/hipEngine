@@ -3,13 +3,18 @@
 The tower is the checkpoint's Mistral Pixtral encoder: a 14x14 patch
 convolution, 30 pre-norm transformer blocks with 2D RoPE and RMSNorm, then a
 2x2 spatial merge, pre-projector RMSNorm, patch-merge linear and two-layer
-GELU language adapter. The matrix units multiply FP32 activations with the BF16
-weights, both rounded to FP16, and add up in FP32. rocBLAS SGEMM takes the shapes
-they cannot. The non-linear glue uses raw-pointer gfx11 kernels.
+GELU language adapter. The matrix units multiply activations and weights, both
+rounded to FP16, and add up in FP32. With the kernels of the Hy4.1 tower both are
+packed in contiguous runs, the weights once for all images. Rows of 2,048 FP32
+values lie 8 KB apart, and kernels that read many of them at once are several times
+slower. rocBLAS SGEMM takes the shapes that the matrix units cannot. The non-linear
+glue uses raw-pointer gfx11 kernels.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -105,6 +110,12 @@ class NemochonkVisionRunner:
         self._attention = resolve(
             backend=str(backend), layer="vision_attention", quant="fp16", variant=_FUSED_ATTENTION, missing="none",
         ) if attention_supports(int(config.head_dim)) else None
+        # The products of packed operands, or None where the backend has none.
+        kernels = {name: resolve(
+            backend=str(backend), layer=f"vision_{name}", quant="fp16", variant=_FUSED_ATTENTION, missing="none",
+        ) for name in ("pack", "product", "gated")}
+        self._products = SimpleNamespace(**kernels) if self._attention is not None and all(kernels.values()) else None
+        self._packed: set[str] = set()  # The matrices stored as FP16 operands of ``_products``.
         self.config = config
         self.backend = str(backend)
         self.text_hidden_size = int(text_hidden_size)
@@ -137,6 +148,9 @@ class NemochonkVisionRunner:
         )
         self._cast = build_cast(load=True)
         self._gemm = build_dense_f16_gemm(load=True)
+        matrices = [shape for shape in expected.values() if len(shape) == 2]
+        if any(size % 16 for shape in matrices for size in shape):
+            self._products = None
         if weights is not None:
             for canonical, shape in expected.items():
                 if canonical not in weights:
@@ -163,10 +177,32 @@ class NemochonkVisionRunner:
             value = np.ascontiguousarray(bf16_bits_to_float32(np.asarray(array)))
         else:
             value = np.ascontiguousarray(array, dtype=np.float32)
+        if self._products is not None and value.ndim == 2:
+            self._upload_packed(name, value)
+            return
         buffer = malloc(value.nbytes)
         self._owned.append(buffer)
         copy_host_array_to_device(buffer, value, value.nbytes)
         self._weights[name] = buffer
+
+    def _upload_packed(self, name: str, value: np.ndarray) -> None:
+        buffer = malloc(value.size * 2)
+        self._owned.append(buffer)
+        with ExitStack() as room:
+            def place(nbytes: int) -> DeviceBuffer:
+                room.callback(free, scratch := malloc(nbytes))
+                return scratch
+
+            plain = place(value.size * 4)
+            stored = plain if value.dtype == np.float32 else place(value.nbytes)
+            copy_host_array_to_device(stored, value, value.nbytes)
+            if stored is not plain:
+                bf16_to_f32(stored.ptr, plain.ptr, value.size, library=self._cast)
+            self._products.pack(plain.ptr, buffer.ptr, *value.shape)
+            get_hip_runtime().device_synchronize()
+        self._weights[name] = buffer
+        self._widths.pop(name, None)
+        self._packed.add(name)
 
     def _ptr(self, name: str) -> int:
         return self._weights[name].ptr
@@ -252,7 +288,10 @@ class NemochonkVisionRunner:
             width: int = h,
             out: int = h,
         ) -> None:
-            if name in self._widths and width % DENSE_F16_GEMM_K_MULTIPLE == 0:
+            if name in self._packed:
+                self._products.pack(x, operand, rows, width, runtime=runtime)
+                self._products.product(operand, self._ptr(name), y, rows, width, out, runtime=runtime)
+            elif name in self._widths and width % DENSE_F16_GEMM_K_MULTIPLE == 0:
                 dense_f16_gemm_f32_bf16w_f32_out(
                     x, self._ptr(name), y, rows, width, out, library=self._gemm, runtime=runtime
                 )
@@ -272,14 +311,17 @@ class NemochonkVisionRunner:
             xy_w = alloc(pos_w.shape, dtype=np.int32, value=pos_w)
             x = alloc((n, h))
             normed = alloc((n, h))
-            work = alloc((n, h))
+            work = alloc((n, h)) if self._products is None else 0
+            # One activation as an operand of the matrix units.
+            operand = 0 if self._products is None else alloc((max(n * h, m * self.text_hidden_size),), np.float16)
             qh = alloc((n, h))
             kh = alloc((n, h))
             vh = alloc((n, h))
             ffn_rows = min(n, _FFN_ROWS)
             # A layer's feed-forward and its fused attention take turns.
             fused = 0 if self._attention is None else attention_scratch_bytes(n, heads, dim)
-            gate = alloc((max(2 * ffn_rows * inter, -(-fused // 4)),))
+            gated = 2 * ffn_rows * inter * 4 if self._products is None else n * inter * 2
+            gate = alloc((-(-max(gated, fused) // 4),))
             up = gate + ffn_rows * inter * 4
             # The largest matrix that rocBLAS multiplies.
             expanded = alloc((max((
@@ -310,6 +352,22 @@ class NemochonkVisionRunner:
                     raise_if_generation_deadline_expired(request)
                 prefix = f"vision_encoder.transformer.layers.{layer}"
                 norm(x, f"{prefix}.attention_norm.weight", normed)
+                if self._products is not None:
+                    pack, product_of, gated_of = self._products.pack, self._products.product, self._products.gated
+                    pack(normed, operand, n, h, runtime=runtime)
+                    for projection, y in (("wq", qh), ("wk", kh), ("wv", vh)):
+                        product_of(operand, self._ptr(f"{prefix}.attention.{projection}.weight"), y, n, h, h, runtime=runtime)
+                        if projection != "wv":
+                            pixtral_vision_rope2d(y, xy_h, xy_w, y, n, heads, dim, float(cfg.rope_theta))
+                    self._attention(qh, kh, vh, normed, gate, n, heads, dim, runtime=runtime)
+                    pack(normed, operand, n, h, runtime=runtime)
+                    product_of(operand, self._ptr(f"{prefix}.attention.wo.weight"), x, n, h, h, add=True, runtime=runtime)
+                    norm(x, f"{prefix}.ffn_norm.weight", normed)
+                    pack(normed, operand, n, h, runtime=runtime)
+                    w1, w2, w3 = (self._ptr(f"{prefix}.feed_forward.w{i}.weight") for i in (1, 2, 3))
+                    gated_of(operand, w1, w3, gate, n, h, inter, scale=1 / _GATED_SCALE, runtime=runtime)
+                    product_of(gate, w2, x, n, inter, h, scale=_GATED_SCALE, add=True, runtime=runtime)
+                    continue
                 for projection, y in (("wq", qh), ("wk", kh), ("wv", vh)):
                     linear(normed, f"{prefix}.attention.{projection}.weight", y)
                     if projection != "wv":
@@ -358,7 +416,7 @@ class NemochonkVisionRunner:
                 element(x, work, x, n * h, 0)
 
             norm(x, "pre_mm_projector_norm.weight", normed)
-            merged, merged_proj = qh, work  # (m, h * merge * merge) is (n, h).
+            merged, merged_proj = qh, kh  # (m, h * merge * merge) is (n, h).
             pixtral_vision_merge(normed, merged, gh, gw, h, merge)
             linear(
                 merged,

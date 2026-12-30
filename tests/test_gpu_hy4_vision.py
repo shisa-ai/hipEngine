@@ -67,6 +67,50 @@ def test_linear(rows, width, out, gelu):
     assert rel_l2(got, reference.gelu(ref) if gelu else ref) < 1e-3
 
 
+@pytest.mark.parametrize("rows,width,out,scale,add", [
+    (1, 16, 3, 1, False), (129, 2048, 2048, 1, True), (127, 6144, 2048, 64, True), (300, 8192, 2048, 1, False), (31, 5632, 5632, 1, False)])
+def test_product_of_packed_operands(rows, width, out, scale, add):
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
+
+    rng = np.random.default_rng(rows)
+    x, before = rng.standard_normal((rows, width), "f4"), rng.standard_normal((rows, out), "f4")
+    w = rng.standard_normal((out, width), "f4") / np.float32(width ** .5)
+    with Device() as d:
+        px, pw = d.alloc(rows * width, np.float16), d.alloc(out * width, np.float16)
+        y = d.up(np.concatenate([before, np.full((1, out), GUARD, np.float32)]))
+        k.vision_pack(d.up(x), px, rows, width, runtime=d.rt)
+        k.vision_pack(d.up(w), pw, out, width, runtime=d.rt)
+        k.vision_product(px, pw, y, rows, width, out, scale=scale, add=add, runtime=d.rt)
+        got = d.read(y, rows, out)
+    ref = x.astype("f8") @ w.astype("f8").T * scale
+    assert rel_l2(got, ref + before if add else ref) < 1e-3
+
+
+@pytest.mark.parametrize("rows,width,out,gain", [(1, 16, 16, 1), (130, 2048, 6144, 1), (257, 256, 384, 300)])
+def test_gated_hidden_rows_are_the_next_operand(rows, width, out, gain):
+    """Values above the range of FP16 fit with the scale, and come back with the next product."""
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
+
+    rng = np.random.default_rng(rows)
+    x = rng.standard_normal((rows, width), "f4")
+    gate, up = (rng.standard_normal((out, width), "f4") * np.float32(gain / width ** .5) for _ in range(2))
+    down = rng.standard_normal((48, out), "f4") / np.float32(out ** .5)
+    with Device() as d:
+        px, pg, pu, pd, hidden = (d.alloc(count, np.float16) for count in (
+            rows * width, out * width, out * width, 48 * out, rows * out))
+        for a, packed, count in ((x, px, rows), (gate, pg, out), (up, pu, out)):
+            k.vision_pack(d.up(a), packed, count, width, runtime=d.rt)
+        k.vision_pack(d.up(down), pd, 48, out, runtime=d.rt)
+        k.vision_gated(px, pg, pu, hidden, rows, width, out, scale=1 / 64, runtime=d.rt)
+        y = d.guarded(rows, 48)
+        k.vision_product(hidden, pd, y, rows, out, 48, scale=64, runtime=d.rt)
+        got = d.read(y, rows, 48)
+    g, u = (x.astype("f8") @ w.astype("f8").T for w in (gate, up))
+    inner = g / (1 + np.exp(-g)) * u
+    assert gain == 1 or np.abs(inner).max() > 65504
+    assert rel_l2(got, inner @ down.astype("f8").T) < 2e-3
+
+
 @pytest.mark.parametrize("dim", [72, 128])
 @pytest.mark.parametrize("tokens,gain", [(1, 1), (7, 1), (15, 1), (33, 4), (127, 1), (128, 1), (129, 4), (4096, 1), (1100, 2), (1100, 8)])
 def test_attention(tokens, gain, dim):

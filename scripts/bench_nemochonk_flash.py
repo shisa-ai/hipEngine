@@ -3,6 +3,10 @@
 
     python3 scripts/bench_nemochonk_flash.py /path/to/model --parts decode read image
 
+An image line has the time to the first token and what of it the image encoder took. The
+rest is mostly reading the image's tokens. Compare like with like: until 2026-12-31 this
+script gave the first token only, and older notes give the encoder alone.
+
 Each line ends with the GPU clock and socket power after it. Compare arms of one run
 only: a Strix Halo laptop differs by 1.4x between power profiles and cools down slowly.
 """
@@ -104,12 +108,25 @@ def main() -> None:
                       f"{len(part) / seconds:.0f} tok/s {sensors()}", flush=True)
         if "image" in args.parts:
             pixels = np.random.default_rng(0).integers(0, 256, (1540, 1540, 3), dtype=np.uint8)
-            for height, width in ((448, 560), (448, 560), (896, 896), (1540, 1540)):
-                started = time.perf_counter()  # The first one also loads the tower.
-                llm.generate_multimodal_detailed("?", pixels[:height, :width], SamplingParams(temperature=0, max_tokens=1))
+            tower, spent = generator._ensure_vision_runner(), []
+            encode = tower.encode
+
+            def timed(*image, **options):
+                started = time.perf_counter()
+                rows = encode(*image, **options)
+                spent.append(time.perf_counter() - started)
+                return rows
+
+            tower.encode = timed
+            for height, width in ((448, 560), (448, 560), (896, 896), (896, 896), (1540, 1540), (1540, 1540)):
+                spent.clear()
+                started = time.perf_counter()  # The first one of a size also allocates.
+                output = llm.generate_multimodal_detailed(
+                    "?", pixels[:height, :width], SamplingParams(temperature=0, max_tokens=1))
                 first = time.perf_counter() - started
                 pixels = np.roll(pixels, 1, 0)
-                print(f"image {height}x{width}, first token: {first:.2f} s {sensors()}", flush=True)
+                print(f"image {height}x{width}, first token: {first:.2f} s, encoder {sum(spent):.2f} s, "
+                      f"the rest for {output.prompt_tokens} prompt tokens {first - sum(spent):.2f} s {sensors()}", flush=True)
     finally:
         llm.close()
 
