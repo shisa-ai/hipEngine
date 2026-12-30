@@ -163,8 +163,10 @@ class PromptRun:
         Where a copy is costly there is one near the end, and it is not in the header: the next turn could not use it.
         """
 
+        if not self._names:
+            return 0
         most = self.prompt_tokens - HEADER_TOKENS * self._state.costly
-        return max(0, most) // self._state.step * self._state.step if self._names else 0
+        return max(0, most) // self._state.step * self._state.step
 
     def take(self, at: int, most: int) -> int:
         """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.

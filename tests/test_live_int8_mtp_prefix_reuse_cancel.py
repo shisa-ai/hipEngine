@@ -9,14 +9,10 @@ is read by the engine loop and the server, while ``dms_metadata_path`` is read b
 the resident session -- so the engine surface is where a request is cancelled
 *after* its prefix was reused, and that is what these arms drive.
 
-Each arm seeds a boundary with one full request, then issues the same prompt
-again, which the engine answers from the retained prefix, and cancels that
-request mid-generation. The arms assert that the reuse really happened (a
-measured ``reused_tokens``, not an inferred one), that the engine reported the
-cancellation in the request's own finish details, that the pool and allocator
-state return to the seeded baseline and stay there across a second cancelled
-request, and that the prefix the cancellation interrupted still produces the
-seed's exact ids.
+Each arm seeds a boundary, completes a repeat to warm the verifier, then
+cancels two requests mid-generation. Check the measured ``reused_tokens``,
+the request's own finish details, pool and allocator ownership after each
+cancellation, and the exact output IDs on a final repeat.
 
 Both cache configurations run, and both MTP configurations run inside each of
 them (``generate_speculative_mtp_detailed`` and the ordinary
@@ -24,14 +20,9 @@ them (``generate_speculative_mtp_detailed`` and the ordinary
 reused prefix, so a clean trace there cannot be mistaken for the reuse path
 being exercised.
 
-Two surface details shape the arms. The request is blocking with a timer-driven
-cancel rather than a streamed one, because a cancelled speculative *stream* on
-this path ends without publishing its terminal chunk, so the engine's own
-``FinishDetails(reason="cancelled")`` is not observable there; the blocking
-response carries it. And the prompt is text rather than pre-tokenized ids,
-because the engine renders and tokenizes it -- the DMS parity gate's cases are
-bare content tokens repeated to a fixed length, and those stop on the first
-token through this surface.
+Use a blocking request because only its response carries the engine's
+``FinishDetails(reason="cancelled")``. Cancel between scheduler ticks after
+at least one decode step. A wall-clock delay can expire during prefill.
 """
 
 from __future__ import annotations
@@ -39,13 +30,13 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import threading
 from pathlib import Path
 from typing import Any, Mapping
 
 import pytest
 
 from hipengine import LLM, SamplingParams
+from hipengine.core.memory import memory_stats
 from hipengine.generation.deadline import GenerationCancellationToken
 from hipengine.kernels.backends import (
     detect_hip_target_arches,
@@ -77,11 +68,12 @@ _REUSED_TOKENS = 256
 _SEED_TOKENS = 8
 _CANCEL_TOKENS = 48
 _CANCELLATIONS = 2
-# A sampled request reuses a prefix like a greedy one, so a cancellation must be as clean.
-_SAMPLING = ({"temperature": 0.0}, {"temperature": 0.7, "seed": 3, "ignore_eos": True})
-# Long enough that admission, the prefix restore and the first tokens are all
-# done, and short enough to land inside a request that generates far more.
-_CANCEL_DELAY_SECONDS = 0.5
+# The greedy completion can end after five tokens. Both arms need a fixed
+# seed length and a request that stays live until cancellation.
+_SAMPLING = (
+    {"temperature": 0.0, "ignore_eos": True},
+    {"temperature": 0.7, "seed": 3, "ignore_eos": True},
+)
 
 _REFERENCE_KERNELS: dict[Any, Any] | None = None
 
@@ -183,13 +175,13 @@ def _observability(llm: LLM) -> dict[str, Any]:
 def _trace(llm: LLM) -> dict[str, int]:
     """The ownership the row names, read from the live engine."""
 
-    from hipengine.core.memory import memory_stats
-
+    memory = memory_stats()
     snapshot = _observability(llm)
     pool = snapshot.get("kv_pool") or {}
     runner = snapshot.get("model_runner") or {}
     return {
-        "active_allocations": int(memory_stats()["active_allocations"]),
+        "active_allocations": memory["active_allocations"],
+        "current_allocated_bytes": memory["current_allocated_bytes"],
         "current_pages": int(pool.get("current_pages", -1)),
         "refcounted_pages": int(pool.get("refcounted_pages", -1)),
         "pinned_pages": int(pool.get("pinned_pages", -1)),
@@ -232,9 +224,11 @@ def _finish_reports_cancellation(finish: Any) -> bool:
 def _generate(
     llm: LLM, prompt: str, params: SamplingParams, *, mtp: bool
 ) -> Any:
-    if mtp:
-        return llm.generate_speculative_mtp_detailed([prompt], params)[0]
-    return llm.generate_detailed([prompt], params)[0]
+    generate = llm.generate_speculative_mtp_detailed if mtp else llm.generate_detailed
+    output = generate([prompt], params)[0]
+    path = output.telemetry.decode_state.execution_path
+    assert (path == "gguf_specdec2_mtp2" if mtp else path.startswith("gguf_packed_ar_")), path
+    return output
 
 
 def _seed(
@@ -259,18 +253,27 @@ def _cancel_reused_request(
 ) -> dict[str, Any]:
     """Reuse the prefix, cancel the request mid-generation, return what it saw."""
 
+    from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner as Loop
+
     token = GenerationCancellationToken()
     params = SamplingParams(
         max_tokens=_CANCEL_TOKENS,
         **sampling,
         cancellation_token=token,
     )
-    timer = threading.Timer(_CANCEL_DELAY_SECONDS, token.cancel)
-    timer.start()
-    try:
+
+    barrier = Loop.loop_barrier
+
+    def cancel_after_decode(runner, **counts):
+        barrier(runner, **counts)
+        if runner._rows and not token.cancel_requested:
+            (row,) = runner._rows.values()  # One blocking request at a time.
+            if row.slot is not None and len(row.slot.generated_ids) >= 2:
+                token.cancel()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Loop, "loop_barrier", cancel_after_decode)
         output = _generate(llm, prompt, params, mtp=mtp)
-    finally:
-        timer.cancel()
 
     emitted = len(tuple(output.generated_token_ids or ()))
     finish = getattr(output, "finish_details", None)
@@ -278,16 +281,15 @@ def _cancel_reused_request(
         "the engine did not report a cancelled finish for a request whose "
         f"cancellation was requested mid-generation: finish={finish!r}"
     )
-    assert emitted < _CANCEL_TOKENS, (
-        f"the request published {emitted} tokens, reaching the "
-        f"{_CANCEL_TOKENS}-token limit, so the cancellation never landed"
+    assert 2 <= emitted < _CANCEL_TOKENS, (
+        f"expected cancellation after decode and before {_CANCEL_TOKENS} tokens, got {emitted}"
     )
 
     prefix = _prefix_cache(output)
     assert prefix.get("mode") == cache_mode, prefix
     if cache_mode == "radix":
         assert prefix.get("hit") is True, (
-            f"the second request did not reuse the seeded prefix: {prefix}"
+            f"the cancelled request did not reuse the seeded prefix: {prefix}"
         )
         reused = int(prefix.get("reused_tokens", 0))
         assert reused >= _REUSED_TOKENS, (
@@ -306,17 +308,20 @@ def _arm(
 ) -> None:
     label = f"cache={cache_mode} mtp={mtp} sampling={dict(sampling)}"
     seeded_ids = _seed(llm, prompt, mtp=mtp, sampling=sampling)
+    # The first repeat can grow the verifier from four to six rows. Measure
+    # that on a completed request, never on the cancellation under test.
+    assert _seed(llm, prompt, mtp=mtp, sampling=sampling) == seeded_ids, label
     seeded = _trace(llm)
 
     for attempt in range(_CANCELLATIONS):
         observed = _cancel_reused_request(
             llm, prompt, cache_mode=cache_mode, mtp=mtp, sampling=sampling)
         after = _trace(llm)
-        # Prefill releases one 36-byte block table that the next verify recreates, so
-        # a cancellation between the two leaves one allocation fewer, never more.
-        assert after["active_allocations"] in {
-            seeded["active_allocations"], seeded["active_allocations"] - 1}
-        assert {**after, "active_allocations": 0} == {**seeded, "active_allocations": 0}, (
+        # Prefill can release the 36-byte block table before the next verify.
+        # Check the byte delta too: an unrelated missing allocation is not OK.
+        without_table = dict(seeded, active_allocations=seeded["active_allocations"] - 1,
+                             current_allocated_bytes=seeded["current_allocated_bytes"] - 36)
+        assert after == seeded or (mtp and after == without_table), (
             f"{label}: cancellation {attempt + 1} left the engine off its seeded "
             f"baseline ({observed['emitted']} tokens published, "
             f"finish={observed['finish']!r}); seeded={seeded} after={after}"
@@ -343,6 +348,7 @@ def test_prefix_reuse_after_cancellation_leaves_no_orphaned_ownership(
     # diagnostic override is what reaches the INT8 cell on this host.
     monkeypatch.setenv("HIPENGINE_GGUF_INT8_KV_ALLOW_UNVERIFIED", "1")
     prompt = _prompt_text()
+    before = memory_stats()
     llm = LLM(
         str(MODEL),
         backend=BACKEND,
@@ -362,3 +368,6 @@ def test_prefix_reuse_after_cancellation_leaves_no_orphaned_ownership(
                 _arm(llm, prompt, cache_mode=cache_mode, mtp=mtp, sampling=sampling)
     finally:
         llm.close()
+    after = memory_stats()
+    for key in ("active_allocations", "current_allocated_bytes"):
+        assert after[key] == before[key], (key, before, after)
