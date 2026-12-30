@@ -39,7 +39,9 @@ def test_real_target_batch_matches_independent_requests(session):
         for prompt, row in zip(prompts, candidate_rows):
             session.runner.reset()
             session.runner.forward(prompt)
-            expected.append(np.asarray(session.runner.forward(row, logits_rows=len(row), verification=True)).reshape(len(row), -1))
+            scores = session.runner.forward(row, logits_rows=len(row), verification=True)
+            assert np.isfinite(scores).all()
+            expected.append(np.asarray(scores).reshape(len(row), -1))
         actual = workspace.forward_batch(owners, candidate_rows, verification=True)
         for reference, result in zip(expected, actual):
             np.testing.assert_array_equal(result, reference)

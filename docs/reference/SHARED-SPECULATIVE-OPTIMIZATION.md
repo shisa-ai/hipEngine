@@ -9,7 +9,7 @@ owns: Completion evidence and consumer boundaries for the October 24 shared spec
 The October 24 lead request authorizes adopting and testing four PARO MTP
 optimizations and refactoring their reusable machinery across compatible model
 providers. This document records the completed implementations, measured
-selections and unavailable validation lane. Existing model-specific kernels
+selections and the Laguna follow-up to the missing October run. Model-specific kernels
 remain behind their registered capabilities; no second speculative scheduler
 or admission based on model names, paths, or measured artifacts was introduced.
 
@@ -40,10 +40,10 @@ An unavailable lane is not a successful live test.
 | PARO graph-stage adoption | Complete; graph default rejected on measured slowdown | Shared lifecycle and actual-route telemetry pass 11 device tests and 567 paired calls. [Full comparison and confirmation](../../benchmarks/results/2026-10-24-gfx1151-paro-graphs/NOTES.md) show natural graph decode 3.23%/3.06% slower than eager. Eager stays the planned default; explicit graph plans remain executable |
 | Shared candidate-budget policy | Complete for staged providers | Existing `plan_speculative_requests` bounds depth by declared capability, output room, context room and resource claims before mutation; 76 policy/contract/cross-model tests pass. Timing-adaptive scheduling is a separate optional mechanism, not required for this row |
 | PARO deeper candidates | Complete | Explicit depths 1/2/3, automatic preference 2. [Comparison and confirmation](../../benchmarks/results/2026-10-24-gfx1151-paro-depth/NOTES.md): pooled natural decode +0.62%/+0.32% versus depth one, but plain AR remains faster and the category split regresses. All 756 timing calls, 41 device checks, 54 final-default public requests and 75 cycle-local numerical cases pass |
-| Cross-model integration | Complete on available resources; DFlash live lane unavailable | Dense/MoE GGUF, Qwen4 and PARO public evidence linked above/below; five Gemma public GPU tests and 143 Gemma/DFlash/shared CPU checks pass. DFlash resources and clearing command are listed below; no live DFlash pass is claimed |
+| Cross-model integration | October checks complete except Laguna DFlash | Dense/MoE GGUF, Qwen4 and PARO public evidence linked above/below; five Gemma public GPU tests and 143 Gemma/DFlash/shared CPU checks pass. See [integration results](#integration-results) for the separate Laguna follow-up. |
 | Regression and numerical gates | Complete within stated scope | Default unit suite and CPU deterministic bundle pass. Full suite: 20,021 passed, 6,569 skipped, two old GGUF graph fixtures repaired; affected files then pass 57 tests with two skips. Audit, docs and benchmark sync pass. Numerical evidence is cycle-local C1, not a new BF16/task-quality certificate |
 | Documentation and benchmark rollup | Complete | Architecture boundaries and consumers below; per-unit commands, source hashes and measurements linked in the benchmark scoreboard, changelog and immutable worklogs. No new flag introduced by the depth extension |
-| Atomic commits and final audit | Complete | Shared owners and per-candidate units committed separately; final depth/integration repair is `8e0ef3e92`. Every consumer and candidate is accounted for, including measured graph slowdown and the unavailable DFlash lane |
+| Atomic commits and final audit | Complete | Shared owners and per-candidate units committed separately; final depth/integration repair is `8e0ef3e92`. Every consumer and candidate is accounted for, including measured graph slowdown and the missing October DFlash run |
 
 ## Validation contract
 
@@ -86,7 +86,7 @@ supported updates of the requested existing result cells.
 | GGUF MoE | Same adapter as dense, at every slot count | Same as dense | Same as dense; verification uses the bulk attention schedule below 1,024 positions | Same as dense, with a fixed depth of at most two candidates |
 | Qwen4 | Bounded cache-only prompt workspace with final full predictor row | Reusable device transaction snapshot and KV/index cursors | Model-specific execution, not currently a native-cycle graph consumer | Provider supports chains up to four candidates |
 | Gemma | Assistant starts from target hidden; no historical draft KV cache | Attention cursors rewind; no device-state copy to eliminate | One-token AR graph owner is not used by multi-row MTP verification | Non-staged provider bounds its configured depth to 1–8 and each cycle to remaining outputs minus one |
-| Generic/DFlash | Position-addressed target-hidden appends use a one-row capture owner; chunk priming would require a multi-row owner | Accepted-prefix append and cursor ownership; failure closes both owners rather than restoring a journal | DFlash bucket metadata owns no replay handle to migrate | Laguna uses its fixed four-candidate block; do not substitute an MTP depth ladder |
+| Generic/DFlash | Laguna captures every hidden row in a prompt chunk and appends those rows at consecutive absolute positions. The narrower of the target and drafter buffers bounds the chunk | Accepted-prefix append and cursor ownership; failure closes both owners rather than restoring a journal | DFlash bucket metadata owns no replay handle to migrate | Laguna uses its fixed four-candidate block; do not substitute an MTP depth ladder |
 
 The first extraction moved the existing `TargetHiddenChunkSink` contract out of
 `hipengine/runtime/qwen35_gguf_runner.py` and centralized chunk validation,
@@ -110,7 +110,7 @@ These owners provide the common machinery without parallel engines.
 The state journal has real PARO, Qwen4 and dense GGUF consumers; it is not an
 unused rollback record.
 
-## Integration results and unavailable lane
+## Integration results
 
 - The Gemma/DFlash/shared CPU integration bundle passes 143 tests. All five
   Gemma public greedy, sampled, request-reuse and resident-session GPU checks
@@ -119,13 +119,23 @@ unused rollback record.
   `HIPENGINE_TEST_GEMMA4_MODEL_DIR=/models/gguf/gemma-4-26B-A4B-it-GGUF python -m pytest tests/test_live_gemma4_generate_mtp_flag.py tests/test_live_gemma4_resident_session.py -v -o addopts=''`
   through the [ROCm environment wrapper](../../benchmarks/results/2026-10-24-gfx1151-paro-graphs/environment.sh),
   with `PYTHONPATH` set to the current repository.
-- The Laguna/DFlash public lane lacks its target
-  `~/models/gguf/laguna-s-2.1-Q4_K_M.gguf`, its source-bound
-  `.hipengine-repacked-v1` sibling, and the drafter snapshot
-  `~/.cache/huggingface/hub/models--poolside--Laguna-S-2.1-DFlash/snapshots/b0486d1586daa0d56435c508108171fc1c8daff9`.
-  After supplying those resources, run
-  `uv run python scripts/laguna_dflash_public_gate.py <target.gguf> <drafter-snapshot-dir> --backend hip_gfx1151`.
-  The synthetic provider tests pass; no live DFlash result is claimed.
+- Laguna DFlash on gfx1151 reads one chunk per service tick. A completed
+  request resets both positions and leaves at most one drafter ready for the
+  next request. Interrupted or failed requests release their buffers instead.
+  Set `HIPENGINE_TEST_LAGUNA_GGUF` and `HIPENGINE_TEST_LAGUNA_DRAFTER` to the
+  Q4_K_M file and BF16 snapshot directory, then run
+  `uv run pytest tests/test_live_laguna_dflash_prefill.py`.
+  To compare all 18 prompts against plain decoding, run the category benchmark
+  in a clean checkout before the public check. The second command reads the
+  first command's plain decoding results, not the historical ten-prompt run.
+  Both checks report exact token differences. The category benchmark can
+  write its result and still exit nonzero if DFlash and plain decoding
+  produce different tokens.
+
+  ```sh
+  uv run python scripts/laguna_dflash_category_bench.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151 --direct-gguf --quant-label Q4_K_M
+  uv run python scripts/laguna_dflash_public_gate.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151
+  ```
 
 - The GGUF MoE context repair now passes 22 greedy and four sampled public calls,
   including short/split-attention boundaries and prompts beyond 1,024 tokens.

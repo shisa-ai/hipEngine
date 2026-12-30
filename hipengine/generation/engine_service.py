@@ -358,6 +358,7 @@ class EngineService:
         self._canonical_token_events = bool(
             getattr(driver, "canonical_token_events", True)
         )
+        self._stop_safe_chunks = bool(getattr(driver, "stream_chunks_are_stop_safe", False))
         # Unbounded, so that a cancellation or shutdown always gets in. Generation is
         # limited by the count below.
         self._commands: queue.SimpleQueue[_ServiceCommand] = queue.SimpleQueue()
@@ -793,7 +794,8 @@ class EngineService:
         return self._control("prepare", **kwargs)
 
     def prepare_request_scratch(self, **kwargs: Any) -> Any:
-        # The hook is optional. This method hides from callers that a model lacks it.
+        # Match LLM's optional hook contract. A failure inside an implemented
+        # probe must still reach startup, including an AttributeError.
         if not callable(getattr(self._driver, "prepare_request_scratch", None)):
             return None
         return self._control("prepare_request_scratch", **kwargs)
@@ -1556,10 +1558,12 @@ class EngineService:
                 # complete text deltas. Publish its authoritative output only at
                 # terminal; a lone frontier delta must not suppress that text.
                 continue
-            # Generic children own stop suppression and incremental UTF-8 state.
-            # Applying token-based suppression again could discard a final byte flush.
-            chunks = ((event.stream_chunk,) if event.kind == "speculative_token" else
-                      stop_safe_chunks(state.pending_stop_chunks, token_id, event.stream_chunk, state.request))
+            # Some runners, like generic children, filter IDs before decoding.
+            # Applying suppression again could discard a final UTF-8 flush.
+            if event.kind == "speculative_token" or getattr(self, "_stop_safe_chunks", False):
+                chunks = (event.stream_chunk,)
+            else:
+                chunks = stop_safe_chunks(state.pending_stop_chunks, token_id, event.stream_chunk, state.request)
             for chunk in chunks:
                 if state.execution_mode in {"verify_chain", "verify_tree"} and (
                     chunk.finish_details is not None

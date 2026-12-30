@@ -35,6 +35,7 @@ def serving(monkeypatch):
 
     def build(capacity):
         generator = make_generator()
+        generator._set_resident_capacity(capacity)
         generator._speculative_provider = FakeMTPProvider()
         native = generator.create_resident_model_runner(capacity=capacity)
         native.prepare()
@@ -286,6 +287,80 @@ def test_a_full_pass_runs_no_drafter_for_nothing(active, left, policy):
         assert checked == min(2 * active, left)
 
 
+@pytest.mark.parametrize('adaptive', [False, True])
+@pytest.mark.parametrize('slots,width', [(32, 4), (32, 15), (16, 16), (32, 16), (32, 17), (32, 32)])
+def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, slots, width):
+    native = serving(slots)
+    native.generator._speculative_provider.chooses_depth = adaptive
+    batch, calls = native._ar_batch.runner, []
+    ids = tuple(range(1, width + 1))
+    for rid in ids:
+        _register(native, rid, (1, 2), max_tokens=8)
+        native.register_speculative_request(rid, 2)
+        native.reserve_admission(SimpleNamespace(request_id=rid))
+        native.prefill_batch(_prefill_work(rid, (1, 2)), commit=True)
+        draft = native._row(rid).draft
+        chain = draft.chain
+        draft.chain = lambda root, count, f=chain: calls.append(count) or f(root, count)
+    _decode(native, ids)  # Publish the roots from prefill.
+
+    def cycle(active, number):
+        work = WorkItem(WorkKind.DECODE, active, row_to_request=active, slot_ids=tuple(range(len(active))))
+        group, = plan_decode_groups(
+            native, work, registered=(2,) * len(active), next_cycle_id=lambda: number, context_bucket_size=64,
+            describe=lambda rid: SpeculativeRequestSemantics(
+                request_id=rid, sampling_mode='greedy', mode='verify_chain', context_tokens=2 + number,
+                remaining_decode=8 - number))
+        assert group.drafts and group.plan.candidate_counts == (2,) * len(active)
+        native.execute_speculative_cycle(group.plan, commit=True)
+        assert len(batch.check_calls) == len(batch.commits) == number and not batch.step_calls
+        return native._last_mixed_pass
+
+    first = cycle(ids, 1)
+    expected = [2] * width if width == 4 else [1] if width == 15 and not adaptive else []
+    assert calls == expected
+    assert first['target_rows'] == width + sum(expected)
+    assert first['candidate_counts'] == expected + [0] * (width - len(expected))
+    if not calls:
+        row = native._row(1)
+        assert row.drafts.pace.rests == int(adaptive)
+        assert row.generated_ids == [13, 14] and row.draft.position == 2
+        assert row.drafts.position == batch.position(0) == 3
+        native.discard(ids[1:])
+        assert cycle((1,), 2)['candidate_counts'] == [2]
+        assert calls == [2] and row.draft.read == [(13,)]
+        assert row.generated_ids == [13, 14, 15, 16, 17]
+        assert row.drafts.position == row.draft.position == batch.position(0) == 6
+
+
+@pytest.mark.parametrize('cycle,first', [(1, 1), (2, 0), (3, 1)])
+def test_requests_with_a_fixed_depth_take_turns_for_the_last_row(cycle, first):
+    """Only one of them runs its drafter for it."""
+
+    f = _cycle_fixture(room=3)
+    second = FakeDraft()
+    second.position = 2
+    f.rows[1].mixed_mtp, f.rows[1].draft = True, second
+    f.rows[1].drafts = RequestDrafts(second, (1, 2), hidden=np.zeros(1), policy=None)
+    calls = []
+    for place, draft in enumerate((f.draft, second)):
+        draft.chain = lambda root, count, place=place: calls.append((place, count)) or (12, 13)[:count]
+    f.plan.candidate_counts, f.plan.cycle_id = (2, 2), cycle
+    f.batch.answer = lambda slot, tokens: (*tokens[1:], 40 + slot)
+    f.native._execute_mixed_cycle(f.plan)
+    assert calls == [(1 - first, 1)]
+    assert f.batch.check_calls == [[(0, (11, 12)[:1 + first]), (1, (11, 12)[:2 - first])]]
+
+
+def test_a_terminal_peer_frees_space_before_a_draft_is_made():
+    f = _cycle_fixture(room=2, ar_max_tokens=2)
+    offered = []
+    f.draft.chain = lambda root, count: offered.append(count) or (12, 13)[:count]
+    result = f.native._execute_mixed_cycle(f.plan)
+    assert offered == [1] and f.batch.check_calls == [[(0, (11, 12))]]
+    assert result.committed_output_ids == ((12, 29), (17,))
+
+
 def test_a_finished_request_without_a_drafter_takes_no_row():
     f = _cycle_fixture(ar_max_tokens=2)
     result = f.native._execute_mixed_cycle(f.plan)
@@ -315,8 +390,9 @@ def test_logits_are_read_back_only_for_a_request_that_needs_them():
 
 # -- when it goes wrong ---------------------------------------------------
 
-def test_cancellation_before_the_pass_puts_everything_back():
-    f = _cycle_fixture()
+@pytest.mark.parametrize('room', [2, 8])
+def test_cancellation_before_the_pass_puts_everything_back(room):
+    f = _cycle_fixture(room=room)
     for row in f.rows:
         row.sampling_state = RowSamplingState(prompt_tokens=(1, 2), generated_tokens=(11,),
                                               step_index=1, seed=row.request_id)
@@ -326,7 +402,7 @@ def test_cancellation_before_the_pass_puts_everything_back():
 
     def check(row):
         visits.append(row.request_id)
-        if len(visits) == 2:  # The first request has made its drafts.
+        if len(visits) == 2:
             raise _RequestRetired()
 
     f.native._check_request_live = check

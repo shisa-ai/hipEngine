@@ -381,7 +381,9 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
         backend="hip_gfx1151", max_context=8, runtime=runtime,
     )
     assert drafter._inj_feat.nbytes == 8 * len(cfg.target_layers) * cfg.n_embd * 2
-    assert drafter._inj_dummy_q.nbytes == 8 * cfg.n_kv_heads * cfg.head_dim * 4
+    assert drafter.q_rope.nbytes == cfg.block_size * cfg.n_heads * cfg.head_dim * 2
+    assert drafter.q_rope.ptr != drafter.q_bf16.ptr
+    assert not hasattr(drafter, '_inj_dummy_q')
     with pytest.raises(ValueError, match='contiguous'):
         drafter.inject_staged(1, 1)
     with pytest.raises(ValueError, match='overflow'):
@@ -394,6 +396,83 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
     assert runtime.live == set()
 
 
+@pytest.mark.parametrize('fail', [False, True])
+def test_injection_publishes_only_completed_rows_after_slide(monkeypatch, fail):
+    from types import SimpleNamespace
+    from hipengine.runtime import muse_glimmer_dflash as module
+
+    d = object.__new__(module.MuseGlimmerDFlashDrafter)
+    d.config = cfg = _config()
+    d.max_context, d._kv_capacity, d._kv_start, d._ctx_len = 120, 48, 51, 80
+    d._inj_hidden, d._inj_normed, d._inj_k_bf16, d._inj_v_bf16, d.cos_table, d.sin_table = (
+        SimpleNamespace(ptr=i) for i in range(1, 7)
+    )
+    d._kv = [(SimpleNamespace(ptr=i * 4096), SimpleNamespace(ptr=i * 4096 + 2048))
+             for i in range(1, cfg.n_layers + 1)]
+    d._ptr = lambda name: 31
+    d._inject_features = d._inject_linear = lambda *args: None
+    monkeypatch.setattr(module, 'gemma4_rmsnorm_f32w_bf16', lambda *args, **kw: None)
+    events = []
+
+    def append(*args, **kw):
+        assert kw['n_q_heads'] == 0 and kw['position_offset'] == 80 and kw['tokens'] == 3
+        offset = (80 - 51) * cfg.n_kv_heads * cfg.head_dim * 2
+        assert args[-2:] == tuple(buf.ptr + offset for buf in d._kv[len(events)])
+        events.append('append')
+
+    def synchronize(stream):
+        assert stream == 0 and d.context_length == 80
+        events.append('sync')
+        if fail:
+            raise RuntimeError('asynchronous append failure')
+
+    d._append_kv = append
+    d.runtime = SimpleNamespace(stream_synchronize=synchronize)
+    if fail:
+        with pytest.raises(RuntimeError, match='append failure'):
+            d.inject_staged(3, 80)
+        assert d.context_length == 80
+    else:
+        d.inject_staged(3, 80)
+        assert d.context_length == 83
+    assert events == ['append'] * cfg.n_layers + ['sync']
+
+
+def test_failed_key_launch_retires_value_writes_without_publication(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from hipengine.runtime import muse_glimmer_dflash as module
+
+    d = object.__new__(module.MuseGlimmerDFlashDrafter)
+    d.config, d.runtime = _config(), Mock()
+    d.max_context, d._kv_capacity, d._kv_start, d._ctx_len = 120, 48, 51, 80
+    d._inj_hidden, d._inj_normed, d._inj_k_bf16, d._inj_v_bf16, d.cos_table, d.sin_table = (
+        SimpleNamespace(ptr=i) for i in range(1, 7)
+    )
+    d._kv = [(Mock(ptr=100), Mock(ptr=200)) for _ in range(d.config.n_layers)]
+    d._inject_features, d._ptr, d._weight, d._append_kv = Mock(), Mock(return_value=3), Mock(), Mock()
+    monkeypatch.setattr(module, 'gemma4_rmsnorm_f32w_bf16', Mock())
+    d._inject_batch = Mock(side_effect=RuntimeError('key launch failed'))
+    with pytest.raises(RuntimeError, match='key launch failed'):
+        d.inject_staged(3, 80, verifier=Mock())
+    d.runtime.stream_synchronize.assert_called_once_with(0)
+    assert d.context_length == 80
+
+
+@pytest.mark.parametrize('start,rows,queries', [(-1, 16, 0), (49, 16, 32), (1, 0, 0), (0, 1, -1)])
+def test_draft_rope_rejects_invalid_extent_before_launch(start, rows, queries):
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_draft_rope_kv_append,
+    )
+
+    with pytest.raises(ValueError):
+        muse_glimmer_draft_rope_kv_append(
+            1 if queries else 0, 2, 3, 4 if queries else 0, 5, 6, 7, 8 if queries else 0, 9, 10,
+            eps=1e-6, n_q_heads=queries, n_kv_heads=8, head_dim=128,
+            position_offset=start, tokens=rows, max_positions=64,
+        )
+
+
 def test_draft_counts_cover_one_request() -> None:
     from types import SimpleNamespace
 
@@ -404,6 +483,83 @@ def test_draft_counts_cover_one_request() -> None:
         SimpleNamespace(counters=now), _CycleCounters(draft_forwards=5, lookup_forwards=1, proposed=24, accepted=12), 25)
     assert counts == {
         "cycles": 6, "generated_draft_tokens": 24, "accepted_draft_tokens": 18, "mtp_output_tokens": 25}
+
+
+@pytest.mark.parametrize('limit,stops,visible', [(3, (), 2), (6, (ord('x'),), 1)])
+def test_fast_tree_reports_only_visible_drafts_and_request_launches(monkeypatch, tmp_path, limit, stops, visible):
+    from types import SimpleNamespace
+    from tests.support.speculative_contract import muse, request_for
+
+    case = muse(monkeypatch, tmp_path)
+    provider = case.provider
+    session = case.generator._ensure_session()
+    provider.adaptive_depth = True
+    provider._dcfg.block_size, provider._dcfg.selector_top_k = 16, 2
+    session._int8_verify = object()
+    session.can_verify_tree = lambda *args: True
+    session.verify_launches = {'pm4': 7}
+    session.verify_graph_stats = lambda start: {'launches': {'pm4': session.verify_launches['pm4'] - start['pm4']}}
+    provider._drafter.select_tree = None
+    provider._drafter.draft_block_edges = lambda *args, **kwargs: (
+        np.tile([ord('x'), ord('y')], (15, 1)), np.zeros((15, 2, 2)))
+
+    def verify(tree, *args):
+        assert len(tree.tokens) == 16
+        session.verify_launches['pm4'] += 1
+        return SimpleNamespace(accepted_tokens=(tuple(b'xxx'),), next_tokens=(ord('y'),))
+
+    session.verify_tree_greedy = verify
+    provider._drafter.inject_staged = lambda n, start, **kwargs: provider._drafter.truncate(start + n)
+    req = request_for(max_tokens=limit, stop_token_ids=stops, ignore_eos=True)
+    for _ in range(2):
+        output = case.generate(req)
+        assert output.generated_token_ids[1:] == (ord('x'),) * visible
+        diagnostics = output.telemetry.diagnostics
+        assert diagnostics['verify_graph']['launches'] == {'pm4': 1}
+        assert diagnostics['specdec2_mtp2'] == {
+            'cycles': 1, 'generated_draft_tokens': 15, 'accepted_draft_tokens': visible,
+            'mtp_output_tokens': visible + 1,
+        }
+
+
+@pytest.mark.parametrize('integer', [False, True])
+@pytest.mark.parametrize('depth', [1, 4, 7, 15])
+def test_configured_depth_bounds_muse_drafts_and_copies(monkeypatch, tmp_path, integer, depth):
+    from tests.support.speculative_contract import muse, request_for
+
+    case = muse(monkeypatch, tmp_path)
+    provider, session = case.provider, case.generator._ensure_session()
+    case.generator.speculative_candidate_budget_is_default = False
+    case.generator.uniform_verify_variant = 'uniform_int8_bf16' if integer else None
+    provider.candidate_budget = depth
+    provider._dcfg.block_size, provider._dcfg.selector_top_k = 16, 2
+    provider._dcfg.is_dflash2 = True
+    assert provider.capabilities()['candidate_budget'] == depth
+    assert not provider.capabilities()['tree_supported']
+    if integer:
+        from contextlib import nullcontext
+        session._int8_verify = object()
+        session.uniform_verification = lambda variant: nullcontext()
+        session.verify_launches = {}
+        session.verify_graph_stats = lambda start: {}
+    seen = []
+    # A unique continuation leaves room for the whole copy after each match.
+    prompt = tuple(range(32, 128))
+    session.prefill_with_taps = lambda *a, **kw: (np.eye(1, 256, prompt[0])[0], None)
+    session.verify_greedy_with_taps = lambda ids, *a, **kw: ([t + 1 for t in ids], np.zeros((len(ids), 1)))
+
+    def propose(block, **kwargs):
+        seen.append(len(block) - 1)
+        start = 0 if block[0] == prompt[-1] else prompt.index(block[0]) + 1
+        return list(prompt[start:start + seen[-1]])
+
+    provider._drafter.draft_block_ids = propose
+    output = case.generate(request_for(prompt=prompt, max_tokens=80, ignore_eos=True))
+    assert output.generated_token_ids == prompt[:80]
+    assert seen and set(seen) == {depth}
+    assert provider.counters.lookup_forwards > 0
+    counts = output.telemetry.diagnostics['specdec2_mtp2']
+    assert counts['generated_draft_tokens'] == counts['cycles'] * depth
 
 
 def test_upload_glimmer_tensor_bf16_uses_dense_bf16_layout() -> None:

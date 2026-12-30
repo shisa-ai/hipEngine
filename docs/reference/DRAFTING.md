@@ -11,7 +11,9 @@ another lookup or another depth rule.
 
 - **`CopyDrafts`** proposes tokens from the prompt or the answer when the last
   tokens stood there before. The drafter does not run for them. After a match of
-  24 tokens or more it copies up to the limit, otherwise at most four.
+  24 tokens or more it copies up to the limit. For shorter matches the default
+  is four tokens. Glimmer instead copies up to the depth it would check that
+  cycle, so a match can replace the neural draft without widening the check.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
   one that takes the product below `check` is not checked.
@@ -50,23 +52,30 @@ that do not. The same file has what that takes:
   their prompt to be read count as well.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
-puts them together for one request. Its `choose_drafters` first counts the rows that the
-pass has left after one for every request. Nobody drafts for rows that are not there, and
-requests with a fixed depth share or take turns. A request that goes without drafts takes
-one row, which should cost what a plain step does. What it needs from a drafter beyond the table
+puts them together for one request. What it needs from a drafter beyond the table
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
-A drafter with a large vocabulary should score only the common part of it while
-the recent text stays there. The Qwen4 MTP head and Qwen4 DFlash2 score the first
-98,304 of 248,320 tokens (`prepare_draft_vocabulary`).
+Qwen4 reserves one row for each request that needs a target step. An ordinary
+request that just finished takes none. Nobody drafts for rows that are not there:
+requests with a fixed depth share what is left, and take turns where it is less than
+a row for each. A request without drafts still commits the target step, which costs
+no more than a plain one, and catches up from the target's hidden rows or taps before
+it drafts again.
+
+The Qwen4 MTP head and Qwen4 DFlash2 can score the first 98,304 of 248,320
+tokens while recent text stays in that part of the vocabulary
+(`prepare_draft_vocabulary`). Check the number of target rounds before using
+that cutoff elsewhere. [On Glimmer](../campaigns/GFX1100-GLIMMER-CITRI.md#recheck-the-merged-glimmer-baseline),
+it made each round cheaper but increased total generation time.
 
 Start with `ChainPolicy()` and tune it on prompts that are not in the report.
 A check that costs little for each more row wants lower thresholds.
 
 ## Who has them
 
-Speeds are on a Radeon 8060S (`gfx1151`). `gfx1100` runs the same code and has
-not been measured with it.
+The original measurements are on a Radeon 8060S (`gfx1151`). See also the
+W7900 (`gfx1100`) checks for [full Qwen4 passes](../../benchmarks/experiments/2026-12-30-qwen4-full-check-MAXsFF8YTtC0.md)
+and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-draft-policy).
 
 | Route | Copies | Depth |
 | --- | --- | --- |
@@ -77,7 +86,7 @@ not been measured with it.
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 16 rows |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
-| Muse Glimmer DFlash | up to 15 | adapts to acceptance |
+| Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `fast` greedy uses 15 when the block allows it. An explicit budget fixes the depth on both. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | none: the target checks one row at a time, so a copy saves only the draft | fixed |
 | PARO MTP | none: its session holds four checked rows, and its checks can already choose other tokens than single steps do, so deeper ones need a quality check first | fixed, up to 3 |

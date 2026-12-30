@@ -3348,6 +3348,67 @@ _ORNITH = Path("/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf")
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.skipif(not _MODEL.is_file(), reason=f"local GGUF fixture not found: {_MODEL}")
+def test_eight_moe_rows_match_greedy_on_both_attention_schedules(hip_test_target_arch, tmp_path):
+    """The Q8 small-batch reductions changed a winner on each of these prefixes."""
+    if hip_test_target_arch != "gfx1151":
+        pytest.skip("gfx1151 MoE verifier")
+    import json
+
+    from scripts.qwen38_verifier_width_profile import run
+
+    output = tmp_path / "verify.json"
+    assert run(SimpleNamespace(
+        model=str(_MODEL), backend="hip_gfx1151", execution_profile="production",
+        contexts="300,1024", widths="8", warmups=1, repetitions=1, capture_layers="", output=output,
+    )) == 0
+    data = json.loads(output.read_text())
+    assert data["exact_all"]
+    assert [(r["context"], r["attention_mode"], r["graph"]) for r in data["rows"]] == [
+        (300, "bulk", True), (1024, "native", True),
+    ]
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.skipif(not _MODEL.is_file(), reason=f"local GGUF fixture not found: {_MODEL}")
+def test_moe_verify_crossing_and_after_split_preserves_partial_commit(hip_test_target_arch):
+    """Check the journal and the next decode after discarding five verified rows."""
+    if hip_test_target_arch != "gfx1151":
+        pytest.skip("gfx1151 MoE verifier")
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+    from scripts.qwen38_verifier_width_profile import saved_linear_state
+
+    with Qwen35GGUFResidentSession(
+        _MODEL, backend="hip_gfx1151", max_sequence_length=2048,
+        use_wmma_prefill=True, use_gemv_decode=True, target_fp16_recurrent_state=False,
+    ) as session:
+        for context, graphed in ((1019, False), (1024, True), (1511, True)):
+            session.reset()
+            prompt = [100 + i % 145 for i in range(context)]
+            first = session.prefill(prompt, use_bulk=True, return_logits=False)
+            inputs = [int(first.token_id), 7, 17, 19, 23, 29, 31, 37]
+            with saved_linear_state(session) as before:
+                kv = _read_full_kv(session)
+                reference = session.verify_target_block_serial_exact(inputs, capture_linear_state_rows=True)
+                session._commit_verify_linear_state_row(2, position=context + 3)
+                expected = session.step(42, return_logits=False).token_id
+                session._restore_linear_state_snapshot(before, position=context)
+                _write_full_kv(session, kv)
+                result = verify_qwen35_gguf_native_b2_target(
+                    session, inputs, bulk_attention_mode="native", capture_linear_state_rows=True,
+                    defer_linear_state_commit=True, fallback=not graphed,
+                )
+                assert bool(session.last_native_spec_target_submitted) == graphed
+                assert np.isfinite(result.hidden_seeds).all()
+                assert result.token_ids == reference.token_ids
+                journal = _read_linear_state_row_prefix(session, len(inputs))
+                session._commit_verify_linear_state_row(2, position=context + 3)
+                for live, rows in zip(_read_resident_linear_state(session), journal, strict=True):
+                    np.testing.assert_array_equal(live, rows.reshape(len(inputs), -1)[2])
+                assert session.step(42, return_logits=False).token_id == expected
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.skipif(not _ORNITH.exists(), reason=f"local GGUF fixture not found: {_ORNITH}")
 def test_pool_backed_moe_verify_matches_greedy_decode(hip_test_target_arch: str) -> None:
     from contextlib import closing

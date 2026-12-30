@@ -1,7 +1,8 @@
 """Gemma 4 GGUF execution-profile plans.
 
 Production requests the promoted BF16 WMMA prefill variants, with strict-parity
-staged attention appended for eligible decode shapes. Strict requests
+staged attention appended for eligible decode shapes. The layer keeps plain
+attention for short prefill and shallow decode. Strict requests
 ``gemma4_plain``. Both plans declare sliding (head_dim 256) and full
 (head_dim 512) geometries. A layer matches capabilities against its own
 geometry; model identities and measured-artifact lists do not gate execution.
@@ -57,7 +58,7 @@ PREFILL_ATTENTION_EVIDENCE_FULL = (
 
 # Production prefill attention: the WMMA candidates per geometry, with the
 # staged variant appended for eligible singleton decode; the layer selector
-# keeps strict decode through its key-count crossover. Multi-row
+# keeps strict attention below the decode and prefill crossovers. Longer
 # prefill resolves to the WMMA entries first. Order matters: the selector
 # matches in request order. Promoted 2026-10-07 under the section 2.11
 # router-routing-scoped envelope (EXECUTION-PROFILES); strict remains the

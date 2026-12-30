@@ -119,6 +119,10 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_embedding import (
     plan_gguf_q6_k_embedding_build,
     register_gguf_q6_k_embedding_kernels,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import (
+    prepare as uniform_q4_k_prepare,
+    project as uniform_q4_k_project,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     build_gguf_q4_k_gemv,
     gguf_q4_k_gemv_bf16_bf16_out,
@@ -305,6 +309,8 @@ __all__ = [
     "gguf_q8_0_gemv_bf16_f32_out",
     "gguf_q8_0_gemv_f32_f32_out",
     "gguf_q8_0_gemv_fp16_f32_out",
+    "uniform_q4_k_prepare",
+    "uniform_q4_k_project",
     "gguf_q4_k_gemv_bf16_bf16_out",
     "gguf_q4_k_gemv_bf16_f32_out",
     "gguf_q4_k_gemv_f32_f32_out",

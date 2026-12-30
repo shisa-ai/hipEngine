@@ -143,6 +143,21 @@ def test_production_resolution_incumbent_route_with_strict_fallbacks() -> None:
         assert item["strict_fallback_variant"]
 
 
+def test_verify_eight_row_projections_have_registered_per_row_fallbacks() -> None:
+    from hipengine.kernels.backends import backend_package_capability
+
+    _register()
+    strict = _scope_map(_resolution('strict').manifest)
+    production = _scope_map(_resolution('production').manifest)
+    tiles = backend_package_capability(QWEN36_GGUF_BACKEND, 'GGUF_Q8_T16_VERIFY_ROWTILE8')
+    for shape, arity in [((2048, 8192, 4096), 'dual'), ((2048, 8192, 512, 512), 'triple')]:
+        key = 'linear', f'verify_rows8_{arity}'
+        reference = f't16_{arity}_gemv_decode_bf16_bf16_out'
+        assert strict[key]['selected_variant'] == production[key]['strict_fallback_variant'] == reference
+        assert production[key]['registry_quant'] == 'gguf_q8_0_t16_v1'
+        assert production[key]['selected_variant'] == tiles[shape]
+
+
 def test_batch_invariant_is_refused_until_its_plan_is_registered() -> None:
     from hipengine.execution_profiles import MissingRuntimeProfilePlanError
 

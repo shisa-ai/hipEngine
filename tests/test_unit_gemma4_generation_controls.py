@@ -30,6 +30,7 @@ from hipengine.generation.gemma4_mtp import Gemma4MTPTextProvider
 from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.sampling import RowSamplingState, reported_logprob
 from hipengine.speculative.registry import SpeculativeProviderConfig
+from tests._fake_streaming import StreamsByDecode
 
 _VOCAB = 64
 _PROMPT = (5, 11, 17)
@@ -82,7 +83,7 @@ class _Target:
         return row
 
 
-class _FakeTokenizer:
+class _FakeTokenizer(StreamsByDecode):
     def __init__(self) -> None:
         self.eos_token_id = _EOS
         self.stop_token_ids = (_EOS,)
@@ -1003,14 +1004,7 @@ def test_both_routes_answer_a_zero_token_request_the_same_way() -> None:
 
 
 def test_ar_stream_forwards_the_published_logprobs() -> None:
-    """The chunk a streamed request receives carries its token logprobs.
-
-    ``supports_stream_logprobs`` is what the server reads to serve a streamed
-    ``logprobs`` request from the live stream instead of a completed batch, so
-    the flag is only honest if the chunk the stream yields carries them. The
-    autoregressive generator has no stream method of its own: the engine loop
-    builds the chunk from ``generate_detailed``, which is the surface tested here.
-    """
+    """The first logprob arrives before the second forward, not in a replay."""
 
     request = _request(max_tokens=5, logprobs=True, top_logprobs=2)
     blocking, _runner = _run_ar(request, _Target())
@@ -1018,19 +1012,17 @@ def test_ar_stream_forwards_the_published_logprobs() -> None:
     generator = _ar_generator(runner, _FakeTokenizer())
     loop = SubmitPollTextGenerator(generator)
 
-    chunks = list(loop.stream_detailed(request))
-
-    assert len(chunks) == 1
-    chunk = chunks[0]
-    # The streamed reply is the blocking reply: same text, same published ids,
-    # same per-token logprobs, same finish metadata.
-    assert chunk.text == blocking.text
-    assert [entry.token_id for entry in chunk.token_logprobs] == _tokens(blocking)
-    assert [entry.logprob for entry in chunk.token_logprobs] == [
-        entry.logprob for entry in blocking.token_logprobs
-    ]
-    assert chunk.generated_token_ids == blocking.generated_token_ids
-    assert chunk.finish_details == blocking.finish_details
+    stream = loop.stream_detailed(request)
+    first = next(stream)
+    assert first.text and first.finish_details is None and first.generated_token_ids is None
+    assert len(runner.forwards) == 1
+    chunks = [first, *stream]
+    assert ''.join(chunk.text for chunk in chunks) == blocking.text
+    records = tuple(entry for chunk in chunks for entry in chunk.token_logprobs)
+    assert [entry.token_id for entry in records] == _tokens(blocking)
+    assert records == blocking.token_logprobs
+    assert chunks[-1].generated_token_ids == blocking.generated_token_ids
+    assert chunks[-1].finish_details == blocking.finish_details
     # One generation, not one per streamed tick.
     assert len(runner.forwards) == 5
     # The server reads the flag off the text generator, so it has to be visible
@@ -1047,9 +1039,25 @@ def test_ar_stream_reports_no_logprobs_when_none_were_requested() -> None:
 
     chunks = list(loop.stream_detailed(_request(max_tokens=3)))
 
-    assert len(chunks) == 1
-    assert chunks[0].text == generator.last_generation_outputs[0].text
-    assert chunks[0].token_logprobs == ()
+    assert len(chunks) == 3
+    assert ''.join(chunk.text for chunk in chunks) == generator.last_generation_outputs[0].text
+    assert all(chunk.token_logprobs == () for chunk in chunks)
+
+
+@pytest.mark.parametrize('limit, stop', [
+    (0, ()), (1, ()), (6, (_gen(1),)), (6, (_gen(1), _gen(2))),
+    (6, (_gen(1), _gen(2), _gen(4))), (3, (_gen(1), _gen(2), _gen(3))),
+])
+def test_ar_stream_stop_prefix_is_never_exposed_early(limit, stop):
+    request = _request(max_tokens=limit, logprobs=True, stop_token_sequences=(stop,) if stop else ())
+    expected, _ = _run_ar(request, _Target())
+    loop = SubmitPollTextGenerator(_ar_generator(_ARRunner(_Target()), _FakeTokenizer()))
+    chunks = list(loop.stream_detailed(request))
+    assert ''.join(chunk.text for chunk in chunks) == expected.text
+    assert tuple(log for chunk in chunks for log in chunk.token_logprobs) == expected.token_logprobs
+    assert chunks[-1].generated_token_ids == expected.generated_token_ids
+    assert chunks[-1].finish_details == expected.finish_details
+    assert all(chunk.finish_details is None for chunk in chunks[:-1])
 
 
 def test_mtp_stops_when_the_prefill_token_completes_a_sequence():

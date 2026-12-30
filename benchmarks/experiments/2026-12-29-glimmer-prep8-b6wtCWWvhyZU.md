@@ -1,0 +1,1 @@
+2026-12-29 | Glimmer 1.5 UD-Q4_K_XL + Q4_K_M / W7900 | INT8 preparation | Assign eight consecutive values per lane and pack output stores | 57.136 → 57.216 s combined wall, slower each pass at 1197 rounds | 12 GPU checks passed, 42/42 matching fast IDs | Reject | LLM.generate_speculative_detailed vs d92bf159c0, alternating workload from glimmer-int8tree-pcbWUqlIiJO0

@@ -39,6 +39,18 @@ def test_muse_tap_sink_injects_all_without_window():
     assert events == [("inject", 0, 4)]
 
 
+def test_muse_staged_tap_sink_uses_absolute_window_and_no_host_injection():
+    from unittest.mock import Mock, call
+
+    d = Mock()
+    for begin in (0, 4, 8):
+        _inject_prompt_taps(d, 4, 12, 4, begin)
+    assert d.mock_calls == [call.skip_to(4), call.inject_staged(4, 4), call.inject_staged(4, 8)]
+    _inject_prompt_taps(d, 0, 100, 1, 0)
+    d.inject_staged.assert_called_with(1, 0)
+    d.inject.assert_not_called()
+
+
 def test_dflash2_skip_to_advances_absolute_cursor():
     d = object.__new__(DFlash2NativeDrafter)
     d.sliding_window = 4

@@ -35,6 +35,20 @@ def test_long_matches_copy_in_full_and_short_ones_briefly():
     assert all(count == 7 for at, (count, _right) in copies.items() if SURE_MATCH <= at < 70)
 
 
+@pytest.mark.parametrize('width', [2, 4, 7, 15])
+def test_short_match_can_replace_a_paid_block_but_not_widen_it(width):
+    prompt = tuple(range(100, 200))
+    drafts = CopyDrafts(prompt)
+    answer = prompt[:14]
+    assert drafts.propose(answer, 15, short_limit=width) == prompt[14:14 + width]
+    drafts.observe(width)
+    assert drafts.diagnostics()['accepted_tokens'] == width
+    assert drafts.propose(prompt[:33], 15, short_limit=width) == prompt[33:48]
+    assert CopyDrafts(prompt).propose(answer, 3, short_limit=width) == prompt[14:14 + min(width, 3)]
+    assert CopyDrafts(prompt).propose(answer, 15, short_limit=width, sure=True) == ()
+    assert CopyDrafts(prompt, sampled=True).propose(answer, 15, short_limit=width) == ()
+
+
 def test_a_short_match_needs_the_drafter_to_agree_and_a_long_one_does_not():
     prompt = tuple(range(100, 200))
     for length, needs in ((14, True), (40, False)):

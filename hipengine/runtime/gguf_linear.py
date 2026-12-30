@@ -190,6 +190,7 @@ from hipengine.loading.qwen35_gguf_materialize import (
     Q4_T16_DECODE_TILES,
     Q4_T16_DECODE_TILES_R3PLUS,
 )
+from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 from hipengine.quant.gguf_t16 import (
     GGUF_Q8_0_QK,
     GGUF_Q8_0_T16_BLOCK_BYTES,
@@ -392,7 +393,7 @@ _prefill_f16_staging_session_enabled: ContextVar[bool | None] = ContextVar(
 _PREFILL_F16_STAGING_MIN_ROWS = 17
 PREFILL_F16_STAGING_MAX_ROWS = 1024
 _PREFILL_F16_STAGING_QUANTS = frozenset(
-    {"gguf_q4_k_t16_v1", "gguf_q5_k_t16_v1", "gguf_q6_k_t16_qmicro_planar_v1"}
+    {"gguf_q4_k_t16_v1", UNIFORM_WMMA, "gguf_q5_k_t16_v1", "gguf_q6_k_t16_qmicro_planar_v1"}
 )
 _PREFILL_F16_STAGING_SOURCE_VARIANT = "t16_wmma_prefill_bf16_bf16_out"
 PREFILL_F16_STAGING_VARIANT = "t16_wmma_prefill_fp16_in_bf16_out"
@@ -1512,6 +1513,9 @@ _q8_t16_pair_rowtile_min_rows_session: ContextVar[int | None] = ContextVar(
 _q8_t16_rowtile_all_session_enabled: ContextVar[bool | None] = ContextVar(
     "gguf_q8_t16_rowtile_all", default=None,
 )
+_q8_t16_verifier_decode: ContextVar[bool] = ContextVar(
+    "gguf_q8_t16_verifier_decode", default=False,
+)
 _Q8_T16_QWEN35_ATTN_QKV_OUT = 8192
 _Q8_T16_QWEN35_ATTN_GATE_OUT = 4096
 _Q8_T16_QWEN35_ATTN_IN = 2048
@@ -1527,6 +1531,7 @@ class GGUFLinearDispatch:
 
 GGUF_TRIPLE_OPERATION_EXACT = "q8_t16_triple_exact"
 GGUF_TRIPLE_OPERATION_ROWTILE4 = "q8_t16_triple_rowtile4"
+GGUF_TRIPLE_OPERATION_ROWTILE8 = "q8_t16_triple_rowtile8"
 GGUF_TRIPLE_OPERATION_SMALL_BATCH = "q8_t16_triple_small_batch"
 GGUF_TRIPLE_FALLBACK_WMMA_PREFILL_DECLINED = "wmma_prefill_declined"
 GGUF_TRIPLE_FALLBACK_UNSUPPORTED_OPERANDS = "unsupported_operands"
@@ -1535,6 +1540,7 @@ _GGUF_TRIPLE_OPERATIONS = frozenset(
     {
         GGUF_TRIPLE_OPERATION_EXACT,
         GGUF_TRIPLE_OPERATION_ROWTILE4,
+        GGUF_TRIPLE_OPERATION_ROWTILE8,
         GGUF_TRIPLE_OPERATION_SMALL_BATCH,
     }
 )
@@ -1626,7 +1632,10 @@ class _GGUFTripleDecision:
                 raise TypeError("GGUF triple plan with an operation needs an owner key")
             if fallback is not None:
                 raise ValueError("GGUF triple plan with an operation cannot have a fallback")
-            if operation == GGUF_TRIPLE_OPERATION_ROWTILE4 and threads != _Q8_T16_ROWTILE_THREADS:
+            if (
+                operation in (GGUF_TRIPLE_OPERATION_ROWTILE4, GGUF_TRIPLE_OPERATION_ROWTILE8)
+                and threads != _Q8_T16_ROWTILE_THREADS
+            ):
                 raise ValueError("GGUF triple rowtile plan must bind the rowtile thread width")
             if operation == GGUF_TRIPLE_OPERATION_SMALL_BATCH and threads != 0:
                 raise ValueError("GGUF triple small-batch plan must leave threads at 0")
@@ -2877,6 +2886,16 @@ def long_verifier_scalar_pair_grid_session(layer_type: str | None) -> Iterator[N
 
 
 @contextlib.contextmanager
+def q8_t16_verifier_decode_session(enabled: bool) -> Iterator[None]:
+    """Use decode reductions for Q8 projections in a single verifier block."""
+    token = _q8_t16_verifier_decode.set(enabled)
+    try:
+        yield
+    finally:
+        _q8_t16_verifier_decode.reset(token)
+
+
+@contextlib.contextmanager
 def target_verifier_rowtile_session(enabled: bool = True) -> Iterator[None]:
     """Allow backend-admitted T16 rowtiles inside a packed target verifier.
 
@@ -3020,9 +3039,13 @@ def _resolve_use_q8_t16_all_rowtile() -> bool:
 def _resolve_use_q8_t16_pair_rowtile(
     *, rows: int, rowtile_all: bool | None = None
 ) -> bool:
+    if _q8_t16_verifier_decode.get() and not production_or_unprofiled_enabled():
+        return False
     raw = os.environ.get(_Q8_T16_PAIR_ROWTILE_ENV, "")
     if raw:
         return raw.strip().lower() in {"1", "true", "yes", "on"}
+    if _q8_t16_verifier_decode.get():
+        return True
     min_rows = _q8_t16_pair_rowtile_min_rows_session.get()
     if min_rows is not None and min_rows > 0 and rows >= min_rows:
         return True
@@ -3050,6 +3073,9 @@ def _use_q8_t16_all_rowtile(
     if rows <= 1 or _q8_t16_threads_override_active(threads):
         return False
     if in_features == _Q8_T16_QWEN35_ATTN_IN:
+        if _q8_t16_verifier_decode.get():
+            # Strict uses the same decode arithmetic, but one row at a time.
+            return production_or_unprofiled_enabled()
         if rowtile_all is not None:
             return bool(rowtile_all)
         return _resolve_use_q8_t16_all_rowtile()
@@ -3065,6 +3091,20 @@ def _q8_t16_shape_rowtile_variant(
         backend, "GGUF_Q8_T16_SINGLE_ROWTILE_VARIANTS_BY_SHAPE", {},
     )
     return policies.get((in_features, out_features))
+
+
+def _q8_t16_verifier_rowtile8_key(
+    backend: str, rows: int, in_features: int, outputs: tuple[int, ...],
+) -> KernelKey | None:
+    """Select an exact full-tile projection only for an admitted verifier."""
+    if rows != 8 or not _q8_t16_verifier_decode.get():
+        return None
+    variants = backend_package_capability(backend, "GGUF_Q8_T16_VERIFY_ROWTILE8", {})
+    variant = variants.get((in_features, *outputs))
+    if variant is None:
+        return None
+    key = KernelKey(backend, "linear", _Q8_T16_TILES_QUANT, variant)
+    return key if is_registered(key) else None
 
 
 def _use_q8_t16_pair_rowtile(
@@ -5512,6 +5552,17 @@ def launch_gguf_linear_exact_rows(
         weight, activation_dtype=activation_dtype, output_dtype=output_dtype,
         backend=backend, rows=1,
     )
+    # A dual-resident weight resolves to the raw contract, but decode reads
+    # its tiles. Follow the one-row rewrites, including a caller's explicit
+    # pack8 decode override, before looking up the row-independent kernel.
+    if parent.abi == "raw":
+        parent = _pack8_decode_dispatch(parent, rows=1, out_features=out_features)
+        parent = _gemv_decode_dispatch(
+            parent, rows=1, use_gemv_decode=_resolve_use_gemv_decode(None),
+        )
+        parent = _q8_t16_tiles_decode_dispatch(
+            parent, weight=weight, rows=1, in_features=in_features, out_features=out_features,
+        )
     in_stride = in_features * (4 if activation_dtype == GGUF_ACTIVATION_F32 else 2)
     out_stride = out_features * (4 if output_dtype == GGUF_OUTPUT_F32 else 2)
     kwargs = {"stream": stream, "runtime": runtime}
@@ -6183,6 +6234,7 @@ def _launch_gguf_linear_impl(
         _target_verifier_rowtile_session_enabled.get(),
         _target_verifier_production_q4_rowtile_session_enabled.get(),
         _target_verifier_rowtile_chunk_child_enabled.get(),
+        _q8_t16_verifier_decode.get(),
         _dense_small_n_session_enabled.get(),
         _window_decode_enabled.get(),
         threads is None or int(threads) in (0, 32),
@@ -10785,11 +10837,15 @@ def _resolve_gguf_linear_pair_plan(
             threads=threads,
             rowtile_all=q8_t16_rowtile_all,
         ):
-            mode = (
-                "rowtile_col8"
-                if _resolve_use_q8_t16_pair_col8(rows=rows)
-                else "rowtile"
-            )
+            col8 = _resolve_use_q8_t16_pair_col8(rows=rows)
+            if not col8:
+                key = _q8_t16_verifier_rowtile8_key(
+                    resolved_backend, rows, in_features, (out_features, out_features_b),
+                )
+                if key is not None:
+                    return _plan(pair_kind, pair_key=key, q8_split_mode="rowtile8",
+                                 resolved_threads=_Q8_T16_ROWTILE_THREADS)
+            mode = "rowtile_col8" if col8 else "rowtile"
             return _plan(
                 pair_kind,
                 q8_split_mode=mode,
@@ -11082,28 +11138,15 @@ def _execute_gguf_linear_pair_plan(
                 runtime=runtime,
             )
             return True
-        if plan.q8_split_mode in {"rowtile_col8", "rowtile"}:
-            pair_rowtile_fn = (
-                gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out
-                if plan.q8_split_mode == "rowtile_col8"
-                else gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out
-            )
-            pair_rowtile_fn(
-                x_ptr,
-                weight_a.allocation("tiles").tensor.ptr,
-                weight_b.allocation("tiles").tensor.ptr,
-                out_a_ptr,
-                out_b_ptr,
-                rows,
-                in_features,
-                out_features,
-                out_features_b,
-                threads=plan.threads,
-                stream=stream,
-                runtime=runtime,
-            )
-            return True
-        gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out(
+        if plan.q8_split_mode == "rowtile8":
+            pair_fn = _pair_plan_resolve_key(plan)
+        elif plan.q8_split_mode == "rowtile_col8":
+            pair_fn = gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out
+        elif plan.q8_split_mode == "rowtile":
+            pair_fn = gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out
+        else:
+            pair_fn = gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out
+        pair_fn(
             x_ptr,
             weight_a.allocation("tiles").tensor.ptr,
             weight_b.allocation("tiles").tensor.ptr,
@@ -11533,20 +11576,14 @@ def _resolve_gguf_linear_triple_plan(
             None,
         )
 
-    if rowtile_all is None:
-        use_rowtile = _use_q8_t16_all_rowtile(
-            rows=rows,
-            in_features=in_features,
-            threads=threads,
+    if _use_q8_t16_all_rowtile(
+        rows=rows, in_features=in_features, threads=threads, rowtile_all=rowtile_all,
+    ):
+        key = _q8_t16_verifier_rowtile8_key(
+            resolved_backend, rows, in_features, (out_features, out_features_b, out_features_c),
         )
-    else:
-        use_rowtile = (
-            bool(rowtile_all)
-            and rows > 1
-            and in_features == _Q8_T16_QWEN35_ATTN_IN
-            and not _q8_t16_threads_override_active(threads)
-        )
-    if use_rowtile:
+        if key is not None:
+            return _plan(GGUF_TRIPLE_OPERATION_ROWTILE8, key, _Q8_T16_ROWTILE_THREADS, None)
         return _plan(
             GGUF_TRIPLE_OPERATION_ROWTILE4,
             q8_t16_triple,
@@ -11656,7 +11693,11 @@ def _execute_gguf_linear_triple_plan(
         "stream": stream,
         "runtime": runtime,
     }
-    if plan.operation == GGUF_TRIPLE_OPERATION_ROWTILE4:
+    if plan.operation == GGUF_TRIPLE_OPERATION_ROWTILE8:
+        key = plan.owner_key
+        fn = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        fn(*launch_args, **launch_kwargs)
+    elif plan.operation == GGUF_TRIPLE_OPERATION_ROWTILE4:
         gguf_q8_0_t16_triple_gemv_decode_rowtile4_bf16_bf16_out(
             *launch_args, **launch_kwargs
         )
@@ -12850,6 +12891,7 @@ def _q8_t16_small_batch_eligible(
 ) -> bool:
     if (
         not _Q8_T16_SMALL_BATCH_MIN_ROWS <= rows <= _Q8_T16_SMALL_BATCH_MAX_ROWS
+        or _q8_t16_verifier_decode.get()
         or threads != 0
         or in_features % 32 != 0
     ):
@@ -13005,6 +13047,7 @@ def _q8_t16_tiles_small_rows_dispatch(
         return GGUFLinearDispatch(candidate, "t16")
     if (
         from_wmma
+        and not _q8_t16_verifier_decode.get()
         and rows > _Q8_T16_SMALL_ROWS_WIDE_MAX_ROWS
         and out_features > _Q8_T16_SMALL_ROWS_WIDE_OUT_FEATURES
     ):
@@ -14462,6 +14505,7 @@ __all__ = [
     "GGUFLinearDispatch",
     "GGUF_TRIPLE_OPERATION_EXACT",
     "GGUF_TRIPLE_OPERATION_ROWTILE4",
+    "GGUF_TRIPLE_OPERATION_ROWTILE8",
     "GGUF_TRIPLE_FALLBACK_WMMA_PREFILL_DECLINED",
     "GGUF_TRIPLE_FALLBACK_UNSUPPORTED_OPERANDS",
     "GGUF_TRIPLE_FALLBACK_TRIPLE_OWNER_UNREGISTERED",
@@ -14487,6 +14531,7 @@ __all__ = [
     "prefill_f16_staging_workspace",
     "q6_integer_mmq_for",
     "long_verifier_scalar_pair_grid_session",
+    "q8_t16_verifier_decode_session",
     "target_verifier_rowtile_session",
     "target_verifier_production_q4_rowtile_session",
     "TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV",

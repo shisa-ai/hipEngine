@@ -56,16 +56,17 @@ DEFAULT_DRAFTER = Path(
 )
 DEFAULT_DRAFTER_REVISION = "b0486d1586daa0d56435c508108171fc1c8daff9"
 DEFAULT_DRAFTER_SHA256 = "f24f08781c697c19952c02fb2e7e9bdf2071b79a711c2a44b836a74b9b62a1f4"
-DEFAULT_OUTPUT = (
-    ROOT
-    / "benchmarks/results/2026-07-23-gfx1151-laguna-dflash-category-economics-post-prefill.json"
-)
+DEFAULT_OUTPUT = ROOT / "benchmarks/results/bench_laguna_dflash_category.json"
 DEFAULT_HELDOUT_IDS = frozenset(
     (
-        "code_markdown_table",
-        "general_en_explain",
-        "general_ja_explain",
-        "mixed_ja_en_review",
+        "heldout_code_rate_limiter",
+        "heldout_code_interval_schedule",
+        "heldout_general_en_incident",
+        "heldout_general_en_quant",
+        "heldout_general_ja_migration",
+        "heldout_general_ja_speculative",
+        "heldout_mixed_summary",
+        "heldout_mixed_review",
     )
 )
 ADMITTED_BUDGET = 4
@@ -585,7 +586,7 @@ def _promotion_gate(
         "heldout_decode_speedup_vs_true_ar": heldout_speedup,
         "category_decode_speedups_vs_true_ar": category_speedups,
         "policy": (
-            "canonical 10-prompt train+heldout suite, exact/finite/state-aligned "
+            f"canonical {EXPECTED_PROMPT_COUNT}-prompt train+heldout suite, exact/finite/state-aligned "
             "same-session output, weighted full-suite DFlash decode speedup >1.10x "
             "true AR, and no heldout/category decode regression"
         ),
@@ -709,7 +710,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args.drafter,
             candidate_budget=args.candidate_budget,
             top_k=1,
-            max_append_rows=args.candidate_budget + 1,
             compiler_version=compiler_version,
             require_cached_build=args.require_cached_build,
         ) as drafter:
@@ -866,6 +866,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "repetitions": args.repetitions,
             "context_length": args.context_length,
             "prefill_chunk_size": args.chunk_size,
+            "dflash_prefill_chunk_size": cycle.prefill_chunk_size,
             "target_direct_gguf": bool(args.direct_gguf),
             "target_safety_reserve_gib": float(args.safety_reserve_gib),
             "target_global_prefill_variant": target_global_prefill_variant,
@@ -885,7 +886,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             },
         },
         notes=(
-            "True AR uses exact bulk prefill; DFlash D1 context seeding is the current serial capture path.",
+            "Both routes use bulk prefill. DFlash also captures and projects each chunk's hidden rows.",
             "Decode timing starts after the synchronized first token and covers exactly output_tokens-1 visible tokens.",
             "Every final DFlash append is synchronized inside the measured cycle wall.",
             "No graph replay is used; model load is excluded from TTFT/decode/e2e rates.",
@@ -899,7 +900,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "performance_claim": bool(promotion["pass"]),
             "performance_claim_scope": (
                 f"Laguna S 2.1 {args.quant_label} + matched DFlash BF16 B4, c=1, canonical "
-                "10-prompt four-category train+heldout suite, fixed 32-token horizon"
+                f"{len(prompts)}-prompt four-category train+heldout suite, fixed 32-token horizon"
             ),
             "provenance": provenance,
             "repo": repo,
@@ -912,7 +913,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "warmups": {"ar": 1, "dflash": 1},
                 "ttft_scope": (
                     "prefill start through synchronized first-token argmax; AR bulk vs "
-                    "current DFlash serial hidden-capture seed"
+                    "DFlash bulk hidden capture and draft context append"
                 ),
                 "decode_scope": (
                     "post-TTFT through 31 synchronized visible outputs; DFlash final "

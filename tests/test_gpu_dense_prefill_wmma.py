@@ -292,6 +292,7 @@ def test_dense_prefill_bf16_wmma256_rejects_unaligned_k() -> None:
         (32, 96, 64),
         (33, 128, 65),
         (129, 256, 130),
+        (16, 6656, 1664),  # Glimmer DFlash2 convolution coefficients.
     ],
 )
 @requires_rocm

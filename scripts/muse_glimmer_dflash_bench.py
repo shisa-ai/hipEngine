@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-context", type=int, default=2048)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-prompts", type=int, default=0, help="0 = all")
-    parser.add_argument("--candidate-budget", type=int, help="default: registered provider depth")
+    parser.add_argument("--candidate-budget", type=int, help="fix the depth instead of letting the provider choose")
     parser.add_argument("--no-adaptive-depth", action="store_true",
                         help="disable acceptance-triggered depth adaptation (static budget arm)")
     parser.add_argument("--output", type=Path, required=True)
@@ -174,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         "suite": str(args.suite),
         "max_tokens": args.max_tokens,
         "candidate_budget": provider.candidate_budget,
-        "adaptive_depth": not args.no_adaptive_depth,
+        "adaptive_depth": provider.chooses_depth,
         "repeats": args.repeats,
         "provenance": prov,
         "gate_b_target_tok_s": 21.300 if comparable else None,

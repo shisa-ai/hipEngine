@@ -26,17 +26,24 @@ except OSError:
 pytestmark = pytest.mark.skipif(not _HIP, reason="ROCm runtime not available")
 
 TARGET = Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
+if not TARGET.exists():
+    TARGET = Path('/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf')
 
 
 @pytest.fixture(scope="module")
 def gen():
     if not TARGET.exists():
         pytest.skip("Muse Glimmer target artifact not available")
-    from hipengine.generation.muse_glimmer_gguf import make_muse_glimmer_gguf_generator_gfx1151
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.registry import resolve_text_generator
+    from hipengine.kernels.backends import resolve_backend
     from hipengine.loading.gguf import scan_gguf
     from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF
 
-    generator = make_muse_glimmer_gguf_generator_gfx1151(
+    register_builtin_generators()
+    factory = resolve_text_generator(model='muse_glimmer_gguf', backend=resolve_backend(execution_device=True),
+                                     quant='gguf_q4_k_m')
+    generator = factory(
         model_path=TARGET, weight_index=scan_gguf(TARGET),
         model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=4096)
     try:

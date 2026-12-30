@@ -1,10 +1,9 @@
 """Muse Glimmer GGUF tensor map and resident weight materialization.
 
-The loader reads every dimension from the artifact (no identity gating) and
-uploads quantized projections byte-for-byte in the raw GGUF layout; dispatch
-resolves the per-quant kernel owners at launch.
+The loader reads dimensions from the artifact and uploads one representation
+per weight. Dispatch resolves the matching kernel owners at launch.
 
-One load-time layout transform is applied: the conversion stored Q/K in ggml
+Before packing, reorder Q/K rows. The conversion stored Q/K in ggml
 NORM (interleaved) RoPE layout, while the registered head-norm+rotary kernels
 rotate NEOX pairs ``(i, i + d/2)``. Permuting the Q/K projection *rows* (and the
 per-head QK-norm weight vectors) from NORM into NEOX order makes the existing
@@ -148,6 +147,9 @@ class MuseGlimmerWeightSpec:
 
     layout: str
     quant_key: str
+    # Both 16-column layouts support uniform verification. Only quant_key
+    # identifies the byte order; this flag certifies the coefficients.
+    uniform_t16: bool = False
 
 
 @dataclass(frozen=True)
@@ -173,16 +175,18 @@ def upload_glimmer_tensor(
     runtime: HipRuntime,
     row_perm: np.ndarray | None = None,
     force_raw: bool = False,
+    compact_uniform: bool = False,
 ) -> tuple[MuseGlimmerDeviceWeight, dict[str, DeviceTensorAllocation]]:
     """Upload one tensor in its production resident layout.
 
-    Q4_K takes the lossless pack8 repack (the tuned gfx11 GEMV/WMMA owners);
-    other quants stay raw; F32 norms upload as-is. ``row_perm`` reorders output
+    Q4_K shares one tile layout across decode, verify and prefill. The compact
+    variant requires uniform coefficients and exactly encodable products.
+    ``row_perm`` reorders output
     rows before packing (the NORM->NEOX RoPE transform) — a pure byte/row
     gather, no requantization.
     """
 
-    from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_pack8, repack_gguf_q4_k_tile16
+    from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16
     from hipengine.quant.gguf_t16 import (
         repack_gguf_q5_k_tile16,
         repack_gguf_q6_k_tile16_qmicro_planar,
@@ -200,12 +204,21 @@ def upload_glimmer_tensor(
         )
         spec = MuseGlimmerWeightSpec(layout=LAYOUT_DENSE_BF16, quant_key="bf16")
     elif ggml_type_name == "Q4_K" and not force_raw:
-        packed = repack_gguf_q4_k_tile16(raw if raw.ndim == 3 else raw[None, ...])
+        from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA, is_uniform_t16, try_pack_uniform_wmma
+
+        rows = raw if raw.ndim == 3 else raw[None, ...]
+        tiles = try_pack_uniform_wmma(rows) if compact_uniform else None
+        if tiles is not None:
+            spec = MuseGlimmerWeightSpec(UNIFORM_WMMA, UNIFORM_WMMA, uniform_t16=True)
+        else:
+            tiles = repack_gguf_q4_k_tile16(rows).tiles
+            # A uniform matrix can exceed the compact exponent window. It
+            # still supports INT8 verification through the T16 reader.
+            spec = MuseGlimmerWeightSpec(LAYOUT_GGUF_Q4_K_T16, LAYOUT_GGUF_Q4_K_T16,
+                                         uniform_t16=is_uniform_t16(tiles))
         allocs["tiles"] = load_host_array_to_device_as_dtype(
-            name + ".tiles", np.ascontiguousarray(packed.tiles), DType.INT8,
-            source_dtype="I8", runtime=runtime,
+            name + ".tiles", tiles, DType.INT8, source_dtype="I8", runtime=runtime,
         )
-        spec = MuseGlimmerWeightSpec(layout=LAYOUT_GGUF_Q4_K_T16, quant_key="gguf_q4_k_t16_v1")
     elif ggml_type_name == "Q6_K":
         packed = repack_gguf_q6_k_tile16_qmicro_planar(raw if raw.ndim == 3 else raw[None, ...])
         allocs["tiles"] = load_host_array_to_device_as_dtype(
@@ -243,6 +256,9 @@ class MuseGlimmerLoadedWeights:
     backend: str
     weights: Mapping[str, MuseGlimmerDeviceWeight]
     _map: DeviceWeightMap
+    # Request compact storage for both models. Each matrix keeps the key
+    # for the layout actually uploaded, including any T16 fallback.
+    compact_uniform: bool = False
 
     def weight(self, name: str) -> GGUFDeviceWeight:
         return self.weights[name]
@@ -259,10 +275,11 @@ def materialize_muse_glimmer_weights(
     *,
     backend: str,
     runtime: HipRuntime | None = None,
+    compact_uniform: bool = False,
 ) -> MuseGlimmerLoadedWeights:
     """Upload every Glimmer tensor; Q/K rows permuted NORM->NEOX on SWA layers.
 
-    Quantized projections keep their exact GGUF bytes (row reorder only).
+    Quantized projections retain their exact dequantized values.
     F32 norm weights upload as-is, except the per-head QK-norm vectors on SWA
     layers, which take the same element permutation as their projection rows.
     """
@@ -293,7 +310,7 @@ def materialize_muse_glimmer_weights(
             weight, allocs = upload_glimmer_tensor(
                 name, raw, tensor.ggml_type_name,
                 backend=backend, runtime=runtime, row_perm=row_perm,
-                force_raw=(name == "token_embd.weight"),
+                force_raw=(name == "token_embd.weight"), compact_uniform=compact_uniform,
             )
             weights[name] = weight
             # Allocation roles are local to each weight; own them by tensor name.
@@ -306,6 +323,7 @@ def materialize_muse_glimmer_weights(
         backend=backend,
         weights=weights,
         _map=DeviceWeightMap(tensors=allocations),
+        compact_uniform=compact_uniform,
     )
 
 

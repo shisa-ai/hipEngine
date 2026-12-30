@@ -518,6 +518,7 @@ from hipengine.runtime.gguf_linear import (
     q8_t16_dual_wmma_prefill_session,
     q8_t16_pair_rowtile_min_rows_session,
     q8_t16_rowtile_all_session,
+    q8_t16_verifier_decode_session,
     wide_f16_activation_enabled,
     wide_f16_activation_session,
     resolve_gguf_linear_dispatch,
@@ -7466,10 +7467,9 @@ class Qwen35GGUFFullStackRunner:
     ) -> None:
         """Run exact serial attention cores with row-bulk independent work.
 
-        Dense linear-attention rows stage projections around token-serial
-        Conv/GDN. Eligible dense full-attention rows stage independent work
-        around serial KV append/attention. MoE and unsupported contexts retain
-        scalar attention helpers. Every path keeps the row-bulk FFN.
+        Stage projections around token-serial Conv/GDN and per-row cache
+        writes. Rows without the required state or attention leaves retain
+        the scalar helpers.
         """
 
         if rows <= 0:
@@ -7507,16 +7507,28 @@ class Qwen35GGUFFullStackRunner:
                 ),
             )
         )
-        staged_dense_linear = (
+        # A graph cannot span two split-K schedules, but its projections are
+        # independent of the split count. Eager verification across a split
+        # uses the same chain with each row's own attention limit.
+        stage_projections = not self.weights.config.is_moe or (
+            2 <= rows <= 8
+            and _use_gguf_full_attention_split_decode(start_position + rows)
+            and decode_row_scratches is not None
+            and not self.fp16_recurrent_state
+            and production_or_unprofiled_enabled()
+            and backend_package_capability(self.backend, "GGUF_MOE_STAGE_VERIFY_ROWS", False)
+            and all(getattr(view, "kv_storage_dtype", None) == DType.BF16 for view in decode_row_scratches)
+        )
+        staged_linear = (
             layer_type == LINEAR_ATTENTION
             and rows > 1
-            and not bool(self.weights.config.is_moe)
+            and stage_projections
             and not strict_long_rows
         )
-        staged_dense_full = (
+        staged_full = (
             layer_type == FULL_ATTENTION
             and rows > 1
-            and not bool(self.weights.config.is_moe)
+            and stage_projections
             and decode_row_scratches is not None
             and attention_context_limit is not None
             and 0 < int(attention_context_limit)
@@ -7539,7 +7551,7 @@ class Qwen35GGUFFullStackRunner:
                 )
             )
         )
-        if staged_dense_linear:
+        if staged_linear:
             self._run_linear_attention_attn_chain_rows_exact(
                 layer_id,
                 hidden_ptr,
@@ -7554,7 +7566,7 @@ class Qwen35GGUFFullStackRunner:
                 commit_final_linear_state=commit_final_linear_state,
                 stream=stream,
             )
-        elif staged_dense_full:
+        elif staged_full:
             assert decode_row_scratches is not None
             assert attention_context_limit is not None
             self._run_full_attention_attn_chain_rows_exact(
@@ -7700,9 +7712,8 @@ class Qwen35GGUFFullStackRunner:
         else:
             use_scalar_pair_grid = (
                 verifier_scalar_pair_grid
-                and (staged_dense_linear or (
-                    layer_type == FULL_ATTENTION and not self.weights.config.is_moe
-                ))
+                and not self.weights.config.is_moe
+                and (staged_linear or layer_type == FULL_ATTENTION)
                 and 2 <= rows <= 4
                 and hidden_f32_ptr is None
                 and out_f32_ptr is None
@@ -21699,6 +21710,7 @@ class Qwen35GGUFResidentSession:
         capture_layer_output_hidden: list[int] | tuple[int, ...] | set[int] | None = None,
         capture_layer_boundary_hidden: list[int] | tuple[int, ...] | set[int] | None = None,
         capture_lm_head_logits: bool = False,
+        require_logits: bool = False,
         record_stage_timings: bool = False,
         sync_stage_timings: bool = False,
         defer_linear_state_commit: bool = False,
@@ -21738,6 +21750,9 @@ class Qwen35GGUFResidentSession:
         are discarded here: only the linear/KV state advance and the FP32 hidden
         rows (returned and used for decode continuity) are needed.  ``token_ids``
         in the result echoes the input in this mode and must not be consumed.
+
+        ``require_logits`` keeps the target rows on device for selection via
+        ``result.logits`` without requesting a diagnostic host copy.
 
         ``capture_linear_state_rows`` materializes per-row linear-attention
         Conv/GDN states for a later :meth:`_commit_verify_linear_state_row`
@@ -21790,6 +21805,8 @@ class Qwen35GGUFResidentSession:
         rows = int(len(input_token_ids))
         if rows <= 0:
             raise ValueError("input_token_ids must be non-empty")
+        if require_logits and advance_state_only:
+            raise ValueError("require_logits needs an LM head; advance_state_only skips it")
         if _enqueue_only:
             if stream == 0:
                 raise ValueError("enqueue-only target verification requires a non-default capture stream")
@@ -22120,12 +22137,28 @@ class Qwen35GGUFResidentSession:
                     runtime=runtime,
                 )
 
+            # Both schedules verify the same continuation. Above three rows
+            # the Q8 prefill kernels change the QKV and shared expert reductions,
+            # even when the caller did not request WMMA.
+            moe_decode_order = (
+                4 <= rows <= 8
+                and not block_wmma_prefill
+                and self.runner.weights.config.is_moe
+                and not self.runner.fp16_recurrent_state
+                and self.kv_storage_dtype == DType.BF16
+                and backend_package_capability(self.runner.backend, "GGUF_MOE_STAGE_VERIFY_ROWS", False)
+            )
             with (
                 launch_decision_session(getattr(self, "launch_decision_owner", None)),
                 wmma_prefill_session(block_wmma_prefill),
                 gemv_decode_session(self.use_gemv_decode),
                 native_batch_decode_session(bulk_attention_mode == "native"),
                 single_native_verifier_session(bulk_attention_mode == "native"),
+                q8_t16_verifier_decode_session(moe_decode_order),
+                # Share repeated gate/up expert weights, never down reductions.
+                _gguf_t16_selected_pairreuse_min_rows_scope(
+                    backend_package_capability(self.runner.backend, "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS", 0)
+                ) if moe_decode_order and rows == 8 and production_or_unprofiled_enabled() else nullcontext(),
                 self._iq_dense_mmq_verify_context(rows=rows),
             ):
                 layer_stack = run_verify_single_layer_stack(
@@ -22372,12 +22405,12 @@ class Qwen35GGUFResidentSession:
                 # (vs the per-row loop re-reading it per row). Bit-exact; the env
                 # flag can still force it for other row counts.
                 t_sample0 = time.perf_counter() if stage_timings is not None else 0.0
-                row_lm_head = _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
+                row_lm_head = require_logits or _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
                 direct_top1 = False
                 if row_lm_head:
                     # The direct shortcut is c1-only; multirow heads need the
                     # BF16 mirror consumed by the rowtile/logits fallback.
-                    direct_top1 = rows == 1 and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
+                    direct_top1 = rows == 1 and not require_logits and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
                     logits_materialized = not direct_top1
                     sample_hidden_ptr = hidden_seed_buf.ptr if direct_top1 else final_scratch.norm.ptr
                     sample_dtype = GGUF_ACTIVATION_F32 if direct_top1 else GGUF_ACTIVATION_BF16
@@ -22424,6 +22457,7 @@ class Qwen35GGUFResidentSession:
                             rows,
                             activation_dtype=sample_dtype,
                             stream=stream,
+                            require_logits=require_logits,
                         )
                 else:
                     token_host = np.empty((rows,), dtype=np.int64)

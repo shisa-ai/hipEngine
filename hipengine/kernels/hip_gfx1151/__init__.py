@@ -147,6 +147,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
 from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_dense_dual_interleaved_tile2_local32_silu_bf16_bf16_out,
     gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out,
+    gguf_q4_k_t16_dense_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out,
@@ -2024,6 +2025,8 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     }
 )
 _GFX1151_OVERRIDES = {
+    ("linear", "gguf_q4_k_t16_v1", "dense_rowtile_gemv_bf16_bf16_out"):
+        gguf_q4_k_t16_dense_rowtile_bf16_bf16_out,
     ("linear", "gguf_iq4_xs", "local32_rows_gemv_bf16_bf16_out"):
         _gguf_iq4_xs_local32_rows_gfx1151,
     (
@@ -2173,6 +2176,7 @@ _GFX1100_MODULES = (
     "hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide",
     "hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_mmq_prefill",
     "hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill",
+    "hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_gemv",
     "hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16",
     "hipengine.kernels.hip_gfx1100.quant.maple_ternary",
     "hipengine.kernels.hip_gfx1100.rotary",

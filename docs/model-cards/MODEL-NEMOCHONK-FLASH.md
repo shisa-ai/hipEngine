@@ -47,12 +47,15 @@ A request drafts on while the draft head finds its drafts likely. Requests that 
 together share eight rows per step, which go to the likeliest drafts of all. An explicit
 `--speculative-candidate-budget` (at most 3) is a fixed depth.
 
-For one user at the longest context that fits:
+For one user, pin one slot and let the server size the context:
 
 ```bash
 hipengine serve --model /models/gguf/TernaryNet-T-NemoChonk-Flash-422B \
-  --max-context-tokens 262144 --max-active-requests 1
+  --max-active-requests 1
 ```
+
+Check `context.effective_max_context_tokens` on `/ready` for the selected
+length. An explicit `--max-context-tokens` bypasses the memory check.
 
 Measured 2026-12-29 on a Strix Halo desktop at about 2.9 GHz and
 140 W, one greedy request through the served loop, context 32,768 or less:
@@ -65,7 +68,8 @@ Measured 2026-12-29 on a Strix Halo desktop at about 2.9 GHz and
 
 The default depth was faster on 11 of the 12 prompts and 2.7% slower on the arithmetic one.
 
-A laptop with the same chip, measured 2026-12-29 at `03a3d6064` with the
+The laptop measurements used the same chip with `--max-context-tokens 262144`.
+They ran on 2026-12-29 at `03a3d6064` with the
 [benchmark script](../../scripts/bench_nemochonk_flash.py)'s prompts, arms
 alternating. The profile was `accelerator-performance`, but the chip was held to
 45 W and the GPU to about 1.4 GHz. Compare these rates only with each other:
@@ -97,14 +101,22 @@ before running at this size.
 The weights take 97.7 GiB. With eight request slots, the GPU uses 104.4 GiB at
 a context of 32,768 tokens and 106.6 GiB at 131,072. Use a machine with 128 GB
 and let the GPU address 120 GiB of it. Without `--max-context-tokens` the server
-picks a [length that fits](../API.md#context-length).
+uses the smaller of available system and GPU memory. It counts the discovered
+weights (including the draft head and vision tower), shared KV pool, per-slot
+recurrent and rollback state, and reserves space for scratch and saved prompts.
+It starts with eight slots and reduces the count if necessary to fit 8,192
+tokens. `--max-active-requests` pins the count. If even the minimum window
+does not fit, startup fails before uploading the weights. An explicit context
+length bypasses this estimate.
 
-Requests and stored prefixes share the KV pool. It holds every slot at full
-context, and at least four contexts while the prefix cache is on, up to 4 GiB
-(about 540,000 tokens), or one full context if that is larger. A request reserves
+Requests and stored prefixes share the KV pool. The server aims for one full
+context per slot, with a minimum of four contexts while the prefix cache is on.
+It caps the target pool at 4 GiB (about 540,000 tokens) or one full context,
+whichever is larger. The draft head gets a matching page count. A request reserves
 its prompt and output limit, and waits in the queue until that much is free.
-Each stored prefix also keeps 59 MB of recurrent state. All of them together use up
-to a quarter of the memory that is free once the model is loaded.
+Each stored prefix also keeps 59 MB of recurrent state. With automatic context
+sizing the server sets aside at most 1 GiB for saved prefixes, separate from
+the shared KV pool. An explicit context uses the ordinary prefix-cache budget.
 A new request joins the ones already generating. While its prompt runs, each
 512-token step pauses their replies for up to 1.3 s.
 

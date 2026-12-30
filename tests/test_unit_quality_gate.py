@@ -291,6 +291,19 @@ def test_inkling_gate_chunks_prompt_and_closes_each_session(count):
         gate.run_arm(generator, [dict(item, gold_ids=[1] * 4)], label='test')
 
 
+def test_muse_gate_renders_low_effort_instead_of_unsupported_off():
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    generator = object.__new__(MuseGlimmerGGUFGenerator)
+    generator.tokenizer = SimpleNamespace(chat_template='', encode=lambda text: list(text.encode()))
+    user = {'role': 'user', 'content': 'Give a one-word answer.'}
+    item = gate.GoldItem('muse', 'chat', (user,), 'yes')
+    items, _ = gate.encode_items(generator, [item], [])
+    expected = generator.render_chat_prompt([user], reasoning_strength='low')
+    assert bytes(items[0]['prompt_ids']).decode() == expected
+    assert bytes(items[0]['gold_ids']).decode() == 'yes'
+
+
 def test_muse_gate_feeds_gold_with_remaining_step_budget():
     from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
 
@@ -307,6 +320,23 @@ def test_muse_gate_feeds_gold_with_remaining_step_budget():
     result = gate.run_arm(generator, [item], label='test')['row']
     assert result.argmax == [4, 5, 11]
     assert calls == ['reset', (4, 2), (10, 1)]
+
+
+def test_gemma4_gate_uses_the_profile_runner_for_prefill_and_gold_steps():
+    from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
+
+    calls = []
+    generator = object.__new__(Gemma4GGUFGenerator)
+    generator.backend = "hip_gfx1151"
+    runner = SimpleNamespace(
+        reset=lambda: calls.append("reset"),
+        forward=lambda ids: calls.append(ids) or _logits_for(ids[-1] + 1),
+        next_token=np.argmax,
+    )
+    generator._ensure_runner = lambda: runner
+    result = gate.teacher_force(gate.forcing_runner(generator), [2, 3], [4, 10, 11])
+    assert calls == ["reset", [2, 3], [4], [10]]
+    assert result.argmax == [4, 5, 11]
 
 
 def test_qwen35_gate_prefills_through_the_serving_call() -> None:

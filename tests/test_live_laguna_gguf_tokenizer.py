@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,9 @@ from tokenizers import Tokenizer
 from hipengine.loading.gguf import GGUFReader
 from hipengine.tokenization.gguf import LagunaGGUFTokenizer, bytes_to_unicode
 
-MODEL = Path("/home/lhl/models/gguf/laguna-s-2.1-Q4_K_M.gguf")
+MODEL = Path(os.environ.get(
+    "HIPENGINE_TEST_LAGUNA_GGUF", "~/models/gguf/laguna-s-2.1-Q4_K_M.gguf",
+)).expanduser()
 POOLSIDE_TEMPLATE_FIXTURE = (
     Path(__file__).parent / "fixtures" / "laguna_poolside_v1_template.json"
 )

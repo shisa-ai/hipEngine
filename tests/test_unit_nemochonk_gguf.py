@@ -39,6 +39,108 @@ def flash_metadata():
     return {"general.architecture": "mistral-large5", **{f"mistral-large5.{k}": v for k, v in arch.items()}}
 
 
+def _flash_with_draft():
+    from dataclasses import replace
+    from hipengine.models.nemochonk import NemochonkMTPConfig
+
+    mtp = NemochonkMTPConfig(1, 3, True, False, "megatron", 2048, 8, 128, 1e-6, True, False, 1e-10, 1e-10, 0.)
+    return replace(nemochonk_spec_from_gguf(flash_metadata()), mtp=mtp)
+
+
+@pytest.mark.parametrize("host, device", [(120, 128), (128, 120), (128, 160), (192, 192)])
+def test_automatic_flash_sizes_the_shared_pool_and_rollback(monkeypatch, host, device):
+    from hipengine.runtime.nemochonk_ternary import ternary_serving_limits
+
+    monkeypatch.delenv("HIPENGINE_NEMOCHONK_FP8", raising=False)
+    spec = _flash_with_draft()
+    gib = 1 << 30
+    slots, context = ternary_serving_limits(
+        spec, weight_bytes=108 * gib, device_bytes=device * gib, host_bytes=host * gib,
+        capacity=None, pool_bytes=4 * gib, prefix_contexts=4)
+    # Independent sum for this GGUF: 12 FP8 layers, one draft layer and 40 recurrent layers per slot.
+    pages = (context + 15) // 16
+    pool = min(max(slots, 4) * pages, max(pages, 4 * gib // (7920 * 16)))
+    kv = pool * 16 * (7920 + 1156)
+    recurrent = 40 * (9 * (3 * 28160 * 2 + 40 * 64 * 128 * 4) + 32)
+    state = slots * (recurrent + 2 * (4 * pages + 8))
+    assert kv + state + 108 * gib + (9 << 29) <= (min(host, device) - 6) * gib
+    if min(host, device) == 120:
+        assert 1 <= slots < 8 and 8192 <= context < 259000
+    elif host == 128:
+        assert slots == 8 and 259000 < context < spec.max_position_embeddings
+    else:
+        assert slots == 8 and context == spec.max_position_embeddings
+
+
+def test_flash_context_respects_pins_and_checkpoint_precision(tmp_path, monkeypatch):
+    from hipengine.generation import nemochonk
+    from hipengine.llm import _factory_capacity_kwargs
+    from hipengine.runtime.nemochonk_ternary import ternary_serving_limits
+
+    gib = 1 << 30
+    settings = dict(weight_bytes=108 * gib, device_bytes=124 * gib, host_bytes=None,
+                    capacity=8, pool_bytes=4 * gib, prefix_contexts=4)
+    spec = _flash_with_draft()
+    monkeypatch.delenv("HIPENGINE_NEMOCHONK_FP8", raising=False)
+    slots, fp8 = ternary_serving_limits(spec, **settings)
+    monkeypatch.setenv("HIPENGINE_NEMOCHONK_FP8", "bf16")
+    width, bf16 = ternary_serving_limits(spec, **settings)
+    assert slots == width == 8 and 8192 <= bf16 < fp8
+    factory = nemochonk.make_nemochonk_ternary_generator_gfx1151
+    model = write_tiny_nemochonk_gguf(tmp_path / "model", context_length=131072)
+    monkeypatch.setattr(nemochonk, "ternary_serving_limits", lambda *a, **kw: pytest.fail("ignored explicit length"))
+    for length in (8192, 32768, 65537, 131072):
+        limits = _factory_capacity_kwargs(factory, max_sequence_length=length, resident_capacity=3)
+        generator = factory(model_path=model, model_plugin=None, weight_index=None, **limits)
+        assert generator.resident_capacity == 3
+        assert generator.max_prompt_tokens == generator.context_length == generator._reuse.context == length
+        generator.close()
+
+
+def test_automatic_flash_keeps_prefixes_within_the_reserved_margin(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from hipengine.generation import nemochonk
+
+    gib = 1 << 30
+    runtime = SimpleNamespace(mem_get_info=lambda: (120 * gib, 120 * gib))
+    monkeypatch.setattr(nemochonk, "get_hip_runtime", lambda: runtime)
+    monkeypatch.setattr(nemochonk, "available_host_bytes", lambda: 120 * gib)
+    factory = nemochonk.make_nemochonk_ternary_generator_gfx1151
+    model = write_tiny_nemochonk_gguf(tmp_path / "model", context_length=131072)
+    generator = factory(model_path=model, model_plugin=None, weight_index=None)
+    try:
+        # PromptReuse samples free memory before lazy draft and rollback allocations.
+        state = SimpleNamespace(session=SimpleNamespace(runtime=runtime), bytes_of=lambda _: 60 << 20)
+        generator._reuse._size(state)
+        assert 0 < generator._reuse.budget <= gib
+    finally:
+        generator.close()
+
+
+def test_flash_never_uses_the_checkpoint_limit_after_a_failed_device_query(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from hipengine.core.hip import HipError
+    from hipengine.generation import nemochonk
+
+    def fail():
+        raise HipError(2, "failed memory query")
+
+    model = write_tiny_nemochonk_gguf(tmp_path / "model", context_length=131072)
+    monkeypatch.setattr(nemochonk, "get_hip_runtime", lambda: SimpleNamespace(mem_get_info=fail))
+    with pytest.raises(HipError, match="failed memory query"):
+        nemochonk.make_nemochonk_ternary_generator_gfx1151(
+            model_path=model, model_plugin=None, weight_index=None)
+
+
+def test_flash_refuses_to_upload_when_not_even_one_slot_fits(monkeypatch):
+    from hipengine.runtime.nemochonk_ternary import ternary_serving_limits
+
+    monkeypatch.delenv("HIPENGINE_NEMOCHONK_FP8", raising=False)
+    with pytest.raises(MemoryError, match="--max-context-tokens"):
+        ternary_serving_limits(_flash_with_draft(), weight_bytes=108 << 30, device_bytes=121 << 30,
+                               host_bytes=109 << 30, capacity=None, pool_bytes=4 << 30, prefix_contexts=4)
+
+
 def test_flash_settings():
     spec = nemochonk_spec_from_gguf(flash_metadata())
     assert (spec.num_hidden_layers, len(spec.gdp_block_ids), len(spec.full_attention_block_ids)) == (52, 40, 12)

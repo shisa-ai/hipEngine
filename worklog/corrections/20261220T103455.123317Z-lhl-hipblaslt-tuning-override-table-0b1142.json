@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261220T103455.123317Z-lhl-hipblaslt-tuning-override-table-0b1142.md",
+  "sha256": "ff05c3f5abc27154ce4c8f4a33557c99e128a5588c8b1f63bf9a7ee7c0d09a17",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "Resolve the recorded abbreviation 3e85d2951 to its full commit hash.",
+  "base_commit": "3e85d295132b4a5f5b9831d3daef3d8822753a6e",
+  "superseded_by": null
+}

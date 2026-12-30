@@ -371,6 +371,7 @@ def laguna(monkeypatch, tmp_path):
 
         def __init__(self, target, drafter):
             self.target = target
+            self.drafter = drafter
 
         def prefill(self, ids):
             self.target.history = [int(i) for i in ids]
@@ -431,15 +432,19 @@ class _MuseSession:
     def truncate(self, rows):
         self.history = self.history[:rows]
 
-    def prefill_with_taps(self, ids, layers, *, tap_sink, start):
+    def prefill_with_taps(self, ids, layers, *, tap_sink, start, check_stop=None):
         self.history = np.asarray(ids, dtype=np.int64)
         tap_sink(np.zeros((len(ids), 1)), 0)
         return target_scores(self.history), None
 
-    def verify_greedy_with_taps(self, ids, layers, tap_destination=None):
+    def verify_with_taps(self, ids, layers):
         rows = target_rows(self.history, ids)
         self.history = np.concatenate([self.history, np.asarray(ids, dtype=np.int64)])
-        return np.array([np.argmax(row) for row in rows]), np.zeros((len(ids), 1))
+        return np.asarray(rows), np.zeros((len(ids), 1))
+
+    def verify_greedy_with_taps(self, ids, layers, tap_destination=None):
+        rows, taps = self.verify_with_taps(ids, layers)
+        return rows.argmax(axis=1), taps
 
 
 def _muse(module: str, generator_name: str, provider_module: str, provider_name: str) -> Case:
@@ -475,7 +480,8 @@ def _muse(module: str, generator_name: str, provider_module: str, provider_name:
     provider = provider_class(generator, SpeculativeProviderConfig(
         provider_class.provider_name, "unused", BUDGET))
     provider._drafter = Drafter()
-    provider._dcfg = NS(block_size=BUDGET + 1, target_layers=(0,), mask_token_id=0, sliding_window=0)
+    provider._dcfg = NS(block_size=BUDGET + 1, target_layers=(0,), mask_token_id=0,
+                        sliding_window=0, selector_top_k=0, is_dflash2=provider_name == 'FractionalProvider')
     generator._speculative_provider = provider
     return Case(provider_module, provider, generator, drafts)
 

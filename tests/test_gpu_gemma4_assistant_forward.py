@@ -71,7 +71,8 @@ from tests._rocm_guard import hip_runtime_available
 # same fallback scripts/gemma4_campaign_bench.py uses -- instead of pinning one,
 # so the node runs wherever the backbone actually is rather than failing on the
 # path. A box without the artifact still skips through ``_needs`` below.
-_ARTIFACT_ROOTS = (
+_MODEL_DIR = os.environ.get("HIPENGINE_TEST_GEMMA4_MODEL_DIR")
+_ARTIFACT_ROOTS = (Path(_MODEL_DIR),) if _MODEL_DIR else (
     Path("/models/gguf/gemma-4-26B-A4B-it-GGUF"),
     Path("/mnt/nvme1/models/gemma-4-26B-A4B-it-GGUF"),
 )
@@ -434,7 +435,11 @@ def test_the_adapter_cycle_agrees_with_a_token_by_token_decode() -> None:
                     break
                 oracle_accepted.append(int(candidate))
                 consumed = int(candidate)
-            oracle_bonus = int(session.target_next_token(consumed))
+            else:
+                # Only full acceptance needs another target call. On a miss,
+                # the token that disagreed with the draft is already the bonus.
+                expected = session.target_next_token(consumed)
+            oracle_bonus = int(expected)
             session.runner.rewind(start)
 
             cycle = adapter.verify_and_accept(token, draft, start_position=start)
@@ -449,13 +454,6 @@ def test_the_adapter_cycle_agrees_with_a_token_by_token_decode() -> None:
                 f"round {round_index}: the batched verify's bonus token is "
                 f"{cycle.bonus} where the one-at-a-time walk gives {oracle_bonus}"
             )
-            assert session.runner.position == start + len(cycle.accepted), (
-                f"round {round_index}: after the cycle the runner is at "
-                f"{session.runner.position}, expected {start + len(cycle.accepted)}"
-            )
-
-            token = cycle.bonus if cycle.bonus is not None else oracle_bonus
-            # The verify appended the seed plus the whole draft and rewound to
-            # start + agreed, so the accepted prefix is already in the cache and
-            # only the bonus has to be appended. The next round drafts from it.
-            session.runner.forward([token])
+            assert session.runner.position == start + 1 + len(oracle_accepted)
+            # The next verify consumes this bonus as its seed, not before.
+            token = oracle_bonus

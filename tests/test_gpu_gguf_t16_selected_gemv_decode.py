@@ -110,7 +110,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     register_gguf_t16_selected_gemv_kernels,
 )
 from hipengine.kernels.registry import resolve
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from hipengine.quant.gguf_q4_k import (
     interleave_gguf_q4_k_tile16_dual,
     repack_gguf_q4_k_pack8,
@@ -1007,7 +1007,34 @@ def test_q4_t16_dense_rowtiles_match_pack8_production_bits(
     assert quality.passed
 
 
-@pytest.mark.parametrize("rows", [2, 3, 4, 6, 8])
+@pytest.mark.parametrize('rows, columns', [(3, 1040), (4, 1040), (5, 1024), (7, 256), (8, 2048)])
+def test_q4_t16_dense_rowtile_verify_matches_decode_and_fp64(
+    rows, columns, t16_selected_library, record_property,
+):
+    rng = np.random.default_rng(304 + rows)
+    raw = make_q4_k_weight(columns, 512)
+    tiles = repack_gguf_q4_k_tile16(raw[None, ...]).tiles
+    x = _f32_to_bf16_u16(rng.normal(0.0, 0.2, (rows, 512)).astype(np.float32))
+    result = _run_dense_single(
+        selected_t16_mod.gguf_q4_k_t16_verify_bf16_bf16_out,
+        x, tiles, columns, np.uint16, t16_selected_library,
+    )
+    expected = np.concatenate([
+        _run_dense_single(
+            selected_t16_mod.gguf_q4_k_t16_dense_single_local32_bf16_bf16_out,
+            row[None, :], tiles, columns, np.uint16, t16_selected_library,
+        ) for row in x
+    ])
+    np.testing.assert_array_equal(result, expected)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q4_K)
+    ref = _bf16_u16_to_f32(x).astype(np.float64) @ weights.astype(np.float64).T
+    delta = _bf16_u16_to_f32(result) - ref
+    record_property('max_abs_error', float(np.abs(delta).max()))
+    assert np.isfinite(delta).all()
+    assert np.linalg.norm(delta) <= 8e-3 * np.linalg.norm(ref)
+
+
+@pytest.mark.parametrize("rows", range(2, 9))
 def test_q4_t16_dense_rowtile16_w2_matches_rowtile8_bits(
     rows: int,
     t16_selected_library,
@@ -2365,10 +2392,11 @@ def test_p9_h3d_wrappers_validate_args() -> None:
         gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out(
             0, 0, 0, 0, 9, 256, 16
         )
-    with pytest.raises(ValueError, match=r"rows in \{2,3,4,6,8\}"):
-        gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out(
-            0, 0, 0, 5, 256, 16
-        )
+    for rows in (1, 9):
+        with pytest.raises(ValueError, match="rows in 2..8"):
+            gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out(
+                0, 0, 0, rows, 256, 16
+            )
     with pytest.raises(ValueError, match="rows in 2..4"):
         gguf_q4_k_qmicro_t16_dense_rowtile_bf16_bf16_out(
             0, 0, 0, 5, 256, 16

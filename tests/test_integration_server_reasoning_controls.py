@@ -1101,6 +1101,74 @@ def test_gemma4_native_tool_calls(tool_choice, controls, stream):
     assert finish == "tool_calls" and content == ""
 
 
+@pytest.mark.parametrize('reasoning', [False, True])
+def test_gemma4_http_sends_text_while_the_backend_is_still_generating(reasoning):
+    import asyncio
+    import threading
+    from tests.test_integration_server_stream_lifecycle import _asgi_stream, _frame_payload
+
+    delivered = threading.Event()
+    early = []
+    prefix = '<|channel>thought\nCheck.<channel|>' if reasoning else ''
+
+    class Stream(RecordingEngine):
+        def stream(self, prompt, sampling_params):
+            yield from prefix + 'Paris'
+            early.append(delivered.wait(2))
+            yield from ' is in France.\n<turn|> \n'
+
+    def observe(frame):
+        for choice in (_frame_payload(frame) or {}).get('choices', []):
+            if choice['delta'].get('content'):
+                delivered.set()
+
+    app = create_app(ServerConfig(model='fake', served_model_name='fake-model', eager_load=False),
+                     llm=Stream(_gemma4_target()))
+    status, raw = asyncio.run(_asgi_stream(app, '/v1/chat/completions', {
+        'model': 'fake-model', 'messages': [{'role': 'user', 'content': 'hi'}],
+        'stream': True, 'enable_thinking': reasoning, 'max_tokens': 128,
+    }, on_body=observe))
+    assert status == 200 and raw.endswith('data: [DONE]\n\n'), raw
+    assert early == [True], raw
+    choices = [choice for event in _stream_events(SimpleNamespace(text=raw)) for choice in event['choices']]
+    assert ''.join(ch['delta'].get('content', '') for ch in choices) == 'Paris is in France.\n'
+    assert ''.join(ch['delta'].get('reasoning_content', '') for ch in choices) == ('Check.' if reasoning else '')
+
+
+@pytest.mark.parametrize('text, body', [
+    ('hi<|tool_cable>there<turn|>', {}),
+    ('hello ENDhidden', {'stop': 'END'}),
+    ('answer<|tool_c', {}),
+    ('before' + _GEMMA_CALL + 'after', {}),
+    ('before' + _GEMMA_CALL + '<|tool_response>', {}),
+    ('before<|tool_response>' + _GEMMA_CALL, {}),
+    ('<|channel>thought\nhello<channel|>answer' + _GEMMA_CALL + 'end', {}),
+    ('before' + _GEMMA_CALL + 'after', {'tools': _GEMMA_TOOLS}),
+    ('<|channel>thought\nCheck.<channel|>answer\n<turn|>', {'enable_thinking': True}),
+])
+def test_gemma4_split_stream_matches_blocking_chat(text, body):
+    class Stream(RecordingEngine):
+        def stream(self, prompt, sampling_params):
+            yield from self.reply
+
+    def engine(_target):
+        return Stream(_gemma4_target(), reply=text)
+
+    _, plain = _post(None, body, engine_type=engine)
+    _, live = _post(None, body, stream=True, engine_type=engine)
+    assert plain.status_code == live.status_code == 200
+    expected = plain.json()['choices'][0]
+    choices = [choice for event in _stream_events(live) for choice in event['choices']]
+    assert choices[-1]['finish_reason'] == expected['finish_reason']
+    for key in ('content', 'reasoning_content'):
+        assert ''.join(c['delta'].get(key) or '' for c in choices) == (expected['message'].get(key) or '')
+    fragments = [item['function'] for c in choices for item in c['delta'].get('tool_calls', [])]
+    calls = expected['message'].get('tool_calls', [])
+    assert [f['name'] for f in fragments if 'name' in f] == [call['function']['name'] for call in calls]
+    if calls:
+        assert ''.join(f.get('arguments', '') for f in fragments) == calls[0]['function']['arguments']
+
+
 def test_gemma4_required_tool_without_a_call_is_reported():
     engine = RecordingEngine(_gemma4_target(), reply="It is sunny.")
     _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": "required"},

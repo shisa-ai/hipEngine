@@ -43,6 +43,23 @@ def test_small_n_eligibility_boundaries() -> None:
     )
 
 
+def test_full_tile_selects_paired_compute_units_only_for_16_rows(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from hipengine.kernels.hip_gfx1100.linear import dense_small_n as dense
+
+    library = Mock()
+    monkeypatch.setattr(dense, '_library', library)
+    monkeypatch.setattr(dense, 'signed_kernel_fn', Mock(return_value=Mock(return_value=0)))
+    runtime = Mock()
+    dense.dense_16_split_k_bf16_out(1, 2, 3, 16, 6656, 1664, runtime=runtime)
+    library.assert_called_once_with('prefill')
+    library.reset_mock()
+    dense.dense_small_n_bf16_bf16_out(1, 2, 3, 8, 2560, 512, runtime=runtime)
+    library.assert_called_once_with('decode')
+    runtime.check.assert_not_called()
+
+
 def test_small_n_dispatch_maps_variants_and_shape_gates() -> None:
     register_dense_small_n_kernels()
     cases = (

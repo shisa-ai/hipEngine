@@ -2884,8 +2884,12 @@ def verify_qwen35_gguf_native_b2_target(
     verify_f32_residual: bool | None = None,
     verify_f32_post_norm: bool | None = None,
     capture_layer_output_hidden: Sequence[int] | None = None,
+    require_logits: bool = False,
 ):
     """Run reusable N1/N2 when admitted, otherwise preserve the eager verifier.
+
+    Native graphs always write logits. ``require_logits`` also keeps them on
+    eager fallback, including a check of just the root with no drafts.
 
     ``sampled_accept`` selects the sampled accept/commit variant of the N2
     graph and consumes the request's native sampler seed/step in
@@ -2919,6 +2923,8 @@ def verify_qwen35_gguf_native_b2_target(
         eager_kwargs["capture_pre_output_norm_hidden"] = True
     if capture_layer_output_hidden:
         eager_kwargs["capture_layer_output_hidden"] = list(capture_layer_output_hidden)
+    if require_logits:
+        eager_kwargs["require_logits"] = True
     if capture_lm_head_logits:
         eager_kwargs["capture_lm_head_logits"] = True
     if record_stage_timings:

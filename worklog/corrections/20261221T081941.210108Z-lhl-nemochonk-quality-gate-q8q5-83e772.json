@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T081941.210108Z-lhl-nemochonk-quality-gate-q8q5-83e772.md",
+  "sha256": "ca362ebc47d2704e4232c0f1a6b7869bea49b5935140a34037546b41fa8a3c26",
+  "defects": [
+    "incomplete_frontmatter"
+  ],
+  "reason": "Use the parent of the introducing commit for the omitted base and the filename time for the same-day timestamp mismatch.",
+  "base_commit": "c3716c46fae23e9e56a48de2a95092ebd549e705",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

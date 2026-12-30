@@ -63,6 +63,49 @@ def _runtime():
     return get_hip_runtime()
 
 
+def test_host_tree_matches_heap_and_defers_ambiguous_edges(_dflash2_lib):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_host_tree
+    from hipengine.speculative.dflash2_tree import proposal_tree
+
+    def select(ids, scores):
+        return dflash2_host_tree(ids, scores, library=_dflash2_lib)
+
+    kwargs = dict(anchor=561, position=1331, budget=15)
+    rng = np.random.default_rng(748361)
+    ids = np.arange(240, dtype=np.int32).reshape(15, 16)
+    for scale in (.01, 1., 8., 450.):
+        for _ in range(12):
+            scores = rng.standard_normal((15, 16, 16), dtype=np.float32) * np.float32(scale)
+            expected = proposal_tree(ids, scores, **kwargs)
+            assert select(ids, scores) is not None
+            assert proposal_tree(ids, scores, select=select, **kwargs) == expected
+
+    # A tie late in an otherwise certain chain must discard the whole
+    # partial result. Even the final few bits can change the parent order.
+    scores.fill(-100)
+    scores[:, :, 5] = 0
+    for gap in (0., 1.e-15, -1.e-15, 2.**-33, 2.**-31):
+        scores[-1, 5, 0] = gap
+        assert (select(ids, scores) is None) == (abs(gap) < 2.**-32)
+        assert proposal_tree(ids, scores, select=select, **kwargs) == proposal_tree(ids, scores, **kwargs)
+    scores[-1, 5, 0] = -100
+    assert select(ids, scores) is not None
+    assert select(ids[:, ::-1], scores) is None
+    assert select(ids, scores.astype(np.float64)) is None
+    assert select(ids[:1], scores[:1]) is None
+    misaligned = np.ndarray(scores.shape, dtype=np.float32, buffer=bytearray(scores.nbytes + 1), offset=1)
+    assert select(ids, misaligned) is None
+
+    scores[-1, -1, -1] = np.nan  # Invalid even for an unreachable predecessor.
+    with pytest.raises(ValueError, match='finite'):
+        proposal_tree(ids, scores, select=select, **kwargs)
+    scores[-1, -1, -1] = 0
+    for value, error in ((-1, 'nonnegative'), (ids[-1, 0], 'duplicate')):
+        ids[-1, -1] = value
+        with pytest.raises(ValueError, match=error):
+            proposal_tree(ids, scores, select=select, **kwargs)
+
+
 def _upload(runtime, bufs, array, dtype=None):
     from hipengine.core.memory import copy_host_to_device, host_array_ptr, malloc
 
@@ -136,15 +179,75 @@ def test_dflash2_grouped_conv_f32base_matches_oracle(
         _free_all(_runtime, bufs)
 
 
-@pytest.mark.parametrize("vocab", [2048, 8192])
-def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab):
+@pytest.mark.parametrize('rows,k', [(1, 256), (5, 512), (15, 6400), (16, 6656), (17, 6912), (16, 8192)])
+def test_draft_conv_producers_match_unfused(hip_test_target_arch, _runtime, rows, k):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('requires the gfx1100 Glimmer draft producers')
+    from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_bf16_add
+    from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import gemma4_rmsnorm_f32w_bf16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
+    from hipengine.kernels.registry import resolve
+
+    spec = dict(backend='hip_gfx1100', layer='dflash2_grouped_conv_f32base', quant='bf16')
+    conv = resolve(**spec)
+    before = resolve(**spec, variant='group_int8')
+    after = resolve(**spec, variant='add_norm')
+    rng = np.random.default_rng(rows * 31 + k)
+    x, skip = [_to_bf16_bits(rng.standard_normal((rows, k), dtype=np.float32)) for _ in range(2)]
+    x[0, :256] = 0
+    dyn = _to_bf16_bits(rng.normal(0, .4, (rows, 2, 2, k // 16)).astype('f'))
+    base = rng.normal(0, .3, (2, 2, k)).astype('f')
+    # The unfused accumulator starts at +0. A bare first multiply instead
+    # yields -0 here, which survives addition to a negative-zero residual.
+    x[0, 0] = skip[0, 0] = 0x8000
+    base[1, 0, 0] = 1
+    dyn[0, 1, 0, 0] = 0
+    weight = rng.uniform(.2, 1.3, k).astype('f')
+    rt, bufs = _runtime, []
+
+    def upload(data):
+        return _upload(rt, bufs, data)
+
+    stream = rt.stream_create()
+    try:
+        kw = dict(stream=stream, runtime=rt)
+        a, b, d, h, w = (upload(z).ptr for z in (x, skip, dyn, base, weight))
+        tmp = upload(np.zeros_like(x))
+        sizes = workspace_bytes(rows, k), x.nbytes, x.nbytes
+        expected = [upload(np.zeros(size, np.uint8)) for size in sizes]
+        actual = [upload(np.zeros(size + 128, np.uint8)) for size in sizes]
+        conv(a, d, h, tmp.ptr, rows, k, 16, 2, **kw)
+        prepare(tmp.ptr, expected[0].ptr, rows, k, **kw)
+        output_base = h + base[0].nbytes
+        conv(a, d, output_base, tmp.ptr, rows, k, 16, 2, dyn_offset=k // 8, **kw)
+        gguf_bf16_add(b, tmp.ptr, expected[1].ptr, rows * k, **kw)
+        gemma4_rmsnorm_f32w_bf16(expected[1].ptr, w, expected[2].ptr, rows, k, 1e-6, **kw)
+        for fill in (0, 255):
+            for buf in actual:
+                rt.memset_async(buf.ptr, fill, buf.nbytes, stream)
+            before(a, d, h, actual[0].ptr + 64, rows, k, **kw)
+            after(a, d, output_base, b, w, actual[1].ptr + 64, actual[2].ptr + 64, rows, k, 1e-6, **kw)
+            rt.stream_synchronize(stream)
+            for buf, ref in zip(actual, expected, strict=True):
+                data = _download(rt, buf, buf.nbytes, np.uint8)
+                np.testing.assert_array_equal(data[64:-64], _download(rt, ref, ref.nbytes, np.uint8))
+                np.testing.assert_array_equal(data[:64], fill)
+                np.testing.assert_array_equal(data[-64:], fill)
+    finally:
+        rt.stream_destroy(stream)
+        _free_all(rt, bufs)
+
+
+@pytest.mark.parametrize('vocab,hidden_size', [(2048, 512), (8192, 512), (2048, 31),
+                                               (2048, 129), (2048, 6656)])
+def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab, hidden_size):
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
         dflash2_selector,
         dflash2_top16_rows,
     )
 
     rng = np.random.default_rng(0xDF2B2 + vocab)
-    rows, hidden_size, rank, top_k = 5, 512, 64, 16
+    rows, rank, top_k = 5, 64, 16
     anchor = 123
     hidden_f32 = rng.standard_normal((rows, hidden_size), dtype=np.float32) * 0.5
     proj_f32 = rng.standard_normal((rank, hidden_size), dtype=np.float32) * 0.05
@@ -201,10 +304,53 @@ def test_dflash2_selector_path_matches_oracle(_dflash2_lib, _runtime, vocab):
             library=_dflash2_lib, runtime=_runtime,
         )
         _runtime.device_synchronize()
+        projected = _download(_runtime, h_dev, (rows, rank), np.float32)
+        reference = (_from_bf16_bits(hidden_bf).astype(np.float64)
+                     @ _from_bf16_bits(proj_bf).astype(np.float64).T)
+        assert np.linalg.norm(projected - reference) <= 1e-5 * np.linalg.norm(reference)
         got_path = _download(_runtime, path_dev, (rows,), np.int32)
         got_scores = _download(_runtime, scores_dev, (rows, top_k), np.float32)
         np.testing.assert_array_equal(got_path, oracle.path[0].astype(np.int32))
         scale = max(float(np.max(np.abs(oracle.scores[0]))), 1.0)
         np.testing.assert_allclose(got_scores, oracle.scores[0], atol=2e-3 * scale, rtol=2e-3)
+
+        # Tree scoring needs the projection but not the greedy walk. The
+        # anchor is the low word of the already uploaded int64 block.
+        anchor_dev = _upload(_runtime, bufs, np.asarray([anchor, 0], dtype=np.int64))
+        _runtime.memset(h_dev.ptr, 0, rows * rank * 4)
+        dflash2_selector(
+            hidden_dev.ptr, proj_dev.ptr, ids_dev.ptr, vals_dev.ptr, anchor_dev.ptr,
+            prev_dev.ptr, next_dev.ptr, h_dev.ptr, 0, 0,
+            rows, hidden_size, rank, top_k, vocab,
+            library=_dflash2_lib, runtime=_runtime,
+        )
+        np.testing.assert_array_equal(_download(_runtime, h_dev, (rows, rank), np.float32), projected)
+
+        # Check every predecessor, not just the single walked path. The first
+        # position conditions every column on the same external anchor.
+        from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_transition_scores
+
+        for k in (1, 7, top_k):
+            ids = np.ascontiguousarray(got_ids[:, :k])
+            vals = np.ascontiguousarray(got_vals[:, :k])
+            ids_buf = _upload(_runtime, bufs, ids)
+            vals_buf = _upload(_runtime, bufs, vals)
+            lattice = _upload(_runtime, bufs, np.full((rows, k, k), np.nan, np.float32))
+            dflash2_transition_scores(
+                h_dev.ptr, ids_buf.ptr, vals_buf.ptr, anchor_dev.ptr, prev_dev.ptr,
+                next_dev.ptr, lattice.ptr, rows, rank, k, library=_dflash2_lib, runtime=_runtime,
+            )
+            got = _download(_runtime, lattice, (rows, k, k), np.float32)
+            h = _download(_runtime, h_dev, (rows, rank), np.float32).astype(np.float64)
+            predecessors = np.vstack([np.full((1, k), anchor), ids[:-1]])
+            a = _from_bf16_bits(prev_bf)[predecessors].astype(np.float64)
+            b = _from_bf16_bits(next_bf)[ids].astype(np.float64)
+            ref = vals[:, None, :] + (a * h[:, None, :]) @ b.transpose(0, 2, 1)
+            assert np.isfinite(got).all()
+            assert np.linalg.norm(got - ref) <= 1e-5 * np.linalg.norm(ref)
+            if k == top_k:
+                for i in range(rows):
+                    parent = 0 if not i else np.flatnonzero(ids[i-1] == got_path[i-1])[0]
+                    np.testing.assert_array_equal(got[i, parent], got_scores[i])
     finally:
         _free_all(_runtime, bufs)

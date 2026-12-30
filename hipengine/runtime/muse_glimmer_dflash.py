@@ -18,6 +18,7 @@ injected context persists.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -32,16 +33,15 @@ from hipengine.core.memory import (
 )
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.cpu_reference.muse_glimmer_dflash import MuseGlimmerDFlashConfig
-from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, bf16_to_f32_logits, f32_to_bf16
+from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, bf16_to_f32_logits
+from hipengine.kernels.hip_gfx1100.linear.dense_small_n import DENSE_16_VARIANT
 from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
     dflash2_grouped_conv_f32base,
     dflash2_selector,
     dflash2_top16_rows,
 )
-from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
-    gguf_bf16_add,
-    gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight,
-)
+from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_bf16_add
+from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import DRAFT_ROPE_VARIANT
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_draft_attention import (
     muse_glimmer_draft_flash_attention,
@@ -57,7 +57,7 @@ from hipengine.loading.muse_glimmer_gguf import (
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_exact_rows
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.runtime.muse_glimmer import _rope_tables_neox
+from hipengine.runtime.muse_glimmer import UniformVerifier, _rope_tables_neox
 
 _RAW_QUANT_KEYS = RAW_QUANT_KEYS
 
@@ -85,6 +85,10 @@ class MuseGlimmerDFlashDrafter:
         self.runtime = runtime or get_hip_runtime()
         self.config = config
         self.backend = backend
+        self._append_kv = resolve(backend=backend, layer='dflash_head_rmsnorm_rotary',
+                                  quant='bf16', variant=DRAFT_ROPE_VARIANT)
+        self.select_tree = resolve(backend=backend, layer='dflash2_proposal_tree', quant='fp32',
+                                   variant='host_15x16', missing='none')
         self.max_context = int(max_context)
         self.target_weights = target_weights
         self.vocab_size = int(target_weights.config.vocab_size)
@@ -108,10 +112,7 @@ class MuseGlimmerDFlashDrafter:
             self.hidden_a = self._alloc(b * h * 2)
             self.hidden_b = self._alloc(b * h * 2)
             self.normed = self._alloc(b * h * 2)
-            self.q_f32 = self._alloc(b * q_dim * 4)
-            self.k_f32 = self._alloc(b * kv_dim * 4)
-            self.q_rot_f32 = self._alloc(b * q_dim * 4)
-            self.k_rot_f32 = self._alloc(b * kv_dim * 4)
+            self.q_rope = self._alloc(b * q_dim * 2)
             self.q_bf16 = self._alloc(b * q_dim * 2)
             self.k_bf16 = self._alloc(b * kv_dim * 2)
             self.v_bf16 = self._alloc(b * kv_dim * 2)
@@ -124,14 +125,12 @@ class MuseGlimmerDFlashDrafter:
             self.logits_f32 = self._alloc(b * self.vocab_size * 4)
             self.logits_bf16 = self._alloc(b * self.vocab_size * 2)
             self.token_ids = self._alloc(b * 8)
-            self.positions = self._alloc(b * 8)
             cos, sin = _rope_tables_neox(self.max_context, d, cfg.rope_freq_base)
             self.cos_table = self._alloc(self.max_context * d * 4)
             self.sin_table = self._alloc(self.max_context * d * 4)
             copy_host_array_to_device(self.cos_table, cos, runtime=rt)
             copy_host_array_to_device(self.sin_table, sin, runtime=rt)
             self._ids_host = np.empty(b, dtype=np.int64)
-            self._pos_host = np.empty(b, dtype=np.int64)
             self._logits_host = np.empty((b, self.vocab_size), dtype=np.float32)
             # DFlash2 (1.5): grouped dynamic conv coefficients/output and the
             # candidate-selector buffers. DFlash1 configs leave these unset.
@@ -152,17 +151,20 @@ class MuseGlimmerDFlashDrafter:
                 selector_rows = b - 1
                 top_k = cfg.selector_top_k
                 rank = cfg.selector_rank
-                self.topk_ids = self._alloc(selector_rows * top_k * 4)
+                # One owned allocation. Tree scores follow the live IDs so a
+                # short block never downloads stale rows from a longer block.
+                id_bytes = selector_rows * top_k * 4
+                edges = self._alloc(id_bytes * (1 + top_k))
+                self.topk_ids = DeviceBuffer(edges.ptr, id_bytes)
                 self.topk_vals = self._alloc(selector_rows * top_k * 4)
                 self.selector_h = self._alloc(selector_rows * rank * 4)
                 self.selector_path = self._alloc(selector_rows * 4)
-                self.selector_scores = self._alloc(selector_rows * top_k * 4)
-                self.anchor_id = self._alloc(4)
-                self._anchor_host = np.empty(1, dtype=np.int32)
+                # Chain walks keep their score scratch past the full ID range.
+                self.selector_scores = DeviceBuffer(edges.ptr + id_bytes, id_bytes * top_k)
                 self._path_host = np.empty(selector_rows, dtype=np.int32)
             else:
                 self.topk_ids = self.topk_vals = self.selector_h = None
-                self.selector_path = self.selector_scores = self.anchor_id = None
+                self.selector_path = self.selector_scores = None
             # Dedicated large-chunk injection scratch (see _INJECT_CHUNK).
             ic = min(self._INJECT_CHUNK, self.max_context)
             self._inj_feat = self._alloc(ic * len(cfg.target_layers) * h * 2)
@@ -170,12 +172,6 @@ class MuseGlimmerDFlashDrafter:
             self._inj_normed = self._alloc(ic * h * 2)
             self._inj_k_bf16 = self._alloc(ic * kv_dim * 2)
             self._inj_v_bf16 = self._alloc(ic * kv_dim * 2)
-            self._inj_k_f32 = self._alloc(ic * kv_dim * 4)
-            self._inj_k_rot = self._alloc(ic * kv_dim * 4)
-            # Injection passes n_kv_heads as both query and key head counts.
-            self._inj_dummy_q = self._alloc(ic * kv_dim * 4)
-            self._inj_positions = self._alloc(ic * 8)
-            self._inj_pos_host = np.empty(ic, dtype=np.int64)
             for _ in range(cfg.n_layers):
                 self._kv.append((
                     self._alloc(self._kv_capacity * kv_dim * 2),
@@ -195,6 +191,7 @@ class MuseGlimmerDFlashDrafter:
             raw = np.ascontiguousarray(reader.tensor_data(name))
             weight, allocs = upload_glimmer_tensor(
                 name, raw, tensor.ggml_type_name, backend=self.backend, runtime=self.runtime,
+                compact_uniform=getattr(self.target_weights, 'compact_uniform', False),
             )
             self._weights[name] = weight
             allocations.update((a.name, a) for a in allocs.values())
@@ -211,30 +208,105 @@ class MuseGlimmerDFlashDrafter:
         return self._weights[name].allocation().tensor.ptr
 
     def _linear_bf16_dense(
-        self, x: int, name: str, out: int, rows: int, inf: int, outf: int
+        self, x: int, name: str, out: int, rows: int, inf: int, outf: int, *,
+        verifier: UniformVerifier | None = None,
     ) -> None:
-        """Dense BF16 projection (DFlash2 conv_proj); prefill tile amortizes rows."""
-
+        """Use the small BF16 tile for full fast draft blocks."""
+        weight = self._weight(name)
+        if verifier is not None and rows == 16 and inf % 32 == 0:
+            quant = weight.spec.quant_key
+            variants = ('prefill_wmma32x64_bf16_out',)
+            if inf % 64 == 0 and outf % 16 == 0:
+                variants = (DENSE_16_VARIANT, *variants)
+            for variant in variants:
+                if is_registered(KernelKey(self.backend, 'dense_gemv', quant, variant)):
+                    project = resolve(backend=self.backend, layer='dense_gemv', quant=quant, variant=variant)
+                    project(x, weight.allocation().tensor.ptr, out, rows, inf, outf, runtime=self.runtime)
+                    return
         launch_gguf_linear(
-            self._weight(name), x, out, rows, inf, outf,
+            weight, x, out, rows, inf, outf,
             activation_dtype="bf16", output_dtype="bf16",
             backend=self.backend, runtime=self.runtime,
             use_wmma_prefill=True,
         )
 
+    def _conv_pair_fits(self, rows, hidden):
+        cfg = self.config
+        return (cfg.conv_kernel_size == 2 and cfg.conv_group_size == 16
+                and hidden % 256 == 0 and rows * hidden < 2**31)
+
+    def _linear_group(self, x, rows, inf, projections, verifier, *, conv_prefix=None, swiglu_out=None):
+        """Share the input only through this group. Keep both sets of taps until the residual add."""
+        items = []
+        if verifier is not None:
+            items = [(self._weight(name), out, n) for name, out, n in projections]
+            if not all(verifier.fits(w, rows, inf, n) for w, _, n in items):
+                items = []  # An exact projection needs the actual BF16 convolution.
+        prepared = False
+        if conv_prefix is not None:
+            cfg, rt = self.config, self.runtime
+            self._linear_bf16_dense(x, conv_prefix + 'conv_proj.weight', self.conv_dyn.ptr,
+                                    rows, inf, self._conv_features, verifier=verifier)
+            base = self._ptr(conv_prefix + 'conv_base')
+            if items and verifier.prepare_conv is not None and self._conv_pair_fits(rows, inf):
+                verifier.prepare_conv(x, self.conv_dyn.ptr, base, verifier.work, rows, inf, runtime=rt)
+                prepared = True
+            else:
+                dflash2_grouped_conv_f32base(
+                    x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, inf,
+                    cfg.conv_group_size, cfg.conv_kernel_size, dyn_stride=self._conv_features, runtime=rt,
+                )
+                x = self.conv_out.ptr
+        if items:
+            return verifier.linears(x, items, rows, inf, prepared=prepared,
+                                    swiglu_out=swiglu_out, runtime=self.runtime)
+        for name, out, outf in projections:
+            prepared = self._linear(x, name, out, rows, inf, outf, verifier=verifier, prepared=prepared)
+
+    def _next_norm(self, layer):
+        """After the last block (or with no blocks), normalize for the output head."""
+        return self._ptr(f'blk.{layer}.attn_norm.weight' if layer < self.config.n_layers else 'output_norm.weight')
+
+    def _finish_branch(self, x, skip, out, weight, rows, verifier, *, conv_prefix):
+        """Write the residual and normalize it for the next branch or the final head."""
+        cfg, rt = self.config, self.runtime
+        h = cfg.n_embd
+        if conv_prefix is not None:
+            base = self._ptr(conv_prefix + 'conv_base') + cfg.conv_kernel_size * h * 4
+            if (verifier is not None and verifier.conv_add_norm is not None
+                    and h <= 8192 and self._conv_pair_fits(rows, h)):
+                verifier.conv_add_norm(x, self.conv_dyn.ptr, base, skip, weight, out,
+                                       self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
+                return
+            dflash2_grouped_conv_f32base(
+                x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, h,
+                cfg.conv_group_size, cfg.conv_kernel_size, dyn_offset=self._conv_features // 2,
+                dyn_stride=self._conv_features, runtime=rt,
+            )
+            x = self.conv_out.ptr
+        gguf_bf16_add(skip, x, out, rows * h, runtime=rt)
+        gemma4_rmsnorm_f32w_bf16(out, weight, self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
+
     def _linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int,
-                f32_out: bool = False, f32_in: bool = False) -> None:
+                f32_out: bool = False, f32_in: bool = False, *, verifier: UniformVerifier | None = None,
+                prepared: bool = False) -> bool:
+        weight = self._weight(name)
+        if verifier is not None and not (f32_in or f32_out) and verifier.fits(weight, rows, inf, outf):
+            verifier.linear(weight, x, out, rows, inf, outf, prepared=prepared, runtime=self.runtime)
+            return True
         # Weight-amortized row-independent owners (Q4 rowtile ~198 GB/s; Q5/Q6
         # parent-parity rowtile). Measured far faster than the small-batch WMMA
         # prefill at the draft's row counts on gfx1151 (Q4 37->198 GB/s, Q5 head
         # 37->10 ms at rows=8). The draft only proposes, but these owners are
         # bit-identical to decode anyway.
         launch_gguf_linear_exact_rows(
-            self._weight(name), x, out, rows, inf, outf,
+            weight, x, out, rows, inf, outf,
             activation_dtype="f32" if f32_in else "bf16",
             output_dtype="f32" if f32_out else "bf16",
             backend=self.backend, runtime=self.runtime,
         )
+
+        return False
 
     # -- lifecycle ---------------------------------------------------------
     @property
@@ -388,7 +460,23 @@ class MuseGlimmerDFlashDrafter:
         """Scratch borrowed by one target verify; only its committed prefix is injected."""
         return self._inj_feat
 
-    def inject_staged(self, tokens: int, position_offset: int) -> None:
+    def _inject_features(self, tokens: int, width: int, h: int, verifier: UniformVerifier | None) -> None:
+        # The concatenated taps can exceed the target workspace width. The
+        # normalization destination is idle until this projection completes.
+        if verifier is not None and tokens <= verifier.max_rows and width % 256 == 0:
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import workspace_bytes
+
+            weight = self._weight('fc.weight')
+            if weight.spec.uniform_t16 and workspace_bytes(tokens, width) <= self._inj_normed.nbytes:
+                local = UniformVerifier(verifier.prepare, verifier.project_for(weight), self._inj_normed.ptr,
+                                        tokens, width, h)
+                local.linear(weight, self._inj_feat.ptr, self._inj_hidden.ptr, tokens, width, h,
+                             runtime=self.runtime)
+                return
+        self._inject_linear(self._inj_feat.ptr, 'fc.weight', self._inj_hidden.ptr, tokens, width, h)
+
+    def inject_staged(self, tokens: int, position_offset: int, *,
+                      verifier: UniformVerifier | None = None) -> None:
         if position_offset != self._ctx_len:
             raise ValueError("injection must be contiguous with the draft context")
         if not 0 <= tokens <= min(self._INJECT_CHUNK, self.max_context - position_offset):
@@ -396,46 +484,80 @@ class MuseGlimmerDFlashDrafter:
         if not tokens:
             return
         cfg, rt = self.config, self.runtime
+        h = cfg.n_embd
+        offset = self._reserve(tokens) * cfg.n_kv_heads * cfg.head_dim * 2
+        try:
+            self._inject_features(tokens, len(cfg.target_layers) * h, h, verifier)
+            gemma4_rmsnorm_f32w_bf16(
+                self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
+                tokens, h, cfg.rms_eps, runtime=rt,
+            )
+            if verifier is None or not self._inject_batch(verifier, tokens, position_offset, offset):
+                self._inject_layers(verifier, tokens, position_offset, offset)
+        finally:
+            # Even a failed key launch can leave V writes and borrowed target
+            # scratch in flight. Publish nothing until all layers have finished.
+            rt.stream_synchronize(0)
+        self._ctx_len += tokens
+
+    def _inject_batch(self, verifier, tokens, position_offset, offset):
+        """Prepare once, project all K/V planes and rotate only K before publication."""
+        cfg, rt = self.config, self.runtime
+        h, n = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim
+        stride = tokens * n * 2
+        if (verifier.project_narrow is None or verifier.append_keys is None
+                or tokens > 16 or not 1 <= cfg.n_layers <= 8 or n > 1024 or n % 16
+                or cfg.n_layers * stride > self._inj_k_bf16.nbytes):
+            return False
+        # Check every reader before the first write. A mixed layout needs the
+        # per-matrix fallback. Only the rotary table sees the absolute position.
+        segments, keys = [], []
+        for i, (k, v) in enumerate(self._kv):
+            prefix = f'blk.{i}.attn_'
+            for name, out in (('k', self._inj_k_bf16.ptr + i * stride), ('v', v.ptr + offset)):
+                w = self._weight(prefix + name + '.weight')
+                if not verifier.fits(w, tokens, h, n) or verifier.project_for(w) is not verifier.project:
+                    return False
+                segments.append((w.allocation('tiles').tensor.ptr, out))
+            keys.append((self._ptr(prefix + 'k_norm.weight'), k.ptr + offset))
+        verifier.prepare(self._inj_normed.ptr, verifier.work, tokens, h, runtime=rt)
+        verifier.project_narrow(verifier.work, segments, tokens, h, n, runtime=rt)
+        verifier.append_keys(
+            self._inj_k_bf16.ptr, keys, self.cos_table.ptr, self.sin_table.ptr,
+            eps=cfg.rms_eps, n_kv_heads=cfg.n_kv_heads, head_dim=cfg.head_dim,
+            position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
+        )
+        return True
+
+    def _inject_layers(self, verifier, tokens, position_offset, offset):
+        cfg, rt = self.config, self.runtime
         h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
-        physical = self._reserve(tokens)
-        self._inject_linear(self._inj_feat.ptr, "fc.weight", self._inj_hidden.ptr, tokens,
-                            len(cfg.target_layers) * h, h)
-        gemma4_rmsnorm_f32w_bf16(
-            self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
-            tokens, h, cfg.rms_eps, runtime=rt,
-        )
-        self._inj_pos_host[:tokens] = np.arange(
-            position_offset, position_offset + tokens, dtype=np.int64
-        )
-        copy_host_array_to_device(self._inj_positions, self._inj_pos_host[:tokens], runtime=rt)
+        # Only generated taps borrow the verifier. Every layer reads the same
+        # normalized features, so one preparation covers consecutive K/V tiles.
+        prepared = False
+
+        def project(name, out):
+            nonlocal prepared
+            x = self._inj_normed.ptr
+            if verifier is not None and verifier.fits(self._weight(name), tokens, h, kv_dim):
+                verifier.linear(self._weight(name), x, out, tokens, h, kv_dim,
+                                prepared=prepared, runtime=rt)
+                prepared = True
+            else:
+                self._inject_linear(x, name, out, tokens, h, kv_dim)
+                prepared = False
+
         for il in range(cfg.n_layers):
             p = f"blk.{il}."
-            self._inject_linear(self._inj_normed.ptr, p + "attn_k.weight", self._inj_k_bf16.ptr, tokens,
-                                h, kv_dim)
-            from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
-
-            bf16_to_f32(self._inj_k_bf16.ptr, self._inj_k_f32.ptr, tokens * kv_dim, runtime=rt)
-            self._inject_linear(self._inj_normed.ptr, p + "attn_v.weight", self._inj_v_bf16.ptr, tokens,
-                                h, kv_dim)
-            # K head-norm + NEOX rope via the fused F32 kernel; Q is a dummy
-            # pass-through (same input, discarded output) since injection has
-            # no query.
-            gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-                self._inj_k_f32.ptr, self._inj_k_f32.ptr,
-                self._ptr(p + "attn_k_norm.weight"), self._ptr(p + "attn_k_norm.weight"),
-                self.cos_table.ptr, self.sin_table.ptr, self._inj_positions.ptr,
-                self._inj_dummy_q.ptr, self._inj_k_rot.ptr,
-                cfg.rms_eps, tokens, cfg.n_kv_heads, cfg.n_kv_heads, d, d,
-                self.max_context, runtime=rt,
-            )
-            f32_to_bf16(self._inj_k_rot.ptr, self._inj_k_bf16.ptr, tokens * kv_dim, runtime=rt)
+            project(p + "attn_k.weight", self._inj_k_bf16.ptr)
+            project(p + "attn_v.weight", self._inj_v_bf16.ptr)
             k_cache, v_cache = self._kv[il]
-            row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + physical * row_bytes, self._inj_k_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + physical * row_bytes, self._inj_v_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-        self._ctx_len += tokens
+            self._append_kv(
+                0, self._inj_k_bf16.ptr, self._inj_v_bf16.ptr, 0, self._ptr(p + 'attn_k_norm.weight'),
+                self.cos_table.ptr, self.sin_table.ptr, 0, k_cache.ptr + offset, v_cache.ptr + offset,
+                eps=cfg.rms_eps, n_q_heads=0, n_kv_heads=cfg.n_kv_heads, head_dim=d,
+                position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
+            )
 
     def _inject_linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int) -> None:
         # Injection owes no bit-exactness (it builds the draft KV from target
@@ -450,11 +572,10 @@ class MuseGlimmerDFlashDrafter:
         )
 
     # -- token mode --------------------------------------------------------
-    def _draft_forward(self, token_ids: np.ndarray) -> int:
-        """Run [anchor, MASK...] at the context edge; populate device logits.
-
-        Leaves the final RMSNorm hidden in ``self.normed`` and FP32 logits in
-        ``self.logits_f32`` for ``tokens`` rows. Returns the token count.
+    def _draft_forward(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None,
+                       raw_logits: bool = False) -> int:
+        """Run [anchor, MASK...] and return its width. Only the raw tree scan
+        stops at BF16 logits; other consumers require transformed FP32 logits.
         """
 
         cfg, rt = self.config, self.runtime
@@ -468,11 +589,12 @@ class MuseGlimmerDFlashDrafter:
         position_offset = self._ctx_len
         keys = position_offset + tokens
         use_conv = cfg.conv_kernel_size > 0 and cfg.conv_group_size > 0
+        # The draft completes before target replay. Borrow scratch only for
+        # this block; injected prompt rows keep their usual arithmetic.
+        linear = partial(self._linear, verifier=verifier)
 
         self._ids_host[:tokens] = ids
         copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
-        self._pos_host[:tokens] = np.arange(position_offset, keys, dtype=np.int64)
-        copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
         # Non-causal keep mask within the SWA window over [context + block].
         # Only keys at or after the first row's window start can be kept, so
         # attention runs over that slice of the KV: the strict kernel's
@@ -494,119 +616,61 @@ class MuseGlimmerDFlashDrafter:
             backend=self.backend, runtime=rt,
         )
         src, dst = self.hidden_a, self.hidden_b
+        gemma4_rmsnorm_f32w_bf16(
+            src.ptr, self._next_norm(0), self.normed.ptr, tokens, h, cfg.rms_eps, runtime=rt,
+        )
         for il in range(cfg.n_layers):
             p = f"blk.{il}."
-            gemma4_rmsnorm_f32w_bf16(
-                src.ptr, self._ptr(p + "attn_norm.weight"), self.normed.ptr,
-                tokens, h, cfg.rms_eps, runtime=rt,
-            )
-            attn_in = self.normed.ptr
-            attn_dynamic = None
-            if use_conv:
-                self._linear_bf16_dense(
-                    self.normed.ptr, p + "attn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features,
-                )
-                dflash2_grouped_conv_f32base(
-                    self.normed.ptr, self.conv_dyn.ptr,
-                    self._ptr(p + "attn_conv_base"), self.conv_out.ptr,
-                    tokens, h, cfg.conv_group_size, cfg.conv_kernel_size,
-                    dyn_offset=0, dyn_stride=self._conv_features, runtime=rt,
-                )
-                attn_in = self.conv_out.ptr
-                attn_dynamic = self.conv_dyn.ptr
-            self._linear(attn_in, p + "attn_q.weight", self.q_bf16.ptr, tokens,
-                         h, q_dim)
-            self._linear(attn_in, p + "attn_k.weight", self.k_bf16.ptr, tokens,
-                         h, kv_dim)
-            bf16_to_f32(self.q_bf16.ptr, self.q_f32.ptr, tokens * q_dim, runtime=rt)
-            bf16_to_f32(self.k_bf16.ptr, self.k_f32.ptr, tokens * kv_dim, runtime=rt)
-            self._linear(attn_in, p + "attn_v.weight", self.v_bf16.ptr, tokens,
-                         h, kv_dim)
-            gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-                self.q_f32.ptr, self.k_f32.ptr,
-                self._ptr(p + "attn_q_norm.weight"), self._ptr(p + "attn_k_norm.weight"),
-                self.cos_table.ptr, self.sin_table.ptr, self.positions.ptr,
-                self.q_rot_f32.ptr, self.k_rot_f32.ptr,
-                cfg.rms_eps, tokens, cfg.n_heads, cfg.n_kv_heads, d, d,
-                self.max_context, runtime=rt,
-            )
-            f32_to_bf16(self.q_rot_f32.ptr, self.q_bf16.ptr, tokens * q_dim, runtime=rt)
-            f32_to_bf16(self.k_rot_f32.ptr, self.k_bf16.ptr, tokens * kv_dim, runtime=rt)
+            attn_conv = p + 'attn_' if use_conv else None
+            ffn_conv = p + 'ffn_' if use_conv else None
+            self._linear_group(self.normed.ptr, tokens, h, (
+                (p + "attn_q.weight", self.q_bf16.ptr, q_dim),
+                (p + "attn_k.weight", self.k_bf16.ptr, kv_dim),
+                (p + "attn_v.weight", self.v_bf16.ptr, kv_dim),
+            ), verifier, conv_prefix=attn_conv)
             k_cache, v_cache = self._kv[il]
             row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + physical * row_bytes, self.k_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + physical * row_bytes, self.v_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
+            self._append_kv(
+                self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
+                self._ptr(p + 'attn_q_norm.weight'), self._ptr(p + 'attn_k_norm.weight'),
+                self.cos_table.ptr, self.sin_table.ptr, self.q_rope.ptr,
+                k_cache.ptr + physical * row_bytes, v_cache.ptr + physical * row_bytes,
+                eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, head_dim=d,
+                position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
+            )
             muse_glimmer_draft_flash_attention(
-                self.q_bf16.ptr, k_cache.ptr + key_start * row_bytes,
+                self.q_rope.ptr, k_cache.ptr + key_start * row_bytes,
                 v_cache.ptr + key_start * row_bytes, self.attn_out.ptr,
                 n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, keys=span,
                 tokens=tokens, window=window, scale=float(d) ** -0.5, runtime=rt,
+                # The head writes all live logits after the last attention merge.
+                partials=self.logits_f32,
             )
-            self._linear(self.attn_out.ptr, p + "attn_output.weight", self.proj.ptr,
-                         tokens, q_dim, h)
-            if use_conv:
-                dflash2_grouped_conv_f32base(
-                    self.proj.ptr, attn_dynamic,
-                    self._ptr(p + "attn_conv_base") + cfg.conv_kernel_size * h * 4,
-                    self.conv_out.ptr, tokens, h, cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                    dyn_offset=self._conv_features // 2,
-                    dyn_stride=self._conv_features, runtime=rt,
-                )
-                gguf_bf16_add(src.ptr, self.conv_out.ptr, dst.ptr, tokens * h, runtime=rt)
-            else:
-                gguf_bf16_add(src.ptr, self.proj.ptr, dst.ptr, tokens * h, runtime=rt)
+            linear(self.attn_out.ptr, p + "attn_output.weight", self.proj.ptr, tokens, q_dim, h)
+            self._finish_branch(self.proj.ptr, src.ptr, dst.ptr, self._ptr(p + 'ffn_norm.weight'),
+                                tokens, verifier, conv_prefix=attn_conv)
             src, dst = dst, src
-            gemma4_rmsnorm_f32w_bf16(
-                src.ptr, self._ptr(p + "ffn_norm.weight"), self.normed.ptr,
-                tokens, h, cfg.rms_eps, runtime=rt,
-            )
-            ffn_in = self.normed.ptr
-            ffn_dynamic = None
-            if use_conv:
-                self._linear_bf16_dense(
-                    self.normed.ptr, p + "ffn_conv_proj.weight",
-                    self.conv_dyn.ptr, tokens, h, self._conv_features,
+            product = self._linear_group(self.normed.ptr, tokens, h, (
+                (p + "ffn_gate.weight", self.ff_gate.ptr, cfg.n_ff),
+                (p + "ffn_up.weight", self.ff_up.ptr, cfg.n_ff),
+            ), verifier, conv_prefix=ffn_conv, swiglu_out=self.ff_act.ptr)
+            down = p + 'ffn_down.weight'
+            if product is not None:
+                linear(product, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
+            elif verifier is None or not verifier.silu_down(
+                self._weight(down), self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr,
+                tokens, cfg.n_ff, h, runtime=rt,
+            ):
+                silu_mul_separate_out_bf16(
+                    self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, runtime=rt,
                 )
-                dflash2_grouped_conv_f32base(
-                    self.normed.ptr, self.conv_dyn.ptr,
-                    self._ptr(p + "ffn_conv_base"), self.conv_out.ptr,
-                    tokens, h, cfg.conv_group_size, cfg.conv_kernel_size,
-                    dyn_offset=0, dyn_stride=self._conv_features, runtime=rt,
-                )
-                ffn_in = self.conv_out.ptr
-                ffn_dynamic = self.conv_dyn.ptr
-            self._linear(ffn_in, p + "ffn_gate.weight", self.ff_gate.ptr,
-                         tokens, h, cfg.n_ff)
-            self._linear(ffn_in, p + "ffn_up.weight", self.ff_up.ptr,
-                         tokens, h, cfg.n_ff)
-            silu_mul_separate_out_bf16(
-                self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff,
-                runtime=rt,
-            )
-            self._linear(self.ff_act.ptr, p + "ffn_down.weight", self.ff_out.ptr,
-                         tokens, cfg.n_ff, h)
-            if use_conv:
-                dflash2_grouped_conv_f32base(
-                    self.ff_out.ptr, ffn_dynamic,
-                    self._ptr(p + "ffn_conv_base") + cfg.conv_kernel_size * h * 4,
-                    self.conv_out.ptr, tokens, h, cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                    dyn_offset=self._conv_features // 2,
-                    dyn_stride=self._conv_features, runtime=rt,
-                )
-                gguf_bf16_add(src.ptr, self.conv_out.ptr, dst.ptr, tokens * h, runtime=rt)
-            else:
-                gguf_bf16_add(src.ptr, self.ff_out.ptr, dst.ptr, tokens * h, runtime=rt)
+                linear(self.ff_act.ptr, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
+            self._finish_branch(self.ff_out.ptr, src.ptr, dst.ptr, self._next_norm(il + 1),
+                                tokens, verifier, conv_prefix=ffn_conv)
             src, dst = dst, src
-        gemma4_rmsnorm_f32w_bf16(
-            src.ptr, self._ptr("output_norm.weight"), self.normed.ptr,
-            tokens, h, cfg.rms_eps, runtime=rt,
-        )
-        self._project_head(tokens)
+        self._project_head(tokens, verifier=verifier)
+        if raw_logits:
+            return tokens
         logit_scale = float(cfg.logit_scale) if cfg.logit_scale != 0.0 else 1.0
         logit_cap = float(cfg.final_logit_softcapping)
         if logit_scale != 1.0 or logit_cap != 0.0:
@@ -619,14 +683,18 @@ class MuseGlimmerDFlashDrafter:
                         tokens * self.vocab_size, runtime=rt)
         return tokens
 
-    def _project_head(self, tokens: int) -> None:
+    def _project_head(self, tokens: int, *, verifier: UniformVerifier | None = None) -> None:
         rt, h = self.runtime, self.config.n_embd
         head_weight = self.target_weights.weight("output.weight")
+        if verifier is not None and verifier.fits(head_weight, tokens, h, self.vocab_size):
+            verifier.linear(head_weight, self.normed.ptr, self.logits_bf16.ptr,
+                            tokens, h, self.vocab_size, runtime=rt)
+            return
         # The draft head only proposes tokens; it owes no bit-exactness to the
         # target decode. Prefer the faster single-wave production rowtile when
         # the head quant declares it (~1.8x over the parent-parity rowtile at
         # block rows); fall back to the exact rows owner otherwise. Verify stays
-        # exact, so DFlash IDs still equal true AR regardless of draft numerics.
+        # independent of the draft projection arithmetic.
         head_variant = "t16_gemv_rowtile_single_wave_bf16_bf16_out"
         head_key = KernelKey(self.backend, "linear", head_weight.spec.quant_key, head_variant)
         head_fn = (
@@ -656,7 +724,7 @@ class MuseGlimmerDFlashDrafter:
         )
         return np.ascontiguousarray(self._logits_host[:tokens], dtype=np.float32)
 
-    def _selector_ids(self, tokens: int, anchor_id: int) -> np.ndarray:
+    def _run_selector(self, tokens: int, *, walk: bool) -> None:
         cfg, rt = self.config, self.runtime
         rows = tokens - 1
         top_k = cfg.selector_top_k
@@ -667,21 +735,58 @@ class MuseGlimmerDFlashDrafter:
             logits_row1, self.topk_ids.ptr, self.topk_vals.ptr,
             rows, self.vocab_size, top_k, runtime=rt,
         )
-        self._anchor_host[0] = int(anchor_id)
-        copy_host_array_to_device(self.anchor_id, self._anchor_host, runtime=rt)
+        # The first int32 on little-endian HIP is the low word of the
+        # int64 anchor already uploaded by _draft_forward.
         dflash2_selector(
             hidden_row1, self._ptr("selector_hidden.weight"),
-            self.topk_ids.ptr, self.topk_vals.ptr, self.anchor_id.ptr,
+            self.topk_ids.ptr, self.topk_vals.ptr, self.token_ids.ptr,
             self._ptr("selector_predecessor.weight"),
             self._ptr("selector_successor.weight"),
-            self.selector_h.ptr, self.selector_path.ptr, self.selector_scores.ptr,
+            self.selector_h.ptr, self.selector_path.ptr if walk else 0, self.selector_scores.ptr,
             rows, h, cfg.selector_rank, top_k, self.vocab_size, runtime=rt,
         )
+
+    def _selector_ids(self, tokens: int) -> np.ndarray:
+        self._run_selector(tokens, walk=True)
+        rows, rt = tokens - 1, self.runtime
         copy_device_to_host(
             self._path_host.ctypes.data,
             DeviceBuffer(self.selector_path.ptr, rows * 4), runtime=rt,
         )
         return self._path_host[:rows].astype(np.int64, copy=True)
+
+    def draft_block_edges(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Return request-owned top-k IDs and conditional scores, excluding the anchor."""
+        k = self.config.selector_top_k
+        if not k:
+            raise ValueError('draft edges require a DFlash2 selector')
+        transition = resolve(backend=self.backend, layer='dflash2_selector', quant='bf16',
+                             variant='transition_scores')
+        block = np.asarray(token_ids, dtype=np.int64)
+        cfg = self.config
+        scan = verifier.draft_candidates if verifier is not None else None
+        raw = (scan is not None and k == 16 and 4096 <= self.vocab_size <= 262144
+               and cfg.logit_scale in (0., 1.) and cfg.final_logit_softcapping == 0.)
+        tokens = self._draft_forward(block, verifier=verifier, raw_logits=raw)
+        rows = tokens - 1
+        if raw:
+            # The idle FP32 allocation holds 16 partial winners per 8,192
+            # vocabulary entries. Skip the anchor for both logits and hidden.
+            scan(self.logits_bf16.ptr + 2 * self.vocab_size, self.normed.ptr + 2 * cfg.n_embd,
+                 self._ptr('selector_hidden.weight'), self.topk_ids.ptr, self.topk_vals.ptr,
+                 self.selector_h.ptr, self.logits_f32.ptr, rows, self.vocab_size, cfg.n_embd,
+                 cfg.selector_rank, runtime=self.runtime)
+        else:
+            self._run_selector(tokens, walk=False)
+        count = rows * k
+        transition(self.selector_h.ptr, self.topk_ids.ptr, self.topk_vals.ptr,
+                   self.token_ids.ptr, self._ptr('selector_predecessor.weight'),
+                   self._ptr('selector_successor.weight'), self.topk_ids.ptr + count * 4,
+                   rows, self.config.selector_rank, k, runtime=self.runtime)
+        edges = np.empty(count * (1 + k), dtype=np.int32)
+        copy_device_to_host(edges.ctypes.data, DeviceBuffer(self.topk_ids.ptr, edges.nbytes),
+                            runtime=self.runtime)
+        return edges[:count].reshape(rows, k), edges[count:].view(np.float32).reshape(rows, k, k)
 
     def draft_block(self, token_ids: np.ndarray) -> np.ndarray:
         """Run [anchor, MASK...] at the context edge; return [block, vocab] logits.
@@ -697,14 +802,14 @@ class MuseGlimmerDFlashDrafter:
         # Discard the block KV; only injected context persists.
         return self._copy_logits(tokens)
 
-    def draft_block_ids(self, token_ids: np.ndarray) -> list[int]:
+    def draft_block_ids(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None) -> list[int]:
         """Draft mask rows: DFlash2 selector path or DFlash1 row argmax."""
 
         cfg = self.config
         ids = np.asarray(token_ids, dtype=np.int64)
-        tokens = self._draft_forward(ids)
+        tokens = self._draft_forward(ids, verifier=verifier)
         if cfg.selector_top_k > 0:
-            path = self._selector_ids(tokens, int(ids[0]))
+            path = self._selector_ids(tokens)
             return [int(token) for token in path]
         logits = self._copy_logits(tokens)
         return [int(np.argmax(logits[i])) for i in range(1, tokens)]
@@ -717,7 +822,7 @@ class MuseGlimmerDFlashDrafter:
         tokens = self._draft_forward(ids)
         logits = self._copy_logits(tokens)
         if cfg.selector_top_k > 0:
-            return logits, self._selector_ids(tokens, int(ids[0]))
+            return logits, self._selector_ids(tokens)
         return logits, np.argmax(logits[1:], axis=1).astype(np.int64)
 
 

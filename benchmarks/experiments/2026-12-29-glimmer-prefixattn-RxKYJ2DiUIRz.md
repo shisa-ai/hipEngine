@@ -1,0 +1,1 @@
+2026-12-29 | Glimmer 1.5 UD-Q4_K_XL + Q4_K_M / W7900 | Tree attention | Dispatch shared prefix blocks separately from branch-specific tail blocks | 57.354 → 58.397 s combined wall, slower on each pass at 1197 rounds | 17 GPU checks passed, 42/42 matching fast IDs | Reject | LLM.generate_speculative_detailed vs 352f964be5, alternating workload from glimmer-int8tree-pcbWUqlIiJO0

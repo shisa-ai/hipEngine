@@ -663,6 +663,12 @@ class SubmitPollTextGenerator:
         return int(self._runner.capacity)
 
     @property
+    def stream_chunks_are_stop_safe(self) -> bool:
+        """Whether this runner filters stop IDs before incremental decoding."""
+
+        return bool(getattr(self._runner, "stream_chunks_are_stop_safe", False))
+
+    @property
     def canonical_token_events(self) -> bool:
         """Whether scheduler token events are real generated-token events."""
 
@@ -1743,10 +1749,13 @@ class SubmitPollTextGenerator:
             state = self._stream_states_by_request.get(request_id)
             if state is None:
                 continue
-            pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
-            chunks = stop_safe_chunks(pending, event.token_id, event.stream_chunk, state.submission.request)
-            if not pending:
-                del state.pending_stop_chunks_by_request[request_id]
+            if self.stream_chunks_are_stop_safe:
+                chunks = (event.stream_chunk,)
+            else:
+                pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
+                chunks = stop_safe_chunks(pending, event.token_id, event.stream_chunk, state.submission.request)
+                if not pending:
+                    del state.pending_stop_chunks_by_request[request_id]
             for stream_chunk in chunks:
                 if len(state.events) >= _resident_stream_queue_bound(state):
                     state.overflowed_request_ids.add(request_id)

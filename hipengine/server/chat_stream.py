@@ -30,10 +30,13 @@ from hipengine.generation.constraints import ToolCallConstraintSpec
 from hipengine.server.batcher import _GeneratedBatch
 from hipengine.server.chat_answer import ChatAnswer, interpret_chat_output, tool_validation_error
 from hipengine.server.chat_output import (
+    _CHAT_TEMPLATE_TERMINAL_MARKERS,
     _ParsedChatOutput,
     _ParsedToolCall,
     _ReasoningSplitter,
     _split_reasoning,
+    _strip_chat_terminal_markers,
+    _tag_suffix_len,
     _xml_parameter_is_string_typed,
 )
 from hipengine.server.chat_prompt import _reasoning_initially_open_for_prompt
@@ -224,6 +227,34 @@ class _LiveToolCalls:
         )
 
 
+class _LivePrefix:
+    """Stream text up to the first marker that needs the whole-turn parser.
+
+    Hold only a possible marker prefix. After a marker, the normal raw text
+    collector owns the suffix until the parser has validated it.
+    """
+
+    def __init__(self, markers: Sequence[str]) -> None:
+        self._markers = (*markers, *_CHAT_TEMPLATE_TERMINAL_MARKERS)
+        self._pending = ""
+        self._stopped = False
+        self.sent = 0
+
+    def feed(self, text: str) -> str:
+        if self._stopped:
+            return ""
+        text = self._pending + text
+        end = min((text.index(m) for m in self._markers if m in text), default=len(text))
+        if end < len(text):
+            self._stopped = True
+            self._pending = ""
+        else:
+            end -= max(_tag_suffix_len(text, marker) for marker in self._markers)
+            self._pending = text[end:]
+        self.sent += end
+        return text[:end]
+
+
 class _LiveText:
     """Reasoning and content deltas, each tied to the chunks it came from."""
 
@@ -341,6 +372,12 @@ async def live_chat_events(
     calls = _live_call_stream(request, live.admitted.sampling.tool_call_constraint, parser)
     tools = None if calls is None or not parse_whole else _LiveToolCalls(calls, stream, accounting)
     text_deltas = _LiveText(request, splitter, stream, accounting)
+    markers = getattr(parser, "live_text_until", ())
+    # Declared tools can invalidate the entire answer. Do not publish their
+    # prefix before validation, or rewrite source spans on a logprob stream.
+    prefix = None
+    if markers and parse_whole and tools is None and not request.tools and not request.logprobs:
+        prefix = _LivePrefix(markers)
     yield stream.event(chat_role)
 
     stops = _LiteralStopStream(request.stop, live.admitted.stop_texts)
@@ -357,7 +394,12 @@ async def live_chat_events(
         if request.logprobs:
             _validate_stream_logprob_chunk(chunk)
         stream.text[0].append(chunk.text)
-        if not parse_whole:
+        if prefix is not None:
+            safe = prefix.feed(chunk.text)
+            if not safe:
+                continue
+            chunk = replace(chunk, text=safe)
+        if not parse_whole or prefix is not None:
             for event in text_deltas.feed(chunk):
                 yield event
         elif tools is not None:
@@ -416,8 +458,30 @@ async def live_chat_events(
         tools.check(answer)
     if answer.hard_error is not None:
         raise answer.hard_error
-    await settle(answer.message, answer.finish_reason, answer.finish_details, text)
     unsent, tool_index_offset = answer.parsed, 0
+    if prefix is not None:
+        # The parser guarantees an unchanged prefix before its first marker.
+        # Continue the same reasoning splitter, even for a split channel tag.
+        parsed_text = _strip_chat_terminal_markers(unsent.text)
+        if not parsed_text.startswith(text[:prefix.sent]):
+            raise RuntimeError("chat parser rewrote a published prefix")
+        tail = parsed_text[prefix.sent:]
+        if tail:
+            for event in text_deltas.feed(replace(done_chunk, text=tail)):
+                yield event
+        for event in text_deltas.finish(done_chunk):
+            yield event
+        unsent = replace(unsent, text="", reasoning_initially_open=False)
+        if accounting is not None:
+            final_tokens = stream_usage_token_payload(usage, accounting)
+    await settle(answer.message, answer.finish_reason, answer.finish_details, text)
+    if prefix is not None and not unsent.tool_calls:
+        yield stream.event(
+            _chat_stream_done, answer.finish_reason, finish_details=answer.finish_details,
+            tokens=final_tokens, stream_chunk=done_chunk, extra_hipengine=final_metadata,
+            kv_pool=await stream.kv_pool(),
+        )
+        return
     if tools is not None:
         for event in tools.finish(last_chunk):
             yield event

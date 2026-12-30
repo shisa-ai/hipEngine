@@ -10,9 +10,13 @@ runs the greedy walk over the top-K candidate table with BF16 codebook gathers.
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
+
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
@@ -29,6 +33,14 @@ DFLASH2_SELECTOR_MAX_TOP_K = 16
 DFLASH2_SELECTOR_MAX_RANK = 256
 
 
+@lru_cache(maxsize=1)
+def _conv_build_flags():
+    # Include the INT8 producer header in the JIT key, not in each launch.
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import uniform_group_flags
+
+    return uniform_group_flags()
+
+
 def plan_dflash2_build(
     *,
     cache_root: str | Path | None = None,
@@ -42,6 +54,7 @@ def plan_dflash2_build(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_conv_build_flags(),
     )
 
 
@@ -61,6 +74,7 @@ def build_dflash2(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_conv_build_flags(),
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
@@ -204,6 +218,50 @@ def dflash2_grouped_conv_f32base(
         runtime.check(int(err))
 
 
+def _conv_shape(rows, hidden):
+    if rows <= 0 or hidden <= 0 or hidden % 256 or rows * hidden >= 2**31:
+        raise ValueError('expected positive matrix sizes, 256-aligned hidden and signed 32-bit indices')
+
+
+def dflash2_conv_int8(x, dyn, base, scratch, rows, hidden, *, stream=0, runtime=None):
+    """Two input taps per 16 channels, rounded to BF16 before INT8 preparation."""
+    _conv_shape(rows, hidden)
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(build_dflash2(), 'hipengine_dflash2_conv_int8', (p, p, p, p, i, i, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(x, dyn, base, scratch, rows, hidden, stream)))
+
+
+def dflash2_conv_add_norm(x, dyn, base, residual, scale, out, norm, rows, hidden, eps, *, stream=0, runtime=None):
+    """Output taps with the same dynamic buffer, output-side base and two distinct BF16 outputs."""
+    _conv_shape(rows, hidden)
+    if hidden > 8192 or out in (x, residual, norm) or norm in (x, residual):
+        raise ValueError('expected disjoint outputs and at most 8192 columns')
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(build_dflash2(), 'hipengine_dflash2_conv_add_norm',
+                          (p, p, p, p, p, p, p, i, i, ctypes.c_float, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(x, dyn, base, residual, scale, out, norm, rows, hidden, eps, stream)))
+
+
+def dflash2_bf16_candidates(logits, hidden, projection, ids, values, projected, scratch,
+                            rows, vocab, width, rank, *, stream=0, library=None, runtime=None):
+    """Select 16 raw BF16 logits per row and project the selector hidden state.
+
+    Scratch holds 16 uint32 entries per row per started chunk of 8,192 logits.
+    It may replace unused FP32 logits, but not the source or any output.
+    """
+    if not 4096 <= vocab <= 262144 or not 1 <= rows <= 65535 or rows * vocab >= 2**31:
+        raise ValueError('expected up to 32 vocabulary chunks and signed 32-bit row offsets')
+    if width <= 0 or not 1 <= rank <= DFLASH2_SELECTOR_MAX_RANK:
+        raise ValueError('invalid selector projection dimensions')
+    pointers = (logits, hidden, projection, ids, values, projected, scratch)
+    if not all(pointers) or len(set(pointers)) != len(pointers):
+        raise ValueError('expected separate BF16 candidate buffers')
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn = signed_kernel_fn(library or build_dflash2(), 'hipengine_dflash2_bf16_candidates',
+                          (p,) * 7 + (i, i, ctypes.c_int64, i, p), i)
+    (runtime or get_hip_runtime()).check(int(fn(*pointers, rows, vocab, width, rank, stream)))
+
+
 def dflash2_top16_rows(
     logits_f32_ptr: int,
     out_ids_i32_ptr: int,
@@ -276,7 +334,8 @@ def dflash2_selector(
     ``hidden`` is ``(rows, hidden_size)`` BF16; ``cand_ids``/``cand_vals`` are
     ``(rows, top_k)``; ``anchor_ids`` is ``(1,)``; codebooks are
     ``(vocab_size, rank)`` BF16.  ``path`` is ``(rows,)`` i32; ``scores`` is
-    ``(rows, top_k)`` f32.
+    ``(rows, top_k)`` f32. A null path requests only the hidden projection
+    in ``h_scratch`` and leaves scores untouched.
     """
     if rows <= 0:
         raise ValueError("selector rows must be positive")
@@ -328,6 +387,54 @@ def dflash2_selector(
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+@lru_cache(maxsize=1)
+def _tree_fn(library):
+    return signed_kernel_fn(library or build_dflash2(), 'hipengine_dflash2_host_tree_15x16',
+                            (ctypes.c_void_p,) * 3, ctypes.c_int)
+
+
+def dflash2_host_tree(ids: np.ndarray, scores: np.ndarray, *, library: ctypes.CDLL | None = None):
+    """Select 15 proposals from host arrays, or defer to the validated heap.
+
+    Return owned lists of candidate IDs, rooted parent rows and depths.
+    A partial result is never used, even if only the last decision tied.
+    """
+    if (ids.shape != (15, 16) or scores.shape != (15, 16, 16)
+            or ids.dtype != np.int32 or scores.dtype != np.float32
+            or not ids.flags.c_contiguous or not scores.flags.c_contiguous
+            or not ids.flags.aligned or not scores.flags.aligned):
+        return None
+    packet = np.empty((3, 15), dtype=np.int32)
+    if not _tree_fn(library)(ids.ctypes.data, scores.ctypes.data, packet.ctypes.data):
+        return None
+    return packet.tolist()
+
+
+def dflash2_transition_scores(
+    h_ptr: int, ids_ptr: int, vals_ptr: int, anchor_ptr: int,
+    predecessor_ptr: int, successor_ptr: int, scores_ptr: int,
+    rows: int, rank: int, top_k: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Score all top-k edges using the selector's projected hidden scratch.
+
+    Output is FP32 [rows, predecessor, successor]. Row zero uses the anchor
+    for every predecessor. IDs must be valid indices into both BF16 tables.
+    """
+    if not 0 < rows <= 2**31 - 1 or not 0 < rank <= DFLASH2_SELECTOR_MAX_RANK:
+        raise ValueError('invalid selector lattice rows or rank')
+    if not 0 < top_k <= DFLASH2_SELECTOR_MAX_TOP_K:
+        raise ValueError('invalid selector lattice top_k')
+    lib = library or build_dflash2(load=True)
+    fn = lib.hipengine_dflash2_transition_scores
+    fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    err = fn(h_ptr, ids_ptr, vals_ptr, anchor_ptr, predecessor_ptr, successor_ptr,
+             scores_ptr, rows, rank, top_k, stream)
+    if err != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(err)
 
 
 def dflash2_window_attention_supported(query_len: int, num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
@@ -471,9 +578,22 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         dflash2_grouped_conv_f32base,
         replace=replace,
     )
+    register(KernelKey('hip_gfx1100', 'dflash2_grouped_conv_f32base', 'bf16', 'group_int8'),
+             dflash2_conv_int8, replace=replace)
+    register(KernelKey('hip_gfx1100', 'dflash2_grouped_conv_f32base', 'bf16', 'add_norm'),
+             dflash2_conv_add_norm, replace=replace)
     register(
         KernelKey("hip_gfx1100", "dflash2_selector", "bf16"),
         dflash2_selector,
+        replace=replace,
+    )
+    register(KernelKey('hip_gfx1100', 'dflash2_selector', 'bf16', 'bf16_candidates'),
+             dflash2_bf16_candidates, replace=replace)
+    register(KernelKey('hip_gfx1100', 'dflash2_proposal_tree', 'fp32', 'host_15x16'),
+             dflash2_host_tree, replace=replace)
+    register(
+        KernelKey("hip_gfx1100", "dflash2_selector", "bf16", "transition_scores"),
+        dflash2_transition_scores,
         replace=replace,
     )
     register(
@@ -491,7 +611,12 @@ __all__ = [
     "build_dflash2",
     "dflash2_grouped_conv",
     "dflash2_grouped_conv_f32base",
+    "dflash2_conv_int8",
+    "dflash2_conv_add_norm",
     "dflash2_selector",
+    "dflash2_bf16_candidates",
+    "dflash2_host_tree",
+    "dflash2_transition_scores",
     "dflash2_top16_rows",
     "plan_dflash2_build",
     "register_dflash2_kernels",

@@ -698,6 +698,68 @@ def test_structural_correction_is_carried_by_a_linked_new_entry(tmp_path: Path) 
     assert "Correct historical evidence headings" in rendered
 
 
+@pytest.mark.parametrize("case", ["transposed", "omitted", "decision"])
+def test_historical_metadata_repair_keeps_original_text(tmp_path: Path, case: str) -> None:
+    repo = _init_repo(tmp_path)
+    entry = _new_entry(repo, worker="lane")
+    base = _resolved_base_commit(repo, entry)
+    text = entry.read_text()
+    defects = ["incomplete_frontmatter"]
+    if case == "transposed":
+        text = text.replace("base_commit:", "commit_base:")
+    elif case == "omitted":
+        text = text.replace(f"base_commit: {base}\n", "")
+        text = re.sub(r"T\d\d:\d\d:\d\d\.\d{6}Z", "T00:00:00.000000Z", text)
+    else:
+        text = text.split("---", 2)[2].lstrip().replace("## Summary", "## Decision")
+        text = text.replace("## Changes", "## Change")
+        defects.append("missing_required_sections")
+    entry.write_text(text)
+    _commit_entry(repo, entry)
+    assert _tool(repo, "check", check=False).returncode == 1
+    target = _superseding_entry(repo, entry)
+    payload = _correction_payload(
+        repo, entry, defects=defects, base_commit=base, superseded_by=str(target.relative_to(repo))
+    )
+    correction = _write_correction(repo, entry, payload)
+    _stage(repo, correction, target)
+    assert _tool(repo, "check").stdout.strip() == "worklog: 2 valid entries"
+    _tool(repo, "render")
+    assert text.rstrip() in (repo / ".worklog" / "WORKLOG.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (lambda t: t.replace("commit_base:", "base_commit:"), "already has base_commit"),
+        (lambda t: t.replace("commit_base: ", "commit_base: 0"), "commit_base does not match"),
+        (lambda t: t.replace("worker: lane", "worker: other"), "filename does not match"),
+        (lambda t: t.replace("## Summary", "## Decision"), "## Summary"),
+        (lambda t: t.replace("## Open", "<<<<<<< unresolved\n## Open"), "conflict marker"),
+        (lambda t: t.replace("## Open", "<required>\n## Open"), "placeholder"),
+        (lambda t: t.replace("status: completed", "status: unknown"), "unsupported status"),
+    ],
+)
+def test_historical_metadata_repair_cannot_mask_other_errors(tmp_path, change, expected):
+    repo = _init_repo(tmp_path)
+    entry = _new_entry(repo, worker="lane")
+    base = _resolved_base_commit(repo, entry)
+    text = entry.read_text().replace("base_commit:", "commit_base:").replace("## Next", "## Open")
+    mutated = change(text)
+    assert mutated != text
+    entry.write_text(mutated)
+    _commit_entry(repo, entry)
+    target = _superseding_entry(repo, entry)
+    payload = _correction_payload(
+        repo, entry, defects=["incomplete_frontmatter", "missing_required_sections"],
+        base_commit=base, superseded_by=str(target.relative_to(repo)),
+    )
+    _stage(repo, _write_correction(repo, entry, payload), target)
+    result = _tool(repo, "check", check=False)
+    assert result.returncode == 1
+    assert expected in result.stderr
+
+
 def test_structural_correction_requires_a_valid_superseding_entry(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     entry = _historical_entry_without_next(repo)
@@ -967,6 +1029,11 @@ def test_correction_for_an_already_valid_entry_is_rejected(tmp_path: Path) -> No
         ),
         (lambda p: {**p, "schema": 2}, "correction schema must be 1"),
         (lambda p: {**p, "defects": ["unknown_defect"]}, "unknown defect"),
+        (lambda p: {**p, "defects": ["incomplete_frontmatter"]}, "superseded_by must name"),
+        (
+            lambda p: {**p, "defects": ["abbreviated_base_commit", "incomplete_frontmatter"]},
+            "mutually exclusive",
+        ),
         (
             lambda p: {**p, "defects": ["missing_required_sections", "abbreviated_base_commit"]},
             "sorted",

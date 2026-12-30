@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.chat.nemochonk import MistralV15ToolParser
+from hipengine.core.hip import get_hip_runtime
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import (
@@ -48,7 +49,7 @@ from hipengine.generation.sampling import (
     select_token,
 )
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
-from hipengine.kvcache.prompt_reuse import PromptReuse, PromptRun
+from hipengine.kvcache.prompt_reuse import STORED_PROMPT_BYTES, PromptReuse, PromptRun
 from hipengine.loading.nemochonk import load_nemochonk_spec
 from hipengine.loading.nemochonk_gguf import NemochonkGGUFWeights
 from hipengine.loading.safetensors import WeightIndex
@@ -70,7 +71,10 @@ from hipengine.runtime.nemochonk_device import (
     PromptHiddenRows,
     resolve_lowp_trunk_enabled,
 )
-from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
+from hipengine.runtime.nemochonk_residency import available_host_bytes
+from hipengine.runtime.nemochonk_ternary import (
+    TERNARY_PREFIX_BYTES, NemochonkTernaryDeviceWeights, ternary_serving_limits,
+)
 from hipengine.tokenization.nemochonk import TekkenStreamDecoder, TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
@@ -331,6 +335,7 @@ class NemochonkGenerator:
     chat_template_reasoning_effort = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
+    _automatic_prefix_limit = STORED_PROMPT_BYTES
     # The scheduler hands out 512-token slices. The resident runner collects
     # them into wide calls, which amortize weight reads, and runs them as they
     # come while other requests generate. LLM applies the single-request
@@ -466,7 +471,9 @@ class NemochonkGenerator:
                 "NemoChonk device runtime requires hip_gfx1151 or hip_gfx1100, "
                 f"got {self.backend!r}"
             )
-        self._reuse = PromptReuse(0, lock=self._lock)  # Its pages are only safe with the thread that runs the model.
+        # Shared pages are only safe with the thread that runs the model.
+        limit = self._automatic_prefix_limit if self.context_length is None else STORED_PROMPT_BYTES
+        self._reuse = PromptReuse(0, lock=self._lock, limit=limit)
         self._open_checkpoint()
         if self.execution_profile not in (None, "strict", "default"):
             raise ValueError(
@@ -3424,6 +3431,8 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
     """
 
     vision_model_path: str | Path | None = None
+    requested_capacity: int | None = None
+    _automatic_prefix_limit = TERNARY_PREFIX_BYTES
     _host: NemochonkGGUFWeights = field(init=False, repr=False)
 
     def _open_checkpoint(self) -> None:
@@ -3431,6 +3440,7 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
             raise NemochonkCapabilityMiss(
                 "ternary NemoChonk weights have no strict profile: every product uses int8 activations or BF16 weights"
             )
+        self.declare_serving_capacity(self.requested_capacity)
         self.model_path = Path(self.model_path).expanduser().resolve()
         self._host = NemochonkGGUFWeights(self.model_path)
         draft_head = self._host.find_mtp_head()
@@ -3452,6 +3462,17 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
 
     def _vision_weights(self) -> dict[str, np.ndarray]:
         return self._host.vision_weights()
+
+    def _default_context(self) -> int:
+        # A failed query is not evidence that the checkpoint's full window fits.
+        free, total = get_hip_runtime().mem_get_info()
+        slots, context = ternary_serving_limits(
+            self.spec, weight_bytes=self._weight_bytes(), device_bytes=min(free, total),
+            host_bytes=available_host_bytes(), capacity=self.requested_capacity,
+            pool_bytes=_KV_POOL_BYTES, prefix_contexts=_KV_PREFIX_CONTEXTS,
+        )
+        self.declare_serving_capacity(slots)
+        return context
 
     def _weight_bytes(self) -> int:
         size = self._host.file_bytes()
@@ -3492,8 +3513,14 @@ def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
     return _make_generator(backend="hip_gfx1151", **kwargs)
 
 
-def make_nemochonk_ternary_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
-    return _make_generator(backend="hip_gfx1151", generator_type=NemochonkTernaryGenerator, **kwargs)
+def make_nemochonk_ternary_generator_gfx1151(
+    *, max_sequence_length: int | None = None, resident_capacity: int | None = None, **kwargs: Any,
+) -> NemochonkGenerator:
+    # LLM passes these before construction so a pin never goes through automatic sizing.
+    if max_sequence_length is not None:
+        kwargs["context_length"] = max_sequence_length
+    return _make_generator(backend="hip_gfx1151", generator_type=NemochonkTernaryGenerator,
+                           requested_capacity=resident_capacity, **kwargs)
 
 
 register_text_generator(

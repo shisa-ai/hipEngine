@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.support.muse_glimmer_artifacts import DRAFT, TARGET
+
 try:
     ctypes.CDLL("libamdhip64.so")
     _HIP_AVAILABLE = True
@@ -26,8 +28,6 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-TARGET = Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
-DRAFT = Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")
 ORACLE_DIR = Path(__file__).parent.parent / "fixtures" / "muse_glimmer" / "dflash_oracle_e0f142d5d"
 PROMPT_IDS = [200000, 954, 7963, 323, 11698, 373]
 

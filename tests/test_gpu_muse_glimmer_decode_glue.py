@@ -206,6 +206,78 @@ def test_fused_qk_rope_append_multirow_matches_per_row_chain(tokens: int, nope: 
             free(b, runtime=rt)
 
 
+@pytest.mark.parametrize('queries', [0, 32])
+@pytest.mark.parametrize('tokens,start,slot', [(1, 0, 0), (7, 31, 2), (16, 48, 17), (17, 47, 0)])
+def test_draft_rope_appends_to_reserved_rows(hip_test_target_arch, queries, tokens, start, slot):
+    """A cache slide changes the physical slot, never the rotary position."""
+    from contextlib import ExitStack
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, malloc
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_qk_norm_rope_kv_append,
+    )
+    from hipengine.kernels.registry import resolve
+
+    if hip_test_target_arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a Glimmer draft backend')
+    append = resolve(backend=f'hip_{hip_test_target_arch}', layer='dflash_head_rmsnorm_rotary',
+                     quant='bf16', variant='muse_glimmer_draft_kv')
+    rng = np.random.default_rng(start + tokens)
+    kv_heads = 8
+    stride = kv_heads * D
+    with ExitStack() as stack:
+        def up(a):
+            buf = malloc(a.nbytes)
+            stack.callback(free, buf)
+            copy_host_array_to_device(buf, np.ascontiguousarray(a))
+            return buf
+
+        def read(buf):
+            values = np.empty(buf.nbytes // 2, dtype=np.uint16)
+            copy_device_to_host(values.ctypes.data, buf)
+            return values
+
+        q, k, v = [up(_bf16(rng.standard_normal((tokens, h, D)))) for h in (N_Q, kv_heads, kv_heads)]
+        qw, kw = [up(rng.uniform(.3, 1.7, D).astype('f')) for _ in range(2)]
+        angles = rng.uniform(-3, 3, (MAX_POS, D)).astype('f')
+        cos, sin = up(np.cos(angles)), up(np.sin(angles))
+        pos = up(np.arange(start, start + tokens, dtype=np.int64))
+        ref_q, dst_q = [up(np.zeros(tokens * N_Q * D, np.uint16)) for _ in range(2)]
+        ref_k, ref_v = [up(np.zeros((MAX_POS, stride), np.uint16)) for _ in range(2)]
+        args = dict(eps=1e-6, n_kv_heads=kv_heads, head_dim=D, max_positions=MAX_POS, tokens=tokens)
+        muse_glimmer_qk_norm_rope_kv_append(
+            q.ptr, k.ptr, v.ptr, qw.ptr, kw.ptr, cos.ptr, sin.ptr, pos.ptr,
+            ref_q.ptr, ref_k.ptr, ref_v.ptr, n_q_heads=N_Q, **args,
+        )
+        poison = np.full((slot + tokens + 2, stride), 0x7FC0, np.uint16)
+        dst_k, dst_v = up(poison), up(poison)
+        offset = slot * stride * 2
+        append(q.ptr if queries else 0, k.ptr, v.ptr, qw.ptr if queries else 0, kw.ptr,
+               cos.ptr, sin.ptr, dst_q.ptr if queries else 0, dst_k.ptr + offset, dst_v.ptr + offset,
+               n_q_heads=queries, position_offset=start, **args)
+        for ref, dst in ((ref_k, dst_k), (ref_v, dst_v)):
+            expected = poison.copy()
+            expected[slot:slot + tokens] = read(ref).reshape(-1, stride)[start:start + tokens]
+            np.testing.assert_array_equal(read(dst), expected.ravel())
+        if queries:
+            np.testing.assert_array_equal(read(dst_q), read(ref_q))
+        elif hip_test_target_arch == 'gfx1100' and tokens <= 16:
+            batch = resolve(backend='hip_gfx1100', layer='dflash_head_rmsnorm_rotary',
+                            quant='bf16', variant='muse_glimmer_draft_keys')
+            # Three consecutive input planes feed separate cache allocations.
+            sources = _bf16(rng.standard_normal((3, tokens, kv_heads, D)))
+            planes, checks = [], []
+            for source in sources:
+                weight = up(rng.uniform(.3, 1.7, D).astype('f'))
+                target = up(poison)
+                append(0, up(source).ptr, v.ptr, 0, weight.ptr, cos.ptr, sin.ptr, 0,
+                       dst_k.ptr + offset, dst_v.ptr + offset, n_q_heads=0, position_offset=start, **args)
+                planes.append((weight.ptr, target.ptr + offset))
+                checks.append((target, read(dst_k)))
+            batch(up(sources).ptr, planes, cos.ptr, sin.ptr, position_offset=start, **args)
+            for target, expected in checks:
+                np.testing.assert_array_equal(read(target), expected)
+
+
 @pytest.mark.parametrize("hidden", [6656, 4096, 300, 9000])
 def test_fused_add_rmsnorm_rmsnorm_matches_chain(hidden: int) -> None:
     from hipengine.core.hip import get_hip_runtime

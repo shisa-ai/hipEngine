@@ -283,6 +283,10 @@ def test_a_device_fault_is_raised_at_once_whoever_it_happens_to(monkeypatch, par
     rig.turn(requests[0])
     assert requests[0].error is error and len(rig.log) == checks + (part != "draft")
     assert rig.leases == ["failed"]  # The session of the checks is not used again.
+    # Retire the peers before the fake device is torn down. None gets another turn.
+    for peer in requests[1:]:
+        peer.steps.close()
+    assert not rig.checks._members
 
 
 def test_a_failed_check_costs_only_the_request_that_ran_it(monkeypatch):
@@ -302,7 +306,7 @@ def test_a_failed_check_costs_only_the_request_that_ran_it(monkeypatch):
 def test_a_device_fault_in_a_check_is_never_taken_for_a_refusal(monkeypatch, wrapper):
     """Neither rows that the target cannot check nor a lack of memory: checking alone would go on."""
 
-    rig, (one, *_) = _three(monkeypatch)
+    rig, (one, *peers) = _three(monkeypatch)
     error = fault()
     if wrapper is not None:
         inner, error = error, wrapper("no check")
@@ -310,6 +314,9 @@ def test_a_device_fault_in_a_check_is_never_taken_for_a_refusal(monkeypatch, wra
     monkeypatch.setattr(_Session, "verify_target_blocks_batch", lambda *a, **k: (_ for _ in ()).throw(error))
     rig.turn(one)
     assert one.error is error and rig.leases == ["failed"] and not rig.log and rig.checks.refused is None
+    for peer in peers:
+        peer.steps.close()
+    assert not rig.checks._members
 
 
 @pytest.mark.parametrize(("error", "lasts"), [(NotImplementedError("no such rows"), True), (shortage(), False)])

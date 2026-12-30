@@ -22,7 +22,7 @@ def test_bench_uses_resolved_provider_and_device(monkeypatch, tmp_path):
             assert kwargs['speculative_candidate_budget'] is None
             gen = SimpleNamespace(last_prefill_seconds=0.2, last_decode_seconds=1.0)
             gen._speculative_provider = SimpleNamespace(
-                counters=Counters(), candidate_budget=7, adaptive_depth=True,
+                counters=Counters(), candidate_budget=7, adaptive_depth=True, chooses_depth=False,
                 last_prefill_seconds=0.3, last_decode_seconds=0.5, target=gen,
             )
             self._text_generator = gen
@@ -44,6 +44,7 @@ def test_bench_uses_resolved_provider_and_device(monkeypatch, tmp_path):
                        '--output', str(out)]) == 0
     report = json.loads(out.read_text())
     assert report['candidate_budget'] == 7
+    assert report['adaptive_depth'] is False
     assert report['provenance']['quant'] == 'fractional_q4'
     assert report['provenance']['kv_dtype'] == 'bf16'
     assert report['provenance']['resolved_backend'] == 'hip_gfx1100'

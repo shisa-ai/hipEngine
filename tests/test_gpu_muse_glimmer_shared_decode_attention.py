@@ -66,7 +66,7 @@ class _Bufs:
             free(b, runtime=self.rt)
 
 
-def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=0):
+def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=0, paths=0):
     from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
         muse_glimmer_decode_attention_shared,
     )
@@ -79,6 +79,7 @@ def _attend(bufs, q, kc, vc, *, key_end, tokens, window, gate=None, key_end_dev=
         key_begin=0, key_end=key_end, split_keys=SPLIT_KEYS, n_blocks=N_BLOCKS,
         tokens=tokens, window=window, scale=D ** -0.5,
         gate_ptr=0 if gate is None else gate.ptr, key_end_dev=key_end_dev, runtime=bufs.rt,
+        paths_ptr=paths,
     )
     return bufs.read(out, (tokens, N_Q * D))
 
@@ -157,6 +158,178 @@ def test_device_key_end_matches_host_key_end() -> None:
         dev = _attend(bufs, q, kc, vc, key_end=keys + 100, tokens=1, window=2048,
                       key_end_dev=dev_end.ptr)
         np.testing.assert_array_equal(dev, host)
+    finally:
+        bufs.close()
+
+
+@pytest.mark.parametrize('live,split,blocks', [(63, 64, 16), (64, 64, 16), (65, 64, 16),
+                                             (67, 64, 16), (111, 48, 3), (145, 48, 3)])
+@pytest.mark.parametrize('tree', [False, True])
+def test_empty_split_suffix_is_neither_read_nor_written(live, split, blocks, tree):
+    """A one-key window can use a late split or wrap back to the first block."""
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+
+    paths = np.array([[1, 0, 0, 0, 0], [2, 0, 1, 0, 0], [2, 0, 2, 0, 0], [3, 0, 2, 3, 0]], np.int32)
+    tokens, capacity = len(paths), live + split
+    v = np.random.default_rng(live).integers(-64, 65, (capacity, N_KV, D))
+    # A stale finite maximum can dominate the softmax, unlike an empty (-inf) slot.
+    stale = np.full((blocks, tokens, N_Q, D + 2), 120., np.float32)
+    bufs = _Bufs()
+    try:
+        q = bufs.up(np.zeros((tokens, N_Q, D), np.uint16))
+        out = bufs.up(np.zeros((tokens, N_Q, D), np.uint16))
+        parts = bufs.up(stale)
+        muse_glimmer_decode_attention_shared(
+            q.ptr, bufs.up(np.zeros_like(v, dtype=np.uint16)).ptr, bufs.up(_bf16(v)).ptr,
+            out.ptr, parts.ptr, n_q_heads=N_Q, n_kv_heads=N_KV, key_begin=11,
+            key_end=capacity if tree else live, split_keys=split, n_blocks=blocks,
+            tokens=tokens, window=1, scale=D ** -0.5, runtime=bufs.rt,
+            key_end_dev=bufs.up(np.array([live], np.int64)).ptr if tree else 0,
+            paths_ptr=bufs.up(paths).ptr if tree else 0, gate_ptr=q.ptr if tree else 0,
+        )
+        # Each row sees only its own physical value. A zero gate halves it.
+        expected = np.repeat(v[live - tokens:live], N_Q // N_KV, axis=1)
+        np.testing.assert_array_equal(bufs.read(out, expected.shape), _bf16(expected * (.5 if tree else 1.)))
+        active = min(blocks, (live + split - 1) // split)
+        np.testing.assert_array_equal(bufs.read(parts, stale.shape, np.float32)[active:], stale[active:])
+    finally:
+        bufs.close()
+
+
+@pytest.mark.parametrize('prefix,window', [(0, 0), (62, 17), (1023, 0), (2050, 2048)])
+def test_tree_rows_equal_isolated_branch_decode(prefix, window):
+    rng = np.random.default_rng(312)
+    parents = [-1, 0, 0, 2, 1, 3, 2, 6]
+    n = len(parents)
+    paths = np.full((n, n + 1), -1, np.int32)
+    branches = []
+    for row, parent in enumerate(parents):
+        branch = ([] if parent < 0 else branches[parent]) + [row]
+        branches.append(branch)
+        paths[row, :1 + len(branch)] = [len(branch), *branch]
+    q = _bf16(rng.standard_normal((n, N_Q * D)))
+    k, v = (x.reshape(prefix + n, -1) for x in _cache(rng, prefix + n))
+    bufs = _Bufs()
+    try:
+        end = bufs.up(np.array([prefix + n], np.int64))
+        got = _attend(bufs, q, bufs.up(k), bufs.up(v), key_end=prefix + n,
+                      tokens=n, window=window, key_end_dev=end.ptr, paths=bufs.up(paths).ptr)
+        for row, branch in enumerate(branches):
+            indices = np.r_[0:prefix, prefix + np.array(branch)]
+            expected = _attend(bufs, q[row], bufs.up(k[indices]), bufs.up(v[indices]),
+                               key_end=len(indices), tokens=1, window=window)
+            np.testing.assert_array_equal(got[row], expected[0])
+    finally:
+        bufs.close()
+
+
+def test_full_tree_shares_prefix_but_not_branch_keys():
+    """Move a mixed tile across a split and a wrap without recapturing."""
+    from contextlib import ExitStack
+
+    from hipengine.core.memory import copy_host_array_to_device
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+
+    rng = np.random.default_rng(6741)
+    n, window = 16, 81
+    capacity = N_BLOCKS * SPLIT_KEYS + n
+    paths = np.full((n, n + 1), -1, np.int32)
+    branches = []
+    for row in range(n):
+        branch = ([] if not row else branches[(row - 1) // 2]) + [row]
+        branches.append(branch)
+        paths[row, :1 + len(branch)] = [len(branch), *branch]
+    q = _bf16(rng.standard_normal((n, N_Q * D)))
+    k, v = (x.reshape(capacity, -1) for x in _cache(rng, capacity))
+    with ExitStack() as stack:
+        bufs = _Bufs()
+        stack.callback(bufs.close)
+        rt = bufs.rt
+        dq, dk, dv, rows = map(bufs.up, (q, k, v, paths))
+        end = bufs.up(np.array([capacity], np.int64))
+        out = bufs.up(np.zeros_like(q))
+        parts = bufs.up(np.full(N_BLOCKS * n * N_Q * 130, 123., np.float32))
+        stream = rt.stream_create(nonblocking=True)
+        stack.callback(rt.stream_destroy, stream)
+        rt.stream_begin_capture(stream)
+        try:
+            muse_glimmer_decode_attention_shared(
+                dq.ptr, dk.ptr, dv.ptr, out.ptr, parts.ptr, n_q_heads=N_Q, n_kv_heads=N_KV,
+                key_begin=0, key_end=capacity, key_end_dev=end.ptr, split_keys=SPLIT_KEYS,
+                n_blocks=N_BLOCKS, tokens=n, window=window, scale=D ** -0.5, paths_ptr=rows.ptr,
+                stream=stream, runtime=rt)
+        finally:
+            graph = rt.stream_end_capture(stream)
+        stack.callback(rt.graph_destroy, graph)
+        executable = rt.graph_instantiate(graph)
+        stack.callback(rt.graph_exec_destroy, executable)
+        for prefix in (1023, 0, 61, 64, 173):
+            copy_host_array_to_device(end, np.array([prefix + n], np.int64), runtime=rt)
+            rt.graph_launch(executable, stream)
+            got = bufs.read(out, q.shape)
+            for row, branch in enumerate(branches):
+                indices = np.r_[0:prefix, prefix + np.array(branch)]
+                expected = _attend(bufs, q[row], bufs.up(k[indices]), bufs.up(v[indices]),
+                                   key_end=len(indices), tokens=1, window=window)
+                np.testing.assert_array_equal(got[row], expected[0])
+        # A split and its merge, not separate prefix and suffix dispatches.
+        nodes = [rt.graph_kernel_node_params(node) for node in rt.graph_nodes(graph)]
+        assert len(nodes) == 2
+        group, = (node for node in nodes if node.gridDim.y == N_KV)
+        assert group.blockDim.x > 32 and group.gridDim.z * group.blockDim.x == n * 32
+
+
+@pytest.mark.parametrize('tokens,prefix,window,blocks,tree', [
+    (1, 0, 0, 16, False), (7, 62, 17, 16, True), (16, 512, 0, 16, False),
+    (16, 1023, 2048, 32, True), (17, 2049, 2048, 64, False), (32, 4128, 257, 64, True),
+])
+def test_gated_attention_prepares_exact_int8_groups(hip_test_target_arch, tokens, prefix, window, blocks, tree):
+    if hip_test_target_arch != 'gfx1100':
+        pytest.skip('requires the gfx1100 uniform verifier')
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
+    from hipengine.kernels.registry import resolve
+
+    fused = resolve(backend='hip_gfx1100', layer='attention_decode', quant='bf16',
+                    variant='muse_glimmer_gated_int8')
+    rng = np.random.default_rng(prefix + tokens)
+    bufs = _Bufs()
+    try:
+        width, keys = N_Q * D, prefix + tokens
+        q, gate = [bufs.up(_bf16(rng.normal(0, sd, (tokens, width)))) for sd in (.5, 4)]
+        k, v = _cache(rng, keys)
+        if not prefix:
+            v.fill(0)
+        inputs = (q.ptr, bufs.up(k).ptr, bufs.up(v).ptr)
+        paths = np.zeros((tokens, tokens + 1), np.int32)
+        for row in range(tokens):
+            if row:
+                paths[row] = paths[(row - 1) // 2]
+            paths[row, 0] += 1
+            paths[row, paths[row, 0]] = row
+        kw = dict(n_q_heads=N_Q, n_kv_heads=N_KV, key_begin=0, key_end=keys + 37 if tree else keys,
+                  split_keys=SPLIT_KEYS, n_blocks=blocks, tokens=tokens, window=window, scale=D**-0.5,
+                  key_end_dev=bufs.up(np.array([keys], np.int64)).ptr if tree else 0, gate_ptr=gate.ptr,
+                  paths_ptr=bufs.up(paths).ptr if tree else 0, runtime=bufs.rt)
+        partials = bufs.up(np.full(blocks * tokens * N_Q * 130, 120., np.float32))
+        out = bufs.up(np.zeros(tokens * width, np.uint16))
+        size = workspace_bytes(tokens, width)
+        scratch = bufs.up(np.zeros(size, np.uint8))
+        muse_glimmer_decode_attention_shared(*inputs, out.ptr, partials.ptr, **kw)
+        prepare(out.ptr, scratch.ptr, tokens, width, runtime=bufs.rt)
+        expected = bufs.read(scratch, size, np.uint8)
+        for poison in (0, 255):
+            dst = bufs.up(np.full(size + 128, poison, np.uint8))
+            fused(*inputs, dst.ptr + 64, partials.ptr, **kw)
+            data = bufs.read(dst, size + 128, np.uint8)
+            np.testing.assert_array_equal(data[64:-64], expected)
+            assert (data[:64] == poison).all() and (data[-64:] == poison).all()
     finally:
         bufs.close()
 

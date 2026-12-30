@@ -30,7 +30,8 @@ from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.quant.gguf_t16 import GGUF_Q6_K_T16_BLOCK_BYTES, GGUF_T16_COLS, repack_gguf_q6_k_tile16
 from hipengine.quant.mxfp import split_gguf_mxfp4
 from hipengine.runtime.nemochonk_device import (
-    NemochonkDeviceError, NemochonkDeviceWeights, _lowp_trunk_bits, _pread_into)
+    NemochonkDeviceError, NemochonkDeviceWeights, _lowp_trunk_bits, _pread_into, _resident_state_bytes)
+from hipengine.runtime.nemochonk_residency import KV_PAGE_SIZE, pool_page_count
 
 # Largest prompt batch; longer prompts run in several.
 _MAX_BATCH = 4096
@@ -41,6 +42,50 @@ _BF16_ROWS = 1024
 _DENSE_ROWS = 8  # up to here a product that unpacks each weight once beats the matrix unit
 _TILE_ROWS = 128
 _UPLOAD_BYTES = 64 << 20
+# PromptReuse samples free memory before rollback buffers are allocated.
+# Its limit must come from the same budget as the cache and those buffers.
+TERNARY_PREFIX_BYTES = 1 << 30
+
+
+def ternary_serving_limits(spec, *, weight_bytes: int, device_bytes: int, host_bytes: int | None,
+                           capacity: int | None, pool_bytes: int, prefix_contexts: int) -> tuple[int, int]:
+    """Fit the shared pool on unified memory before uploading any weights.
+
+    Both runners allocate a page for every target page. Unlike the MXFP4
+    path, these weights cannot spill to a separate host memory pool.
+    Allow 4.5 GiB for the bounded prefill, draft and repack buffers (3.7 GiB
+    on Flash at 4096 rows), 1 GiB for saved prompts and 5 GiB for the system.
+    """
+    free = device_bytes if host_bytes is None else min(device_bytes, host_bytes)
+    budget = free - weight_bytes - (9 << 29) - TERNARY_PREFIX_BYTES - (5 << 30)
+    target, draft, recurrent = _resident_state_bytes(spec)
+    limit = spec.max_position_embeddings
+    minimum = min(limit, 8192)
+
+    def fits(slots: int, context: int) -> bool:
+        pages = -(-context // KV_PAGE_SIZE)
+        pool = pool_page_count(pages, max(slots, prefix_contexts) * pages, pool_bytes, target)
+        tables = (4 * pages + 8) * (2 if draft else 1)
+        return pool * (target + draft) + slots * (recurrent + tables) <= budget
+
+    # Only unpinned slots can give way. Search page boundaries: the cost
+    # flattens at the pool cap, then grows again for a single long request.
+    for slots in (range(8, 0, -1) if capacity is None else (capacity,)):
+        if not fits(slots, minimum):
+            continue
+        lo, hi = -(-minimum // KV_PAGE_SIZE), -(-limit // KV_PAGE_SIZE)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(slots, mid * KV_PAGE_SIZE):
+                lo = mid
+            else:
+                hi = mid - 1
+        return slots, min(limit, lo * KV_PAGE_SIZE)
+    raise MemoryError(
+        f"NemoChonk Flash cannot fit {minimum} tokens with {free / 2**30:.1f} GiB free and "
+        f"{weight_bytes / 2**30:.1f} GiB of weights. Free memory or set --max-context-tokens "
+        "and --max-active-requests explicitly to size the cache yourself."
+    )
 
 
 @dataclass(frozen=True)
@@ -438,4 +483,4 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         return True
 
 
-__all__ = ["NemochonkTernaryDeviceWeights"]
+__all__ = ["NemochonkTernaryDeviceWeights", "TERNARY_PREFIX_BYTES", "ternary_serving_limits"]

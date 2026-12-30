@@ -9,6 +9,28 @@ its GGUF artifact with the embedded chat template rendered directly. See the
 [server setup](../API.md#muse-glimmer-15) for launch and vision commands. With
 the projector loaded, [any message can hold images](../API.md#images-in-a-conversation).
 
+## Greedy DFlash on gfx1100
+
+The default `production` profile and `strict` use the same projection arithmetic
+as ordinary decode. For faster greedy verification, set `execution_profile="fast"`
+with `speculative_provider="dflash"` and a matching `draft_model`, then call
+`LLM.generate_speculative_detailed`. Look for `muse_glimmer_dflash_uniform_int8`
+in `telemetry.decode_state.execution_path`.
+
+`fast` quantizes activations to INT8 for projections whose Q4_K scales and
+minimums are uniform within each block. It reads the same weights as prefill
+and decode. **Greedy output can change.** Only the prompt remains reusable
+after generation. Ordinary generation and requests that require target sampling
+or logit processing keep their usual arithmetic. See the
+[W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md).
+
+The 16-row INT8 tree starts on a HIP graph. After 256 launches of that graph,
+hipEngine tries to replay it as a retained GPU command buffer (`pm4`). This
+keeps the setup cost off short sessions. A successful switch keeps one queue
+across attention mode changes. Chains still use HIP. Check per-request
+launch counts and any fallback in `telemetry.diagnostics['verify_graph']`.
+Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph` to keep HIP replay.
+
 ## Reasoning controls
 
 The embedded template reads `reasoning_effort` (also bound as

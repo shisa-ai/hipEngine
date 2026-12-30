@@ -179,6 +179,69 @@ def test_context_beyond_trained_positions_runs_with_a_warning(caplog) -> None:
         MuseGlimmerGGUFGenerator._validate_context(owner, 0)
 
 
+@pytest.mark.parametrize('draft, fast, compact', [
+    (False, False, False), (False, True, False), (True, False, False), (True, True, True),
+])
+def test_compact_layout_requires_attached_integer_draft(monkeypatch, draft, fast, compact):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from hipengine.generation import muse_glimmer_gguf as module
+
+    owner = object.__new__(module.MuseGlimmerGGUFGenerator)
+    owner._session = None
+    owner._speculative_provider = object() if draft else None
+    owner.uniform_verify_variant = 'uniform_int8_bf16' if fast else None
+    owner.model_path, owner.backend, owner.context_length = 'test.gguf', 'hip_gfx1100', 128
+    owner._reuse = SimpleNamespace()
+    load = Mock()
+    monkeypatch.setattr(module, 'GGUFReader', Mock())
+    monkeypatch.setattr(module, 'materialize_muse_glimmer_weights', load)
+    monkeypatch.setattr(module, 'MuseGlimmerResidentSession', Mock())
+    assert owner._ensure_session() is owner._ensure_session()
+    assert load.call_count == 1 and load.call_args.kwargs['compact_uniform'] is compact
+
+
+@pytest.mark.parametrize('compact, mixed, wide', [
+    (True, False, False), (True, True, False), (False, False, False), (True, False, True),
+])
+def test_uniform_upload_selects_one_compatible_layout(monkeypatch, compact, mixed, wide):
+    from hipengine.loading import muse_glimmer_gguf as loader
+    from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA, try_pack_uniform_wmma
+
+    raw = np.zeros((32, 2, 144), dtype=np.uint8)
+    raw[:, :, 16:] = np.arange(32, dtype=np.uint8)[:, None, None]
+    if mixed:
+        raw[-1, -1, 15] = 1
+    if wide:
+        from hipengine.quant.gguf_q4_k import _pack_q4_k_scale_min
+
+        raw[-1, -1, :4] = np.array([.5, .125], dtype='<f2').view('u1')
+        raw[-1, -1, 4:16] = _pack_q4_k_scale_min(*(np.full(8, 35, np.uint8) for _ in range(2)))
+    raw = raw.reshape(32, -1)
+    perm = norm_to_neox_row_permutation(2, 16)
+    uploads = []
+
+    def upload(name, data, *args, **kwargs):
+        uploads.append(data)
+        return object()
+
+    monkeypatch.setattr(loader, 'load_host_array_to_device_as_dtype', upload)
+    weight, allocations = loader.upload_glimmer_tensor(
+        'proj', raw, 'Q4_K', backend='hip_gfx1100', runtime=object(), row_perm=perm,
+        compact_uniform=compact,
+    )
+    assert len(uploads) == 1 and set(allocations) == {'tiles'}
+    assert weight.spec.uniform_t16 is not mixed
+    expected = raw[perm][None]
+    if compact and not mixed and not wide:
+        assert weight.spec.layout == weight.spec.quant_key == UNIFORM_WMMA
+        np.testing.assert_array_equal(uploads[0], try_pack_uniform_wmma(expected))
+    else:
+        assert weight.spec.layout == weight.spec.quant_key == loader.LAYOUT_GGUF_Q4_K_T16
+        np.testing.assert_array_equal(uploads[0], repack_gguf_q4_k_tile16(expected).tiles)
+
+
 @pytest.mark.parametrize("owner", ["target", "drafter"])
 @pytest.mark.parametrize("fail_upload", [False, True])
 def test_weight_owner_releases_each_tensor_allocation(owner, fail_upload):
@@ -244,6 +307,25 @@ def test_weight_owner_releases_each_tensor_allocation(owner, fail_upload):
     assert runtime.live == set()
 
 
+def test_generator_does_not_free_weights_if_the_session_cannot_retire():
+    import threading
+    from unittest.mock import Mock
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    gen = object.__new__(MuseGlimmerGGUFGenerator)
+    gen._lock = threading.RLock()
+    gen._closed = False
+    loaded = gen._loaded = Mock()
+    gen._session = Mock()
+    gen._session.close.side_effect = RuntimeError('unretired submission')
+    gen._speculative_provider = gen._vision_runner = None
+    gen._reuse = Mock()
+    with pytest.raises(RuntimeError, match='unretired'):
+        gen.close()
+    loaded.free.assert_not_called()
+    gen._reuse.close.assert_called_once()
+
+
 def test_session_close_releases_graph_resources_before_backing_storage(monkeypatch):
     from types import SimpleNamespace
 
@@ -262,13 +344,16 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session._graph_exec = SimpleNamespace(close=lambda: events.append(('submission', 3)))
     session._pending_graph = 0
     session._graph_context = SimpleNamespace(close=lambda: events.append(('context', None)))
-    session._verify_graph_exec = {(2, ()): 4, (3, ()): 5}
+    session._verify_graph_exec = {
+        (2, ()): SimpleNamespace(close=lambda: events.append(('verify', 4))),
+        (3, ()): SimpleNamespace(close=lambda: events.append(('verify', 5))),
+    }
     session._prefill_fullgemm_workspace = SimpleNamespace(
         close=lambda: events.append(("workspace", None)),
     )
     session._scratch = None
     session._kv = []
-    for name in ("_g_staging", "_vg_key_end", "_vg_tap_buf", "_vg_logits_buf"):
+    for name in ("_g_staging", "_vg_inputs", "_vg_tap_buf", "_vg_logits_buf"):
         setattr(session, name, name)
     monkeypatch.setattr(muse_glimmer, "free", lambda buf, **kw: events.append(("free", buf)))
 
@@ -276,9 +361,8 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session.close()  # Idempotent.
     assert events == [
         ("stream_synchronize", 1), ("stream_synchronize", 2),
-        ('submission', 3), ('context', None),
-        ("graph_exec_destroy", 4), ("graph_exec_destroy", 5),
+        ('submission', 3), ('verify', 4), ('verify', 5), ('context', None),
         ("stream_destroy", 1), ("stream_destroy", 2),
-        ("free", "_g_staging"), ("free", "_vg_key_end"),
+        ("free", "_g_staging"), ("free", "_vg_inputs"),
         ("free", "_vg_tap_buf"), ("free", "_vg_logits_buf"), ("workspace", None),
     ]

@@ -8,10 +8,9 @@ Three contracts, and they are separate ones:
   anywhere else keeps the strict kernel and says why. This is a capability
   match, so it is exercised on values on both sides of the boundary and on
   values unrelated to it, rather than at the boundary alone.
-* **Profile.** ``production`` requests the strict-parity staged variant,
-  ``strict`` requests plain attention, and an unset profile resolves to production.
-  The WMMA routing matrix below uses an explicit candidate request, not the
-  shipping production plan.
+* **Profile.** ``production`` pairs WMMA prefill with staged decode and keeps
+  strict attention on short contexts. ``strict`` always requests plain attention.
+  The WMMA capability matrix uses an explicit candidate request.
 * **Fallback.** An unknown variant name, a missing plan, or an unregistered
   backend must reach the strict kernel rather than raise, because a profile is a
   performance decision and not a licence to fail a request.
@@ -370,6 +369,23 @@ def test_a_promoted_plan_routes_prefill_to_wmma_and_decode_by_the_crossover():
     assert full_prefill.variant == PREFILL_ATTENTION_WMMA_FLASH_FULL
     assert shallow_decode.variant == PREFILL_ATTENTION_PLAIN
     assert deep_decode.variant == PREFILL_ATTENTION_STAGED
+
+
+@pytest.mark.parametrize("geometry,variant", [
+    (SLIDING, PREFILL_ATTENTION_WMMA_FLASH), (FULL, PREFILL_ATTENTION_WMMA_FLASH_FULL),
+])
+@pytest.mark.parametrize("tokens,keys", [(2, 2), (96, 96), (255, 255), (256, 256), (8, 1024)])
+def test_short_production_prefill_uses_strict_attention_but_not_on_long_tails(
+    geometry, variant, tokens, keys,
+):
+    shape = dict(geometry, tokens=tokens, keys=keys)
+    selected = select_prefill_attention(requested_variant=SHIPPED_PRODUCTION, **shape)
+    if keys < 256:
+        assert selected.launcher is gemma4_attention_prefill_bf16
+        assert selected.reason.startswith("short prefill:")
+    else:
+        assert selected.variant == variant
+    assert select_prefill_attention(requested_variant=PRODUCTION, **shape).variant == variant
 
 
 def test_a_wmma_only_request_still_takes_the_wmma_decode_shape():

@@ -62,6 +62,7 @@ from hipengine.runtime.gguf_linear import (
 )
 
 if TYPE_CHECKING:
+    from hipengine.core.pm4.transport import GraphSubmission, HipGraphSubmission
     from hipengine.generation.prompt_images import ImageRows
 
 #: Prefill chunk bound for the bring-up scratch sizing. 1024
@@ -106,6 +107,78 @@ class _SessionScratch:
         for buf in reversed(self.buffers):
             free(buf, runtime=runtime)
         self.buffers.clear()
+
+
+@dataclass(frozen=True)
+class UniformVerifier:
+    """One stream-ordered activation workspace; callers own BF16 outputs."""
+
+    prepare: Callable
+    project: Callable
+    work: int
+    max_rows: int
+    max_k: int
+    max_n: int
+    project_group: Callable | None = None
+    prepare_silu: Callable | None = None
+    prepare_norm: Callable | None = None
+    project_swiglu: Callable | None = None
+    project_key: KernelKey | None = None
+    prepare_conv: Callable | None = None
+    conv_add_norm: Callable | None = None
+    prepare_attention: Callable | None = None
+    project_narrow: Callable | None = None
+    append_keys: Callable | None = None
+    draft_candidates: Callable | None = None
+
+    def project_for(self, weight):
+        """The workspace is shared; a weight's byte order selects its reader."""
+        key = self.project_key
+        if key is None or key.quant == weight.spec.quant_key:
+            return self.project
+        return resolve(backend=key.backend, layer=key.layer, quant=weight.spec.quant_key,
+                       variant=key.variant)
+
+    def fits(self, weight, rows, k, n):
+        return (weight.spec.uniform_t16 and rows <= self.max_rows
+                and k <= self.max_k and n <= self.max_n)
+
+    def silu_down(self, weight, gate, up, out, rows, k, n, *, stream=0, runtime):
+        """Consume the rounded SwiGLU product immediately, or leave BF16 to the caller."""
+        if self.prepare_silu is None or not self.fits(weight, rows, k, n):
+            return False
+        self.prepare_silu(gate, up, self.work, rows, k, stream=stream, runtime=runtime)
+        self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
+                                 rows, k, n, stream=stream, runtime=runtime)
+        return True
+
+    def linears(self, x, items, rows, k, *, prepared=False, swiglu_out=None, **kw):
+        """Project a group that fits this workspace. Return a product only if fused."""
+        if not prepared:
+            self.prepare(x, self.work, rows, k, **kw)
+        # Each grouped kernel has one weight reader. Mixed layouts share
+        # activation preparation, but must use their own projection kernels.
+        full = (rows == 16 and 2 <= len(items) <= 4
+                and all(self.project_for(w) is self.project for w, _, _ in items))
+        # Narrow projections reduce sixteen partials, not the fused kernel's eight.
+        if (full and swiglu_out is not None and self.project_swiglu is not None
+                and len(items) == 2 and items[0][2] == items[1][2] > 1024):
+            (gate, _, n), (up, _, _) = items
+            self.project_swiglu(self.work, gate.allocation('tiles').tensor.ptr, up.allocation('tiles').tensor.ptr,
+                                swiglu_out, rows, k, n, **kw)
+            return swiglu_out
+        if full and self.project_group is not None:
+            segments = [(w.allocation('tiles').tensor.ptr, out, n) for w, out, n in items]
+            self.project_group(self.work, segments, rows, k, **kw)
+        else:
+            for weight, out, n in items:
+                self.linear(weight, x, out, rows, k, n, prepared=True, **kw)
+
+    def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
+        if not prepared:
+            self.prepare(x, self.work, rows, k, stream=stream, runtime=runtime)
+        self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
+                                 rows, k, n, stream=stream, runtime=runtime)
 
 
 class MuseGlimmerResidentSession:
@@ -163,6 +236,64 @@ class MuseGlimmerResidentSession:
         self._allocate()
 
     # -- allocation --------------------------------------------------------
+    _int8_verify: UniformVerifier | None = None
+    _uniform_workspace: UniformVerifier | None = None
+
+    @contextmanager
+    def uniform_verification(self, variant: str):
+        """Scope changed arithmetic to a single locked draft request."""
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import RESIDENT_VARIANT, workspace_bytes
+        from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+        self._require_open()
+        if variant != RESIDENT_VARIANT:
+            raise ValueError(f'expected BF16 verifier variant {RESIDENT_VARIANT}, got {variant}')
+        if self._int8_verify is not None:
+            raise RuntimeError('nested Glimmer verification')
+        if self._uniform_workspace is None:
+            eligible = [w for w in self.loaded.weights.values() if w.spec.uniform_t16]
+            if not eligible:
+                raise NotImplementedError('INT8 Glimmer verification needs uniform Q4_K T16 projections')
+            # The first weight may be a T16 outlier, even if every other
+            # projection (including the draft) uses the compact layout.
+            quant = UNIFORM_WMMA if self.loaded.compact_uniform else eligible[0].spec.quant_key
+            project = resolve(backend=self.backend, layer='linear', quant=quant, variant=variant)
+            prepare = resolve(backend=self.backend, layer='quantize', quant=UNIFORM_WMMA,
+                              variant='group_int8')
+            cfg = self.config
+            width = max(cfg.n_embd, cfg.qkv_dim, cfg.n_ff, cfg.kv_dim)
+            # Only uniform matrices read the workspace. An unrelated wider
+            # projection can have a different (non-256-aligned) geometry.
+            k = (width + 255) // 256 * 256
+            n = max(width, cfg.vocab_size if self.loaded.weight('output.weight').spec.uniform_t16 else 0)
+            work_bytes = workspace_bytes(self._MAX_VERIFY_ROWS, k)
+            scratch = self._scratch.alloc(work_bytes, self.runtime)
+
+            def optional(layer, name, storage=quant):
+                if is_registered(KernelKey(self.backend, layer, storage, name)):
+                    return resolve(backend=self.backend, layer=layer, quant=storage, variant=name)
+                return None
+
+            self._uniform_workspace = UniformVerifier(
+                prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n,
+                project_group=optional('linear_group', variant),
+                project_narrow=optional('linear_narrow_batch', variant),
+                append_keys=optional('dflash_head_rmsnorm_rotary', 'muse_glimmer_draft_keys', 'bf16'),
+                draft_candidates=optional('dflash2_selector', 'bf16_candidates', 'bf16'),
+                prepare_silu=optional('quantize', 'silu_group_int8'),
+                prepare_norm=optional('quantize', 'norm_group_int8'),
+                prepare_attention=optional('attention_decode', 'muse_glimmer_gated_int8', 'bf16'),
+                project_swiglu=optional('linear_swiglu', variant),
+                prepare_conv=optional('dflash2_grouped_conv_f32base', 'group_int8', 'bf16'),
+                conv_add_norm=optional('dflash2_grouped_conv_f32base', 'add_norm', 'bf16'),
+                project_key=KernelKey(self.backend, 'linear', quant, variant),
+            )
+        self._int8_verify = self._uniform_workspace
+        try:
+            yield
+        finally:
+            self._int8_verify = None
+
     def _allocate(self) -> None:
         cfg, rt = self.config, self.runtime
         t_max = min(self.prefill_chunk, self.max_context)
@@ -301,13 +432,15 @@ class MuseGlimmerResidentSession:
         self._length = int(start)
         self._history_valid = min(self._history_valid, int(start))
 
-    def _prefill_chunks(self, size: int, start: int):
+    def _prefill_chunks(self, size: int, start: int, check_stop: Callable[[], None] | None = None):
         """Chunk bounds from ``start``, aligned to absolute multiples of the
         chunk so a resumed prefill runs the same chunk schedule as a fresh one."""
 
         chunk = self.prefill_chunk
         begin = start
         while begin < size:
+            if check_stop is not None:
+                check_stop()
             end = min(size, (begin // chunk + 1) * chunk)
             yield begin, end
             begin = end
@@ -342,18 +475,14 @@ class MuseGlimmerResidentSession:
         for stream in streams:
             rt.stream_synchronize(stream)
         self._release_decode_graph()
+        self._release_verify_graphs()
         if self._graph_context is not None:
             self._graph_context.close()
             self._graph_context = None
-        cache = getattr(self, "_verify_graph_exec", None)
-        if cache:
-            for graph_exec in cache.values():
-                rt.graph_exec_destroy(graph_exec)
-            cache.clear()
         for stream in streams:
             rt.stream_destroy(stream)
         self._graph_stream = self._vg_stream = 0
-        for name in ("_g_staging", "_vg_key_end", "_vg_tap_buf", "_vg_logits_buf"):
+        for name in ("_g_staging", "_vg_inputs", "_vg_tap_buf", "_vg_logits_buf"):
             buffer = getattr(self, name, None)
             if buffer is not None:
                 free(buffer, runtime=rt)
@@ -372,7 +501,8 @@ class MuseGlimmerResidentSession:
             raise RuntimeError('decode submission failed; close the resident session')
 
     # -- forward -----------------------------------------------------------
-    def prefill(self, token_ids: Sequence[int], *, start: int = 0) -> np.ndarray:
+    def prefill(self, token_ids: Sequence[int], *, start: int = 0,
+                check_stop: Callable[[], None] | None = None) -> np.ndarray:
         """Run the prompt in chunks; return the final row's logits (F32).
 
         ``start`` resumes after a cached prefix (see ``PromptReuse``):
@@ -395,7 +525,7 @@ class MuseGlimmerResidentSession:
             workspace_nbytes=int(self._f16_staging.nbytes),
             workspace_owner=self._prefill_fullgemm_workspace,
         ):
-            for begin, end in self._prefill_chunks(ids.size, int(start)):
+            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
                 logits = self._forward_block(ids[begin:end], position_offset=begin)
         assert logits is not None
         return logits
@@ -412,9 +542,12 @@ class MuseGlimmerResidentSession:
             if graph is not None:
                 return self._decode_step_graph(graph, int(token_id))
         self.decode_launches['eager'] += 1
+        # Use the graph's fused residual and attention schedule even when
+        # capture is unavailable. The unfused prefill path can change KV.
         return self._forward_block(
-            np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length
-        )
+            np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length,
+            exact_multirow=True, all_logits=True,
+        )[0]
 
     # -- HIP graph decode --------------------------------------------------
     def _attn_split_config(self):
@@ -450,29 +583,33 @@ class MuseGlimmerResidentSession:
                 else cfg[1])
         if cfg[1] == self._DECODE_ATTN_BLOCKS or want == cfg[1]:
             return
+        try:
+            self._release_decode_graph()
+            self._release_verify_graphs()
+        except BaseException:
+            self._decode_poisoned = True
+            raise
         self._attn_split_cfg = (self._DECODE_ATTN_SPLIT_KEYS, self._DECODE_ATTN_BLOCKS)
-        rt = self.runtime
-        self._release_decode_graph()
-        self._graph_failed = False
-        self._graph_fallback = None
-        cache = getattr(self, "_verify_graph_exec", None)
-        if cache:
-            for g in cache.values():
-                rt.graph_exec_destroy(g)
-            cache.clear()
-        self._verify_graph_failed = False
+        self._graph_failed = self._verify_graph_failed = False
+        self._graph_fallback = self._verify_graph_fallback = None
 
     def _configure_decode_graph(self, policy: str) -> None:
         from hipengine.core.pm4.transport import (
             resolve_submission_transport_factory, select_submission_transport,
         )
 
-        if policy not in ('hipgraph', 'pm4_min32'):
+        if policy not in ('hipgraph', 'pm4_min32', 'pm4_tree16'):
             raise ValueError(f'unknown Muse Glimmer graph policy {policy!r}')
-        self._auto_native = policy == 'pm4_min32' and 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
-        self._transport = ('hipgraph' if policy == 'hipgraph' else
-                           select_submission_transport(default_transport='pm4'))
-        resolve_submission_transport_factory(self.backend, self._transport)
+        automatic = 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
+        selected = ('hipgraph' if policy == 'hipgraph' else
+                    select_submission_transport(default_transport='pm4'))
+        resolve_submission_transport_factory(self.backend, selected)
+        self._transport = selected if policy == 'pm4_min32' else 'hipgraph'
+        self._auto_native = automatic and policy == 'pm4_min32'
+        self._tree_transport = selected if policy == 'pm4_tree16' else 'hipgraph'
+        self._auto_tree = automatic and policy == 'pm4_tree16'
+        self._verify_graph_fallback = None
+        self.verify_launches = dict(hipgraph=0, pm4=0, aql=0)
         self._graph_context = self._graph_exec = None
         self._graph_failed = False
         self._pending_graph = 0
@@ -501,6 +638,16 @@ class MuseGlimmerResidentSession:
             remaining = min(remaining, self._ATTN_SHORT_THRESHOLD + 1 - self._length)
         return remaining >= 32
 
+    def _native_submission(self, graph: int, stream: int, selected: str):
+        from hipengine.core.pm4 import transport
+
+        options = dict(runtime=self.runtime, backend=self.backend,
+                       gfx_arch=hip_target_arch_for_backend(self.backend), transport=selected)
+        if self._graph_context is None:
+            self._graph_context = transport.create_graph_submission_context(**options)
+        return transport.create_graph_submission(
+            **options, graph=graph, stream=stream, submission_context=self._graph_context)
+
     def _bind_decode_graph(self, graph: int, remaining: int) -> None:
         """Consume a capture or upgrade an existing HIP executable without recapture."""
         from hipengine.core.pm4 import transport
@@ -515,12 +662,7 @@ class MuseGlimmerResidentSession:
             native = self._want_native(remaining)
             if native:
                 try:
-                    if self._graph_context is None:
-                        self._graph_context = transport.create_graph_submission_context(
-                            **options, transport=self._transport)
-                    submission = transport.create_graph_submission(
-                        **options, **capture, transport=self._transport,
-                        submission_context=self._graph_context)
+                    submission = self._native_submission(graph, self._graph_stream, self._transport)
                 except (Pm4InspectionError, NativePm4Error, OSError, CalledProcessError) as error:
                     if not self._auto_native:
                         raise
@@ -723,31 +865,102 @@ class MuseGlimmerResidentSession:
         self._length = pos + 1
         return self._logits_host.copy()
 
-    # -- HIP graph verify --------------------------------------------------
-    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...]):
-        """Capture the exact block-verify forward for a row count; replay
+    # -- graph verify ------------------------------------------------------
+    # On W7900 initial lowering cost 82 ms against 0.325 ms saved per tree.
+    # Don't charge short-lived sessions for a second executable. There is one
+    # eligible width and tap layout; keep its source only until upgrade/eviction.
+    _TREE_WARMUP = 256
+    _pending_tree: tuple[HipGraphSubmission, int] | None = None
+
+    def verify_graph_stats(self, before: dict[str, int]) -> dict:
+        return {'launches': {k: v - before[k] for k, v in self.verify_launches.items()},
+                'fallback': self._verify_graph_fallback}
+
+    def _release_verify_graphs(self) -> None:
+        cache = getattr(self, '_verify_graph_exec', {})
+        for key in tuple(cache):
+            cache[key].close()
+            del cache[key]
+        if self._pending_tree is not None:
+            self.runtime.graph_destroy(self._pending_tree[1])
+            self._pending_tree = None
+
+    def _bind_verify_graph(self, key: tuple, graph: int, *, native: bool) -> GraphSubmission:
+        """Consume a capture, keeping a usable HIP executable until its replacement binds."""
+        from hipengine.core.pm4 import transport
+        from hipengine.core.pm4.errors import Pm4InspectionError
+        from hipengine.core.pm4.native import NativePm4Error
+
+        cache = self._verify_graph_exec
+        previous = cache.get(key)
+        defer = native and self._auto_tree and previous is None and self._graph_context is None
+        retain = False
+        try:
+            if native and not defer:
+                try:
+                    submission = self._native_submission(graph, self._vg_stream, self._tree_transport)
+                except (Pm4InspectionError, NativePm4Error, OSError, CalledProcessError) as error:
+                    if not self._auto_tree:
+                        raise
+                    self._verify_graph_fallback = str(error)
+                    if previous is not None:
+                        return previous
+                else:
+                    if previous is not None:
+                        try:
+                            previous.close()
+                        except BaseException:
+                            self._decode_poisoned = True
+                            submission.close()
+                            raise
+                    cache[key] = submission
+                    return submission
+            submission = transport.create_graph_submission(
+                runtime=self.runtime, backend=self.backend, gfx_arch=hip_target_arch_for_backend(self.backend),
+                graph=graph, stream=self._vg_stream, transport='hipgraph')
+            cache[key] = submission
+            if defer:
+                self._pending_tree = submission, graph
+                retain = True
+            return submission
+        finally:
+            if not retain:
+                self.runtime.graph_destroy(graph)
+
+    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False):
+        """Capture block verification by arithmetic and row count; replay
         removes the per-cycle host dispatch bubble (~740 eager launches, ~7 ms).
-        Returns the exec handle or None (eager verify remains the fallback).
-        Graphs are keyed by (tokens, tap_layers); the shipping DFlash budget
-        verifies 4 or 5 rows depending on a pending root, so two graphs cover
-        the default cycle. Mirrors the decode graph's dynamic-extent staging:
-        the shared attention reads the live key end from a device buffer.
+        Returns an owned submission or None (eager verify remains the fallback).
+        Chains and trees use separate graphs per (tokens, tap_layers).
+        Positions, live extent and ancestor rows are staged before replay;
+        different trees of the same width share a graph.
         """
 
         key = (int(tokens), tuple(map(int, tap_layers)))
+        if self._int8_verify is not None:
+            key += ('uniform_int8',)
+        if tree:
+            key += ('tree',)
         cache = getattr(self, "_verify_graph_exec", None)
         if cache is None:
             cache = self._verify_graph_exec = {}
         if key in cache:
-            return cache[key]
+            submission = cache[key]
+            pending = self._pending_tree
+            if pending is not None and pending[0] is submission and pending[0].launches >= self._TREE_WARMUP:
+                self._pending_tree = None
+                return self._bind_verify_graph(key, pending[1], native=True)
+            return submission
         if getattr(self, "_verify_graph_failed", False):
             return None
-        if not 2 <= tokens <= self._MAX_VERIFY_ROWS:
+        if not 2 <= tokens <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
             return None
         # The fixed tap buffer is laid out for one tap_layers configuration;
         # a different one takes the eager path rather than re-laying it out.
         if getattr(self, "_vg_tap_layers", None) is not None and key[1] != self._vg_tap_layers:
             return None
+        native = (tree and tokens == 16 and self._int8_verify is not None
+                  and self._tree_transport != 'hipgraph')
         rt = self.runtime
         prev_exact = getattr(self, "_exact_multirow", False)
         try:
@@ -759,8 +972,8 @@ class MuseGlimmerResidentSession:
             hidden = cfg.n_embd
             n_taps = len(key[1])
             stream = self._vg_stream = getattr(self, "_vg_stream", 0) or rt.stream_create()
-            if getattr(self, "_vg_key_end", None) is None:
-                self._vg_key_end = malloc(8, runtime=rt)
+            self._ensure_vg_inputs()
+            if getattr(self, "_vg_tap_buf", None) is None:
                 self._vg_tap_buf = malloc(
                     self._MAX_VERIFY_ROWS * max(n_taps, 1) * hidden * 4, runtime=rt)
                 self._vg_logits_buf = malloc(
@@ -769,11 +982,11 @@ class MuseGlimmerResidentSession:
             self._exact_multirow = True
             # Warm every kernel on the capture stream outside capture.
             self._vg_stage_inputs(np.zeros(tokens, dtype=np.int64), self._length, tokens)
-            self._verify_graph_body(stream, tokens, key[1])
+            self._verify_graph_body(stream, tokens, key[1], tree=tree)
             rt.stream_synchronize(stream)
             rt.stream_begin_capture(stream, mode=0)
             try:
-                self._verify_graph_body(stream, tokens, key[1])
+                self._verify_graph_body(stream, tokens, key[1], tree=tree)
                 graph = rt.stream_end_capture(stream)
             except BaseException:
                 if rt.stream_is_capturing(stream):
@@ -781,52 +994,60 @@ class MuseGlimmerResidentSession:
                 raise
             if not graph:
                 raise RuntimeError("verify graph capture produced no graph")
-            try:
-                exec_handle = rt.graph_instantiate(graph)
-            finally:
-                rt.graph_destroy(graph)
-            cache[key] = exec_handle
-            return exec_handle
-        except Exception:
+            return self._bind_verify_graph(key, graph, native=native)
+        except Exception as error:
+            if native and not self._auto_tree:
+                raise  # An explicit transport error must not disable or downgrade later trees.
+            self._verify_graph_fallback = str(error)
             self._verify_graph_failed = True
             return None
         finally:
             self._exact_multirow = prev_exact
 
-    def _vg_stage_inputs(self, ids: np.ndarray, pos: int, tokens: int) -> None:
-        rt = self.runtime
-        self._ids_host[:tokens] = ids
-        copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
-        self._pos_host[:tokens] = np.arange(pos, pos + tokens, dtype=np.int64)
-        copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
-        copy_host_array_to_device(
-            self._vg_key_end, np.asarray([pos + tokens], dtype=np.int64), runtime=rt)
+    def _ensure_vg_inputs(self) -> None:
+        if getattr(self, '_vg_inputs', None) is not None:
+            return
+        # Stable graph offsets: int64 key end, IDs, positions, then int32 paths.
+        width = self._MAX_VERIFY_ROWS
+        host = np.zeros(1 + 2 * width + width * (width + 1) // 2, dtype=np.int64)
+        self._vg_inputs = malloc(host.nbytes, runtime=self.runtime)
+        self._vg_host = host
+        self._vg_ids_ptr = self._vg_inputs.ptr + 8
+        self._vg_positions_ptr = self._vg_ids_ptr + width * 8
+        self._vg_paths_ptr = self._vg_positions_ptr + width * 8
+        self._vg_paths_host = host[1 + 2 * width:].view(np.int32)
 
-    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...]) -> None:
-        """Kernel-only exact verify with graph-stable arguments.
+    def _vg_stage_inputs(self, ids: np.ndarray, pos: int, tokens: int, positions=None) -> None:
+        host = self._vg_host
+        host[0] = pos + tokens
+        host[1:1 + tokens] = ids
+        start = 1 + self._MAX_VERIFY_ROWS
+        host[start:start + tokens] = np.arange(pos, pos + tokens) if positions is None else positions
+        copy_host_array_to_device(self._vg_inputs, host, runtime=self.runtime)
+
+    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False) -> None:
+        """Kernel-only verification with graph-stable arguments.
 
         Mirrors the ``exact_multirow`` branch of ``_forward_block`` launch for
         launch (bit-identical row-independent projections + shared-row attention
-        + fused residual boundaries). Token ids/positions live in the scratch
-        staging buffers and the live key end in ``_vg_key_end``, all uploaded
+        + fused residual boundaries). IDs, positions, paths and the live key
+        end share one ``_vg_inputs`` allocation uploaded
         before replay; tap and logits land in fixed buffers. No host work.
         """
 
         from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-            muse_glimmer_add_rmsnorm_rmsnorm,
-            muse_glimmer_decode_attention_shared,
             muse_glimmer_qk_norm_rope_kv_append,
         )
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         cfg, rt = self.config, self.runtime
         hidden = cfg.n_embd
-        q_dim, d = cfg.qkv_dim, cfg.head_dim
+        d = cfg.head_dim
         kw = {"stream": stream, "runtime": rt}
         tap_index = {int(layer): i for i, layer in enumerate(tap_layers)}
 
         self._embedding(
-            self.loaded.weight("token_embd.weight"), self.token_ids.ptr,
+            self.loaded.weight("token_embd.weight"), self._vg_ids_ptr,
             self.hidden_a.ptr, rows=tokens, hidden_size=hidden,
             vocab_size=cfg.vocab_size, backend=self.backend, **kw,
         )
@@ -836,6 +1057,7 @@ class MuseGlimmerResidentSession:
         gemma4_rmsnorm_f32w_bf16(
             src.ptr, self.loaded.ptr("blk.0.attn_norm.weight"), self.normed.ptr,
             tokens, hidden, cfg.rms_eps, **kw)
+        self._attention_linears('blk.0.', tokens, kw)
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
@@ -844,7 +1066,6 @@ class MuseGlimmerResidentSession:
                 bf16_to_f32(
                     src.ptr, self._vg_tap_buf.ptr + slot * tokens * hidden * 4,
                     tokens * hidden, **kw)
-            self._attention_linears(p, tokens, kw)
             k_cache, v_cache = self._kv[layer]
             muse_glimmer_qk_norm_rope_kv_append(
                 self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
@@ -852,49 +1073,17 @@ class MuseGlimmerResidentSession:
                 self.loaded.ptr(p + "attn_k_norm.weight"),
                 (self.cos_table if is_swa else self.identity_cos).ptr,
                 (self.sin_table if is_swa else self.identity_sin).ptr,
-                self.positions.ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
+                self._vg_positions_ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
                 eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
-                head_dim=d, max_positions=self.max_context, tokens=tokens, **kw)
-            muse_glimmer_decode_attention_shared(
-                self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr, self.attn_out.ptr,
-                self.attn_partials.ptr,
-                n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
-                key_begin=0, key_end=self.max_context,
-                split_keys=self._attn_split_config()[0], n_blocks=self._attn_split_config()[1],
-                tokens=tokens, window=cfg.sliding_window if is_swa else 0,
-                key_end_dev=self._vg_key_end.ptr, gate_ptr=self.gate_bf16.ptr,
-                scale=float(d) ** -0.5, **kw)
-            self._linear(self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
-                         self.attn_proj.ptr, tokens, q_dim, hidden,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            muse_glimmer_add_rmsnorm_rmsnorm(
-                self.attn_proj.ptr, src.ptr,
-                self.loaded.ptr(p + "post_attention_norm.weight"),
-                self.loaded.ptr(p + "ffn_norm.weight"), dst.ptr, self.normed.ptr,
-                rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                pre_eps=cfg.rms_eps, **kw)
-            src, dst = dst, src
-            self._ffn_linears(p, tokens, kw)
-            silu_mul_separate_out_bf16(
-                self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, **kw)
-            self._linear(self.loaded.weight(p + "ffn_down.weight"), self.ff_act.ptr,
-                         self.ff_out.ptr, tokens, cfg.n_ff, hidden,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            next_norm = (
-                f"blk.{layer + 1}.attn_norm.weight"
-                if layer + 1 < cfg.n_layers else "output_norm.weight"
+                head_dim=d, max_positions=self.max_context, tokens=tokens, tree=tree, **kw)
+            self._verify_attention(
+                self.loaded.weight(p + 'attn_output.weight'), k_cache.ptr, v_cache.ptr, tokens,
+                self.max_context, cfg.sliding_window if is_swa else 0, key_end_dev=self._vg_inputs.ptr,
+                paths_ptr=self._vg_paths_ptr if tree else 0, stream=stream,
             )
-            muse_glimmer_add_rmsnorm_rmsnorm(
-                self.ff_out.ptr, src.ptr,
-                self.loaded.ptr(p + "post_ffw_norm.weight"),
-                self.loaded.ptr(next_norm), dst.ptr, self.normed.ptr,
-                rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                pre_eps=cfg.rms_eps, **kw)
-            src, dst = dst, src
-        # output_norm already landed in ``normed`` at the last residual boundary.
-        self._linear(self.loaded.weight("output.weight"), self.normed.ptr,
-                     self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
-                     output_dtype="bf16", backend=self.backend, **kw)
+            self._verify_ffn(layer, src, dst, tokens, kw)
+        if tree:
+            return  # Greedy tree replay applies the logit transform in argmax.
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
 
         bf16_to_f32_logits(
@@ -904,9 +1093,10 @@ class MuseGlimmerResidentSession:
             **kw,
         )
 
-    def _verify_with_taps_graph(self, graph_exec: int, ids: np.ndarray,
+    def _verify_with_taps_graph(self, graph_exec: GraphSubmission, ids: np.ndarray,
                                 tap_layers: Sequence[int], *, greedy: bool = False,
                                 tap_destination: DeviceBuffer | None = None,
+                                positions=None,
                                 ) -> tuple[np.ndarray, np.ndarray | None]:
         rt = self.runtime
         cfg = self.config
@@ -916,12 +1106,13 @@ class MuseGlimmerResidentSession:
         n_taps = len(tap_layers)
         if tap_destination is not None and tap_destination.nbytes < n_taps * tokens * hidden * 2:
             raise ValueError("draft tap destination is too small")
-        self._vg_stage_inputs(ids, pos, tokens)
-        rt.graph_launch(graph_exec, self._vg_stream)
+        self._vg_stage_inputs(ids, pos, tokens, positions)
+        graph_exec.launch(self._vg_stream)
+        self.verify_launches[graph_exec.name] += 1
         result = self._vg_logits_buf
         if greedy:
             from hipengine.kernels.hip_gfx1100.linear.lm_head import (
-                argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
+                argmax_bf16_logits_rows_i32, argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
             )
             if not hasattr(self, "_vg_argmax"):
                 size = self._MAX_VERIFY_ROWS * lm_head_argmax_stage1_blocks(cfg.vocab_size) * 4
@@ -929,10 +1120,17 @@ class MuseGlimmerResidentSession:
                     size, size, self._MAX_VERIFY_ROWS * 4,
                 ))
             values, indices, result = self._vg_argmax
-            argmax_f32_rows_i32(
-                self._vg_logits_buf.ptr, values.ptr, indices.ptr, result.ptr, None,
-                tokens, cfg.vocab_size, stream=self._vg_stream, runtime=rt,
-            )
+            if positions is not None:
+                argmax_bf16_logits_rows_i32(
+                    self.logits_bf16.ptr, values.ptr, indices.ptr, result.ptr, None,
+                    tokens, cfg.vocab_size, scale=float(cfg.logit_scale),
+                    cap=float(cfg.final_logit_softcapping or 0.0), stream=self._vg_stream, runtime=rt,
+                )
+            else:
+                argmax_f32_rows_i32(
+                    self._vg_logits_buf.ptr, values.ptr, indices.ptr, result.ptr, None,
+                    tokens, cfg.vocab_size, stream=self._vg_stream, runtime=rt,
+                )
         if tap_destination is not None:
             from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
 
@@ -949,15 +1147,18 @@ class MuseGlimmerResidentSession:
             staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
             copy_device_to_host(staging.ctypes.data, DeviceBuffer(self._vg_tap_buf.ptr, staging.nbytes), runtime=rt)
             tap_host = np.ascontiguousarray(staging.transpose(1, 0, 2))
-        self._record_history(ids, pos)
-        self._length = pos + tokens
+        # Branch rows are scratch until the winning path is compacted.
+        if positions is None:
+            self._record_history(ids, pos)
+            self._length = pos + tokens
         return logits, tap_host
 
     # -- speculative (DFlash) surface --------------------------------------
     def prefill_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int],
         tap_sink: Callable[[np.ndarray, int], None] | None = None,
-        *, start: int = 0,
+        *, start: int = 0, check_stop: Callable[[], None] | None = None,
+        staged_sink: tuple[DeviceBuffer, Callable[[int, int], None]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Prompt pass capturing layer-input taps; returns (last logits, taps).
 
@@ -966,8 +1167,11 @@ class MuseGlimmerResidentSession:
         chunk's taps go to ``tap_sink(taps, position_offset)`` as they are
         produced and the returned taps are empty: the whole-prompt array is
         n_taps * n_embd * 4 bytes per token (~35 GB of host memory at 256K).
-        ``start`` resumes after a cached prefix as in :meth:`prefill`; taps
-        then cover positions ``start`` onward only.
+        With ``staged_sink=(buffer, consume)``, fitting chunks instead write
+        BF16 rows directly into the borrowed device buffer. ``consume(count,
+        position_offset)`` runs before reuse. ``tap_sink`` remains the host
+        fallback for unsupported kernels or larger chunks. ``start`` resumes
+        after a cached prefix as in :meth:`prefill`.
         """
 
         self._require_open()
@@ -976,6 +1180,16 @@ class MuseGlimmerResidentSession:
             raise ValueError("prefill needs a non-empty 1-D token sequence")
         if ids.size > self.max_context:
             raise ValueError("prompt exceeds the KV cache")
+        tap_layers = tuple(map(int, tap_layers))
+        if len(set(tap_layers)) != len(tap_layers) or any(i < 0 or i >= self.config.n_layers for i in tap_layers):
+            raise ValueError('prompt tap layers must be distinct layer inputs within the target')
+        copy_rows = None
+        if staged_sink is not None:
+            if tap_sink is None:
+                raise ValueError('staged prompt taps require a host fallback')
+            destination, consume = staged_sink
+            if tap_layers and is_registered(KernelKey(self.backend, 'bf16_copy_strided_rows', 'bf16')):
+                copy_rows = resolve(backend=self.backend, layer='bf16_copy_strided_rows', quant='bf16')
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
         tap_chunks: list[np.ndarray] = []
@@ -985,9 +1199,20 @@ class MuseGlimmerResidentSession:
             workspace_nbytes=int(self._f16_staging.nbytes),
             workspace_owner=self._prefill_fullgemm_workspace,
         ):
-            for begin, end in self._prefill_chunks(ids.size, int(start)):
+            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
+                rows, hidden = end - begin, self.config.n_embd
+                stride = len(tap_layers) * hidden
+                if copy_rows is not None and rows * stride * 2 <= destination.nbytes:
+                    def write_tap(src, slot):
+                        copy_rows(src, destination.ptr, rows, hidden, stride, slot * hidden, runtime=self.runtime)
+
+                    logits, _ = self._forward_block(
+                        ids[begin:end], position_offset=begin, tap_layers=tap_layers, tap_writer=write_tap,
+                    )
+                    consume(rows, begin)
+                    continue
                 logits, taps = self._forward_block(
-                    ids[begin:end], position_offset=begin, tap_layers=tap_layers
+                    ids[begin:end], position_offset=begin, tap_layers=tap_layers,
                 )
                 if tap_sink is not None:
                     tap_sink(taps, begin)
@@ -1004,10 +1229,78 @@ class MuseGlimmerResidentSession:
         self._require_open()
         if self._length >= self.max_context:
             raise ValueError("the KV cache is full")
-        return self._forward_block(
-            np.asarray([int(token_id)], dtype=np.int64),
-            position_offset=self._length, tap_layers=tap_layers,
+        logits, taps = self.verify_with_taps([int(token_id)], tap_layers)
+        return logits[0], taps
+
+    def can_verify_tree(self, tap_layers, rows: int = 8) -> bool:
+        """The graph owns a fixed tap layout shared by all verification widths."""
+        layout = getattr(self, '_vg_tap_layers', None)
+        return (min(self.prefill_chunk, self._MAX_VERIFY_ROWS) >= rows and self._images is None
+                and not getattr(self, '_verify_graph_failed', False)
+                and (layout is None or layout == tuple(tap_layers)))
+
+    def verify_tree_greedy(self, batch, tap_layers, tap_destination: DeviceBuffer):
+        """Verify one rooted tree, publishing only its target-selected path."""
+        from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+            muse_glimmer_compact_path,
         )
+
+        self._require_open()
+        n, start, rt = batch.rows, self._length, self.runtime
+        if (batch.root_rows != (0,) or len(batch.request_ids) != 1 or not all(batch.active_mask)
+                or self._images is not None or not 1 <= len(tap_layers) <= 5
+                or len(set(tap_layers)) != len(tap_layers)
+                or min(tap_layers) < 0 or max(tap_layers) >= self.config.n_layers
+                or not 2 <= n <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk, self.max_context - start)
+                or max(batch.tokens) >= self.config.vocab_size):
+            raise ValueError('expected one live text tree fitting the verification scratch and cache')
+        paths = np.zeros((n, n + 1), dtype=np.int32)
+        for row, parent in enumerate(batch.parent_rows):
+            if parent >= 0:
+                paths[row] = paths[parent]
+            paths[row, 0] += 1
+            paths[row, paths[row, 0]] = row
+            if batch.positions[row] != start + paths[row, 0] - 1:
+                raise ValueError('tree position does not follow its parent')
+        self._cross_attn_split_threshold()
+        self._ensure_vg_inputs()
+        if not hasattr(self, '_tree_cache'):
+            pointers = np.asarray([b.ptr for pair in self._kv for b in pair], dtype=np.uintp)
+            cache = self._scratch.alloc(pointers.nbytes, rt)
+            copy_host_array_to_device(cache, pointers, runtime=rt)
+            self._tree_cache = cache
+        self._vg_paths_host[:paths.size] = paths.ravel()
+        if tap_destination.nbytes < n * len(tap_layers) * self.config.n_embd * 2:
+            raise ValueError('draft tap destination is too small')
+        graph = self._ensure_verify_graph(n, tuple(tap_layers), tree=True)
+        if graph is None:
+            raise RuntimeError('Glimmer tree verification requires a compatible verify graph')
+        ids = np.asarray(batch.tokens, dtype=np.int64)
+        try:
+            picks, _ = self._verify_with_taps_graph(
+                graph, ids, tap_layers, greedy=True, tap_destination=tap_destination,
+                positions=batch.positions,
+            )
+        except BaseException:
+            self._decode_poisoned = True
+            raise
+        result = batch.accept_from_top1(picks)
+        leaf = result.selected_candidate_rows[0]
+        path = paths[leaf, 1:1 + paths[leaf, 0]]
+        if leaf + 1 != len(path):
+            try:
+                muse_glimmer_compact_path(
+                    self._tree_cache.ptr, tap_destination.ptr, self._vg_paths_ptr + leaf * paths.strides[0],
+                    start, len(self._kv) * 2, self.config.kv_dim, self.config.n_embd * len(tap_layers),
+                    stream=self._vg_stream, runtime=rt,
+                )
+                rt.stream_synchronize(self._vg_stream)
+            except BaseException:
+                self._decode_poisoned = True
+                raise
+        self._record_history(ids[path], start)
+        self._length = start + len(path)
+        return result
 
     def verify_greedy_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int], *,
@@ -1029,7 +1322,7 @@ class MuseGlimmerResidentSession:
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """Append a draft block; return (logits for every row, taps).
 
-        Exactness contract: the whole block runs in one forward whose
+        Outside the explicit uniform_verification scope, the whole block runs in one forward whose
         projections use the bit-identical row-independent decode owners
         (weight-amortized rowtile / row-independent GEMV) and whose attention
         is decode-equivalent (per-row causal+SWA clamp at the decode split
@@ -1046,6 +1339,8 @@ class MuseGlimmerResidentSession:
             raise ValueError("verify needs a non-empty block")
         if self._length + ids.size > self.max_context:
             raise ValueError("verify block overruns the KV cache")
+        if self._int8_verify is not None and ids.size > min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
+            raise ValueError('block exceeds INT8 verification workspace')
         if self._images is None:
             graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
             if graph is not None:
@@ -1160,12 +1455,11 @@ class MuseGlimmerResidentSession:
     def _forward_block(
         self, ids: np.ndarray, *, position_offset: int,
         tap_layers: Sequence[int] | None = None, all_logits: bool = False,
-        exact_multirow: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+        exact_multirow: bool = False, tap_writer: Callable[[int, int], None] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None] | np.ndarray:
         cfg, rt = self.config, self.runtime
-        # Exact multirow (speculative block verify): projections take the
-        # bit-identical row-independent decode owners and attention uses the
-        # decode split count, so every row's KV/logits match true AR decode.
+        # Verification uses decode attention splits. Only the fast verifier
+        # substitutes INT8 arithmetic for eligible decode projections.
         self._exact_multirow = bool(exact_multirow)
         tokens = int(ids.size)
         keys = position_offset + tokens
@@ -1208,36 +1502,38 @@ class MuseGlimmerResidentSession:
 
         tap_index = {int(layer): i for i, layer in enumerate(tap_layers or ())}
         tap_buf = None
-        if tap_index:
+        if tap_index and tap_writer is None:
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
             n_taps = len(tap_layers)
             tap_buf = malloc(tokens * n_taps * hidden * 4, runtime=rt)
 
         if self._exact_multirow:
-            # Fused verify: the first attn pre-norm is standalone; every later
-            # pre-norm is produced by the previous layer's fused residual
-            # boundary (add_rmsnorm_rmsnorm), mirroring the decode graph.
+            # Later attention projections consume the preceding residual boundary.
             gemma4_rmsnorm_f32w_bf16(
                 src.ptr, self.loaded.ptr("blk.0.attn_norm.weight"), self.normed.ptr,
                 tokens, hidden, cfg.rms_eps, runtime=rt,
             )
+            self._attention_linears('blk.0.', tokens, {'runtime': rt})
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
             if layer in tap_index:
                 slot = tap_index[layer]
-                bf16_to_f32(
-                    src.ptr, tap_buf.ptr + slot * tokens * hidden * 4,
-                    tokens * hidden, runtime=rt,
-                )
+                if tap_writer is not None:
+                    tap_writer(src.ptr, slot)
+                else:
+                    bf16_to_f32(
+                        src.ptr, tap_buf.ptr + slot * tokens * hidden * 4,
+                        tokens * hidden, runtime=rt,
+                    )
             if not self._exact_multirow:
                 gemma4_rmsnorm_f32w_bf16(
                     src.ptr, self.loaded.ptr(p + "attn_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            with prefill_f16_staged_group():
-                self._attention_linears(p, tokens, {"runtime": rt})
+                with prefill_f16_staged_group():
+                    self._attention_linears(p, tokens, {"runtime": rt})
             k_cache, v_cache = self._kv[layer]
             # Fused decode glue: Q/K head-norm + rotary + K/V append in one
             # launch, bit-identical per row to the unfused chain. Rotated Q
@@ -1257,12 +1553,14 @@ class MuseGlimmerResidentSession:
                 head_dim=d, max_positions=self.max_context, tokens=tokens,
                 runtime=rt,
             )
+            output = self.loaded.weight(p + 'attn_output.weight')
+            if self._exact_multirow:
+                self._verify_attention(output, k_cache.ptr, v_cache.ptr, tokens, keys,
+                                       cfg.sliding_window if is_swa else 0)
+                self._verify_ffn(layer, src, dst, tokens, {'runtime': rt})
+                continue
             q_attn_ptr = self.q_rot_f32.ptr
-            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                muse_glimmer_decode_attention_shared,
-            )
-
-            if tokens > 1 and not self._exact_multirow:
+            if tokens > 1:
                 # Bulk prefill: WMMA GQA-packed flash attention (16 Q heads
                 # share each KV read; QK^T/PV on the 16x16x16 f16 WMMA).
                 # Measured 1.3-1.6x over the scalar key-split owner.
@@ -1277,14 +1575,9 @@ class MuseGlimmerResidentSession:
                     scale=float(d) ** -0.5, runtime=rt,
                 )
             else:
-                # Decode and the decode-equivalent block verify share one
-                # kernel: the 16 Q heads of a KV head and every verify row read
-                # each K/V tile once, and absolute key splits make row i
-                # bit-identical to a single decode step at position_offset+i.
-                if tokens * self._DECODE_ATTN_BLOCKS > self._attn_partial_rows:
-                    raise ValueError(
-                        f"exact verify supports at most {self._MAX_VERIFY_ROWS} rows"
-                    )
+                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                    muse_glimmer_decode_attention_shared,
+                )
                 muse_glimmer_decode_attention_shared(
                     q_attn_ptr, k_cache.ptr, v_cache.ptr, self.attn_out.ptr,
                     self.attn_partials.ptr,
@@ -1293,45 +1586,24 @@ class MuseGlimmerResidentSession:
                     split_keys=self._attn_split_config()[0],
                     n_blocks=self._attn_split_config()[1],
                     tokens=tokens, window=cfg.sliding_window if is_swa else 0,
-                    gate_ptr=self.gate_bf16.ptr if self._exact_multirow else 0,
                     scale=float(d) ** -0.5, runtime=rt,
                 )
-            if not self._exact_multirow:
-                # Verify fuses the sigmoid gate into the attention combine
-                # (gate_ptr above, bit-identical); prefill/eager decode gate here.
-                gguf_gate_mul_bf16(
-                    self.attn_out.ptr, self.gate_bf16.ptr, self.attn_out.ptr,
-                    tokens * q_dim, runtime=rt,
-                )
-            self._linear(
-                self.loaded.weight(p + "attn_output.weight"), self.attn_out.ptr,
-                self.attn_proj.ptr, tokens, q_dim, hidden,
-                backend=self.backend, runtime=rt,
+            gguf_gate_mul_bf16(
+                self.attn_out.ptr, self.gate_bf16.ptr, self.attn_out.ptr,
+                tokens * q_dim, runtime=rt,
             )
-            if self._exact_multirow:
-                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                    muse_glimmer_add_rmsnorm_rmsnorm,
-                )
-                muse_glimmer_add_rmsnorm_rmsnorm(
-                    self.attn_proj.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_attention_norm.weight"),
-                    self.loaded.ptr(p + "ffn_norm.weight"), dst.ptr, self.normed.ptr,
-                    rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                    pre_eps=cfg.rms_eps, runtime=rt,
-                )
-            else:
-                gemma4_add_rmsnorm_scale_bf16(
-                    self.attn_proj.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_attention_norm.weight"), 0,
-                    dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
-                )
+            self._linear(output, self.attn_out.ptr, self.attn_proj.ptr, tokens, q_dim, hidden,
+                         backend=self.backend, runtime=rt)
+            gemma4_add_rmsnorm_scale_bf16(
+                self.attn_proj.ptr, src.ptr,
+                self.loaded.ptr(p + "post_attention_norm.weight"), 0,
+                dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
+            )
             src, dst = dst, src
-
-            if not self._exact_multirow:
-                gemma4_rmsnorm_f32w_bf16(
-                    src.ptr, self.loaded.ptr(p + "ffn_norm.weight"), self.normed.ptr,
-                    tokens, hidden, cfg.rms_eps, runtime=rt,
-                )
+            gemma4_rmsnorm_f32w_bf16(
+                src.ptr, self.loaded.ptr(p + "ffn_norm.weight"), self.normed.ptr,
+                tokens, hidden, cfg.rms_eps, runtime=rt,
+            )
             with prefill_f16_staged_group():
                 self._ffn_linears(p, tokens, {"runtime": rt})
             silu_mul_separate_out_bf16(
@@ -1343,24 +1615,11 @@ class MuseGlimmerResidentSession:
                 self.ff_out.ptr, tokens, cfg.n_ff, hidden,
                 backend=self.backend, runtime=rt,
             )
-            if self._exact_multirow:
-                next_norm = (
-                    f"blk.{layer + 1}.attn_norm.weight"
-                    if layer + 1 < cfg.n_layers else "output_norm.weight"
-                )
-                muse_glimmer_add_rmsnorm_rmsnorm(
-                    self.ff_out.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_ffw_norm.weight"),
-                    self.loaded.ptr(next_norm), dst.ptr, self.normed.ptr,
-                    rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
-                    pre_eps=cfg.rms_eps, runtime=rt,
-                )
-            else:
-                gemma4_add_rmsnorm_scale_bf16(
-                    self.ff_out.ptr, src.ptr,
-                    self.loaded.ptr(p + "post_ffw_norm.weight"), 0,
-                    dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
-                )
+            gemma4_add_rmsnorm_scale_bf16(
+                self.ff_out.ptr, src.ptr,
+                self.loaded.ptr(p + "post_ffw_norm.weight"), 0,
+                dst.ptr, tokens, hidden, cfg.post_norm_eps, runtime=rt,
+            )
             src, dst = dst, src
 
         self._record_history(ids, position_offset)
@@ -1368,19 +1627,17 @@ class MuseGlimmerResidentSession:
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         if all_logits:
-            # Every block row feeds the verification head. Fused verify already
-            # produced output_norm into ``normed`` at the last residual
-            # boundary; prefill computes it here.
+            # Verification projected the head at the last residual boundary.
             if not self._exact_multirow:
                 gemma4_rmsnorm_f32w_bf16(
                     src.ptr, self.loaded.ptr("output_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            self._linear(
-                self.loaded.weight("output.weight"), self.normed.ptr,
-                self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
-                output_dtype="bf16", backend=self.backend, runtime=rt,
-            )
+                self._linear(
+                    self.loaded.weight("output.weight"), self.normed.ptr,
+                    self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
+                    output_dtype="bf16", backend=self.backend, runtime=rt,
+                )
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
 
             logits_buf = malloc(tokens * cfg.vocab_size * 4, runtime=rt)
@@ -1423,6 +1680,8 @@ class MuseGlimmerResidentSession:
         logits = np.ascontiguousarray(logits_host, dtype=np.float32)
         if tap_layers is None:
             return logits[0] if not all_logits else logits
+        if tap_writer is not None:
+            return (logits if all_logits else logits[0]), None
         if len(tap_layers) == 0:
             return (logits if all_logits else logits[0]), np.empty((tokens, 0, hidden), dtype=np.float32)
         assert tap_buf is not None
@@ -1450,13 +1709,11 @@ class MuseGlimmerResidentSession:
     # largest verify block the partial scratch holds.
     _DECODE_ATTN_SPLIT_KEYS = 64
     _DECODE_ATTN_BLOCKS = 64
-    # Short live ranges run fewer split blocks: empty blocks still launch and
-    # the combine still scans, so a 512-key range on 64 blocks costs ~24 us
-    # vs ~17 us on 16. The block count is chosen once per session (sticky,
-    # shared by the decode graph, verify graphs, and eager fallback because
-    # row bit-identity requires the same split config on both sides) and
-    # crosses to the full 64 blocks once the live range outgrows the
-    # threshold; both graph families re-capture together at the crossing.
+    # Short live ranges launch fewer split blocks. Blocks above the live
+    # end return early and the combine skips their partials, but the grid
+    # still costs work to dispatch. Decode, verify and eager fallback need
+    # the same split count for bit-identical rows. Both graph families
+    # recapture together when the session crosses to the full 64 blocks.
     _ATTN_SHORT_THRESHOLD = 2048
     _ATTN_SHORT_MIN_BLOCKS = 16
     _MAX_VERIFY_ROWS = 32
@@ -1465,25 +1722,108 @@ class MuseGlimmerResidentSession:
     _FFN_GROUP_WAVES = 2
     _FFN_DOWN_WAVES = 8
 
-    def _attention_linears(self, prefix, rows, kw):
+    def _verify_attention(self, weight, k_cache, v_cache, rows, key_end, window, *,
+                          key_end_dev=0, paths_ptr=0, stream=0):
+        """Use the same gated merge and immediate projection for eager and captured verification."""
+        from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+            muse_glimmer_decode_attention_shared,
+        )
+
+        if rows * self._DECODE_ATTN_BLOCKS > self._attn_partial_rows:
+            raise ValueError(f'exact verify supports at most {self._MAX_VERIFY_ROWS} rows')
+        cfg, verifier = self.config, self._int8_verify
+        k, n = cfg.qkv_dim, cfg.n_embd
+        direct = (verifier is not None and verifier.prepare_attention is not None
+                  and verifier.fits(weight, rows, k, n))
+        attention = verifier.prepare_attention if direct else muse_glimmer_decode_attention_shared
+        output = verifier.work if direct else self.attn_out.ptr
+        split_keys, n_blocks = self._attn_split_config()
+        kw = dict(stream=stream, runtime=self.runtime)
+        attention(
+            self.q_rot_f32.ptr, k_cache, v_cache, output, self.attn_partials.ptr,
+            n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, key_begin=0, key_end=key_end,
+            split_keys=split_keys, n_blocks=n_blocks, tokens=rows, window=window,
+            scale=float(cfg.head_dim) ** -0.5, gate_ptr=self.gate_bf16.ptr,
+            key_end_dev=key_end_dev, paths_ptr=paths_ptr, **kw,
+        )
+        if direct:
+            verifier.linear(weight, output, self.attn_proj.ptr, rows, k, n, prepared=True, **kw)
+        else:
+            self._linear(weight, output, self.attn_proj.ptr, rows, k, n, backend=self.backend, **kw)
+
+    def _verify_ffn(self, layer, src, dst, rows, kw):
+        """Consume each boundary in place. Two residual adds leave the next tap in src."""
+        cfg = self.config
+        p = f'blk.{layer}.'
+        product = self._ffn_linears(p, rows, kw, boundary=(
+            self.attn_proj.ptr, src.ptr, self.loaded.ptr(p + 'post_attention_norm.weight'),
+            self.loaded.ptr(p + 'ffn_norm.weight'), dst.ptr,
+        ))
+        down = self.loaded.weight(p + 'ffn_down.weight')
+        verifier = self._int8_verify
+        if product is None:
+            if verifier is None or not verifier.silu_down(
+                down, self.ff_gate.ptr, self.ff_up.ptr, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd, **kw,
+            ):
+                product = self.ff_act.ptr
+                silu_mul_separate_out_bf16(self.ff_gate.ptr, self.ff_up.ptr, product, rows, cfg.n_ff, **kw)
+        if product is not None:
+            self._linear(down, product, self.ff_out.ptr, rows, cfg.n_ff, cfg.n_embd,
+                         backend=self.backend, **kw)
+        last = layer + 1 == cfg.n_layers
+        following = f'blk.{layer + 1}.'
+        boundary = (self.ff_out.ptr, dst.ptr, self.loaded.ptr(p + 'post_ffw_norm.weight'),
+                    self.loaded.ptr('output_norm.weight' if last else following + 'attn_norm.weight'), src.ptr)
+        if last:
+            head = (self.loaded.weight('output.weight'), self.logits_bf16.ptr, cfg.vocab_size)
+            self._block_linears(self.normed.ptr, cfg.n_embd, (head,), rows=rows, kw=kw, boundary=boundary)
+        else:
+            self._attention_linears(following, rows, kw, boundary=boundary)
+
+    def _attention_linears(self, prefix, rows, kw, *, boundary=None):
         cfg = self.config
         self._block_linears(self.normed.ptr, cfg.n_embd, (
             (self.loaded.weight(prefix + "attn_q.weight"), self.q_bf16.ptr, cfg.qkv_dim),
             (self.loaded.weight(prefix + "attn_k.weight"), self.k_bf16.ptr, cfg.kv_dim),
             (self.loaded.weight(prefix + "attn_v.weight"), self.v_bf16.ptr, cfg.kv_dim),
             (self.loaded.weight(prefix + "attn_gate.weight"), self.gate_bf16.ptr, cfg.qkv_dim),
-        ), rows=rows, kw=kw)
+        ), rows=rows, kw=kw, boundary=boundary)
 
-    def _ffn_linears(self, prefix, rows, kw):
+    def _ffn_linears(self, prefix, rows, kw, *, boundary=None):
         cfg = self.config
-        self._block_linears(self.normed.ptr, cfg.n_embd, (
+        return self._block_linears(self.normed.ptr, cfg.n_embd, (
             (self.loaded.weight(prefix + "ffn_gate.weight"), self.ff_gate.ptr, cfg.n_ff),
             (self.loaded.weight(prefix + "ffn_up.weight"), self.ff_up.ptr, cfg.n_ff),
-        ), rows=rows, kw=kw)
+        ), rows=rows, kw=kw, boundary=boundary, swiglu_out=self.ff_act.ptr if boundary is not None else None)
 
-    def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
+    def _block_linears(self, x_ptr, in_features, items, *, rows, kw, boundary=None, swiglu_out=None):
+        """Return the product pointer only when gate and up were not materialized."""
+        verifier = self._int8_verify if self._exact_multirow else None
+        uniform = verifier is not None and all(verifier.fits(w, rows, in_features, n) for w, _, n in items)
+        prepared = False
+        if boundary is not None:
+            # A mixed group still needs BF16. Never consume stale x_ptr after
+            # the producer has written only the prepared activation workspace.
+            cfg = self.config
+            if uniform and verifier.prepare_norm is not None and in_features <= 8192:
+                verifier.prepare_norm(*boundary, verifier.work, rows, in_features,
+                                      cfg.post_norm_eps, cfg.rms_eps, **kw)
+                prepared = True
+            else:
+                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                    muse_glimmer_add_rmsnorm_rmsnorm,
+                )
+                muse_glimmer_add_rmsnorm_rmsnorm(*boundary, x_ptr, rows=rows, hidden_size=in_features,
+                                                 post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw)
+        if uniform:
+            return verifier.linears(x_ptr, items, rows, in_features, prepared=prepared,
+                                    swiglu_out=swiglu_out, **kw)
         for weight, out_ptr, n in items:
-            self._linear(weight, x_ptr, out_ptr, rows, in_features, n, backend=self.backend, **kw)
+            if verifier is not None and weight.spec.uniform_t16:
+                verifier.linear(weight, x_ptr, out_ptr, rows, in_features, n, prepared=prepared, **kw)
+                prepared = True
+            else:
+                self._linear(weight, x_ptr, out_ptr, rows, in_features, n, backend=self.backend, **kw)
 
     def _decode_linears(self, x_ptr, in_features, items, *, waves, kw):
         """Launch rows-1 projections that share ``x_ptr``.
@@ -1517,6 +1857,10 @@ class MuseGlimmerResidentSession:
 
     def _linear(self, weight, x_ptr, out_ptr, rows, in_features, out_features, **kwargs):
         if getattr(self, "_exact_multirow", False):
+            if self._int8_verify is not None and weight.spec.uniform_t16:
+                self._int8_verify.linear(weight, x_ptr, out_ptr, rows, in_features, out_features,
+                                         stream=kwargs.get('stream', 0), runtime=self.runtime)
+                return
             # Bit-identical row-independent decode owners (weight-amortized
             # rowtile / row-independent GEMV); never the reassociating WMMA
             # prefill family, so verify-written KV equals true AR.

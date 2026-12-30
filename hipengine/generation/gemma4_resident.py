@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.generation.batch_scheduler import GeneratedToken
+from hipengine.generation.finish import held_tokens
 from hipengine.generation.registry import GenerationOutput, GenerationStreamChunk
 from hipengine.generation.sampling import row_seed_for_index
 from hipengine.runtime.gemma4 import Gemma4Runner
@@ -28,6 +29,7 @@ class _Row:
     prefilled: int = 0
     speculative: bool = False
     published: int = 0
+    decoded: int = 0
     text_stream: Any = None
     latest: GenerationOutput | None = None
     target_widths: list[int] = field(default_factory=list)
@@ -47,6 +49,9 @@ class Gemma4ResidentModelRunner:
     """Physical target/proposal packing with stable request-local cache owners."""
 
     supports_buffered_speculative_decode = True
+    # A hidden stop may terminate a visible run of UTF-8 byte tokens. Filter
+    # before decoding, so the service does not drop the run's final flush.
+    stream_chunks_are_stop_safe = True
     supports_prefill_decode_same_round = True
     supports_multiple_prefill_quanta_per_round = False
 
@@ -292,18 +297,25 @@ class Gemma4ResidentModelRunner:
             terminal = bool(row.operation.terminal and row.published == len(output.generated_token_ids))
             if row.text_stream is None:
                 row.text_stream = self.generator.tokenizer.incremental_decoder()
-            delta = row.text_stream.feed((token,), final=terminal)
-            records = output.token_logprobs[row.published - 1:row.published]
-            telemetry = self._telemetry(row)
+            if terminal:
+                end = row.published - len(output.finish_details.stop_sequence)
+            else:
+                pending = output.generated_token_ids[row.decoded:row.published]
+                end = row.published - held_tokens(pending, row.request.stop_token_sequences)
+            delta = row.text_stream.feed(output.generated_token_ids[row.decoded:end], final=terminal)
+            records = output.token_logprobs[row.decoded:end]
+            row.decoded = end
+            telemetry = self._telemetry(row, terminal=terminal)
             events.append(GeneratedToken(int(rid), token, finished=terminal,
                 stream_chunk=GenerationStreamChunk(
                     text=delta, token_logprobs=records,
+                    generated_token_ids=output.generated_token_ids if terminal else None,
                     finish_details=self._finish_details(row, output.finish_details) if terminal else None,
                     telemetry=telemetry,
                 )))
         return tuple(events)
 
-    def _telemetry(self, row):
+    def _telemetry(self, row, *, terminal=True):
         telemetry = row.latest.telemetry if row.latest else None
         if telemetry is None:
             return None
@@ -322,11 +334,13 @@ class Gemma4ResidentModelRunner:
                 diagnostics.pop(key, None)
         state = telemetry.decode_state
         if state is not None:
-            state = replace(state, generated_tokens=row.published)
+            state = replace(state, generated_tokens=row.published,
+                            phase=state.phase if terminal else "answer")
             if not row.speculative:
                 state = replace(state, execution_path="gemma4_resident_ar",
                                 sampler_mode=self._plain_sampler_mode(row))
-        return replace(telemetry, decode_state=state, diagnostics=diagnostics)
+        return replace(telemetry, decode_state=state, diagnostics=diagnostics,
+                       event=telemetry.event if terminal else "token")
 
     def _plain_sampler_mode(self, row):
         """The sampler mode the plain Gemma 4 route reports for this row.

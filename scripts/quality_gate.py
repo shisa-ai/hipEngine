@@ -39,6 +39,7 @@ result with full-vocabulary ``logits``. Inkling GGUF uses a fresh text session
 per item and its profile's prompt block width instead. Muse Glimmer reuses its
 resident session and budgets graph creation by the remaining decode steps. Qwen
 hybrid GGUF acquires a session and prefills through the call serving makes.
+Gemma 4 uses its session interface over the selected profile's target runner.
 
 Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
 
@@ -477,9 +478,16 @@ class _Qwen35ForcingRunner:
 
 
 def forcing_runner(generator: Any) -> Any:
+    from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
     from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
     from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 
+    if isinstance(generator, Gemma4GGUFGenerator):
+        from hipengine.runtime.gemma4_session import Gemma4ResidentSession
+
+        return Gemma4ResidentSession(
+            generator._ensure_runner(), backend=generator.backend, target_arch=generator.target_arch,
+        )
     if isinstance(generator, MuseGlimmerGGUFGenerator):
         return _MuseForcingRunner(generator)
     if isinstance(generator, Qwen35GGUFBringupGenerator):
@@ -536,6 +544,12 @@ def _force_session(generator: Any, prompt: Sequence[int], gold: Sequence[int]) -
 
 def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[GoldItem]
                  ) -> tuple[list[dict[str, Any]], dict[str, list[list[int]]]]:
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    # Muse has no reasoning-off mode. Use the lowest supported effort for
+    # both arms, without changing how a caller's explicit off request behaves.
+    controls = ({'reasoning_strength': 'low'} if isinstance(generator, MuseGlimmerGGUFGenerator)
+                else {'enable_thinking': False})
     inkling = _inkling_session_api(generator)
     if not inkling and not callable(getattr(generator, 'render_chat_prompt', None)):
         raise GateError(f"{type(generator).__name__} has no render_chat_prompt")
@@ -547,7 +561,7 @@ def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[G
     encoded, spans = [], {}
     for item in (*gold, *retrieval):
         text = (_inkling_prompt(item.messages) if inkling else
-                generator.render_chat_prompt(list(item.messages), enable_thinking=False))
+                generator.render_chat_prompt(list(item.messages), **controls))
         prompt = encode(text)
         if item.is_retrieval:
             gold_ids, spans[item.id] = retrieval_gold_tokens(encode, item.answers)

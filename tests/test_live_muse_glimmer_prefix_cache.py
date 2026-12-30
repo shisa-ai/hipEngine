@@ -25,6 +25,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.support.muse_glimmer_artifacts import prefix_pair
+
 try:
     ctypes.CDLL("libamdhip64.so")
     _HIP_AVAILABLE = True
@@ -33,13 +35,7 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-ARTIFACTS = (
-    (Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"),
-     Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")),
-    (Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
-     Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")),
-)
-TARGET, DRAFT = next((pair for pair in ARTIFACTS if all(path.exists() for path in pair)), ARTIFACTS[0])
+TARGET, DRAFT = prefix_pair()
 SOURCE = Path(__file__).resolve().parents[1] / "hipengine" / "runtime" / "muse_glimmer.py"
 MAX_TOKENS = 32
 
@@ -49,12 +45,17 @@ def generator():
     if not TARGET.exists() or not DRAFT.exists():
         pytest.skip("local Muse Glimmer artifacts not found")
     from hipengine.generation.muse_glimmer_dflash import make_muse_glimmer_dflash_text_provider
-    from hipengine.generation.muse_glimmer_gguf import make_muse_glimmer_gguf_generator_gfx1151
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.registry import resolve_text_generator
+    from hipengine.kernels.backends import resolve_backend
     from hipengine.loading.gguf import scan_gguf
     from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF
     from hipengine.speculative.registry import SpeculativeProviderConfig
 
-    gen = make_muse_glimmer_gguf_generator_gfx1151(
+    register_builtin_generators()
+    factory = resolve_text_generator(model='muse_glimmer_gguf', backend=resolve_backend(execution_device=True),
+                                     quant='gguf_q4_k_m')
+    gen = factory(
         model_path=TARGET, weight_index=scan_gguf(TARGET),
         model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=8192,
     )

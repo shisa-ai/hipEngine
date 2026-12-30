@@ -676,10 +676,16 @@ __global__ void q8_0_selected_grouped_wmma_prefill_bf16_bf16_kernel(
       for (int j = 0; j < 8; ++j) {
         const int col = out_start + tm * 16 + 2 * j + (tid >> 4);
         if (col < out_features) {
-          output[out_row * out_features + col] =
-              float_to_bf16_bits(static_cast<float>(acc[tm][tn][j]));
+          float value = acc[tm][tn][j];
+          if constexpr (!BLOCK_SCALE) {
+            // The GeGLU result can exceed FP16 range. Repair only the affected
+            // dots, using the compact activation row and this expert's slab.
+            value = finite_or_repair_raw_q8(
+                value, input, weights + expert * out_features * row_bytes,
+                out_row, col, in_features);
+          }
+          output[out_row * out_features + col] = float_to_bf16_bits(value);
           if constexpr (GUARD) {
-            const float value = acc[tm][tn][j];
             const uint32_t mid_bits = (__float_as_uint(value) & 0xffff0000U) | 0x8000U;
             const float distance = fabsf(value - __uint_as_float(mid_bits));
             // Empirical rounding-risk screen; full profile gates remain binding.

@@ -193,19 +193,22 @@ class CopyDrafts:
 
     def propose(
         self, generated: Sequence[int], limit: int, *, first: int | None = None, sure: bool = False,
+        short_limit: int = UNSURE_COPY,
     ) -> tuple[int, ...]:
         """Up to ``limit`` tokens to follow ``generated``, which holds every committed token of the answer.
 
         ``first`` is the drafter's own next token, if it is known already. A copy after a
-        short match has to begin with it, and is short too. With ``sure`` there is none after
-        a short match, for a drafter that would have to run first to say what it thinks.
+        short match has to begin with it. With ``sure`` there is none after a short match.
+        A block drafter can set ``short_limit`` to the width it would check anyway.
         """
 
-        copied = self._propose(generated, limit, first, sure)
+        copied = self._propose(generated, limit, first, sure, short_limit)
         self._offered = len(copied)
         return copied
 
-    def _propose(self, generated: Sequence[int], limit: int, first: int | None, sure: bool) -> tuple[int, ...]:
+    def _propose(
+        self, generated: Sequence[int], limit: int, first: int | None, sure: bool, short_limit: int,
+    ) -> tuple[int, ...]:
         if limit < 1 or len(generated) < self._least:
             return ()
         self._counts["calls"] += 1
@@ -221,7 +224,7 @@ class CopyDrafts:
         self.confidence = UNSURE_CONFIDENCE
         if sure or first is not None and copied[0] != int(first):
             return ()
-        return copied if len(copied) <= UNSURE_COPY else self._lookup.propose_extension((), UNSURE_COPY)
+        return copied[:max(0, short_limit)]
 
     def observe(self, accepted: int, checked: int | None = None) -> None:
         """Say how many of the proposed tokens were right, of the first ``checked`` or of all.

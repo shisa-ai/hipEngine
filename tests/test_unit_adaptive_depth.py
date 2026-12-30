@@ -25,6 +25,39 @@ def _run(controller, economy, cycles):
     return controller
 
 
+@pytest.mark.parametrize('cap, peak', [(4, 4), (6, 6), (15, 7)])
+def test_full_accept_streak_widens_then_resets_on_first_miss(cap, peak):
+    c = AdaptiveDepthController(enabled=True, initial_budget=4, max_budget_cap=cap,
+                                full_accept_streak=2)
+    def full(b):
+        return b + 1, 10.0, b, b
+
+    _run(c, full, 1)
+    assert c.current_budget == 4
+    _run(c, lambda b: (b, 1.0, b - 1, b), 1)
+    _run(c, full, 1)
+    assert c.current_budget == 4
+    _run(c, full, 1)
+    assert c.current_budget == peak
+    _run(c, full, 5)
+    assert c.current_budget == peak
+    _run(c, lambda b: (b, 1.0, b - 1, b), 1)
+    assert c.current_budget == 4
+    assert [d['to'] for d in c.summary()['decisions']] == ([] if peak == 4 else [peak, 4])
+
+
+def test_reject_invalid_full_accept_streak():
+    with pytest.raises(ValueError, match='full_accept_streak'):
+        AdaptiveDepthController(enabled=True, initial_budget=4, full_accept_streak=0)
+
+
+def test_full_accept_streak_respects_fixed_width():
+    c = AdaptiveDepthController(enabled=False, initial_budget=15, max_budget_cap=15,
+                                full_accept_streak=2)
+    _run(c, lambda b: (b + 1, 1.0, b, b), 10)
+    assert c.begin_cycle() == 15 and not c.summary()['decisions']
+
+
 def test_disabled_is_static():
     c = AdaptiveDepthController(enabled=False, initial_budget=4)
     _run(c, lambda b: (b + 1, 10.0, b, b), 100)

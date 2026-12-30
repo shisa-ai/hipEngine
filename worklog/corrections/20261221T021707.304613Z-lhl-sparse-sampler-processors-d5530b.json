@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T021707.304613Z-lhl-sparse-sampler-processors-d5530b.md",
+  "sha256": "fe282adac719709c27f52ab8b5ee46eca698ab9370360796d17730e31de15c58",
+  "defects": [
+    "incomplete_frontmatter",
+    "missing_required_sections"
+  ],
+  "reason": "The decision has no header. Use its filename and the implementation commit named in its body, the parent of the documentation commit. The linked decision supplies Summary, Changes, Validation, Next.",
+  "base_commit": "0ac7f3b0612c17378b45c9a38daf447af57fac75",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

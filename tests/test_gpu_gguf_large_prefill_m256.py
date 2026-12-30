@@ -551,6 +551,53 @@ def test_gguf_q8_0_t16_m128x64_is_exact_to_m256() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("quant", [GGMLQuantizationType.Q4_K, GGMLQuantizationType.Q6_K])
+def test_laguna_shared_down_retains_large_bf16_activations(quant) -> None:
+    """A single large channel in a prompt row must not poison its draft context."""
+    in_features, out_features = 512, 136
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        if quant == GGMLQuantizationType.Q4_K:
+            raw = make_q4_k_weight(out_features, in_features)
+            packed = repack_gguf_q4_k_pack8(raw)
+            weights = [buffers.upload(a).ptr for a in (packed.qweight, packed.scales, packed.mins)]
+            kernels = (
+                gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
+                gguf_q4_k_pack8_wmma_m256_bf16_bf16_out,
+            )
+        else:
+            raw = make_q6_k_weight(out_features, in_features)
+            weights = [buffers.upload(raw).ptr]
+            kernels = (
+                gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
+                gguf_q6_k_wmma_m256_bf16_bf16_out,
+                gguf_q6_k_wmma_m256x64_bf16_bf16_out,
+            )
+        out_dev = buffers.allocate(4096 * out_features * 2)
+        for rows in (1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 4096):
+            x = _activation(rows, in_features, seed=rows)
+            x[0, 17], x[-1, -1] = _bf16_bits(np.array([65_536, -4_849_664]))
+            x_dev = buffers.upload(x)
+            ref = _reference(x, raw, quant, out_features, in_features)
+            for kernel in kernels:
+                kernel(
+                    x_dev.ptr, *weights, out_dev.ptr, rows, in_features, out_features,
+                    library=library, runtime=buffers.runtime,
+                )
+                buffers.runtime.device_synchronize()
+                out = _bf16_to_f32(buffers.download(out_dev, (rows, out_features)))
+                assert np.isfinite(out).all(), (kernel.__name__, rows)
+                error = out - ref
+                relative = np.linalg.norm(error, axis=1) / np.linalg.norm(ref, axis=1)
+                assert relative.max() <= 8e-3, (
+                    kernel.__name__, rows, relative.max(), np.abs(error).max(),
+                )
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 def test_gguf_q8_0_t16_m256_repairs_nonfinite_fp16_operands() -> None:
     in_features, out_features, rows = 256, 128, 7
     raw = make_q8_0_weight(out_features, in_features)

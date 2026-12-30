@@ -1480,6 +1480,13 @@ GGUF_SPECDEC2_PROPOSAL_LM_HEAD_ROWTILE_POLICIES = frozenset(
         (5120, 248320, 8),
     }
 )
+# Use multi-row projections and the row-state journal for MoE split-K verification.
+GGUF_MOE_STAGE_VERIFY_ROWS = True
+GGUF_Q8_T16_VERIFY_ROWTILE8 = {
+    (2048, 8192, 4096): "t16_dual_gemv_decode_rowtile8_bf16_bf16_out",
+    (2048, 8192, 512, 512): "t16_triple_gemv_decode_rowtile8_bf16_bf16_out",
+}
+
 # Native verification of these is bounded by the session's capacity. The fixed
 # limits below apply only to the K/V and recurrent-state formats it leaves out.
 GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS = frozenset({"dense", "moe"})
@@ -1925,6 +1932,8 @@ __all__ = [
     "GGUF_SPECDEC2_MTP2_C1",
     "GGUF_SPECDEC2_MTP2_PHYSICAL",
     "GGUF_SPECDEC2_MTP2_PHYSICAL_WIDTH_DEPTHS",
+    "GGUF_MOE_STAGE_VERIFY_ROWS",
+    "GGUF_Q8_T16_VERIFY_ROWTILE8",
     "GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS",
     "GGUF_SPECDEC2_NATIVE_TARGET_GRAPH_MAX_CONTEXT",
     "GGUF_SPECDEC2_NATIVE_TARGET_MAX_CONTEXT",

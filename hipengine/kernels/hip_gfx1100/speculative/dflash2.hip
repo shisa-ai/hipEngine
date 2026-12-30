@@ -8,7 +8,9 @@
 // Kernel bodies take raw device pointers only (no torch::Tensor).
 
 #include <hip/hip_runtime.h>
+#include <cmath>
 #include <stdint.h>
+#include "../quant/gguf_q4_k_uniform.h"
 
 namespace {
 
@@ -142,6 +144,95 @@ __global__ void dflash2_grouped_conv_f32base_kernel(
   out[idx] = float_to_bf16_bits(acc);
 }
 
+// Two causal taps, 16 channels per coefficient. The caller selects one
+// side of the base and dynamic arrays. Both sides share the dynamic stride.
+__device__ __forceinline__ uint16_t draft_conv_two(
+    const uint16_t* x, const uint16_t* dyn, const float* base,
+    int row, int col, int hidden) {
+  const int groups = hidden / 16;
+  const int off = row * 4 * groups + col / 16;
+  const int i = row * hidden + col;
+  // Keep the unfused +0 accumulator: a first product of -0 must add to +0.
+  float value = 0.0f;
+  value += (base[col] + bf16_bits_to_float(dyn[off])) * bf16_bits_to_float(x[i]);
+  if (row) {
+    value += (base[hidden + col] + bf16_bits_to_float(dyn[off + groups])) * bf16_bits_to_float(x[i - hidden]);
+  }
+  return float_to_bf16_bits(value);
+}
+
+__global__ void draft_conv_int8(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn,
+    const float* __restrict__ base, signed char* __restrict__ out, int hidden, int groups) {
+  const int group = blockIdx.x * 4 + threadIdx.x / 32;
+  if (group >= groups) return;
+  const int row = group / (hidden / 256);
+  const int col = group * 256 - row * hidden + threadIdx.x % 32;
+  float values[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    values[j] = bf16_bits_to_float(draft_conv_two(x, dyn, base, row, col + 32 * j, hidden));
+  }
+  uniform_write_group(values, out, group, groups);
+}
+
+__global__ __launch_bounds__(1024) void draft_conv_add_norm(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn,
+    const float* __restrict__ base, const uint16_t* __restrict__ residual,
+    const float* __restrict__ scale, uint16_t* __restrict__ out, uint16_t* __restrict__ norm,
+    int hidden, float eps) {
+  __shared__ uint16_t values[8192];
+  __shared__ float partial[256];
+  const int tid = threadIdx.x, row = blockIdx.x;
+  float v[8], w[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int col = tid + 1024 * j;
+    if (col < hidden) {
+      const int i = row * hidden + col;
+      const auto branch = draft_conv_two(x, dyn, base, row, col, hidden);
+      const auto bits = float_to_bf16_bits(bf16_bits_to_float(residual[i]) + bf16_bits_to_float(branch));
+      out[i] = values[col] = bits;
+      v[j] = bf16_bits_to_float(bits);
+      w[j] = scale[col];
+    }
+  }
+  __syncthreads();
+  // Only the first 256 threads accumulate, in gemma4_rmsnorm_kernel's
+  // strided column order. A 1024-way sum would change the next draft.
+  if (tid < 256) {
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const int col = tid + j * 256;
+      if (col < hidden) {
+        const float r = bf16_bits_to_float(values[col]);
+        ss += r * r;
+      }
+    }
+    partial[tid] = ss;
+  }
+#pragma unroll
+  for (int d = 128; d >= 32; d >>= 1) {
+    __syncthreads();
+    if (tid < d) partial[tid] += partial[tid + d];
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float ss = partial[tid];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) ss += __shfl_down(ss, d, 32);
+    if (!tid) partial[0] = rsqrtf(ss / static_cast<float>(hidden) + eps);
+  }
+  __syncthreads();
+  const float inv = partial[0];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int col = tid + 1024 * j;
+    if (col < hidden) norm[row * hidden + col] = float_to_bf16_bits(v[j] * inv * w[j]);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Top-16 over (rows, vocab) FP32 logits, descending, one block per row.
 // ---------------------------------------------------------------------------
@@ -228,6 +319,96 @@ __global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
   }
 }
 
+// The FP32 scan breaks ties by (index % 256, index / 256). Keep that
+// order across chunks. The upper half sorts BF16 values, the lower half
+// reverses thread and local position so a maximum selects the first tie.
+constexpr int candidate_chunk = 256 * 32;
+
+__device__ inline unsigned candidate_key(unsigned bits, unsigned local) {
+  if ((bits & 0x7fffu) > 0x7f80u || bits == 0xff80u) return 0;  // NaN or -inf
+  if (bits == 0x8000u) bits = 0;  // Both zeros tie. Read the original bits on output.
+  const unsigned order = bits ^ (bits & 0x8000u ? 0xffffu : 0x8000u);
+  const unsigned tie = ((local & 255u) << 8) | (local >> 8);
+  return (order << 16) | (0xffffu - tie);
+}
+
+__device__ inline unsigned candidate_max(unsigned value) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) value = max(value, __shfl_xor(value, d, 32));
+  return value;
+}
+
+__global__ __launch_bounds__(256) void draft_candidates_parts(
+    const uint16_t* logits, unsigned* parts, int vocab, int chunks) {
+  const int row = blockIdx.y, chunk = blockIdx.x;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  __shared__ unsigned winners[16][8];
+  unsigned items[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int local = 256 * i + tid;
+    const int at = chunk * candidate_chunk + local;
+    items[i] = at < vocab ? candidate_key(logits[row * vocab + at], local) : 0;
+  }
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    unsigned local = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) local = max(local, items[i]);
+    const unsigned best = candidate_max(local);
+    if (lane == j) winners[j][wave] = best;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) if (items[i] == best) items[i] = 0;
+  }
+  __syncthreads();
+  if (wave) return;
+  // Merge eight sorted lists, advancing only the lane that supplied the winner.
+  unsigned list[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) list[j] = lane < 8 ? winners[j][lane] : 0;
+  unsigned mine = 0;
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    const unsigned best = candidate_max(list[0]);
+    if (lane == j) mine = best;
+    if (list[0] == best) {
+#pragma unroll
+      for (int i = 0; i < 15; ++i) list[i] = list[i + 1];
+    }
+  }
+  if (lane < 16) parts[(row * chunks + chunk) * 16 + lane] = mine;
+}
+
+__global__ void draft_candidates_merge(const uint16_t* logits, const unsigned* parts,
+                                       int32_t* ids, float* values, int vocab, int chunks) {
+  const int lane = threadIdx.x, row = blockIdx.x;
+  unsigned list[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) list[j] = lane < chunks ? parts[(row * chunks + lane) * 16 + j] : 0;
+  unsigned mine = 0;
+  int index = 0;
+#pragma unroll 1
+  for (int j = 0; j < 16; ++j) {
+    // For equal scores and thread IDs, an earlier chunk always comes first.
+    const unsigned key = list[0] ? (list[0] & 0xffffff00u) | (255 - lane) : 0;
+    const unsigned best = candidate_max(key);
+    const int chunk = 255 - (best & 255);
+    const unsigned entry = __shfl(list[0], chunk % 32, 32);
+    if (lane == j) {
+      mine = entry;
+      index = chunk * candidate_chunk + (~entry & 255) * 256 + ((~entry >> 8) & 255);
+    }
+    if (lane == chunk) {
+#pragma unroll
+      for (int i = 0; i < 15; ++i) list[i] = list[i + 1];
+    }
+  }
+  if (lane < 16) {
+    ids[row * 16 + lane] = mine ? index : INT32_MAX;
+    values[row * 16 + lane] = mine ? bf16_bits_to_float(logits[row * vocab + index]) : -3.4028234663852886e+38F;
+  }
+}
+
 __global__ void dflash2_top16_rows_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -295,17 +476,46 @@ __global__ void dflash2_selector_proj_kernel(
     int64_t hidden_size,
     int32_t rank) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
-  const int idx = threadIdx.x;  // 0..rank-1
-  if (row >= rows || idx >= rank) {
+  // One wave per rank component. Only draft projection scores change
+  // reduction order; the walk and lattice share this same projection.
+  const int idx = blockIdx.y;
+  const int lane = threadIdx.x;
+  const uint16_t* h = hidden + row * hidden_size;
+  const uint16_t* w = hidden_projection + idx * hidden_size;
+  float acc = 0.f;
+  scan_strided4(h, lane, hidden_size, 32, [&](int64_t k, uint16_t v) {
+    acc += bf16_bits_to_float(v) * bf16_bits_to_float(w[k]);
+  });
+  for (int d = 16; d; d >>= 1) acc += __shfl_down(acc, d, 32);
+  if (lane == 0) h_out[row * rank + idx] = acc;
+}
+
+// The greedy walk and the full lattice must score a given edge identically.
+__device__ inline float transition_score(
+    const float* h, float unary, const uint16_t* a, const uint16_t* b, int rank) {
+  for (int r = 0; r < rank; ++r) {
+    unary += bf16_bits_to_float(a[r]) * h[r] * bf16_bits_to_float(b[r]);
+  }
+  return unary;
+}
+
+__global__ void dflash2_transition_scores_kernel(
+    const float* h, const int32_t* ids, const float* vals, const int32_t* anchor,
+    const uint16_t* a, const uint16_t* b, float* scores, int rank, int k) {
+  const int edge = threadIdx.x;
+  if (edge >= k * k) return;
+  const int64_t row = blockIdx.x;
+  const int64_t next = row * k + edge % k;
+  const int64_t prev = row ? ids[(row - 1) * k + edge / k] : anchor[0];
+  // Both scans mark empty slots with INT32_MAX. Let the host reject the
+  // non-finite lattice instead of using a sentinel as a codebook index.
+  if (prev == INT32_MAX || ids[next] == INT32_MAX) {
+    scores[row * k * k + edge] = -INFINITY;
     return;
   }
-  float acc = 0.0f;
-  const uint16_t* hptr = hidden + row * hidden_size;
-  const uint16_t* wptr = hidden_projection + idx * hidden_size;
-  for (int64_t k = 0; k < hidden_size; ++k) {
-    acc += bf16_bits_to_float(hptr[k]) * bf16_bits_to_float(wptr[k]);
-  }
-  h_out[row * rank + idx] = acc;
+  scores[row * k * k + edge] = transition_score(
+      h + row * rank, vals[next], a + prev * rank,
+      b + static_cast<int64_t>(ids[next]) * rank, rank);
 }
 
 __global__ void dflash2_selector_walk_kernel(
@@ -334,10 +544,7 @@ __global__ void dflash2_selector_walk_kernel(
       id = ids[k];
       const uint16_t* arow = codebook_a + static_cast<int64_t>(predecessor) * rank;
       const uint16_t* brow = codebook_b + static_cast<int64_t>(id) * rank;
-      acc = vals[k];
-      for (int r = 0; r < rank; ++r) {
-        acc += bf16_bits_to_float(arow[r]) * hrow[r] * bf16_bits_to_float(brow[r]);
-      }
+      acc = transition_score(hrow, vals[k], arow, brow, rank);
       scores[t * top_k + k] = acc;
     }
     // All lanes participate, including when the candidate table is ragged.
@@ -736,6 +943,44 @@ extern "C" int hipengine_dflash2_grouped_conv_f32base(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hipengine_dflash2_conv_int8(
+    const uint16_t* x, const uint16_t* dyn, const float* base, signed char* out,
+    int rows, int hidden, hipStream_t stream) {
+  if (!x || !dyn || !base || !out || rows <= 0 || hidden <= 0 || hidden % 256 ||
+      rows > INT32_MAX / hidden) return hipErrorInvalidValue;
+  const int groups = rows * (hidden / 256);
+  draft_conv_int8<<<(groups + 3) / 4, 128, 0, stream>>>(x, dyn, base, out, hidden, groups);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_dflash2_conv_add_norm(
+    const uint16_t* x, const uint16_t* dyn, const float* base, const uint16_t* residual,
+    const float* scale, uint16_t* out, uint16_t* norm, int rows, int hidden, float eps, hipStream_t stream) {
+  if (!x || !dyn || !base || !residual || !scale || !out || !norm || rows <= 0 ||
+      hidden <= 0 || hidden % 256 || hidden > 8192 || rows > INT32_MAX / hidden ||
+      out == norm || out == x || norm == x || out == residual || norm == residual) return hipErrorInvalidValue;
+  draft_conv_add_norm<<<rows, 1024, 0, stream>>>(
+      x, dyn + 2 * (hidden / 16), base, residual, scale, out, norm, hidden, eps);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_dflash2_bf16_candidates(
+    const uint16_t* logits, const uint16_t* hidden, const uint16_t* projection,
+    int32_t* ids, float* values, float* projected, unsigned* scratch,
+    int rows, int vocab, int64_t width, int rank, hipStream_t stream) {
+  if (!logits || !hidden || !projection || !ids || !values || !projected || !scratch ||
+      rows <= 0 || rows > 65535 || vocab < 4096 || vocab > 32 * candidate_chunk ||
+      rows > INT32_MAX / vocab || width <= 0 || rank <= 0 || rank > 256) return hipErrorInvalidValue;
+  const int chunks = (vocab + candidate_chunk - 1) / candidate_chunk;
+  draft_candidates_parts<<<dim3(chunks, rows), 256, 0, stream>>>(logits, scratch, vocab, chunks);
+  if (auto err = hipGetLastError()) return err;
+  draft_candidates_merge<<<rows, 32, 0, stream>>>(logits, scratch, ids, values, vocab, chunks);
+  if (auto err = hipGetLastError()) return err;
+  dflash2_selector_proj_kernel<<<dim3(rows, rank), 32, 0, stream>>>(
+      hidden, projection, projected, rows, width, rank);
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_dflash2_top16_rows(
     const float* logits,
     int32_t* out_ids,
@@ -761,6 +1006,74 @@ extern "C" int hipengine_dflash2_top16_rows(
   return 0;
 }
 
+// Host-only. Read the packed selector download and expand only reachable
+// parents. Each expansion adds one contiguous row to the frontier. Output
+// is [tokens, rooted parent indices, depths], with no row for the anchor.
+// Returning zero discards the whole result and runs the reference heap.
+extern "C" int hipengine_dflash2_host_tree_15x16(
+    const int32_t* ids, const float* scores, int32_t* out) {
+  constexpr int k = 16, count = 15;
+  // Match reference validation even for edges that are never reached.
+  for (int i = 0; i < count * k; ++i) {
+    if (ids[i] < 0) return 0;
+    for (int j = i - i % k; j < i; ++j) if (ids[i] == ids[j]) return 0;
+  }
+  for (int i = 0; i < count * k * k; ++i) if (!std::isfinite(scores[i])) return 0;
+
+  double frontier[count * k];
+  double mass = 1.;
+  int depth = 0, column = 0;
+  for (int node = 0; node < count; ++node) {
+    // Condition on the parent's selector column, not its flattened index.
+    const float* row = scores + (depth * k + column) * k;
+    double* next = frontier + node * k;
+    float high = row[0];
+    for (int j = 1; j < k; ++j) if (row[j] > high) high = row[j];
+    double sum = 0.;
+    for (int j = 0; j < k; ++j) {
+      next[j] = std::exp(double(row[j]) - high);
+      sum += next[j];
+    }
+    for (int j = 0; j < k; ++j) next[j] = mass * (next[j] / sum);
+
+    int winner = 0;
+    double second = -1.;
+    mass = -1.;
+    for (int j = 0; j < (node + 1) * k; ++j) {
+      if (frontier[j] > mass) {
+        second = mass;
+        mass = frontier[j];
+        winner = j;
+      } else if (frontier[j] > second) {
+        second = frontier[j];
+      }
+    }
+    // Leave ties and near ties to NumPy: vector exp and pairwise sums can
+    // differ in the last bits. The margin is deliberately wider than FP64
+    // rounding over 15 steps. The winner is at least (1/k)^(node+1).
+    if (mass - second <= mass * 0x1p-32) return 0;
+    frontier[winner] = -1.;
+    const int parent = winner / k;
+    column = winner % k;
+    depth = parent ? out[2 * count + parent - 1] : 0;
+    out[node] = ids[depth * k + column];
+    out[count + node] = parent;
+    out[2 * count + node] = ++depth;
+  }
+  return 1;
+}
+
+extern "C" int hipengine_dflash2_transition_scores(
+    const float* h, const int32_t* ids, const float* vals, const int32_t* anchor,
+    const uint16_t* a, const uint16_t* b, float* scores, int rows, int rank, int k,
+    hipStream_t stream) {
+  if (!h || !ids || !vals || !anchor || !a || !b || !scores ||
+      rows <= 0 || rank <= 0 || rank > 256 || k <= 0 || k > 16) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(dflash2_transition_scores_kernel, dim3(rows), dim3(k * k),
+                     0, stream, h, ids, vals, anchor, a, b, scores, rank, k);
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_dflash2_selector(
     const uint16_t* hidden,
     const uint16_t* hidden_projection,
@@ -780,10 +1093,11 @@ extern "C" int hipengine_dflash2_selector(
     int64_t threads,
     hipStream_t stream) {
   hipLaunchKernelGGL(dflash2_selector_proj_kernel,
-                     dim3(static_cast<unsigned int>(rows)),
-                     dim3(static_cast<unsigned int>(rank)),
+                     dim3(static_cast<unsigned int>(rows), static_cast<unsigned int>(rank)),
+                     dim3(32),
                      0, stream,
                      hidden, hidden_projection, h_scratch, rows, hidden_size, rank);
+  if (!path) return 0;  // Tree verification scores every predecessor separately.
   hipLaunchKernelGGL(dflash2_selector_walk_kernel,
                      dim3(1), dim3(32), 0, stream,
                      h_scratch, cand_ids, cand_vals, anchor_ids, codebook_a, codebook_b,

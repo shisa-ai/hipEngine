@@ -95,6 +95,36 @@ def _free(runtime, bufs):
         free(buf, runtime=runtime)
 
 
+@pytest.mark.parametrize('vocab', [31, 1024, 1025, 131072])
+def test_bf16_logit_argmax_matches_transformed_f32(_runtime, _lm_head_lib, vocab):
+    from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+    from hipengine.kernels.hip_gfx1100.linear.lm_head import (
+        argmax_bf16_logits_rows_i32, argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
+    )
+
+    rows = 16
+    x = np.random.default_rng(726).standard_normal((rows, vocab), dtype=np.float32)
+    x[:, 1] = x[:, -1] = 100
+    x[::2, 1] = 90  # Saturation can turn distinct logits into a tie.
+    bufs = []
+    try:
+        raw = _upload(_runtime, bufs, _to_bf16(x))
+        logits = _alloc(_runtime, bufs, x.nbytes)
+        size = rows * lm_head_argmax_stage1_blocks(vocab) * 4
+        scratch = [_alloc(_runtime, bufs, n) for n in (size, size, rows * 4, rows * 4)]
+        args = [buf.ptr for buf in scratch] + [rows, vocab]
+        kw = dict(library=_lm_head_lib, runtime=_runtime)
+        for scale, cap in ((1., 0.), (.5, 30.), (2., 1.), (-1., 3.)):
+            bf16_to_f32_logits(raw.ptr, logits.ptr, x.size, scale, cap, runtime=_runtime)
+            argmax_f32_rows_i32(logits.ptr, *args, **kw)
+            expected = [_download(_runtime, buf, (rows,), np.int32) for buf in scratch[2:]]
+            argmax_bf16_logits_rows_i32(raw.ptr, *args, scale=scale, cap=cap, **kw)
+            for buf, bits in zip(scratch[2:], expected):
+                np.testing.assert_array_equal(_download(_runtime, buf, (rows,), np.int32), bits)
+    finally:
+        _free(_runtime, bufs)
+
+
 # Representative verifier shapes plus the full-vocabulary B1 proposer shape.
 # The latter catches stage-1/block-count issues hidden by the old <=16K tests.
 _SHAPES = (

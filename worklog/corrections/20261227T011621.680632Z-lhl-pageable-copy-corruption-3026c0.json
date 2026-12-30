@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261227T011621.680632Z-lhl-pageable-copy-corruption-3026c0.md",
+  "sha256": "596805bb38aa7b4b153d1a5c86eecdb32875ca6d7e55e8996c141fbe9884956e",
+  "defects": [
+    "missing_required_sections"
+  ],
+  "reason": "The linked decision supplies Next.",
+  "base_commit": null,
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

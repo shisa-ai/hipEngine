@@ -9,11 +9,12 @@ advertises no performance claim and admits only raw greedy target top-1.
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import raise_if_generation_stop_requested
 from hipengine.generation.finish import hidden_tokens
 from hipengine.generation.laguna_gguf import (
     LagunaGGUFGenerator,
@@ -114,10 +115,9 @@ class LagunaDFlashTextProvider:
         self.target = target_generator
         self.config = config
         self.drafter_model = Path(config.draft_model).expanduser().resolve()
-        self._target_session: Any | None = None
-        self._drafter: LagunaDFlashResidentDrafter | None = None
-        self._cycle: LagunaDFlashResidentCycle | None = None
-        self._load_seconds: float | None = None
+        # A checked-out cycle belongs to exactly one request. Keep at most
+        # one idle set of target scratch, drafter weights and capture buffers.
+        self._idle: LagunaDFlashResidentCycle | None = None
         self._closed = False
         # Fail before the target loads. The drafter checks its own geometry
         # against the target, and the loader checks a repacked cache's source.
@@ -287,7 +287,10 @@ class LagunaDFlashTextProvider:
 
     def close(self) -> None:
         with self.target._lock:
-            self._close_locked(suppress_errors=False)
+            self._closed = True
+            idle, self._idle = self._idle, None
+            if idle is not None:
+                self._dispose(idle)
 
     def _record_output(
         self,
@@ -350,18 +353,16 @@ class LagunaDFlashTextProvider:
         prompt_ids: tuple[int, ...],
     ) -> Iterator[_DFlashTokenStep]:
         with self.target._lock:
-            self._prepare_locked()
-            assert self._target_session is not None
-            assert self._drafter is not None
-            assert self._cycle is not None
-            self._reset_locked()
+            cycle, load_seconds = self._acquire_locked()
+            completed = False
             prefill_started = time.perf_counter()
             counters = _DFlashCounters()
             generated: list[int] = []
             try:
-                raise_if_generation_deadline_expired(request)
-                result = self._cycle.prefill(prompt_ids)
-                self._target_session.runtime.device_synchronize()
+                raise_if_generation_stop_requested(request)
+                result = cycle.prefill(prompt_ids)
+                cycle.target.runtime.device_synchronize()
+                raise_if_generation_stop_requested(request)
                 prefill_seconds = time.perf_counter() - prefill_started
                 token_id = int(result.next_token_id)
                 generated.append(token_id)
@@ -380,19 +381,22 @@ class LagunaDFlashTextProvider:
                         finish=finish,
                         prefill_seconds=prefill_seconds,
                         counters=counters,
+                        load_seconds=load_seconds,
                     ),
                 )
                 if finish is not None:
+                    completed = True
                     return
                 root = token_id
                 stop_ids = self._cycle_stop_token_ids(request)
                 copies = CopyDrafts(prompt_ids, tokenizer=self.target.tokenizer)
                 while len(generated) < int(request.max_tokens):
-                    raise_if_generation_deadline_expired(request)
+                    raise_if_generation_stop_requested(request)
                     remaining = int(request.max_tokens) - len(generated)
                     cycle_started = time.perf_counter()
-                    cycle_result = self._run_cycle(self._cycle, copies, root, generated, remaining, stop_ids)
-                    self._target_session.runtime.device_synchronize()
+                    cycle_result = self._run_cycle(cycle, copies, root, generated, remaining, stop_ids)
+                    cycle.target.runtime.device_synchronize()
+                    raise_if_generation_stop_requested(request)
                     cycle_wall = time.perf_counter() - cycle_started
                     counters = counters.add_cycle(
                         cycle_result,
@@ -422,9 +426,11 @@ class LagunaDFlashTextProvider:
                                 finish=finish,
                                 prefill_seconds=prefill_seconds,
                                 counters=counters,
+                                load_seconds=load_seconds,
                             ),
                         )
                         if finish is not None:
+                            completed = True
                             return
                     next_token = cycle_result.target_result.next_token_id
                     if next_token is None:
@@ -433,7 +439,7 @@ class LagunaDFlashTextProvider:
                         )
                     root = int(next_token)
             finally:
-                self._reset_after_request_locked()
+                self._release_locked(cycle, completed=completed)
 
     def _run_cycle(self, cycle: LagunaDFlashResidentCycle, copies: CopyDrafts, root: int, generated, remaining: int, stop_ids):
         """Check copies of repeated text if there are enough of them, otherwise the drafter's tokens."""
@@ -468,6 +474,7 @@ class LagunaDFlashTextProvider:
         finish: FinishDetails | None,
         prefill_seconds: float,
         counters: _DFlashCounters,
+        load_seconds: float = 0.0,
     ) -> GenerationTelemetry:
         suppressed = 0 if finish is None else hidden_tokens(finish)
         diagnostics = {
@@ -504,7 +511,7 @@ class LagunaDFlashTextProvider:
                 "draft_commit_enqueue_ms": (
                     counters.draft_commit_enqueue_seconds * 1_000.0
                 ),
-                "provider_load_ms": float(self._load_seconds or 0.0) * 1_000.0,
+                "provider_load_ms": load_seconds * 1_000.0,
             },
             timing_scope="request",
             group_rows=1,
@@ -517,76 +524,47 @@ class LagunaDFlashTextProvider:
             diagnostics=diagnostics,
         )
 
-    def _prepare_locked(self) -> None:
+    def _acquire_locked(self) -> tuple[LagunaDFlashResidentCycle, float]:
         self._check_open()
-        if self._cycle is not None:
-            return
+        if self._idle is not None:
+            cycle, self._idle = self._idle, None
+            return cycle, 0.0
         started = time.perf_counter()
         self.target._prepare_locked()
-        target_session = self.target._open_session_locked()
-        drafter: LagunaDFlashResidentDrafter | None = None
-        cycle: LagunaDFlashResidentCycle | None = None
-        try:
+        with ExitStack() as cleanup:
+            session = self.target._open_session_locked()
+            cleanup.callback(session.close)
             drafter = LagunaDFlashResidentDrafter(
-                target_session,
-                self.drafter_model,
-                candidate_budget=LAGUNA_DFLASH_CANDIDATE_BUDGET,
-                top_k=1,
-                max_append_rows=64,
+                session, self.drafter_model,
+                candidate_budget=LAGUNA_DFLASH_CANDIDATE_BUDGET, top_k=1,
             )
-            cycle = LagunaDFlashResidentCycle(target_session, drafter)
-        except BaseException:
-            if cycle is not None:
-                cycle.close()
-            if drafter is not None:
-                drafter.close()
-            target_session.close()
-            raise
-        self._target_session = target_session
-        self._drafter = drafter
-        self._cycle = cycle
-        self._load_seconds = time.perf_counter() - started
+            cleanup.callback(drafter.close)
+            cycle = LagunaDFlashResidentCycle(session, drafter)
+            cleanup.pop_all()
+        return cycle, time.perf_counter() - started
 
-    def _reset_locked(self) -> None:
-        assert self._target_session is not None
-        assert self._drafter is not None
-        self._target_session.reset_state()
-        self._drafter.reset_state()
+    @staticmethod
+    def _dispose(cycle: LagunaDFlashResidentCycle) -> None:
+        with ExitStack() as cleanup:
+            cleanup.callback(cycle.target.close)
+            cleanup.callback(cycle.drafter.close)
+            cleanup.callback(cycle.close)
 
-    def _reset_after_request_locked(self) -> None:
-        if self._target_session is None or self._drafter is None:
-            return
-        if bool(getattr(self._target_session, "closed", False)) or bool(
-            getattr(self._drafter, "_closed", False)
-        ):
-            self._close_locked(suppress_errors=True)
+    def _release_locked(self, cycle: LagunaDFlashResidentCycle, *, completed: bool) -> None:
+        if not completed or self._closed or self._idle is not None:
+            self._dispose(cycle)
             return
         try:
-            self._reset_locked()
+            cycle.target.reset_state()
+            cycle.drafter.reset_state()
         except BaseException:
-            self._close_locked(suppress_errors=True)
+            self._dispose(cycle)
             raise
+        self._idle = cycle
 
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("Laguna DFlash public provider is closed")
-
-    def _close_locked(self, *, suppress_errors: bool) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        errors: list[BaseException] = []
-        for owner_name in ("_cycle", "_drafter", "_target_session"):
-            owner = getattr(self, owner_name)
-            setattr(self, owner_name, None)
-            if owner is None:
-                continue
-            try:
-                owner.close()
-            except BaseException as exc:  # pragma: no cover - defensive cleanup
-                errors.append(exc)
-        if errors and not suppress_errors:
-            raise errors[0]
 
 
 class _LagunaDFlashChild:
@@ -597,9 +575,8 @@ class _LagunaDFlashChild:
         self.request = request
         self.prompt_ids: tuple[int, ...] | None = None
         self.generated: list[int] = []
-        self.session = None
-        self.drafter = None
-        self.cycle = None
+        self.cycle: LagunaDFlashResidentCycle | None = None
+        self.load_seconds = 0.0
         self.prefilled = 0
         self.prefill_seconds = 0.0
         self.counters = _DFlashCounters()
@@ -614,7 +591,7 @@ class _LagunaDFlashChild:
         provider = self.provider
         with provider.target._lock:
             provider._check_open()
-            raise_if_generation_deadline_expired(self.request)
+            raise_if_generation_stop_requested(self.request)
             if self.started is None:
                 self.started = time.perf_counter()
                 self.prompt_ids = provider._prepare_request(self.request)
@@ -623,20 +600,16 @@ class _LagunaDFlashChild:
                 return self._output(FinishDetails(
                     reason="length", length_limit=0, sampler_mode="greedy_fast"))
             if self.cycle is None:
-                provider.target._prepare_locked()
-                self.session = provider.target._open_session_locked()
-                self.drafter = LagunaDFlashResidentDrafter(
-                    self.session, provider.drafter_model,
-                    candidate_budget=LAGUNA_DFLASH_CANDIDATE_BUDGET,
-                    top_k=1, max_append_rows=64,
-                )
-                self.cycle = LagunaDFlashResidentCycle(self.session, self.drafter)
+                self.cycle, self.load_seconds = provider._acquire_locked()
+                raise_if_generation_stop_requested(self.request)
             if self.prefilled < len(self.prompt_ids):
                 started = time.perf_counter()
-                result = self.cycle.prefill((self.prompt_ids[self.prefilled],))
-                self.session.runtime.device_synchronize()
+                chunk = self.prompt_ids[self.prefilled : self.prefilled + self.cycle.prefill_chunk_size]
+                result = self.cycle.prefill(chunk)
+                self.cycle.target.runtime.device_synchronize()
                 self.prefill_seconds += time.perf_counter() - started
-                self.prefilled += 1
+                self.prefilled += len(chunk)
+                raise_if_generation_stop_requested(self.request)
                 if self.prefilled < len(self.prompt_ids):
                     return None
                 visible = (int(result.next_token_id),)
@@ -649,7 +622,8 @@ class _LagunaDFlashChild:
                     self.cycle, self.copies, self.root, self.generated,
                     int(self.request.max_tokens) - len(self.generated),
                     provider._cycle_stop_token_ids(self.request))
-                self.session.runtime.device_synchronize()
+                self.cycle.target.runtime.device_synchronize()
+                raise_if_generation_stop_requested(self.request)
                 self.counters = self.counters.add_cycle(
                     result, wall_seconds=time.perf_counter() - started)
                 visible = tuple(int(token) for token in result.visible_output_ids)
@@ -672,7 +646,7 @@ class _LagunaDFlashChild:
             self.generated, finish, tokenizer=provider.target.tokenizer)
         telemetry = provider._telemetry(
             self.prompt_ids, self.generated, finish=finish,
-            prefill_seconds=self.prefill_seconds, counters=self.counters)
+            prefill_seconds=self.prefill_seconds, counters=self.counters, load_seconds=self.load_seconds)
         output = GenerationOutput(
             text=provider.target.tokenizer.decode(visible),
             generated_token_ids=tuple(self.generated), finish_details=finish,
@@ -682,22 +656,11 @@ class _LagunaDFlashChild:
         return output
 
     def close(self, *, reason: str) -> None:
-        del reason
-        if self.closed:
-            return
-        self.closed = True
-        errors = []
         with self.provider.target._lock:
-            for name in ("cycle", "drafter", "session"):
-                owner = getattr(self, name)
-                setattr(self, name, None)
-                if owner is not None:
-                    try:
-                        owner.close()
-                    except Exception as exc:
-                        errors.append(exc)
-        if errors:
-            raise errors[0]
+            self.closed = True
+            cycle, self.cycle = self.cycle, None
+            if cycle is not None:
+                self.provider._release_locked(cycle, completed=reason == "completed")
 
 
 def make_laguna_dflash_text_provider(

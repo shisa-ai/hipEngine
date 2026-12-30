@@ -3,15 +3,15 @@
 Capability-gated attachment: the draft artifact must declare the ``dflash``
 architecture with a hidden size matching the target and readable
 ``target_layers``/``block_size`` metadata — no model-name, path, or hash
-allowlists. The cycle is target-corrected greedy: draft a masked block, verify
+allowlists. The cycle is target-corrected: draft a masked block, verify
 it with one target forward, accept the matching prefix plus the corrected
-token, and roll both KV caches back to the committed length. Output is
-bit-identical to true greedy AR by construction (the exactness gate); the
-drafter only changes how many tokens each target forward commits.
+token, and roll both KV caches back to the committed length. Default greedy
+verification uses ordinary decode arithmetic. The fast profile can instead
+use INT8 activations for uniform Q4_K projections and discard the changed KV.
 
-Bring-up scope: greedy (temperature <= 0), one request, chain proposals.
-Sampled speculative acceptance is a named refusal until its rejection-sampling
-gate lands.
+One request. Adaptive greedy selectors can verify branches; fixed budgets,
+lookup hits, processed target draws and short tails use chain verification.
+Sample only reachable target rows, in ordinary decode order.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any, Iterator, Sequence
 
 import numpy as np
 
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import raise_if_generation_stop_requested
 from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
 from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
@@ -35,7 +35,8 @@ from hipengine.generation.registry import (
 from hipengine.kvcache.prompt_parts import CopiedRows
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.draft_policy import CopyDrafts
-from hipengine.generation.speculative_controls import ControlSupport
+from hipengine.generation.sampling import row_sampling_state, select_token
+from hipengine.generation.speculative_controls import ControlSupport, requested_controls
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -43,12 +44,15 @@ from hipengine.speculative.registry import (
 )
 
 MUSE_GLIMMER_DFLASH_EXECUTION_PATH = "muse_glimmer_dflash_block16_greedy"
+_PROCESSED_PATH = "muse_glimmer_dflash_block16_target_draws"
+_INT8_PATH = "muse_glimmer_dflash_uniform_int8"
 
 
 @dataclass
 class _CycleCounters:
     target_forwards: int = 0
     draft_forwards: int = 0
+    tree_forwards: int = 0
     lookup_forwards: int = 0
     lookup_accepted: int = 0
     proposed: int = 0
@@ -57,15 +61,18 @@ class _CycleCounters:
 
 
 def _inject_prompt_taps(
-    drafter: Any, window: int, prompt_length: int, taps: np.ndarray, begin: int,
+    drafter: Any, window: int, prompt_length: int, taps: np.ndarray | int, begin: int,
 ) -> None:
-    """Inject one prefill chunk's taps unless it lies before the last window."""
-    tokens = int(taps.shape[0]) if hasattr(taps, "shape") else len(taps)
+    """Inject host taps or a count of staged BF16 rows in the final window."""
+    tokens = taps if isinstance(taps, int) else len(taps)
     end = int(begin) + tokens
     if int(window) > 0 and int(prompt_length) - end > int(window):
         drafter.skip_to(end)
         return
-    drafter.inject(taps, begin)
+    if isinstance(taps, int):
+        drafter.inject_staged(tokens, begin)
+    else:
+        drafter.inject(taps, begin)
 
 
 class DrafterRows(CopiedRows):
@@ -137,9 +144,11 @@ class MuseGlimmerDFlashTextProvider:
     """DFlash owner for one Muse Glimmer target generator."""
 
     provider_name = "dflash"
-    # The cycle ends on EOS and stop ids and otherwise emits the target's argmax.
-    # It reuses the longest common prefix of the last request, not a named session.
-    controls = ControlSupport(("ignore_eos", "eos_token_id", "stop_token_ids"))
+    _finish_controls = ("ignore_eos", "eos_token_id", "stop_token_ids")
+    controls = ControlSupport(_finish_controls + (
+        "temperature", "seed", "row_seeds", "top_p", "top_k", "min_p", "logit_bias",
+        "repetition_penalty", "presence_penalty", "frequency_penalty", "suppress_token_ids",
+    ), processed=True)
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         if str(config.provider) != self.provider_name:
@@ -183,8 +192,9 @@ class MuseGlimmerDFlashTextProvider:
             )
         if dcfg.head_dim != session.config.head_dim:
             raise ValueError("draft head_dim does not match the target")
-        if max(dcfg.target_layers) > session.config.n_layers:
-            raise ValueError("draft target_layers exceed the target depth")
+        if (not dcfg.target_layers or len(set(dcfg.target_layers)) != len(dcfg.target_layers)
+                or min(dcfg.target_layers) < 0 or max(dcfg.target_layers) >= session.config.n_layers):
+            raise ValueError("draft target_layers must name distinct layer inputs within the target")
         if self.candidate_budget > dcfg.block_size - 1:
             raise ValueError(
                 f"candidate budget {self.candidate_budget} exceeds the trained "
@@ -271,21 +281,39 @@ class MuseGlimmerDFlashTextProvider:
             drafter.reset()
         self._drafter_tokens = np.asarray(tokens, dtype=np.int64).copy()
 
+    @property
+    def chooses_depth(self) -> bool:
+        """Only an unpinned request may spend extra rows on siblings or copies."""
+        return self.adaptive_depth and getattr(self.target, 'speculative_candidate_budget_is_default', True)
+
+    def _supports_tree(self, rows: int) -> bool:
+        cfg = self._dcfg
+        return self.chooses_depth and (cfg is None or (
+            cfg.selector_top_k > 1 and cfg.block_size >= rows and 1 <= len(cfg.target_layers) <= 5))
+
+    def _budget(self, integer: bool) -> int:
+        # One integer tile covers a pending root plus 15 proposals.
+        # Respect explicitly fixed widths and the trained block capacity.
+        budget = 15 if integer and self.chooses_depth else self.candidate_budget
+        return min(budget, self._dcfg.block_size - 1) if self._dcfg is not None else budget
+
     def capabilities(self) -> dict[str, Any]:
+        integer = bool(getattr(self.target, 'uniform_verify_variant', None))
+        tree = self._supports_tree(16 if integer else 8)
         return {
             "provider": self.provider_name,
             "attachment_mode": "independent",
-            "supported_modes": ["verify_chain"],
-            "tree_supported": False,
+            "supported_modes": ["verify_chain", "verify_tree"] if tree else ["verify_chain"],
+            "tree_supported": tree,
             "transaction_mode": "kv_truncate",
             "resource_ownership": "provider draft weights/KV; target session shared",
             "policy": "automatic",
             "streaming_compatible": True,
-            "candidate_budget": self.candidate_budget,
-            "adaptive_depth": self.adaptive_depth,
-            "exactness_mode": "target_corrected_greedy",
-            "execution_path": MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
-            "sampling": "greedy_only",
+            "candidate_budget": self._budget(integer),
+            "adaptive_depth": self.chooses_depth and not integer,
+            "exactness_mode": "uniform_int8_greedy" if integer else "target_corrected",
+            "execution_path": _INT8_PATH if integer else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
+            "sampling": "target_draws",
             **self.controls.as_capabilities(),
         }
 
@@ -317,10 +345,17 @@ class MuseGlimmerDFlashTextProvider:
         drafter = self._ensure_drafter()
         dcfg = self._dcfg
         tap_layers = dcfg.target_layers
+        verifier = getattr(session, '_int8_verify', None)
+        integer = verifier is not None
+        launches_before = session.verify_launches.copy() if integer else None
+        draft_options = {'verifier': verifier} if integer else {}
         depth_controller = AdaptiveDepthController(
-            enabled=self.adaptive_depth,
-            initial_budget=min(self.candidate_budget, dcfg.block_size - 1),
+            enabled=self.chooses_depth and not integer,
+            initial_budget=self._budget(integer),
             max_budget_cap=dcfg.block_size - 1,
+            # Seven proposals plus the pending root fit one exact rowtile.
+            # DFlash2 can exploit short copy runs before a timed probe settles.
+            full_accept_streak=2 if dcfg.is_dflash2 else None,
         )
         stop_ids = self.target.stop_ids(request)
         before = replace(self.counters)
@@ -335,17 +370,30 @@ class MuseGlimmerDFlashTextProvider:
         # remaining chunks contiguous.
         window = int(getattr(dcfg, "sliding_window", 0) or 0)
         prompt_length = len(prompt_ids)
+        def inject_prompt(taps, begin):
+            _inject_prompt_taps(drafter, window, prompt_length, taps, begin)
+
+        destination = drafter.tap_destination
+        staged = {'staged_sink': (destination, inject_prompt)} if destination is not None else {}
         logits, _ = session.prefill_with_taps(
-            prompt_ids, tap_layers,
-            tap_sink=lambda taps, begin: _inject_prompt_taps(
-                drafter, window, prompt_length, taps, begin,
-            ),
-            start=reused,
+            prompt_ids, tap_layers, tap_sink=inject_prompt, start=reused,
+            check_stop=lambda: raise_if_generation_stop_requested(request), **staged,
         )
         self.counters.target_forwards += 1
         length = len(prompt_ids)
         last_committed = prompt_ids[-1]
-        prev_argmax = int(np.argmax(logits))
+        processed = any(c not in self._finish_controls for c in requested_controls(request))
+        state = row_sampling_state(request, prompt_ids) if processed else None
+        sampler_mode = "greedy"
+
+        def draw(row):
+            nonlocal sampler_mode
+            selection = select_token(row, request, state)
+            if request.temperature > 0:
+                sampler_mode = selection.mode.value
+            return int(selection.token_id)
+
+        first = draw(logits) if processed else int(np.argmax(logits))
         # Deferred boundary token: the bonus/corrected token from the previous
         # cycle whose target KV is not yet written. It is processed as row 0 of
         # the next verify (amortized with the draft block) instead of a separate
@@ -353,9 +401,8 @@ class MuseGlimmerDFlashTextProvider:
         pending_root: int | None = None
 
         generated: list[int] = []
-        copies = CopyDrafts(prompt_ids, tokenizer=getattr(self.target, 'tokenizer', None))
-        # An explicit depth without adaptation bounds the copies too.
-        most_copied = dcfg.block_size - 1 if self.adaptive_depth else 0
+        copies = CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=getattr(self.target, 'tokenizer', None))
+        most_copied = dcfg.block_size - 1 if self.chooses_depth else 0
         finish_reason = "length"
         eos_token_id: int | None = None
 
@@ -369,38 +416,76 @@ class MuseGlimmerDFlashTextProvider:
 
         decode_started = time.perf_counter()
         self.last_prefill_seconds = decode_started - started
-        while len(generated) < request.max_tokens:
-            raise_if_generation_deadline_expired(request)
+        if integer:
+            # Prefill already selected this token. Its KV belongs to row zero
+            # of the first verification, just like later correction tokens.
+            raise_if_generation_stop_requested(request)
+            generated.append(first)
+            self.counters.committed += 1
+            pending_root = last_committed = first
+            _stop_check(first)
+        while finish_reason != "stop" and len(generated) < request.max_tokens:
+            raise_if_generation_stop_requested(request)
             cycle_start = time.perf_counter()
             root_rows = 1 if pending_root is not None else 0
             # Reserve one slot for the correction/bonus. A full draft may no
             # longer fit even though the request fits the target context.
             room = session.max_context - length - root_rows
+            if (integer and room >= 16 and len(generated) + 1 == request.max_tokens
+                    and self._supports_tree(16) and session.can_verify_tree(tap_layers, 16)):
+                # Only the root's causal prediction is visible. Reuse the full
+                # chain graph; the fast cleanup below discards all padded KV.
+                picks, _ = session.verify_greedy_with_taps(
+                    [pending_root] * 16, tap_layers, tap_destination=drafter.tap_destination,
+                )
+                self.counters.target_forwards += 1
+                self.counters.committed += 1
+                generated.append(int(picks[0]))
+                _stop_check(generated[-1])
+                break
             if room == 1:
                 if pending_root is not None:
-                    picks, taps = session.verify_greedy_with_taps([pending_root], tap_layers)
+                    verify = session.verify_with_taps if processed else session.verify_greedy_with_taps
+                    picks, taps = verify([pending_root], tap_layers)
                     self.counters.target_forwards += 1
                     drafter.inject(taps, length)
-                    prev_argmax = int(picks[0])
-                generated.append(prev_argmax)
+                    first = draw(picks[0]) if processed else int(picks[0])
+                generated.append(first)
                 self.counters.committed += 1
-                _stop_check(prev_argmax)
+                _stop_check(first)
                 break
             n_draft = min(depth_controller.begin_cycle(), room - 1)
-            # Copies come from committed text only, never from speculative KV.
-            copied = copies.propose(generated, max(n_draft, min(most_copied, room - 1)))
+            # A short match may replace the planned block, not widen it. A
+            # long match can skip the drafter and fill the whole verifier.
+            copied = copies.propose(generated, max(n_draft, min(most_copied, room - 1)), short_limit=n_draft)
             if len(copied) < n_draft:
                 copied = ()
+            tree = None
             if copied:
                 draft_ids = list(copied)
                 n_draft = len(draft_ids)
                 self.counters.lookup_forwards += 1
             else:
-                block = np.asarray(
-                    [last_committed] + [dcfg.mask_token_id] * n_draft,
-                    dtype=np.int64,
-                )
-                draft_ids = drafter.draft_block_ids(block)
+                # INT8 already pays for a full tile. Spend unused depth on
+                # siblings rather than applying the exact kernel's row cost.
+                rows = 16 if integer else 8
+                use_edges = (not processed and pending_root is not None and room >= rows
+                             and (n_draft == 15 if integer else n_draft <= 7)
+                             and self._supports_tree(rows) and session.can_verify_tree(tap_layers, rows))
+                width = rows - 1 if use_edges else n_draft
+                block = np.asarray([last_committed] + [dcfg.mask_token_id] * width, dtype=np.int64)
+                if use_edges:
+                    from hipengine.speculative.dflash2_tree import proposal_tree
+
+                    ids, scores = drafter.draft_block_edges(block, **draft_options)
+                    tree = proposal_tree(ids, scores, anchor=last_committed, position=length,
+                                         budget=width, calibrated=not integer, select=drafter.select_tree)
+                    draft_ids = list(tree.tokens[1:])
+                    n_draft = len(draft_ids)
+                    if tree.parent_rows == tuple(range(-1, n_draft)):
+                        tree = None  # No siblings: use the shared chain kernel.
+                else:
+                    draft_ids = drafter.draft_block_ids(block, **draft_options)
                 self.counters.draft_forwards += 1
             if len(draft_ids) != n_draft:
                 raise RuntimeError(
@@ -410,48 +495,50 @@ class MuseGlimmerDFlashTextProvider:
 
             # Verify the deferred root (if any) plus the draft block in one
             # forward. Row 0 of a pending-root verify writes the root's KV and
-            # yields its argmax (the prediction that accepts draft_ids[0]).
-            verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
-            vargmax, vtaps = session.verify_greedy_with_taps(
-                verify_ids, tap_layers, tap_destination=drafter.tap_destination,
-            )
-            self.counters.target_forwards += 1
-            if pending_root is None:
-                predictors = [prev_argmax] + [int(v) for v in vargmax[:-1]]
-                draft_base = length
+            # predicts draft_ids[0] under the target selection rule.
+            if tree is not None:
+                result = session.verify_tree_greedy(tree, tap_layers, drafter.tap_destination)
+                self.counters.tree_forwards += 1
+                accepted_ids = list(result.accepted_tokens[0])
+                corrected = int(result.next_tokens[0])
+                vtaps = None
             else:
-                predictors = [int(v) for v in vargmax[:-1]]
-                draft_base = length + 1
-            accepted = 0
-            while accepted < len(draft_ids) and draft_ids[accepted] == predictors[accepted]:
-                accepted += 1
-            self.counters.accepted += accepted
+                verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
+                if processed:
+                    rows, vtaps = session.verify_with_taps(verify_ids, tap_layers)
+                    # Never advance penalties or RNG for a rejected suffix.
+                    predictions = (draw(row) for row in rows)
+                else:
+                    picks, vtaps = session.verify_greedy_with_taps(
+                        verify_ids, tap_layers, tap_destination=drafter.tap_destination,
+                    )
+                    predictions = map(int, picks)
+                corrected = next(predictions) if root_rows else first
+                accepted_ids = []
+                for token in draft_ids:
+                    if (token != corrected or corrected in stop_ids
+                            or len(generated) + len(accepted_ids) + 1 >= request.max_tokens):
+                        break
+                    accepted_ids.append(token)
+                    corrected = next(predictions)
+                session.truncate(length + root_rows + len(accepted_ids))
+            self.counters.target_forwards += 1
+            accepted = len(accepted_ids)
             if copied:
                 copies.observe(accepted)
                 self.counters.lookup_accepted += accepted
             # The pending root and accepted candidates form a contiguous
             # prefix. Neither rejected rows nor the next root have valid taps.
             kept = root_rows + accepted
-            if vtaps is None:
-                drafter.inject_staged(kept, length)
-            else:
-                drafter.inject(vtaps[:kept], length)
-            if accepted < len(draft_ids):
-                corrected = predictors[accepted]
-                commit = draft_ids[:accepted] + [corrected]
-                # The verify row at the mismatch processed the rejected draft
-                # token; roll back to the accepted prefix and defer the
-                # corrected token to the next verify.
-                session.truncate(draft_base + accepted)
-                length = draft_base + accepted
-                pending_root = corrected
-                last_committed = corrected
-            else:
-                bonus = int(vargmax[-1])
-                commit = draft_ids + [bonus]
-                length = draft_base + len(draft_ids)
-                pending_root = bonus
-                last_committed = bonus
+            commit = accepted_ids + [corrected]
+            # Fast requests discard generated KV. No draft consumes the last block.
+            if not integer or len(generated) + len(commit) < request.max_tokens:
+                if vtaps is None:
+                    drafter.inject_staged(kept, length, **draft_options)
+                else:
+                    drafter.inject(vtaps[:kept], length)
+            length += kept
+            pending_root = last_committed = corrected
 
             depth_controller.record_cycle(
                 budget=n_draft,
@@ -460,6 +547,7 @@ class MuseGlimmerDFlashTextProvider:
                 accepted_tokens=accepted,
                 proposed_tokens=n_draft,
             )
+            start = len(generated)
             for token in commit:
                 if len(generated) >= request.max_tokens:
                     break
@@ -467,15 +555,24 @@ class MuseGlimmerDFlashTextProvider:
                 self.counters.committed += 1
                 if _stop_check(token):
                     break
+            # A tree can accept beyond a stop or the output limit. Only its
+            # returned prefix, never the correction, counts as drafted output.
+            self.counters.accepted += min(accepted, len(generated) - start)
             if finish_reason == "stop":
                 break
 
         # A block can verify past EOS or max_tokens. Do not expose those
         # accepted but unreturned rows to prefix reuse or snapshots.
-        rows = min(drafter.context_length, session.history.size, len(prompt_ids) + len(generated))
+        # A later ordinary request or snapshot must never inherit an INT8
+        # continuation. The prefill itself used the unchanged prompt route.
+        limit = len(prompt_ids) if integer else len(prompt_ids) + len(generated)
+        rows = min(drafter.context_length, session.history.size, limit)
         session.truncate(rows)
-        drafter.truncate(rows)
-        self._drafter_tokens = session.history[:rows].copy()
+        if integer and not drafter.can_resume(rows):
+            drafter.reset()
+        else:
+            drafter.truncate(rows)
+        self._drafter_tokens = session.history[:drafter.context_length].copy()
         text = self.target.tokenizer.decode(generated, skip_special=False)
         self.last_decode_seconds = time.perf_counter() - decode_started
         self.last_depth_summary = depth_controller.summary()
@@ -488,13 +585,15 @@ class MuseGlimmerDFlashTextProvider:
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
                 length_limit=request.max_tokens if finish_reason == "length" else None,
-                sampler_mode="greedy",
+                sampler_mode=sampler_mode,
                 phase="decode",
             ),
             telemetry=prefix_cache_telemetry(
                 mode=self.target.prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
-                execution_path=MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
+                verify_graph=session.verify_graph_stats(launches_before) if integer else None,
+                execution_path=(_INT8_PATH if integer else
+                                _PROCESSED_PATH if processed else MUSE_GLIMMER_DFLASH_EXECUTION_PATH),
                 drafts=self._draft_counts(before, len(generated)),
             ),
         )
@@ -521,6 +620,20 @@ class MuseGlimmerDFlashTextProvider:
         with self.target._lock:
             self.target._require_open()
             self.target._validate_prompt_length(len(prompt_ids), request.max_tokens)
+            raise_if_generation_stop_requested(request)
+            variant = getattr(self.target, 'uniform_verify_variant', None)
+            if variant and not any(c not in self._finish_controls for c in requested_controls(request)):
+                session = self.target._ensure_session()
+                with session.uniform_verification(variant):
+                    try:
+                        return [self._generate_row(request, prompt_ids)]
+                    except BaseException:
+                        self._drafter_tokens = self._drafter_tokens[:0]
+                        if self._drafter is not None:
+                            self._drafter.reset()
+                        if not getattr(session, '_decode_poisoned', False):
+                            session.reset()
+                        raise
             return [self._generate_row(request, prompt_ids)]
 
     def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:

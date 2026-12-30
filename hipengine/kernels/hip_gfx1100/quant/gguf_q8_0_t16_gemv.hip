@@ -1033,7 +1033,87 @@ int launch_triple_split_rowtile(const void* x,
   return hipGetLastError();
 }
 
+// Each block reads one T16 weight tile for all eight verification rows.
+// Four waves traverse K in the same order as the 128-thread decode kernel.
+template <bool TRIPLE>
+__global__ __launch_bounds__(128, 2) void q8_0_t16_split_rowtile8_gemv_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ a, const uint8_t* __restrict__ b, const uint8_t* __restrict__ c,
+    uint16_t* __restrict__ ya, uint16_t* __restrict__ yb, uint16_t* __restrict__ yc,
+    int in_features, int na, int nb, int nc) {
+  const int global_col = blockIdx.x * T16_COLS;
+  const bool third = TRIPLE && global_col >= na + nb;
+  const bool second = !third && global_col >= na;
+  const int col0 = global_col - (third ? na + nb : second ? na : 0);
+  const int n = third ? nc : second ? nb : na;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  const uint8_t* tiles = third ? c : second ? b : a;
+  uint16_t* y = third ? yc : second ? yb : ya;
+  const int blocks = in_features / Q8_0_BLOCK;
+  tiles += (col0 / T16_COLS) * blocks * T16_BLOCK_BYTES;
+  float acc[8][T16_COLS] = {};
+  using bytes16_t = int8_t __attribute__((ext_vector_type(16)));
+  for (int i = wave; i < blocks; i += 4) {
+    const uint8_t* tile = tiles + i * T16_BLOCK_BYTES;
+    const auto d = *reinterpret_cast<const half16_t*>(tile);
+    const auto q = *reinterpret_cast<const bytes16_t*>(tile + T16_D_BYTES + lane * T16_COLS);
+    float xv[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      xv[r] = bf16_bits_to_float(x[r * in_features + i * Q8_0_BLOCK + lane]);
+    }
+#pragma unroll
+    for (int j = 0; j < T16_COLS; ++j) {
+      const float w = float(d[j]) * float(q[j]);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) acc[r][j] += xv[r] * w;
+    }
+  }
+  __shared__ float partial[4][8 * T16_COLS];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+#pragma unroll
+    for (int j = 0; j < T16_COLS; ++j) {
+      GGUF_T16_WAVE_REDUCE(acc[r][j]);
+      if (lane == 0) partial[wave][r * T16_COLS + j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  // One thread per output, with the original wave summation order.
+  float total = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) total += partial[i][tid];
+  y[(tid / T16_COLS) * n + col0 + tid % T16_COLS] = float_to_bf16_bits(total);
+}
+
 }  // namespace
+
+extern "C" int hipengine_gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out(
+    const void* x, const void* a, const void* b, void* ya, void* yb,
+    int64_t rows, int64_t k, int64_t na, int64_t nb, int64_t threads, hipStream_t stream) {
+  if (!x || !a || !b || !ya || !yb || rows != 8 || k != 2048 || na != 8192 || nb != 4096 ||
+      threads != 128) return hipErrorInvalidValue;
+  hipLaunchKernelGGL((q8_0_t16_split_rowtile8_gemv_kernel<false>),
+                     dim3((na + nb) / T16_COLS), dim3(128), 0, stream,
+                     static_cast<const uint16_t*>(x), static_cast<const uint8_t*>(a),
+                     static_cast<const uint8_t*>(b), nullptr, static_cast<uint16_t*>(ya),
+                     static_cast<uint16_t*>(yb), nullptr, k, na, nb, 0);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out(
+    const void* x, const void* a, const void* b, const void* c, void* ya, void* yb, void* yc,
+    int64_t rows, int64_t k, int64_t na, int64_t nb, int64_t nc, int64_t threads, hipStream_t stream) {
+  if (!x || !a || !b || !c || !ya || !yb || !yc || rows != 8 || k != 2048 || na != 8192 ||
+      nb != 512 || nc != 512 || threads != 128) return hipErrorInvalidValue;
+  hipLaunchKernelGGL((q8_0_t16_split_rowtile8_gemv_kernel<true>),
+                     dim3((na + nb + nc) / T16_COLS), dim3(128), 0, stream,
+                     static_cast<const uint16_t*>(x), static_cast<const uint8_t*>(a),
+                     static_cast<const uint8_t*>(b), static_cast<const uint8_t*>(c),
+                     static_cast<uint16_t*>(ya), static_cast<uint16_t*>(yb),
+                     static_cast<uint16_t*>(yc), k, na, nb, nc);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q8_0_t16_gemv_decode_bf16_bf16_out(
     const void* x, const void* tiles, void* out, int64_t rows, int64_t in_features,

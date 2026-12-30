@@ -27,7 +27,7 @@ from hipengine.chat.muse_glimmer import (
     muse_reasoning_effort,
     render_muse_glimmer_chat, render_muse_glimmer_template,
 )
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import raise_if_generation_stop_requested
 from hipengine.generation.muse_glimmer_multimodal import (
     expand_muse_glimmer_images, muse_glimmer_image_text, muse_glimmer_media_images,
 )
@@ -106,6 +106,7 @@ class MuseGlimmerGGUFGenerator:
     supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
+    uniform_verify_variant: str | None = None
 
     def __post_init__(self) -> None:
         self.model_path = Path(self.weight_index.path).expanduser().resolve()
@@ -408,7 +409,12 @@ class MuseGlimmerGGUFGenerator:
             return self._session
         started = time.perf_counter()
         reader = GGUFReader(self.model_path)
-        loaded = materialize_muse_glimmer_weights(reader, backend=self.backend)
+        # Compact tiles save a transpose during INT8 verification but cost
+        # single-token throughput. Keep ordinary-only loads on T16.
+        loaded = materialize_muse_glimmer_weights(
+            reader, backend=self.backend,
+            compact_uniform=self.supports_speculative and self.uniform_verify_variant is not None,
+        )
         try:
             session = MuseGlimmerResidentSession(
                 loaded, max_context=self.context_length,
@@ -429,12 +435,16 @@ class MuseGlimmerGGUFGenerator:
             if self._closed:
                 return
             self._closed = True
-            # Last to first, and a step that fails does not keep the others from running.
+            # Weights are graph pointees. If retirement fails, do not free
+            # them, even though unrelated owners still need to close.
+            def close_target(session, loaded):
+                if session is not None:
+                    session.close()
+                if loaded is not None:
+                    loaded.free()
+
             with ExitStack() as steps:
-                if self._loaded is not None:
-                    steps.callback(self._loaded.free)
-                if self._session is not None:
-                    steps.callback(self._session.close)
+                steps.callback(close_target, self._session, self._loaded)
                 steps.callback(self._reuse.close)
                 if self._vision_runner is not None:
                     steps.callback(self._vision_runner.close)
@@ -464,7 +474,7 @@ class MuseGlimmerGGUFGenerator:
             session = self._ensure_session()
             outputs: list[GenerationOutput] = []
             for row_index in range(len(request.prompts)):
-                raise_if_generation_deadline_expired(request)
+                raise_if_generation_stop_requested(request)
                 outputs.append(
                     self._generate_row(session, request, row_index, prompt_ids[row_index])
                 )
@@ -502,7 +512,9 @@ class MuseGlimmerGGUFGenerator:
             self.config.n_embd, self._recent_images,
         )):
             reused = self.prefix_reuse_start(session, prompt_ids)
-            row_logits = np.asarray(session.prefill(prompt_ids, start=reused), dtype=np.float32)
+            row_logits = np.asarray(session.prefill(
+                prompt_ids, start=reused, check_stop=lambda: raise_if_generation_stop_requested(request),
+            ), dtype=np.float32)
 
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
@@ -519,7 +531,7 @@ class MuseGlimmerGGUFGenerator:
         self.last_prefill_seconds = decode_started - started
         before = session.decode_launches.copy()
         for step in range(request.max_tokens):
-            raise_if_generation_deadline_expired(request)
+            raise_if_generation_stop_requested(request)
             selection = select_token(
                 row_logits,
                 request,
@@ -647,7 +659,8 @@ class MuseGlimmerGGUFGenerator:
 
 def prefix_cache_telemetry(
     *, mode: str, prompt_tokens: int, generated_tokens: int, reused_tokens: int,
-    execution_path: str, decode_graph: dict | None = None, drafts: dict | None = None,
+    execution_path: str, decode_graph: dict | None = None, verify_graph: dict | None = None,
+    drafts: dict | None = None,
 ) -> GenerationTelemetry:
     """Per-request prefix-cache block (``usage.prompt_tokens_details.cached_tokens``)."""
 
@@ -661,6 +674,7 @@ def prefix_cache_telemetry(
         event="generation_complete",
         diagnostics={
             **({'decode_graph': decode_graph} if decode_graph is not None else {}),
+            **({'verify_graph': verify_graph} if verify_graph is not None else {}),
             **({'specdec2_mtp2': drafts} if drafts is not None else {}),
             "prefix_cache": prefix_cache_diagnostics(
                 mode=mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
@@ -733,7 +747,7 @@ def make_muse_glimmer_gguf_generator_gfx1100(
 
 
 def register_muse_glimmer_profiles() -> None:
-    """Same attention and KV in both plans; only the AR graph transport differs."""
+    """Bind AR graph transport and speculative projection arithmetic by scope."""
     from hipengine.execution_profiles import (
         RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -748,6 +762,44 @@ def register_muse_glimmer_profiles() -> None:
     if not is_registered(KernelKey(backend, 'attention_decode', 'bf16', variant)):
         register_muse_glimmer_decode_attention_kernels()
     registered = registered_runtime_profile_keys()
+    # The fast verifier changes greedy sequences. Strict and production
+    # preserve Glimmer's exact AR contract; the draft opts into fast arithmetic
+    # only for raw greedy requests, never for seeded target draws.
+    from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv, gguf_q4_k_uniform
+    from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
+
+    exact = 'dense_rowtile_gemv_bf16_bf16_out'
+    quant = 'gguf_q4_k_t16_v1'
+    if not is_registered(KernelKey('hip_gfx1100', 'linear', quant, exact)):
+        gguf_t16_selected_gemv.register_gguf_t16_selected_gemv_kernels()
+
+    def bind_fast(generator, resolution):
+        generator.uniform_verify_variant = next(
+            item['selected_variant'] for item in resolution.manifest['selections']
+            if item['scope'] == 'dflash_uniform_verify'
+        )
+
+    identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1100', quant=_MUSE_GLIMMER_QUANT)
+    for profile in ('strict', 'production', 'fast'):
+        if RuntimeProfileKey(**identity, profile=profile) in registered:
+            continue
+        fast = profile == 'fast'
+        fallback = None if profile == 'strict' else exact
+        # A scope has one storage key across profiles. The compact fallback
+        # must read compact tiles, including for target draws on a fast load.
+        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
+            selections=(
+                VariantSelection('linear', 'dflash_uniform_verify',
+                                 gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
+                                 fallback, registry_quant=UNIFORM_WMMA),
+                VariantSelection('linear', 'dflash_uniform_t16_verify',
+                                 gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact,
+                                 fallback, registry_quant=quant),
+                VariantSelection('linear', 'dflash_t16_verify', exact, fallback, registry_quant=quant),
+            ),
+            kv_policy='contiguous_bf16', graph_policy='pm4_tree16' if fast else 'hipgraph',
+            factory=make_muse_glimmer_gguf_generator_gfx1100, binder=bind_fast if fast else None,
+        ))
     identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
     for profile in ('strict', 'fast', 'production'):
         if RuntimeProfileKey(**identity, profile=profile) in registered:
