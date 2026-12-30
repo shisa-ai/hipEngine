@@ -281,15 +281,20 @@ class MuseGlimmerDFlashTextProvider:
             drafter.reset()
         self._drafter_tokens = np.asarray(tokens, dtype=np.int64).copy()
 
+    @property
+    def chooses_depth(self) -> bool:
+        """Only an unpinned request may spend extra rows on siblings or copies."""
+        return self.adaptive_depth and getattr(self.target, 'speculative_candidate_budget_is_default', True)
+
     def _supports_tree(self, rows: int) -> bool:
         cfg = self._dcfg
-        return self.adaptive_depth and (cfg is None or (
+        return self.chooses_depth and (cfg is None or (
             cfg.selector_top_k > 1 and cfg.block_size >= rows and 1 <= len(cfg.target_layers) <= 5))
 
     def _budget(self, integer: bool) -> int:
         # One integer tile covers a pending root plus 15 proposals.
         # Respect explicitly fixed widths and the trained block capacity.
-        budget = 15 if integer and self.adaptive_depth else self.candidate_budget
+        budget = 15 if integer and self.chooses_depth else self.candidate_budget
         return min(budget, self._dcfg.block_size - 1) if self._dcfg is not None else budget
 
     def capabilities(self) -> dict[str, Any]:
@@ -305,7 +310,7 @@ class MuseGlimmerDFlashTextProvider:
             "policy": "automatic",
             "streaming_compatible": True,
             "candidate_budget": self._budget(integer),
-            "adaptive_depth": self.adaptive_depth and not integer,
+            "adaptive_depth": self.chooses_depth and not integer,
             "exactness_mode": "uniform_int8_greedy" if integer else "target_corrected",
             "execution_path": _INT8_PATH if integer else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
             "sampling": "target_draws",
@@ -345,7 +350,7 @@ class MuseGlimmerDFlashTextProvider:
         launches_before = session.verify_launches.copy() if integer else None
         draft_options = {'verifier': verifier} if integer else {}
         depth_controller = AdaptiveDepthController(
-            enabled=self.adaptive_depth and not integer,
+            enabled=self.chooses_depth and not integer,
             initial_budget=self._budget(integer),
             max_budget_cap=dcfg.block_size - 1,
             # Seven proposals plus the pending root fit one exact rowtile.
@@ -397,8 +402,7 @@ class MuseGlimmerDFlashTextProvider:
 
         generated: list[int] = []
         copies = CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=getattr(self.target, 'tokenizer', None))
-        # An explicit depth without adaptation bounds the copies too.
-        most_copied = dcfg.block_size - 1 if self.adaptive_depth else 0
+        most_copied = dcfg.block_size - 1 if self.chooses_depth else 0
         finish_reason = "length"
         eos_token_id: int | None = None
 

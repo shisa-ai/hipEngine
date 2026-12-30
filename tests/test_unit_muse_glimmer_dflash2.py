@@ -522,6 +522,46 @@ def test_fast_tree_reports_only_visible_drafts_and_request_launches(monkeypatch,
         }
 
 
+@pytest.mark.parametrize('integer', [False, True])
+@pytest.mark.parametrize('depth', [1, 4, 7, 15])
+def test_configured_depth_bounds_muse_drafts_and_copies(monkeypatch, tmp_path, integer, depth):
+    from tests.support.speculative_contract import muse, request_for
+
+    case = muse(monkeypatch, tmp_path)
+    provider, session = case.provider, case.generator._ensure_session()
+    case.generator.speculative_candidate_budget_is_default = False
+    case.generator.uniform_verify_variant = 'uniform_int8_bf16' if integer else None
+    provider.candidate_budget = depth
+    provider._dcfg.block_size, provider._dcfg.selector_top_k = 16, 2
+    provider._dcfg.is_dflash2 = True
+    assert provider.capabilities()['candidate_budget'] == depth
+    assert not provider.capabilities()['tree_supported']
+    if integer:
+        from contextlib import nullcontext
+        session._int8_verify = object()
+        session.uniform_verification = lambda variant: nullcontext()
+        session.verify_launches = {}
+        session.verify_graph_stats = lambda start: {}
+    seen = []
+    # A unique continuation leaves room for the whole copy after each match.
+    prompt = tuple(range(32, 128))
+    session.prefill_with_taps = lambda *a, **kw: (np.eye(1, 256, prompt[0])[0], None)
+    session.verify_greedy_with_taps = lambda ids, *a, **kw: ([t + 1 for t in ids], np.zeros((len(ids), 1)))
+
+    def propose(block, **kwargs):
+        seen.append(len(block) - 1)
+        start = 0 if block[0] == prompt[-1] else prompt.index(block[0]) + 1
+        return list(prompt[start:start + seen[-1]])
+
+    provider._drafter.draft_block_ids = propose
+    output = case.generate(request_for(prompt=prompt, max_tokens=80, ignore_eos=True))
+    assert output.generated_token_ids == prompt[:80]
+    assert seen and set(seen) == {depth}
+    assert provider.counters.lookup_forwards > 0
+    counts = output.telemetry.diagnostics['specdec2_mtp2']
+    assert counts['generated_draft_tokens'] == counts['cycles'] * depth
+
+
 def test_upload_glimmer_tensor_bf16_uses_dense_bf16_layout() -> None:
     from hipengine.loading.materialize import DeviceWeightMap
     from hipengine.loading.muse_glimmer_gguf import upload_glimmer_tensor

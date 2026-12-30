@@ -76,7 +76,7 @@ not been measured with it.
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 16 rows |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
-| Muse Glimmer DFlash | up to 15 | adapts to acceptance |
+| Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `fast` greedy uses 15 when the block allows it. An explicit budget fixes the depth on both. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | none: the target checks one row at a time, so a copy saves only the draft | fixed |
 | PARO MTP | none: its session holds four checked rows, and its checks can already choose other tokens than single steps do, so deeper ones need a quality check first | fixed, up to 3 |

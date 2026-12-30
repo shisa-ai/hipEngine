@@ -657,6 +657,32 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
     assert native.closed and context.closed and not context.children
 
 
+@pytest.mark.parametrize('profile', ['production', 'fast'])
+def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch, profile):
+    from contextlib import closing
+    from hipengine import LLM, SamplingParams
+
+    if hip_test_target_arch != 'gfx1100' or not TARGET.exists() or not DRAFT.exists():
+        pytest.skip('requires gfx1100 and local Glimmer 1.5 target and draft')
+    with closing(LLM(str(TARGET), backend='hip_gfx1100', execution_profile=profile,
+                     draft_model=str(DRAFT), speculative_candidate_budget=4, max_sequence_length=2048)) as llm:
+        provider = llm._get_text_generator()._speculative_provider
+        caps = llm.speculative_capabilities
+        assert caps['candidate_budget'] == 4 and not caps['tree_supported'] and not caps['adaptive_depth']
+        source = ' '.join(f'item_{i:03d}' for i in range(40))
+        prompt = f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n'
+        params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True)
+        out, = llm.generate_speculative_detailed([prompt], params)
+        assert ('uniform_int8' in out.telemetry.decode_state.execution_path) == (profile == 'fast')
+        counts = out.telemetry.diagnostics['specdec2_mtp2']
+        assert provider.counters.lookup_forwards and provider.counters.draft_forwards
+        assert not provider.counters.tree_forwards
+        assert counts['generated_draft_tokens'] == 4 * counts['cycles']
+        again, = llm.generate_speculative_detailed([prompt], params)
+        assert again.generated_token_ids == out.generated_token_ids
+        assert again.telemetry.diagnostics['specdec2_mtp2'] == counts
+
+
 def test_public_llm_surface_uses_dflash2_provider() -> None:
     if not TARGET.exists() or not DRAFT.exists():
         pytest.skip("local Muse Glimmer 1.5 artifacts not found")
