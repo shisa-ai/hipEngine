@@ -60,9 +60,11 @@ request that just finished takes none. When these rows fill the pass, even a
 fixed-depth request skips its drafter. It still commits the target step and
 catches up from the target's hidden rows or taps before it drafts again.
 
-A drafter with a large vocabulary should score only the common part of it while
-the recent text stays there. The Qwen4 MTP head and Qwen4 DFlash2 score the first
-98,304 of 248,320 tokens (`prepare_draft_vocabulary`).
+The Qwen4 MTP head and Qwen4 DFlash2 can score the first 98,304 of 248,320
+tokens while recent text stays in that part of the vocabulary
+(`prepare_draft_vocabulary`). Check the number of target rounds before using
+that cutoff elsewhere. [On Glimmer](../campaigns/GFX1100-GLIMMER-CITRI.md#recheck-the-merged-glimmer-baseline),
+it made each round cheaper but increased total generation time.
 
 Start with `ChainPolicy()` and tune it on prompts that are not in the report.
 A check that costs little for each more row wants lower thresholds.

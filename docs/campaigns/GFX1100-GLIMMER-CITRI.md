@@ -463,12 +463,21 @@ The four-token limit prevented copies from replacing longer drafts. With the pla
 
 On the 39 matched requests the integrated INT8 path took 42.387 s versus 41.887 s for Citri. Both took 1,140 rounds. Decode was **141.55 vs 145.19 tokens/s**, or 30.935 vs 30.160 ms/round. This is a new hipEngine measurement against the same Citri run, not a new XTX or gfx1151 result.
 
-**Priorities after integration:**
+### Reserve verification rows before drafting
 
-1. Check the space available before drafting. Qwen4 shares target rows between requests. Glimmer owns one request, so its limits are the configured budget, remaining context and block capacity. Do not apply the 8060S batch cost model to Glimmer's fixed-price INT8 tile.
-2. Finish the exact INT8 preparation trial across all producers. The shared DFlash2 translation unit changed at the merge, so rebuild the control and variants together.
-3. Test the [shared vocabulary rule](../../hipengine/speculative/draft_vocab.py) on the Glimmer draft head only. Count how often committed text qualifies, then measure any change in target rounds, especially on Japanese. The new eight-query window kernel does not replace Glimmer's sixteen-row tree.
-4. Test overlap in the fused normalization and the two-wave tree on long answers. Keep long-context comparisons separate from the short suite.
+Glimmer checks one request at a time. `13903cc4c2` respects an explicit depth for both neural and copied proposals. Only automatic depth can spend unused capacity on siblings. The fixed-depth live test repeats the same request with four candidates. Glimmer retains its sixteen-row INT8 tile rather than borrowing the 8060S batch cost model or the eight-query window kernel.
+
+Qwen4 shares rows across requests. `42bf81c8d3` counts roots after finished peers leave and skips proposals that cannot win a row. On the [16-request W7900 workload](../../benchmarks/experiments/2026-12-30-qwen4-full-check-MAXsFF8YTtC0.md), each drafter made 1,197 calls on full passes before the change and none after. Neither version checked a proposal on those passes. Median wall fell from 9.261 to 6.794 s for DFlash2 and from 8.687 to 6.664 s for MTP. Arrival order and some outputs varied. Separate fixed-schedule runs matched output IDs, checked and accepted counts, and committed rows, including after slot reuse. These gains are against the old fixed-depth scheduler, not against plain decoding or automatic depth.
+
+### Recheck the merged Glimmer baseline
+
+On the W7900, the [uncached workload](#reproduce-the-uncached-hipengine-workload) took **43.796 s** with `fast` and **91.028 s** with the exact verifier. The corresponding median passes took 14.587 and 30.323 s. IDs and schedules matched the integrated policy on all warmup and timed requests. Peak tracked allocation was 17,527,548,036 bytes.
+
+On the 39 matched requests, `fast` took **42.356 s vs 41.887 s for Citri** (1.12% longer). The engines used 1,140 rounds each but produced different text. hipEngine spent 0.927 s more in decode and 0.458 s less outside decode. Decode was 141.38 vs 145.19 tokens/s, or 30.974 vs 30.160 ms/round. Citri is the same unpatched W7900 control as above.
+
+**Keep division in INT8 preparation.** A plain reciprocal changed 6,960 rounded codes. A [corrected quotient](../../benchmarks/experiments/2026-12-30-glimmer-reciprocal-85T13P8l6fzN.md) and a [two-term scale](../../benchmarks/experiments/2026-12-30-glimmer-scale-pair-EFlpL5mcxBhD.md) both matched the original after retaining division for waves with nonfinite inputs. Neither was faster: 43.786 → 43.900 and 43.887 s. The warm code trace put the original preparation kernels at 1.721 ms/round, including 1.006 ms in normalization. At this baseline, a uniform saving of about 0.111 ms/round would clear the 0.30% timing floor.
+
+**Keep the full draft vocabulary over the [shared prefix](../../benchmarks/experiments/2026-12-30-glimmer-draft-prefix-6CqpHbD6q9Wu.md).** The rule qualified 136 of 368 neural calls in a control pass. Scoring 98,304 of 202,048 rows on eligible calls cut decode time per round from 30.901 to 30.700 ms but added 39 rounds. All 42 outputs matched. Wall rose from 43.836 to 44.797 s, including 31.324 → 31.979 s on held-out prompts. Glimmer's control tokens start at 200,000, outside this prefix.
 
 ### Reproduce the uncached hipEngine workload
 
