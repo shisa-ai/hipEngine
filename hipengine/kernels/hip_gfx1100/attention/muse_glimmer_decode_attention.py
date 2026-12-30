@@ -17,6 +17,7 @@ from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
+DRAFT_ROPE_VARIANT = 'muse_glimmer_draft_kv'
 _SOURCE = Path(__file__).with_suffix('.hip')
 _P, _I64, _F = ctypes.c_void_p, ctypes.c_int64, ctypes.c_float
 
@@ -156,6 +157,35 @@ def muse_glimmer_qk_norm_rope_kv_append(
     )))
 
 
+def muse_glimmer_draft_rope_kv_append(
+    q_ptr: int, k_ptr: int, v_ptr: int, q_weight_ptr: int, k_weight_ptr: int,
+    cos_ptr: int, sin_ptr: int, q_out_ptr: int, k_cache_ptr: int, v_cache_ptr: int,
+    *, eps: float, n_q_heads: int, n_kv_heads: int, head_dim: int,
+    position_offset: int, max_positions: int, tokens: int, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime=None,
+) -> None:
+    """Normalize and rotate a draft block, writing into already reserved K/V slices.
+
+    ``position_offset`` selects absolute table rows, even after cache compaction.
+    Injection supplies zero Q heads and null query pointers. Otherwise ``q_out_ptr``
+    must be disjoint from the input: each thread reads its rotary partner too.
+    """
+    if tokens <= 0 or not 0 <= position_offset <= max_positions - tokens:
+        raise ValueError('draft rotary positions exceed the table')
+    if n_q_heads < 0 or (n_q_heads and (not q_ptr or not q_weight_ptr or not q_out_ptr or q_ptr == q_out_ptr)):
+        raise ValueError('expected separate draft query input and output or zero query heads')
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library or _library(), 'hipengine_muse_glimmer_draft_rope_kv_append',
+        (_P,) * 10 + (_F,) + (_I64,) * 6 + (_P,), ctypes.c_int,
+    )
+    runtime.check(int(fn(
+        q_ptr, k_ptr, v_ptr, q_weight_ptr, k_weight_ptr, cos_ptr, sin_ptr, q_out_ptr,
+        k_cache_ptr, v_cache_ptr, float(eps), n_q_heads, n_kv_heads, head_dim,
+        position_offset, max_positions, tokens, stream,
+    )))
+
+
 def muse_glimmer_add_rmsnorm_rmsnorm(
     branch_ptr: int, residual_ptr: int, post_weight_ptr: int, pre_weight_ptr: int,
     residual_out_ptr: int, normed_out_ptr: int, *, rows: int, hidden_size: int,
@@ -185,6 +215,8 @@ def register_muse_glimmer_decode_attention_kernels():
     register(KernelKey('hip_gfx1100', 'attention_decode', 'bf16', 'muse_glimmer_gated_int8'),
              muse_glimmer_attention_int8, replace=True)
     for backend in ('hip_gfx1100', 'hip_gfx1151'):
+        register(KernelKey(backend, 'dflash_head_rmsnorm_rotary', 'bf16', DRAFT_ROPE_VARIANT),
+                 muse_glimmer_draft_rope_kv_append, replace=True)
         register(KernelKey(backend, 'attention_decode', 'bf16', 'muse_glimmer_shared'),
                  muse_glimmer_decode_attention_shared, replace=True)
 

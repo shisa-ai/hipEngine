@@ -526,6 +526,7 @@ extern "C" int hipengine_muse_glimmer_kv_append(
 // the cache rows are bit-identical to the seven-launch chain it replaces.
 #define GLIMMER_QK_ROPE_THREADS 256
 
+template<bool Draft>
 __global__ __launch_bounds__(GLIMMER_QK_ROPE_THREADS)
 void muse_glimmer_qk_norm_rope_kv_append_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
@@ -534,17 +535,16 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
     const float* __restrict__ sin_table, const int64_t* __restrict__ pos,
     uint16_t* __restrict__ q_out, uint16_t* __restrict__ k_cache,
     uint16_t* __restrict__ v_cache, float eps, int64_t n_q_heads,
-    int64_t n_kv_heads, int64_t head_dim, int64_t max_positions, int tree) {
+    int64_t n_kv_heads, int64_t head_dim, int64_t max_positions, int tree,
+    int64_t position_offset) {
   __shared__ float partial[GLIMMER_QK_ROPE_THREADS];
   const int64_t head = blockIdx.x;
-  // blockIdx.y selects the block row; tokens==1 keeps blockIdx.y==0 so the
-  // rows-1 decode launch is unchanged. Each row runs the identical per-head
-  // chain at its own position, so multi-row output equals the rows-1 kernel
-  // applied per row bit-for-bit.
+  // The target graph reads device positions. The draft already points at
+  // the reserved cache slice; only its rotary tables use absolute positions.
   const int64_t row = blockIdx.y;
   const int tid = threadIdx.x;
-  const int64_t position = pos[row];
-  const int64_t slot = tree ? pos[0] + row : position;
+  const int64_t position = Draft ? position_offset + row : pos[row];
+  const int64_t slot = Draft ? row : (tree ? pos[0] + row : position);
   if (position < 0 || position >= max_positions || slot < 0 || slot >= max_positions) return;
   const int64_t kv_dim = n_kv_heads * head_dim;
   const int64_t q_dim = n_q_heads * head_dim;
@@ -599,9 +599,29 @@ extern "C" int hipengine_muse_glimmer_qk_norm_rope_kv_append(
   }
   const dim3 grid(static_cast<unsigned int>(n_q_heads + n_kv_heads + 1),
                   static_cast<unsigned int>(tokens));
-  muse_glimmer_qk_norm_rope_kv_append_kernel<<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
+  muse_glimmer_qk_norm_rope_kv_append_kernel<false><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
       q, k, v, q_weight, k_weight, cos_table, sin_table, pos, q_out, k_cache, v_cache, eps,
-      n_q_heads, n_kv_heads, head_dim, max_positions, tree);
+      n_q_heads, n_kv_heads, head_dim, max_positions, tree, 0);
+  return static_cast<int>(hipGetLastError());
+}
+
+// Injecting target features has no query heads. Launch only K and V blocks
+// in that case, with exactly the same K reduction as a regular draft block.
+extern "C" int hipengine_muse_glimmer_draft_rope_kv_append(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* q_weight,
+    const float* k_weight, const float* cos_table, const float* sin_table,
+    uint16_t* q_out, uint16_t* k_cache, uint16_t* v_cache, float eps,
+    int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, int64_t position_offset,
+    int64_t max_positions, int64_t tokens, hipStream_t stream) {
+  if (!k || !v || !k_weight || !cos_table || !sin_table || !k_cache || !v_cache ||
+      n_q_heads < 0 || (n_q_heads && (!q || !q_weight || !q_out || q == q_out)) ||
+      n_kv_heads <= 0 || head_dim <= 0 || head_dim % 2 || position_offset < 0 ||
+      tokens <= 0 || max_positions < tokens || position_offset > max_positions - tokens)
+    return hipErrorInvalidValue;
+  const dim3 grid(n_q_heads + n_kv_heads + 1, tokens);
+  muse_glimmer_qk_norm_rope_kv_append_kernel<true><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
+      q, k, v, q_weight, k_weight, cos_table, sin_table, nullptr, q_out, k_cache, v_cache, eps,
+      n_q_heads, n_kv_heads, head_dim, max_positions, 0, position_offset);
   return static_cast<int>(hipGetLastError());
 }
 

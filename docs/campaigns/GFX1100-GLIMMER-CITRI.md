@@ -269,6 +269,25 @@ The installed change won all six alternating passes: 45.623 → 45.419 s, then 4
 
 On the 39 matched requests, the W7900 ran at **136.31 decode tokens/s** vs Citri's 145.19. Both needed 1,140 rounds. At 32.124 vs 30.160 ms per round, hipEngine took 2.239 s longer in decode but saved 0.173 s outside decode. Total wall time was 43.953 vs 41.887 s, a 4.93% gap. The engines produced different text.
 
+### Combine draft head normalization, rotary and cache writes
+
+The [earlier direct-write trial](../../benchmarks/experiments/2026-12-29-glimmer-directkv-2Fyls4sMWWyc.md) saved copies but still converted the projections to FP32 and back. The new kernel reads BF16, uses the target's FP32 reduction and writes each key and value directly into the cache. The reserved slot moves when the cache slides, but the rotary table index stays absolute. Injecting target features needs no query heads.
+
+| Where the draft uses the kernel | Wall (s) | Decode ms/round |
+| --- | ---: | ---: |
+| Neither | 45.459 | 32.083 |
+| Draft blocks only | 45.302 | 31.951 |
+| Feature injection only | 45.349 | 31.988 |
+| Both | 45.188 | 31.854 |
+
+The four schedules rotated on the same W7900 and target graph. All 42 outputs, 1,179 rounds and 1,104 drafts matched. A warm HIP trace on code showed 35 → 5 launches between draft QKV and attention. From injection normalization to the next draft embedding, the count fell from 39 to 17, including projections and copies. These intervals exclude the last round's skipped injection.
+
+The combined change won all six confirmation passes. Total wall time fell from 45.548 to 45.227 s and from 45.409 to 45.125 s in reverse order. Median paired gains were 0.673% and 0.623%. All 26 operator cases matched the former cast, rotary and copy sequence byte for byte. A five-layer draft cache test moved the start of a draft from absolute position 7,164 to physical row 3,072. Cache contents and selector results still matched after truncation and replay.
+
+The standalone run took 45.157 s and reduced peak engine allocation by 13,115,520 bytes to 17,527,548,036. Both profiles reproduced all 42 of their control outputs. Gold loss, retrieval and task answers were unchanged.
+
+On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine reached **137.31 decode tokens/s** on the W7900, versus 145.19 for unpatched Citri. Both used 1,140 rounds. At 31.891 vs 30.160 ms per round, hipEngine spent 1.973 s more in decode but 0.166 s less outside it. Wall time was 43.693 vs 41.887 s, a 4.31% gap. Outputs differed between engines.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

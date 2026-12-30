@@ -33,17 +33,15 @@ from hipengine.core.memory import (
 )
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.cpu_reference.muse_glimmer_dflash import MuseGlimmerDFlashConfig
-from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, bf16_to_f32_logits, f32_to_bf16
+from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32, bf16_to_f32_logits
 from hipengine.kernels.hip_gfx1100.linear.dense_small_n import DENSE_16_VARIANT
 from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
     dflash2_grouped_conv_f32base,
     dflash2_selector,
     dflash2_top16_rows,
 )
-from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
-    gguf_bf16_add,
-    gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight,
-)
+from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_bf16_add
+from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import DRAFT_ROPE_VARIANT
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_draft_attention import (
     muse_glimmer_draft_flash_attention,
@@ -87,6 +85,8 @@ class MuseGlimmerDFlashDrafter:
         self.runtime = runtime or get_hip_runtime()
         self.config = config
         self.backend = backend
+        self._append_kv = resolve(backend=backend, layer='dflash_head_rmsnorm_rotary',
+                                  quant='bf16', variant=DRAFT_ROPE_VARIANT)
         self.max_context = int(max_context)
         self.target_weights = target_weights
         self.vocab_size = int(target_weights.config.vocab_size)
@@ -110,10 +110,7 @@ class MuseGlimmerDFlashDrafter:
             self.hidden_a = self._alloc(b * h * 2)
             self.hidden_b = self._alloc(b * h * 2)
             self.normed = self._alloc(b * h * 2)
-            self.q_f32 = self._alloc(b * q_dim * 4)
-            self.k_f32 = self._alloc(b * kv_dim * 4)
-            self.q_rot_f32 = self._alloc(b * q_dim * 4)
-            self.k_rot_f32 = self._alloc(b * kv_dim * 4)
+            self.q_rope = self._alloc(b * q_dim * 2)
             self.q_bf16 = self._alloc(b * q_dim * 2)
             self.k_bf16 = self._alloc(b * kv_dim * 2)
             self.v_bf16 = self._alloc(b * kv_dim * 2)
@@ -126,14 +123,12 @@ class MuseGlimmerDFlashDrafter:
             self.logits_f32 = self._alloc(b * self.vocab_size * 4)
             self.logits_bf16 = self._alloc(b * self.vocab_size * 2)
             self.token_ids = self._alloc(b * 8)
-            self.positions = self._alloc(b * 8)
             cos, sin = _rope_tables_neox(self.max_context, d, cfg.rope_freq_base)
             self.cos_table = self._alloc(self.max_context * d * 4)
             self.sin_table = self._alloc(self.max_context * d * 4)
             copy_host_array_to_device(self.cos_table, cos, runtime=rt)
             copy_host_array_to_device(self.sin_table, sin, runtime=rt)
             self._ids_host = np.empty(b, dtype=np.int64)
-            self._pos_host = np.empty(b, dtype=np.int64)
             self._logits_host = np.empty((b, self.vocab_size), dtype=np.float32)
             # DFlash2 (1.5): grouped dynamic conv coefficients/output and the
             # candidate-selector buffers. DFlash1 configs leave these unset.
@@ -175,12 +170,6 @@ class MuseGlimmerDFlashDrafter:
             self._inj_normed = self._alloc(ic * h * 2)
             self._inj_k_bf16 = self._alloc(ic * kv_dim * 2)
             self._inj_v_bf16 = self._alloc(ic * kv_dim * 2)
-            self._inj_k_f32 = self._alloc(ic * kv_dim * 4)
-            self._inj_k_rot = self._alloc(ic * kv_dim * 4)
-            # Injection passes n_kv_heads as both query and key head counts.
-            self._inj_dummy_q = self._alloc(ic * kv_dim * 4)
-            self._inj_positions = self._alloc(ic * 8)
-            self._inj_pos_host = np.empty(ic, dtype=np.int64)
             for _ in range(cfg.n_layers):
                 self._kv.append((
                     self._alloc(self._kv_capacity * kv_dim * 2),
@@ -500,10 +489,7 @@ class MuseGlimmerDFlashDrafter:
             self._inj_hidden.ptr, self._ptr("enc.output_norm.weight"), self._inj_normed.ptr,
             tokens, h, cfg.rms_eps, runtime=rt,
         )
-        self._inj_pos_host[:tokens] = np.arange(
-            position_offset, position_offset + tokens, dtype=np.int64
-        )
-        copy_host_array_to_device(self._inj_positions, self._inj_pos_host[:tokens], runtime=rt)
+        offset = physical * kv_dim * 2
         # Only generated taps borrow the verifier. Every layer reads the same
         # normalized features, so one preparation covers consecutive K/V tiles.
         prepared = False
@@ -522,28 +508,17 @@ class MuseGlimmerDFlashDrafter:
         for il in range(cfg.n_layers):
             p = f"blk.{il}."
             project(p + "attn_k.weight", self._inj_k_bf16.ptr)
-            from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
-
-            bf16_to_f32(self._inj_k_bf16.ptr, self._inj_k_f32.ptr, tokens * kv_dim, runtime=rt)
             project(p + "attn_v.weight", self._inj_v_bf16.ptr)
-            # K head-norm + NEOX rope via the fused F32 kernel; Q is a dummy
-            # pass-through (same input, discarded output) since injection has
-            # no query.
-            gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-                self._inj_k_f32.ptr, self._inj_k_f32.ptr,
-                self._ptr(p + "attn_k_norm.weight"), self._ptr(p + "attn_k_norm.weight"),
-                self.cos_table.ptr, self.sin_table.ptr, self._inj_positions.ptr,
-                self._inj_dummy_q.ptr, self._inj_k_rot.ptr,
-                cfg.rms_eps, tokens, cfg.n_kv_heads, cfg.n_kv_heads, d, d,
-                self.max_context, runtime=rt,
-            )
-            f32_to_bf16(self._inj_k_rot.ptr, self._inj_k_bf16.ptr, tokens * kv_dim, runtime=rt)
             k_cache, v_cache = self._kv[il]
-            row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + physical * row_bytes, self._inj_k_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + physical * row_bytes, self._inj_v_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
+            self._append_kv(
+                0, self._inj_k_bf16.ptr, self._inj_v_bf16.ptr, 0, self._ptr(p + 'attn_k_norm.weight'),
+                self.cos_table.ptr, self.sin_table.ptr, 0, k_cache.ptr + offset, v_cache.ptr + offset,
+                eps=cfg.rms_eps, n_q_heads=0, n_kv_heads=cfg.n_kv_heads, head_dim=d,
+                position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
+            )
+        # Finish all layers before publishing the rows and returning the
+        # borrowed tap and verifier buffers to the target's separate stream.
+        rt.stream_synchronize(0)
         self._ctx_len += tokens
 
     def _inject_linear(self, x: int, name: str, out: int, rows: int, inf: int, outf: int) -> None:
@@ -583,8 +558,6 @@ class MuseGlimmerDFlashDrafter:
 
         self._ids_host[:tokens] = ids
         copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
-        self._pos_host[:tokens] = np.arange(position_offset, keys, dtype=np.int64)
-        copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
         # Non-causal keep mask within the SWA window over [context + block].
         # Only keys at or after the first row's window start can be kept, so
         # attention runs over that slice of the KV: the strict kernel's
@@ -618,26 +591,18 @@ class MuseGlimmerDFlashDrafter:
                 (p + "attn_k.weight", self.k_bf16.ptr, kv_dim),
                 (p + "attn_v.weight", self.v_bf16.ptr, kv_dim),
             ), verifier, conv_prefix=attn_conv)
-            bf16_to_f32(self.q_bf16.ptr, self.q_f32.ptr, tokens * q_dim, runtime=rt)
-            bf16_to_f32(self.k_bf16.ptr, self.k_f32.ptr, tokens * kv_dim, runtime=rt)
-            gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-                self.q_f32.ptr, self.k_f32.ptr,
-                self._ptr(p + "attn_q_norm.weight"), self._ptr(p + "attn_k_norm.weight"),
-                self.cos_table.ptr, self.sin_table.ptr, self.positions.ptr,
-                self.q_rot_f32.ptr, self.k_rot_f32.ptr,
-                cfg.rms_eps, tokens, cfg.n_heads, cfg.n_kv_heads, d, d,
-                self.max_context, runtime=rt,
-            )
-            f32_to_bf16(self.q_rot_f32.ptr, self.q_bf16.ptr, tokens * q_dim, runtime=rt)
-            f32_to_bf16(self.k_rot_f32.ptr, self.k_bf16.ptr, tokens * kv_dim, runtime=rt)
             k_cache, v_cache = self._kv[il]
             row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + physical * row_bytes, self.k_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + physical * row_bytes, self.v_bf16.ptr,
-                      tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
+            self._append_kv(
+                self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
+                self._ptr(p + 'attn_q_norm.weight'), self._ptr(p + 'attn_k_norm.weight'),
+                self.cos_table.ptr, self.sin_table.ptr, self.q_rope.ptr,
+                k_cache.ptr + physical * row_bytes, v_cache.ptr + physical * row_bytes,
+                eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, head_dim=d,
+                position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
+            )
             muse_glimmer_draft_flash_attention(
-                self.q_bf16.ptr, k_cache.ptr + key_start * row_bytes,
+                self.q_rope.ptr, k_cache.ptr + key_start * row_bytes,
                 v_cache.ptr + key_start * row_bytes, self.attn_out.ptr,
                 n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, keys=span,
                 tokens=tokens, window=window, scale=float(d) ** -0.5, runtime=rt,

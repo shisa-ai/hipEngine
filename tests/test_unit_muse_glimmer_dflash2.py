@@ -381,7 +381,9 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
         backend="hip_gfx1151", max_context=8, runtime=runtime,
     )
     assert drafter._inj_feat.nbytes == 8 * len(cfg.target_layers) * cfg.n_embd * 2
-    assert drafter._inj_dummy_q.nbytes == 8 * cfg.n_kv_heads * cfg.head_dim * 4
+    assert drafter.q_rope.nbytes == cfg.block_size * cfg.n_heads * cfg.head_dim * 2
+    assert drafter.q_rope.ptr != drafter.q_bf16.ptr
+    assert not hasattr(drafter, '_inj_dummy_q')
     with pytest.raises(ValueError, match='contiguous'):
         drafter.inject_staged(1, 1)
     with pytest.raises(ValueError, match='overflow'):
@@ -392,6 +394,62 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
     assert runtime.live
     drafter.close()
     assert runtime.live == set()
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_injection_publishes_only_completed_rows_after_slide(monkeypatch, fail):
+    from types import SimpleNamespace
+    from hipengine.runtime import muse_glimmer_dflash as module
+
+    d = object.__new__(module.MuseGlimmerDFlashDrafter)
+    d.config = cfg = _config()
+    d.max_context, d._kv_capacity, d._kv_start, d._ctx_len = 120, 48, 51, 80
+    d._inj_hidden, d._inj_normed, d._inj_k_bf16, d._inj_v_bf16, d.cos_table, d.sin_table = (
+        SimpleNamespace(ptr=i) for i in range(1, 7)
+    )
+    d._kv = [(SimpleNamespace(ptr=i * 4096), SimpleNamespace(ptr=i * 4096 + 2048))
+             for i in range(1, cfg.n_layers + 1)]
+    d._ptr = lambda name: 31
+    d._inject_features = d._inject_linear = lambda *args: None
+    monkeypatch.setattr(module, 'gemma4_rmsnorm_f32w_bf16', lambda *args, **kw: None)
+    events = []
+
+    def append(*args, **kw):
+        assert kw['n_q_heads'] == 0 and kw['position_offset'] == 80 and kw['tokens'] == 3
+        offset = (80 - 51) * cfg.n_kv_heads * cfg.head_dim * 2
+        assert args[-2:] == tuple(buf.ptr + offset for buf in d._kv[len(events)])
+        events.append('append')
+
+    def synchronize(stream):
+        assert stream == 0 and d.context_length == 80
+        events.append('sync')
+        if fail:
+            raise RuntimeError('asynchronous append failure')
+
+    d._append_kv = append
+    d.runtime = SimpleNamespace(stream_synchronize=synchronize)
+    if fail:
+        with pytest.raises(RuntimeError, match='append failure'):
+            d.inject_staged(3, 80)
+        assert d.context_length == 80
+    else:
+        d.inject_staged(3, 80)
+        assert d.context_length == 83
+    assert events == ['append'] * cfg.n_layers + ['sync']
+
+
+@pytest.mark.parametrize('start,rows,queries', [(-1, 16, 0), (49, 16, 32), (1, 0, 0), (0, 1, -1)])
+def test_draft_rope_rejects_invalid_extent_before_launch(start, rows, queries):
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_draft_rope_kv_append,
+    )
+
+    with pytest.raises(ValueError):
+        muse_glimmer_draft_rope_kv_append(
+            1 if queries else 0, 2, 3, 4 if queries else 0, 5, 6, 7, 8 if queries else 0, 9, 10,
+            eps=1e-6, n_q_heads=queries, n_kv_heads=8, head_dim=128,
+            position_offset=start, tokens=rows, max_positions=64,
+        )
 
 
 def test_upload_glimmer_tensor_bf16_uses_dense_bf16_layout() -> None:
