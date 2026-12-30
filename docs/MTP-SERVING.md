@@ -137,7 +137,13 @@ gate for promoting it beyond explicit-only.
 | gfx1100 | C1, K≤3 | greedy only | declaration-scoped (no evidence rows yet) | **resolvable through the OpenAI route** via the `paro_w4_gfx1100_c1_native_chain` declaration; sampled is refused by name (`mtp_sampling_unsupported`) until the decider lands |
 | gfx1151 | C1, K≤3 | greedy only | declaration-scoped | yes, via `paro_w4_gfx1151_c1_native_chain`; sampled is refused by name (`mtp_sampling_unsupported`) |
 
-Both backends use the shared staged adapter. The gfx1151 public-generation
+Both backends use the shared staged adapter. When repeated text supplies
+all candidates for a cycle, the adapter checks the copy instead of asking
+MTP to predict the chain. It replays only the accepted prefix into MTP,
+then feeds it the target's next token. A shorter match leaves the device
+chain unchanged. The copy never increases the number of verification rows.
+
+The gfx1151 public-generation
 checks confirm real speculative cycles, repeatable outputs, and cleanup.
 The existing bulk verifier can produce different greedy trajectories from
 ordinary decoding; cross-route token identity is not promised. See the

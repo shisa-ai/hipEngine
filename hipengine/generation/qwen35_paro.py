@@ -18,6 +18,7 @@ from hipengine.core.memory import DeviceBuffer, free, malloc
 from hipengine.core.tensor import Tensor
 from hipengine.speculative.accounting import speculative_output_accounting
 from hipengine.speculative.delegation import StagedAdapterDelegation
+from hipengine.speculative.prompt_lookup import PromptLookup
 from hipengine.dispatch import (
     BatchWidthGroup,
     NativeBatchWidthProfile,
@@ -2343,6 +2344,7 @@ class _ParoResidentLoopRow:
     last_execution_path: str = "paro_resident_model_loop"
     decode_graph: Qwen35ParoDecodeGraph | None = None
     mtp2_candidate_budget: int = 0
+    prompt_lookup: PromptLookup | None = None
     mtp2_prompt_hidden_buffer: DeviceBuffer | None = None
     mtp2_cycles: int = 0
     mtp2_candidate_counts: list[int] = field(default_factory=list)
@@ -3732,6 +3734,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
             "specdec2_mtp2_prompt_prime_ms": float(row.mtp2_prompt_prime_ms),
             "specdec2_mtp2_bulk_prompt_chunks": int(row.mtp2_bulk_prompt_chunks),
             "specdec2_mtp2_bulk_prompt_rows": int(row.mtp2_bulk_prompt_rows),
+            **({"prompt_lookup": row.prompt_lookup.diagnostics()} if row.prompt_lookup is not None else {}),
             "specdec2_mtp2_candidate_device_handoffs": int(
                 row.mtp2_candidate_device_handoffs
             ),

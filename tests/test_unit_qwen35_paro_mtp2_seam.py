@@ -566,7 +566,7 @@ def test_initial_root_k0_keeps_primed_provider_live() -> None:
 
 def test_paro_proposal_emits_one_stable_device_candidate() -> None:
     proposer = _ProposerDouble()
-    row = SimpleNamespace(mtp2_candidate_device_handoffs=0)
+    row = SimpleNamespace(mtp2_candidate_device_handoffs=0, generated_steps=[])
     owner = SimpleNamespace(
         generator=SimpleNamespace(backend="hip_gfx1100"),
         _row=lambda request_id: row,
