@@ -217,3 +217,16 @@ def test_resident_telemetry_counts_only_draft_tokens_actually_delivered_across_p
     assert block['mtp_output_tokens'] == 7
     assert block['ar_output_tokens_in_cycles'] == 2
     assert block['first_fallback_position'] == 3
+
+
+def test_a_direct_call_leaves_the_head_to_a_paused_request():
+    runner, row, *_ = _fixture()
+    runner.decode_batch(SimpleNamespace(request_ids=(7,)), commit=True)
+    assert not row.speculative and row.paused_draft is not None
+    generator = runner.generator
+    generator._resident_model_runner = runner
+    generator._require_open = lambda: None
+    generator._prompt_ids = lambda request, index: (1, 2, 3)
+    generator._validate_prompt_length = lambda tokens, answer: None
+    with pytest.raises(RuntimeError, match='draft head is in use'):
+        NemochonkGenerator.generate_speculative_mtp_detailed(generator, row.request)

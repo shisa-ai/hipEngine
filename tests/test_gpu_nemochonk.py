@@ -1280,64 +1280,55 @@ def test_exact_checks_give_the_scores_of_single_steps(tmp_path: Path, batch: boo
         generator.close()
 
 
-def test_generator_mtp_suffix_lookup_preserves_ar(
-    tmp_path: Path, monkeypatch
-):
-    from hipengine.generation.nemochonk import NemochonkGenerator
-    from hipengine.generation.nemochonk_suffix import SuffixDraftMatch, SuffixDrafter
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_direct_drafting_copies_repeated_text(tmp_path: Path, monkeypatch, temperature: float, explicit: bool):
+    """Right copies, and wrong ones at every place, give the text of plain decoding."""
+
+    from hipengine.generation import nemochonk
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
-    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
     from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
-    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
     path, _params, _weights = write_tiny_nemochonk_checkpoint(
-        tmp_path / "model", params=params
-    )
-    index = load_weight_index(path)
-    generator = NemochonkGenerator(
-        model_path=path,
-        weight_index=index,
-        model_plugin=NEMOCHONK,
-        backend="hip_gfx1151",
-        context_length=128,
-    )
-    orig_argmax = NemochonkMTPDeviceRunner.argmax_logits
-
-    def fixed_argmax(self, logits_ptr, rows):
-        if int(rows) == 1:
-            return [5]
-        return orig_argmax(self, logits_ptr, rows)
-
-    monkeypatch.setattr(NemochonkMTPDeviceRunner, "argmax_logits", fixed_argmax)
-    monkeypatch.setattr(
-        SuffixDrafter,
-        "propose",
-        lambda self: SuffixDraftMatch(
-            tokens=(5, 6, 7, 8, 5, 6, 7, 8),
-            match_length=8,
-        ),
-    )
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    generator = nemochonk.NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+        backend="hip_gfx1151", context_length=128)
+    generator.speculative_candidate_budget, generator.speculative_candidate_budget_is_default = 3, not explicit
+    request = GenerationRequest(
+        prompts=[(5, 6, 7, 8)], max_tokens=64, temperature=temperature, top_p=1.0, ignore_eos=True, seed=7)
+    observed = []
     try:
-        request = GenerationRequest(
-            prompts=[(5, 6, 7, 8)],
-            max_tokens=24,
-            temperature=0.0,
-            top_p=1.0,
-            ignore_eos=True,
-        )
-        ar = generator.generate_detailed(request)[0]
-        mtp = generator.generate_speculative_mtp_detailed(request)[0]
-        assert mtp.generated_token_ids == ar.generated_token_ids
+        ordinary = generator.generate_detailed(request)[0].generated_token_ids
+
+        def propose(self, generated, limit, *, first=None):
+            assert tuple(generated) == ordinary[:len(generated)]
+            if len(observed) % 4 == 3:  # The head drafts again after a copy.
+                observed.append(None)
+                return ()
+            text = list(ordinary[len(generated):][:limit])
+            wrong = len(observed) % 9
+            if wrong < len(text):
+                text[wrong] = (text[wrong] + 1) % 50
+            return tuple(text)
+
+        monkeypatch.setattr(nemochonk.CopyDrafts, "propose", propose)
+        monkeypatch.setattr(nemochonk.CopyDrafts, "observe",
+                            lambda self, accepted, checked: observed.append((accepted, checked)))
+        output = generator.generate_speculative_mtp_detailed(request)[0]
         stats = generator.last_mtp_stats
-        assert stats is not None
-        assert stats["suffix_lookup_hits"] > 0
-        assert stats["suffix_lookup_tokens"] > 0
-        assert stats["suffix_lookup_accepted"] <= stats["suffix_lookup_tokens"]
-        assert stats["verification_rows"] > stats["target_forwards"]
     finally:
         generator.close()
+    assert output.generated_token_ids == ordinary
+    copied = [pair for pair in observed if pair]
+    deepest = 3 if explicit else 7
+    assert max(checked for _, checked in copied) == deepest
+    assert {accepted for accepted, _ in copied} >= set(range(deepest))
+    # The last one may have ended the answer, which is not reported.
+    assert stats["copied_drafts"] >= sum(checked for _, checked in copied) > 0
+    assert stats["drafts_drafted"] > stats["copied_drafts"]
 
 
 def _keep_slot(runner, slot: int, tokens):
