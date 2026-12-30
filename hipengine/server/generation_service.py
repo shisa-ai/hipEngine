@@ -57,6 +57,7 @@ from hipengine.server.prompt_tokens import (
     _with_admission_prepare_ms,
 )
 from hipengine.server.request_control import (
+    _STREAM_BRIDGE_POOL,
     _RequestLifecycle,
     _deadline_detail_from_outputs,
     _raise_for_request_control,
@@ -178,6 +179,8 @@ class GenerationService:
             vision_model=config.vision_model,
             vae_model=config.vae_model,
         )
+        if config.max_active_requests is not None:
+            _STREAM_BRIDGE_POOL.admit(config.max_active_requests)
         self.batcher = _GenerationBatcher(
             engine_factory=self.engine,
             batch_window_seconds=float(config.generation_batch_window_ms) / 1000.0,

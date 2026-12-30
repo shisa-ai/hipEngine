@@ -28,10 +28,23 @@ class StreamBridgePool:
     def __init__(self, *, max_workers: int = 8, buffer_size: int = 8) -> None:
         if max_workers <= 0 or buffer_size <= 0:
             raise ValueError("stream worker and buffer limits must be positive")
-        self._slots = threading.BoundedSemaphore(max_workers)
+        self._max_workers = self._free = max_workers
         self._buffer_size = buffer_size
         self._lock = threading.Lock()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def admit(self, workers: int) -> None:
+        """Let at least so many streams run at once, as the server admits that many requests."""
+
+        with self._lock:
+            more = max(0, int(workers) - self._max_workers)
+            self._max_workers += more
+            self._free += more
+            self._wake_waiters()
+
+    def _wake_waiters(self) -> None:
+        for loop, ready in self._waiters:
+            _wake(loop, ready)
 
     async def _acquire(self) -> None:
         loop = asyncio.get_running_loop()
@@ -42,18 +55,19 @@ class StreamBridgePool:
         try:
             while True:
                 ready.clear()
-                if self._slots.acquire(blocking=False):
-                    return
+                with self._lock:
+                    if self._free > 0:
+                        self._free -= 1
+                        return
                 await ready.wait()
         finally:
             with self._lock:
                 self._waiters.remove(waiter)
 
     def _release(self) -> None:
-        self._slots.release()
         with self._lock:
-            for loop, ready in self._waiters:
-                _wake(loop, ready)
+            self._free += 1
+            self._wake_waiters()
 
     async def stream(self, factory: Callable[[], Iterator[Any]]) -> AsyncIterator[Any]:
         """Construct, advance and close the iterator on one owned worker."""

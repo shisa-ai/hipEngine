@@ -1940,6 +1940,12 @@ class NemochonkResidentModelRunner:
     EXECUTION_PATH = "nemochonk_resident_batch"
     supports_buffered_speculative_decode = True
 
+    @property
+    def server_mtp_batch_max_active_requests(self) -> int:
+        """Requests with and without drafts share the slots, so the server needs no other limit."""
+
+        return self.capacity
+
     def __init__(self, generator: NemochonkGenerator, *, capacity: int) -> None:
         self.generator = generator
         self.capacity = int(capacity)

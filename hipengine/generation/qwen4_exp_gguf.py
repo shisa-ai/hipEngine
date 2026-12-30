@@ -1353,6 +1353,13 @@ class Qwen4ExpResidentServingRunner(
     supports_prefill_decode_same_round = True
     supports_multiple_prefill_quanta_per_round = False
 
+    @property
+    def server_mtp_batch_max_active_requests(self) -> int | None:
+        """As many requests may draft at once as there are slots, where they share their passes."""
+
+        owner = self._ar_batch
+        return self.capacity if owner is not None and owner.checks_drafts else None
+
     def __init__(self, generator: Qwen4ExpGGUFTextGenerator, *, capacity: int) -> None:
         self.generator = generator
         self.capacity = int(capacity)
