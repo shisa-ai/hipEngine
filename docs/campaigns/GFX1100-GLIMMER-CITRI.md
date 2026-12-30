@@ -4,7 +4,7 @@ owns: gfx1100 Muse Glimmer 1.5 Citri comparison, experiment sequence and accepta
 ---
 # gfx1100 Glimmer 1.5: Citri optimization campaign
 
-Opened 2026-12-29 against hipEngine `8999d5705c`. **The fast verifier now shares one compact weight layout with prefill and ordinary decode.** It checks a sixteen-row proposal tree in one pass. The [uncached W7900 comparison](#compact-fast-verifier-and-uncached-comparison) still shows a gap to Citri, mostly in time per round. Use `production` or `strict` for ordinary greedy arithmetic. `fast` can change the generated text.
+Opened 2026-12-29 against hipEngine `8999d5705c`. **The fast verifier now shares one compact weight layout with prefill and ordinary decode.** It checks a sixteen-row proposal tree in one pass. In the [latest uncached W7900 comparison](#finish-rotary-in-the-projection-kernel), wall time was within 0.13% of Citri. Citri still decoded faster. Use `production` or `strict` for ordinary greedy arithmetic. `fast` can change the generated text.
 
 The goal is to match or beat the best engine on the **same device, model files, workload and quality bar**. Citri is the primary comparator, Enigma the same-weight reference and the llama.cpp forks sources of HIP techniques. These are research notes, not release benchmark rows. The RX 7900 XTX failed firmware resume even after targeted recovery; use the isolated W7900 until the XTX is operational. Do not convert W7900 results into XTX claims.
 
@@ -667,6 +667,14 @@ The first two timing columns are warm HIP kernel times on `code`, not PM4 wall m
 The installed kernels won all six passes of the [paired generation test](#reproduce-the-uncached-hipengine-workload). Wall time fell from 43.374 to 43.205 s and from 43.491 to 43.318 s in reverse order. The median paired gains were 0.396% and 0.387%. Across both runs, decode saved 0.147 ms per round. Streaming applies to compact four-plane groups with narrow segments and to wide attention outputs at 16 rows. Other row counts and weight layouts keep their original readers.
 
 Standalone `fast` took 43.355 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), it took **41.928 s vs Citri's 41.887 s**. That 0.10% difference is smaller than the timing floor. Decode still took 30.690 vs 30.160 ms per round (142.68 vs 145.19 tokens/s). Both engines took 1,140 rounds but generated different text. hipEngine spent 0.604 s more in decode and 0.563 s less outside it.
+
+### Finish rotary in the projection kernel
+
+**Keep the separate rotary kernel.** With [attention streaming](#stream-only-the-attention-weights) installed at `32baaf448d`, the [fused trial](../../benchmarks/experiments/2026-12-30-glimmer-project-rotary-ExTKHcDWubfm.md) reduced the target tree graph from 530 to 478 nodes. The last block to finish each query or key head normalized and rotated all 16 rows. Value blocks wrote directly to the cache. Siblings with the same rotary position still occupied distinct slots. All 72 operator cases matched the separate kernels, including invalid positions and partial cache tails.
+
+The warm HIP `code` trace measured 3.105 → 2.801 ms per round from the start of the tree projections to attention, including the five independent tap copies regardless of their order. Of that saving, 0.217 ms was time between kernels. The [unprofiled PM4 comparison](#reproduce-the-uncached-hipengine-workload) went the other way. Wall time rose from 43.080 to 43.247 s, and decode took 0.148 ms more per round. All three passes lost. Summed over the passes, decode was slower on every prompt despite identical output IDs and verification schedules.
+
+The final standalone W7900 run took 43.366 s on `fast` and 90.781 s on `production`. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), `fast` took **41.940 s vs 41.887 s** for the same unpatched Citri control. Both took 1,140 rounds and generated different text. Decode ran at 142.67 vs 145.19 tokens/s (30.694 vs 30.160 ms/round). hipEngine spent 0.608 s more in decode and 0.555 s less outside it. The wall difference is below the 0.30% timing floor, not evidence of a win for either engine.
 
 ### Reproduce the uncached hipEngine workload
 
