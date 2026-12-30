@@ -105,6 +105,27 @@ class Qwen4ExpServingMTP:
         if self.request_cancel_reason(row.request_id) is not None:
             raise _RequestRetired()
 
+    # Measured on W7900 (gfx1100) with Qwen4-35B-A3B UD-Q4_K_XL and the Q8 MTP
+    # head: priming the draft over a prompt adds about 23 us per prompt token
+    # (0.75 s at 32,768 tokens), while MTP decode saves about 4.5 ms per output
+    # token. A request whose output horizon cannot pay that prefill cost decodes
+    # plainly when the server chose drafting on its own.
+    _AUTO_DRAFT_PREFILL_US_PER_PROMPT_TOKEN = 23.0
+    _AUTO_DRAFT_DECODE_SAVING_MS_PER_OUTPUT_TOKEN = 4.5
+
+    def _automatic_draft_worth(self, row) -> bool:
+        """Whether an unasked-for MTP draft can pay its prompt priming cost."""
+
+        if str(getattr(self.generator, "backend", "")) != "hip_gfx1100":
+            return True
+        prompt_tokens = len(row.prompt_ids)
+        output_tokens = int(row.request.max_tokens)
+        if prompt_tokens <= 0 or output_tokens <= 0:
+            return False
+        prefill_ms = prompt_tokens * self._AUTO_DRAFT_PREFILL_US_PER_PROMPT_TOKEN / 1000.0
+        saving_ms = output_tokens * self._AUTO_DRAFT_DECODE_SAVING_MS_PER_OUTPUT_TOKEN
+        return saving_ms >= prefill_ms
+
     def register_speculative_request(self, request_id, candidate_budget, *, static_eligibility=None):
         del static_eligibility
         row = self._row(request_id)
@@ -129,6 +150,9 @@ class Qwen4ExpServingMTP:
             # The server chose MTP on its own; a request the MTP route cannot
             # serve (for example a resident session) decodes plainly instead,
             # and the plain path applies its own validation.
+            row.mtp_budget = 0
+            return
+        if automatic and not self._automatic_draft_worth(row):
             row.mtp_budget = 0
             return
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)

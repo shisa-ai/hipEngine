@@ -78,8 +78,10 @@ class Qwen4ExpGGUFModel:
             sampling_modes=("greedy_fast", "processed_argmax"),
             automatic_eligible=True,
         ),
-        # Draft prefill on the discrete GPU still outweighs the decode
-        # saving for short completions after a long prompt.
+        # On the discrete GPU, drafting pays for every greedy or processed
+        # request except short completions after a long prompt; the serving
+        # runner skips drafting for that shape using the measured prefill and
+        # decode cost model. Sampled requests still draft only when they ask.
         SpeculativeMTPServingImplementation(
             name="gguf_qwen4exp_mtp_bf16_c1_discrete",
             kv_storage="bf16",
@@ -87,7 +89,17 @@ class Qwen4ExpGGUFModel:
             max_candidate_count=7,
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
-            sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
+            sampling_modes=("greedy_fast", "processed_argmax"),
+            automatic_eligible=True,
+        ),
+        SpeculativeMTPServingImplementation(
+            name="gguf_qwen4exp_mtp_bf16_c1_discrete_sampled",
+            kv_storage="bf16",
+            backends=(("hip_gfx1100", "gfx1100"),),
+            max_candidate_count=7,
+            max_group_rows=1,
+            group_rejection_reason="qwen4exp_mtp_group_above_one_row",
+            sampling_modes=("sampled",),
             automatic_eligible=False,
         ),
         SpeculativeMTPServingImplementation(

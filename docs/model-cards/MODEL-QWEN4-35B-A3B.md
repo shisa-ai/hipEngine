@@ -32,7 +32,17 @@ named after `MTP` or `DFlash` is loaded without options. To choose one, pass its
 `SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
 `gfx1151` also drafts requests that do not ask for it: greedy ones, and any with tools or a
 JSON schema. Several draft side by side, and each pass leaves out those whose drafts do not
-pay for all. On `gfx1100` they decode without drafts. Muse Glimmer uses a different provider (`dflash`).
+pay for all. On `gfx1100` greedy and processed-argmax requests also draft automatically when
+the output horizon can repay the measured draft prefill cost; sampled requests draft only
+when they ask. Muse Glimmer uses a different provider (`dflash`).
+
+Measured on the W7900 (UD-Q4_K_XL, Q8 MTP head, prefix cache off) priming the draft adds
+about 23 us per prompt token, while MTP decode saves about 4.5 ms per output token. The
+server therefore decodes an unasked-for gfx1100 request plainly when `max_tokens` is too
+short to repay that prefill: 16 output tokens after a 4,096-token prompt, 64 after 16,384,
+and 128 after 32,768. Drafting won at 32, 128 and 256 outputs after 4,096-token prompts
+(1.04x, 1.46x, 1.66x wall-time ratios), and at 128 outputs after 16,384 (1.11x); after
+32,768 it was level at 128 outputs (0.99x). Explicit requests always draft.
 
 On `gfx1151` DFlash2 is loaded first where both files are there; on `gfx1100` the head is.
 On a Radeon 8060S (`gfx1151`) with UD-Q4_K_XL, DFlash2 decodes 12 % faster than the head on
@@ -57,8 +67,10 @@ hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL \
   --served-model-name qwen4
 ```
 
-Start with ordinary generation. For greedy drafting use the compatible Q8
-head and `qwen4_exp_mtp`. The [W7900 comparison](../../worklog/entries/20261217T125006.234054Z-lhl-qwen4-w7900-5fd09d.md)
+With a compatible Q8 head beside the model, greedy and processed-argmax requests draft
+automatically on both gfx1151 and gfx1100; pass `--speculative-mtp-serving off` or
+`SamplingParams(speculative_mtp=False)` to decode plainly. The
+[W7900 comparison](../../worklog/entries/20261217T125006.234054Z-lhl-qwen4-w7900-5fd09d.md)
 found shorter decode times with automatic draft depth, but some outputs
 differed from ordinary generation. On the [8060S workload](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-mtp-economics.json)
 the extra draft work cost more time overall than it saved.
