@@ -12,15 +12,15 @@ import numpy as np
 
 from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
 from hipengine.speculative.draft_policy import (
-    COPIED_DRAFTS, ChainPolicy, CopyDrafts, CycleCosts, DraftPace, Drafts, rows_worth_checking,
+    COPIED_DRAFTS, ChainPolicy, CopyDrafts, DraftPace, Drafts, MeasuredCosts, rows_worth_checking,
     worth_drafting,
 )
 
-# Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S, recorded passes with a different text per request, 2.1 ms per row. One
-# request takes 16 / 34 / 49 ms for 1 / 8 / 16 rows, four 27 / 53 / 80 / 103 for 4 / 16 / 32 / 64, and eight
-# 39 / 56 / 84 / 105 / 108 for 8 / 16 / 32 / 48 / 64. Qwen3.8-Flash-Next takes about 5 ms per row in the same proportions,
-# eight requests 113 / 166 / 198 / 262 / 280 ms.
-COSTS = CycleCosts(fixed=6.7, request=0.5, even=28.0, further=0.35)
+# Recorded passes with a different text per request, in units of 2.1 ms: Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S.
+# 28 passes of 1 to 8 requests lie within 5% of this. Those of Qwen3.8-Flash-Next take 3.2 times as long at any width
+# from 4 to 64 rows.
+COSTS = MeasuredCosts(request=0.7, rows=(
+    (1, 7.0), (2, 8.2), (4, 10.2), (8, 13.8), (16, 20.2), (24, 26.1), (32, 30.2), (48, 38.8), (64, 46.3)))
 
 SMALL_BLOCK = 16  # Rows of a pass that runs in the kernels for a few rows.
 
@@ -213,6 +213,7 @@ def choose_drafters(
     chosen = worth_drafting(
         [request.pace.expects(hoped, request.draft_cost(hoped, beside=len(free))) for request in free],
         requests=requests + waiting, check=lambda rows: COSTS.check(requests, requests + rows), most=left,
+        price=(lambda count: free[0].draft_cost(hoped, beside=count)) if free and free[0].drafts_blocks else None,
     ) if left else [False] * len(free)
     if not waiting and left >= requests and not any(chosen):
         # Its first draft says more about a request than what others saw. One at a time costs the pass little.

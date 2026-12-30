@@ -45,7 +45,9 @@ that do not. The same file has what that takes:
 - **`CycleCosts`** says what a pass costs by requests and rows. Take fixed
   proportions from a measurement, not live times, or answers differ from run to run.
   Beyond some number of rows most weights are read anyway, and a row more costs less
-  (`even`, `further`). `fits` keeps the passes to a few sizes, so that they run from
+  (`even`, `further`). **`MeasuredCosts`** takes the measured widths themselves, which
+  Qwen4 uses: its passes switch kernels at some widths, and no single line fits that.
+  Measure the widths again when the kernels of a pass change. `fits` keeps the passes to a few sizes, so that they run from
   recordings.
 - **`DraftPace`** remembers what the drafts of a request yield and cost. A request
   starts with what the last ones of the server saw (`common`), and the first one with
@@ -54,7 +56,8 @@ that do not. The same file has what that takes:
 - **`worth_drafting`** decides in each pass, for all requests together, who runs its
   drafter: those with which the product of all speeds is the highest. Total tokens
   are not enough, as easy text then slows down the others. Requests that wait for
-  their prompt to be read count as well.
+  their prompt to be read count as well. Where a drafter works for several requests in
+  one pass, `price` gives the cost of a draft by the number that would draft.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
 puts them together for one request. What it needs from a drafter beyond the table
