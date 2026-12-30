@@ -98,6 +98,15 @@ def test_the_sampled_route_applies_controls_the_provider_does_not_declare():
         route(Sampled, repetition_penalty=1.3, grammar={"format": "json_object"})
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_disabling_a_named_provider_does_not_auto_select_native_mtp(stream):
+    config = dict(speculative_provider="dflash", draft_model="drafter")
+    fake, response = _post({"speculative": False}, stream=stream, **config)
+    assert response.status_code == 200 and not fake.mtp_calls
+    fake, response = _post({"speculative": False, "speculative_mtp": True}, stream=stream, **config)
+    assert response.status_code == 200 and fake.mtp_calls
+
+
 def test_a_request_that_did_not_ask_for_speculation_is_still_answered_without_it():
     fake, response = _post({"repetition_penalty": 1.3}, llm=_MinTokensMTPFakeLLM)
     assert response.status_code == 200 and not fake.mtp_calls

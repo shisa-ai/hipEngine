@@ -58,13 +58,9 @@ class Qwen4ExpGGUFModel:
     speculative_mtp_provider: str = "qwen4_exp_mtp"
     # The drafts of all requests are checked in one pass of the batch, or on the
     # request's own runner where the server has one slot. These declarations are
-    # the whole admission scope: no artifact hash or model-name axis. Greedy and
-    # processed-argmax requests are automatic-eligible because drafts are faster
-    # for a request that runs alone (1.26x served, gfx1151); beside others the
-    # resident runner decides before each pass who drafts. Sampled requests run
-    # MTP when they ask for it, but are not selected automatically. One with a
-    # grammar (tools, JSON) plans as processed_argmax at any temperature, so it
-    # is: tool calls at 0.8 took 27 s instead of 34 (10 requests, gfx1151).
+    # the whole admission scope: no artifact hash or model-name axis. On gfx1151
+    # a lone request benefits from drafting even when sampling. With peers the
+    # resident runner decides before each pass which requests should draft.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
@@ -98,7 +94,7 @@ class Qwen4ExpGGUFModel:
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
             sampling_modes=("sampled",),
-            automatic_eligible=False,
+            automatic_eligible=True,
         ),
     )
     weight_name_templates: tuple[str, ...] = (

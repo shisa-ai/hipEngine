@@ -36,10 +36,11 @@ native admission rules below are not a list of generic providers.
 
 Three inputs decide, in order:
 
-1. **Request mode.** `"speculative_mtp": false` always forces AR. `true` is an
-   *explicit* request: it must be admitted by capability or fail with a named
-   reason — it is never silently downgraded. Omitted leaves the *automatic*
-   policy to decide.
+1. **Request mode.** Set `"speculative_mtp": false` or `"speculative": false`
+   to turn off automatic drafting. Only omitting both fields leaves the choice
+   to the server. An explicit `true` must run or fail with a named reason.
+   If the server has a separate provider, disabling one route while explicitly
+   requesting the other selects the requested route.
 2. **Model-plugin scope.** `speculative_mtp_serving_implementations` declares
    what the kernels implement (backend, KV storage, sampling modes, max depth
    per width). Explicit requests may admit on a declaration alone — an
@@ -63,7 +64,7 @@ fails with `speculation_unavailable` and the same reason.
 
 | Request | Behavior |
 | --- | --- |
-| `speculative_mtp: false` | AR, always, every model |
+| `speculative_mtp: false` | AR unless the client explicitly requests a separate provider |
 | `speculative_mtp: true` | Explicit: admitted by declaration or evidence for the loaded artifact's cell, or HTTP 501 naming the missing capability; never a silent downgrade |
 | omitted | Automatic policy: only `automatic_eligible` scopes matching the cell; otherwise AR |
 | depth (`speculative_mtp_num_tokens`) | Explicit requests may ask up to the declared/evidenced maximum; deeper is refused by name, not clamped silently |
