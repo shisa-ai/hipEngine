@@ -2190,7 +2190,8 @@ class Qwen4ExpGGUFBatchRunner:
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
-            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
+            wide = bool(getattr(self, "verify_gr_decode_rows", False))
+            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows, wide=wide):
                 with small_block_kernels(self, plan.rows):
                     self._execute_step(
                         plan,

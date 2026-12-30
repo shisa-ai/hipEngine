@@ -517,7 +517,7 @@ def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     for entry in (runner.step, runner.check):
         assert "self._run(plan, " in inspect.getsource(entry)
     run_source = inspect.getsource(runner._run)
-    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in run_source
+    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows, wide=wide):" in run_source
     assert "self._execute_step(" in run_source
 
     owner = object.__new__(batch_module.Qwen4ExpGGUFBatchRunner)
