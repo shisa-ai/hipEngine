@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Speed of an OpenAI-compatible server with 1 to N requests in flight, the same way for every engine.
+
+Three patterns:
+
+- ``steady`` keeps N requests in flight, each new one with the next prompt, and counts what arrives in
+  a window. This is what a busy server delivers.
+- ``wave`` sends N at once and waits for all. Batches shrink at its end, and prompts are read together.
+- ``agent`` replays a recorded coding session N times side by side, each turn with the whole history.
+
+Prompts come from ``benchmarks/prompts/load-v1.json``. Each one starts with its number, so no two are
+the same and no cache answers for them. Arms are fields that go into every request body; the arms of
+one cell run right after each other on the same server.
+
+    python3 scripts/load_bench.py --output out.json \\
+        --start "python3 -m hipengine.cli serve --model MODEL --port 8123 --max-active-requests 16" \\
+        --url http://127.0.0.1:8123 --arm 'default={}' --arm 'plain={"speculative_mtp": false}'
+
+Tokens are the server's own count (``usage``). A token counts for the window by when its text arrived.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import itertools
+import json
+from pathlib import Path
+import shlex
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import urllib.parse
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+PROMPTS = ROOT / "benchmarks/prompts/load-v1.json"
+SESSION = ROOT / "benchmarks/prompts/agentic-session-replay-v1.json"
+KINDS = ("prose", "code", "edit", "doc")
+
+
+class Stopped(Exception):
+    """The run is over and nobody waits for this answer."""
+
+
+class Client:
+    def __init__(self, url: str, *, model: str | None = None, timeout: float = 600.0) -> None:
+        parts = urllib.parse.urlsplit(url)
+        self.host, self.port, self.timeout = parts.hostname, parts.port or 80, timeout
+        self.path = parts.path.rstrip("/") + "/v1"
+        self.model = model
+
+    def _connect(self) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+    def find_model(self) -> str:
+        connection = self._connect()
+        connection.request("GET", self.path + "/models")
+        models = json.loads(connection.getresponse().read())["data"]
+        connection.close()
+        self.model = self.model or models[0]["id"]
+        return self.model
+
+    def chat(self, body: dict[str, Any], *, stop: threading.Event | None = None) -> dict[str, Any]:
+        """Stream one answer. ``marks`` holds when text arrived and how much there was by then."""
+
+        connection = self._connect()
+        start = time.perf_counter()
+        try:
+            connection.request("POST", self.path + "/chat/completions", json.dumps(
+                {"model": self.model, "stream": True, "stream_options": {"include_usage": True}, **body}),
+                {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}: {response.read()[:300]!r}")
+            marks, text, tools, usage, finish = [], [], [], {}, None
+            size = 0
+            for line in response:
+                if stop is not None and stop.is_set():
+                    raise Stopped
+                if not line.startswith(b"data: ") or line.startswith(b"data: [DONE]"):
+                    continue
+                event = json.loads(line[6:])
+                if "error" in event:
+                    raise RuntimeError(str(event["error"])[:300])
+                usage = event.get("usage") or usage
+                for choice in event.get("choices") or ():
+                    delta = choice.get("delta") or {}
+                    new = (delta.get("reasoning_content") or delta.get("reasoning") or "") + (delta.get("content") or "")
+                    call = "".join(json.dumps(item.get("function", {})) for item in delta.get("tool_calls") or ())
+                    finish = choice.get("finish_reason") or finish
+                    if new or call:
+                        size += len(new) + len(call)
+                        text.append(new)
+                        tools.append(call)
+                        marks.append((time.perf_counter(), size))
+        finally:
+            connection.close()
+        details = usage.get("completion_tokens_details") or {}
+        words = "".join(text) + "".join(tools)
+        return {
+            "start": start, "end": time.perf_counter(), "marks": marks, "finish": finish, "text": words,
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+            "tokens": usage.get("completion_tokens", len(marks)), "counted_by_server": "completion_tokens" in usage,
+            "accepted_drafts": details.get("accepted_prediction_tokens"),
+        }
+
+
+class Prompts:
+    """Chat messages of one kind, or of all in turn, each with its own number in front."""
+
+    def __init__(self, path: Path, kind: str) -> None:
+        sets = json.loads(path.read_text())["prompts"]
+        kinds = KINDS if kind == "mixed" else (kind,)
+        self._order = [sets[name][i % len(sets[name])]["text"]
+                       for i in range(max(len(sets[name]) for name in kinds)) for name in kinds]
+        self._numbers, self._lock = itertools.count(1), threading.Lock()
+
+    def next(self, place: int, series: int) -> list[dict[str, str]]:
+        with self._lock:
+            number = next(self._numbers)
+        text = self._order[place % len(self._order)]
+        return [{"role": "user", "content": f"Request {series}-{number}.\n\n{text}"}]
+
+
+def delivered(result: dict[str, Any], start: float, end: float) -> float:
+    """Tokens of an answer whose text arrived between ``start`` and ``end``."""
+
+    marks = result["marks"]
+    if not marks:
+        return 0.0
+    whole = marks[-1][1]
+
+    def by(moment: float) -> int:
+        return max((size for at, size in marks if at <= moment), default=0)
+
+    return result["tokens"] * (by(end) - by(start)) / whole
+
+
+def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[str, Any]:
+    """The figures of one cell, from the answers that belong to it."""
+
+    if not results:
+        raise RuntimeError("no request was answered in this cell")
+    # How long a request waits for its first token, once the server is as busy as it is going to be.
+    first = [r["marks"][0][0] - r["start"] for r in results if r["marks"] and r["start"] >= start]
+    first = first or [r["marks"][0][0] - r["start"] for r in results if r["marks"]] or [float("nan")]
+    each = [(r["tokens"] - 1) / (r["marks"][-1][0] - r["marks"][0][0]) for r in results
+            if len(r["marks"]) > 1 and r["tokens"] > 1]
+    drafts = [r["accepted_drafts"] or 0 for r in results]
+    tokens = sum(r["tokens"] for r in results)
+    return {
+        "tokens_per_second": round(sum(delivered(r, start, end) for r in results) / (end - start), 2),
+        "seconds": round(end - start, 2), "requests": len(results),
+        "first_token_s": {"median": round(statistics.median(first), 3), "worst": round(max(first), 3)},
+        "tokens_per_second_each": round(statistics.median(each), 2) if each else None,
+        "answer_s": round(statistics.median(r["end"] - r["start"] for r in results), 2),
+        "prompt_tokens": round(statistics.fmean(r["prompt_tokens"] or 0 for r in results), 1),
+        "cached_tokens": round(statistics.fmean(r["cached_tokens"] or 0 for r in results), 1),
+        "answer_tokens": round(tokens / len(results), 1),
+        "drafted_share": round(sum(drafts) / tokens, 3) if tokens and any(drafts) else 0.0,
+        "empty_answers": sum(not r["text"].strip() for r in results),
+        # Text that says the same over and over packs to very little. Prose and code stay above 0.3.
+        "least_packed_share": round(min(
+            (len(zlib.compress(r["text"].encode())) / len(r["text"].encode()) for r in results if len(r["text"]) > 200),
+            default=1.0), 2),
+        "counted_by_server": all(r["counted_by_server"] for r in results),
+    }
+
+
+def _together(jobs: list) -> list:
+    """Run every job on its own thread. The first error ends the run."""
+
+    results, errors = [None] * len(jobs), []
+
+    def run(index: int) -> None:
+        try:
+            results[index] = jobs[index]()
+        except Exception as error:  # noqa: BLE001 - raised again below, on the main thread
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(index,), daemon=True) for index in range(len(jobs))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+    return results
+
+
+def steady(client: Client, prompts: Prompts, body: dict, *, requests: int, seconds: float, tokens: int,
+           series: int) -> tuple[list[dict], float, float]:
+    """Keep ``requests`` in flight. The window opens once each of the first ones has begun its answer.
+
+    The first ones get answers of different length, so that they do not end together. Answers that began
+    before the window closed are read to their end, beside fresh requests that nobody reads.
+    """
+
+    places, lock, stop = itertools.count(), threading.Lock(), threading.Event()
+    results, state = [], {"begun": 0, "open": None, "waiting": 0}
+
+    def worker(index: int) -> None:
+        for turn in itertools.count():
+            with lock:
+                closed = state["open"] is not None and time.perf_counter() > state["open"] + seconds
+                counted = not closed
+                state["waiting"] += counted
+                place = next(places)
+            if closed and state["waiting"] == 0:
+                stop.set()
+            limit = tokens if turn else max(16, tokens * (index + 1) // requests)
+            try:
+                result = client.chat({"messages": prompts.next(place, series), "max_tokens": limit, **body}, stop=stop)
+            except Stopped:
+                return
+            except Exception:
+                stop.set()
+                raise
+            with lock:
+                if turn == 0:
+                    state["begun"] += 1
+                    if state["begun"] == requests:
+                        state["open"] = time.perf_counter()
+                if counted:
+                    results.append(result)
+                    state["waiting"] -= 1
+                    if state["open"] is not None and time.perf_counter() > state["open"] + seconds and not state["waiting"]:
+                        stop.set()
+            if stop.is_set():
+                return
+
+    _together([lambda index=index: worker(index) for index in range(requests)])
+    start = state["open"]
+    return [r for r in results if r["end"] > start], start, start + seconds
+
+
+def wave(client: Client, prompts: Prompts, body: dict, *, requests: int, tokens: int,
+         series: int) -> tuple[list[dict], float, float]:
+    results = _together([lambda place=place: client.chat(
+        {"messages": prompts.next(place, series), "max_tokens": tokens, **body}) for place in range(requests)])
+    return results, min(r["start"] for r in results), max(r["end"] for r in results)
+
+
+def agent(client: Client, body: dict, *, requests: int, turns: int, tokens: int,
+          series: int) -> tuple[list[dict], float, float]:
+    """``requests`` copies of the recorded session side by side. A server may keep each one's history."""
+
+    from hipengine.benchmark.session_replay import (
+        build_session_replay_tools, build_session_replay_turn_messages, load_session_replay_fixture)
+
+    fixture = load_session_replay_fixture(SESSION)
+    tools = build_session_replay_tools(fixture)
+    for tool in tools:
+        tool["function"].pop("strict", None)  # Not every engine knows it.
+    policy = json.loads(SESSION.read_text())["workloads"][0]["system_prompt"]
+
+    def session(index: int) -> list[dict]:
+        return [client.chat({"messages": build_session_replay_turn_messages(
+            fixture, "session-tail", turn_index=turn, system_policy=f"Session {series}-{index}.\n{policy}"),
+            "tools": tools, "max_tokens": tokens, **body}) for turn in range(turns)]
+
+    results = [r for some in _together([lambda i=i: session(i) for i in range(requests)]) for r in some]
+    return results, min(r["start"] for r in results), max(r["end"] for r in results)
+
+
+def wait_until_up(client: Client, process: subprocess.Popen | None, *, timeout: float) -> None:
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            client.find_model()
+            return
+        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError) as error:
+            if process is not None and process.poll() is not None:
+                raise SystemExit(f"the server ended with {process.returncode}") from error
+            if time.monotonic() > end:
+                raise SystemExit(f"no server at {client.host}:{client.port}: {error}") from error
+            time.sleep(0.5)
+
+
+def commit() -> str:
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False).stdout.strip()
+
+    return git("rev-parse", "HEAD") + ("+changes" if git("status", "--porcelain", "--untracked-files=no") else "")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--url", required=True, help="Server to measure, without /v1.")
+    parser.add_argument("--start", help="Command that starts this server. It is stopped at the end.")
+    parser.add_argument("--start-timeout", type=float, default=600.0)
+    parser.add_argument("--server-log", default="/dev/null")
+    parser.add_argument("--engine", default="hipengine", help="Name for the report.")
+    parser.add_argument("--model", help="Model name in requests. Default: the first that the server lists.")
+    parser.add_argument("--arm", action="append", metavar="NAME=JSON", help="Fields for every request of this arm.")
+    parser.add_argument("--pattern", choices=("steady", "wave", "agent"), default="steady")
+    parser.add_argument("--kinds", default="prose,code,edit,mixed", help=f"Of {', '.join(KINDS)} and mixed.")
+    parser.add_argument("--requests", default="1,2,4,8", help="Requests in flight.")
+    parser.add_argument("--seconds", type=float, default=12.0, help="Window of a steady cell, at least 3 s per request.")
+    parser.add_argument("--tokens", type=int, default=192, help="Longest answer.")
+    parser.add_argument("--turns", type=int, default=8, help="Turns of the agent session.")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--series", type=int, default=1, help="Number in front of the prompts. Another one is new to a cache.")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    arms = {}
+    for item in args.arm or ["default={}"]:
+        name, _, fields = item.partition("=")
+        arms[name] = json.loads(fields)
+    widths = [int(value) for value in args.requests.split(",")]
+    kinds = ["session"] if args.pattern == "agent" else args.kinds.split(",")
+    base = {"temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    client, process = Client(args.url, model=args.model), None
+    if args.start:
+        with open(args.server_log, "w") as log:
+            process = subprocess.Popen(shlex.split(args.start), stdout=log, stderr=subprocess.STDOUT)
+    report = {
+        "kind": "hipengine_load_bench", "schema_version": 1, "engine": args.engine, "pattern": args.pattern,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit(),
+        "command": shlex.join(sys.argv), "server": args.start, "arms": arms, "request": base,
+        "tokens": args.tokens, "prompts_sha256": hashlib.sha256(PROMPTS.read_bytes()).hexdigest(), "cells": [],
+    }
+    try:
+        wait_until_up(client, process, timeout=args.start_timeout)
+        report["model"] = client.model
+        series = itertools.count(args.series * 1000)
+        for body in arms.values():  # Kernels and recordings of every width, on prompts that are not in the report.
+            for width in widths:
+                wave(client, Prompts(PROMPTS, "mixed"), {**base, **body}, requests=width, tokens=32, series=next(series))
+        for turn, kind, width in itertools.product(range(args.repeat), kinds, widths):
+            names = list(arms) if turn % 2 == 0 else list(arms)[::-1]
+            for name in names:
+                body, common = {**base, **arms[name]}, {"requests": width, "tokens": args.tokens, "series": next(series)}
+                if args.pattern == "agent":
+                    cell = agent(client, body, turns=args.turns, **common)
+                elif args.pattern == "wave":
+                    cell = wave(client, Prompts(PROMPTS, kind), body, **common)
+                else:
+                    cell = steady(client, Prompts(PROMPTS, kind), body, seconds=max(args.seconds, 3.0 * width), **common)
+                results, start, end = cell
+                figures = summary(results, start=start, end=end)
+                report["cells"].append({"arm": name, "kind": kind, "in_flight": width, "run": turn, **figures, "answers": [
+                    {"tokens": r["tokens"], "prompt_tokens": r["prompt_tokens"], "finish": r["finish"],
+                     "accepted_drafts": r["accepted_drafts"], "start": round(r["start"] - start, 3),
+                     "first": round(r["marks"][0][0] - start, 3) if r["marks"] else None, "end": round(r["end"] - start, 3),
+                     "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest()[:16]} for r in results]})
+                print(f"{args.engine} {name:10} {kind:7} x{width:<3} {figures['tokens_per_second']:7.1f} tok/s"
+                      f"  each {figures['tokens_per_second_each'] or 0:6.1f}  first token {figures['first_token_s']['median']:6.2f} s"
+                      f" (worst {figures['first_token_s']['worst']:.2f})  drafts {figures['drafted_share']:.0%}"
+                      f"  {figures['requests']} answers of {figures['answer_tokens']:.0f} tokens"
+                      + ("" if figures["counted_by_server"] else "  tokens estimated")
+                      + (f"  {figures['empty_answers']} EMPTY" if figures["empty_answers"] else ""), flush=True)
+                args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
+    finally:
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
