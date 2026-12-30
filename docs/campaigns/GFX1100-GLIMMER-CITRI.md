@@ -446,6 +446,30 @@ Standalone `fast` took 43.733 s. On the [39 matched requests](#compact-fast-veri
 
 hipEngine saved 0.455 s outside decode but spent 0.866 s more in decode. That explains why the smaller wall gap does not mean the engines decode equally fast.
 
+### Integrate the shared draft policy
+
+Merge `a8b925d7dd` brings `15a165ab6` into the `337a3cfc84` verifier. **The merge preserved Glimmer speed and output.** On `epyc` W7900, we rotated three versions of the Glimmer cycle in the same resident session using the [uncached workload](#reproduce-the-uncached-hipengine-workload). All used the merged kernels. The control used the pre-merge lookup. The second used the shared policy as written for other models. The third let a short match replace the block Glimmer had already chosen. Every arm matched the pre-merge output IDs for its arithmetic. This comparison does not time the entire upstream checkout.
+
+| Verification | Policy | Full wall (s) | Rounds | Draft calls | Copy checks | Accepted copies (tokens) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| INT8 | Previous | 43.818 | 1,179 | 1,104 | 63 | 768 |
+| INT8 | Shared, short limit 4 | 43.915 | 1,179 | 1,128 | 39 | 465 |
+| INT8 | Shared, planned depth | 43.824 | 1,179 | 1,104 | 63 | 768 |
+| Exact | Previous | 90.827 | 1,680 | 1,548 | 132 | 759 |
+| Exact | Shared, short limit 4 | 91.011 | 1,641 | 1,572 | 69 | 630 |
+| Exact | Shared, planned depth | 90.966 | 1,641 | 1,545 | 96 | 801 |
+
+The four-token limit prevented copies from replacing longer drafts. With the planned depth, the INT8 path used 1,029 PM4 tree launches and 150 HIP chain launches without fallback. The exact path made fewer rounds than before, but did not finish faster. Both wall changes relative to the previous policy were below the 0.30% timing floor. The server now gets per-request draft counts alongside graph telemetry. A tree hit past a stop or output limit is not an accepted output token.
+
+On the 39 matched requests the integrated INT8 path took 42.387 s versus 41.887 s for Citri. Both took 1,140 rounds. Decode was **141.55 vs 145.19 tokens/s**, or 30.935 vs 30.160 ms/round. This is a new hipEngine measurement against the same Citri run, not a new XTX or gfx1151 result.
+
+**Priorities after integration:**
+
+1. Check the space available before drafting. Qwen4 shares target rows between requests. Glimmer owns one request, so its limits are the configured budget, remaining context and block capacity. Do not apply the 8060S batch cost model to Glimmer's fixed-price INT8 tile.
+2. Finish the exact INT8 preparation trial across all producers. The shared DFlash2 translation unit changed at the merge, so rebuild the control and variants together.
+3. Test the [shared vocabulary rule](../../hipengine/speculative/draft_vocab.py) on the Glimmer draft head only. Count how often committed text qualifies, then measure any change in target rounds, especially on Japanese. The new eight-query window kernel does not replace Glimmer's sixteen-row tree.
+4. Test overlap in the fused normalization and the two-wave tree on long answers. Keep long-context comparisons separate from the short suite.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
