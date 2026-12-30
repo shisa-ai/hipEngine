@@ -232,6 +232,32 @@ def test_snapshot_ignores_worktree_and_tied_records_survive(monkeypatch):
     assert all(r.result.status == 'REVIEW' for r in live)
 
 
+def test_snapshot_is_independent_of_local_side_branches(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    root = tmp_path / 'repo'
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', *args],
+            cwd=root, text=True,
+        ).strip()
+
+    git('init', '-q')
+    tree = git('write-tree')
+    base = git('commit-tree', tree, '-m', 'base')
+    target = git('commit-tree', tree, '-p', base, '-m', 'snapshot')
+    git('update-ref', 'HEAD', target)
+    side = git('commit-tree', tree, '-p', base, '-m', 'local measurement')
+    git('update-ref', 'refs/heads/local-measurement', side)
+    records = [_record(commit=commit) for commit in (base, target, side, 'f' * 40)]
+    catalog = load_catalog(REPO_ROOT)
+    _, live = registry.evaluate(records, root=root, catalog=catalog)
+    _, snapshot = registry.evaluate(records, root=root, catalog=catalog, include_dirty=False)
+    assert [row.result.status for row in live] == ['UNCHANGED', 'MEASURED', 'UNCHANGED', 'UNKNOWN']
+    assert [row.result.status for row in snapshot] == ['UNCHANGED', 'MEASURED', 'UNKNOWN', 'UNKNOWN']
+
+
 def test_bench_tables_check_committed_readme():
     result = subprocess.run(
         [sys.executable, "scripts/bench_tables.py", "--check"],

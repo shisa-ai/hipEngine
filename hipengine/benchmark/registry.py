@@ -389,7 +389,7 @@ def classify(
     if record.historical:
         return StatusResult("HISTORICAL", "record is retained as historical evidence")
     if not measured_commit_known:
-        return StatusResult("UNKNOWN", f"measured commit {record.commit} is absent from this checkout")
+        return StatusResult("UNKNOWN", f"measured commit {record.commit} is unavailable in the evaluated history")
     changed_set = set(changed)
     dirty_set = set(dirty)
     # Qwen4's named implementation is not generic GDN.
@@ -485,6 +485,7 @@ def evaluate(
     catalog: dict[str, Any] | None = None,
     include_dirty: bool = True,
 ) -> tuple[str, list[StatusRow]]:
+    """Evaluate live evidence, or a reproducible committed snapshot with include_dirty=False."""
     catalog = catalog or load_catalog(root)
     cache = _load_cache()
     try:
@@ -498,9 +499,18 @@ def evaluate(
         for record in records:
             if record.commit not in resolved:
                 try:
-                    resolved[record.commit] = resolve_commit(root, record.commit)
+                    commit = resolve_commit(root, record.commit)
                 except ValueError:
-                    resolved[record.commit] = None
+                    commit = None
+                # A clone of the snapshot need not have the publisher's side branches.
+                # Live reports can still diff those commits when they are available.
+                if not include_dirty and commit and commit != target:
+                    ancestry = _git(root, 'merge-base', '--is-ancestor', commit, target)
+                    if ancestry.returncode == 1:
+                        commit = None
+                    elif ancestry.returncode:
+                        raise ValueError(f'could not check ancestry of {commit} at {target}')
+                resolved[record.commit] = commit
             base = resolved[record.commit]
             scope = (record.commit, record.host, record.family, record.historical, record.refresh_paths, record.review_paths)
             if scope in results:
@@ -645,7 +655,7 @@ def status_document(rows: Iterable[StatusRow], *, target: str) -> str:
         '# Benchmark status', '',
         f'Snapshot `{_short(target)}` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`', '',
         'Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. '
-        'Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.', '',
+        'Unknown means the measured commit was unavailable in the snapshot history. For live paths, run `python3 scripts/bench_status.py --model NAME --explain`.', '',
         'Rates are median tokens/s. A dash means unmeasured. Speculative runs use provider-specific timing and are not paired speedups. '
         'Release is the first recorded tag containing the measured commit.', '',
     ]
