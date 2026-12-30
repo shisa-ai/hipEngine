@@ -607,6 +607,18 @@ In hipEngine's own 360 neural rounds, eight accepted the full block and six ende
 
 The control, 52-extra and 104-extra graphs had identical original dispatches. Device timestamps covered each verification on `code` and `heldout_general_ja_migration`, with one warm pass and six rotated passes of 74 trees per arm. The figures are medians of paired differences in mean tree time. At the [installed workload's](#normalize-and-rotate-each-128-element-head-in-one-wave) 1,029 tree launches, a tree-only improvement would need about 0.127 ms per tree to meet the 0.30% wall-time threshold. Adding empty launches does not measure the savings from removing real ones. Test fusions for reductions in computation and memory traffic as well.
 
+### Distribute value-cache writes across heads
+
+**Both per-head copies won all three generation passes, but neither cleared the 0.30% floor.** At `3f9c29e459`, one wave copied the whole value row in eight iterations on the target and 32 on the draft. For 128-element heads, a wave per head needs only four 16-bit transfers per lane. Both variants removed the loop without changing the cache slots or the order of normalization.
+
+| Value writer | Target (ms/round) | Draft (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| One wave per row | 0.224 | 0.030 | 43.622 | — |
+| [Use the key wave](../../benchmarks/experiments/2026-12-30-glimmer-value-keys-2ZFFFWc2qznC.md) | 0.190 | 0.014 | 43.515 | 0.250% |
+| [Separate wave per value head](../../benchmarks/experiments/2026-12-30-glimmer-value-values-023Al7HALiOV.md) | 0.194 | 0.013 | 43.523 | 0.218% |
+
+Stage times include normalization, rotary and cache writes from warm HIP `code` traces. The [W7900 generation runs](#reproduce-the-uncached-hipengine-workload) reproduced all 42 timed outputs and 1,179 rounds per arm. With the key wave, decode saved 0.083 ms per round. The compiled kernel waited for the value loads before loading the key.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
