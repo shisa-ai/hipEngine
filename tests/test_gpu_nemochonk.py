@@ -3631,7 +3631,8 @@ def test_device_mtp_paged_state_slots_match_single_slot(tmp_path: Path):
         weights.free()
 
 
-def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize('default', [False, True])
+def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch, default):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,
         SubmitPollTextGenerator,
@@ -3656,6 +3657,7 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
         context_length=128,
     )
     gen.speculative_candidate_budget = 3
+    gen.speculative_candidate_budget_is_default = default
     original_forward_batch = NemochonkDeviceRunner.forward_batch
     verification_widths: list[int] = []
 
@@ -3700,6 +3702,7 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
                 tuple(range(60, 72)),
             )
             for temperature, seed in ((0.0, None), (0.8, 123)):
+                verification_widths.clear()
                 requests = [
                     GenerationRequest(
                         prompts=(prompt,),
@@ -3737,7 +3740,8 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
                     assert spec["mtp_output_tokens"] == len(
                         actual.generated_token_ids
                     ) - 1
-                assert max(verification_widths) == 16
+                # Four roots plus one draft apiece, or the three drafts the user pinned.
+                assert max(verification_widths) == (8 if default else 16)
             # Mixed AR and MTP rows share one resident batch without crossing
             # state or sampler streams.
             requests = [

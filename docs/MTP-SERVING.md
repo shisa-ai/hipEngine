@@ -159,23 +159,31 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most two run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 neural drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy on gfx1151 with up to two occupied slots on Nano or four on ternary Flash | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP, up to the resident slot count |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
-MTP/target hidden rows and verification logits on the device, perform row
-argmax in a split GPU kernel. A lone request drafts up to five tokens, as long
+MTP and target hidden rows and verification logits on the device and select
+each row's highest score on the GPU. A lone request drafts up to five tokens, as long
 as the head is sure of them, and copies up to seven where text repeats
-([Drafting](reference/DRAFTING.md)). Several requests share a depth between 3
-and 1, chosen from recent draft acceptance. Sampled and
-processed-argmax requests keep host logits for their sampler. Short
-real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
-and sampled 16-token requests. At widths 4–7, a row can revert to AR if
-acceptance stays below 90% for two cycles at depth one. When at most two
-slots remain occupied, paused requests can draft again. Requests waiting
-for a slot do not count. Use AR for logprobs, grammar constraints and JSON
-close forcing. The `bf16` serving setting does
-not disable the checkpoint's internal FP8 cache. See [the model card](model-cards/MODEL-NEMOCHONK.md).
+([Drafting](reference/DRAFTING.md)). Sampled and processed-argmax requests
+keep host logits for their sampler.
+
+Two counts matter:
+
+- **Occupied slots** decide whether automatic requests draft. Above the
+  model's limit they decode plainly until enough slots free up. A request
+  waiting for a slot does not count. An explicit request can still draft.
+- **Requests drafting together** decide the default depth of each check.
+  Two can draft up to three tokens each. Three or more draft one each, so
+  four requests fit their current tokens and drafts in eight rows. The next
+  check can go deeper if fewer requests draft. `--speculative-candidate-budget`
+  pins the depth even for a wide check.
+
+Use AR for logprobs, grammar constraints and JSON close forcing. The `bf16`
+serving setting does not disable the checkpoint's internal FP8 cache. See
+[the Nano card](model-cards/MODEL-NEMOCHONK.md) and
+[the Flash card](model-cards/MODEL-NEMOCHONK-FLASH.md).
 
 ### Compact DMS
 

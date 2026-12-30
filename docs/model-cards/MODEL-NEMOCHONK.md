@@ -88,9 +88,9 @@ sparse path afterward. On the production FP8 KV path, multi-token dense and
 sparse MQA prefill at the 16-head x 256-dim geometry use the WMMA attention
 kernel; the strict flash and scalar kernels remain the fallback for other
 geometries, BF16 KV caches and exact-arithmetic verification. MTP verification
-batches the root token and up to three
-drafts per active row in one target forward using the row-exact GEMV reduction
-order, with GDP snapshots for rollback. Target and MTP KV caches share the
+keeps each request's root token and drafts together. It splits the batch into
+as many target passes as needed, using the row-exact GEMV reduction order
+and GDP snapshots for rollback. Target and MTP KV caches share the
 paged pool; retained prefix pages are reference-counted and copy-on-write when
 a slot diverges.
 
@@ -113,8 +113,8 @@ libraries, 2026-12-18) against the pinned snapshot above:
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
 - Drafting on 2026-12-29 (`gfx1151`): a lone request drafts up to five tokens by the
-  head's own probability and copies up to seven where text repeats. The server drafts
-  for requests that do not ask while at most two run. Served alone: Nano 49.4 -> 66.2
+  head's own probability and copies up to seven where text repeats. At the time,
+  automatic drafting stopped at two requests on both models. Served alone: Nano 49.4 -> 66.2
   tok/s, ternary Flash 15.6 -> 28.4
   ([measurements](../../benchmarks/experiments/2026-12-29-nemochonk-unasked-drafts-w8Jd5TnGq3Ra.md),
   [how it works](../reference/DRAFTING.md)).
@@ -334,8 +334,8 @@ libraries, 2026-12-18) against the pinned snapshot above:
   1.10-1.71x AR on all-accepted prompts and 0.89-1.04x AR on mixed-acceptance
   distinct prompts at widths 3-8 (widths 3/4/8 1.04/1.00/1.00x; widths 5-7
   0.89-0.92x; width 8 measured 73.7 vs 73.6 tok/s at 94.0% acceptance, versus
-  60.0 vs 74.5 tok/s in the 2026-12-18 artifact). Automatic serving therefore
-  stays explicit-only. Radix prefix reuse works for speculative rows as well:
+  60.0 vs 74.5 tok/s in the 2026-12-18 artifact). At that point drafting
+  required an explicit request. Radix prefix reuse works for speculative rows as well:
   AR-only entries are skipped when no hidden prefix exists, and a speculative
   entry replaces/extends the prefix with hidden rows and MTP KV for later MTP
   requests. Capacity-8 resident MTP edge coverage now includes sampled and
@@ -628,11 +628,12 @@ elementwise/normalization glue.
   width and verifies up to eight token rows at once. Wider groups changed
   sampled output in `scripts/nemochonk_mtp_edge_smoke.py` on the W7900.
 - **MTP depth and tree scope.** The checkpoint declares a single-layer MTP
-  head with depth 3. Concurrent requests draft up to three tokens, with
-  temporary AR fallback at widths 4-7 under the adaptive policy. A lone
-  request can reach five when the head is confident. Tree speculation is
-  not implemented; it would require tree-mask attention/indexer handling and
-  per-branch rollback in the NemoChonk path.
+  head with depth 3. By default two requests can draft up to three tokens
+  each. Three or more drafting together propose one token each. As the
+  group shrinks, the next check can go deeper. An explicit candidate budget
+  pins the depth. A lone request can reach five when the head is confident.
+  Tree speculation is not implemented. It would require tree masks for
+  attention and the indexer, plus per-branch rollback.
 - **Resident capacity up to eight.** The scheduler-owned runner keeps one
   GDP state slot and paged `KVLiveSpans` block table per active request (up to
   eight, default capacity eight; `max_active_requests` /
@@ -675,14 +676,12 @@ elementwise/normalization glue.
   declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, up to eight
   rows, depth ≤3, greedy and sampled modes). Greedy MTP uses the
   device-resident batched draft/verify path and adaptive depth;
-  sampled/processed-argmax MTP keeps host logits for its sampler. Automatic MTP
-  stays off: retained serving evidence
-  (`benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json`, widths
-  1-8) measured adaptive MTP 1.10-1.71x AR on all-accepted prompts and
-  0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths 5-7
-  remain below AR at 0.89-0.92x; width 8 73.7 vs 73.6 tok/s at 94.0%
-  acceptance). MTP is a
-  single-layer sequential drafter; sampled and processed-argmax MTP is covered
+  sampled/processed-argmax MTP keeps host logits for its sampler. On `gfx1151`,
+  Nano drafts greedy requests automatically with up to two occupied slots.
+  Wider groups can be slower than plain decoding. The limit for
+  [ternary Flash](MODEL-NEMOCHONK-FLASH.md) is four. Explicit HTTP batches
+  can use all resident slots. See [MTP serving](../MTP-SERVING.md).
+  MTP is a single-layer sequential drafter; sampled and processed-argmax MTP is covered
   by capacity-8 tiny-fixture tests and the short-generation real-checkpoint
   edge smoke, while long-context sampled MTP remains unmeasured.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the

@@ -70,6 +70,71 @@ def test_drafting_keeps_the_answer(drafting_model):
     assert all(o.telemetry.diagnostics["specdec2_mtp2"]["generated_draft_tokens"] > 0 for o in runs[1])
 
 
+@pytest.mark.parametrize("packed_prompt", [False, True])
+def test_ternary_automatic_drafts_resume_with_four_occupied_slots(drafting_model, packed_prompt):
+    """A fifth request pauses the others. As they finish, the survivors get deeper checks again."""
+    from dataclasses import replace
+
+    from hipengine.generation import GenerationRequest
+
+    lengths = (4, 10, 16, 24, 24)
+    with closing(LLM(str(drafting_model), max_active_requests=5, max_sequence_length=1024, prefix_cache="off")) as llm:
+        service = llm._get_text_generator()
+        requests = [
+            GenerationRequest(prompts=(f"row {i}" if packed_prompt else (20 + i,),), max_tokens=count,
+                              temperature=0, top_p=1, ignore_eos=True)
+            for i, count in enumerate(lengths)
+        ]
+        # Packing five text prompts uses different projections than reading one at a time.
+        plain = [handle.result(timeout=30) for handle in service.submit_children(requests)]
+        if not packed_prompt:
+            for request, expected in zip(requests, plain, strict=True):
+                assert service.submit_child(request).result(timeout=30).generated_token_ids == expected.generated_token_ids
+        handles = service.submit_speculative_children([replace(r, speculative_mtp_automatic=True) for r in requests])
+        outputs = [handle.result(timeout=30) for handle in handles]
+        assert [o.generated_token_ids for o in outputs] == [o.generated_token_ids for o in plain]
+        assert "specdec2_mtp2" not in outputs[0].telemetry.diagnostics
+        for output in outputs[1:3]:
+            stats = output.telemetry.diagnostics["specdec2_mtp2"]
+            assert 0 < stats["mtp_output_tokens"] < len(output.generated_token_ids) - 1
+            assert set(stats["selected_depth_histogram"]) == {"1"}
+        for output in outputs[3:]:
+            stats = output.telemetry.diagnostics["specdec2_mtp2"]
+            assert {"1", "3"} <= set(stats["selected_depth_histogram"])
+        runner = _candidate_budget_owner(service)._resident_model_runner
+        assert not runner.active_request_ids and not runner._mtp_runner.kv_store.used_pages
+
+
+def test_explicit_drafting_uses_the_configured_slots_over_http(drafting_model):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from hipengine.server import ServerConfig, create_app
+
+    app = create_app(ServerConfig(model=str(drafting_model), served_model_name="tiny", max_context_tokens=1024,
+                                  max_active_requests=6, prefix_cache="off"))
+    body = dict(model="tiny", prompt=[f"row {i}" for i in range(6)], temperature=0, max_tokens=8, ignore_eos=True)
+    with TestClient(app) as client:
+        for mode in (False, None, True):
+            params = {} if mode is None else {"speculative_mtp": mode}
+            response = client.post("/v1/completions", json=body | params)
+            assert response.status_code == 200, response.text
+            result = response.json()
+            texts = [choice["text"] for choice in result["choices"]]
+            if mode is False:
+                plain = texts
+            assert texts == plain and len(texts) == 6
+            summary = result["hipengine"]["speculative_mtp"]
+            if mode:
+                assert summary["used"] and summary["output_accounting"]["reconciled"]
+                assert set(summary["selected_depth_histogram"]) == {"1"}
+            else:
+                assert not summary["used"] and summary["effective_route"] == "default"
+        overflow = client.post("/v1/completions", json=body | {"prompt": body["prompt"] + ["extra"],
+                                                               "speculative_mtp": True})
+        assert overflow.status_code == 429
+        assert overflow.json()["error"]["hipengine"]["routing"]["admission"]["capacity_units"] == 6
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_logprobs_report_plain_decoding_with_draft_head(drafting_model, stream):
     import json

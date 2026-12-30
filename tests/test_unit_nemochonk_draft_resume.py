@@ -99,7 +99,7 @@ def _fixture(*, automatic=True):
     generator = SimpleNamespace(
         spec=device.spec, tokenizer=SimpleNamespace(eos_id=-1), _reuse=PromptReuse(0),
         _lock=contextlib.nullcontext(), _ensure_mtp_runner=lambda **kw: draft,
-        _validate_request=lambda *a, **kw: None, speculative_candidate_budget=1,
+        _validate_request=lambda *a, **kw: None, speculative_candidate_budget=1, _automatic_draft_slots=2,
     )
     runner = NemochonkResidentModelRunner(generator, capacity=3)
     runner._prepared, runner._device_runner = True, device

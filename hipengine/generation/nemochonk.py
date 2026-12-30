@@ -103,7 +103,6 @@ _WIDE_PREFILL_TOKENS = 4096
 # How deep a lone request drafts, from the probabilities of the draft head.
 _CHAIN = ChainPolicy()
 # Most tokens that a lone request copies from earlier text for one check.
-_UNASKED_DRAFT_ROWS = 2  # Most running requests with which one that did not ask for drafts gets them.
 _COPIED_DRAFTS = 7
 
 
@@ -331,6 +330,7 @@ class NemochonkGenerator:
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
     _automatic_prefix_limit = STORED_PROMPT_BYTES
+    _automatic_draft_slots = 2
     # The scheduler hands out 512-token slices. The resident runner collects
     # them into wide calls, which amortize weight reads, and runs them as they
     # come while other requests generate. LLM applies the single-request
@@ -1956,6 +1956,9 @@ class NemochonkResidentModelRunner:
             raise ValueError(
                 f"NemoChonk resident capacity must be within [1, {self.MAX_CAPACITY}]"
             )
+        # Explicit HTTP batches can use every slot. The verifier splits the
+        # chains into as many weight passes as needed, even at a pinned depth.
+        self.server_mtp_batch_max_active_requests = self.capacity
         self._prefill_chunk_size = 512
         self._packed_prefill_override: int | None = None
         self._device_runner: NemochonkDeviceRunner | None = None
@@ -2182,7 +2185,7 @@ class NemochonkResidentModelRunner:
 
     def _crowded(self) -> bool:
         # Registered requests waiting for a slot or enough KV pages do not run yet.
-        return self.capacity - len(self._free_slots) > _UNASKED_DRAFT_ROWS
+        return self.capacity - len(self._free_slots) > self.generator._automatic_draft_slots
 
     def register_speculative_request(
         self,
@@ -2592,12 +2595,12 @@ class NemochonkResidentModelRunner:
             if active_rows
             else 1
         )
-        if len(active_rows) >= 8 and all(
-            row.depth_controller is not None and bool(row.depth_controller.adaptive)
+        if len(active_rows) >= 3 and all(
+            row.depth_controller.adaptive or row.depth_controller.confident_depth
             for row, _ in active_rows
         ):
-            # At full eight-row capacity depth 1 already amortizes weights and
-            # matches or beats depth 3 even with perfect acceptance.
+            # Three roots with three drafts each need two eight-row weight passes.
+            # Shorten only this check, not a pinned depth or the next, narrower group.
             group_depth = 1
         if unasked or any(row.depth_controller.ar_fallback for row, _ in active_rows):
             # The whole group takes one target-only step before joining the plain batch.
@@ -3363,6 +3366,7 @@ class NemochonkTernaryGenerator(NemochonkGenerator):
     vision_model_path: str | Path | None = None
     requested_capacity: int | None = None
     _automatic_prefix_limit = TERNARY_PREFIX_BYTES
+    _automatic_draft_slots = 4
     _host: NemochonkGGUFWeights = field(init=False, repr=False)
 
     def _open_checkpoint(self) -> None:

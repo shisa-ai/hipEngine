@@ -77,7 +77,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 
 | Route | Copies | Depth |
 | --- | --- | --- |
-| NemoChonk MTP | up to 7, one request | probability, up to 5, one request; several share 3 to 1 by acceptance |
+| NemoChonk MTP | up to 7, one request | up to 5 by probability for one request, up to 3 each in a pair, 1 each for [larger groups](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
 | Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
 | Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 16 rows |
@@ -104,9 +104,10 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
   fast by itself gained nothing, because the check already used another.
 - **Each request for itself.** Four requests that draft side by side can gain where
   one alone does not. When each took its own pauses, they never drafted together again.
-- **More drafts are not free.** From three requests on, NemoChonk Nano is faster
-  without drafts, so a request that did not ask for them pauses there. Count
-  occupied slots, not queued requests. To resume, the head reads each token
+- **More drafts are not free.** With three requests or more, NemoChonk Nano
+  can be faster without drafts. Automatic drafts pause at the third occupied
+  slot on Nano and the fifth on ternary Flash. Queued requests do not count.
+  To resume, the head reads each token
   chosen in the meantime with the preceding target row. It keeps at most one
   batch of these pairs, reading a full batch without predicting a token when
   it needs the space. The target and sampler never repeat a step.
