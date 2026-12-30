@@ -18,6 +18,7 @@ from hipengine.loading.qwen35_gguf_materialize import (
 )
 from hipengine.quant.gguf import GGMLQuantizationType
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding, resolve_gguf_embedding_dispatch
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 
 
 def _fake_weight(*, layout: str, quant_key: str):
@@ -80,6 +81,31 @@ def test_resolve_gguf_embedding_dispatch_uses_raw_quant_or_dense_fallback() -> N
     assert resolve_gguf_embedding_dispatch(dense).key == KernelKey(
         "hip_gfx1100", "embedding", "bf16", "lookup_bf16_out"
     )
+
+
+def test_qwen4_dense_bf16_embedding_uses_the_batch_lookup_for_multiple_rows(monkeypatch) -> None:
+    from hipengine.runtime import qwen4_exp_embedding
+
+    weight = _fake_weight(layout=LAYOUT_DENSE_BF16, quant_key="bf16")
+    single_calls = []
+    batch_calls = []
+    monkeypatch.setattr(
+        qwen4_exp_embedding,
+        "embedding_lookup_bf16_i64",
+        lambda *args, **kwargs: single_calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        qwen4_exp_embedding,
+        "embedding_lookup_batch_bf16_i64",
+        lambda *args, **kwargs: batch_calls.append((args, kwargs)),
+    )
+    kernel = resolve_qwen4_embedding_kernel("hip_gfx1100", weight)
+    kernel(100, 10, 200, 1, 2048, 248320, stream=7, runtime="rt")
+    kernel(101, 11, 201, 3, 2048, 248320, stream=8, runtime="rt")
+
+    assert single_calls == [((10, 100, 200, 2048, 248320), {"stream": 7, "library": None, "runtime": "rt"})]
+    assert batch_calls == [((11, 101, 201, 3, 2048, 248320), {"stream": 8, "library": None, "runtime": "rt"})]
+
 
 
 @pytest.mark.parametrize('backend', ('hip_gfx1100', 'hip_gfx1151'))

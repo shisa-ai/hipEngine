@@ -517,7 +517,7 @@ def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     for entry in (runner.step, runner.check):
         assert "self._run(plan, " in inspect.getsource(entry)
     run_source = inspect.getsource(runner._run)
-    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in run_source
+    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows, wide=wide):" in run_source
     assert "self._execute_step(" in run_source
 
     owner = object.__new__(batch_module.Qwen4ExpGGUFBatchRunner)
@@ -526,9 +526,9 @@ def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     owner.q8_wmma_tiles = None
     assert owner._q8_tile_policy() == (None,)
 
-    execute_source = inspect.getsource(
-        batch_module.Qwen4ExpGGUFBatchRunner._execute_step)
-    assert "self._q8_tile_policy()" in execute_source
+    assert "self._q8_tile_policy()" in inspect.getsource(runner._replay_policy)
+    for recorded in (runner._execute_step, runner._rows_replay_key):
+        assert "self._replay_policy(" in inspect.getsource(recorded)
     assert inspect.getsource(batch_module.Qwen4ExpGGUFBatchRunner._execute_layers).count(
         'self._q8_tile_policy()') == 2
 
@@ -662,7 +662,7 @@ def test_a_suspended_resumable_prefill_keeps_its_pair_and_restores_the_caller() 
         with runner_module._qwen4_exp_q8_tile_scope(runner):
             for _ in range(2):
                 inside.append(q8.current_wmma_tile_policy())
-                yield None
+                yield 1
             return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps

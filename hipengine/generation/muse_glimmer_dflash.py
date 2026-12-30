@@ -5,9 +5,9 @@ architecture with a hidden size matching the target and readable
 ``target_layers``/``block_size`` metadata — no model-name, path, or hash
 allowlists. The cycle is target-corrected: draft a masked block, verify
 it with one target forward, accept the matching prefix plus the corrected
-token, and roll both KV caches back to the committed length. Default greedy
-verification uses ordinary decode arithmetic. The fast profile can instead
-use INT8 activations for uniform Q4_K projections and discard the changed KV.
+token, and roll both KV caches back to the committed length. Production and
+fast greedy verification use INT8 activations for uniform Q4_K projections and
+discard the changed KV; strict keeps ordinary decode arithmetic.
 
 One request. Adaptive greedy selectors can verify branches; fixed budgets,
 lookup hits, processed target draws and short tails use chain verification.

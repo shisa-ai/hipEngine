@@ -15,7 +15,7 @@ from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.quant.gguf import dequantize_gguf_data
 
 
-@pytest.mark.parametrize('layer,rows,g,d', [(0, 128, 4, 5), (16, 513, 4, 6), (24, 4096, 5, 6)])
+@pytest.mark.parametrize('layer,rows,g,d', [(0, 17, 4, 5), (0, 128, 4, 5), (16, 513, 4, 6), (24, 4096, 5, 6)])
 def test_loom_experts(loom_backend, layer, rows, g, d):
     package = os.getenv('LOOM_QWEN4_PACKAGE')
     if not package:

@@ -225,8 +225,8 @@ def test_dpp_preempts_the_wave_scale_owner_when_both_are_published(
 
 
 @pytest.mark.parametrize("rows,branches", [
-    (64, 4),    # decode / batch width
-    (256, 4),   # the row threshold itself
+    (1, 4),     # one step
+    (8, 4),     # the row threshold itself
     (513, 2),   # branch guard
 ])
 def test_the_shape_guards_stay_dispatch_time(

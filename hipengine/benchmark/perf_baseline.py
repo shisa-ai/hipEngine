@@ -173,6 +173,38 @@ def _validate_gpu(gpu: Any) -> dict[str, Any]:
     return gpu_identity(arch, str(gpu.get("device_name") or ""))
 
 
+def _validate_toolchain(toolchain: Any) -> dict[str, str] | None:
+    if toolchain is None:
+        return None
+    if not isinstance(toolchain, Mapping):
+        raise PerfBaselineError("baseline toolchain must be an object")
+    normalized: dict[str, str] = {}
+    for key, value in toolchain.items():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            normalized[str(key)] = text
+    return normalized or None
+
+
+def toolchain_mismatch(
+    baseline_toolchain: Mapping[str, Any] | None,
+    current_toolchain: Mapping[str, Any] | None,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Return toolchain fields whose baseline and current values differ."""
+
+    baseline = _validate_toolchain(baseline_toolchain)
+    current = _validate_toolchain(current_toolchain)
+    if baseline is None or current is None:
+        return {}
+    return {
+        key: (baseline.get(key), current.get(key))
+        for key in sorted(set(baseline) | set(current))
+        if baseline.get(key) != current.get(key)
+    }
+
+
 def load_baseline(path: str | Path) -> dict[str, Any]:
     """Read and validate one per-GPU baseline JSON file."""
 
@@ -198,6 +230,12 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
     payload = dict(payload)
     payload["gpu"] = gpu
     payload["metrics"] = metrics
+    if "toolchain" in payload:
+        toolchain = _validate_toolchain(payload.get("toolchain"))
+        if toolchain is None:
+            payload.pop("toolchain", None)
+        else:
+            payload["toolchain"] = toolchain
     return payload
 
 
@@ -427,13 +465,15 @@ def save_baseline(
     gpu: Mapping[str, Any],
     samples: Mapping[str, Mapping[str, Any]],
     commit: str | None = None,
+    toolchain: Mapping[str, Any] | None = None,
     existing: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge samples into a per-GPU baseline JSON file.
 
     Existing metrics not present in ``samples`` are preserved so a host with
     only a subset of model files can refresh its own rows without dropping
-    another host's serving rows.
+    another host's serving rows.  ``toolchain`` records the compiler that
+    produced the timings; an omitted value preserves a previous recording.
     """
 
     baseline_path = Path(path)
@@ -457,6 +497,9 @@ def save_baseline(
         if previous is not None and previous.get("created_at")
         else now
     )
+    recorded_toolchain = _validate_toolchain(toolchain)
+    if recorded_toolchain is None and previous is not None:
+        recorded_toolchain = _validate_toolchain(previous.get("toolchain"))
     metrics: dict[str, dict[str, Any]] = {}
     if previous is not None:
         for key, entry in _sample_mapping(
@@ -477,6 +520,8 @@ def save_baseline(
         },
         "metrics": {key: metrics[key] for key in sorted(metrics)},
     }
+    if recorded_toolchain is not None:
+        payload["toolchain"] = recorded_toolchain
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
     baseline_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"

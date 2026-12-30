@@ -72,28 +72,119 @@ __global__ void linear_wmma(const h16* __restrict__ x, const h16* __restrict__ w
   }
 }
 
+// y[row][col] = sum_k x[row][k] * w[col][k] * scale, on top of what y holds if kAdd.
+template<bool kAdd>
+__global__ void product_wmma(const h16* __restrict__ x, const h16* __restrict__ w, float* __restrict__ y, int rows,
+                             int cols, int tiles, float scale) {
+  __shared__ h16 panel[256];
+  const int tid = threadIdx.x, lane = tid & 15, wave = tid / 32;
+  const int row = blockIdx.y * 128, col = blockIdx.x * 128, m = (wave / 2) * 32, n = (wave % 2) * 64;
+  f8 acc[2][4] = {};
+  for (int t = 0; t < tiles; ++t) {
+    if (tid < 128) panel[tid] = row + tid < rows ? x[(int64_t)t * rows + row + tid] : h16{};
+    else panel[tid] = col + tid - 128 < cols ? w[(int64_t)t * cols + col + tid - 128] : h16{};
+    __syncthreads();
+    const h16 a0 = panel[m + lane], a1 = panel[m + 16 + lane];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const h16 b = panel[128 + n + j * 16 + lane];
+      acc[0][j] = wmma(a0, b, acc[0][j]);
+      acc[1][j] = wmma(a1, b, acc[1][j]);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = col + n + j * 16 + lane;
+    if (c >= cols) continue;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const int r = row + m + i * 16 + 2 * l + ((tid >> 4) & 1);
+        if (r >= rows) continue;
+        float* at = y + (int64_t)r * cols + c;
+        *at = kAdd ? *at + acc[i][j][l] * scale : acc[i][j][l] * scale;
+      }
+    }
+  }
+}
+
+// packed[col / 16][row][col % 16] = silu(x . gate[col]) * (x . up[col]) * scale: a gated feed-forward's hidden
+// rows, as the operand of the product that follows. The scale keeps them in the range of FP16.
+__global__ void gated_wmma(const h16* __restrict__ x, const h16* __restrict__ gate, const h16* __restrict__ up,
+                           _Float16* __restrict__ packed, int rows, int cols, int tiles, float scale) {
+  __shared__ h16 panel[384];
+  const int tid = threadIdx.x, lane = tid & 15, wave = tid / 32;
+  const int row = blockIdx.y * 128, col = blockIdx.x * 128, m = (wave / 2) * 32, n = (wave % 2) * 64;
+  f8 acc[2][2][4] = {};
+  for (int t = 0; t < tiles; ++t) {
+    const int c = col + tid % 128;
+    if (tid < 128) {
+      panel[tid] = row + tid < rows ? x[(int64_t)t * rows + row + tid] : h16{};
+      panel[256 + tid] = c < cols ? up[(int64_t)t * cols + c] : h16{};
+    } else {
+      panel[tid] = c < cols ? gate[(int64_t)t * cols + c] : h16{};
+    }
+    __syncthreads();
+    const h16 a0 = panel[m + lane], a1 = panel[m + 16 + lane];
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const h16 b = panel[128 + side * 128 + n + j * 16 + lane];
+        acc[side][0][j] = wmma(a0, b, acc[side][0][j]);
+        acc[side][1][j] = wmma(a1, b, acc[side][1][j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = col + n + j * 16 + lane;
+    if (c >= cols) continue;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const int r = row + m + i * 16 + 2 * l + ((tid >> 4) & 1);
+        if (r >= rows) continue;
+        const float g = acc[0][i][j][l];
+        packed[((int64_t)(c / 16) * rows + r) * 16 + lane] =
+            (_Float16)(g / (1.f + expf(-g)) * acc[1][i][j][l] * scale);
+      }
+    }
+  }
+}
+
 // Head-major operands of one attention: rows of [dim] padded to whole tiles, or
 // columns of values packed along the tokens.
 template<bool Value>
 __global__ void pack_heads(const float* __restrict__ x, h16* __restrict__ packed, int tokens, int heads, int dim,
                            int tiles) {
-  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int hidden = heads * dim, depth = (tokens + 15) / 16, wide = tiles * 16;
   h16 v = {};
   if (Value) {  // packed[head][t][channel][j] = x[t * 16 + j][head][channel]
-    if (i >= (int64_t)heads * depth * wide) return;
-    const int c = i % wide, t = i / wide % depth, h = i / ((int64_t)wide * depth);
+    const int column = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (column >= heads * wide || t >= depth) return;
+    const int c = column % wide, h = column / wide;
 #pragma unroll
     for (int j = 0; j < 16; ++j)
       if (c < dim && t * 16 + j < tokens) v[j] = x[(int64_t)(t * 16 + j) * hidden + h * dim + c];
+    packed[((int64_t)h * depth + t) * wide + c] = v;
   } else {  // packed[head][t][token][j] = x[token][head][t * 16 + j]
-    if (i >= (int64_t)heads * tiles * tokens) return;
-    const int token = i % tokens, t = i / tokens % tiles, h = i / ((int64_t)tokens * tiles);
+    // A group moves 32 tokens of 8 operands, so that it reads and writes runs of 512 bytes or more, and the
+    // groups of a grid row read whole tokens. In the order of the output every thread read another token,
+    // 8 KB apart for 2,048 channels: 92 ms for 12,100 tokens on a Radeon 8060S instead of 1.2.
+    const int token = blockIdx.y * 32 + threadIdx.x / 8, operand = blockIdx.x * 8 + threadIdx.x % 8;
+    if (token >= tokens || operand >= heads * tiles) return;
+    const int t = operand % tiles;
+    const float* src = x + (int64_t)token * hidden + operand / tiles * dim + t * 16;
 #pragma unroll
     for (int j = 0; j < 16; ++j)
-      if (t * 16 + j < dim) v[j] = x[(int64_t)token * hidden + h * dim + t * 16 + j];
+      if (t * 16 + j < dim) v[j] = src[j];
+    packed[(int64_t)operand * tokens + token] = v;
   }
-  packed[i] = v;
 }
 
 // One head and 128 queries per group, 16 queries per wave; a second tile per
@@ -254,14 +345,33 @@ extern "C" int hipengine_hy4_vision_linear(const float* x, const h16* w, const f
   return hipGetLastError();
 }
 
+extern "C" int hipengine_hy4_vision_product(const h16* x, const h16* w, float* y, int rows, int in, int out,
+                                            float scale, int add, hipStream_t stream) {
+  if (!x || !w || !y || rows <= 0 || in <= 0 || in % 16 || out <= 0) return hipErrorInvalidValue;
+  const dim3 grid((out + 127) / 128, (rows + 127) / 128);
+  if (add) product_wmma<true><<<grid, 256, 0, stream>>>(x, w, y, rows, out, in / 16, scale);
+  else product_wmma<false><<<grid, 256, 0, stream>>>(x, w, y, rows, out, in / 16, scale);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_hy4_vision_gated(const h16* x, const h16* gate, const h16* up, h16* packed, int rows, int in,
+                                          int out, float scale, hipStream_t stream) {
+  if (!x || !gate || !up || !packed || rows <= 0 || in <= 0 || in % 16 || out <= 0 || out % 16)
+    return hipErrorInvalidValue;
+  gated_wmma<<<dim3((out + 127) / 128, (rows + 127) / 128), 256, 0, stream>>>(
+      x, gate, up, reinterpret_cast<_Float16*>(packed), rows, out, in / 16, scale);
+  return hipGetLastError();
+}
+
 template<int kDepth>
 static int attention(const float* q, const float* k, const float* v, float* out, h16* scratch, int tokens, int heads,
                      int dim, hipStream_t stream) {
-  const int64_t rows = (int64_t)heads * kDepth * tokens, columns = (int64_t)heads * ((tokens + 15) / 16) * kDepth * 16;
+  const int64_t rows = (int64_t)heads * kDepth * tokens;
   h16 *pq = scratch, *pk = pq + rows, *pv = pk + rows;
-  pack_heads<false><<<groups(rows), 256, 0, stream>>>(q, pq, tokens, heads, dim, kDepth);
-  pack_heads<false><<<groups(rows), 256, 0, stream>>>(k, pk, tokens, heads, dim, kDepth);
-  pack_heads<true><<<groups(columns), 256, 0, stream>>>(v, pv, tokens, heads, dim, kDepth);
+  const dim3 operands((heads * kDepth + 7) / 8, (tokens + 31) / 32), values((heads * kDepth + 15) / 16, (tokens + 15) / 16);
+  pack_heads<false><<<operands, 256, 0, stream>>>(q, pq, tokens, heads, dim, kDepth);
+  pack_heads<false><<<operands, 256, 0, stream>>>(k, pk, tokens, heads, dim, kDepth);
+  pack_heads<true><<<values, 256, 0, stream>>>(v, pv, tokens, heads, dim, kDepth);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
   attention_wmma<kDepth><<<dim3((tokens + 127) / 128, heads), 256, 0, stream>>>(pq, pk, pv, out, tokens, heads, dim,

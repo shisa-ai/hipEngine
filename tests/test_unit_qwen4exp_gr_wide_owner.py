@@ -41,7 +41,7 @@ from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 from hipengine.runtime import qwen4_exp_runner as module
 
 ENV = "HIPENGINE_QWEN4_EXP_GR_WIDE"
-GR_SCOPE = "prefill_rows_ge257_branch4_k_multiple64_gr_up_projection"
+GR_SCOPE = "prefill_rows_ge9_branch4_k_multiple64_gr_up_projection"
 WIDE = "dense_wide256_f32_f32_out"
 PARENT = "coltile8_rowbatch4_f32_f32_out"
 #: The UD-Q4_K_XL production plan carries the F16 route composition.
@@ -89,9 +89,10 @@ def _selection(resolved, variant: str):
 @pytest.mark.parametrize(
     ("rows", "low_rank"),
     [
-        (64, 320),    # decode/batch width
-        (256, 320),   # the row threshold itself
-        (257, 320),   # one row above it
+        (1, 320),     # one step
+        (8, 320),     # the row threshold itself
+        (9, 320),     # one row above it
+        (256, 320),
         (1024, 320),  # canonical depth
         (1024, 384),  # a different 64-aligned rank
         (1024, 300),  # not 64-aligned
@@ -101,7 +102,7 @@ def _selection(resolved, variant: str):
 def test_selector_keeps_shape_guards_and_the_published_choice(
     published, rows, low_rank
 ):
-    expected = bool(published and rows > 256 and low_rank % 64 == 0)
+    expected = bool(published and rows >= 9 and low_rank % 64 == 0)
     assert module._qwen4_exp_gr_wide_enabled(
         rows, low_rank, published=published) is expected
 

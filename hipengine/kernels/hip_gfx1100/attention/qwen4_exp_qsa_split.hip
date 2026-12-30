@@ -22,7 +22,7 @@ __global__ __launch_bounds__(256) void qsa_split_partial_f32(
     int stride, int table_len, float scale) {
   const int head = blockIdx.x, row = blockIdx.z, part = blockIdx.y;
   const int t = threadIdx.x, lane = t % 32, wave = t / 32;
-  const int h = row * 16 + head;
+  const int heads = gridDim.x, h = row * heads + head;
   const int64_t live = Dense ? reinterpret_cast<const int64_t*>(counts)[row] : counts[row];
   if (live < 1 || live > stride) return;
   const int n = live;
@@ -49,7 +49,7 @@ __global__ __launch_bounds__(256) void qsa_split_partial_f32(
     const int page = tables[row * table_len + (pos >> 8)];
     if (page < 0) continue;
     const int64_t token = int64_t(page) * 256 + (pos & 255);
-    const int64_t idx = (token * 2 + head / 8) * 32 + lane;
+    const int64_t idx = (token * 2 + head / (heads / 2)) * 32 + lane;
     const Pack key = keys[idx], value = values[idx];
     float dot = 0;
     if constexpr (Ordered) {
@@ -106,9 +106,9 @@ __global__ __launch_bounds__(256) void qsa_split_partial_f32(
 }
 
 __global__ void qsa_split_merge_f32(const float* stats, const float* partials,
-                                    float* output, const int32_t* counts, int stride, int parts, bool dense) {
+                                    float* output, const int32_t* counts, int stride, int parts, int heads, bool dense) {
   const int h = blockIdx.x, t = threadIdx.x;
-  const int64_t n = dense ? reinterpret_cast<const int64_t*>(counts)[h / 16] : counts[h / 16];
+  const int64_t n = dense ? reinterpret_cast<const int64_t*>(counts)[h / heads] : counts[h / heads];
   if (n < 1 || n > stride) return;
   stats += h * parts * 2;
   partials += h * parts * 256;
@@ -134,14 +134,14 @@ extern "C" int hipengine_qwen4_exp_qsa_split_sparse_f32(
     int64_t page_size, int64_t table_len, int64_t heads, int64_t kv_heads,
     int64_t dim, float scale, hipStream_t stream, int ordered) {
   if (!query || !keys || !values || !counts || !tables || !stats ||
-      !partials || !output || rows < 1 || rows > 8 || stride < 128 || stride > 4096 ||
+      !partials || !output || rows < 1 || rows > 64 || stride < 128 || stride > 4096 ||
       page_size != 256 || table_len < 1 || table_len > INT32_MAX / rows ||
-      heads != 16 || kv_heads != 2 || dim != 256) return hipErrorInvalidValue;
+      (heads != 16 && heads != 24) || kv_heads != 2 || dim != 256) return hipErrorInvalidValue;
   // Round down: the last partition takes the tail, keeping the 256 floats
   // per partition inside the two existing coefficient planes.
   const int parts = stride / 128;
   auto launch = [&](auto kernel) {
-    hipLaunchKernelGGL(kernel, dim3(16, parts, rows), dim3(256), 0, stream,
+    hipLaunchKernelGGL(kernel, dim3(heads, parts, rows), dim3(256), 0, stream,
         query, reinterpret_cast<const Pack*>(keys), reinterpret_cast<const Pack*>(values),
         positions, counts, tables, stats, partials, stride, table_len, scale);
   };
@@ -149,6 +149,6 @@ extern "C" int hipengine_qwen4_exp_qsa_split_sparse_f32(
   else if (ordered) launch(qsa_split_partial_f32<false, true>);
   else launch(qsa_split_partial_f32<false, false>);
   if (auto err = hipGetLastError(); err != hipSuccess) return err;
-  qsa_split_merge_f32<<<16 * rows, 256, 0, stream>>>(stats, partials, output, counts, stride, parts, !positions);
+  qsa_split_merge_f32<<<heads * rows, 256, 0, stream>>>(stats, partials, output, counts, stride, parts, heads, !positions);
   return hipGetLastError();
 }

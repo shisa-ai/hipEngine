@@ -29,7 +29,7 @@ def _runner(monkeypatch):
         with raw_k_prefill_rowbatch_session(32):
             for layer in range(3):
                 runner.calls.append((layer, raw_k_prefill_rowbatch()))
-                yield None
+                yield 3 - layer
             return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps
@@ -93,9 +93,9 @@ def test_a_suspended_prefill_owns_no_dispatch_lane_in_the_caller():
                 True, workspace_ptr=4 << 32, workspace_nbytes=1 << 20),
             wide_f16_pair_session(True),
         ):
-            for _ in range(2):
+            for left in (2, 1):
                 inside.append(_lane_state())
-                yield None
+                yield left
             return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps
@@ -127,25 +127,25 @@ def test_prefill_resume_rejects_a_different_chunk_before_advancing(monkeypatch):
     context.run(steps.close)
 
 
-@pytest.mark.parametrize('length, expected_segments', [(37, 2), (256, 2), (257, 4), (509, 4)])
-def test_default_share_tracks_narrow_and_dense_dispatch_cost(monkeypatch, length, expected_segments):
+@pytest.mark.parametrize('length', [37, 256, 257, 509])
+def test_a_prompt_has_the_same_share_at_any_length(monkeypatch, length):
     runner = object.__new__(Qwen4ExpGGUFResidentModelRunner)
     runner.closed = False
     clock = [0.0]
     calls = []
 
     def steps(tokens, **kwargs):
-        for layer in range(8):
+        for layer in range(16):
             calls.append(layer)
             clock[0] += 0.04
-            yield None
+            yield 15 - layer
         return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps
     monkeypatch.setattr('hipengine.runtime.qwen4_exp_runner.time.perf_counter', lambda: clock[0])
     try:
         assert runner.prefill_append_resumable((1,) * length) is None
-        assert len(calls) == expected_segments
+        assert len(calls) == 4
     finally:
         context, pending, _ = runner._pending_prefill_append
         context.run(pending.close)
@@ -160,23 +160,49 @@ def test_invalid_time_budget_does_not_start_prompt_work(monkeypatch, budget):
     assert getattr(runner, '_pending_prefill_append', None) is None
 
 
-def test_prefill_finalization_yields_even_with_time_left(monkeypatch):
+def _timed(monkeypatch, *, layers, seconds):
+    """A piece of so many layers, each of which takes so many seconds."""
+
     runner = object.__new__(Qwen4ExpGGUFResidentModelRunner)
-    runner.closed = False
-    stages = []
+    runner.closed, runner.ran, now = False, [], [0.0]
 
     def steps(tokens, **kwargs):
-        stages.append('layers')
-        yield 'prefill_layers_complete'
-        stages.append('head')
+        for layer in range(layers):
+            if layer:
+                yield layers - layer
+            now[0] += seconds
+            runner.ran.append(layer)
+        yield 0
+        runner.ran.append('head')
         return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps
-    monkeypatch.setattr('hipengine.runtime.qwen4_exp_runner.time.perf_counter', lambda: 0.0)
-    assert runner.prefill_append_resumable((1, 2)) is None
-    assert stages == ['layers']
-    assert runner.prefill_append_resumable((1, 2)).token_id == 7
-    assert stages == ['layers', 'head']
+    monkeypatch.setattr('hipengine.runtime.qwen4_exp_runner.time.perf_counter', lambda: round(now[0], 6))
+    return runner
+
+
+@pytest.mark.parametrize(('seconds', 'turns'), [
+    (0.010, [32]),  # 0.32 s in all: to the end, with the head
+    (0.013, [12, 20]),  # 0.42 s: too long for one turn, but the rest fits in the next
+    (0.040, [4, 4, 4, 4, 4, 4, 8]),
+    (0.300, [1] * 32),
+])
+def test_a_piece_that_is_nearly_done_goes_on_to_its_end(monkeypatch, seconds, turns):
+    runner, seen = _timed(monkeypatch, layers=32, seconds=seconds), []
+    while True:
+        before = len(runner.ran)
+        result = runner.prefill_append_resumable((1, 2))
+        seen.append(len(runner.ran) - before)
+        if result is not None:
+            break
+    assert result.token_id == 7 and runner.ran == [*range(32), 'head']
+    seen[-1] -= 1  # The head
+    assert seen == turns
+
+
+def test_a_time_budget_of_the_caller_is_kept(monkeypatch):
+    runner = _timed(monkeypatch, layers=4, seconds=0.01)
+    assert [runner.prefill_append_resumable((1, 2), time_budget_seconds=0.02) is None for _ in range(2)] == [True, False]
 
 
 def test_closed_runner_cannot_start_resumable_work(monkeypatch):

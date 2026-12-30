@@ -22,6 +22,7 @@ a Q8_0 embedding table. Every assertion is separated by contract
 from __future__ import annotations
 
 import ctypes
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,7 +31,7 @@ import pytest
 
 from hipengine.core.dtype import DType
 from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipMemcpyKind as MemcpyKind, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -281,7 +282,7 @@ def _build_bundle(monkey, backend, config):
     weights, allocations = _build_weights(runtime, backend, config)
     table = fixture.FakePleTable()
     staging = Qwen4ExpPLEStagingRing.create(
-        table, row_capacity=16 * fixture.PLE_HEAD_COUNT, runtime=None
+        table, row_capacity=64 * fixture.PLE_HEAD_COUNT, runtime=None
     )
     resident = SimpleNamespace(
         plan=SimpleNamespace(config=config),
@@ -986,16 +987,13 @@ def test_failed_step_poisons_its_rows_and_spares_the_others(model, fault, monkey
         assert batch.position(0) == 0 and batch.position(2) == 0
         if fault == "gdn":
             gdn_state = batch.gdn_states[0]
-            recurrent = _download(
-                _slot_buffer(
-                    gdn_state.recurrent_slot_ptr(0),
-                    gdn_state.recurrent_bytes_per_slot,
-                ),
-                (gdn_state.recurrent_bytes_per_slot // 4,),
+            history = _download(
+                _slot_buffer(gdn_state.conv_slot_ptr(0), gdn_state.conv_bytes_per_slot),
+                (gdn_state.conv_bytes_per_slot // 4,),
                 np.float32,
                 model.runtime,
             )
-            assert np.any(recurrent), "the GDN row really was advanced before failing"
+            assert np.any(history), "the GDN row really was advanced before failing"
         else:
             assert int(batch.index_states[0].cursor_host[0]) == 1
         with pytest.raises(RuntimeError, match="poisoned"):
@@ -1362,6 +1360,7 @@ def test_pooled_slots_match_the_static_layout_and_return_their_blocks(model) -> 
 def _live_state(batch, slot: int) -> bytes:
     """The recurrent state and the convolution histories of one slot."""
 
+    batch.updates.settle([slot])
     parts = []
     for state in batch.gdn_states:
         parts += [(state.conv_slot_ptr(slot), state.conv_bytes_per_slot),
@@ -1391,13 +1390,14 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         worst = 0.0
         for turn in range(6):
             before = [_live_state(checked, slot) for slot in range(3)]
-            wrong = [(slot, owners[0][slot], [5] * widths[slot]) for slot in order]
-            checked.check(wrong)
+            # Slot 0 has a single row, which advances in the pass. Only drafts can be taken back.
+            checked.check([(slot, owners[0][slot], [5] * widths[slot]) for slot in order if widths[slot] > 1])
             checked.discard_check()
             result = checked.check(
                 [(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]]) for slot in order],
                 capture_logits=True, capture_hidden=True)
-            assert [_live_state(checked, slot) for slot in range(3)] == before
+            after = [_live_state(checked, slot) for slot in range(3)]
+            assert after[1:] == before[1:] and after[0] != before[0]
             assert result.hidden.shape == (8, checked.config.residual_width) and np.isfinite(result.hidden).all()
             assert result.tokens.tolist() == result.logits.argmax(1).tolist()
             kept = [1 + (turn + slot) % widths[slot] for slot in order]
@@ -1420,6 +1420,134 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
         assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL
         assert left.tokens.tolist() == right.tokens.tolist()
+    finally:
+        checked.close()
+        stepped.close()
+
+
+def test_the_longest_chains_match_single_steps(two_qsa_model) -> None:
+    """Copied text has up to 32 rows in a check, all of which can be kept, before and after a write of the state."""
+
+    checked = _batch(two_qsa_model, slots=2, check_rows=64, max_positions=160)
+    stepped = _batch(two_qsa_model, slots=2, max_positions=160)
+    texts = np.random.default_rng(11).integers(1, fixture.VOCAB - 2, size=(2, 160)).tolist()
+    try:
+        owners = [checked.admit(slot) for slot in range(2)], [stepped.admit(slot) for slot in range(2)]
+        at, worst = [0, 0], 0.0
+        for widths, kept in (((1, 32), (1, 32)), ((32, 32), (32, 7)), ((9, 32), (5, 32)), ((32, 1), (1, 1)), ((32, 20), (31, 20))):
+            result = checked.check([(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]])
+                                    for slot in range(2)], capture_logits=True)
+            checked.commit_check(kept)
+            for slot in range(2):
+                for row in range(kept[slot]):
+                    alone = stepped.step([texts[slot][at[slot] + row]], slots=[slot], owners=[owners[1][slot]],
+                                         capture_logits=True)
+                    worst = max(worst, _max_abs(result.logits[result.first[slot] + row], alone.logits[0]))
+                at[slot] += kept[slot]
+        assert at == [70, 92]
+        left, right = (batch.step([5, 6], slots=[0, 1], owners=owned, capture_logits=True)
+                       for batch, owned in zip((checked, stepped), owners, strict=True))
+        print(f"chains vs steps: {worst:.3e}, step after them: {_max_abs(left.logits, right.logits):.3e}")
+        assert worst <= LOGIT_ATOL and _max_abs(left.logits, right.logits) <= LOGIT_ATOL
+        with pytest.raises(ValueError, match="at most 32 rows"):
+            checked.check([(0, owners[0][0], [5] * 33)])
+    finally:
+        checked.close()
+        stepped.close()
+
+
+@pytest.mark.parametrize("transport, fills", [("hipgraph", False), ("pm4", False), ("pm4", True)])
+def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, monkeypatch, transport, fills) -> None:
+    """Any rows of any slots at any position, from the recording of their shape: the same bits everywhere.
+
+    PM4 holds kernels only. A step that ``fills`` a buffer in another way is refused there, and runs as usual.
+    """
+
+    from hipengine.core.memory import free, malloc
+    from hipengine.runtime import qwen4_exp_runner as runner_module
+    from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    if fills:
+        monkeypatch.setattr(runner_module, "_fill_zero",
+                            lambda ptr, nbytes, *, stream, runtime: runtime.memset_async(ptr, 0, nbytes, stream))
+
+    monkeypatch.setattr(replay_module, "ROWS_CAPTURE_STEPS", 1)
+    replayed = _batch(two_qsa_model, slots=3, check_rows=10)
+    eager = _batch(two_qsa_model, slots=3, check_rows=10)
+    replayed._step_replay = replay_module.StepReplay(replayed.runtime, replayed.backend, transport)
+    limit = min(index.dense_equivalent_limit for index in replayed.index_states)
+    rng, width = np.random.default_rng(3), fixture.HIDDEN * 4
+    taken = {id(batch): {layer: malloc(10 * width, runtime=batch.runtime) for layer in (0, 2)} for batch in (replayed, eager)}
+    turns = 0
+    try:
+        owners = [[batch.admit(slot) for slot in range(3)] for batch in (replayed, eager)]
+        assert limit >= 4
+        while turns < 60:
+            turns += 1
+            for slot in range(3):  # A request that comes near the end of the range makes room for a new one.
+                if eager.position(slot) + 3 > limit:
+                    for batch, tokens in zip((replayed, eager), owners, strict=True):
+                        batch.release(slot, tokens[slot])
+                        tokens[slot] = batch.admit(slot)
+            slots = rng.permutation(3)[:rng.integers(1, 4)].tolist()
+            texts = {slot: rng.integers(1, fixture.VOCAB - 2, size=rng.integers(1, 4)).tolist() for slot in slots}
+            results = []
+            for batch, tokens in zip((replayed, eager), owners, strict=True):
+                if turns % 4 == 0:  # A plain step, now and then.
+                    out = batch.step([texts[slot][0] for slot in slots], slots=slots,
+                                     owners=[tokens[slot] for slot in slots])
+                    results.append([out.logits, out.tokens])
+                    continue
+                places, at = taken[id(batch)], 0
+                taps = []
+                for slot in slots:
+                    def tap(ptr, rows, stream, *, layer, at=at, batch=batch):
+                        batch.runtime.memcpy_async(taken[id(batch)][layer].ptr + at * width, ptr, rows * width,
+                                                   MemcpyKind.DEVICE_TO_DEVICE, stream)
+                    taps.append({layer: partial(tap, layer=layer) for layer in places})
+                    at += len(texts[slot])
+                out = batch.check([(slot, tokens[slot], texts[slot]) for slot in slots], taps=taps,
+                                  capture_logits=True, capture_hidden=True)
+                batch.commit_check([1 + turns % len(texts[slot]) for slot in slots])
+                results.append([out.logits, out.tokens, out.hidden, np.array(out.first), *(
+                    _download(places[layer], (at, width), np.uint8, batch.runtime) for layer in places)])
+            for left, right in zip(*results, strict=True):
+                assert np.array_equal(left, right)
+            assert [_live_state(replayed, slot) for slot in range(3)] == [_live_state(eager, slot) for slot in range(3)]
+            for left, right in zip(replayed.index_states, eager.index_states, strict=True):
+                assert left.cursor_host.tolist() == right.cursor_host.tolist()
+        stats = replayed.graph_stats
+        if fills:
+            assert replayed._step_replay.refused and not stats["step_capture"]
+        else:
+            assert stats["step_capture"] > 5 and stats["step_replay"] > 20
+        # Past the range of dense attention nothing is recorded, and the steps go on from the same state.
+        for batch, tokens in zip((replayed, eager), owners, strict=True):
+            for token in range(8):
+                last = batch.step([5 + token] * 3, slots=[0, 1, 2], owners=tokens)
+            results.append(last.logits)
+        assert np.array_equal(results[-1], results[-2])
+    finally:
+        for batch in (replayed, eager):
+            for buffer in taken[id(batch)].values():
+                free(buffer, runtime=batch.runtime)
+            batch.close()
+
+
+def test_a_check_without_drafts_is_a_plain_step(two_qsa_model) -> None:
+    """Same kernels, so the same bits: logits, recurrent states and histories."""
+
+    checked, stepped = _batch(two_qsa_model, slots=3, check_rows=8), _batch(two_qsa_model, slots=3)
+    try:
+        owners = [checked.admit(slot) for slot in range(3)], [stepped.admit(slot) for slot in range(3)]
+        for turn, order in enumerate(((0, 1, 2), (2, 0), (1, 2, 0), (1,), (0, 1, 2))):
+            tokens = [3 + 5 * turn + slot for slot in order]
+            left = checked.check(
+                [(slot, owners[0][slot], [token]) for slot, token in zip(order, tokens)], capture_logits=True)
+            checked.commit_check([1] * len(order))
+            right = stepped.step(tokens, slots=order, owners=[owners[1][slot] for slot in order], capture_logits=True)
+            assert np.array_equal(left.logits, right.logits)
+            assert [_live_state(checked, slot) for slot in range(3)] == [_live_state(stepped, slot) for slot in range(3)]
     finally:
         checked.close()
         stepped.close()
@@ -1459,11 +1587,56 @@ def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_mode
                 compact_rows=12 * fixture.TOP_K, out_features_total=max(fixture.HIDDEN, 2 * fixture.FFN)) == kept
         owners = [batch.admit(slot) for slot in range(3)]
         chains = {0: [3, 9, 27], 1: [4, 16, 7, 28], 2: [5]}
-        together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)
-        batch.discard_check()
-        for first, slot in zip(together.first, (1, 2, 0), strict=True):
-            alone = batch.check([(slot, owners[slot], chains[slot])], capture_logits=True)
+        alone = {}
+        for slot in (0, 1):
+            alone[slot] = batch.check([(slot, owners[slot], chains[slot])], capture_logits=True)
             batch.discard_check()
-            assert _max_abs(together.logits[first:first + len(chains[slot])], alone.logits) <= LOGIT_ATOL
+        together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)
+        batch.commit_check([1, 1, 1])
+        batch.release(2, owners[2])
+        alone[2] = batch.check([(2, batch.admit(2), chains[2])], capture_logits=True)
+        batch.commit_check([1])
+        for first, slot in zip(together.first, (1, 2, 0), strict=True):
+            assert _max_abs(together.logits[first:first + len(chains[slot])], alone[slot].logits) <= LOGIT_ATOL
     finally:
         batch.close()
+
+
+def test_scores_for_draws_are_the_logits_and_outlive_the_next_pass_until_a_token_is_chosen(two_qsa_model) -> None:
+    """Two runners take the same passes. One returns whole rows, the other lists for each request's temperature."""
+
+    whole, listed = (_batch(two_qsa_model, slots=3, check_rows=8) for _ in range(2))
+    try:
+        owners = [[batch.admit(slot) for slot in range(3)] for batch in (whole, listed)]
+        results = []
+        for tokens in ([3, 9, 27], [5, 6, 7]):
+            left = whole.step(tokens, slots=[2, 0, 1], owners=[owners[0][slot] for slot in (2, 0, 1)])
+            right = listed.step(tokens, slots=[2, 0, 1], owners=[owners[1][slot] for slot in (2, 0, 1)],
+                                capture_logits=(0.7, 1.0, 0.3))
+            np.testing.assert_array_equal(left.tokens, right.tokens)
+            for row, (scores, temperature) in enumerate(zip(right.logits, (0.7, 1.0, 0.3), strict=True)):
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                if scores.shortlist is not None:
+                    np.testing.assert_array_equal(scores.shortlist.scores, left.logits[row][scores.shortlist.ids])
+            results.append((left, right))
+            if len(results) == 1:
+                right.logits[1].settled = True
+        for row in (0, 2):  # The second pass has overwritten the first one's scores on the device.
+            np.testing.assert_array_equal(np.asarray(results[0][1].logits[row]), results[0][0].logits[row])
+        with pytest.raises(RuntimeError, match="overwritten"):
+            np.asarray(results[0][1].logits[1])
+        chains = {0: [3, 9, 27], 1: [4], 2: [8, 2]}
+        checks = [batch.check([(slot, owned[slot], chains[slot]) for slot in (2, 1, 0)], capture_logits=capture)
+                  for batch, owned, capture in ((whole, owners[0], True), (listed, owners[1], (0.4, 0.5, 0.6)))]
+        assert checks[0].first == checks[1].first
+        np.testing.assert_array_equal(checks[0].tokens, checks[1].tokens)
+        for first, slot, temperature in zip(checks[1].first, (2, 1, 0), (0.4, 0.5, 0.6), strict=True):
+            for row in range(first, first + len(chains[slot])):
+                scores = checks[1].logits[row]
+                assert scores.shortlist is None or scores.shortlist.temperature == temperature
+                np.testing.assert_array_equal(np.asarray(scores), checks[0].logits[row])
+        for batch in (whole, listed):
+            batch.discard_check()
+    finally:
+        for batch in (listed, whole):
+            batch.close()

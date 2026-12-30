@@ -319,7 +319,7 @@ def _dense_f16_gemm_selections(*, production: bool) -> tuple[VariantSelection, .
     ) for quant in ("bf16", "f32"))
 
 
-_GR_WIDE_PROJECTION_SCOPE = "prefill_rows_ge257_branch4_k_multiple64_gr_up_projection"
+_GR_WIDE_PROJECTION_SCOPE = "prefill_rows_ge9_branch4_k_multiple64_gr_up_projection"
 # The GR-up wide tile is the plan's own decision, published as request-local
 # runner state rather than the retired ``HIPENGINE_QWEN4_EXP_GR_WIDE`` key. The
 # retired name is recorded only so a caller value the owner publication makes
@@ -340,7 +340,7 @@ def _gr_wide_projection_selection(*, production: bool) -> VariantSelection:
     )
 
 
-_DENSE_WIDE_COMPOSITION_SCOPE = "prefill_rows_ge257_k_multiple64_dense_wide_layers0_47"
+_DENSE_WIDE_COMPOSITION_SCOPE = "prefill_rows_ge9_k_multiple64_dense_wide_layers0_47"
 
 
 def _dense_wide_composition_selection(*, production: bool) -> VariantSelection:
@@ -1251,7 +1251,7 @@ def _publish_dense_wide_policy(generator: Any, manifest: Any) -> None:
 
     enabled, layers = False, None
     for row in manifest['selections']:
-        if row['scope'].startswith('prefill_rows_ge257_k_multiple64_dense_wide_layers'):
+        if row['scope'].startswith('prefill_rows_ge9_k_multiple64_dense_wide_layers'):
             if row['selected_variant'] == 'dense_wide256_f32_f32_out':
                 first, last = map(int, row['scope'].rsplit('layers', 1)[1].split('_'))
                 enabled, layers = True, frozenset(range(first, last + 1))
@@ -1283,7 +1283,7 @@ def _gr_wide_projection_selected(manifest: Any) -> bool:
     Only the F16 route composition carries the wide variant; strict and every
     other production plan publish the exact ``coltile8_rowbatch4`` parent, and
     a plan without the row at all publishes the parent too. The dispatch keeps
-    the rows>256 and low_rank%64==0 guards.
+    the ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards.
     """
 
     return any(
@@ -1322,7 +1322,7 @@ def _gr_dpp_reduction_selected(manifest: Any) -> bool:
     the UD production plan names the DPP sibling there and every other plan
     names the wave-scale owner, so the same row that selects the wave-scale
     route decides whether the DPP sibling preempts it. The dispatch keeps the
-    rows>256/branch==4 guards and the DPP-to-wave-scale-to-parent fallback.
+    ``WIDE_MIXER_ROWS``/branch==4 guards and the DPP-to-wave-scale-to-parent fallback.
     """
 
     return any(
@@ -2045,6 +2045,8 @@ def _bind(
         row['selected_variant'] == Q5K_VERIFY_GATE_VARIANT for row in resolved.manifest['selections']
     )
     generator.verify_gr_decode_rows = verify_gr_decode_rows
+    # The screen leaves out a likeliest token about once in 10^10. Strict is the reference and reads the whole head.
+    generator.screened_head = production
     generator.mtp_adaptive_depth = mtp_adaptive_depth
     generator.mtp_eh_prefill = mtp_eh_prefill
     generator.gr_wave_scale = production

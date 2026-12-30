@@ -401,16 +401,21 @@ def test_speculation_uses_last_context_slots(generator, room):
     assert provider._ensure_drafter().context_length == session.history.size
 
 
-def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_target_arch, monkeypatch):
+@pytest.mark.parametrize('profile', ['production', 'fast'])
+def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
+    hip_test_target_arch, monkeypatch, profile,
+):
     from contextlib import closing
     from hipengine import LLM, SamplingParams
 
     if not TARGET.is_file() or not DRAFT.is_file():
         pytest.skip('requires local Glimmer 1.5 target and draft')
+    if profile == 'production' and hip_test_target_arch != 'gfx1100':
+        pytest.skip('production verifies exactly on this GPU')
     monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
-    with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile='fast',
+    with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile=profile,
                      speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
-        assert llm.resolved_execution_profile == 'fast'
+        assert llm.resolved_execution_profile == profile
         gen = llm._get_text_generator()
         session = gen._ensure_session()
         from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
@@ -673,7 +678,7 @@ def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch
         prompt = f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n'
         params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True)
         out, = llm.generate_speculative_detailed([prompt], params)
-        assert ('uniform_int8' in out.telemetry.decode_state.execution_path) == (profile == 'fast')
+        assert 'uniform_int8' in out.telemetry.decode_state.execution_path
         counts = out.telemetry.diagnostics['specdec2_mtp2']
         assert provider.counters.lookup_forwards and provider.counters.draft_forwards
         assert not provider.counters.tree_forwards

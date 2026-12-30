@@ -1,0 +1,226 @@
+// Experts of 2 to 16 rows over raw GGUF Q4_K / Q5_K / Q6_K weights, for steps of several
+// requests and checks of drafts.
+//
+// A wave decodes one weight row and multiplies it with every row that chose the expert, so an
+// expert that several rows share is read from memory once. The one-row kernels already read at
+// full speed; these keep their arithmetic: the same decoded weights, four partial sums per
+// output in the same order, and the same reduction. A row therefore gets the same bits alone and
+// in any company. See q4_k_selected_dual_silu_logical128_k2048_t32_kernel and
+// down_k512_block_t32_decode_kernel.
+//
+// That shared experts are worth reading once at this width is a finding of gufo
+// (MIT License, Copyright (c) 2026 gufo contributors, mul_mat_vec_moe_grouped at 7906f0e).
+
+#include <hip/hip_runtime.h>
+
+#include <stdint.h>
+
+#include "gguf_k_wave.h"
+
+namespace {
+
+using namespace gguf_wave;
+constexpr int kExperts = 256;
+constexpr int kTopK = 8;
+constexpr int kHidden = 2048;
+constexpr int kWidth = 512;   // Of an expert.
+constexpr int kMostLanes = 128;
+// silu(gate x) * (up x) of one output column for T rows of an expert.
+template <int Q, int T>
+__device__ __forceinline__ void GateUp(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ lanes,
+    const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+    uint16_t* __restrict__ out, int lane) {
+  const uint16_t* rows[T];
+#pragma unroll
+  for (int t = 0; t < T; ++t) rows[t] = x + static_cast<int>(lanes[t]) / kTopK * kHidden;
+  float acc[2 * T][4] = {};
+#pragma unroll 2
+  for (int b = 0; b < kHidden / kBlock; ++b) {
+    float g[8], u[8];
+    Decode<Q>(gate + b * kBlockBytes<Q>, lane, g);
+    Decode<Q>(up + b * kBlockBytes<Q>, lane, u);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const float v = FromBf16(rows[t][b * kBlock + s * 32 + lane]);
+        acc[2 * t][s & 3] += v * g[s];
+        acc[2 * t + 1][s & 3] += v * u[s];
+      }
+    }
+  }
+  float total[2 * T];
+  Reduce<2 * T>(acc, total);
+  if (lane != 0) return;
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const float a = FromBf16(ToBf16(total[2 * t])), b = FromBf16(ToBf16(total[2 * t + 1]));
+    const float sig = 1.0f / (1.0f + expf(-a));
+    out[t * kWidth] = ToBf16(a * sig * b);
+  }
+}
+
+template <int Q>
+__launch_bounds__(32, 4)
+__global__ void shared_gate_up_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ bounds,
+    const int64_t* __restrict__ lanes, const int32_t* __restrict__ experts,
+    const int32_t* __restrict__ count, const uint8_t* __restrict__ gate,
+    const uint8_t* __restrict__ up, uint16_t* __restrict__ out) {
+  const int column = blockIdx.x, lane = threadIdx.x, n = *count;
+  for (int entry = blockIdx.y; entry < n; entry += gridDim.y) {
+    const int e = experts[entry];
+    const int64_t at = static_cast<int64_t>(e * kWidth + column) * (kHidden / kBlock) * kBlockBytes<Q>;
+    const int end = static_cast<int>(bounds[e + 1]);
+    for (int r = static_cast<int>(bounds[e]); r < end; r += 4) {
+      uint16_t* to = out + r * kWidth + column;
+      switch (end - r) {
+        case 1: GateUp<Q, 1>(x, lanes + r, gate + at, up + at, to, lane); break;
+        case 2: GateUp<Q, 2>(x, lanes + r, gate + at, up + at, to, lane); break;
+        case 3: GateUp<Q, 3>(x, lanes + r, gate + at, up + at, to, lane); break;
+        default: GateUp<Q, 4>(x, lanes + r, gate + at, up + at, to, lane); break;
+      }
+    }
+  }
+}
+
+// C output columns of the projection back, for T rows of an expert.
+template <int Q, int C, int T>
+__device__ __forceinline__ void Down(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
+    uint16_t* __restrict__ out, int lane) {
+  float acc[T * C][4] = {};
+#pragma unroll
+  for (int b = 0; b < kWidth / kBlock; ++b) {
+    float w[C][8];
+#pragma unroll
+    for (int c = 0; c < C; ++c) Decode<Q>(weight + (c * 2 + b) * kBlockBytes<Q>, lane, w[c]);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const float v = FromBf16(x[t * kWidth + b * kBlock + s * 32 + lane]);
+#pragma unroll
+        for (int c = 0; c < C; ++c) acc[t * C + c][s & 3] += v * w[c][s];
+      }
+    }
+  }
+  float total[T * C];
+  Reduce<T * C>(acc, total);
+  if (lane != 0) return;
+#pragma unroll
+  for (int i = 0; i < T * C; ++i) out[i / C * kHidden + i % C] = ToBf16(total[i]);
+}
+
+template <int Q, int C>
+__launch_bounds__(32, 4)
+__global__ void shared_down_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ bounds,
+    const int32_t* __restrict__ experts, const int32_t* __restrict__ count,
+    const uint8_t* __restrict__ weights, uint16_t* __restrict__ out) {
+  const int column = blockIdx.x * C, lane = threadIdx.x, n = *count;
+  for (int entry = blockIdx.y; entry < n; entry += gridDim.y) {
+    const int e = experts[entry];
+    const uint8_t* w = weights + static_cast<int64_t>(e * kHidden + column) * 2 * kBlockBytes<Q>;
+    const int end = static_cast<int>(bounds[e + 1]);
+    for (int r = static_cast<int>(bounds[e]); r < end; r += 4) {
+      const uint16_t* from = x + r * kWidth;
+      uint16_t* to = out + r * kHidden + column;
+      switch (end - r) {
+        case 1: Down<Q, C, 1>(from, w, to, lane); break;
+        case 2: Down<Q, C, 2>(from, w, to, lane); break;
+        case 3: Down<Q, C, 3>(from, w, to, lane); break;
+        default: Down<Q, C, 4>(from, w, to, lane); break;
+      }
+    }
+  }
+}
+
+// The routed lanes sorted by expert, the bounds of each expert's lanes, and the experts in use.
+__launch_bounds__(256)
+__global__ void shared_experts_map_kernel(
+    const int64_t* __restrict__ selected, const float* __restrict__ weights,
+    int64_t* __restrict__ bounds, int64_t* __restrict__ lanes, int64_t* __restrict__ ids,
+    float* __restrict__ sorted_weights, int32_t* __restrict__ experts,
+    int32_t* __restrict__ count, int n) {
+  const int t = threadIdx.x;
+  __shared__ int chosen[kMostLanes];
+  __shared__ int used[kExperts / 32];
+  if (t < n) chosen[t] = static_cast<int>(selected[t]);
+  __syncthreads();
+  const int key = t < n ? chosen[t] : kExperts;
+  int rank = 0, start = 0;
+  bool here = false;
+  for (int i = 0; i < n; ++i) {
+    const int e = chosen[i];
+    start += e < t;
+    here |= e == t;
+    rank += e < key || (e == key && i < t);
+  }
+  bounds[t] = start;
+  if (t == 0) bounds[kExperts] = n;
+  if (t < n) {
+    lanes[rank] = t;
+    ids[rank] = key;
+    sorted_weights[rank] = weights[t];
+  }
+  const unsigned mask = __ballot(here);
+  if (t % 32 == 0) used[t / 32] = __popc(mask);
+  __syncthreads();
+  int before = 0, all = 0;
+#pragma unroll
+  for (int w = 0; w < kExperts / 32; ++w) {
+    before += w < t / 32 ? used[w] : 0;
+    all += used[w];
+  }
+  if (here) experts[before + __popc(mask & ((1u << (t % 32)) - 1))] = t;
+  if (t == 0) *count = all;
+}
+
+}  // namespace
+
+extern "C" int hipengine_qwen4_exp_shared_experts_map(
+    const int64_t* selected, const float* weights, int64_t* bounds, int64_t* lanes,
+    int64_t* ids, float* sorted_weights, int32_t* experts, int32_t* count, int64_t n,
+    hipStream_t stream) {
+  if (n < 1 || n > kMostLanes) return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(shared_experts_map_kernel, dim3(1), dim3(kExperts), 0, stream, selected,
+                     weights, bounds, lanes, ids, sorted_weights, experts, count,
+                     static_cast<int>(n));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_shared_gate_up(
+    const uint16_t* x, const int64_t* bounds, const int64_t* lanes, const int32_t* experts,
+    const int32_t* count, const uint8_t* gate, const uint8_t* up, uint16_t* out, int64_t bits,
+    int64_t groups, hipStream_t stream) {
+  if (groups < 1 || (bits != 4 && bits != 5)) return static_cast<int>(hipErrorInvalidValue);
+  const dim3 grid(kWidth, static_cast<unsigned>(groups));
+  if (bits == 4)
+    hipLaunchKernelGGL(shared_gate_up_kernel<4>, grid, dim3(32), 0, stream, x, bounds, lanes,
+                       experts, count, gate, up, out);
+  else
+    hipLaunchKernelGGL(shared_gate_up_kernel<5>, grid, dim3(32), 0, stream, x, bounds, lanes,
+                       experts, count, gate, up, out);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_shared_down(
+    const uint16_t* x, const int64_t* bounds, const int32_t* experts, const int32_t* count,
+    const uint8_t* weights, uint16_t* out, int64_t bits, int64_t columns, int64_t groups,
+    hipStream_t stream) {
+  if (groups < 1 || (columns != 1 && columns != 2 && columns != 4))
+    return static_cast<int>(hipErrorInvalidValue);
+  const dim3 grid(static_cast<unsigned>(kHidden / columns), static_cast<unsigned>(groups));
+#define SHARED_DOWN(Q, C)                                                                \
+  if (bits == Q && columns == C) {                                                       \
+    hipLaunchKernelGGL((shared_down_kernel<Q, C>), grid, dim3(32), 0, stream, x, bounds, \
+                       experts, count, weights, out);                                    \
+    return static_cast<int>(hipGetLastError());                                          \
+  }
+  SHARED_DOWN(5, 1) SHARED_DOWN(5, 2) SHARED_DOWN(5, 4)
+  SHARED_DOWN(6, 1) SHARED_DOWN(6, 2) SHARED_DOWN(6, 4)
+#undef SHARED_DOWN
+  return static_cast<int>(hipErrorInvalidValue);
+}

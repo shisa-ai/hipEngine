@@ -41,6 +41,15 @@ def wide_q8_streamk_nbytes(config, *, context_tokens: int, prefill_chunk_size: i
     return 2 * 40 * 128 * 128 * 4
 
 
+WIDE_BLOCK_PARTS_BYTES = 2 * 40 * 128 * 128 * 4
+
+
+def wide_block_nbytes(config, rows: int) -> int:
+    """What ``wide_block_kernels`` needs for shared passes of up to ``rows`` rows."""
+
+    return 2 * int(rows) * config.residual_branch_count * config.hidden_size + WIDE_BLOCK_PARTS_BYTES
+
+
 def qwen4_exp_wide_f16_activation_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
     """Bound the cast owner and its disjoint weight/stream-K storage."""
     rows = min(int(context_tokens), int(prefill_chunk_size))

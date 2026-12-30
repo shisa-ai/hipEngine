@@ -701,8 +701,107 @@ __device__ __forceinline__ float gdn_rs_xor_add(float x) {
 #endif
 }
 
-// With kChains, grid.z holds the successive rows of several requests: chains[z]
-// is (first row, rows, state slot, 0), and every operand is that request's part.
+// The latest updates of a request that its state in memory does not hold yet. A state
+// has 2 MB per layer and request (32 heads). Writing it after every token keeps the
+// memory busy while the launches after the recurrence read the experts: 90 us per layer
+// with eight requests on gfx1151. So a pass notes what it adds to the state, the next
+// ones repeat that on what they read, and only one in several writes the state.
+//
+// Each request has a ring of `places` records per layer:
+//   [k_heads * 128 raw keys][v_heads * 128 updates][v_heads decays]
+// and a word per pass: bits 0-7 the place of the oldest record, bits 8-15 the number
+// of records, bit 16 whether this pass writes the state with these records in it.
+// The rows of the pass follow at the next places. The number of old and new records
+// never exceeds `places`, so no record is written while a wave still reads it.
+struct GdnUpdates {
+  float* ring;  // Of this layer and request.
+  int places;
+  int oldest;
+  int count;
+  bool write_state;
+  int k_heads;
+  int v_heads;
+
+  __device__ __forceinline__ GdnUpdates(
+      float* layer_ring, int64_t slot, uint32_t word, int ring_places, int k, int v)
+      : places(ring_places), oldest(word & 255u), count(word >> 8 & 255u),
+        write_state(word >> 16 & 1u), k_heads(k), v_heads(v) {
+    ring = layer_ring + static_cast<size_t>(slot) * places * stride();
+  }
+  __device__ __forceinline__ int stride() const { return (k_heads + v_heads) * 128 + v_heads; }
+  // Record n, counted from the oldest. The new ones start at n = count.
+  __device__ __forceinline__ float* record(int n) const {
+    const int place = oldest + n;
+    return ring + static_cast<size_t>(place < places ? place : place - places) * stride();
+  }
+  __device__ __forceinline__ float* keys(int n, int k_head) const { return record(n) + k_head * 128; }
+  __device__ __forceinline__ float* updates(int n, int head) const {
+    return record(n) + (k_heads + head) * 128;
+  }
+  __device__ __forceinline__ float* decay(int n, int head) const {
+    return record(n) + (k_heads + v_heads) * 128 + head;
+  }
+
+  // Repeats the noted updates on 32 keys of one value column, a quarter of it.
+  // The next two records load while one is applied.
+  __device__ __forceinline__ void apply(
+      float4 (&s)[8], int head, int column, int segment) const {
+    struct Update {
+      float4 key[8];
+      float update;
+      float decay;
+    };
+    const int k_head = head % k_heads;
+    const auto load = [&](int n, Update& r) {
+      if (n >= count) return;
+      const float4* from = reinterpret_cast<const float4*>(keys(n, k_head)) + segment * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) r.key[i] = from[i];
+      r.update = updates(n, head)[column];
+      r.decay = *decay(n, head);
+    };
+    // The order and the rounding of the recurrence: the decay, then one fused addition.
+    const auto add = [&](const Update& r) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        s[i].x = __builtin_fmaf(r.update, r.key[i].x, s[i].x * r.decay);
+        s[i].y = __builtin_fmaf(r.update, r.key[i].y, s[i].y * r.decay);
+        s[i].z = __builtin_fmaf(r.update, r.key[i].z, s[i].z * r.decay);
+        s[i].w = __builtin_fmaf(r.update, r.key[i].w, s[i].w * r.decay);
+      }
+    };
+    Update r0, r1, r2;
+    load(0, r0);
+    load(1, r1);
+    load(2, r2);
+    for (int n = 0; n < count; n += 3) {
+      add(r0);
+      load(n + 3, r0);
+      if (n + 1 >= count) break;
+      add(r1);
+      load(n + 4, r1);
+      if (n + 2 >= count) break;
+      add(r2);
+      load(n + 5, r2);
+    }
+  }
+};
+
+__device__ __forceinline__ void gdn_store_quarter_column(
+    float* column, int segment, const float4 (&s)[8]) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float* to = column + static_cast<size_t>(segment * 32 + i * 4) * 128;
+    to[0] = s[i].x;
+    to[128] = s[i].y;
+    to[256] = s[i].z;
+    to[384] = s[i].w;
+  }
+}
+
+// With kChains, grid.z holds the successive rows of several requests: chains[z] is
+// (first row, rows, state slot, word of GdnUpdates), every operand is that request's
+// part, and replay_records is the layer's ring of `snapshot_count` places per request.
 template <int kLanesPerRow, int kWaves, bool kChains = false>
 __global__ void __launch_bounds__(kWaves * 32)
 qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
@@ -749,8 +848,11 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     beta_logits += first * v_heads;
     core_out += first * v_heads * d;
     recurrent_state += static_cast<size_t>(chain.z) * v_heads * d * d;
-    replay_records += first * replay_stride;
   }
+  static_assert(!kChains || kVec == 8, "the noted updates cover a quarter of a column");
+  const GdnUpdates noted(
+      replay_records, kChains ? chains[blockIdx.z].z : 0,
+      kChains ? static_cast<uint32_t>(chains[blockIdx.z].w) : 0u, snapshot_count, k_heads, v_heads);
 
   // Two window slots: q and k rows, the block's v columns, and five scalars
   // per token (inv_k, q_scale, k.q, decay, beta).
@@ -850,6 +952,10 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
   load_window(0, r0);
   if (n_windows > 1) load_window(1, r1);
   if (n_windows > 2) load_window(2, r2);
+  if constexpr (kChains) {
+    noted.apply(s, h, row, segment);
+    if (noted.write_state) gdn_store_quarter_column(state_col, segment, s);
+  }
   commit_window(r0, 0);
   __syncthreads();
   const int core_width = v_heads * d;
@@ -860,7 +966,15 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     if (w >= n_windows) return;
     const int lds = w & 1;
     if (w + kGdnRsAhead < n_windows) load_window(w + kGdnRsAhead, cur);
-    if (replay_records != nullptr && blockIdx.y == 0) {
+    if constexpr (kChains) {
+      const int tok = w * kW + qk_tok;
+      if (blockIdx.y == 0 && qk_owner && tok < n_tokens) {
+        if (h < k_heads)
+          *reinterpret_cast<float4*>(noted.keys(noted.count + tok, h) + qk_vec * 4) =
+              s_qk[lds][1][qk_tok][qk_slot];
+        if (lane == 0) *noted.decay(noted.count + tok, h) = s_misc[lds][qk_tok][3];
+      }
+    } else if (replay_records != nullptr && blockIdx.y == 0) {
       if (qk_owner) {
         const int tok = w * kW + qk_tok;
         if (tok < n_tokens) {
@@ -924,7 +1038,9 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
         s[i].z += update * kc[i].z;
         s[i].w += update * kc[i].w;
       }
-      if (replay_records != nullptr && segment == 0) {
+      if constexpr (kChains) {
+        if (segment == 0) noted.updates(noted.count + w * kW + tl, h)[row] = update;
+      } else if (replay_records != nullptr && segment == 0) {
         const int tok = w * kW + tl;
         if (tok < n_tokens) {
           float* rec = replay_records +
@@ -932,7 +1048,7 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
           rec[(k_heads + h) * d + row] = s_v[lds][tl][row_local];
         }
       }
-      if (state_rows != nullptr && w * kW + tl < snapshot_count) {
+      if (!kChains && state_rows != nullptr && w * kW + tl < snapshot_count) {
         // The state after this token, in the recurrent state's layout, so a
         // speculative verifier can commit any row without a replay.
         float* row_state = state_rows +
@@ -975,18 +1091,15 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
 // layer's committed recurrent state. Same row-split geometry and update order
 // as the verify producer, so the resulting state is byte-identical to the
 // state the recurrence wrote after the last accepted token.
-// What one layer of one request keeps of a check. The convolution inputs are the
+// What the convolution of one layer keeps of a request's check. Its inputs are the
 // rows the check read, [row][channel]; conv is its live history.
 struct Qwen4ExpGdnCommitJob {
-  float* recurrent_state;
-  const float* replay_records;
   float* conv;
   const float* conv_inputs;
   int64_t accepted;
 };
 
-// With kJobs, grid.z holds the layers and requests of jobs instead of layers.
-template <int kLanesPerRow, int kWaves, bool kJobs = false>
+template <int kLanesPerRow, int kWaves>
 __global__ void __launch_bounds__(kWaves * 32)
 qwen4_exp_gdn_replay_rowsplit_f32_kernel(
     float* __restrict__ recurrent_state,
@@ -994,21 +1107,14 @@ qwen4_exp_gdn_replay_rowsplit_f32_kernel(
     int n_tokens,
     int accepted,
     int k_heads,
-    int v_heads,
-    const Qwen4ExpGdnCommitJob* __restrict__ jobs) {
+    int v_heads) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;
   constexpr int kRowsPerWave = 32 / kLanesPerRow;
   constexpr int kRowsPerBlock = kRowsPerWave * kWaves;
   const int h = blockIdx.x;
-  const int layer = kJobs ? 0 : blockIdx.z;
-  if constexpr (kJobs) {
-    const Qwen4ExpGdnCommitJob job = jobs[blockIdx.z];
-    recurrent_state = job.recurrent_state;
-    replay_records = job.replay_records;
-    accepted = static_cast<int>(job.accepted);
-  }
+  const int layer = blockIdx.z;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int segment = lane % kLanesPerRow;
@@ -1235,6 +1341,9 @@ constexpr int kQwen4ExpGdnIndexedSlotBitmapWords =
 // thread plus one atomicOr per row; the decision is block-uniform and taken
 // before the first ``__syncthreads()`` in the compute path, so the early exit
 // cannot split a barrier.
+// With kUpdates, words[row] and the layer's ring say what the state of the row's slot
+// lacks (GdnUpdates), and the row notes its own update instead of writing the state.
+template <bool kUpdates>
 __global__ void __launch_bounds__(512)
 qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
     const float* __restrict__ conv,
@@ -1253,7 +1362,10 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
     int64_t gate_row_stride,
     int64_t output_row_stride,
     int k_heads,
-    int v_heads) {
+    int v_heads,
+    float* __restrict__ ring,
+    const int64_t* __restrict__ words,
+    int places) {
   constexpr int d = 128;
   __shared__ float4 s_q[32];
   __shared__ float4 s_k[32];
@@ -1284,9 +1396,12 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
       output_gate + static_cast<size_t>(row) * gate_row_stride;
   float* output_row = output + static_cast<size_t>(row) * output_row_stride;
   const int64_t scalar_base = static_cast<int64_t>(row) * scalar_row_stride;
+  const GdnUpdates noted(ring, kUpdates ? slot : 0, kUpdates ? static_cast<uint32_t>(words[row]) : 0u,
+                         places, k_heads, v_heads);
   float* state_slot = recurrent_state
       + static_cast<size_t>(slot) * static_cast<size_t>(v_heads) * d * d;
 
+  float4 k_row;
   if (wave == 0) {
     // Clear and scan the slot bitmap inside one warp: 128 words over 32 lanes,
     // then one bit per row. The result lands in ``s_batch_rejected`` before the
@@ -1326,6 +1441,7 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
     const int slot_index = ((lane % 8) * 4) + (lane / 8);
     s_q[slot_index] = q4;
     s_k[slot_index] = k4;
+    if constexpr (kUpdates) k_row = k4;
     if (lane == 0) {
       s_misc[0] = rsqrtf(ks + 1.0e-6f);
       s_misc[1] = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(d));
@@ -1348,6 +1464,7 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
                        state_col[static_cast<size_t>(j + 3) * d]);
   }
   const float value = conv_row[2 * k_heads * d + h * d + col];
+  if constexpr (kUpdates) noted.apply(s, h, col, segment);
   __syncthreads();
 
   // Batch-wide ownership decision, taken in warp 0 before this barrier and
@@ -1357,6 +1474,13 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
   }
 
   const float decay = s_misc[3];
+  if constexpr (kUpdates) {
+    if (noted.write_state) gdn_store_quarter_column(state_col, segment, s);
+    if (wave == 0) {
+      if (h < k_heads) *reinterpret_cast<float4*>(noted.keys(noted.count, h) + lane * 4) = k_row;
+      if (lane == 0) *noted.decay(noted.count, h) = decay;
+    }
+  }
   float u = 0.0f;
   float p = 0.0f;
   float4 kc[8];
@@ -1381,8 +1505,11 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
   const float delta = (value - u * inv_k) * s_misc[4];
   const float core = p * q_scale + delta * inv_k * q_scale * s_misc[2];
   const float update = delta * inv_k;
+  if constexpr (kUpdates) {
+    if (segment == 0) noted.updates(noted.count, h)[col] = update;
+  }
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < (kUpdates ? 0 : 8); ++i) {
     const int j = segment * 32 + i * 4;
     state_col[static_cast<size_t>(j) * d] = s[i].x + update * kc[i].x;
     state_col[static_cast<size_t>(j + 1) * d] = s[i].y + update * kc[i].y;
@@ -1678,7 +1805,8 @@ extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_f32(
 // is reachable directly and a stride smaller than one packed row would make
 // adjacent rows overlap (row r would read row r+1's Conv values) while still
 // passing a "positive stride" check.
-extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_indexed_f32(
+template <bool kUpdates>
+static int launch_gdn_decode_rowsplit_indexed(
     const void* conv, const void* output_gate, const void* alpha,
     const void* beta_logits, const void* dt_bias, const void* a,
     const void* norm_weight, void* recurrent_state, void* output,
@@ -1686,7 +1814,8 @@ extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_indexed_f32(
     int64_t conv_row_stride, int64_t scalar_row_stride,
     int64_t gate_row_stride, int64_t output_row_stride,
     int64_t num_k_heads, int64_t num_v_heads, int64_t head_k_dim,
-    int64_t head_v_dim, hipStream_t stream) {
+    int64_t head_v_dim, void* ring, const void* words, int64_t places,
+    hipStream_t stream) {
   if (!conv || !output_gate || !alpha || !beta_logits || !dt_bias || !a ||
       !norm_weight || !recurrent_state || !output || !state_indices ||
       num_k_heads <= 0 || num_k_heads > 64 || num_v_heads <= 0 ||
@@ -1714,7 +1843,7 @@ extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_indexed_f32(
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
-      qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel,
+      (qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel<kUpdates>),
       dim3(static_cast<uint32_t>(num_v_heads), static_cast<uint32_t>(rows)),
       dim3(512), 0, stream,
       static_cast<const float*>(conv), static_cast<const float*>(output_gate),
@@ -1724,7 +1853,87 @@ extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_indexed_f32(
       static_cast<float*>(recurrent_state), static_cast<float*>(output),
       static_cast<const int64_t*>(state_indices), state_slots,
       conv_row_stride, scalar_row_stride, gate_row_stride, output_row_stride,
-      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads));
+      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+      static_cast<float*>(ring), static_cast<const int64_t*>(words), static_cast<int>(places));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_decode_rowsplit_indexed_f32(
+    const void* conv, const void* output_gate, const void* alpha,
+    const void* beta_logits, const void* dt_bias, const void* a,
+    const void* norm_weight, void* recurrent_state, void* output,
+    const void* state_indices, int64_t rows, int64_t state_slots,
+    int64_t conv_row_stride, int64_t scalar_row_stride,
+    int64_t gate_row_stride, int64_t output_row_stride,
+    int64_t num_k_heads, int64_t num_v_heads, int64_t head_k_dim,
+    int64_t head_v_dim, hipStream_t stream) {
+  return launch_gdn_decode_rowsplit_indexed<false>(
+      conv, output_gate, alpha, beta_logits, dt_bias, a, norm_weight, recurrent_state,
+      output, state_indices, rows, state_slots, conv_row_stride, scalar_row_stride,
+      gate_row_stride, output_row_stride, num_k_heads, num_v_heads, head_k_dim,
+      head_v_dim, nullptr, nullptr, 0, stream);
+}
+
+static bool gdn_updates_invalid(
+    const void* ring, const void* words, int64_t places, int64_t k_heads, int64_t v_heads) {
+  return !ring || !words || places < 2 || places > 255 || (reinterpret_cast<uintptr_t>(ring) & 15u) ||
+      ((k_heads + v_heads) * 128 + v_heads) % 4;
+}
+
+// The same step, but the row notes its update in the layer's ring (GdnUpdates).
+extern "C" int hipengine_qwen4_exp_gdn_decode_updates_f32(
+    const void* conv, const void* output_gate, const void* alpha,
+    const void* beta_logits, const void* dt_bias, const void* a,
+    const void* norm_weight, void* recurrent_state, void* output,
+    const void* state_indices, void* ring, const void* words, int64_t rows,
+    int64_t state_slots, int64_t num_k_heads, int64_t num_v_heads, int64_t places,
+    hipStream_t stream) {
+  if (gdn_updates_invalid(ring, words, places, num_k_heads, num_v_heads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t core = num_v_heads * 128;
+  return launch_gdn_decode_rowsplit_indexed<true>(
+      conv, output_gate, alpha, beta_logits, dt_bias, a, norm_weight, recurrent_state,
+      output, state_indices, rows, state_slots, 2 * num_k_heads * 128 + core, num_v_heads,
+      core, core, num_k_heads, num_v_heads, 128, 128, ring, words, places, stream);
+}
+
+// Brings states up to date: job j is (state slot, word of GdnUpdates) and applies to every layer.
+// states[l] and rings[l] are layer l's.
+__global__ void __launch_bounds__(128)
+qwen4_exp_gdn_settle_kernel(
+    float* const* __restrict__ states, float* const* __restrict__ rings,
+    const int64_t* __restrict__ jobs, int places, int k_heads, int v_heads, int layers) {
+  const int layer = blockIdx.z % layers;
+  const int64_t* job = jobs + blockIdx.z / layers * 2;
+  const int h = blockIdx.x, lane = threadIdx.x & 31, segment = lane & 3;
+  const int column = blockIdx.y * 32 + (threadIdx.x >> 5) * 8 + (lane >> 2);
+  const GdnUpdates noted(rings[layer], job[0], static_cast<uint32_t>(job[1]), places, k_heads, v_heads);
+  if (!noted.count) return;
+  float* state_col = states[layer] + (static_cast<size_t>(job[0]) * v_heads + h) * 128 * 128 + column;
+  float4 s[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float* from = state_col + static_cast<size_t>(segment * 32 + i * 4) * 128;
+    s[i] = make_float4(from[0], from[128], from[256], from[384]);
+  }
+  noted.apply(s, h, column, segment);
+  gdn_store_quarter_column(state_col, segment, s);
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_settle(
+    float* const* states, float* const* rings, const int64_t* jobs, int64_t n_jobs,
+    int64_t layers, int64_t num_k_heads, int64_t num_v_heads, int64_t places, hipStream_t stream) {
+  if (!states || !jobs || n_jobs <= 0 || layers <= 0 || n_jobs * layers > 65535 || num_k_heads <= 0 ||
+      num_k_heads > 64 || num_v_heads <= 0 || num_v_heads > 256 ||
+      gdn_updates_invalid(rings, jobs, places, num_k_heads, num_v_heads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      qwen4_exp_gdn_settle_kernel,
+      dim3(static_cast<uint32_t>(num_v_heads), 4, static_cast<uint32_t>(n_jobs * layers)), dim3(128), 0,
+      stream, states, rings, jobs, static_cast<int>(places), static_cast<int>(num_k_heads),
+      static_cast<int>(num_v_heads), static_cast<int>(layers));
   return static_cast<int>(hipGetLastError());
 }
 
@@ -2242,23 +2451,23 @@ extern "C" int hipengine_qwen4_exp_gdn_replay_rowsplit_f32(
       static_cast<float*>(recurrent_state),
       static_cast<const float*>(replay_records),
       static_cast<int>(tokens), static_cast<int>(accepted),
-      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
-      static_cast<const Qwen4ExpGdnCommitJob*>(nullptr));
+      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads));
   return static_cast<int>(hipGetLastError());
 }
 
-// The check of several requests in one pass. Row r is successive token
-// r - first of its request, and no launch before the commit writes live state.
+// The check of several requests in one pass. Row r is successive token r - first of
+// its request. The rows are noted as updates of the state (GdnUpdates), so that keeping
+// some of them takes no launch. The convolution's inputs are recorded for the commit.
 
 extern "C" int hipengine_qwen4_exp_gdn_rowsplit_chains_f32(
     const void* conv, const void* output_gate, const void* alpha,
     const void* beta_logits, const void* dt_bias, const void* a,
-    const void* norm_weight, const void* recurrent_state, void* core,
-    void* replay_records, const int4* chains, int64_t n_chains, int64_t rows,
-    int64_t num_k_heads, int64_t num_v_heads, hipStream_t stream) {
+    const void* norm_weight, void* recurrent_state, void* core,
+    void* ring, const int4* chains, int64_t n_chains, int64_t rows,
+    int64_t num_k_heads, int64_t num_v_heads, int64_t places, hipStream_t stream) {
   if (!conv || !output_gate || !alpha || !beta_logits || !dt_bias || !a ||
-      !norm_weight || !recurrent_state || !core || !replay_records || !chains ||
-      n_chains <= 0 || n_chains > rows || rows > 65535 || num_k_heads <= 0 ||
+      !norm_weight || !recurrent_state || !core ||
+      gdn_updates_invalid(ring, chains, places, num_k_heads, num_v_heads) || n_chains <= 0 || n_chains > rows || rows > 65535 || num_k_heads <= 0 ||
       num_k_heads > 64 || num_v_heads <= 0 || num_v_heads > 256) {
     return hipErrorInvalidValue;
   }
@@ -2270,10 +2479,10 @@ extern "C" int hipengine_qwen4_exp_gdn_rowsplit_chains_f32(
       static_cast<const float*>(conv), static_cast<const float*>(alpha),
       static_cast<const float*>(beta_logits), static_cast<const float*>(dt_bias),
       static_cast<const float*>(a),
-      static_cast<float*>(const_cast<void*>(recurrent_state)),
+      static_cast<float*>(recurrent_state),
       static_cast<float*>(core), 0, static_cast<int>(num_k_heads),
-      static_cast<int>(num_v_heads), static_cast<float*>(nullptr), 0,
-      static_cast<float*>(replay_records), chains);
+      static_cast<int>(num_v_heads), static_cast<float*>(nullptr), static_cast<int>(places),
+      static_cast<float*>(ring), chains);
   const int err = static_cast<int>(hipGetLastError());
   if (err != 0) return err;
   return launch_core_norm_gate_waves(core, output_gate, norm_weight, rows, num_v_heads, 128, stream);
@@ -2293,24 +2502,12 @@ __global__ void qwen4_exp_gdn_commit_conv_jobs_kernel(
   }
 }
 
-// Every layer of every request in two launches.
-extern "C" int hipengine_qwen4_exp_gdn_commit_jobs_f32(
-    const Qwen4ExpGdnCommitJob* jobs, int64_t n_jobs, int64_t num_k_heads,
-    int64_t num_v_heads, int64_t channels, int64_t kernel_size, hipStream_t stream) {
-  if (!jobs || n_jobs <= 0 || n_jobs > 65535 || num_k_heads <= 0 || num_k_heads > 64 ||
-      num_v_heads <= 0 || num_v_heads > 256 || channels <= 0 || kernel_size <= 0 ||
-      kernel_size > 1024) {
+extern "C" int hipengine_qwen4_exp_gdn_commit_conv_jobs_f32(
+    const Qwen4ExpGdnCommitJob* jobs, int64_t n_jobs, int64_t channels, int64_t kernel_size,
+    hipStream_t stream) {
+  if (!jobs || n_jobs <= 0 || n_jobs > 65535 || channels <= 0 || kernel_size <= 0 || kernel_size > 1024) {
     return hipErrorInvalidValue;
   }
-  constexpr int lanes = HIPENGINE_QWEN4_GDN_RS_LANES;
-  constexpr int waves = HIPENGINE_QWEN4_GDN_RS_WAVES;
-  hipLaunchKernelGGL(
-      (qwen4_exp_gdn_replay_rowsplit_f32_kernel<lanes, waves, true>),
-      dim3(num_v_heads, 128 / ((32 / lanes) * waves), n_jobs), dim3(waves * 32), 0, stream,
-      static_cast<float*>(nullptr), static_cast<const float*>(nullptr), 0, 0,
-      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads), jobs);
-  const int err = static_cast<int>(hipGetLastError());
-  if (err != 0) return err;
   qwen4_exp_gdn_commit_conv_jobs_kernel<<<
       dim3((channels + 255) / 256, n_jobs), 256, 0, stream>>>(
       jobs, channels, static_cast<int>(kernel_size));

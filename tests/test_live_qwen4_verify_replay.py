@@ -33,7 +33,7 @@ def runner(hip_test_target_arch):
 @pytest.fixture
 def taps(runner):
     """What a DFlash2 draft copies out of the target, without its weights."""
-    draft = SimpleNamespace(capacity=8, captured={}, runtime=runner.runtime,
+    draft = SimpleNamespace(capacity=8, held=0, captured={}, runtime=runner.runtime,
                             buffers={layer: malloc(8 * 2048 * 4, runtime=runner.runtime) for layer in TAPS})
     yield draft, MixedTaps({layer: partial(Qwen4DFlash2Draft.capture, draft, layer) for layer in TAPS}, draft.captured)
     runner.mixed_taps = None

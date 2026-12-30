@@ -1774,7 +1774,7 @@ def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, q
         assert batch._step_replay.options['transport'] == 'pm4'
     for slots in (2, 8):
         wider = make_qwen4_exp_ar_batch_runner(owner, state_slots=slots)
-        assert wider.graph_segments and wider._step_replay is None
+        assert wider.graph_segments and (wider._step_replay is not None) is enabled
     monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
     assert make_qwen4_exp_ar_batch_runner(owner, state_slots=1)._step_replay is None
 
@@ -1849,7 +1849,7 @@ def test_ud_gr_wide_projection_binding_matches_manifest() -> None:
     register_gfx1151_kernels(replace=True)
     register_qwen4_exp_gfx1151_profiles()
     production = _resolve(ExecutionProfile.PRODUCTION, quant="gguf_ud_q4_k_xl")
-    scope = "prefill_rows_ge257_branch4_k_multiple64_gr_up_projection"
+    scope = "prefill_rows_ge9_branch4_k_multiple64_gr_up_projection"
     row = next(row for row in production.manifest["selections"] if row["scope"] == scope)
     assert row["layer"] == "linear"
     assert row["selected_variant"] == "dense_wide256_f32_f32_out"
@@ -1885,7 +1885,7 @@ def test_ud_dense_wide_composition_binding_matches_manifest() -> None:
     register_gfx1151_kernels(replace=True)
     register_qwen4_exp_gfx1151_profiles()
     production = _resolve(ExecutionProfile.PRODUCTION, quant="gguf_ud_q4_k_xl")
-    scope = "prefill_rows_ge257_k_multiple64_dense_wide_layers0_47"
+    scope = "prefill_rows_ge9_k_multiple64_dense_wide_layers0_47"
     row = next(row for row in production.manifest["selections"] if row["scope"] == scope)
     assert row["selected_variant"] == "dense_wide256_f32_f32_out"
     assert row["strict_fallback_variant"] == "coltile8_rowbatch4_f32_f32_out"
@@ -1894,7 +1894,7 @@ def test_ud_dense_wide_composition_binding_matches_manifest() -> None:
     assert owner.q8_dense_wide_policy.enabled is True
     assert owner.q8_dense_wide_policy.layers == frozenset(range(48))
     manifest = dict(production.manifest)
-    changed = dict(row, scope="prefill_rows_ge257_k_multiple64_dense_wide_layers7_31")
+    changed = dict(row, scope="prefill_rows_ge9_k_multiple64_dense_wide_layers7_31")
     manifest["selections"] = [changed if item is row else item for item in manifest["selections"]]
     modified = replace(production, manifest=manifest)
     modified.binder(owner, modified)

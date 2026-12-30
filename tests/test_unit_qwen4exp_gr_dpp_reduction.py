@@ -29,9 +29,9 @@ def test_dpp_route_is_opt_in_and_keeps_scope(monkeypatch):
     assert runner._qwen4_exp_gr_wave_scale_key(
         base, rows=512, branches=4, published=True).variant == PARENT
     assert runner._qwen4_exp_gr_wave_scale_key(
-        base, rows=257, branches=4, dpp=True).variant == DPP
+        base, rows=9, branches=4, dpp=True).variant == DPP
     assert runner._qwen4_exp_gr_wave_scale_key(
-        base, rows=256, branches=4, dpp=True) == base
+        base, rows=8, branches=4, dpp=True) == base
     assert runner._qwen4_exp_gr_wave_scale_key(
         base, rows=512, branches=2, dpp=True) == base
     monkeypatch.setattr(runner, "is_registered", lambda key: key.variant != DPP)
@@ -72,7 +72,7 @@ def test_dpp_route_is_opt_in_and_keeps_scope(monkeypatch):
 
 
 @pytest.mark.parametrize("rows,k,branches,hidden,selected", [
-    (256, 256, 4, 2048, False), (257, 256, 4, 2048, False),
+    (8, 256, 4, 2048, False), (9, 256, 4, 2048, False), (12, 256, 4, 2048, True), (256, 256, 4, 2048, True),
     (260, 256, 4, 2048, True), (780, 256, 4, 2048, True),
     (4096, 256, 4, 2048, True), (4100, 256, 4, 2048, False),
     (512, 320, 4, 2048, False), (512, 256, 4, 2560, False),

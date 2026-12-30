@@ -75,6 +75,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
+    QSA_SPLIT_MAX_ROWS,
     QSA_SPLIT_VARIANT,
     QSA_ORDERED_C1_VARIANT,
     QSA_ORDERED_DENSE_C1_VARIANT,
@@ -86,6 +87,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_split_norm_mrope_rows_f32,
     qwen4_exp_qsa_split_norm_rope_rows_f32,
+    split_qsa_fits,
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.runtime.gguf_linear import (
@@ -155,6 +157,10 @@ class Qwen4ExpBatchQsaSelectionScratch:
     ordered_c1_workspace: DeviceBuffer | None = None
     ordered_c1_backend: str | None = None
     split_sparse: bool = False
+    split_workspace: DeviceBuffer | None = None  # Three planes of ``rows * heads * stride`` floats.
+    # In a pass that is recorded for any contexts: how many blocks each row scores at most, and the rows' slots.
+    scored_blocks: int = 0
+    row_slots_ptr: int = 0
 
     @classmethod
     def allocate(
@@ -165,6 +171,7 @@ class Qwen4ExpBatchQsaSelectionScratch:
         index_heads: int,
         index_dim: int,
         ordered_c1_backend: str | None = None,
+        split_heads: int = 0,
         runtime: HipRuntime | None = None,
     ) -> "Qwen4ExpBatchQsaSelectionScratch":
         parsed_rows = _positive(rows, "rows")
@@ -189,6 +196,7 @@ class Qwen4ExpBatchQsaSelectionScratch:
         counts_host = np.zeros(parsed_rows, dtype=np.int32)
         active_runtime = runtime or get_hip_runtime()
         buffers: list[DeviceBuffer] = []
+        ordered = split = None
         try:
             for name in ("positions", "counts", "queries"):
                 buffers.append(malloc(sizes[name], runtime=active_runtime))
@@ -201,7 +209,12 @@ class Qwen4ExpBatchQsaSelectionScratch:
                 runtime=active_runtime,
             )
             if ordered_c1_backend is not None and 1 <= parsed_stride <= QSA_ORDERED_C1_MAX_STRIDE:
-                buffers.append(malloc(16 * parsed_stride * 12, runtime=active_runtime))
+                ordered = malloc(16 * parsed_stride * 12, runtime=active_runtime)
+                buffers.append(ordered)
+            if split_heads:
+                split = malloc(
+                    min(parsed_rows, QSA_SPLIT_MAX_ROWS) * split_heads * parsed_stride * 12, runtime=active_runtime)
+                buffers.append(split)
         except BaseException:
             _free_pending(buffers, active_runtime)
             raise
@@ -219,7 +232,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
             _pending_free=buffers,
             row_is_arange=np.ones(parsed_rows, dtype=bool),
             device_counts=counts_host.copy(),
-            ordered_c1_workspace=buffers[3] if len(buffers) == 4 else None,
+            ordered_c1_workspace=ordered,
+            split_workspace=split,
             ordered_c1_backend=ordered_c1_backend,
         )
 
@@ -763,7 +777,7 @@ def run_qwen4_exp_batch_qsa_attention(
     slot_ids = active.slot_ids
     sparse_counts: np.ndarray | None = None
     sparse_positions: np.ndarray | None = None
-    if sparse_rows:
+    if sparse_rows or selection.scored_blocks:
         index_rope = (
             qwen4_exp_qsa_norm_mrope_rows_f32
             if rope_positions_ptr is not None
@@ -795,7 +809,13 @@ def run_qwen4_exp_batch_qsa_attention(
             stream=stream,
             runtime=active_runtime,
         )
-        if len(sparse_rows) == count:
+        if selection.scored_blocks:
+            index_state.reuse_attention_positions_after_append()
+            device_selection = index_state.select_rows_device(
+                scratch.index_query.ptr, slots_ptr=selection.row_slots_ptr, scored_blocks=selection.scored_blocks,
+                key_norm_weight_ptr=weights.index_k_norm_weight_ptr, rotary_dim=index_rotary_dim, theta=theta,
+                eps=eps, stream=stream)
+        elif len(sparse_rows) == count:
             # The sparse group already matches the query and attention row order.
             # Reuse their device buffers instead of copying or republishing rows.
             index_state.reuse_attention_positions_after_append()
@@ -889,6 +909,12 @@ def run_qwen4_exp_batch_qsa_attention(
         attention_fn = resolve(backend=ordered_key.backend, layer=ordered_key.layer,
                                quant=ordered_key.quant, variant=ordered_key.variant)
         workspace_args = {"workspace_ptr": workspace.ptr, "workspace_bytes": workspace.nbytes}
+    elif (split := _split_rows_attention(
+            weights, selection, rows=count, stride=selected_stride, head_dim=head_dim,
+            block_size=attention_state.block_size, query_heads=query_heads, kv_heads=kv_heads)) is not None:
+        # The parent walks through the positions of a head one after the other, so one long context among
+        # short ones took as long as eight: 1.4 ms per layer for 2,048 positions on a Radeon 8060S.
+        attention_fn, workspace_args = split
     else:
         attention_fn, _ = batch_qsa_attention_implementation(
             head_dim=head_dim, block_size=attention_state.block_size,
@@ -1439,6 +1465,26 @@ def _ordered_c1_key(
         return None
     key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
     return key if is_registered(key) else None
+
+
+def _split_rows_attention(
+    weights: Qwen4ExpQSAMixerDeviceWeights, selection: Qwen4ExpBatchQsaSelectionScratch, *, rows: int, stride: int,
+    head_dim: int, block_size: int, query_heads: int, kv_heads: int,
+) -> tuple[Callable[..., Any], dict[str, Any]] | None:
+    """The attention that splits each row's positions among many waves, and its storage, where the plan has it."""
+
+    workspace, plane = selection.split_workspace, rows * query_heads * stride * DType.FP32.itemsize
+    if (not selection.split_sparse or workspace is None or workspace.nbytes < 3 * plane or rows > QSA_SPLIT_MAX_ROWS
+            or not split_qsa_fits(block_size=block_size, query_heads=query_heads, kv_heads=kv_heads,
+                                  head_dim=head_dim, stride=stride)):
+        return None
+    key = KernelKey(weights.projections["attn_output"].backend, "qsa_sparse_attention", "bf16_kv", QSA_SPLIT_VARIANT)
+    if not is_registered(key):
+        return None
+    return (
+        resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant),
+        {"workspace": (DeviceBuffer(workspace.ptr, plane), DeviceBuffer(workspace.ptr + plane, 2 * plane))},
+    )
 
 
 def batch_qsa_attention_implementation(

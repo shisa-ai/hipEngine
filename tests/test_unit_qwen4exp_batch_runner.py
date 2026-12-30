@@ -19,6 +19,7 @@ tests pin the parts a device test cannot isolate cheaply.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from types import SimpleNamespace
 
@@ -394,6 +395,26 @@ def _fake_binding(layer: int, kind: str) -> SimpleNamespace:
     )
 
 
+class _FakeUpdates:
+    """The owner of the recurrent updates: which slots planned, kept and lost some."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def plan(self, rows) -> dict[int, int]:
+        self.events.append(("plan", tuple(rows)))
+        return {slot: 100 + slot for slot, _ in rows}
+
+    def keep(self, slot: int, rows: int) -> None:
+        self.events.append(("keep", slot, rows))
+
+    def forget(self, slot: int) -> None:
+        self.events.append(("forget", slot))
+
+    def ring_ptr(self, layer: int) -> int:
+        return 0xF00000 + layer * 0x1000
+
+
 def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
     config = fixture.config()
     runner = object.__new__(Qwen4ExpGGUFBatchRunner)
@@ -439,12 +460,14 @@ def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
         ple_width=config.hidden_size if runner._ple_layers else 0,
     )
     runner.gdn_states = (_FakeGdn(slots, runner.runtime), _FakeGdn(slots, runner.runtime))
+    runner.updates = _FakeUpdates()
+    runner._screen, runner._screened = None, False
     runner.ple_state = _FakePle(slots, runner.runtime)
     runner.selection = SimpleNamespace(rows=slots, stride=fixture.OUTPUT_STRIDE)
     runner.gdn_scratch = SimpleNamespace(ptr=0xA00000, closed=False)
     runner.qsa_scratch = SimpleNamespace(ptr=0xB00000, closed=False)
     runner.ple_scratch = SimpleNamespace(ptr=0xC00000, closed=False)
-    runner.head_scratch = SimpleNamespace(ptr=0xD00000, closed=False)
+    runner.head_scratch = SimpleNamespace(ptr=0xD00000, closed=False, mixed=DeviceBuffer(0xD10000, 4096))
     runner.token_ids = runner.step_metadata.token_ids
     runner.embedding = DeviceBuffer(0xE10000, slots * fixture.HIDDEN * 2)
     runner.ple_embedding = runner.step_metadata.ple_embedding
@@ -657,6 +680,134 @@ def test_step_keeps_the_persistent_state_of_unstepped_slots(monkeypatch) -> None
     assert runner.index_states[0].cursor_host.tolist() == [0, 0, 0]
     assert runner.position(1) == 1
     assert runner.free_slots == (0, 2)
+
+
+class _FakeScreen:
+    """A screened head for two rows. ``found`` is None when too many tokens are left over."""
+
+    rows, result = 2, (0xD20000, 64)
+
+    def __init__(self, events, found) -> None:
+        self.events, self.found = events, found
+
+    def launch(self, x_ptr, rows, *, stream=0) -> None:
+        self.events.append(("screen", rows, {}))
+
+    def tokens(self, rows):
+        return None if self.found is None else np.array(self.found[:rows], dtype=np.int64)
+
+
+@pytest.mark.parametrize("production,rows,logits,found,heads", [
+    (True, 2, False, (7, 8), ["screen"]),
+    (True, 2, True, (7, 8), ["lm_head"]),  # Somebody samples and needs all logits.
+    (True, 3, False, (7, 8, 9), ["lm_head", "argmax"]),  # More rows than the screen has room for.
+    (True, 2, False, None, ["screen", "lm_head", "argmax"]),
+    (False, 2, False, (7, 8), ["lm_head", "argmax"]),  # Strict is the reference.
+])
+def test_only_a_step_without_logits_uses_the_screened_head(
+        monkeypatch, production, rows, logits, found, heads) -> None:
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=3)
+    runner._screen, runner.screened_head = _FakeScreen(events, found), production
+    owners = [runner.admit(slot) for slot in range(rows)]
+    result = runner.step([3] * rows, slots=list(range(rows)), owners=owners, capture_logits=logits)
+    assert [event[0] for event in events if event[0] in ("screen", "lm_head", "argmax")] == heads
+    assert (result.logits is None) is not logits
+    if heads == ["screen"]:
+        assert result.tokens.tolist() == [7, 8]
+    # A recording of one kind of head is never played for the other.
+    runner.selection.split_sparse = True
+    screened = runner._replay_policy(rows)
+    runner._screened = not runner._screened
+    assert runner._replay_policy(rows) != screened
+
+
+def test_native_sampler_row_reads_device_logits_without_host_readback(monkeypatch) -> None:
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=2)
+    runner._screen = _FakeScreen(events, (7, 8))
+    owners = [runner.admit(0), runner.admit(1)]
+    runner.step(
+        [3, 4], slots=[0, 1], owners=owners,
+        capture_logits=False, require_logits=True,
+    )
+    assert "screen" not in [event[0] for event in events]
+    assert "lm_head" in [event[0] for event in events]
+    calls = []
+
+    class Workspace:
+        def sample(self, ptr, params, state):
+            calls.append((ptr, params, state))
+            return SimpleNamespace(token_id=5)
+
+    runner._native_sampler_workspace_obj = Workspace()
+    sample = runner.sample_native_row(1, "params", "state")
+    assert sample.token_id == 5
+    assert calls == [(runner.logits.ptr + fixture.VOCAB * 4, "params", "state")]
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(2, "params", "state")
+    runner._screened = True
+    with pytest.raises(RuntimeError, match="unscreened"):
+        runner.sample_native_row(0, "params", "state")
+
+
+def test_native_sampler_row_is_invalidated_by_a_failed_step(monkeypatch) -> None:
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=1)
+    owner = runner.admit(0)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+
+    def failing_qsa_layer(*args, **kwargs):
+        raise RuntimeError("injected failure before the head")
+
+    monkeypatch.setattr(runner_module, "run_qwen4_exp_batch_qsa_layer", failing_qsa_layer)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        runner.step([3], slots=[0], owners=[owner], capture_logits=False, require_logits=True)
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+
+
+def test_native_sampler_row_is_invalidated_by_a_speculative_check(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+    runner.step([3], slots=[0], owners=[owners[0]], capture_logits=False, require_logits=True)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+    runner.check([(0, owners[0], [7, 8])])
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    runner.discard_check()
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    runner.step([3], slots=[0], owners=[owners[0]], capture_logits=False, require_logits=True)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+
+
+def test_a_step_plans_and_keeps_one_recurrent_update_per_row(monkeypatch) -> None:
+    _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=3)
+    owners = {slot: runner.admit(slot) for slot in (0, 2)}
+    runner.updates.events.clear()
+    runner.step([5, 6], slots=[2, 0], owners=[owners[2], owners[0]], capture_logits=False)
+    assert runner.updates.events == [("plan", ((2, 1), (0, 1))), ("keep", 2, 1), ("keep", 0, 1)]
+    # The kernels find each row's word at the row's place, next to the tokens of the same upload.
+    assert runner.step_metadata.update_words_host[:2].tolist() == [102, 100]
+    assert runner.step_metadata.update_words.ptr % 16 == runner.step_metadata.upload_buffer.ptr % 16
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("the layer failed")
+
+    monkeypatch.setattr(runner_module, "run_qwen4_exp_batch_gdn_layer", fail)
+    runner.updates.events.clear()
+    with pytest.raises(RuntimeError, match="the layer failed"):
+        runner.step([5], slots=[2], owners=[owners[2]], capture_logits=False)
+    assert [event[0] for event in runner.updates.events] == ["plan"]
+    runner.release(2, owners[2])
+    runner.admit(2)
+    assert ("forget", 2) in runner.updates.events
 
 
 def test_step_rejects_a_bad_row_set_before_any_prepare(monkeypatch) -> None:
@@ -1917,7 +2068,7 @@ class _FakeCheck:
         self.calls: list[tuple] = []
         self.fail = False
 
-    def begin(self, requests):
+    def begin(self, requests, words):
         self.calls.append(("begin", tuple((r.slot, r.first, r.position, r.tokens) for r in requests)))
 
     def run_recurrence(self, *args, **kwargs):  # pragma: no cover - the layer is a fake as well
@@ -1949,9 +2100,10 @@ def test_a_check_advances_each_request_by_the_rows_it_keeps(monkeypatch) -> None
     runner, events, owners = _checking_runner(monkeypatch)
     runner._admissions[2].position = 5
     result = runner.check([(2, owners[2], [7, 8, 9]), (0, owners[0], [4])])
-    assert result.first == (0, 3) and result.tokens.shape == (4,)
-    assert runner._check.calls == [("begin", ((2, 0, 5, (7, 8, 9)), (0, 3, 0, (4,))))]
-    assert runner.attention_states[0].prepared[-1] == ((2, 2, 2, 0), (5, 6, 7, 0))
+    # A request with a single row comes first, whatever the order of the caller.
+    assert result.first == (1, 0) and result.tokens.shape == (4,)
+    assert runner._check.calls == [("begin", ((2, 1, 5, (7, 8, 9)), (0, 0, 0, (4,))))]
+    assert runner.attention_states[0].prepared[-1] == ((0, 2, 2, 2), (0, 5, 6, 7))
     # The batch step's own state owners hear nothing of it, and nobody has moved.
     assert not runner.gdn_states[0].prepared and not runner.ple_state.prepared
     assert {event[1] for event in events if event[0] in ("gdn", "qsa", "ple", "lm_head")} == {4}
@@ -1983,6 +2135,18 @@ def test_a_discarded_check_leaves_every_request_where_it_was(monkeypatch) -> Non
     assert runner._check.calls[-1] == ("discard",) and runner.position(1) == 5
     assert runner.index_states[0].rewound == [(1, 5)] and not runner._ple_hash_states
     runner.step([1], slots=[1], owners=[owners[1]])
+
+
+def test_a_discarded_check_has_already_advanced_the_requests_without_drafts(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner.check([(1, owners[1], [7, 8]), (0, owners[0], [9])])
+    runner.discard_check()
+    assert runner._poisoned == {0}
+    with pytest.raises(RuntimeError):
+        runner.step([1], slots=[0], owners=[owners[0]])
+    runner.step([1], slots=[1], owners=[owners[1]])
+    runner.release(0, owners[0])
+    runner.step([1], slots=[0], owners=[runner.admit(0)])
 
 
 def test_a_check_refuses_what_it_cannot_run_before_any_state_changes(monkeypatch) -> None:
@@ -2027,6 +2191,35 @@ def test_each_request_of_a_check_taps_its_own_rows(monkeypatch) -> None:
         [(0, owners[0], [7, 8]), (1, owners[1], [9]), (2, owners[2], [5, 6, 7])],
         taps=[{layer: lambda *a: seen.append(("a", *a))}, None, {layer: lambda *a: seen.append(("c", *a))}])
     width = runner.config.hidden_size * 4
-    assert seen == [("a", 0x1000, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
+    assert seen == [("a", 0x1000 + width, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
     runner.discard_check()
     assert not runner._taps
+
+
+def test_a_wide_pass_gets_its_memory_before_any_state_changes(monkeypatch) -> None:
+    """More rows than a small block run in the kernels of a prompt piece, if the plan has them."""
+
+    from hipengine.runtime.gguf_linear import Q8DenseWidePolicy
+
+    _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=20)
+    owners = [runner.admit(slot) for slot in range(20)]
+    allocated, wide = [], []
+    monkeypatch.setattr(runner_module, "wide_block_nbytes", lambda config, rows: rows)
+    monkeypatch.setattr(runner_module, "wide_block_kernels", lambda owner, rows, workspace: wide.append((rows, workspace.nbytes)) or contextlib.nullcontext())
+    monkeypatch.setattr(runner_module, "malloc", lambda nbytes, runtime: allocated.append(nbytes) or DeviceBuffer(0xF00000, nbytes))
+    runner.step([5] * 20, slots=range(20), owners=owners, capture_logits=False)
+    assert not allocated and not wide  # This plan has no wide kernels.
+    runner.q8_dense_wide_policy = Q8DenseWidePolicy(True, None)
+
+    def full(nbytes, runtime):
+        raise MemoryError("the device is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module, "malloc", full)
+        with pytest.raises(MemoryError):
+            runner.step([5] * 20, slots=range(20), owners=owners, capture_logits=False)
+    assert runner.poisoned_slots == ()
+    for rows in (20, 16, 17):
+        runner.step([5] * rows, slots=range(rows), owners=owners[:rows], capture_logits=False)
+    assert allocated == [20] and wide == [(20, 20), (17, 20)]

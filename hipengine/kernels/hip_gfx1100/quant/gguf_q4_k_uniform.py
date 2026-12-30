@@ -93,6 +93,11 @@ def project_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtim
     _project(_library, 'uniform_project_bf16', scratch, tiles, out, rows, hidden, outputs, stream, runtime)
 
 
+def project_attention_bf16(scratch, tiles, out, rows, hidden, outputs, *, stream=0, runtime=None):
+    """Stream packed weights for full attention outputs, not other users of the same shape."""
+    _project(_library, 'uniform_attention_output_bf16', scratch, tiles, out, rows, hidden, outputs, stream, runtime)
+
+
 def project_swiglu_bf16(scratch, gate, up, out, rows, hidden, outputs, *, stream=0, runtime=None):
     """Project two wide matrices and write only their rounded SwiGLU product."""
     _validate_projection(rows, hidden, outputs)
@@ -174,6 +179,8 @@ for variant, kernel in (
 ):
     register(KernelKey('hip_gfx1100', 'linear', UNIFORM_WMMA, variant), kernel, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_group', UNIFORM_WMMA, RESIDENT_VARIANT), project_group_bf16, replace=True)
+register(KernelKey('hip_gfx1100', 'linear_attention_output', UNIFORM_WMMA, RESIDENT_VARIANT),
+         project_attention_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_narrow_batch', UNIFORM_WMMA, RESIDENT_VARIANT),
          project_narrow_batch_bf16, replace=True)
 register(KernelKey('hip_gfx1100', 'linear_swiglu', UNIFORM_WMMA, RESIDENT_VARIANT), project_swiglu_bf16, replace=True)

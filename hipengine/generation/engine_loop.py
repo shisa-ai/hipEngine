@@ -3069,7 +3069,7 @@ class ResidentEngineLoop:
         )
         while prefill_budget > 0 and self.scheduler.has_prefill_work():
             ready = getattr(self.runner, "prefill_activation_ready", None)
-            work = self.scheduler.next_round_robin_prefill_work(
+            work = self.scheduler.next_waiting_prefill_work(
                 chunk_size=min(self.prefill_chunk_size, prefill_budget),
                 ready=ready if callable(ready) else None,
                 quantum=getattr(self.runner, "prefill_quantum", None),

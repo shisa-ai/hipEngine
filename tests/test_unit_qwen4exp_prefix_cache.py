@@ -412,15 +412,14 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     second = [*first, *_tokens(300, seed=7)]
     _read(reuse, runner, first)
     plain = reuse.nbytes
-    # A drafting request reads the end of its prompt itself, and there is no earlier place to go on here.
+    # A drafting request reads the end of its prompt itself, and goes on from the first stop for that.
     # What is stored of the ordinary prompt stays and gets the draft's rows.
-    assert _read(reuse, runner, first, draft=draft).start == 0
-    rows = 700 * (2 * ROW + INDEX) + 700 // RATIO * INDEX
+    assert _read(reuse, runner, first, draft=draft).start == 256
+    rows = 444 * (2 * ROW + INDEX) + 444 // RATIO * INDEX
     assert reuse.nbytes == plain + rows and len(reuse) == 2
     run = _read(reuse, runner, second, draft=draft)
     assert run.start == 700 and run.hidden[0] == sum(second)
-    other = _DraftRunner(_HostArena())
-    assert runner.dump() == _cold(_HostArena(), second, draft=other) and draft.dump() == other.dump()
+    assert runner.dump() == _cold(_HostArena(), second)  # The draft has no rows of the first 256 tokens.
     assert _read(reuse, runner, [*second, 5, 6]).start == 1000  # An ordinary request can use it as well.
     _released(arena, reuse, before)
 
@@ -618,20 +617,13 @@ def test_an_unusual_layout_is_not_stored():
 STOPS = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048))
 
 
-def test_a_long_prompt_follows_the_same_rule_as_a_short_one():
-    assert [at for at in (256, 2048, 5120, 5788, 5789) if STOPS.resumes(at, 6300, False)] == [256, 2048, 5120, 5788]
-    assert STOPS.resumes(6299, 6300, True) and STOPS.split(4096, 5000, 6144) == 4996
+def test_a_prompt_goes_on_from_any_stored_state():
+    assert all(STOPS.resumes(at, 6300, whole) for at in (256, 5789, 6299) for whole in (False, True))
 
 
-@pytest.mark.parametrize("length, split", [(1027, 0), (1028, 516), (1080, 564), (1537, 768)])
-def test_a_call_that_stops_where_two_prompts_part_leaves_a_wide_rest(length, split):
-    at = STOPS.split(0, 769, length)
-    assert at == {1027: 504}.get(length, split)
-    assert length - at >= 512 and at % 12 == 0
-
-
-def test_a_narrow_rest_goes_on_only_from_the_end_of_a_prompt():
-    assert STOPS.resumes(988, 1500, False) and not STOPS.resumes(989, 1500, False) and STOPS.resumes(1400, 1500, True)
+@pytest.mark.parametrize("start, limit, end, split", [(0, 769, 780, 768), (0, 769, 4000, 768), (4096, 5000, 6144, 4996), (100, 105, 200, 100)])
+def test_a_call_stops_where_two_prompts_part_at_a_whole_cycle(start, limit, end, split):
+    assert STOPS.split(start, limit, end) == split
 
 
 @pytest.mark.parametrize("name", [*FAULTS, "memory", "layout", "failed-reset"])
@@ -1010,6 +1002,26 @@ def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused)
         o.generated_token_ids for o in results['off']]
     assert [o.telemetry.diagnostics['prefix_cache']['reused_tokens']
             for o in results['radix']] == reused
+
+
+def test_short_questions_after_the_same_long_beginning_read_little_more_than_themselves(monkeypatch) -> None:
+    """The first two conversations part after 1,500 tokens. The third reads its 40 tokens and at most one cycle more."""
+
+    driver, generator = _serving(monkeypatch, prefix_cache="radix", chunk=2048)
+    native, starts = generator._resident_model_runner, []
+    shared, request = _tokens(1500, seed=40), GenerationRequest(
+        prompts=("unused",), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True)
+    try:
+        for number in range(3):
+            ids = (*shared, *_tokens(40, seed=41 + number))
+            native.register_batch((number,), request, prompt_rows=(ids,))
+            moved = native.reserve_admission(RequestState.from_tokens(number, ids, max_new_tokens=1))
+            starts.append(0 if moved is None else moved.next_prompt_index)
+            assert native._prefill_row(native._row(number), ids[starts[-1]:]) is True
+            native._release_runner(native._row(number))
+        assert starts[:2] == [0, 0] and 1488 < starts[2] <= 1500
+    finally:
+        driver.close()
 
 
 @pytest.mark.parametrize("drafts", [False, True])

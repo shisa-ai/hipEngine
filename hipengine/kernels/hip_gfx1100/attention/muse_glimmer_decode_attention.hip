@@ -453,10 +453,16 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   const int64_t waves = tokens < MAX_TOKENS ? tokens : MAX_TOKENS;
   dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(n_kv_heads),
             static_cast<unsigned>(groups));
-  if (paths && tokens == 16) {
-    constexpr int group_rows = 4;
-    grid.z = 16 / group_rows;
-    muse_glimmer_decode_attn_shared_kernel<true, group_rows><<<grid, 32 * group_rows, 0, stream>>>(
+  // Use the captured split grid, not the key capacity: short graphs share
+  // four rows, while the full grid benefits from twice as many row groups.
+  if (paths && tokens == 16 && n_blocks >= 64) {
+    grid.z = 16 / 2;
+    muse_glimmer_decode_attn_shared_kernel<true, 2><<<grid, 32 * 2, 0, stream>>>(
+        q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
+        window, scale, key_end_dev, paths);
+  } else if (paths && tokens == 16) {
+    grid.z = 16 / 4;
+    muse_glimmer_decode_attn_shared_kernel<true, 4><<<grid, 32 * 4, 0, stream>>>(
         q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
         window, scale, key_end_dev, paths);
   } else if (paths) {
@@ -569,8 +575,35 @@ __device__ __forceinline__ void glimmer_rope_head(
   }
 }
 
-template<bool Draft>
-__global__ __launch_bounds__(GLIMMER_QK_ROPE_THREADS)
+// For 128 elements the first stride of the 256-thread tree adds zero.
+// Each lane holds two rotary pairs. Keep strides 64 and 32 local, then
+// exchange partials for strides 16 through 1 in the original order.
+__device__ __forceinline__ void glimmer_rope_wave(
+    const uint16_t* src, const float* weight, const float* cos, const float* sin,
+    uint16_t* dst, float eps) {
+  const int lane = threadIdx.x;
+  float x[4], square[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    x[i] = bf16_to_f32(src[lane + 32 * i]);
+    square[i] = x[i] * x[i];
+  }
+  float sum = (square[0] + square[2]) + (square[1] + square[3]);
+#pragma unroll
+  for (int stride = 16; stride; stride >>= 1) sum += __shfl_xor(sum, stride, 32);
+  const float inv_rms = rsqrtf(sum / 128.f + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] = x[i] * inv_rms * weight[lane + 32 * i];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int dim = lane + 32 * i;
+    const float rotated = i < 2 ? -x[i + 2] : x[i - 2];
+    dst[dim] = f32_to_bf16(x[i] * cos[dim] + rotated * sin[dim]);
+  }
+}
+
+template<bool Draft, bool Wave>
+__global__ __launch_bounds__(Wave ? 32 : GLIMMER_QK_ROPE_THREADS)
 void muse_glimmer_qk_norm_rope_kv_append_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
     const uint16_t* __restrict__ v, const float* __restrict__ q_weight,
@@ -603,8 +636,13 @@ void muse_glimmer_qk_norm_rope_kv_append_kernel(
   const float* weight = is_query ? q_weight : k_weight;
   uint16_t* dst = is_query ? q_out + row * q_dim + local_head * head_dim
                            : k_cache + slot * kv_dim + local_head * head_dim;
-  glimmer_rope_head(src, weight, cos_table + position * head_dim, sin_table + position * head_dim,
-                    dst, eps, head_dim);
+  const float* cos = cos_table + position * head_dim;
+  const float* sin = sin_table + position * head_dim;
+  if constexpr (Wave) {
+    glimmer_rope_wave(src, weight, cos, sin, dst, eps);
+  } else {
+    glimmer_rope_head(src, weight, cos, sin, dst, eps, head_dim);
+  }
 }
 
 // V has already been projected into the reserved cache slots. K planes are
@@ -660,9 +698,15 @@ extern "C" int hipengine_muse_glimmer_qk_norm_rope_kv_append(
   }
   const dim3 grid(static_cast<unsigned int>(n_q_heads + n_kv_heads + 1),
                   static_cast<unsigned int>(tokens));
-  muse_glimmer_qk_norm_rope_kv_append_kernel<false><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
-      q, k, v, q_weight, k_weight, cos_table, sin_table, pos, q_out, k_cache, v_cache, eps,
-      n_q_heads, n_kv_heads, head_dim, max_positions, tree, 0);
+  if (head_dim == 128) {
+    muse_glimmer_qk_norm_rope_kv_append_kernel<false, true><<<grid, 32, 0, stream>>>(
+        q, k, v, q_weight, k_weight, cos_table, sin_table, pos, q_out, k_cache, v_cache, eps,
+        n_q_heads, n_kv_heads, head_dim, max_positions, tree, 0);
+  } else {
+    muse_glimmer_qk_norm_rope_kv_append_kernel<false, false><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
+        q, k, v, q_weight, k_weight, cos_table, sin_table, pos, q_out, k_cache, v_cache, eps,
+        n_q_heads, n_kv_heads, head_dim, max_positions, tree, 0);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
@@ -680,9 +724,15 @@ extern "C" int hipengine_muse_glimmer_draft_rope_kv_append(
       tokens <= 0 || max_positions < tokens || position_offset > max_positions - tokens)
     return hipErrorInvalidValue;
   const dim3 grid(n_q_heads + n_kv_heads + 1, tokens);
-  muse_glimmer_qk_norm_rope_kv_append_kernel<true><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
-      q, k, v, q_weight, k_weight, cos_table, sin_table, nullptr, q_out, k_cache, v_cache, eps,
-      n_q_heads, n_kv_heads, head_dim, max_positions, 0, position_offset);
+  if (head_dim == 128) {
+    muse_glimmer_qk_norm_rope_kv_append_kernel<true, true><<<grid, 32, 0, stream>>>(
+        q, k, v, q_weight, k_weight, cos_table, sin_table, nullptr, q_out, k_cache, v_cache, eps,
+        n_q_heads, n_kv_heads, head_dim, max_positions, 0, position_offset);
+  } else {
+    muse_glimmer_qk_norm_rope_kv_append_kernel<true, false><<<grid, GLIMMER_QK_ROPE_THREADS, 0, stream>>>(
+        q, k, v, q_weight, k_weight, cos_table, sin_table, nullptr, q_out, k_cache, v_cache, eps,
+        n_q_heads, n_kv_heads, head_dim, max_positions, 0, position_offset);
+  }
   return static_cast<int>(hipGetLastError());
 }
 

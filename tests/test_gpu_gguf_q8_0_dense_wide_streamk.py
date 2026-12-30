@@ -76,6 +76,7 @@ def _run(fn, x: np.ndarray, weight: np.ndarray, rows: int, k: int, n: int,
     (512, 10240, 320),  # production GR-down shape, ragged output columns
     (300, 4096, 320),   # ragged rows and output columns
     (256, 4096, 512),   # full tiles, underfilled grid
+    (9, 8192, 256), (33, 8192, 256), (127, 8192, 256),  # short pieces of a prompt
 ])
 def test_streamk_matches_baseline_and_float64_operator_gate(rows, k, n):
     from hipengine.core.hip import get_hip_runtime

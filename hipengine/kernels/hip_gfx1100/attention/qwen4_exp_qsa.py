@@ -16,6 +16,7 @@ from hipengine.kvcache import KVLiveSpans
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _SPLIT_SOURCE = _SOURCE.with_name('qwen4_exp_qsa_split.hip')
 QSA_SPLIT_VARIANT = 'split_sparse_h256_fp32_rows'
+QSA_SPLIT_MAX_ROWS = 64
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
 QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
@@ -930,6 +931,13 @@ def qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(*args, **kwargs) -> 
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(*args, **kwargs, _dense=True)
 
 
+def split_qsa_fits(*, block_size: int, query_heads: int, kv_heads: int, head_dim: int, stride: int) -> bool:
+    """Whether attention of this shape can be split by positions."""
+
+    return ((block_size, kv_heads, head_dim) == (256, 2, 256) and query_heads in (16, 24)
+            and 128 <= stride <= QSA_ORDERED_C1_MAX_STRIDE)
+
+
 def qwen4_exp_qsa_split_sparse_f32(
     query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, counts_ptr, output_ptr,
     spans: KVLiveSpans, *, rows, selected_stride, block_size, query_heads, kv_heads,
@@ -938,10 +946,10 @@ def qwen4_exp_qsa_split_sparse_f32(
 ) -> None:
     """Split AR (contiguous scratch) or verifier (paired scratch) attention."""
     if (spans.spans_mode != 'uniform' or spans.storage_dtype != DType.BF16
-            or not 1 <= rows <= 8 or spans.live_counts.numel != rows
+            or not 1 <= rows <= QSA_SPLIT_MAX_ROWS or spans.live_counts.numel != rows
             or spans.base_offsets.numel % rows or spans.base_offsets.dtype != DType.INT32
-            or (block_size, query_heads, kv_heads, head_dim) != (256, 16, 2, 256)
-            or not 128 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE):
+            or not split_qsa_fits(block_size=block_size, query_heads=query_heads, kv_heads=kv_heads,
+                                  head_dim=head_dim, stride=selected_stride)):
         raise ValueError('split sparse QSA requires uniform H256/page256 BF16 spans')
     plane = rows * query_heads * selected_stride * DType.FP32.itemsize
     if not positions_ptr:
@@ -1233,6 +1241,51 @@ def qwen4_exp_qsa_score_h4_d128_reg_f32(
     )
     _check_launch(runtime, fn(
         queries_ptr, pooled_keys_ptr, scores_ptr, query_count, blocks, stream))
+
+
+def qwen4_exp_qsa_pool_rows_f32(
+    raw_keys_ptr: int, member_indices_ptr: int, block_starts_ptr: int, weight_ptr: int, output_ptr: int,
+    positions_ptr: int, slots_ptr: int, rows: int, blocks: int, ratio: int, index_dim: int, rotary_dim: int,
+    theta: float, eps: float = 1e-6, *,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Pool the block that each row's position completes, if any, in the ``blocks`` keys of its slot.
+
+    Every launch argument is the same in every step, as a recording needs. Rows of one slot have
+    successive positions, and the raw keys of all of them are there already.
+    """
+
+    if min(rows, blocks, ratio, index_dim) <= 0:
+        raise ValueError("rows, blocks, ratio, and index_dim must be positive")
+    if rotary_dim <= 0 or rotary_dim > index_dim or rotary_dim % 2:
+        raise ValueError("rotary_dim must be positive, even, and <= index_dim")
+    library = library or build_qwen4_exp_qsa(load=True)
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_exp_qsa_pool_rows_f32",
+        (ctypes.c_void_p,) * 7 + (ctypes.c_int64,) * 5 + (ctypes.c_float,) * 2 + (ctypes.c_void_p,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(
+        raw_keys_ptr, member_indices_ptr, block_starts_ptr, weight_ptr, output_ptr, positions_ptr, slots_ptr,
+        rows, blocks, ratio, index_dim, rotary_dim, float(theta), float(eps), stream))
+
+
+def qwen4_exp_qsa_score_slots_h4_d128_f32(
+    queries_ptr: int, pooled_keys_ptr: int, scores_ptr: int, positions_ptr: int, slots_ptr: int,
+    rows: int, blocks: int, slot_blocks: int, ratio: int, *,
+    stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Score each row's four queries of 128 against the complete blocks of its slot, at most ``blocks`` of them.
+
+    ``scores`` has ``slot_blocks`` places per row. The scores have the bits of ``qwen4_exp_qsa_score_f32``.
+    """
+
+    if min(rows, blocks, ratio) <= 0 or blocks > slot_blocks:
+        raise ValueError("rows, blocks and ratio must be positive, and blocks within those of a slot")
+    library = library or build_qwen4_exp_qsa(load=True)
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32",
+        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(
+        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, stream))
 
 
 def qwen4_exp_qsa_score_f32(
@@ -1742,7 +1795,9 @@ __all__ = [
     "qwen4_exp_qsa_norm_mrope_f32",
     "qwen4_exp_qsa_norm_mrope_rows_f32",
     "qwen4_exp_qsa_pool_norm_rope_f32",
+    "qwen4_exp_qsa_pool_rows_f32",
     "qwen4_exp_qsa_score_f32",
+    "qwen4_exp_qsa_score_slots_h4_d128_f32",
     "qwen4_exp_qsa_score_h4_d128_reg_f32",
     "qwen4_exp_qsa_score_rows_f32",
     "qwen4_exp_qsa_score_rows_wmma_f16_f32",

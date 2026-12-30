@@ -7,8 +7,8 @@ from hipengine.runtime import qwen4_exp_runner as runner
 
 
 @pytest.mark.parametrize("stale", ["0", "1", "false"])
-@pytest.mark.parametrize("rows,rank,expected", [(1, 320, False), (256, 320, False),
-                                               (257, 320, True), (566, 320, True),
+@pytest.mark.parametrize("rows,rank,expected", [(1, 320, False), (8, 320, False),
+                                               (9, 320, True), (566, 320, True),
                                                (4096, 321, False)])
 def test_direct_selection_ignores_environment(monkeypatch, stale, rows, rank, expected):
     monkeypatch.setenv("HIPENGINE_QWEN4_EXP_GR_F16_DIRECT", stale)

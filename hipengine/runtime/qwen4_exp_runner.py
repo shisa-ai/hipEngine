@@ -20,8 +20,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_step_replay import (
-    AR_CAPTURE, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
+    AR_CAPTURE, RECORDING, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -75,6 +76,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
     QSA_ORDERED_ROWS_VARIANT,
     QSA_SPLIT_VARIANT,
+    split_qsa_fits,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
@@ -120,6 +122,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
 )
 from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
+    LEAST_ROWS as LOOM_EXPERT_ROWS,
     LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.loom_verify import (
@@ -140,6 +143,9 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_routed_f16_tile_map,
     qwen4_exp_routed_f16_tile_map_ordered,
     routed_f16_tile_capacity,
+)
+from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_shared_experts import (
+    SHARED_EXPERTS_ROWS, SHARED_EXPERTS_VARIANT, shared_experts_groups,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     Q4_GATE_DECODE_NATIVE_VARIANT,
@@ -208,6 +214,8 @@ from hipengine.runtime.gguf_linear import (
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
     _wide_packed_key,
+    DENSE_WIDE_LEAST_ROWS,
+    batch_rowtile_session,
     dense_f16_gemm_session,
     dense_small_n_session,
     dense_unpack_session,
@@ -305,7 +313,7 @@ from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
     GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
-    dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
+    WIDE_BLOCK_PARTS_BYTES, dense_unpack_nbytes, qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes,
     wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
@@ -343,9 +351,9 @@ def launch_qwen4_exp_lm_head(
     weight: GGUFDeviceWeight, x_ptr: int, out_ptr: int, rows: int, in_features: int,
     out_features: int, *, stream: int = 0, runtime: HipRuntime | None = None,
 ) -> None:
-    """Project ``rows`` to the vocabulary. The kernels for a few rows end at 8, so 9 to 16 run in two parts."""
+    """Project ``rows`` to the vocabulary, in parts of up to 8 rows. The kernel for more takes 167 ms for 32 rows."""
 
-    for count, first in _small_block_parts(rows) if rows <= 16 else [(rows, 0)]:
+    for count, first in _small_block_parts(rows):
         launch_gguf_linear(
             weight, x_ptr + first * in_features * 4, out_ptr + first * out_features * 4, count,
             in_features, out_features, activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
@@ -361,11 +369,43 @@ _LOOM_VERIFY = contextvars.ContextVar('qwen4_loom_verify', default=None)
 @contextlib.contextmanager
 def _loom_prefill(owner, rows):
     enabled = getattr(owner, 'loom_q8_enabled', False)
-    token = _LOOM_PREFILL.set(owner if enabled and 128 <= rows <= 4096 else None)
+    token = _LOOM_PREFILL.set(owner if enabled and LOOM_EXPERT_ROWS <= rows <= 4096 else None)
     try:
         yield
     finally:
         _LOOM_PREFILL.reset(token)
+
+
+_WIDE_MIXERS = contextvars.ContextVar('qwen4_wide_mixers', default=False)
+
+
+@contextlib.contextmanager
+def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
+    """Run a shared pass of more rows than a small block with the kernels of a prompt piece, as the owner's plan has them.
+
+    ``workspace`` holds a converted activation and the parts of a split projection, see ``wide_block_nbytes``.
+    """
+
+    token = _WIDE_MIXERS.set(bool(owner.gr_wide))
+    try:
+        with (_loom_prefill(owner, rows), q8_dense_wide_policy_session(resolve_q8_dense_wide_policy(owner)),
+              wide_f16_activation_session(workspace_ptr=workspace.ptr, workspace_nbytes=workspace.nbytes,
+                                          streamk_nbytes=WIDE_BLOCK_PARTS_BYTES),
+              wide_f16_pair_session(bool(owner.dense_f16_pair_enabled)),
+              dense_f16_gemm_session(owner.dense_f16_gemm_variants)):
+            yield
+    finally:
+        _WIDE_MIXERS.reset(token)
+
+
+@contextlib.contextmanager
+def _small_piece(owner, rows):
+    """Read a piece of up to 16 tokens with the kernels of a shared step, where the plan has F16 projections anyway."""
+    if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:
+        yield
+        return
+    with small_block_kernels(owner, rows), batch_rowtile_session(rows):
+        yield
 
 
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
@@ -433,6 +473,9 @@ def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, head
     if not is_registered(key):
         return None
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+WIDE_MIXER_ROWS = DENSE_WIDE_LEAST_ROWS  # From here on a residual mixer runs in its fused and wide kernels.
 
 
 def try_qwen4_exp_gdn_coeff_pair(
@@ -3424,13 +3467,16 @@ def qsa_flash_prefill_selected(
 
 def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim,
                             *, split_sparse=False):
-    if not (1 <= rows <= 8 and 1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
-            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+    if not 1 <= rows <= 8:
         return None
-    if split_sparse and stride >= 128:
+    if split_sparse and split_qsa_fits(
+            block_size=block_size, query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim, stride=stride):
         split = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
         if is_registered(split):
             return split
+    if not (1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
+            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+        return None
     key = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_ROWS_VARIANT)
     return key if is_registered(key) else None
 
@@ -3662,8 +3708,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             kv_heads=kv_heads,
             head_dim=head_dim,
             compression_ratio=index_state.compression_ratio,
-            context_tokens=start + count,
-            query_rows=count,
+            context_tokens=start + count, query_rows=count,
         )
     )
     if qsa_wmma:
@@ -4346,6 +4391,16 @@ def _qwen4_exp_gr_small_m_wmma_route(
     return selected_down, selected_up, split_k
 
 
+def _fill_zero(ptr: int, nbytes: int, *, stream: int, runtime: HipRuntime) -> None:
+    """Clear 4-byte words on ``stream``. A recording holds kernels only, so there a kernel does it."""
+
+    if RECORDING.get():
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
+        clear_q5_counters(ptr, nbytes // 4, stream=stream, runtime=runtime)
+    else:
+        runtime.memset_async(ptr, 0, nbytes, stream)
+
+
 def run_qwen4_exp_gr_read(
     residual_ptr: int,
     norm_weight_ptr: int,
@@ -4377,14 +4432,40 @@ def run_qwen4_exp_gr_read(
     ``gr_wave_scale`` and ``gr_dpp_reduction`` are the owning runner's
     plan-published GR-up decisions (see :func:`gr_wave_scale` and
     :func:`gr_dpp_reduction`). They select only inside the fused-up branch, at
-    rows>256 and four branches, and only after ``gr_wide`` and the iu8 route
+    at least ``WIDE_MIXER_ROWS`` rows and four branches, and only after ``gr_wide`` and the iu8 route
     have declined: those two preempt the branch, so a published wide or iu8
     route leaves the DPP and wave-scale owners unselected rather than
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
-    # The unfused fallback re-enters this function once per scalar row.
-    decode_rows = rows > 1 and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+    gr_wide = gr_wide or _WIDE_MIXERS.get()
+    down_is_q8 = (
+        down_weight is not None
+        and down_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in down_weight.allocations
+    )
+    down_fused_weights = down_is_q8 and (
+        inject_weight is None
+        or (
+            inject_weight.spec.quant_key == "f32"
+            and "raw" in inject_weight.allocations
+        )
+    )
+    up_fused_weights = (
+        up_weight is not None
+        and up_weight.spec.quant_key == "gguf_q8_0"
+        and "raw" in up_weight.allocations
+    )
+    # The unfused fallback re-enters this function once per scalar row. Only a
+    # fused down owner can take it; a non-Q8_0 up weight keeps the batched up
+    # projection, and a non-Q8_0 down weight uses the batched path below. A
+    # missing placeholder weight keeps the legacy fallback so callers that
+    # stub only the norm launch still exercise that path.
+    decode_rows = (
+        rows > 1
+        and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
+        and (down_is_q8 or down_weight is None)
+    )
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
     if rows <= 0 or branches <= 0 or hidden <= 0 or low_rank <= 0:
@@ -4398,14 +4479,7 @@ def run_qwen4_exp_gr_read(
     residual_width = branches * hidden
     if (
         _qwen4_exp_gr_decode_fused_enabled(1 if decode_rows else rows, branches, hidden, low_rank)
-        and down_weight.spec.quant_key == "gguf_q8_0"
-        and up_weight.spec.quant_key == "gguf_q8_0"
-        and "raw" in down_weight.allocations
-        and "raw" in up_weight.allocations
-        and (inject_weight is None or (
-            inject_weight.spec.quant_key == "f32"
-            and "raw" in inject_weight.allocations
-        ))
+        and down_fused_weights
     ):
         write_norm = None
         if (pending_write is not None and (branches, hidden) == (4, 2048)
@@ -4500,7 +4574,7 @@ def run_qwen4_exp_gr_read(
                 stream=stream,
                 runtime=active_runtime,
             )
-        else:
+        elif up_fused_weights:
             up = qwen4_exp_gr_up_mean_pack8_decode
             if grid_k256:
                 key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
@@ -4516,6 +4590,29 @@ def run_qwen4_exp_gr_read(
                 branches,
                 hidden,
                 low_rank,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        else:
+            launch_gguf_linear(
+                up_weight,
+                scratch.low_rank.ptr,
+                scratch.gate.ptr,
+                rows,
+                low_rank,
+                residual_width,
+                activation_dtype=GGUF_ACTIVATION_F32,
+                output_dtype=GGUF_OUTPUT_F32,
+                stream=stream,
+                runtime=active_runtime,
+            )
+            qwen4_exp_gated_mean_sigmoid_f32(
+                scratch.normalized.ptr,
+                scratch.gate.ptr,
+                scratch.mixed.ptr,
+                rows,
+                branches,
+                hidden,
                 stream=stream,
                 runtime=active_runtime,
             )
@@ -4776,9 +4873,7 @@ def run_qwen4_exp_gr_read(
         )
     if inject_weight is None:
         if stream:
-            active_runtime.memset_async(
-                scratch.inject_logits.ptr, 0, rows * branches * 4, stream
-            )
+            _fill_zero(scratch.inject_logits.ptr, rows * branches * 4, stream=stream, runtime=active_runtime)
         else:
             active_runtime.memset(scratch.inject_logits.ptr, 0, rows * branches * 4)
     elif norm_inject:
@@ -6220,7 +6315,7 @@ def _qwen4_exp_gr_wave_scale_key(
     :func:`gr_wave_scale`) and ``dpp`` is its plan-published DPP decision (see
     :func:`gr_dpp_reduction`). Neither is a process-wide switch, so an unbound
     caller keeps the fused exact parent. The guards stay dispatch-time: a read
-    at or below 256 rows, or off four branches, selects nothing.
+    below ``WIDE_MIXER_ROWS`` rows, or off four branches, selects nothing.
 
     DPP is an exact replacement for the wave-scale owner, so it preempts a
     published wave-scale owner. The wave-scale owner stays the first fallback
@@ -6231,7 +6326,7 @@ def _qwen4_exp_gr_wave_scale_key(
     this selector never widens or re-routes them.
     """
 
-    if rows <= 256 or branches != 4:
+    if rows < WIDE_MIXER_ROWS or branches != 4:
         return key
     if not published and not dpp:
         return key
@@ -6253,7 +6348,7 @@ def _qwen4_exp_gr_k256_full_rows_key(
     """Select the exact DPP sibling for complete native rank-256 tiles."""
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or not 256 < rows <= 4096
+        or not WIDE_MIXER_ROWS <= rows <= 4096
         or rows % 4 != 0
         or (low_rank, hidden, branches) != (256, 2048, 4)
     ):
@@ -6277,7 +6372,7 @@ def _qwen4_exp_gr_k320_full_rows_key(
     """
     if (
         key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
-        or rows <= 256
+        or rows < WIDE_MIXER_ROWS
         or rows % 4 != 0
         or branches != 4
         or low_rank != 320
@@ -6316,7 +6411,7 @@ def _qwen4_exp_gr_wide_enabled(
     below them, and no process key selects this leaf. The UD-Q4_K_XL recovery
     keeps it off; that composition repair campaign was closed on 2026-11-07.
     """
-    return rows > 256 and low_rank % 64 == 0 and published
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and published
 
 
 _GR_F16_DIRECT = contextvars.ContextVar("qwen4_exp_gr_f16_direct", default=True)
@@ -6334,7 +6429,7 @@ def gr_f16_direct(enabled: bool):
 
 def _qwen4_exp_gr_f16_direct_enabled(rows: int, low_rank: int) -> bool:
     """Exact direct launches, subject to each caller's workspace/consumer guards."""
-    return rows > 256 and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
+    return rows >= WIDE_MIXER_ROWS and low_rank % 64 == 0 and _GR_F16_DIRECT.get()
 
 
 @contextlib.contextmanager
@@ -6553,7 +6648,7 @@ def _qwen4_exp_gr_f16_mirror_enabled() -> bool:
 
 
 def _qwen4_exp_gr_up_sigmoid_mean_enabled(rows: int) -> bool:
-    return rows > 256
+    return rows >= WIDE_MIXER_ROWS
 
 
 def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> bool:
@@ -6571,7 +6666,7 @@ def _qwen4_exp_gr_iu8_enabled(rows: int, policy: GRIU8Policy | None = None) -> b
 def _qwen4_exp_gr_sigmoid_mean_fused(rows: int) -> bool:
     """Select the exact launch-contracted GR epilogue in its measured row range."""
 
-    return rows <= 256
+    return rows < WIDE_MIXER_ROWS
 
 
 @contextlib.contextmanager
@@ -7041,7 +7136,7 @@ def gr_wide(owner: Any, enabled: bool):
     The runner field is the owner: the profile binder publishes the plan's
     route to it, the constructor and clone inheritance can set it, and this
     scope is one way a gate arm names the other route for the work it measures.
-    The rows>256 and low_rank%64==0 guards stay at the dispatch consumer.
+    The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch consumer.
     """
 
     targets = _gr_owner_targets(owner)
@@ -7062,7 +7157,7 @@ def gr_wide(owner: Any, enabled: bool):
 
 
 # GR-up DPP reduction. The production UD plan publishes the exact DPP sibling
-# for the rows>256/four-branch fused GR-up read; the binder publishes that
+# for the wide/four-branch fused GR-up read; the binder publishes that
 # decision to the owning runner, and the dispatch-time selector keeps the row
 # and branch guards with the wave-scale owner as its first fallback and the
 # fused exact parent below it. It is request-local state, so a diagnostic arm
@@ -7090,7 +7185,7 @@ def gr_dpp_reduction(
 
     The runner field is the owner: the profile binder publishes the plan's
     decision to it, the constructor and clone inheritance copy it, and this
-    scope is how a gate arm names the other route. The rows>256 and branch==4
+    scope is how a gate arm names the other route. The ``WIDE_MIXER_ROWS`` and branch==4
     guards and the DPP-to-wave-scale-to-parent fallback stay at the dispatch.
     """
 
@@ -7571,7 +7666,7 @@ def _small_block_parts(rows: int) -> list[tuple[int, int]]:
 
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
-    supported = (rows == 1 and AR_CAPTURE.get()) or (
+    supported = rows == 1 or (
         rows in SMALL_BLOCK_ROWS and _SMALL_BLOCK.get())
     if not supported or (hidden, ffn) != (2048, 512):
         return None
@@ -7617,6 +7712,25 @@ def _verify_combine_kernel(backend: str, rows: int, top_k: int):
     if not is_registered(key):
         return None
     return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+def _shared_experts_kernels(weights, rows: int, hidden: int, ffn: int, experts: int, top_k: int):
+    """The map, gate/up and down kernels that read each expert of a small block once, or None.
+
+    Their rows have the bits of the one-row kernels, so no plan has to choose them.
+    """
+
+    if not _SMALL_BLOCK.get() or rows not in SHARED_EXPERTS_ROWS or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8):
+        return None
+    gate, up, down = (weights[name] for name in ("expert_gate", "expert_up", "expert_down"))
+    if gate.spec.quant_key != up.spec.quant_key or any(
+            weight.spec.layout != LAYOUT_RAW_GGUF or weight.backend != gate.backend for weight in (gate, up, down)):
+        return None
+    keys = [KernelKey(str(gate.backend), layer, quant, SHARED_EXPERTS_VARIANT) for layer, quant in (
+        ("moe_group_compact", "generic"), ("moe_linear_pair", gate.spec.quant_key), ("moe_linear", down.spec.quant_key))]
+    if not all(map(is_registered, keys)):
+        return None
+    return [resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant) for key in keys]
 
 
 def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
@@ -8293,7 +8407,7 @@ def _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k, verify
 
 def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, stream, runtime):
     owner = _LOOM_PREFILL.get()
-    if (owner is None or not 128 <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
+    if (owner is None or not LOOM_EXPERT_ROWS <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
             or scratch.group_gate_up.nbytes < TASK_BYTES):
         return False
     gate, up, down = (weights[name] for name in ('expert_gate', 'expert_up', 'expert_down'))
@@ -8727,13 +8841,15 @@ def run_qwen4_exp_moe(
         weights["expert_gate"].spec.quant_key,
         weights["expert_up"].spec.quant_key,
     }
+    shared_experts = _shared_experts_kernels(weights, rows, hidden, ffn, experts, top_k)
     # The narrow verifier keeps the selected down projection. It reads
     # grouped SwiGLU rows through the same sorted expert map as exact Q5_K.
-    verify_gate = routed_f16_enabled and q5_k_iu8_exact and _VERIFY_Q5K_GATE.get()
+    verify_gate = shared_experts is None and routed_f16_enabled and q5_k_iu8_exact and _VERIFY_Q5K_GATE.get()
     down_quant = weights["expert_down"].spec.quant_key
     down_alignment, down_tile_max = _ROUTED_F16_DOWN_LAYOUTS.get(down_quant, (1, 0))
     routed_f16 = verify_gate or (
-        routed_f16_enabled
+        shared_experts is None
+        and routed_f16_enabled
         and len(gate_quants) == 1
         and gate_quants <= _ROUTED_F16_GATE_UP_QUANTS
         and rows >= _ROUTED_F16_MIN_ROWS[weights["expert_gate"].spec.quant_key]
@@ -8753,7 +8869,8 @@ def run_qwen4_exp_moe(
         published=iq_grouped_prefill_enabled,
     )
     grouped_prefill = (
-        routed_f16
+        shared_experts is not None
+        or routed_f16
         or exact_grouped_down or exact_grouped_q4_gate or q5_k_iu8_exact
         or grouped_iq_gate_up_key is not None
         or (
@@ -8774,13 +8891,27 @@ def run_qwen4_exp_moe(
                    and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
                                          stream, active_runtime))
     def clear_counters(buffer):
-        if VERIFY_CAPTURE.get():
-            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
-            clear_q5_counters(buffer.ptr, buffer.nbytes // 4, stream=stream, runtime=active_runtime)
-        else:
-            active_runtime.memset_async(buffer.ptr, 0, buffer.nbytes, stream)
+        _fill_zero(buffer.ptr, buffer.nbytes, stream=stream, runtime=active_runtime)
 
-    if verify_map is not None:
+    if shared_experts is not None:
+        sort_lanes, shared_gate_up, shared_expert_down = shared_experts
+        lists = scratch.group_tile_expert.ptr, scratch.group_wmma_total.ptr
+        launch = dict(groups=shared_experts_groups(rows), stream=stream, runtime=active_runtime)
+        sort_lanes(
+            scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
+            scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
+            scratch.group_sorted_weights.ptr, *lists, compact, stream=stream, runtime=active_runtime,
+        )
+        shared_gate_up(
+            scratch.hidden_bf16.ptr, scratch.group_expert_start.ptr, scratch.group_sorted_lanes.ptr, *lists,
+            weights["expert_gate"].allocation("raw").tensor.ptr, weights["expert_up"].allocation("raw").tensor.ptr,
+            scratch.expert_intermediate.ptr, **launch,
+        )
+        shared_expert_down(
+            scratch.expert_intermediate.ptr, scratch.group_expert_start.ptr, *lists,
+            weights["expert_down"].allocation("raw").tensor.ptr, scratch.expert_down.ptr, **launch,
+        )
+    elif verify_map is not None:
         verify_map(
             scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
             scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
@@ -8849,6 +8980,13 @@ def run_qwen4_exp_moe(
     )
     if loom_routed:
         pass  # The fused owner has already published scratch.routed.
+    elif shared_experts is not None:
+        if verify_combine is None:
+            weighted_lanes_sum_out_bf16_f32w(
+                scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
+                scratch.group_sorted_lanes.ptr, scratch.group_lane_to_row.ptr,
+                scratch.routed.ptr, rows, top_k, hidden, stream=stream, runtime=active_runtime,
+            )
     elif grouped_prefill:
         tile_capacity = scratch.group_tile_expert.nbytes // DType.INT64.itemsize
         wmma_total_rows = 0
@@ -12163,14 +12301,14 @@ class Qwen4ExpGGUFResidentModelRunner:
     gr_wave_scale: bool = False
     # The GR-up wide tile is the owning runner's plan decision: the F16 route
     # composition publishes it on, and every other plan publishes the fused
-    # exact parent. The rows>256 and low_rank%64==0 guards stay at the dispatch
+    # exact parent. The ``WIDE_MIXER_ROWS`` and low_rank%64==0 guards stay at the dispatch
     # consumer, so a published route never widens below them, and a diagnostic
     # arm binds this field on the runner it measures.
     gr_wide: bool = False
     # GR-up DPP reduction, published by the profile binder from the plan's own
     # ``qwen4exp_rows_gt256_gr_up`` row: True on the plan that selects the exact
     # DPP sibling, False on every plan that keeps the wave-scale owner. The
-    # dispatch-time selector keeps the rows>256/branch==4 guards, preempts the
+    # dispatch-time selector keeps the ``WIDE_MIXER_ROWS``/branch==4 guards, preempts the
     # wave-scale owner only when both are published, and falls back DPP ->
     # wave-scale -> fused exact parent. A diagnostic scope may outrank it.
     gr_dpp_reduction: bool = False
@@ -13590,6 +13728,45 @@ class Qwen4ExpGGUFResidentModelRunner:
         copy_host_array_to_device(buf, arr, runtime=self.runtime)
         return buf
 
+    def _native_sampler_workspace(self):
+        workspace = getattr(self, "_native_sampler_workspace_obj", None)
+        if workspace is None:
+            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+            workspace = NativeSamplerWorkspace(
+                runtime=self.runtime,
+                vocab_size=int(self.config.vocab_size),
+                sampler_library=build_sampler(load=True),
+            )
+            self._native_sampler_workspace_obj = workspace
+        return workspace
+
+    def sample_native(
+        self,
+        params: Any,
+        state: Any,
+        *,
+        stream: int = 0,
+    ) -> Qwen4ExpTokenResult:
+        """Select one row from ``logits_buffer`` on the native GPU sampler.
+
+        The full logits row stays on the device; only the selected token and
+        any requested logprob metadata are read back.
+        """
+        if self.closed:
+            raise RuntimeError("Qwen4Exp resident runner is closed")
+        if self.logits_buffer is None:
+            raise RuntimeError("Qwen4Exp logits buffer is unavailable")
+        workspace = self._native_sampler_workspace()
+        sample = workspace.sample(
+            self.logits_buffer.ptr,
+            params,
+            state,
+            stream=int(stream),
+        )
+        return Qwen4ExpTokenResult(int(sample.token_id), None, native_sample=sample)
+
     def sample_native_with_grammar(
         self,
         params: Any,
@@ -13615,17 +13792,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         if int(mask.size) * 32 < int(self.config.vocab_size):
             raise ValueError("grammar mask words do not cover the vocabulary")
         if float(getattr(params, "temperature", 0.0)) > 0.0:
-            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
-            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
-
-            workspace = getattr(self, "_grammar_native_workspace_obj", None)
-            if workspace is None:
-                workspace = NativeSamplerWorkspace(
-                    runtime=self.runtime,
-                    vocab_size=int(self.config.vocab_size),
-                    sampler_library=build_sampler(load=True),
-                )
-                self._grammar_native_workspace_obj = workspace
+            workspace = self._native_sampler_workspace()
             sample = workspace.sample(
                 self.logits_buffer.ptr,
                 params,
@@ -13750,12 +13917,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 runtime=self.runtime,
             )
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         embedding(
             self.token_id_buffer.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -14150,12 +14312,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
             rope_positions_ptr = self.prefill_rope_positions.ptr
         token_weight = self.resident.weight("root.token_embedding")
-        embedding = resolve(
-            backend=self.backend,
-            layer="embedding",
-            quant=token_weight.spec.quant_key,
-            variant="lookup_bf16_out",
-        )
+        embedding = resolve_qwen4_embedding_kernel(self.backend, token_weight, resolve_kernel=resolve)
         embedding(
             self.prefill_token_ids.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -14303,9 +14460,8 @@ class Qwen4ExpGGUFResidentModelRunner:
                 prefetcher.close()
                 ple_prefetch["prefetch"] = None
         if yield_layers:
-            # Final hidden readback and head projection run outside the last layer window.
             self.runtime.device_synchronize()
-            yield 'prefill_layers_complete'
+            yield 0
             invalidate_f16_mirror()
         if last_layer_consumed_rows == ():
             self.position += count
@@ -14349,7 +14505,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 # Complete the residual before returning to the scheduler.
                 flush_pending(residual_ptr)
                 self.runtime.device_synchronize()
-                yield None
+                yield len(cfg.layer_types) - layer
                 invalidate_f16_mirror()
             deferred: list = []
             if layer in cfg.ple_layers:
@@ -14698,6 +14854,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 self._wide_f16_activation_context(),
                 _loom_prefill(self, size),
                 _qwen4_exp_q8_tile_scope(self),
+                _small_piece(self, size),
             ):
                 chunk_kwargs = dict(
                     capture_hidden_seeds=capture_hidden_seeds and hidden_seed_consumer is None,
@@ -14769,19 +14926,21 @@ class Qwen4ExpGGUFResidentModelRunner:
             ),
         )
 
-    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, final_chunk=True, **kwargs):
+    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, finish_seconds=0.0,
+                                 final_chunk=True, **kwargs):
         """Advance prepared prompt work to a quiescent layer boundary.
 
         The saved Python context isolates dispatch sessions while suspended.
         Device state and scratch remain owned by this request's staging runner.
         A layer cannot be interrupted; the time budget is a target, not a bound.
+        A piece that ends within ``finish_seconds``, judged by the pace of its
+        layers so far, goes on to its end: every turn more costs its request a
+        pass of the others.
         """
         tokens = tuple(int(token) for token in token_ids)
         if time_budget_seconds is None:
-            # Narrow prompt tails use the non-wide dispatch family. Spend less
-            # time before peer decode there; preserve longer shares for dense
-            # chunks to avoid making prompt completion switch-bound.
-            time_budget_seconds = 0.08 if len(tokens) < 257 else 0.15
+            # A Radeon 8060S reads 1,000 tokens in 0.4 s. The others wait no longer for them than in two turns together.
+            time_budget_seconds, finish_seconds = 0.15, 0.4
         if not math.isfinite(time_budget_seconds) or time_budget_seconds <= 0:
             raise ValueError("prefill time budget must be finite and positive")
         self._require_open()
@@ -14796,12 +14955,13 @@ class Qwen4ExpGGUFResidentModelRunner:
         context, steps, expected = pending
         if tokens != expected:
             raise ValueError("resumed prefill must name the same prompt chunk")
-        started = time.perf_counter()
+        started, ran = time.perf_counter(), 0
         try:
             while True:
-                boundary = context.run(next, steps)
-                if (boundary == "prefill_layers_complete"
-                        or time.perf_counter() - started >= time_budget_seconds):
+                left = context.run(next, steps)  # Layers that this piece still has to go through.
+                ran += 1
+                spent = time.perf_counter() - started
+                if left and spent >= time_budget_seconds and spent * (1 + left / ran) > finish_seconds:
                     return None
         except StopIteration as done:
             self._pending_prefill_append = None
@@ -14906,10 +15066,11 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, '_verify_replay', None) is not None:
             self._verify_replay.close()
             self._verify_replay = None
-        grammar_workspace = getattr(self, "_grammar_native_workspace_obj", None)
-        if grammar_workspace is not None:
-            grammar_workspace.close()
-            self._grammar_native_workspace_obj = None
+        for attribute in ("_native_sampler_workspace_obj", "_grammar_native_workspace_obj"):
+            workspace = getattr(self, attribute, None)
+            if workspace is not None:
+                workspace.close()
+                setattr(self, attribute, None)
         grammar_mask_buf = getattr(self, "_grammar_mask_words_buf", None)
         if grammar_mask_buf is not None:
             free(grammar_mask_buf, runtime=self.runtime)

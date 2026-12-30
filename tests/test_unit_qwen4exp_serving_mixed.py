@@ -153,7 +153,7 @@ def test_drafters_beyond_the_memory_are_left_out(monkeypatch, serving):
 
 # -- one cycle ------------------------------------------------------------
 
-def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8):
+def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2):
     """Request 1 drafts 12, 13 after 11. Request 2 has no drafter and emits 17."""
 
     from hipengine.generation.qwen4_exp_gguf import _Qwen4ExpServingRow, _token_finish
@@ -170,10 +170,10 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     rows[0].mixed_mtp, rows[0].mtp_budget, rows[0].draft = True, 2, draft
     rows[0].drafts = RequestDrafts(draft, (1, 2), hidden=np.zeros(1), policy=policy)
     rows[1].request = replace(rows[1].request, max_tokens=ar_max_tokens)
-    batch = FakeBatchRunner(state_slots=2, max_positions=64, check_rows=room,
+    batch = FakeBatchRunner(state_slots=slots, max_positions=64, check_rows=room,
                             runtime=SimpleNamespace(device_synchronize=lambda: None))
     leases = {}
-    for slot in range(2):
+    for slot in range(slots):
         leases[slot + 1] = SimpleNamespace(slot=slot, owner=batch.admit(slot))
         batch._positions[slot] = 2
     # Row by row, as the pass has them: request 1's root and drafts, then request 2.
@@ -248,7 +248,7 @@ def test_the_likeliest_drafts_get_the_rows_of_a_full_pass():
 
 
 def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeypatch):
-    f = _cycle_fixture(room=32)
+    f = _cycle_fixture(room=128)
     seen = []
     from hipengine.generation import qwen4_exp_serving_mixed as mixed
     real = mixed.rows_to_check
@@ -257,9 +257,42 @@ def test_a_server_with_many_slots_checks_no_more_rows_than_were_measured(monkeyp
     assert seen == [mixed.CHECK_ROWS]
 
 
+@pytest.mark.parametrize("policy", [ChainPolicy(), None])
+@pytest.mark.parametrize(("active", "left"), [(4, 12), (15, 1), (16, 0), (17, 0), (32, 0)])
+def test_a_full_pass_runs_no_drafter_for_nothing(monkeypatch, active, left, policy):
+    """However many slots the server has, here 32."""
+
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_serving_mixed.CHECK_ROWS", 16)
+    f = _cycle_fixture(room=32, slots=32)
+    first, drafters = f.rows[0], []
+    f.rows[:] = []
+    for index in range(active):
+        row = replace(first, request_id=index + 1, row_index=index, generated_ids=[11], token_logprobs=[])
+        row.draft = FakeDraft()
+        row.draft.position = 2
+        row.drafts = RequestDrafts(row.draft, (1, 2), hidden=np.zeros(1), policy=policy)
+        f.rows.append(row)
+        drafters.append(row.draft)
+    f.native._rows = {row.request_id: row for row in f.rows}
+    f.batch.answer = lambda slot, tokens: (*tokens[1:], 40)
+    f.plan.request_ids, f.plan.candidate_counts = tuple(range(1, active + 1)), (2,) * active
+    asked = []
+    for draft in drafters:
+        draft.chain = lambda start, most: asked.append(most) or tuple(start + 1 + i for i in range(most))
+    f.native._execute_mixed_cycle(f.plan)
+    (call,), = [f.batch.check_calls]
+    checked = sum(len(tokens) - 1 for _, tokens in call)
+    assert len(call) == active and checked <= left
+    assert sum(asked) == checked if policy is None or not left else checked <= sum(asked)
+    if policy is None:
+        assert checked == min(2 * active, left)
+
+
 @pytest.mark.parametrize('adaptive', [False, True])
 @pytest.mark.parametrize('slots,width', [(32, 4), (32, 15), (16, 16), (32, 16), (32, 17), (32, 32)])
-def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, slots, width):
+def test_drafts_fit_the_check_and_resume_after_a_full_pass(monkeypatch, serving, adaptive, slots, width):
+    for module in ("qwen4_exp_serving_mixed", "qwen4_exp_gguf"):
+        monkeypatch.setattr(f"hipengine.generation.{module}.CHECK_ROWS", 16)
     native = serving(slots)
     native.generator._speculative_provider.chooses_depth = adaptive
     batch, calls = native._ar_batch.runner, []
@@ -281,7 +314,8 @@ def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, sl
             describe=lambda rid: SpeculativeRequestSemantics(
                 request_id=rid, sampling_mode='greedy', mode='verify_chain', context_tokens=2 + number,
                 remaining_decode=8 - number))
-        assert group.drafts and group.plan.candidate_counts == (2,) * len(active)
+        # The drafter has two tokens. Copied text could have as many as the answer has left.
+        assert group.drafts and group.plan.candidate_counts == (8 - number - 1 if adaptive else 2,) * len(active)
         native.execute_speculative_cycle(group.plan, commit=True)
         assert len(batch.check_calls) == len(batch.commits) == number and not batch.step_calls
         return native._last_mixed_pass
@@ -303,17 +337,23 @@ def test_drafts_fit_the_check_and_resume_after_a_full_pass(serving, adaptive, sl
         assert row.drafts.position == row.draft.position == batch.position(0) == 6
 
 
-def test_a_doubtful_first_token_leaves_room_for_a_later_offer():
+@pytest.mark.parametrize('cycle,first', [(1, 1), (2, 0), (3, 1)])
+def test_requests_with_a_fixed_depth_take_turns_for_the_last_row(cycle, first):
+    """Only one of them runs its drafter for it."""
+
     f = _cycle_fixture(room=3)
     second = FakeDraft()
     second.position = 2
     f.rows[1].mixed_mtp, f.rows[1].draft = True, second
     f.rows[1].drafts = RequestDrafts(second, (1, 2), hidden=np.zeros(1), policy=None)
-    f.draft.likely = 0.9
-    f.plan.candidate_counts = (2, 2)
+    calls = []
+    for place, draft in enumerate((f.draft, second)):
+        draft.chain = lambda root, count, place=place: calls.append((place, count)) or (12, 13)[:count]
+    f.plan.candidate_counts, f.plan.cycle_id = (2, 2), cycle
     f.batch.answer = lambda slot, tokens: (*tokens[1:], 40 + slot)
     f.native._execute_mixed_cycle(f.plan)
-    assert f.batch.check_calls == [[(0, (11,)), (1, (11, 12))]]
+    assert calls == [(1 - first, 1)]
+    assert f.batch.check_calls == [[(0, (11, 12)[:1 + first]), (1, (11, 12)[:2 - first])]]
 
 
 def test_a_terminal_peer_frees_space_before_a_draft_is_made():
@@ -348,14 +388,14 @@ def test_logits_are_read_back_only_for_a_request_that_needs_them():
             f.rows[0].sampling_state = RowSamplingState(
                 prompt_tokens=(1, 2), generated_tokens=(11,), step_index=1, seed=1)
         f.native._execute_mixed_cycle(f.plan)
-    assert [kwargs['capture_logits'] for kwargs in seen] == [False, True]
+    assert [kwargs['capture_logits'] for kwargs in seen] == [False, [1.0, 1.0]]  # The temperatures of their draws.
     assert all(kwargs['capture_hidden'] for kwargs in seen)
 
 
 # -- when it goes wrong ---------------------------------------------------
 
 @pytest.mark.parametrize('room', [2, 8])
-def test_cancellation_before_the_commit_puts_everything_back(room):
+def test_cancellation_before_the_pass_puts_everything_back(room):
     f = _cycle_fixture(room=room)
     for row in f.rows:
         row.sampling_state = RowSamplingState(prompt_tokens=(1, 2), generated_tokens=(11,),
@@ -366,7 +406,7 @@ def test_cancellation_before_the_commit_puts_everything_back(room):
 
     def check(row):
         visits.append(row.request_id)
-        if len(visits) == 3:  # After the pass.
+        if len(visits) == 2:
             raise _RequestRetired()
 
     f.native._check_request_live = check
@@ -374,13 +414,24 @@ def test_cancellation_before_the_commit_puts_everything_back(room):
     result = f.native._execute_mixed_cycle(f.plan)
     assert result.stage is SpecCycleStage.CANCELLED and result.transaction.rolled_back
     assert result.cancelled_request_ids == (1,)
-    assert f.batch.commits == [None] and f.batch._positions == [2, 2]
+    assert not f.batch.check_calls and not f.batch.commits and f.batch._positions == [2, 2]
     assert f.draft.position == f.rows[0].drafts.position == 2
     for row, state in zip(f.rows, snapshots, strict=True):
         assert row.generated_ids == [11] and not row.token_logprobs
         assert row.sampling_state.step_index == state.step_index
         assert row.sampling_state.generated_tokens == state.generated_tokens
         assert row.sampling_state.random_unit() == state.random_unit()
+
+
+def test_a_request_cancelled_during_the_pass_ends_after_it():
+    """The pass stands for all, as one without drafts has already advanced."""
+
+    f = _cycle_fixture()
+    f.batch.on_check = lambda: setattr(f.native, "request_cancel_reason", lambda rid: "disconnect" if rid == 1 else None)
+    result = f.native._execute_mixed_cycle(f.plan)
+    assert result.stage is SpecCycleStage.COMMITTED
+    assert len(f.batch.commits) == 1 and f.batch.commits[0] is not None
+    assert all(len(row.generated_ids) > 1 for row in f.rows)
 
 
 def test_a_failure_before_the_commit_ends_the_requests_of_the_pass():

@@ -166,7 +166,7 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 neural drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy on gfx1151 with up to two occupied slots on Nano or four on ternary Flash | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP, up to the resident slot count |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 neural drafts per request, one check for all together | greedy_fast, processed_argmax, sampled | Greedy on gfx1151 with up to three occupied slots on Nano or four on ternary Flash | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP, up to the resident slot count |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
@@ -181,11 +181,10 @@ Two counts matter:
 - **Occupied slots** decide whether automatic requests draft. Above the
   model's limit they decode plainly until enough slots free up. A request
   waiting for a slot does not count. An explicit request can still draft.
-- **Requests drafting together** decide the default depth of each check.
-  Two can draft up to three tokens each. Three or more draft one each, so
-  four requests fit their current tokens and drafts in eight rows. The next
-  check can go deeper if fewer requests draft. `--speculative-candidate-budget`
-  pins the depth even for a wide check.
+- **Requests drafting together** share one check, whose free rows go to the
+  likeliest drafts of all: eight rows on Nano, up to 32 on ternary Flash.
+  `--speculative-candidate-budget` instead pins the depth of every request,
+  even for a wide check that needs several passes.
 
 Use AR for logprobs, grammar constraints and JSON close forcing. The `bf16`
 serving setting does not disable the checkpoint's internal FP8 cache. See

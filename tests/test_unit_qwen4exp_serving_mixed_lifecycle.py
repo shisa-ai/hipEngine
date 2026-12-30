@@ -302,12 +302,12 @@ def test_late_first_root_is_published_beside_a_running_mixed_row(monkeypatch):
         lifecycle.close()
 
 
-def test_cancelled_peer_rolls_back_the_pass_then_the_survivor_reuses_its_slot(monkeypatch):
-    """One row's cancellation aborts the pass; the peer keeps going on the slot."""
+def test_a_peer_cancelled_during_a_pass_ends_after_it_and_its_slot_is_used_again(monkeypatch):
+    """The other request keeps what the pass gave it."""
 
     lifecycle = _Lifecycle(monkeypatch, capacity=2)
     try:
-        mixed = lifecycle.submit_speculative((1, 2), max_tokens=9)
+        mixed = lifecycle.submit_speculative((1, 2), max_tokens=16)
         lifecycle.poll(ticks=2)
         token = GenerationCancellationToken()
         peer = lifecycle.submit_plain((3, 4), max_tokens=6, cancellation_token=token)
@@ -329,21 +329,18 @@ def test_cancelled_peer_rolls_back_the_pass_then_the_survivor_reuses_its_slot(mo
         lifecycle.poll(ticks=1)
         cancelled = lifecycle.passes[passes_before]
         assert cancelled.request_ids == (mixed, peer)
-        assert cancelled.aborted
-        assert cancelled.depths is None
-        # Nothing from that pass was published for either row.
-        assert len(lifecycle.published[mixed]) == before
-        assert lifecycle.published[peer] == peer_root
+        assert not cancelled.aborted and cancelled.depths == (2, 0)
+        assert len(lifecycle.published[mixed]) == before + 3
+        peer_tokens = list(lifecycle.published[peer])
+        assert peer_tokens[:1] == peer_root and len(peer_tokens) == 2
+        lifecycle.poll(ticks=1)  # The cancellation is acted on before the next pass.
+        assert lifecycle.passes[-1].request_ids == (mixed,)
         assert lifecycle.native._ar_batch.lease(peer) is None
         assert (peer_slot, peer_owner) in lifecycle.fake.release_calls
         assert lifecycle.fake.owners_of((peer_slot,)) == (0,)
 
-        # The survivor resumes on its own after the rollback.
-        lifecycle.poll(ticks=1)
         survivor = lifecycle.passes[-1]
-        assert survivor.request_ids == (mixed,)
-        assert survivor.depths is not None
-        assert len(lifecycle.published[mixed]) > before
+        assert survivor.depths is not None and len(lifecycle.published[mixed]) > before + 3
 
         # The freed slot goes to the next arrival with a fresh owner token.
         arrival = lifecycle.submit_plain((5, 6), max_tokens=4)
@@ -357,7 +354,7 @@ def test_cancelled_peer_rolls_back_the_pass_then_the_survivor_reuses_its_slot(mo
         lifecycle.poll_until_complete((mixed, arrival))
         cancelled_output = lifecycle.output(peer)
         assert cancelled_output.finish_details.cancelled
-        assert cancelled_output.generated_token_ids == tuple(peer_root)
+        assert cancelled_output.generated_token_ids == tuple(peer_tokens)
         lifecycle.assert_published_once(peer, cancelled_output)
         for request_id in (mixed, arrival):
             lifecycle.assert_published_once(request_id, lifecycle.output(request_id))
@@ -387,14 +384,17 @@ def test_the_others_go_on_when_the_only_drafting_request_is_cancelled_beside_an_
         lifecycle.poll()  # reads the prompt of the arrival
         assert not lifecycle.native._row(arrival).generated_ids
 
-        def cancel(target):
-            assert target.request_ids == (drafting, peer) and target.candidate_counts == (0, 0)
-            lifecycle.on_verify = None
-            token.cancel()
+        begin, passes = lifecycle.native._mixed_transaction, len(lifecycle.passes)
 
-        lifecycle.on_verify = cancel
+        def cancel(plan, *args):
+            assert plan.request_ids == (drafting, peer)
+            lifecycle.native._mixed_transaction = begin
+            token.cancel()  # Between the look at the scheduler's row set and the pass.
+            return begin(plan, *args)
+
+        lifecycle.native._mixed_transaction = cancel
         lifecycle.poll_until_complete((peer, arrival))
-        assert lifecycle.on_verify is None and lifecycle.passes[-1].aborted
+        assert lifecycle.native._mixed_transaction == begin and len(lifecycle.passes) == passes
         assert lifecycle.output(drafting).finish_details.cancelled
         for request_id, count in ((peer, 9), (arrival, 4)):
             output = lifecycle.output(request_id)

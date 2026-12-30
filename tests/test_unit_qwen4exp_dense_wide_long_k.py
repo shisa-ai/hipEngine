@@ -87,16 +87,16 @@ def test_short_chunk_build_selection_ignores_retired_override(monkeypatch, value
     "rows,expected",
     [
         (8, "prefill_f32_f32_out"),
-        (9, "dense_wide256_f32_f32_out"),
+        (9, "dense_wide64x128_f32_f32_out"),
+        (127, "dense_wide64x128_f32_f32_out"),
         (128, "dense_wide256_f32_f32_out"),
-        (256, "dense_wide256_f32_f32_out"),
+        (4096, "dense_wide256_f32_f32_out"),
     ],
 )
-def test_qwen4exp_short_rows_admit_wide_route_only_in_profile(monkeypatch, rows, expected, wide_policy):
+def test_a_short_piece_takes_the_smaller_tile(monkeypatch, rows, expected, wide_policy):
     from hipengine.runtime.gguf_linear import GGUFLinearDispatch
 
     wide_policy(enabled=True, layers=None)
-    monkeypatch.setenv("HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_SHORT_ROWS", "1")
     monkeypatch.setattr(linear, "is_registered", lambda key: True)
     dispatch = GGUFLinearDispatch(_key("prefill_f32_f32_out"), "raw")
     selected = linear._q8_dense_wide_dispatch(
@@ -105,18 +105,24 @@ def test_qwen4exp_short_rows_admit_wide_route_only_in_profile(monkeypatch, rows,
     assert selected.key.variant == expected
 
 
-def test_qwen4exp_short_rows_stay_exact_without_profile_selector(monkeypatch, wide_policy):
+def test_the_long_projection_keeps_the_tile_that_can_split_it(monkeypatch, wide_policy):
     from hipengine.runtime.gguf_linear import GGUFLinearDispatch
 
-    wide_policy(enabled=True)
-    monkeypatch.delenv("HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_SHORT_ROWS", raising=False)
+    wide_policy(enabled=True, layers=None)
     monkeypatch.setattr(linear, "is_registered", lambda key: True)
     dispatch = GGUFLinearDispatch(_key("prefill_f32_f32_out"), "raw")
-    selected = linear._q8_dense_wide_dispatch(
-        dispatch, rows=128, in_features=320, out_features=2560, weight=None
-    )
-    assert selected.key.variant == "prefill_f32_f32_out"
+    selected = linear._q8_dense_wide_dispatch(dispatch, rows=20, in_features=8192, out_features=256, weight=None)
+    assert selected.key.variant == "dense_wide256_f32_f32_out"
 
+
+def test_short_rows_stay_exact_without_the_profile(monkeypatch, wide_policy):
+    from hipengine.runtime.gguf_linear import GGUFLinearDispatch
+
+    wide_policy(enabled=False, layers=None)
+    monkeypatch.setattr(linear, "is_registered", lambda key: True)
+    dispatch = GGUFLinearDispatch(_key("prefill_f32_f32_out"), "raw")
+    selected = linear._q8_dense_wide_dispatch(dispatch, rows=100, in_features=320, out_features=2560, weight=None)
+    assert selected.key.variant == "prefill_f32_f32_out"
 
 
 def test_pair_probe_and_staged_launch_resolve_the_same_long_k_sibling(monkeypatch):

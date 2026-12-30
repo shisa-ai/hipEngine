@@ -190,3 +190,92 @@ def test_same_hsaco_native_graph_direct_aql_and_pm4_are_bit_exact() -> None:
         runtime.stream_destroy(stream)
         for buffer in reversed(buffers):
             free(buffer)
+
+
+def test_pm4_graph_larger_than_aql_queue_instantiates_and_launches() -> None:
+    arches = detect_hip_target_arches()
+    arch = "gfx1151" if "gfx1151" in arches else "gfx1100" if "gfx1100" in arches else None
+    if arch is None:
+        pytest.skip("native PM4 gate requires physical gfx1100 or gfx1151")
+
+    from dataclasses import replace
+
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host,
+        copy_host_to_device,
+        free,
+        host_array_ptr,
+        malloc,
+    )
+    from hipengine.core.pm4 import NativePm4Context, NativePm4Error, inspect_hip_graph
+    from hipengine.kernels.hip_gfx1100.smoke import build_smoke_add, smoke_add_f32
+
+    runtime = get_hip_runtime()
+    library = build_smoke_add(load=True)
+    n = 32
+    nbytes = n * np.dtype(np.float32).itemsize
+    buffers = [malloc(nbytes) for _ in range(3)]
+    stream = runtime.stream_create(nonblocking=True)
+    graph = 0
+    context = None
+    executable = None
+    try:
+        smoke_add_f32(
+            buffers[0].ptr,
+            buffers[1].ptr,
+            buffers[2].ptr,
+            n,
+            library=library,
+            runtime=runtime,
+        )
+        runtime.device_synchronize()
+        runtime.stream_begin_capture(stream, 2)
+        smoke_add_f32(
+            buffers[0].ptr,
+            buffers[1].ptr,
+            buffers[2].ptr,
+            n,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        graph = runtime.stream_end_capture(stream)
+        manifest = inspect_hip_graph(runtime, graph, gfx_arch=arch, stream=stream)
+        context = NativePm4Context.create(pci_bdf=runtime.device_pci_bus_id(), gfx_arch=arch)
+        node_count = int(context.provenance()["queue_size"]) + 1
+        repeated = replace(
+            manifest,
+            order=tuple(range(node_count)),
+            edges=tuple((index, index + 1) for index in range(node_count - 1)),
+            nodes=manifest.nodes * node_count,
+        )
+        executable = context.instantiate(repeated)
+        try:
+            with pytest.raises(
+                NativePm4Error, match="direct-AQL graph exceeds persistent queue capacity"
+            ):
+                executable.launch("aql")
+            a = np.arange(n, dtype=np.float32)
+            b = np.full(n, 3.0, dtype=np.float32)
+            copy_host_to_device(buffers[0], host_array_ptr(a), a.nbytes, runtime=runtime)
+            copy_host_to_device(buffers[1], host_array_ptr(b), b.nbytes, runtime=runtime)
+            runtime.memset(buffers[2].ptr, 0, nbytes)
+            runtime.device_synchronize()
+            executable.launch("pm4")
+            output = np.empty(n, dtype=np.float32)
+            copy_device_to_host(
+                host_array_ptr(output), buffers[2], output.nbytes, runtime=runtime
+            )
+            assert np.array_equal(output, a + b)
+        finally:
+            executable.close()
+    finally:
+        if context is not None:
+            context.close()
+        if graph:
+            runtime.graph_destroy(graph)
+        runtime.stream_destroy(stream)
+        for buffer in reversed(buffers):
+            free(buffer)
+

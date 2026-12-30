@@ -768,9 +768,10 @@ def register_muse_glimmer_profiles() -> None:
     if not is_registered(KernelKey('hip_gfx1151', 'attention_decode', 'bf16', variant)):
         register_muse_glimmer_decode_attention_kernels()
     registered = registered_runtime_profile_keys()
-    # The fast verifier changes greedy sequences. Strict and production
-    # preserve Glimmer's exact AR contract; the draft opts into fast arithmetic
-    # only for raw greedy requests, never for seeded target draws.
+    # The integer verifier changes greedy sequences. Production and fast use
+    # it for raw greedy requests; strict preserves Glimmer's exact AR contract,
+    # and seeded target draws or requests with logit processing stay on target
+    # draws.
     from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv, gguf_q4_k_uniform
     from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
@@ -779,25 +780,25 @@ def register_muse_glimmer_profiles() -> None:
     if not is_registered(KernelKey('hip_gfx1100', 'linear', quant, exact)):
         gguf_t16_selected_gemv.register_gguf_t16_selected_gemv_kernels()
 
-    def bind_fast(generator, resolution):
+    def bind_integer_verifier(generator, resolution):
         generator.uniform_verify_variant = next(
             item['selected_variant'] for item in resolution.manifest['selections']
             if item['scope'] == 'dflash_uniform_verify'
         )
 
-    def register_plans(backend, factory, *, ordinary, fast_graph, resident_ar=False):
+    def register_plans(backend, factory, *, graphs, integer, resident_ar=False):
         identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
-        for profile, graph in (('strict', 'hipgraph'), ('production', ordinary), ('fast', fast_graph)):
+        for profile, graph in zip(('strict', 'production', 'fast'), graphs, strict=True):
             if RuntimeProfileKey(**identity, profile=profile) in registered:
                 continue
-            fast = profile == 'fast'
             fallback = None if profile == 'strict' else exact
-            uniform = gguf_q4_k_uniform.RESIDENT_VARIANT if fast else exact
+            uniform = gguf_q4_k_uniform.RESIDENT_VARIANT if profile in integer else exact
             selections = []
             if resident_ar:
                 selections.append(VariantSelection('attention_decode', 'resident_ar', variant,
                                                    None if profile == 'strict' else variant, registry_quant='bf16'))
-            # A fallback must read the same layout, including for target draws on a fast load.
+            # A scope has one storage key across profiles. The fallback must read the same
+            # layout, including for target draws on an integer verifier load.
             selections.extend((
                 VariantSelection('linear', 'dflash_uniform_verify', uniform, fallback, registry_quant=UNIFORM_WMMA),
                 VariantSelection('linear', 'dflash_uniform_t16_verify', uniform, fallback, registry_quant=quant),
@@ -805,13 +806,13 @@ def register_muse_glimmer_profiles() -> None:
             ))
             register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
                 selections=tuple(selections), kv_policy='contiguous_bf16', graph_policy=graph,
-                factory=factory, binder=bind_fast if fast else None,
+                factory=factory, binder=bind_integer_verifier if profile in integer else None,
             ))
 
     register_plans('hip_gfx1100', make_muse_glimmer_gguf_generator_gfx1100,
-                   ordinary='hipgraph', fast_graph='pm4_tree16')
+                   graphs=('hipgraph', 'pm4_tree16', 'pm4_tree16'), integer=('production', 'fast'))
     register_plans('hip_gfx1151', make_muse_glimmer_gguf_generator_gfx1151,
-                   ordinary='pm4_min32', fast_graph='pm4_min32_tree16', resident_ar=True)
+                   graphs=('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), integer=('fast',), resident_ar=True)
 
 
 register_text_generator(

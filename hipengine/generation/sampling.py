@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
 from typing import Any
@@ -1263,6 +1263,25 @@ def _process_row(
     requested_logprobs = logprobs_requested(params)
     requested_top_logprobs = int(getattr(params, "top_logprobs", 0))
     temperature = float(getattr(params, "temperature", 0.0))
+    constraint_active, token_allowed = _text_rule(params, row_state, token_text_for_id)
+
+    return _ProcessedRow(
+        processed=processed,
+        temperature=temperature,
+        requested_logprobs=requested_logprobs,
+        requested_top_logprobs=requested_top_logprobs,
+        constraint_active=constraint_active,
+        token_allowed=token_allowed,
+        active_processors=active_processors,
+        fast_path_blockers=fast_path_blockers,
+    )
+
+
+def _text_rule(
+    params: Any, row_state: RowSamplingState, token_text_for_id: Callable[[int], str] | None,
+) -> tuple[bool, Callable[[int], bool]]:
+    """Whether a rule on the text of an answer is active, and which next tokens it allows."""
+
     tool_constraint_active = row_state.tool_call_constraint_state is not None
     if tool_constraint_active and token_text_for_id is None:
         raise ValueError("tokenizer-aware constraints require token_text_for_id")
@@ -1284,16 +1303,7 @@ def _process_row(
             return False
         return row_state.accepts_token_text(token_text)
 
-    return _ProcessedRow(
-        processed=processed,
-        temperature=temperature,
-        requested_logprobs=requested_logprobs,
-        requested_top_logprobs=requested_top_logprobs,
-        constraint_active=constraint_active,
-        token_allowed=token_allowed,
-        active_processors=active_processors,
-        fast_path_blockers=fast_path_blockers,
-    )
+    return constraint_active, token_allowed
 
 
 def _partial_top_p_support(
@@ -1466,6 +1476,41 @@ def processed_distribution(
     error rather than a silently published token.
     """
 
+    row, token_id = _decided_row(logits, params, state, token_text_for_id, forced_token_id)
+    if token_id is not None:
+        return (token_id,), np.asarray([1.0], dtype=np.float64)
+    retained_ids, retained_probs = processed_support(
+        row.processed,
+        params,
+        temperature=row.temperature,
+        token_allowed=row.token_allowed if row.constraint_active else None,
+    )
+    return tuple(int(token_id) for token_id in retained_ids), retained_probs
+
+
+def drawn_token_id(
+    logits: np.ndarray | Sequence[float],
+    params: Any,
+    state: RowSamplingState | None,
+    draw: float,
+    *,
+    token_text_for_id: Callable[[int], str] | None = None,
+    forced_token_id: int | None = None,
+) -> int:
+    """The token that ``draw`` picks from ``processed_distribution``, which then need not be complete."""
+
+    row, token_id = _decided_row(logits, params, state, token_text_for_id, forced_token_id)
+    if token_id is not None:
+        return token_id
+    return draw_token(
+        row.processed, params, temperature=row.temperature, draw=draw,
+        token_allowed=row.token_allowed if row.constraint_active else None,
+    ).token_id
+
+
+def _decided_row(logits, params, state, token_text_for_id, forced_token_id) -> tuple[_ProcessedRow, int | None]:
+    """A processed row, and its token if that is forced or greedy."""
+
     validate_sampling_params(params)
     row_state = state if state is not None else _default_row_state(params)
     row = _process_row(logits, params, row_state, token_text_for_id)
@@ -1482,7 +1527,7 @@ def processed_distribution(
                 else "json_object constraint"
             )
             raise ValueError(f"forced token id {token_id} violates {constraint_name}")
-        return (token_id,), np.asarray([1.0], dtype=np.float64)
+        return row, token_id
     if row.temperature <= 0.0:
         if row.constraint_active:
             constrained_ids = _constraint_candidate_ids(row.processed, row.token_allowed, limit=1)
@@ -1491,14 +1536,8 @@ def processed_distribution(
             token_id = int(constrained_ids[0])
         else:
             token_id = _argmax_lower_id(row.processed)
-        return (token_id,), np.asarray([1.0], dtype=np.float64)
-    retained_ids, retained_probs = processed_support(
-        row.processed,
-        params,
-        temperature=row.temperature,
-        token_allowed=row.token_allowed if row.constraint_active else None,
-    )
-    return tuple(int(token_id) for token_id in retained_ids), retained_probs
+        return row, token_id
+    return row, None
 
 
 def reported_logprob(
@@ -1559,10 +1598,16 @@ def select_token(
     *,
     token_text_for_id: Callable[[int], str] | None = None,
 ) -> SampleResult:
-    """Select one token from a single logits row using the documented order."""
+    """Select one token from a single logits row using the documented order.
+
+    ``logits`` may be a ``RowScores``, whose whole row is read only if its shortlist does not settle the token.
+    """
 
     validate_sampling_params(params)
     row_state = state if state is not None else _default_row_state(params)
+    listed = select_listed_token(getattr(logits, "shortlist", None), params, row_state, token_text_for_id=token_text_for_id)
+    if listed is not None:
+        return listed
     row = _process_row(logits, params, row_state, token_text_for_id)
     source = row.processed
     processed = row.processed
@@ -1638,14 +1683,14 @@ def select_token(
             fast_path_blockers=fast_path_blockers,
         )
 
-    retained_ids, retained_probs = processed_support(
-        processed,
-        params,
-        temperature=temperature,
-        token_allowed=token_allowed if constraint_active else None,
-    )
-    draw = row_state.random_unit()
-    token_id, probability = sample_support(retained_ids, retained_probs, draw)
+    draw, rule = row_state.random_unit(), token_allowed if constraint_active else None
+    if requested_logprobs:  # They are relative to all tokens that could be drawn, so all have to be known.
+        retained_ids, retained_probs = processed_support(processed, params, temperature=temperature, token_allowed=rule)
+        token_id, probability = sample_support(retained_ids, retained_probs, draw)
+    else:
+        drawn = draw_token(processed, params, temperature=temperature, draw=draw, token_allowed=rule)
+        token_id, probability = drawn.token_id, drawn.probability
+        retained_ids, retained_probs = drawn.ids, drawn.probabilities
     row_state.observe(token_id)
     row_state._skip_next_selected_token_text = row_state._skip_next_selected_token_text or (
         constraint_active and _is_eos_token(params, token_id)
@@ -1654,13 +1699,287 @@ def select_token(
     return SampleResult(
         token_id=token_id,
         logit=float(processed[token_id]),
-        logprob=float(math.log(probability)),
+        logprob=None if probability is None else float(math.log(probability)),
         mode=SamplingMode.HOST_LOGITS_SAMPLE,
         candidate_count=int(retained_ids.size),
         top_logprobs=top_logprobs,
         active_processors=active_processors,
         fast_path_blockers=fast_path_blockers,
     )
+
+
+def _shortlist_applies(shortlist: Any, params: Any, state: RowSamplingState) -> bool:
+    """Whether this request can only lower scores, and wants only its token."""
+
+    temperature = float(getattr(params, "temperature", 0.0))
+    return (
+        (temperature <= 0.0 or temperature == shortlist.temperature)
+        and state.thinking_budget is None
+        and not state.has_forced_tokens
+        and not logprobs_requested(params)
+        and not bool(getattr(params, "json_object_close_forcing", False))
+        and all(bias <= 0.0 for _, bias in normalize_logit_bias_pairs(getattr(params, "logit_bias", None)))
+        and float(getattr(params, "repetition_penalty", 1.0)) >= 1.0
+        and float(getattr(params, "presence_penalty", 0.0)) >= 0.0
+        and float(getattr(params, "frequency_penalty", 0.0)) >= 0.0
+    )
+
+
+@dataclass(frozen=True)
+class _ProcessedList:
+    """The listed tokens of a request after its penalties, the best first."""
+
+    ids: np.ndarray
+    scores: np.ndarray
+    scaled: np.ndarray  # Relative to the best score before the penalties, over the temperature.
+    weight: float  # Of the row, where only the listed tokens have been lowered.
+    unlisted: int = 0  # How many others may have been lowered too.
+
+
+def _process_listed(shortlist: Any, params: Any, state: RowSamplingState) -> _ProcessedList:
+    """Apply what lowers scores. Tokens that fall below the end of the list leave it: others may be above them there."""
+
+    ids, scores, best, weight = shortlist.ids, shortlist.scores, float(shortlist.scores[0]), shortlist.weight
+    names, penalties = set(active_processor_names(params)), {"repetition_penalty", "presence_penalty", "frequency_penalty"}
+    if names & (penalties | {"logit_bias", "suppress_token_ids", "min_tokens"}):
+        row = np.full(shortlist.vocabulary, -np.inf)
+        row[ids] = scores
+        _apply_logit_bias(row, normalize_logit_bias_pairs(getattr(params, "logit_bias", None)))
+        _apply_history_penalties(row, params, state)
+        _apply_suppression_processors(row, params, state)
+        before, scores = scores, row[ids]
+        weight += float(sum(sign * np.exp((part - best) / shortlist.temperature).sum() for sign, part in ((-1, before), (1, scores))))
+        order = np.lexsort((ids, -scores))
+        order = order[scores[order] >= best - shortlist.margin * shortlist.temperature]
+        ids, scores = ids[order], scores[order]
+        named = {*_suppress_token_ids(params), *(token for token, _ in normalize_logit_bias_pairs(getattr(params, "logit_bias", None)))}
+        if "min_tokens" in names and getattr(params, "eos_token_id", None) is not None:
+            named.add(int(params.eos_token_id))
+        unlisted = len(named.difference(shortlist.ids.tolist())) + (len(state.history_counts()) if names & penalties else 0)
+        return _ProcessedList(ids, scores, (scores - best) / shortlist.temperature, weight, unlisted)
+    return _ProcessedList(ids, scores, (scores - best) / shortlist.temperature, weight)
+
+
+def select_listed_token(
+    shortlist: Any | None,
+    params: Any,
+    state: RowSamplingState,
+    *,
+    token_text_for_id: Callable[[int], str] | None = None,
+    allows: Callable[[int], bool] | None = None,
+) -> SampleResult | None:
+    """The token of ``select_token`` from a shortlist, or None if it depends on more than that.
+
+    ``allows`` is a further rule that the token has to pass, such as a grammar.
+    """
+
+    if shortlist is None or not _shortlist_applies(shortlist, params, state):
+        return None
+    constraint_active, token_allowed = _text_rule(params, state, token_text_for_id)
+    if allows is not None:
+        token_allowed = (lambda token, text_rule=token_allowed: allows(token) and text_rule(token)) if constraint_active else allows
+    limited, active_processors, logprob = constraint_active or allows is not None, active_processor_names(params), None
+    listed = _process_listed(shortlist, params, state)
+    if float(getattr(params, "temperature", 0.0)) <= 0.0:
+        mode, count = SamplingMode.PROCESSED_ARGMAX if active_processors else SamplingMode.GREEDY_FAST, listed.ids.size
+        token_id = next(
+            (int(token) for token in listed.ids if not limited or token_allowed(int(token))), None)
+        if token_id is None:
+            return None
+    else:
+        drawn = draw_listed_token(
+            shortlist, params, draw=state.random_unit(), token_allowed=token_allowed if limited else None, listed=listed)
+        if drawn is None:
+            return None
+        mode, count = SamplingMode.HOST_LOGITS_SAMPLE, drawn.ids.size
+        token_id, logprob = drawn.token_id, None if drawn.probability is None else float(math.log(drawn.probability))
+    state.observe(token_id)
+    state._skip_next_selected_token_text = state._skip_next_selected_token_text or (
+        constraint_active and _is_eos_token(params, token_id)
+    )
+    return SampleResult(
+        token_id=token_id,
+        logit=float(listed.scores[np.flatnonzero(listed.ids == token_id)[0]]),
+        logprob=logprob,
+        mode=mode,
+        candidate_count=int(count),
+        active_processors=active_processors,
+        fast_path_blockers=sampler_fast_path_blockers(params),
+    )
+
+
+@dataclass(frozen=True)
+class DrawnToken:
+    token_id: int
+    probability: float | None  # None if it depends on tokens that were not looked at.
+    ids: np.ndarray  # The tokens that could be drawn, the likeliest first, as far as they were looked at.
+    probabilities: np.ndarray
+
+
+def draw_token(
+    processed: np.ndarray,
+    params: Any,
+    *,
+    temperature: float,
+    draw: float,
+    token_allowed: Callable[[int], bool] | None = None,
+) -> DrawnToken:
+    """The token that ``sample_support`` draws from ``processed_support``, without sorting and checking every token.
+
+    It goes through the tokens from the likeliest down. What it has not looked at yet has a known probability, all of
+    which a rule may allow or forbid. As soon as both lead to the same token, that is the one.
+    """
+
+    if not float(temperature) > 0.0:
+        raise ValueError("draw_token requires a positive temperature")
+    scaled = processed / float(temperature)
+    best = float(np.max(scaled))
+    if not math.isfinite(best):
+        raise ValueError("sampling filters removed all finite logits")
+    drawn = _draw_likeliest_first(
+        _likeliest_first(scaled, best), scaled, _RestOfRow(scaled), params, draw, token_allowed)
+    if drawn is None:
+        raise ValueError("sampling filters removed all finite logits")
+    return drawn
+
+
+def draw_listed_token(
+    shortlist: Any, params: Any, *, draw: float, token_allowed: Callable[[int], bool] | None = None, listed: _ProcessedList,
+) -> DrawnToken | None:
+    """The token of ``draw_token`` from a list of likely tokens and the weight of the row, or None if that is not enough."""
+
+    allowed = None if token_allowed is None else lambda place: token_allowed(int(listed.ids[place]))
+    drawn = _draw_likeliest_first(
+        (np.arange(listed.ids.size),), listed.scaled, _RestOfList(listed, shortlist), params, draw, allowed)
+    return None if drawn is None else replace(drawn, token_id=int(listed.ids[drawn.token_id]), ids=listed.ids[drawn.ids])
+
+
+class _RestOfRow:
+    """The weight of the tokens that have not been looked at, relative to a token: how much it is at least and at most."""
+
+    def __init__(self, scaled: np.ndarray) -> None:
+        self._scaled, self._weights = scaled, None
+
+    def after(self, seen: list[np.ndarray], best: float) -> tuple[float, float]:
+        if self._weights is None:
+            self._weights = np.subtract(self._scaled, best, dtype=np.float32, casting="same_kind")
+            np.exp(np.minimum(self._weights, 0.0, out=self._weights), out=self._weights)
+            self._weights[np.concatenate(seen)] = 0.0
+            self._rest = float(self._weights.sum(dtype=np.float64))
+        else:
+            self._rest -= float(self._weights[seen[-1]].sum(dtype=np.float64))
+        rest = max(self._rest, 1e-12)  # 0 says that nothing is left.
+        return rest * (1 - 1e-5), rest * (1 + 1e-5)
+
+    def at_the_end(self, best: float) -> tuple[tuple[float, float], float]:
+        return (0.0, 0.0), 0.0
+
+
+class _RestOfList:
+    """The same where only the likeliest tokens are known, and the weight of all."""
+
+    def __init__(self, listed: _ProcessedList, shortlist: Any) -> None:
+        self._weights, self._all, self._margin = np.exp(listed.scaled), listed.weight, shortlist.margin
+        self._error = 1e-5 * shortlist.weight  # The device adds in FP32.
+        self._lowered = listed.unlisted * math.exp(-shortlist.margin)
+        self._seen = 0
+
+    def after(self, seen: list[np.ndarray], best: float) -> tuple[float, float]:
+        self._seen = sum(group.size for group in seen)
+        left, scale = self._all - float(self._weights[:self._seen].sum()), math.exp(-best)
+        return max(0.0, left - self._error - self._lowered) * scale, (max(0.0, left) + self._error) * scale
+
+    def at_the_end(self, best: float) -> tuple[tuple[float, float], float]:
+        """What the tokens that are not listed can weigh together, and one of them."""
+
+        return self.after([self._weights], best), math.exp(-self._margin - best)
+
+
+def _draw_likeliest_first(groups, scaled, rest_of, params, draw: float, token_allowed) -> DrawnToken | None:
+    """The drawn token of the ``scaled`` scores, as soon as what comes later in ``groups`` cannot change it."""
+
+    top_k, top_p = int(getattr(params, "top_k", 0)), float(getattr(params, "top_p", 1.0))
+    limits = {"top_p": top_p, "min_p": float(getattr(params, "min_p", 0.0))}
+    ids, shares, seen, best = np.empty(0, np.int64), np.empty(0, np.float64), [], 0.0
+    for group in groups:
+        start, size = 0, group.size if token_allowed is None else 4
+        while start < group.size:
+            looked = group[start:start + size]
+            start, size = start + looked.size, size * 4
+            seen.append(looked)
+            allowed = looked if token_allowed is None else looked[
+                np.fromiter((bool(token_allowed(int(token))) for token in looked), bool, looked.size)]
+            if ids.size + allowed.size == 0:
+                continue
+            if not ids.size:  # Shares are relative to the best token that is allowed. Others can be far above it.
+                best = float(scaled[allowed[0]])
+            ids = np.concatenate((ids, allowed))
+            shares = np.concatenate((shares, np.exp(scaled[allowed] - best)))
+            if top_k:
+                ids, shares = ids[:top_k], shares[:top_k]
+                rest = 0.0, (top_k - ids.size) * float(shares[-1])
+            else:
+                rest = rest_of.after(seen, best)
+            most = math.exp(min(0.0, float(scaled[looked[-1]]) - best))
+            drawn = _certain_draw(ids, shares, rest if token_allowed is None else (0.0, rest[1]), most, draw, **limits)
+            if drawn is not None:
+                return drawn
+    if not ids.size:
+        return None
+    rest, most = rest_of.at_the_end(best)
+    if top_k:
+        rest = 0.0, (top_k - ids.size) * most
+    return _certain_draw(ids, shares, rest if token_allowed is None else (0.0, rest[1]), most, draw, **limits)
+
+
+def _certain_draw(
+    ids, shares, rest: tuple[float, float], most: float, draw: float, *, top_p: float, min_p: float,
+) -> DrawnToken | None:
+    """The drawn token, if it is the same for the least and the largest weight that the ``rest`` after ``shares`` can have.
+
+    A token in the rest weighs ``most`` at most.
+    """
+
+    sums = np.cumsum(shares)
+    totals = tuple(float(sums[-1]) + part for part in rest)
+    likely = int(np.count_nonzero(shares >= shares[0] * min_p))
+    ends = likely < ids.size or most < shares[0] * min_p or rest[1] == 0.0  # Then no later token passes ``min_p``.
+    keeps = {min(int(np.searchsorted(sums, top_p * total, side="left")) + 1, likely if ends else ids.size + 1)
+             for total in totals} if top_p < 1.0 else {likely if ends else ids.size + 1}
+    if rest[1] == 0.0:
+        keeps = {min(*keeps, ids.size)}
+    keep = keeps.pop()
+    if not keeps and keep <= ids.size:
+        kept = float(sums[keep - 1])
+        place = min(int(np.searchsorted(sums[:keep], draw * kept, side="right")), keep - 1)
+        return DrawnToken(int(ids[place]), float(shares[place]) / kept, ids[:keep], shares[:keep] / kept)
+    if top_p < 1.0 or min_p > 0.0:
+        return None
+    place, other = (int(np.searchsorted(sums, draw * total, side="right")) for total in totals)
+    if place != other or place >= ids.size:
+        return None
+    known = totals[1] - totals[0] <= 1e-3 * totals[1]
+    return DrawnToken(int(ids[place]), float(shares[place]) / totals[1] if known else None, ids, shares / totals[1])
+
+
+def _likeliest_first(values: np.ndarray, best: float) -> Iterable[np.ndarray]:
+    """Groups of tokens from the highest value down, the lower id first where values are equal."""
+
+    above = math.inf
+    for margin in (4.0, 12.0, math.inf):
+        least = best - margin
+        group = np.flatnonzero((values >= least) & (values < above) if least > -math.inf else
+                               (values < above) & (values > -math.inf))
+        while group.size:
+            here = values[group]
+            first = np.ones(group.size, bool)
+            if group.size > 4096:  # Sort about a thousand of them first. A sample says where they end.
+                sample = here[::group.size // 4096]
+                rank = sample.size - max(4, sample.size * 1024 // group.size)
+                first = here >= np.partition(sample, rank)[rank]
+            yield group[first][np.lexsort((group[first], -here[first]))]
+            group = group[~first]
+        above = least
 
 
 def constraint_skips_token_text(params: Any, state: Any, token_id: int) -> bool:
@@ -1809,31 +2128,18 @@ def _constraint_candidate_ids(
     *,
     limit: int,
 ) -> np.ndarray:
-    finite_ids = np.flatnonzero(np.isfinite(values)).astype(np.int64, copy=False)
-    if finite_ids.size == 0:
-        return finite_ids
-    if limit <= 0 or finite_ids.size <= max(64, int(limit) * 4):
-        ordered_ids = finite_ids[np.lexsort((finite_ids, -values[finite_ids]))]
-        selected = np.asarray(
-            [int(token_id) for token_id in ordered_ids if token_allowed(int(token_id))],
-            dtype=np.int64,
-        )
-        return selected[:limit] if limit > 0 else selected
+    """The best tokens that a rule allows, or all of them if ``limit`` is 0."""
 
-    pool_size = min(int(finite_ids.size), max(64, int(limit) * 4))
-    while True:
-        pool_positions = np.argpartition(values[finite_ids], -pool_size)[-pool_size:]
-        threshold = float(np.min(values[finite_ids[pool_positions]]))
-        pool_ids = finite_ids[values[finite_ids] >= threshold]
-        ordered_ids = pool_ids[np.lexsort((pool_ids, -values[pool_ids]))]
-        selected = [
-            int(token_id)
-            for token_id in ordered_ids
-            if token_allowed(int(token_id))
-        ]
-        if len(selected) >= int(limit) or pool_size >= int(finite_ids.size):
-            return np.asarray(selected[: int(limit)], dtype=np.int64)
-        pool_size = min(int(finite_ids.size), pool_size * 4)
+    selected: list[int] = []
+    best = float(np.max(values, initial=-math.inf))
+    if math.isfinite(best):
+        for group in _likeliest_first(values, best):
+            for token in group:
+                if token_allowed(int(token)):
+                    selected.append(int(token))
+                    if len(selected) == limit:
+                        return np.asarray(selected, dtype=np.int64)
+    return np.asarray(selected, dtype=np.int64)
 
 
 def _constraint_logits_view(

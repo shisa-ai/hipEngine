@@ -4,11 +4,29 @@ owns: Sampling parameter support, sampler-state contract, and CPU/GPU rollout tr
 ---
 # Sampling Design
 
-Last updated: 2026-09-21
+Last updated: 2026-12-30
 
 This document describes sampling support and the original implementation plan
 for Qwen3.5/PARO and GGUF, including the torch-free runtime, plugin-registry
 boundaries, and separate greedy fast path.
+
+## Host draws from likely tokens
+
+`select_token` does not sort or check the whole vocabulary. `draw_token` goes
+through the tokens from the likeliest down and stops as soon as the rest,
+whose weight it knows, cannot change the drawn token. The result is that of
+`sample_support` over `processed_support`, which the tests compare.
+
+A model runner can leave the logits on the device and return a `RowScores` per
+row (`hipengine/generation/row_scores.py`). It holds a list from the kernel
+`score_shortlist / f32 / near_best_f32`: every token whose weight
+`exp((score - best) / temperature)` is at least `exp(-10)`, up to 2,048 of them,
+and the weight of the row. A grammar or a rule on the text then checks only the
+tokens that can be drawn. Penalties, suppressed tokens and a negative logit bias
+only lower scores, so they are applied to the listed tokens, and what is not
+listed stays below the end of the list. The whole row is read when the list does
+not settle the token, and for a positive bias, thinking budgets and logprobs. The Qwen4 batch runner returns them, so sampled requests and those with
+tools or a grammar share a pass with all others.
 
 ## Current state
 
@@ -84,12 +102,13 @@ route, and unsupported native shapes fail closed to host logits sampling:
   uint32 words, and `compute_grammar_mask_words` computes more than two row
   masks on host threads. The native sampler applies those masks on GPU through
   `apply_grammar_mask_f32_rows` or the in-place processor kernel. Qwen4Exp
-  non-MTP autoregressive and resident-serving grammar requests (JSON schema,
-  regex, choice, tool grammars) use this path: greedy requests mask and argmax
+  grammar requests (JSON schema, regex, choice, tool grammars) use this path
+  for the token after the prompt, and for all tokens while they run without the
+  shared pass: greedy requests mask and argmax
   on device, and stochastic requests fold the mask into
   `NativeSamplerWorkspace` while sampling from a workspace logits copy so raw
   logits stay unchanged. Only the selected token/logit/logprob/top candidates
-  are read back. Qwen4Exp MTP-provider grammar rows, NemoChonk grammar rows,
+  are read back. NemoChonk grammar rows,
   token-text constraints, forced queues, thinking budgets, greedy logprob
   requests, and unsupported sampler shapes keep the host-logits path. Host
   decode-state
@@ -235,8 +254,7 @@ native-vs-greedy gap is expected but has a few concrete places to tighten:
   The native Qwen35 GGUF/PARO sampler paths now apply the sparse CSR processor
   lists in place (saving touched originals and restoring raw logits after
   sampling), so processor work scales with the touched token set instead of the
-  vocabulary. Qwen4Exp native grammar rows compute packed masks on host threads
-  and apply them on GPU; Qwen4Exp MTP-provider and NemoChonk grammar rows still
+  vocabulary. NemoChonk grammar rows still
   use host-logits masking, and row-history uploads are still per step.
 - **Graph replay remains greedy-only:** sampled requests need mutable RNG,
   row-history, and finish/constraint decisions. Do not block native promotion on
@@ -303,8 +321,8 @@ logits level and record the memory blocker instead of weakening the test.
 
 - Grammar decoding beyond the supported llguidance specs. Canonical
   tool-envelope/name/root-object syntax masking is implemented; Qwen4Exp
-  non-MTP grammar rows apply packed masks on GPU while NemoChonk, the Qwen4Exp
-  MTP provider, token-text constraints, and unsupported shapes keep host-logits
+  checks the grammar on a device shortlist or applies packed masks on GPU, while
+  NemoChonk, token-text constraints, and unsupported shapes keep host-logits
   masking.
 - Beam search or `best_of` ranking.
 - Prompt-token scoring for completion `echo+logprobs`, live per-token streaming

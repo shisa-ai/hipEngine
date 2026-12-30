@@ -182,8 +182,13 @@ class DFlash2NativeDrafter:
         threads: int = 128,
         quantize_weights: bool = True,
         own_context: bool = True,
+        several_blocks: bool = False,
     ) -> None:
-        """Without ``own_context`` it cannot draft itself, only lend its weights."""
+        """Without ``own_context`` it cannot draft itself, only lend its weights.
+
+        With ``several_blocks`` the weights take forms whose kernels run any number of rows, which
+        ``DFlash2BlockBatch`` needs. Loom's kernels have a fixed block.
+        """
 
         if not config.is_dflash2:
             raise ValueError(f"config is not a DFlash2 drafter: {config.architecture!r}")
@@ -230,12 +235,14 @@ class DFlash2NativeDrafter:
 
         self._bufs: list = []
         try:
-            self._allocate(weights, quantize_weights=quantize_weights, own_context=own_context)
+            self._allocate(weights, quantize_weights=quantize_weights, own_context=own_context,
+                           several_blocks=several_blocks)
         except BaseException:
             self._release()  # Nobody else could: a caller that makes room and tries again gets a new drafter.
             raise
 
-    def _allocate(self, weights: dict[str, np.ndarray], *, quantize_weights: bool, own_context: bool) -> None:
+    def _allocate(self, weights: dict[str, np.ndarray], *, quantize_weights: bool, own_context: bool,
+                  several_blocks: bool) -> None:
         """Put the weights and everything a draft writes on the device."""
 
         config = self.config
@@ -258,7 +265,7 @@ class DFlash2NativeDrafter:
         self._raw_q8: dict[str, int] = {}
         self._loom_draft = (
             loom_draft.prepare(self.runtime)
-            if quantize_weights and 1 <= self.block_size <= 8 else None
+            if quantize_weights and not several_blocks and 1 <= self.block_size <= 8 else None
         )
         if self._loom_draft:
             self._epoch = _upload('__epoch', np.array([self.block_size, 1, self.block_size], np.int32))
