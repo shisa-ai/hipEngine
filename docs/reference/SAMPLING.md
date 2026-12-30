@@ -22,9 +22,10 @@ row (`hipengine/generation/row_scores.py`). It holds a list from the kernel
 `score_shortlist / f32 / near_best_f32`: every token whose weight
 `exp((score - best) / temperature)` is at least `exp(-10)`, up to 2,048 of them,
 and the weight of the row. A grammar or a rule on the text then checks only the
-tokens that can be drawn. The whole row is read when that does not settle the
-token, and for penalties, logit bias, suppressed tokens, thinking budgets and
-logprobs. The Qwen4 batch runner returns them, so sampled requests and those with
+tokens that can be drawn. Penalties, suppressed tokens and a negative logit bias
+only lower scores, so they are applied to the listed tokens, and what is not
+listed stays below the end of the list. The whole row is read when the list does
+not settle the token, and for a positive bias, thinking budgets and logprobs. The Qwen4 batch runner returns them, so sampled requests and those with
 tools or a grammar share a pass with all others.
 
 ## Current state

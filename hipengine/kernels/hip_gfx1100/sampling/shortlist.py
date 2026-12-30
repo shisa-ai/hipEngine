@@ -36,6 +36,7 @@ class Shortlist:
     weight: float  # Of all tokens, listed or not.
     temperature: float
     margin: float
+    vocabulary: int
 
 
 class ShortlistKernel:
@@ -95,7 +96,7 @@ class ShortlistKernel:
             return None
         order = np.lexsort((tokens["id"][:listed], -tokens["score"][:listed]))
         return Shortlist(tokens["id"][order].astype(np.int64), tokens["score"][order].astype(np.float64), weight,
-                         temperature, self.MARGIN)
+                         temperature, self.MARGIN, self.vocabulary)
 
     def close(self) -> None:
         while self._buffers:

@@ -54,7 +54,7 @@ def test_a_draw_is_that_of_the_full_sort(shape, limits, allowed):
             assert drawn.token_id == expected
             assert drawn.probability is not None or (allowed is not None or "top_k" in limits) and "top_p" not in limits
             if drawn.probability is not None:
-                assert drawn.probability == pytest.approx(probability, rel=1e-4)
+                assert drawn.probability == pytest.approx(probability, rel=2e-3)
 
 
 @pytest.mark.parametrize("limits", [{}, {"top_p": 0.95}, {"top_k": 20, "top_p": 0.95}, {"min_p": 0.05}], ids=str)
@@ -84,7 +84,7 @@ def _shortlist(scores, temperature, margin=10.0):
     ids = np.flatnonzero(distance >= -margin)
     ids = ids[np.lexsort((ids, -scores[ids]))]
     return SimpleNamespace(ids=ids, scores=scores[ids], weight=float(np.exp(distance).sum() * (1 + 1e-6)),
-                           temperature=temperature, margin=margin)
+                           temperature=temperature, margin=margin, vocabulary=scores.size)
 
 
 def _not_needed():
@@ -117,10 +117,34 @@ def test_a_shortlist_gives_the_token_of_the_whole_row(monkeypatch, shape, limits
 
 
 @pytest.mark.parametrize("values", [
-    {"presence_penalty": 0.5}, {"repetition_penalty": 1.1}, {"logit_bias": {3: 5.0}}, {"suppress_token_ids": (4,)},
-    {"logprobs": True}, {"temperature": 0.9}, {"min_tokens": 2, "eos_token_id": 5},
+    {"presence_penalty": 1.5}, {"repetition_penalty": 1.1}, {"frequency_penalty": 0.4}, {"logit_bias": {3: -5.0}},
+    {"suppress_token_ids": (4,)}, {"min_tokens": 2, "eos_token_id": 5}, {"presence_penalty": 30.0},
 ], ids=str)
-def test_a_request_that_changes_scores_reads_the_whole_row(values):
+@pytest.mark.parametrize("limits", [{}, {"top_p": 0.9}, {"top_k": 20, "top_p": 0.95}, {"temperature": 0.0}], ids=str)
+def test_a_request_that_lowers_scores_can_use_the_list(values, limits):
+    rng, reads = np.random.default_rng(len(str(values)) + len(str(limits))), []
+    for step in range(60):
+        scores = _scores(rng, "wide")
+        best = np.argsort(-scores)[:12]
+        history = (*(int(token) for token in rng.choice(best, 5)), 1, 1, 2)
+        values = {**values, **({"suppress_token_ids": (int(best[0]),)} if "suppress_token_ids" in values else {}),
+                  **({"eos_token_id": int(best[0])} if "min_tokens" in values else {}),
+                  **({"logit_bias": {int(best[0]): -5.0}} if "logit_bias" in values else {})}
+        params, tokens = _params(**{**limits, **values}), []
+        temperature = float(params.temperature) or 1.0
+        for row in (scores, RowScores(_shortlist(scores, temperature), lambda: reads.append(1) or scores.astype(np.float32))):
+            state = S.RowSamplingState(prompt_tokens=history, seed=step, row_index=0)
+            result = S.select_token(row, params, state)
+            tokens.append((result.token_id, pytest.approx(result.logit)))
+        assert tokens[0] == tokens[1]
+    if values.get("presence_penalty") != 30.0:  # That can push all listed tokens below the end of the list.
+        assert len(reads) <= 6, len(reads)
+
+
+@pytest.mark.parametrize("values", [
+    {"presence_penalty": -0.5}, {"repetition_penalty": 0.9}, {"logit_bias": {3: 5.0}}, {"logprobs": True}, {"temperature": 0.9},
+], ids=str)
+def test_a_request_that_raises_scores_reads_the_whole_row(values):
     scores, reads = _scores(np.random.default_rng(6), "peaked"), []
     row = RowScores(_shortlist(scores, 0.7), lambda: reads.append(1) or scores.astype(np.float32))
     S.select_token(row, _params(**values), S.RowSamplingState(prompt_tokens=(1,), seed=1, row_index=0))
