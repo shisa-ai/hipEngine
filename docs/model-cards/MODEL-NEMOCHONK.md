@@ -608,7 +608,7 @@ elementwise/normalization glue.
 
 ## Open limits
 
-- **Vision scope.** Pixtral vision runs on `gfx1151` for images in any chat
+- **Vision scope.** Pixtral vision runs on `gfx1151` and `gfx1100` for images in any chat
   message, together with streaming, tools, grammar, logprobs, sessions and
   explicit MTP, whose draft head reads the image rows too. Continuation
   handles and remote image URLs are not supported. Vision weights are loaded
