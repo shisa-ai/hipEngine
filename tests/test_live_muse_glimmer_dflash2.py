@@ -678,7 +678,8 @@ def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch
         prompt = f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n'
         params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True)
         out, = llm.generate_speculative_detailed([prompt], params)
-        assert 'uniform_int8' in out.telemetry.decode_state.execution_path
+        integer = profile == 'fast' or hip_test_target_arch == 'gfx1100'
+        assert ('uniform_int8' in out.telemetry.decode_state.execution_path) == integer
         counts = out.telemetry.diagnostics['specdec2_mtp2']
         assert provider.counters.lookup_forwards and provider.counters.draft_forwards
         assert not provider.counters.tree_forwards
