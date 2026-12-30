@@ -10,6 +10,7 @@ import pytest
     (7, 768, 1040), (8, 512, 1024), (9, 6656, 256),
     (3, 512, 64), (4, 33280, 128), (5, 768, 144), (6, 768, 144), (16, 33280, 1056),
     (16, 6656, 256), (16, 19968, 1056), (16, 4096, 1040),
+    (15, 512, 1056), (16, 512, 1024), (17, 512, 1056), (16, 4096, 6656),
     (39, 6656, 256), (47, 512, 1040), (48, 768, 144), (49, 512, 1040),
     (63, 512, 144), (64, 768, 1040), (65, 512, 1040),
     (127, 512, 1040), (128, 512, 1040), (129, 512, 1040), (255, 512, 4096), (256, 512, 4112),
@@ -79,12 +80,15 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
         copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
         np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
         if hip_test_target_arch == 'gfx1100':
-            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import project_bf16
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import (
+                project_attention_bf16, project_bf16,
+            )
 
-            copy_host_array_to_device(direct, np.full_like(rounded, 0xffff), runtime=rt)
-            project_bf16(scratch.ptr, w.ptr, direct.ptr, rows, k, n, runtime=rt)
-            copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
-            np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
+            for reader in (project_bf16, project_attention_bf16):
+                copy_host_array_to_device(direct, np.full_like(rounded, 0xffff), runtime=rt)
+                reader(scratch.ptr, w.ptr, direct.ptr, rows, k, n, runtime=rt)
+                copy_device_to_host(rounded.ctypes.data, direct, runtime=rt)
+                np.testing.assert_array_equal(rounded, float_array_to_bf16_bits(actual))
             _check_dense_consumers(a, resident, w, rows, k, n, x.reshape(rows, k), weights, upload, rt)
     diff = actual - expected
     error = np.linalg.norm(diff) / np.linalg.norm(expected)
@@ -96,6 +100,7 @@ def test_group_int8_product(hip_test_target_arch, rows, k, n):
     (256, (16, 32)), (512, (1040, 1056)), (6656, (1024, 1008, 16)),
     (6656, (1056, 256, 256, 1056)), (6656, (1040, 1024, 1040)), (6656, (2048, 2048)),
     (256, (1040, 1040)), (2304, (1280, 1280)), (6912, (1536, 1536)),
+    (6656, (4096, 256, 256, 4096)), (512, (128, 64, 64, 128)),
 ])
 def test_grouped_full_tile_preserves_split_order(hip_test_target_arch, k, widths):
     _check_group(hip_test_target_arch, k, widths, 16, narrow=False)

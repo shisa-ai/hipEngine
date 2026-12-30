@@ -130,6 +130,7 @@ class UniformVerifier:
     project_narrow: Callable | None = None
     append_keys: Callable | None = None
     draft_candidates: Callable | None = None
+    project_attention: Callable | None = None
 
     def project_for(self, weight):
         """The workspace is shared; a weight's byte order selects its reader."""
@@ -174,11 +175,13 @@ class UniformVerifier:
             for weight, out, n in items:
                 self.linear(weight, x, out, rows, k, n, prepared=True, **kw)
 
-    def linear(self, weight, x, out, rows, k, n, *, prepared=False, stream=0, runtime):
+    def linear(self, weight, x, out, rows, k, n, *, prepared=False, attention_output=False, stream=0, runtime):
         if not prepared:
             self.prepare(x, self.work, rows, k, stream=stream, runtime=runtime)
-        self.project_for(weight)(self.work, weight.allocation('tiles').tensor.ptr, out,
-                                 rows, k, n, stream=stream, runtime=runtime)
+        project = self.project_for(weight)
+        if attention_output and project is self.project and self.project_attention is not None:
+            project = self.project_attention
+        project(self.work, weight.allocation('tiles').tensor.ptr, out, rows, k, n, stream=stream, runtime=runtime)
 
 
 class MuseGlimmerResidentSession:
@@ -277,6 +280,7 @@ class MuseGlimmerResidentSession:
             self._uniform_workspace = UniformVerifier(
                 prepare, project, scratch.ptr, self._MAX_VERIFY_ROWS, k, n,
                 project_group=optional('linear_group', variant),
+                project_attention=optional('linear_attention_output', variant),
                 project_narrow=optional('linear_narrow_batch', variant),
                 append_keys=optional('dflash_head_rmsnorm_rotary', 'muse_glimmer_draft_keys', 'bf16'),
                 draft_candidates=optional('dflash2_selector', 'bf16_candidates', 'bf16'),
@@ -1747,7 +1751,7 @@ class MuseGlimmerResidentSession:
             key_end_dev=key_end_dev, paths_ptr=paths_ptr, **kw,
         )
         if direct:
-            verifier.linear(weight, output, self.attn_proj.ptr, rows, k, n, prepared=True, **kw)
+            verifier.linear(weight, output, self.attn_proj.ptr, rows, k, n, prepared=True, attention_output=True, **kw)
         else:
             self._linear(weight, output, self.attn_proj.ptr, rows, k, n, backend=self.backend, **kw)
 

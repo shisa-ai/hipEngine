@@ -571,7 +571,9 @@ def test_verify_attention_only_skips_bf16_for_a_prepared_projection(
     weight.spec.uniform_t16 = uniform
     weight.allocation.return_value.tensor.ptr = 11
     monkeypatch.setattr(mod, 'muse_glimmer_decode_attention_shared', basic)
-    v = UniformVerifier(Mock(), Mock(), 12, 32, 4096, 6656, prepare_attention=direct if registered else None)
+    attention_output = Mock() if tree else None
+    v = UniformVerifier(Mock(), Mock(), 12, 32, 4096, 6656, prepare_attention=direct if registered else None,
+                        project_attention=attention_output)
     session._int8_verify = v if registered is not None else None
     end, paths, stream = (8, 9, 10) if tree else (0, 0, 0)
     session._verify_attention(weight, 6, 7, rows, 4096, 2048, key_end_dev=end, paths_ptr=paths, stream=stream)
@@ -584,9 +586,13 @@ def test_verify_attention_only_skips_bf16_for_a_prepared_projection(
     (basic if fused else direct).assert_not_called()
     v.prepare.assert_not_called()
     if fused:
-        v.project.assert_called_once_with(12, 11, 5, rows, 4096, 6656, **kw)
+        (attention_output or v.project).assert_called_once_with(12, 11, 5, rows, 4096, 6656, **kw)
+        if attention_output is not None:
+            v.project.assert_not_called()
         session._linear.assert_not_called()
     else:
+        if attention_output is not None:
+            attention_output.assert_not_called()
         v.project.assert_not_called()
         session._linear.assert_called_once_with(weight, 4, 5, rows, 4096, 6656, backend=session.backend, **kw)
 
@@ -624,6 +630,7 @@ def test_uniform_wide_products_use_t16_int8_without_mixing_readers(monkeypatch, 
         v = s._int8_verify = replace(s._int8_verify, prepare=Mock(), prepare_silu=Mock(),
                                     project_swiglu=Mock(), project_group=Mock())
         assert v.project is compact
+        assert v.project_attention is kernel.project_attention_bf16
         items = [(w, 21 + i, 2048) for i, w in enumerate(weights)]
         assert s._block_linears(7, 256, items, rows=16, kw=kw, swiglu_out=31) is None
         v.prepare.assert_called_once_with(7, 123, 16, 256, **kw)
@@ -633,6 +640,10 @@ def test_uniform_wide_products_use_t16_int8_without_mixing_readers(monkeypatch, 
             calls[w.spec.quant_key].assert_called_once_with(123, w.allocation('tiles').tensor.ptr,
                                                           out, 16, 256, n, **kw)
         large = weights[0 if first_wide else 1]
+        # A prepared attention output can be a T16 outlier. Never stream
+        # compact words through the wrong weight reader.
+        v.linear(large, 123, 5, 16, 256, 2048, prepared=True, attention_output=True, **kw)
+        wide.assert_called_with(123, 12, 5, 16, 256, 2048, **kw)
         assert v.silu_down(large, 1, 2, 3, 16, 2048, 256, **kw)
         wide.assert_called_with(123, 12, 3, 16, 2048, 256, **kw)
         d = object.__new__(MuseGlimmerDFlashDrafter)

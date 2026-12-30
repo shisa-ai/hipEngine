@@ -651,6 +651,23 @@ The warm HIP `code` trace measured 0.170 ms less elapsed time per round from the
 
 [Letting the last active split finish the merge](../../benchmarks/experiments/2026-12-30-glimmer-merge-finisher-AQfGSXybOrVs.md) removed 52 launches but left only eight blocks to merge the results instead of 256. On the warm HIP `code` trace, tree attention and merge time rose from 1.530 to 4.892 ms per round, averaged over all rounds. PM4 generation took 45.542 s. Both alternatives reproduced all 42 outputs, including after reusing the graph for shorter inputs. Keep the separate merge.
 
+### Stream only the attention weights
+
+**Keep streaming reads for both attention projections in `fast`.** Unlike the [all-tile test](#mark-packed-weights-for-streaming-reads), the W7900 trial at `b9b5395e15` left the draft, gate/up, down projection and vocabulary head on ordinary loads. Only the packed weight reads changed. The captured graphs had the same 530 nodes, arguments and grids.
+
+| Streaming reads | Attention through normalization (ms/round) | Gate/up (ms/round) | PM4 wall (s) | Median paired gain |
+|---|---:|---:|---:|---:|
+| None | 6.670 | 10.861 | 43.548 | — |
+| [Grouped Q/K/V/gate](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-inputs-EDJyQEl4bLDr.md) | 6.517 | 10.874 | 43.478 | 0.154% |
+| [Output](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-outputs-vEMdmPl05GbM.md) | 6.531 | 11.024 | 43.482 | 0.147% |
+| [Both](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-both-u0yjhjIBe4Zn.md) | 6.432 | 11.054 | 43.417 | 0.322% |
+
+The first two timing columns are warm HIP kernel times on `code`, not PM4 wall measurements. Even with ordinary gate/up reads, gate/up took 0.193 ms longer per round when both attention projections streamed. Only the combination cleared 0.30% in the four-way rotation. All arms reproduced the same 42 outputs and 1,179 rounds.
+
+The installed kernels won all six passes of the [paired generation test](#reproduce-the-uncached-hipengine-workload). Wall time fell from 43.374 to 43.205 s and from 43.491 to 43.318 s in reverse order. The median paired gains were 0.396% and 0.387%. Across both runs, decode saved 0.147 ms per round. Streaming applies to compact four-plane groups with narrow segments and to wide attention outputs at 16 rows. Other row counts and weight layouts keep their original readers.
+
+Standalone `fast` took 43.355 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), it took **41.928 s vs Citri's 41.887 s**. That 0.10% difference is smaller than the timing floor. Decode still took 30.690 vs 30.160 ms per round (142.68 vs 145.19 tokens/s). Both engines took 1,140 rounds but generated different text. hipEngine spent 0.604 s more in decode and 0.563 s less outside it.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
