@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from scripts.laguna_dflash_category_bench import (
+    DEFAULT_HELDOUT_IDS,
+    DEFAULT_OUTPUT,
+    DEFAULT_PROMPTS,
     RETAINED_CHUNK_SIZE,
     _aggregate_scope,
     _correctness,
@@ -79,7 +83,7 @@ def _pairs(*, spec_decode_seconds: float = 0.8) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     prompts = (
         ("code_merge_intervals", "code"),
-        ("code_markdown_table", "code"),
+        ("heldout_code_rate_limiter", "code"),
     )
     for repetition in (0, 1):
         for prompt_id, category in prompts:
@@ -109,6 +113,19 @@ def _pairs(*, spec_decode_seconds: float = 0.8) -> list[dict[str, object]]:
     )
 
 
+def test_laguna_dflash_uses_the_eight_reserved_prompts_and_current_ar_run() -> None:
+    from scripts.laguna_dflash_public_gate import DEFAULT_AR_ORACLE, DEFAULT_OUTPUT as public_output
+
+    suite = [json.loads(line) for line in DEFAULT_PROMPTS.read_text(encoding="utf-8").splitlines()]
+    reserved = {row["id"] for row in suite if row["id"].startswith("heldout_")}
+    assert len(reserved) == 8
+    assert DEFAULT_HELDOUT_IDS == reserved
+    assert DEFAULT_AR_ORACLE == DEFAULT_OUTPUT
+    assert public_output != DEFAULT_OUTPUT
+    for path in (DEFAULT_OUTPUT, public_output):
+        assert path.name.startswith("bench_")  # Never overwrite the published July results.
+
+
 def test_laguna_dflash_accepts_direct_target_residency_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -134,6 +151,25 @@ def test_laguna_dflash_accepts_direct_target_residency_options(
     assert args.safety_reserve_gib == pytest.approx(4.0)
     assert args.quant_label == "UD-Q2_K_XL"
     assert args.iq3_selected_down_tile == 4
+
+
+@pytest.mark.parametrize("tool", ["drafter", "e2e"])
+def test_dflash_smoke_admits_the_target_before_opening_the_model(monkeypatch, tool):
+    from hipengine.runtime import laguna_gguf_runner
+    from scripts import laguna_dflash_drafter_smoke, laguna_dflash_e2e_smoke
+
+    # Exercise the real session's attention capacity checks, without a GPU or weights.
+    script = laguna_dflash_drafter_smoke if tool == "drafter" else laguna_dflash_e2e_smoke
+    monkeypatch.setattr("sys.argv", [script.__name__, "target.gguf", "draft"])
+    monkeypatch.setattr(laguna_gguf_runner, "get_hip_runtime", object)
+    monkeypatch.setattr(script, "reset_memory_stats", lambda: None)
+
+    def open_model(path):
+        raise FileNotFoundError(str(path))
+
+    monkeypatch.setattr(laguna_gguf_runner, "GGUFReader", open_model)
+    with pytest.raises(FileNotFoundError, match=r"target\.gguf"):
+        script.main()
 
 
 def test_laguna_dflash_refresh_uses_promoted_chunk_policy() -> None:

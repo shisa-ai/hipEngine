@@ -322,6 +322,23 @@ def test_muse_gate_feeds_gold_with_remaining_step_budget():
     assert calls == ['reset', (4, 2), (10, 1)]
 
 
+def test_gemma4_gate_uses_the_profile_runner_for_prefill_and_gold_steps():
+    from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
+
+    calls = []
+    generator = object.__new__(Gemma4GGUFGenerator)
+    generator.backend = "hip_gfx1151"
+    runner = SimpleNamespace(
+        reset=lambda: calls.append("reset"),
+        forward=lambda ids: calls.append(ids) or _logits_for(ids[-1] + 1),
+        next_token=np.argmax,
+    )
+    generator._ensure_runner = lambda: runner
+    result = gate.teacher_force(gate.forcing_runner(generator), [2, 3], [4, 10, 11])
+    assert calls == ["reset", [2, 3], [4], [10]]
+    assert result.argmax == [4, 5, 11]
+
+
 def test_qwen35_gate_prefills_through_the_serving_call() -> None:
     from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 

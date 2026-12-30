@@ -143,6 +143,47 @@ def test_q8_0_selected_grouped_wmma_matches_reference():
     assert worst < 5e-3, f"f16-WMMA/BF16-output reference drift too large: {worst}"
 
 
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime unavailable")
+@pytest.mark.parametrize("rows", [1, 7, 15, 16, 17, 33, 4096])
+def test_grouped_down_preserves_large_bf16_activations(rows):
+    """Exercise mixed ordinary and overflowing lanes, including a partial output tile."""
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    rng = np.random.default_rng(7409)
+    inputs, outputs = 64, 37
+    counts = [rows // 2, 0, rows - rows // 2]
+    starts, padded, tiles = _tile_map(counts)
+    raw = np.stack([_quantize_q8_0(rng.normal(size=(outputs, inputs)))[0] for _ in counts])
+    x = rng.normal(size=(rows, inputs)).astype(np.float32)
+    x[::2, 0] = 65536
+    x[-1, -1] = -1e8
+    bits = _f32_to_bf16_bits(x)
+    runtime = get_hip_runtime()
+    allocations = []
+    try:
+        args = [_upload(a, runtime, allocations).ptr for a in (bits, starts, padded, tiles, raw)]
+        out = _alloc((rows, outputs), np.uint16, runtime, allocations)
+        gguf_q8_0_selected_grouped_wmma_prefill_compact_bf16_bf16_out(
+            *args, out.ptr, rows, len(counts), inputs, outputs, len(tiles) * 16, runtime=runtime,
+        )
+        result = _download(out, (rows, outputs), np.uint16, runtime)
+    finally:
+        while allocations:
+            free(allocations.pop())
+
+    got = (result.astype(np.uint32) << 16).view(np.float32)
+    assert np.isfinite(got).all()
+    rounded = (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    for expert, (start, end) in enumerate(zip(starts, starts[1:])):
+        if start == end:
+            continue
+        weight = dequantize_gguf_data(raw[expert], GGMLQuantizationType.Q8_0)
+        ref = rounded[start:end] @ weight.astype(np.float64).T
+        error = got[start:end] - ref
+        relative = np.linalg.norm(error, axis=1) / np.linalg.norm(ref, axis=1)
+        assert relative.max() <= 8e-3, (relative.max(), np.max(np.abs(error)))
+
+
 def test_q8_fixture_scale_bytes_and_layout_are_exact():
     raw, _ = _quantize_q8_0(np.full((2, 32), 1.0, dtype=np.float32))
     assert raw.shape == (2, 34)

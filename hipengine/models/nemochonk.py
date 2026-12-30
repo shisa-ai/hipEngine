@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from hipengine.models.registry import register_model
@@ -769,7 +769,12 @@ class NemochonkModel:
         ]
         for implementation in compatible:
             if key.sampling_mode in implementation.sampling_modes:
-                return implementation.resolve(key, request_mode=request_mode)
+                plan = implementation.resolve(key, request_mode=request_mode)
+                # Admission describes what an explicit request can run. A
+                # sampled mode (including logprobs) is not a request to draft.
+                if request_mode == "automatic" and plan.admitted and not plan.automatic_eligible:
+                    return replace(plan, selected_route="default", selected_candidate_count=0)
+                return plan
         if candidates:
             return (compatible or candidates)[0].resolve(
                 key, request_mode=request_mode

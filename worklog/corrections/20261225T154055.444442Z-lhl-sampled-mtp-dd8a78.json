@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261225T154055.444442Z-lhl-sampled-mtp-dd8a78.md",
+  "sha256": "7cfc8e8f9c59a5ba9c9de9cfa443493e484f41bf0faaa916350bb5236b50aa27",
+  "defects": [
+    "missing_required_sections"
+  ],
+  "reason": "The linked decision supplies Changes, Validation, Next.",
+  "base_commit": null,
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

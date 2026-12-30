@@ -25,6 +25,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.support.muse_glimmer_artifacts import prefix_pair
+
 try:
     ctypes.CDLL("libamdhip64.so")
     _HIP_AVAILABLE = True
@@ -33,13 +35,7 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-ARTIFACTS = (
-    (Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"),
-     Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")),
-    (Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
-     Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")),
-)
-TARGET, DRAFT = next((pair for pair in ARTIFACTS if all(path.exists() for path in pair)), ARTIFACTS[0])
+TARGET, DRAFT = prefix_pair()
 SOURCE = Path(__file__).resolve().parents[1] / "hipengine" / "runtime" / "muse_glimmer.py"
 MAX_TOKENS = 32
 

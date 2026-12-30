@@ -23,10 +23,12 @@ def test_packed_requests_match_independent_logits_and_rewind(runner, width, pref
         expected = []
         for prompt, tokens in zip(prompts, candidates):
             runner.reset()
-            runner.forward(prompt)
-            expected.append(np.stack([runner.forward([token], verification=True) for token in tokens]))
+            assert np.isfinite(runner.forward(prompt)).all(), f"reference prefill, {len(prompt)} tokens"
+            reference = np.stack([runner.forward([token], verification=True) for token in tokens])
+            assert np.isfinite(reference).all(), f"reference decode after {len(prompt)} tokens"
+            expected.append(reference)
         for owner, prompt in zip(owners, prompts):
-            owner.forward(prompt)
+            assert np.isfinite(owner.forward(prompt)).all(), f"owner prefill, {len(prompt)} tokens"
         actual = workspace.forward_batch(owners, candidates, verification=True)
         for owner, prompt, tokens, reference, result in zip(owners, prompts, candidates, expected, actual):
             np.testing.assert_array_equal(result, reference)

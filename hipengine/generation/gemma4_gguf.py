@@ -29,7 +29,7 @@ from typing import Any, Iterator, Sequence
 
 from hipengine.chat.gemma4 import GEMMA4_TOOL_CALL_OPEN, Gemma4ToolParser
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import finish_details_with_sampling_state, held_tokens
 from hipengine.generation.gemma4_sampling import Gemma4Sampler
 from hipengine.generation.registry import (
     FinishDetails,
@@ -222,12 +222,8 @@ class Gemma4GGUFGenerator:
     model_owned_tool_grammar = True
     chat_tool_parser = Gemma4ToolParser()
     tool_call_start_marker = GEMMA4_TOOL_CALL_OPEN
-    # Both routes publish one buffered chunk that carries the whole published
-    # run, logprobs included: this generator's stream is the engine loop's
-    # ``generate_detailed`` fallback chunk, and the MTP provider's
-    # ``stream_detailed`` builds its chunk from the same output. The server maps
-    # those chunk logprobs through the same helpers the blocking response uses,
-    # so a streamed ``logprobs`` request reports what the blocking one does.
+    # Both the plain iterator and the resident owner publish logprobs only
+    # for the visible tokens. The terminal chunk owns the complete ID list.
     supports_stream_logprobs = True
     chat_template_family = "gemma"
     vision_prompt_marker = "<|image|>"
@@ -465,6 +461,34 @@ class Gemma4GGUFGenerator:
         return [output.text for output in self.generate_detailed(request)]
 
     def generate_detailed(self, request: GenerationRequest) -> tuple[GenerationOutput, ...]:
+        outputs = []
+        for item in self._generate(request, streaming=False):
+            assert isinstance(item, GenerationOutput)
+            outputs.append(item)
+        return tuple(outputs)
+
+    def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:
+        if len(request.prompts) != 1:
+            raise ValueError("Gemma 4 streaming requires exactly one prompt")
+        sent_chars = sent_records = 0
+        for item in self._generate(request, streaming=True):
+            if isinstance(item, GenerationStreamChunk):
+                sent_chars += len(item.text)
+                sent_records += len(item.token_logprobs)
+                yield item
+            else:
+                # The final decode includes incomplete byte runs and any stop
+                # prefix that turned out to be text. Never replay prior deltas.
+                yield GenerationStreamChunk(
+                    text=item.text[sent_chars:], token_logprobs=item.token_logprobs[sent_records:],
+                    finish_details=item.finish_details, generated_token_ids=item.generated_token_ids,
+                    telemetry=item.telemetry,
+                )
+
+    def _generate(
+        self, request: GenerationRequest, *, streaming: bool,
+    ) -> Iterator[GenerationOutput | GenerationStreamChunk]:
+        """Run the same selection loop for plain blocking and streaming callers."""
         self._validate_request(request)
         storage, scale_dtype, granularity = _resolve_kv_storage(request)
         if request.max_tokens == 0:
@@ -481,7 +505,8 @@ class Gemma4GGUFGenerator:
                     for row_index in range(len(request.prompts))
                 )
                 self.last_generation_outputs = outputs
-            return outputs
+            yield from outputs
+            return
         with self._lock:
             self._require_open()
             runner = self._ensure_runner(
@@ -521,6 +546,8 @@ class Gemma4GGUFGenerator:
                     sampler.observe(token_id)
                 generated: list[int] = []
                 token_logprobs: list[TokenLogprob] = []
+                decoder = self.tokenizer.incremental_decoder() if streaming else None
+                sent = 0
                 finish_reason = "length"
                 eos_id: int | None = None
                 stop_sequence: tuple[int, ...] = ()
@@ -557,6 +584,15 @@ class Gemma4GGUFGenerator:
                         eos_id = token_id
                         break
                     if step + 1 < request.max_tokens:
+                        if decoder is not None:
+                            end = len(generated) - held_tokens(generated, request.stop_token_sequences)
+                            if end > sent:
+                                yield GenerationStreamChunk(
+                                    text=decoder.feed(generated[sent:end]),
+                                    token_logprobs=tuple(token_logprobs[sent:end]),
+                                )
+                                sent = end
+                                raise_if_generation_deadline_expired(request)
                         # The decode graph replays the step's launches.
                         # Iteration 0 stays launched: the capture needs one
                         # normal single-token step first so every kernel it
@@ -606,7 +642,7 @@ class Gemma4GGUFGenerator:
                 )
                 self.last_generation_seconds = time.perf_counter() - started
             self.last_generation_outputs = tuple(outputs)
-            return self.last_generation_outputs
+        yield from outputs
 
     def _configured_eos_ids(self, request: GenerationRequest) -> set[int]:
         """The end-of-generation ids this request stops on.

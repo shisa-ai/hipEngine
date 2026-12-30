@@ -79,6 +79,8 @@ def test_incremental_commits_match_full_history(sampled):
         for lookup in (full, incremental):
             lookup.observe(min(len(proposal), 4))
         assert incremental.diagnostics() == full.diagnostics()
+        assert incremental.committed_tokens == len(history)
+        assert incremental.indexed_tokens == (incremental.request_start if sampled else len(history))
     assert hits
     with pytest.raises(ValueError):
         incremental.propose_extension([-1], 7)
@@ -648,6 +650,7 @@ def test_prompt_lookup_snapshot_carries_no_token_history() -> None:
         "proposed_tokens",
         "accepted_tokens",
         "sampled",
+        "shadow_hits",
     }
     for field in dataclasses.fields(state):
         value = getattr(state, field.name)

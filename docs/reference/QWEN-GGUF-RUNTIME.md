@@ -234,6 +234,12 @@ logits and the buffers beside them. Every writer gets the logits buffer from
 `for_writing()`, which ends the rows of the block before. `VerifiedLogits` is a view of
 one block and refuses to read after a later write, a growth or a close.
 
+A DFlash2 request that may need more than the winning token sets `require_logits`
+on both shared and single-request checks. A native graph writes the scores for
+all its rows. The eager verifier must also write them when only the root remains.
+The sampler reads the rows it needs. `capture_lm_head_logits` is a separate
+request for a diagnostic copy of the whole block on the host.
+
 Growth closes the session's recorded target graphs. `prepare_native_spec_target_graph`
 records again those its own growth closed. Another request's prefill also closes them;
 greedy rows and sampled rows then record theirs again on the next drafting cycle.

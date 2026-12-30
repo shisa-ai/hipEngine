@@ -33,6 +33,11 @@ class RuntimePlan:
 KV_PAGE_SIZE = 16
 
 
+def pool_page_count(pages: int, wanted: int, pool_bytes: int, page_bytes: int) -> int:
+    """Cap the shared pool, but allow at least one complete context."""
+    return min(wanted, max(pages, pool_bytes // page_bytes))
+
+
 def plan_runtime(*, context: int, slots: int, target_page: int, draft_page: int,
                  state_bytes: int, pool_bytes: int, prefix_contexts: int,
                  bank_bytes: int, spare: int) -> RuntimePlan:
@@ -43,9 +48,8 @@ def plan_runtime(*, context: int, slots: int, target_page: int, draft_page: int,
     The rest covers bounded prefill, draft workspace, head and repacking.
     """
     pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
-    limit = max(pages, pool_bytes // target_page)
-    live = min(slots * pages, limit)
-    wanted = min(max(slots, prefix_contexts) * pages, limit)
+    wanted = pool_page_count(pages, max(slots, prefix_contexts) * pages, pool_bytes, target_page)
+    live = min(slots * pages, wanted)
     workspace = 9 << 29
     floor = max(2 * bank_bytes, 11 << 29)
     page_cost = target_page + draft_page

@@ -70,6 +70,38 @@ def test_drafting_keeps_the_answer(drafting_model):
     assert all(o.telemetry.diagnostics["specdec2_mtp2"]["generated_draft_tokens"] > 0 for o in runs[1])
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_logprobs_report_plain_decoding_with_draft_head(drafting_model, stream):
+    import json
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from hipengine.server import ServerConfig, create_app
+
+    app = create_app(ServerConfig(model=str(drafting_model), served_model_name="tiny", max_context_tokens=1024))
+    body = dict(model="tiny", prompt="hello", temperature=0, max_tokens=8, ignore_eos=True)
+    with TestClient(app) as client:
+        plain = body | {"logprobs": 2, "stream": stream}
+        if stream:
+            plain["stream_options"] = {"include_usage": True, "include_hipengine": True}
+        response = client.post("/v1/completions", json=plain)
+        assert response.status_code == 200, response.text
+        if stream:
+            chunks = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+            choices = [choice for chunk in chunks for choice in chunk.get("choices", ())]
+            extra, = [choice["hipengine"] for choice in choices if choice.get("finish_reason")]
+        else:
+            choices, extra = response.json()["choices"], response.json()["hipengine"]
+        assert sum(len(c["logprobs"]["tokens"]) for c in choices if c.get("logprobs")) == 8
+        shape, summary = extra["generation_shape"], extra["speculative_mtp"]
+        assert shape["route"] == shape["route_decision"]["selected_route"] == summary["effective_route"] == "default"
+        assert not summary["used"] and summary["draft_cycles"] == 0
+        refused = client.post("/v1/completions", json=body | {"logprobs": 2, "speculative_mtp": True})
+        assert refused.status_code == 400 and "logprobs" in refused.json()["error"]["message"]
+        actual = client.post("/v1/completions", json=body | {"speculative_mtp": True})
+        summary = actual.json()["hipengine"]["speculative_mtp"]
+        assert summary["effective_route"] == "speculative_mtp" and summary["used"] and summary["draft_cycles"] > 0
+
+
 def test_a_draft_head_in_the_model_folder_is_used(tmp_path):
     folder = write_tiny_nemochonk_gguf(tmp_path / "model")
     write_tiny_mtp_gguf(folder / "a-head.gguf")

@@ -1243,6 +1243,20 @@ def test_lazy_server_passes_max_active_requests_to_llm(monkeypatch: pytest.Monke
     }
 
 
+def test_startup_reports_a_missing_backend_scratch_hook_as_skipped() -> None:
+    class NoScratchHook(FakeLLM):
+        def prepare_request_scratch(self, **kwargs):
+            return None  # LLM's contract when the backend has no lazy scratch probe.
+
+    app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"),
+                     llm=NoScratchHook(outputs=["warm"]))
+    with TestClient(app) as client:
+        response = client.get("/ready")
+    assert response.status_code == 200
+    check = response.json()["startup"]["checks"]["scratch_probe"]
+    assert (check["status"], check["reason"]) == ("skipped", "backend_hook_unavailable")
+
+
 def test_startup_scratch_probe_runs_batch_width_when_context_unknown() -> None:
     class UnknownContextFakeLLM(FakeLLM):
         def prepare(self, *, max_sequence_length: int | None = None, sampling_params: SamplingParams) -> None:

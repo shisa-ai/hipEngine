@@ -379,6 +379,17 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
             request_mode="explicit",
         )
         assert sampled.admitted
+        assert sampled.selected_route == "speculative_mtp" and sampled.selected_candidate_count == 3
+        from hipengine import SamplingParams
+        from hipengine.generation.sampling import speculative_serving_sampling_mode
+
+        for params in (SamplingParams(temperature=0, logprobs=True), SamplingParams(temperature=.7)):
+            plan = generator.resolve_speculative_mtp_serving_plan(
+                realized_group_rows=1, sampling_mode=speculative_serving_sampling_mode(params),
+            )
+            assert plan.admitted and not plan.automatic_eligible  # the mode can run on explicit requests
+            assert plan.selected_route == "default" and plan.selected_candidate_count == 0
+            assert not plan.static_eligibility.eligible
         group = generator.resolve_speculative_mtp_serving_plan(
             realized_group_rows=2,
             sampling_mode="greedy_fast",

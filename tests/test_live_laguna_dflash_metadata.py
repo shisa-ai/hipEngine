@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,11 @@ from hipengine.loading.dflash import (
 from hipengine.loading.safetensors import TensorInfo, WeightIndex, load_weight_index
 
 
-LOCAL_LAGUNA_DRAFTER = Path(
-    "/home/lhl/.cache/huggingface/hub/models--poolside--Laguna-S-2.1-DFlash/"
-    "snapshots/b0486d1586daa0d56435c508108171fc1c8daff9"
-)
+LOCAL_LAGUNA_DRAFTER = Path(os.environ.get(
+    "HIPENGINE_TEST_LAGUNA_DRAFTER",
+    "~/.cache/huggingface/hub/models--poolside--Laguna-S-2.1-DFlash/"
+    "snapshots/b0486d1586daa0d56435c508108171fc1c8daff9",
+)).expanduser()
 
 
 def test_laguna_dflash_config_normalizes_nested_schema_and_capture_depths() -> None:

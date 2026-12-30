@@ -1436,7 +1436,7 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
 ):
     """The same through the engine loop, for ordinary and drafting requests."""
     from hipengine.generation import nemochonk
-    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+    from hipengine.runtime.nemochonk_device import KV_PAGE_SIZE, _kv_bytes, _resolve_fp8_flags
     from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
@@ -1446,9 +1446,9 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
     path, _params, _weights = write_tiny_nemochonk_checkpoint(
         tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
     )
-    # 90 pages of 16 tokens: two stored prompts and one of the pair fit, but not the third prompt as well.
-    monkeypatch.setattr(NemochonkDeviceRunner, "_kv_bytes_per_token", lambda self: 1)
-    monkeypatch.setattr(nemochonk, "_KV_POOL_BYTES", 90 * 16)
+    # Both requests can reserve their full limits, but the third prompt and
+    # the survivor cannot fit alongside the unused stored prefix.
+    pool_pages = 90
     text = lambda step, count: tuple(offset * step % 200 + 1 for offset in range(count))
     common = text(7, 512)
     pair, third, unused = (common + text(11, 88), common + text(13, 88)), text(17, 600), text(19, 520)
@@ -1458,6 +1458,10 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
             model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
             backend="hip_gfx1151", context_length=1024,
         )
+        # The placement planner and the allocator must see the same byte budget.
+        spec = generator.spec
+        flags = _resolve_fp8_flags(spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, None, None)
+        monkeypatch.setattr(nemochonk, "_KV_POOL_BYTES", pool_pages * KV_PAGE_SIZE * _kv_bytes(spec, *flags))
         adapter = SubmitPollTextGenerator(
             generator, capacity=2, config=EngineLoopConfig(max_active_requests=2, max_prefill_chunk_tokens=64)
         )
@@ -1499,6 +1503,8 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
     try:
         reuse, rows = generator._reuse, adapter._runner._rows
         finish(submit(unused))
+        store = adapter._runner._device_runner.kv_store
+        assert store.pool_pages == pool_pages
         (nobody_uses,) = (entry.key for entry in reuse._store)
         finish(submit(common + (9,)))
         (both_use,) = {entry.key for entry in reuse._store} - {nobody_uses}
@@ -1508,13 +1514,21 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
             if all(rid in rows and rows[rid].reading is not None for rid in ids):
                 break
             adapter.poll(max_ticks=1)
+        else:
+            pytest.fail(f"requests {ids} did not overlap; remaining rows: {tuple(rows)}")
         assert [rows[rid].reading.start for rid in ids] == [512, 512]
+        assert {rows[rid].slot for rid in ids} == {0, 1}
         slot = rows[ids[victim]].slot
         assert adapter.cancel_submission(running[victim]) == (True,)
         last = submit(third)
-        while last.request_ids[0] not in rows or rows[last.request_ids[0]].slot is None:
+        for _ in range(2000):
+            if last.request_ids[0] in rows and rows[last.request_ids[0]].slot is not None:
+                break
             adapter.poll(max_ticks=1)
+        else:
+            pytest.fail("replacement was not admitted after cancellation")
         assert rows[last.request_ids[0]].slot == slot
+        assert ids[victim] not in rows and ids[1 - victim] in rows
         survivor, other = finish(running[1 - victim]), finish(last)
         assert (survivor[2], other[2]) == (512, 0)
         for actual, expected in ((survivor, cold(pair[1 - victim])), (other, cold(third))):
@@ -1523,7 +1537,9 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
         # The pool was short of pages, and the stored prompt that nobody used went first.
         stored = {entry.key for entry in reuse._store}
         assert both_use in stored and nobody_uses not in stored
-        assert not any(entry.leases for entry in reuse._store)
+        assert not rows and not any(entry.leases for entry in reuse._store)
+        reuse.clear()
+        assert store.used_pages == 0
     finally:
         adapter.close()
         generator.close()

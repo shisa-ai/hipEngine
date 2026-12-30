@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261224T180339.692731Z-lhl-execution-ownership-ace06c.md",
+  "sha256": "436d7d2c2e066c6ac144e69da09a2cd50bee535a1a533e60d4ca8046e34becdb",
+  "defects": [
+    "missing_required_sections"
+  ],
+  "reason": "The linked decision supplies Next.",
+  "base_commit": null,
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

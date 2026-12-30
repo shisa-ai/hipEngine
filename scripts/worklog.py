@@ -84,9 +84,9 @@ CORRECTION_FIELDS = (
     "base_commit",
     "superseded_by",
 )
-# The only schema rules a hash-bound correction may relax. Each defect name has
-# exactly one companion field that carries the repair.
-CORRECTION_DEFECTS = ("abbreviated_base_commit", "missing_required_sections")
+CORRECTION_DEFECTS = (
+    "abbreviated_base_commit", "incomplete_frontmatter", "missing_required_sections",
+)
 SUPERSEDING_STATUSES = frozenset({"decision", "checkpoint"})
 MANAGED_HOOK = """#!/bin/sh
 # hipEngine Worklog2 managed pre-commit hook.
@@ -604,10 +604,14 @@ def parse_correction_text(relpath: str, text: str) -> EntryCorrection:
             f"{relpath}: base_commit amendment must be a full 40-character lowercase "
             "commit hash or null"
         )
-    if ("abbreviated_base_commit" in defects) != (base_commit is not None):
+    metadata = "incomplete_frontmatter" in defects
+    abbreviated = "abbreviated_base_commit" in defects
+    if metadata and abbreviated:
+        raise WorklogError(f"{relpath}: missing and abbreviated bases are mutually exclusive")
+    if (metadata or abbreviated) != (base_commit is not None):
         raise WorklogError(
-            f"{relpath}: base_commit must carry the resolved full hash exactly when "
-            "defects lists abbreviated_base_commit, and be null otherwise"
+            f"{relpath}: base_commit must carry the resolved full hash for an abbreviated "
+            "or missing base, and be null otherwise"
         )
 
     superseded_by = value["superseded_by"]
@@ -619,10 +623,10 @@ def parse_correction_text(relpath: str, text: str) -> EntryCorrection:
             raise WorklogError(f"{relpath}: superseded_by {superseded_error}")
         if superseded_by == path:
             raise WorklogError(f"{relpath}: superseded_by must name a different entry")
-    if ("missing_required_sections" in defects) != (superseded_by is not None):
+    if (metadata or "missing_required_sections" in defects) != (superseded_by is not None):
         raise WorklogError(
-            f"{relpath}: superseded_by must name the new correcting entry exactly when "
-            "defects lists missing_required_sections, and be null otherwise"
+            f"{relpath}: superseded_by must name the new correcting entry for incomplete "
+            "frontmatter or missing sections, and be null otherwise"
         )
 
     return EntryCorrection(
@@ -732,6 +736,58 @@ def supersession_errors(
     return errors
 
 
+def _repair_historical_metadata(text: str, correction: EntryCorrection) -> str:
+    """Build a parser input only. Render the original, hash-bound bytes as before."""
+    stamp, name = Path(correction.path).stem.split("-", 1)
+    try:
+        date = datetime.strptime(stamp, "%Y%m%dT%H%M%S.%fZ")
+    except ValueError as exc:
+        raise WorklogError("invalid filename timestamp") from exc
+    timestamp = date.isoformat(timespec="microseconds") + "Z"
+    base = correction.base_commit
+    lines = text.splitlines()
+    if lines and lines[0].startswith("# "):
+        # A pre-schema decision has only a title, Decision and supporting text.
+        if "missing_required_sections" not in correction.defects or lines[1:3] != ["", "## Decision"]:
+            raise WorklogError("expected a historical decision without frontmatter")
+        worker, sep, topic = name.rsplit("-", 1)[0].partition("-")
+        if not sep:
+            raise WorklogError("missing decision topic")
+        lines[2] = "## Summary"
+        return "\n".join([
+            "---", "schema: 1", f"timestamp: {timestamp}", f"worker: {worker}",
+            "branch: unknown", "worktree: unknown", f"base_commit: {base}",
+            "status: decision", f"topic: {topic}", "---", *lines,
+        ])
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        raise WorklogError("expected delimited historical frontmatter")
+    end = lines.index("---", 1)
+    if any(line.partition(":")[0].strip() == "base_commit" for line in lines[1:end]):
+        raise WorklogError("historical entry already has base_commit")
+    index = REQUIRED_FIELDS.index("base_commit") + 1
+    if index >= end:
+        raise WorklogError("incomplete historical header")
+    if lines[index].startswith("commit_base:"):
+        if lines[index] != f"commit_base: {base}":
+            raise WorklogError("commit_base does not match correction")
+        lines[index] = f"base_commit: {base}"
+    else:
+        # These entries omitted the base and recorded a different time on
+        # the same date. Never use a filename to mask an invalid timestamp.
+        recorded = lines[2].removeprefix("timestamp: ")
+        if lines[2] != f"timestamp: {recorded}" or not TIMESTAMP_RE.fullmatch(recorded):
+            raise WorklogError("invalid historical timestamp")
+        try:
+            recorded_date = datetime.fromisoformat(recorded.replace("Z", "+00:00")).date()
+        except ValueError as exc:
+            raise WorklogError("invalid historical timestamp") from exc
+        if recorded_date != date.date():
+            raise WorklogError("entry and filename dates differ")
+        lines[2] = f"timestamp: {timestamp}"
+        lines.insert(index, f"base_commit: {base}")
+    return "\n".join(lines)
+
+
 def validate_records(
     records: list[tuple[str, str]],
     *,
@@ -770,11 +826,15 @@ def validate_records(
                 )
                 continue
             try:
-                fields, body = parse_entry_text(
-                    text,
+                source = text
+                if "incomplete_frontmatter" in correction.defects:
+                    source = _repair_historical_metadata(text, correction)
+                fields, _ = parse_entry_text(
+                    source,
                     base_commit_override=correction.base_commit,
                     allow_missing_sections="missing_required_sections" in correction.defects,
                 )
+                body = text.rstrip() + "\n"
             except (UnicodeError, WorklogError) as exc:
                 errors.append(
                     f"{relpath}: correction record {correction.source} does not make this "

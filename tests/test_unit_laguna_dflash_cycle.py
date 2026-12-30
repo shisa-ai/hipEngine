@@ -196,6 +196,8 @@ class _FakeCapture:
 
 
 class _FakeTarget:
+    prefill = LagunaGGUFResidentSession.prefill
+
     def __init__(self) -> None:
         self.position = 4
         self.closed = False
@@ -286,6 +288,88 @@ def test_laguna_resident_cycle_requires_b_plus_one_append_capacity() -> None:
         LagunaDFlashResidentCycle(target, drafter)
 
 
+@pytest.mark.parametrize("target_rows,expected", [(2, [2, 2, 2, 1]), (3, [3, 3, 1]), (8, [3, 3, 1])])
+def test_prompt_chunks_append_every_tap_at_absolute_positions(target_rows, expected):
+    target = _FakeTarget()
+    target.prefill_chunk_size = target_rows
+    target._check_open = target._check_no_staged_verifier = lambda: None
+    drafter = _FakeDrafter(target)
+    executed = []
+
+    def execute(tokens, *, capture_rows, stream, **kwargs):
+        assert stream == 7 and capture_rows.rows == len(tokens)
+        executed.append(tuple(tokens))
+        target.position += len(tokens)
+
+    target._execute_rows = execute
+    target._project_rows_last = lambda **kw: SimpleNamespace(**kw)
+    cycle = LagunaDFlashResidentCycle(target, drafter)
+    addresses = cycle.address_signature()
+    result = cycle.prefill(range(10, 17), stream=7)
+    assert list(map(len, executed)) == expected
+    assert [token for chunk in executed for token in chunk] == list(range(10, 17))
+    assert [(taps, stream) for taps, _, stream in drafter.append_calls] == [
+        (((rows, 0), (rows, 1)), 7) for rows in expected
+    ]
+    assert [p for _, positions, _ in drafter.append_calls for p in positions] == list(range(5, 12))
+    assert result.position == target.position == drafter.committed_context_tokens - 1 == 11
+    assert result.input_token_id == 16 and result.row_index == 0
+    assert addresses == cycle.address_signature() and drafter.allocations == 2
+    cycle.close()
+
+
+@pytest.mark.parametrize("rows,limit,last", [(1, 3, False), (3, 2, False), (3, 3, True)])
+def test_prompt_capture_rejects_mismatched_rows_before_execution(rows, limit, last):
+    target = _FakeTarget()
+    target.prefill_chunk_size = limit
+    target._check_open = target._check_no_staged_verifier = lambda: None
+    with pytest.raises(ValueError, match="capture"):
+        target.prefill(
+            [10, 11, 12], capture_rows=SimpleNamespace(rows=rows),
+            capture_last=SimpleNamespace(rows=1) if last else None,
+        )
+    assert target.position == 4
+
+
+def test_cycle_releases_both_capture_sets_when_verifier_setup_fails():
+    target = _FakeTarget()
+    drafter = _FakeDrafter(target)
+    captures = []
+    allocate = drafter.allocate_captures
+
+    def record(*, rows):
+        captures.append(allocate(rows=rows))
+        return captures[-1]
+
+    def fail():
+        raise MemoryError("verifier scratch")
+
+    drafter.allocate_captures = record
+    target.verifier_address_signature = fail
+    with pytest.raises(MemoryError, match="verifier scratch"):
+        LagunaDFlashResidentCycle(target, drafter)
+    assert len(captures) == 2 and all(capture.freed for capture in captures)
+    assert not target.closed and not drafter._closed
+
+
+def test_failed_prompt_append_cannot_resume_partial_context():
+    target = _FakeTarget()
+    drafter = _FakeDrafter(target)
+    cycle = LagunaDFlashResidentCycle(target, drafter)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("broken projection")
+
+    target.prefill = lambda tokens, **kw: SimpleNamespace(position=7)
+    drafter.append_target_hidden = fail
+    with pytest.raises(RuntimeError, match="broken projection"):
+        cycle.prefill([1, 2, 3, 4])
+    assert target.closed and drafter._closed and cycle.failed
+    with pytest.raises(RuntimeError, match="failed closed"):
+        cycle.prefill([1])
+    cycle.close()
+
+
 def test_laguna_resident_cycle_normalizes_chain_and_commits_capture_prefix() -> None:
     target = _FakeTarget()
     drafter = _FakeDrafter(target)
@@ -318,6 +402,22 @@ def test_laguna_resident_cycle_normalizes_chain_and_commits_capture_prefix() -> 
 
     cycle.close()
     assert cycle.closed
+
+
+@pytest.mark.parametrize("target_rows,append_rows,expected", [(5, 128, 4), (128, 6, 5), (128, 128, 7)])
+def test_prompt_and_copy_captures_fit_both_sessions(target_rows, append_rows, expected):
+    target = _FakeTarget()
+    target.prefill_chunk_size = target_rows
+    drafter = _FakeDrafter(target)
+    drafter.candidate_budget = 4
+    drafter.max_append_rows = append_rows
+    cycle = LagunaDFlashResidentCycle(target, drafter)
+    try:
+        assert cycle._context_capture.rows == cycle.prefill_chunk_size == min(target_rows, append_rows)
+        assert cycle.max_copied == expected
+        assert cycle._verify_capture.rows == expected + 1  # The root also needs a row.
+    finally:
+        cycle.close()
 
 
 def test_laguna_resident_cycle_checks_copies_without_the_drafter() -> None:

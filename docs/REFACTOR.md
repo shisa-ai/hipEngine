@@ -533,8 +533,9 @@ Scope: `generate_detailed`, `stream_detailed`.
 
 **Implementation in place:** generic child admission, bounded advancement and retirement now
 have an explicit contract independent of model-attached MTP. The submit/poll adapter advances
-children on the service driver and contains per-child failures. Laguna DFlash uses private target
-sessions, drafters and cycles, advancing one prompt token or one speculative cycle per tick.
+children on the service driver and contains per-child failures. Each Laguna DFlash request
+advances one prompt chunk or one speculative cycle per tick. Active requests never share
+sessions. The provider retains at most one reset target and drafter after a successful request.
 Cancellation, deadlines, shutdown, partial setup failures and zero-token requests have focused
 coverage. See `worklog/entries/20261106T075454.368851Z-lhl-r0011-laguna-children-d77b10.md`
 and `worklog/entries/20261106T075838.544970Z-lhl-r0011-real-deadline-fdc5ae.md`.

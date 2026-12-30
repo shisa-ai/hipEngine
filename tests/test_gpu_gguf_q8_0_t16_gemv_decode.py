@@ -30,7 +30,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_gemv import (
     register_gguf_q8_0_t16_gemv_kernels,
 )
 from hipengine.kernels.registry import resolve
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from hipengine.quant.gguf_t16 import repack_gguf_q8_0_tile16
 from tests._gguf_synthetic_weights import make_q8_0_weight
 
@@ -669,6 +669,46 @@ def test_q8_t16_triple_rowtile4_matches_exact_triple(
     np.testing.assert_array_equal(actual_a, expected_a)
     np.testing.assert_array_equal(actual_b, expected_b)
     np.testing.assert_array_equal(actual_c, expected_c)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize('outputs', [(8192, 4096), (8192, 512, 512)])
+def test_rowtile8_preserves_decode_bits_for_every_projection(outputs, q8_t16_library):
+    """Use distinct scales and signed bytes for each output, including the two KV projections."""
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_t16_gemv as g
+
+    rng = np.random.default_rng(9177)
+    rows, k = 8, 2048
+    x = _f32_to_bf16_u16(rng.normal(0, 0.3, (rows, k)))
+    x64 = _bf16_u16_to_f32(x).astype(np.float64)
+    tiles, expected = [], []
+    for n in outputs:
+        blocks = rng.integers(0, 256, size=(n, k // 32, 34), dtype=np.uint8)
+        blocks[:, :, :2] = rng.uniform(-0.001, 0.001, (n, k // 32, 1)).astype(np.float16).view(np.uint8)
+        raw = blocks.reshape(n, -1)
+        tiles.append(repack_gguf_q8_0_tile16(raw).tiles)
+        weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+        expected.append(x64 @ weights.astype(np.float64).T)
+    if len(outputs) == 2:
+        run = _run_dual_split
+        tiled = g.gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out
+        decode = gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out
+    else:
+        run = _run_triple_split
+        tiled = g.gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out
+        decode = gguf_q8_0_t16_triple_gemv_decode_bf16_bf16_out
+    args = (x, *tiles, rows, k, *outputs, np.uint16, q8_t16_library)
+    actual = run(tiled, *args, threads=128)
+    reference = run(decode, *args, threads=128)
+    for bits, decode_bits, oracle in zip(actual, reference, expected, strict=True):
+        values = _bf16_u16_to_f32(bits)
+        assert np.isfinite(values).all()
+        np.testing.assert_array_equal(bits, decode_bits)
+        error = values - oracle
+        assert np.linalg.norm(error) <= 0.008 * np.linalg.norm(oracle), np.abs(error).max()
+    for count in (1, 7, 9, 33, 4096):
+        with pytest.raises(ValueError, match='eight'):
+            tiled(*([0] * (1 + 2 * len(outputs))), count, k, *outputs)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

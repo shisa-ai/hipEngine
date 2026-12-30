@@ -302,6 +302,7 @@ class DFlash2Cycle:
         verified = verify_qwen35_gguf_native_b2_target(
             session, [self.root] + drafts.tokens, bulk_attention_mode="native",
             capture_layer_output_hidden=self.tap_layers,
+            require_logits=self.control.needs_prefill_logits,
             capture_linear_state_rows=True, defer_linear_state_commit=True,
             fallback=True)
         self.graph_cycles += bool(session.last_native_spec_target_submitted)

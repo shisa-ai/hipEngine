@@ -184,17 +184,18 @@ def gemma4_project(
         return
     # Imported here rather than at module scope: the quantized dispatch lives in
     # the runtime layer and the kernel package does not depend on it otherwise.
-    from hipengine.runtime.gguf_linear import launch_gguf_linear
+    from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_exact_rows
 
+    # Turning off WMMA prefill alone still permits small-batch kernels that
+    # quantize the activations. Verification must use decode arithmetic.
+    if not use_wmma_prefill:
+        launch_gguf_linear_exact_rows(
+            weight, x_ptr, out_ptr, rows, in_features, out_features, stream=stream,
+        )
+        return
     launch_gguf_linear(
-        weight,
-        x_ptr,
-        out_ptr,
-        rows,
-        in_features,
-        out_features,
-        stream=stream,
-        use_wmma_prefill=use_wmma_prefill,
+        weight, x_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, use_wmma_prefill=True,
     )
 
 

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261220T113609.141444Z-lhl-qwen4exp-qsa-wmma-indexer-scoring-e16a16.md",
+  "sha256": "fc89078f5a2cb78151ee434cca73085e9138a8765594b028defa380447545a21",
+  "defects": [
+    "abbreviated_base_commit",
+    "missing_required_sections"
+  ],
+  "reason": "Resolve the recorded abbreviation d0e02dddc to its full commit hash. The linked decision supplies Validation.",
+  "base_commit": "d0e02dddce00b4cc81ed4ad10ef3a9a0293a7185",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

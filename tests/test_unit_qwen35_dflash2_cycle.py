@@ -271,11 +271,13 @@ def _run_controlled(monkeypatch, request, accuracy):
             history.append(guess)
         return _sure(drafts)
 
-    def verify(_session, tokens, **_):
+    def verify(_session, tokens, *, require_logits=False, **_):
         block[:] = tokens
+        # Multirow checks always publish logits. A lone root can use top-1 only.
+        logits = NS(read=read) if len(block) > 1 or require_logits else None
         return NS(token_ids=[int(np.argmax(_logits(committed + block[: i + 1]))) for i in range(len(block))],
                   layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None, layer_output_device_dtype="fp32",
-                  logits=NS(read=read))
+                  logits=logits)
 
     def read(row, *, runtime):
         reads.append(row)
@@ -338,6 +340,13 @@ def _assert_same_selection_report(reported, telemetry):
     where_it_ran = {"sampler_fallback_reason"}
     for name in {*reported, "phase"} - where_it_ran:
         assert actual.get(name) == expected.get(name), name
+
+
+def test_sampled_last_token_reads_the_lone_root_row(monkeypatch):
+    request = _request(temperature=0.7, seed=11, max_tokens=2, ignore_eos=True)
+    result, reads = _run_controlled(monkeypatch, request, 1.0)
+    assert result["output_ids"] == _ar_reference(request)[0]
+    assert reads == [0]
 
 
 def test_thinking_budget_reads_logits_only_when_a_processor_can_act(monkeypatch):

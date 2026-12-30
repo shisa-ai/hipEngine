@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T081317.932609Z-lhl-nemochonk-screen-q5-345008.md",
+  "sha256": "8b0091b0ae877e6d8ebd0a22eb22b149f3e976762388dffaa808af08b9396463",
+  "defects": [
+    "incomplete_frontmatter",
+    "missing_required_sections"
+  ],
+  "reason": "Use the parent of the introducing commit for the omitted base and the filename time for the same-day timestamp mismatch. The linked decision supplies Next.",
+  "base_commit": "38b653a325981fc9e822f9cf0cadd8fd3e56c911",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

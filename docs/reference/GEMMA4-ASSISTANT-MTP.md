@@ -273,8 +273,10 @@ drawn draft gains and is still exact.
 
 A verify row is the target's logits for one drafted position. Whether it equals
 the logits a one-token decode step produces at that position, bit for bit, is
-`Gemma4Runner.verify_dense_exact`, which the generator sets from the execution
-profile.
+controlled by `Gemma4Runner.verify_dense_exact`. The resident scheduler sets it
+for both profiles: a packed request uses the same arithmetic as an independent
+request. The prompt still uses the selected profile. The table below describes
+the direct generator outside that scheduler.
 
 | Profile | `verify_dense_exact` | A verify block runs | Rows against one-token decode | Telemetry `verify_equivalence` |
 | --- | --- | --- | --- | --- |
@@ -322,9 +324,11 @@ the multi-row attention; the provider requires BF16 KV.
 - The last cycle leaves one row of headroom so a request never emits more than
   `max_tokens`.
 - `candidate_budget` is 1 to 8.
-- Multi-token stop sequences, forced-token queues, structured constraints,
-  thinking budgets, `min_tokens` and log probabilities are refused with an error
-  naming the limitation, as they are on the plain route.
+- Both routes support multi-token stops, `min_tokens` and log probabilities.
+  Forced-token queues and decode-time structured constraints are refused.
+- The resident scheduler streams committed tokens only. It holds back a
+  possible stop sequence before decoding text. A direct call to the provider's
+  `stream_detailed` still returns one complete chunk.
 
 ### Reaching it
 

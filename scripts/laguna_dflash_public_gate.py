@@ -19,13 +19,19 @@ from hipengine import LLM, SamplingParams
 from hipengine.benchmark.provenance import collect_artifact_provenance
 from hipengine.chat.poolside_v1 import render_poolside_v1_chat
 from hipengine.core.memory import memory_stats
+from hipengine.generation.deadline import GenerationCancelled
+from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.laguna_dflash import (
     LAGUNA_DFLASH_CANDIDATE_BUDGET,
     LAGUNA_DFLASH_ECONOMICS_EVIDENCE,
     LAGUNA_DFLASH_FALLBACK_REASON,
 )
 from hipengine.server import ServerConfig, create_app
-from scripts.laguna_dflash_category_bench import DEFAULT_DRAFTER, DEFAULT_HELDOUT_IDS
+from scripts.laguna_dflash_category_bench import (
+    DEFAULT_DRAFTER,
+    DEFAULT_HELDOUT_IDS,
+    DEFAULT_OUTPUT as DEFAULT_AR_ORACLE,
+)
 from scripts.laguna_target_ar_bench import (
     DEFAULT_MODEL,
     DEFAULT_PROMPTS,
@@ -34,16 +40,7 @@ from scripts.laguna_target_ar_bench import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_AR_ORACLE = (
-    ROOT
-    / "benchmarks/results/2026-07-23-gfx1151-"
-    "laguna-dflash-category-economics-post-prefill.json"
-)
-DEFAULT_OUTPUT = (
-    ROOT
-    / "benchmarks/results/2026-07-23-gfx1151-"
-    "laguna-dflash-public-e2e.json"
-)
+DEFAULT_OUTPUT = ROOT / "benchmarks/results/bench_laguna_dflash_public.json"
 SERVED_MODEL = "laguna-dflash-public-e2e"
 DEFAULT_MAX_TOKENS = 32
 
@@ -53,7 +50,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("model", nargs="?", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("drafter", nargs="?", type=Path, default=DEFAULT_DRAFTER)
     parser.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
-    parser.add_argument("--ar-oracle", type=Path, default=DEFAULT_AR_ORACLE)
+    parser.add_argument(
+        "--ar-oracle", type=Path, default=DEFAULT_AR_ORACLE,
+        help="Result of laguna_dflash_category_bench.py for the same target and prompt suite",
+    )
     parser.add_argument("--backend", default="hip_gfx1151")
     parser.add_argument("--quant", default="gguf_q4_k_m")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
@@ -276,9 +276,9 @@ def _provider_state(llm: LLM) -> dict[str, Any]:
     wrapper = llm._text_generator
     inner = None if wrapper is None else getattr(wrapper, "inner", None)
     provider = None if inner is None else getattr(inner, "_speculative_provider", None)
-    target = None if provider is None else getattr(provider, "_target_session", None)
-    drafter = None if provider is None else getattr(provider, "_drafter", None)
-    cycle = None if provider is None else getattr(provider, "_cycle", None)
+    cycle = None if provider is None else provider._idle
+    target = None if cycle is None else cycle.target
+    drafter = None if cycle is None else cycle.drafter
     return {
         "provider_present": provider is not None,
         "provider_closed": bool(getattr(provider, "_closed", False)) if provider else None,
@@ -291,6 +291,7 @@ def _provider_state(llm: LLM) -> dict[str, Any]:
         ),
         "drafter_closed": bool(getattr(drafter, "_closed", False)) if drafter else None,
         "cycle_present": cycle is not None,
+        "cycle_closed": None if cycle is None else cycle.closed,
         "owner_ids": {
             "target": None if target is None else id(target),
             "drafter": None if drafter is None else id(drafter),
@@ -305,12 +306,44 @@ def _state_is_reset(state: Mapping[str, Any]) -> bool:
         and state.get("target_present")
         and state.get("drafter_present")
         and state.get("cycle_present")
+        and state.get("cycle_closed") is False
         and state.get("target_position") == -1
         and state.get("drafter_context_tokens") == 0
         and state.get("target_closed") is False
         and state.get("drafter_closed") is False
         and state.get("provider_closed") is False
     )
+
+
+def _cancel_and_retry(llm, prompt_ids, *, max_tokens, expected_ids):
+    # Laguna may emit only a terminal chunk. Closing after the first yield
+    # would then close a finished request, not exercise cancellation.
+    started = time.perf_counter()
+    request = GenerationRequest(
+        prompts=(tuple(prompt_ids),), max_tokens=max_tokens, temperature=0,
+        top_p=1, ignore_eos=False, kv_storage="bf16",
+    )
+    handle = llm._text_generator.submit_speculative_child(request, streaming=True)
+    handle.cancel(reason="disconnect")
+    cancelled = False
+    try:
+        handle.result()
+    except GenerationCancelled as exc:
+        cancelled = exc.finish_details.cancelled
+    after_cancel = _provider_state(llm)
+    retry, = llm.generate_speculative_detailed(
+        [prompt_ids], SamplingParams(max_tokens=max_tokens, temperature=0, kv_storage="bf16"),
+    )
+    matches = tuple(retry.generated_token_ids) == tuple(expected_ids)
+    reset = _state_is_reset(_provider_state(llm))
+    return {
+        "cancelled": cancelled,
+        "state_after_cancel": after_cancel,
+        "retry_ids_match": matches,
+        "state_reset": reset,
+        "elapsed_seconds": time.perf_counter() - started,
+        "pass": cancelled and matches and reset,
+    }
 
 
 def _request_body(
@@ -409,7 +442,10 @@ def _prompt_checks(
         "stream_done": streaming.get("done") is True,
         "blocking_state_reset": _state_is_reset(state_after_blocking),
         "streaming_state_reset": _state_is_reset(state_after_streaming),
-        "owners_retained": retained_owner_ids is None or owner_ids == retained_owner_ids,
+        "owners_retained": (
+            owner_ids == state_after_blocking.get("owner_ids")
+            and (retained_owner_ids is None or owner_ids == retained_owner_ids)
+        ),
     }
 
 
@@ -513,6 +549,7 @@ def run_gate(
                 state_after_blocking = _provider_state(llm)
                 if retained_owner_ids is None:
                     retained_owner_ids = state_after_blocking["owner_ids"]
+                    first_blocking_ids = blocking["generated_ids"]
                 streaming_started = time.perf_counter()
                 streaming = _stream_result(
                     client.post(
@@ -575,23 +612,9 @@ def run_gate(
                     file=sys.stderr,
                     flush=True,
                 )
-            cancel_iterator = llm.stream_speculative_detailed(
-                prompts[0]["token_ids"],
-                SamplingParams(max_tokens=max_tokens, kv_storage="bf16"),
+            cancellation = _cancel_and_retry(
+                llm, prompts[0]["token_ids"], max_tokens=max_tokens, expected_ids=first_blocking_ids,
             )
-            cancel_started = time.perf_counter()
-            first_chunk = next(cancel_iterator)
-            cancel_iterator.close()
-            cancellation_state = _provider_state(llm)
-            cancellation = {
-                "first_chunk_text_nonempty": bool(first_chunk.text),
-                "first_chunk_generated_ids": list(
-                    first_chunk.generated_token_ids or ()
-                ),
-                "state": cancellation_state,
-                "state_reset": _state_is_reset(cancellation_state),
-                "elapsed_seconds": time.perf_counter() - cancel_started,
-            }
             wrapper = llm._text_generator
             inner = None if wrapper is None else getattr(wrapper, "inner", None)
             provider_ref = (
@@ -603,9 +626,7 @@ def run_gate(
     provider_closed = bool(getattr(provider_ref, "_closed", False))
     provider_owners_released = bool(
         provider_ref is not None
-        and getattr(provider_ref, "_target_session", None) is None
-        and getattr(provider_ref, "_drafter", None) is None
-        and getattr(provider_ref, "_cycle", None) is None
+        and provider_ref._idle is None
     )
     lifecycle_checks = {
         "tracked_bytes": tracked_after["current_allocated_bytes"]
@@ -630,7 +651,7 @@ def run_gate(
         and all(row["pass"] for row in rows)
         and all(capability_checks.values())
         and model_capability
-        and cancellation.get("state_reset") is True
+        and cancellation.get("pass") is True
         and all(lifecycle_checks.values())
         and all(split_checks.values())
         and all(category_checks.values())

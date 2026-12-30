@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.muse_glimmer_artifacts import DRAFT, TARGET
+
 try:
     ctypes.CDLL("libamdhip64.so")
     _HIP_AVAILABLE = True
@@ -25,8 +27,6 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-TARGET = Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
-DRAFT = Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")
 SUITE = Path(__file__).parent.parent / "benchmarks" / "prompts" / "mtpbench-code-general-ja.jsonl"
 MAX_TOKENS = 48
 
@@ -85,9 +85,8 @@ def test_dflash_ids_equal_true_ar_on_ten_prompt_suite(generator) -> None:
         )
         assert spec.text == ar.text
     c = provider.counters
-    assert c.proposed > 0
-    # Economics sanity: the draft must accept something on the suite (quality
-    # is measured, not gated here; exactness is the gate above).
+    # Ensure the comparison exercised a working drafter, not a plain fallback.
+    assert 0 < c.accepted <= c.proposed
     print(f"\nDFlash economics: accepted {c.accepted}/{c.proposed} "
           f"({c.accepted / max(c.proposed, 1):.1%}), committed {c.committed}, "
           f"target forwards {c.target_forwards}, draft forwards {c.draft_forwards}")

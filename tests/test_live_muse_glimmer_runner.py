@@ -30,6 +30,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.support.muse_glimmer_artifacts import TARGET as MODEL
+
 try:
     ctypes.CDLL("libamdhip64.so")
     _HIP_AVAILABLE = True
@@ -38,9 +40,6 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-MODEL = Path(
-    "/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
-)
 FIXTURE = (
     Path(__file__).parent.parent / "fixtures" / "muse_glimmer"
     / "llamacpp_debug_e0f142d5d.json"

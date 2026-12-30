@@ -473,6 +473,23 @@ def gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out(
     )
 
 
+def gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out(
+    x_ptr: int, tiles_a_ptr: int, tiles_b_ptr: int, out_a_ptr: int, out_b_ptr: int,
+    rows: int, in_features: int, out_features_a: int, out_features_b: int,
+    *, threads: int = 0, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project eight BF16 QKV and gate rows with decode reductions."""
+    if (rows, in_features, out_features_a, out_features_b) != (8, 2048, 8192, 4096) or threads not in (0, 128):
+        raise ValueError('Q8 dual rowtile8 requires eight 2048→8192+4096 rows and 128 threads')
+    _launch_dual_split(
+        'hipengine_gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out',
+        x_ptr, tiles_a_ptr, tiles_b_ptr, out_a_ptr, out_b_ptr,
+        rows, in_features, out_features_a, out_features_b, threads,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
 def gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out(
     x_ptr: int,
     tiles_a_ptr: int,
@@ -548,6 +565,25 @@ def gguf_q8_0_t16_triple_gemv_decode_bf16_bf16_out(
         stream=stream,
         library=library,
         runtime=runtime,
+    )
+
+
+def gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out(
+    x_ptr: int, tiles_a_ptr: int, tiles_b_ptr: int, tiles_c_ptr: int,
+    out_a_ptr: int, out_b_ptr: int, out_c_ptr: int, rows: int, in_features: int,
+    out_features_a: int, out_features_b: int, out_features_c: int,
+    *, threads: int = 0, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project eight BF16 Q/K/V rows with decode reductions."""
+    shape = (rows, in_features, out_features_a, out_features_b, out_features_c)
+    if shape != (8, 2048, 8192, 512, 512) or threads not in (0, 128):
+        raise ValueError('Q8 triple rowtile8 requires eight 2048→8192+512+512 rows and 128 threads')
+    _launch_triple_split(
+        'hipengine_gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out',
+        x_ptr, tiles_a_ptr, tiles_b_ptr, tiles_c_ptr, out_a_ptr, out_b_ptr, out_c_ptr,
+        rows, in_features, out_features_a, out_features_b, out_features_c, threads,
+        stream=stream, library=library, runtime=runtime,
     )
 
 
@@ -902,6 +938,8 @@ def register_gguf_q8_0_t16_gemv_kernels(*, replace: bool = True) -> None:
         ("t16_dual_gemv_decode_rowtile2_bf16_bf16_out", gguf_q8_0_t16_dual_gemv_decode_rowtile2_bf16_bf16_out),
         ("t16_dual_gemv_decode_rowtile4_bf16_bf16_out", gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out),
         ("t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out", gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out),
+        ("t16_dual_gemv_decode_rowtile8_bf16_bf16_out", gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out),
+        ("t16_triple_gemv_decode_rowtile8_bf16_bf16_out", gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out),
         ("t16_triple_gemv_decode_bf16_bf16_out", gguf_q8_0_t16_triple_gemv_decode_bf16_bf16_out),
         ("t16_triple_gemv_decode_rowtile4_bf16_bf16_out", gguf_q8_0_t16_triple_gemv_decode_rowtile4_bf16_bf16_out),
         ("t16_triple_gemv_decode_fp16_fp16_out", gguf_q8_0_t16_triple_gemv_decode_fp16_fp16_out),
@@ -925,6 +963,8 @@ __all__ = [
     "gguf_q8_0_t16_dual_gemv_decode_rowtile2_bf16_bf16_out",
     "gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out",
     "gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out",
+    "gguf_q8_0_t16_dual_gemv_decode_rowtile8_bf16_bf16_out",
+    "gguf_q8_0_t16_triple_gemv_decode_rowtile8_bf16_bf16_out",
     "gguf_q8_0_t16_gemv_decode_bf16_bf16_out",
     "gguf_q8_0_t16_gemv_decode_f32_bf16_out",
     "gguf_q8_0_t16_gemv_decode_fp16_fp16_out",

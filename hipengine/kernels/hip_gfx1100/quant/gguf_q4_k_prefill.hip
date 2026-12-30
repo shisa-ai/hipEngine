@@ -349,6 +349,46 @@ __global__ void gguf_q4_k_prefill_wmma_kernel(
   }
 }
 
+// A shared expert's SiLU product can be finite in BF16 but overflow the
+// FP16 WMMA operand. Recompute only affected dot products using the original
+// inputs, not clamped activations. Check exponent bits even under fast math.
+__device__ inline float gguf_q6_k_finite_or_repair(
+    float value, const uint16_t* x, const uint8_t* qweight,
+    int row, int col, int in_features) {
+  if ((__float_as_uint(value) & 0x7f800000U) != 0x7f800000U) return value;
+  const int blocks = in_features / QK_K;
+  const uint16_t* x_row = x + static_cast<int64_t>(row) * in_features;
+  float sum = 0.0f;
+  for (int blk = 0; blk < blocks; ++blk) {
+    const uint8_t* block = qweight +
+        (static_cast<int64_t>(col) * blocks + blk) * Q6_K_BLOCK_BYTES;
+    const float d = fp16_bytes_to_float(block + 208);
+    for (int k = 0; k < QK_K; ++k) {
+      const float scale = d * static_cast<int8_t>(block[192 + (k >> 4)]);
+      const float weight = scale * gguf_q6_k_quant(block, k);
+      sum = fmaf(bf16_bits_to_float(x_row[blk * QK_K + k]), weight, sum);
+    }
+  }
+  return sum;
+}
+
+__device__ inline float gguf_q4_k_pack8_finite_or_repair(
+    float value, const uint16_t* x, const int32_t* qweight,
+    const float* scales, const float* mins,
+    int row, int col, int in_features, int out_features) {
+  if ((__float_as_uint(value) & 0x7f800000U) != 0x7f800000U) return value;
+  const uint16_t* x_row = x + static_cast<int64_t>(row) * in_features;
+  const int32_t* pack = qweight + static_cast<int64_t>(col >> 3) * in_features;
+  const int shift = pack8_shift_for_lane(col & 7);
+  float sum = 0.0f;
+  for (int k = 0; k < in_features; ++k) {
+    const int64_t group = static_cast<int64_t>(k >> 5) * out_features + col;
+    const float q = (static_cast<uint32_t>(pack[k]) >> shift) & 0x0fu;
+    sum = fmaf(bf16_bits_to_float(x_row[k]), scales[group] * q - mins[group], sum);
+  }
+  return sum;
+}
+
 // Raw-Q6_K dense sibling. Q6_K has one signed scale per K16, so each WMMA K
 // step reads that scale once per output column and expands the 6-bit values
 // directly into the operand fragment. A 64x16 output tile amortizes every
@@ -455,7 +495,8 @@ __global__ void gguf_q6_k_prefill_wmma_kernel(
           store_output<out_t>(
               out,
               static_cast<int64_t>(out_row) * out_features + col,
-              static_cast<float>(acc[tm][tn][j]));
+              gguf_q6_k_finite_or_repair(
+                  acc[tm][tn][j], x, qweight, out_row, col, in_features));
         }
       }
     }
@@ -560,7 +601,9 @@ __global__ void gguf_q4_k_pack8_prefill_wmma_kernel(
         if (col < out_features) {
           const int64_t idx =
               static_cast<int64_t>(out_row) * out_features + col;
-          store_output<out_t>(out, idx, static_cast<float>(acc[tm][tn][j]));
+          store_output<out_t>(out, idx, gguf_q4_k_pack8_finite_or_repair(
+              acc[tm][tn][j], x, qweight, scales, mins,
+              out_row, col, in_features, out_features));
         }
       }
     }
@@ -1029,7 +1072,9 @@ __global__ void gguf_q4_k_pack8_prefill_wmma_m256_kernel(
             out_origin + wave_col + tm * 16 + 2 * j + half_id;
         if (col < out_features) {
           out[static_cast<int64_t>(out_row) * out_features + col] =
-              float_to_bf16_bits(acc[tm][tn][j]);
+              float_to_bf16_bits(gguf_q4_k_pack8_finite_or_repair(
+                  acc[tm][tn][j], x, qweight, scales, mins,
+                  out_row, col, in_features, out_features));
         }
       }
     }
@@ -1112,7 +1157,8 @@ __global__ void gguf_q6_k_prefill_wmma_m256_kernel(
             out_origin + wave_col + tm * 16 + 2 * j + half_id;
         if (col < out_features) {
           out[static_cast<int64_t>(out_row) * out_features + col] =
-              float_to_bf16_bits(acc[tm][tn][j]);
+              float_to_bf16_bits(gguf_q6_k_finite_or_repair(
+                  acc[tm][tn][j], x, qweight, out_row, col, in_features));
         }
       }
     }
@@ -1354,7 +1400,8 @@ __global__ void gguf_q6_k_prefill_wmma_m256x64_kernel(
         const int col = out_origin + wave_col + tm * 16 + 2 * j + half_id;
         if (col < out_features) {
           out[static_cast<int64_t>(out_row) * out_features + col] =
-              float_to_bf16_bits(acc[tm][tn][j]);
+              float_to_bf16_bits(gguf_q6_k_finite_or_repair(
+                  acc[tm][tn][j], x, qweight, out_row, col, in_features));
         }
       }
     }

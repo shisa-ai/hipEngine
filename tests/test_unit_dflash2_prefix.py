@@ -240,6 +240,19 @@ def test_following_turn_resumes_after_the_whole_reply(monkeypatch, length):
     assert rig.reused(second)[0] == length + len(reply) - 1
 
 
+@pytest.mark.parametrize("available,expected", [(125, 0), (127, 0), (128, 128), (129, 129), (178, 178)])
+def test_following_turn_uses_the_committed_length_at_the_storage_threshold(monkeypatch, available, expected):
+    rig = _Rig(monkeypatch)
+    prompt = _prompt(0, available - 16)
+    reused, reply = rig.reused(prompt, tokens=17)
+    assert reused == 0 and len(prompt) + len(reply) - 1 == available
+    following = prompt + reply + _prompt(1, 7)
+    hit, resumed = rig.reused(following)
+    assert hit == expected
+    rig.stored.clear()
+    assert rig.reused(following) == (0, resumed)
+
+
 def test_a_short_beginning_is_not_worth_a_state(monkeypatch):
     rig = _Rig(monkeypatch)
     rig.reused(_prompt(0, 60))

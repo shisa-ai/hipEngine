@@ -12,16 +12,10 @@ The ordering is not arbitrary and the drafter's docstring states why:
   ``shared_kv`` snapshots the live position count when it is called -- so the
   views have to be taken before the verify extends the cache, or the head would
   read a moved count or be handed the query's own K/V.
-* **Then verify.** One target forward over the draft, reading
-  ``logits_rows=len(draft)`` so every drafted position gets the target's own
-  distribution rather than only the last. That is what ``logits_rows`` exists
-  for. A block produces exactly as many rows as it has tokens, so there is no
-  row past the last draft token: when the whole draft is accepted the bonus is
-  one more single-token forward rather than a wider block.
-* **Then accept.** Greedy acceptance walks the draft while the target's argmax
-  agrees, and ``rewind`` truncates the KV to the accepted length. The verify
-  forward appended the whole draft, so without the rewind the cache would carry
-  positions the target never chose.
+* **Then verify.** One target forward consumes the seed and the draft. Each
+  row predicts the next token, including the bonus after a full acceptance.
+* **Then accept.** Keep the seed and the accepted draft prefix in the cache.
+  The last retained row predicts the bonus, which starts the next cycle.
 
 Nothing here is new arithmetic. The draft, the multi-row logits read, and the
 rewind are all existing paths; this is the sequencing that joins them, which is
@@ -97,7 +91,14 @@ class Gemma4SpeculativeAdapter:
             "requires_profile_pin": True,
         }
 
-    def draft(self, token: int, *, hidden_row: int = -1) -> list[int]:
+    def draft(self, token: int, *, hidden_row: int | None = None) -> list[int]:
+        """Prime from the prompt's last row, then the last accepted verify row.
+
+        Rewinding the cache leaves all verify rows in scratch, including
+        rejected ones. Pass an explicit row after a separate target forward.
+        """
+        if hidden_row is None:
+            hidden_row = self.cycles[-1].agreed if self.cycles else -1
         return self.drafter.draft(token, hidden_row=hidden_row)
 
     def verify_and_accept(
@@ -136,10 +137,6 @@ class Gemma4SpeculativeAdapter:
         # logits scratch for the whole block, so this is a real requirement the
         # caller has to meet rather than something to work around.
 
-        # The verify reads the target at every drafted position. Row i is the
-        # target's distribution after draft[:i], so the row that decides draft[i]
-        # is row i -- and there is no row past the last draft token, because a
-        # block produces exactly as many rows as it has tokens.
         block = [int(token)] + [int(t) for t in draft]
         needed = len(block)
         # ``verification=True`` is the verify contract: under the runner's
@@ -168,10 +165,9 @@ class Gemma4SpeculativeAdapter:
         # row per position through `draft[-1]` inclusive.
         bonus = int(np.argmax(rows[agreed]))
 
-        # The verify appended the seed plus the whole draft; the seed was already
-        # in the sequence, so keeping `agreed` past start_position is exactly the
-        # accepted prefix.
-        self.runner.rewind(start_position + agreed)
+        # The seed had been sampled but not yet consumed at start_position.
+        # Leave the bonus unconsumed for the next cycle, just like the seed.
+        self.runner.rewind(start_position + 1 + agreed)
 
         cycle = Gemma4SpeculativeCycle(
             drafted=list(draft),
@@ -183,7 +179,7 @@ class Gemma4SpeculativeAdapter:
         self.cycles.append(cycle)
         return cycle
 
-    def run_cycle(self, token: int, *, hidden_row: int = -1) -> Gemma4SpeculativeCycle:
+    def run_cycle(self, token: int, *, hidden_row: int | None = None) -> Gemma4SpeculativeCycle:
         """One full cycle: draft from ``token``, then verify and accept."""
 
         start_position = self.runner.position

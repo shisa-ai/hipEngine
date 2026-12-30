@@ -5,7 +5,8 @@ This is a diagnostic, not a throughput benchmark. Each call starts from identica
 Conv/GDN state and the same live KV prefix; continuation rows are greedy teacher
 IDs. Width one uses the eager verifier (the native graph requires 2..8 rows).
 Widths alternate ascending/descending each repetition. Snapshot restore, warmup,
-prefill and teacher generation are outside the measured windows.
+prefill and teacher generation are outside the measured windows. Public AR and
+the teacher use the same prompt chunks with prefix reuse and drafting off.
 
 Prewarm this exact command without rocprofv3. Then repeat with cached builds and
 ROCTX_LIB pointing to librocprofiler-sdk-roctx.so under kernel/marker tracing.
@@ -45,7 +46,10 @@ def summarize_rows(rows):
     groups = defaultdict(list)
     for row in rows:
         groups[row['context'], row['width']].append(row)
-    return [dict(context=context, width=width, calls=len(group),
+    for group in groups.values():
+        if len({r['attention_mode'] for r in group}) != 1:
+            raise ValueError('cannot combine different attention schedules for one context and width')
+    return [dict(context=context, width=width, calls=len(group), attention_mode=group[0]['attention_mode'],
                  wall_ms_median=statistics.median(r['wall_ms'] for r in group),
                  wall_ms_min=min(r['wall_ms'] for r in group),
                  wall_ms_max=max(r['wall_ms'] for r in group),
@@ -55,6 +59,19 @@ def summarize_rows(rows):
                  readback_ms_median=statistics.median(r['readback_ms'] for r in group),
                  exact_all=all(r['exact'] for r in group))
             for (context, width), group in sorted(groups.items())]
+
+
+def prefill_reference(session, prompt, *, chunk_size):
+    """Replay the one-slot scheduler's uncached prompt slices, including a short tail."""
+    if not prompt or chunk_size < 1:
+        raise ValueError('a nonempty prompt and positive chunk size are required')
+    for start in range(0, len(prompt), chunk_size):
+        end = min(start + chunk_size, len(prompt))
+        result, = session.prefill_batch_native(
+            [prompt[start:end]], sessions=[session], full_prompt_lengths=[len(prompt)],
+            sample_output=end == len(prompt),
+        )
+    return int(result.token_id)
 
 
 @contextmanager
@@ -102,7 +119,9 @@ def run(args):
     from hipengine import LLM, SamplingParams
     from hipengine.benchmark.provenance import collect_artifact_provenance
     from hipengine.kernels.backends import hip_target_arch_environment
-    from hipengine.runtime.gguf_native_spec_cycle import verify_qwen35_gguf_native_b2_target
+    from hipengine.runtime.gguf_native_spec_cycle import (
+        native_target_attention_mode, verify_qwen35_gguf_native_b2_target,
+    )
     from hipengine.speculative import native_cycle_graph  # noqa: F401
 
     widths = tuple(int(x) for x in args.widths.split(','))
@@ -117,10 +136,13 @@ def run(args):
     completed = False
     artifact = dict(schema=1, kind='qwen38_verifier_width_profile', status='diagnostic',
                     performance_claim=False, rows=rows, public_checks=checks, ar_step_rows=ar_rows)
+    llm = LLM(args.model, backend=args.backend, max_sequence_length=maximum,
+              max_active_requests=1, execution_profile=args.execution_profile, kv_storage='bf16',
+              prefix_cache='off')
     compiler_path = os.environ.get('HIPENGINE_COMPILER_VERSION_FILE')
     artifact['provenance'] = collect_artifact_provenance(
         repo_root=ROOT, configured_backend=args.backend, model_path=args.model,
-        quant='Q4_K_M', kv_dtype='bf16', command=[sys.executable, *sys.argv],
+        quant=llm.resolved_quant, kv_dtype='bf16', command=[sys.executable, *sys.argv],
         environment={k: v for k, v in os.environ.items() if k.startswith(('HIPENGINE_', 'ROCTX_'))},
         hipcc_version=Path(compiler_path).read_text() if compiler_path else None,
         timing_protocol='fixed-prefix sync-bounded verify; excludes restore/warmup/prefill',
@@ -130,8 +152,6 @@ def run(args):
     artifact['protocol'] = dict(contexts=contexts, widths=widths, repetitions=args.repetitions,
                                 capture_layers=layers, order='alternating forward/reverse widths',
                                 one_row_route='eager verifier; native graph only supports 2..8 rows')
-    llm = LLM(args.model, backend=args.backend, max_sequence_length=maximum,
-              max_active_requests=1, execution_profile=args.execution_profile)
     try:
         llm.prepare(max_sequence_length=maximum)
         owner = llm._get_text_generator()
@@ -142,15 +162,19 @@ def run(args):
                                    manifest=llm.execution_profile_manifest)
         for context in contexts:
             prompt = (seed * ((context + len(seed) - 1) // len(seed)))[:context]
-            params = SamplingParams(temperature=0, max_tokens=max(widths) + 1, ignore_eos=True)
+            params = SamplingParams(temperature=0, max_tokens=max(widths) + 1, ignore_eos=True,
+                                    speculative_mtp=False)
             public = llm.generate_detailed([prompt], params)[0]
+            policy = llm.live_loop_snapshot()['loop']['scheduler_policy']
+            chunk_size = int(policy['prefill_chunk_tokens'])
+            artifact['protocol'].update(prefill_chunk_tokens=chunk_size, prefix_cache='off')
             with hip_target_arch_environment(owner.target_arch), owner._resident_session_scope(
                 shared_runner=owner._get_shared_runner(), pool_name='verifier_width_profile',
                 max_sequence_length=maximum,
             ) as (session, reused):
                 rt = session.runtime
                 session.reset()
-                root = int(session.prefill(prompt, use_bulk=True, return_logits=False).token_id)
+                root = prefill_reference(session, prompt, chunk_size=chunk_size)
                 artifact['session'] = dict(
                     target_verifier_production_q4_rowtile=session.target_verifier_production_q4_rowtile,
                     fp16_recurrent_state=session.runner.fp16_recurrent_state,
@@ -174,16 +198,17 @@ def run(args):
 
                     def call(width, label):
                         restore()
+                        mode = native_target_attention_mode(session, rows=width)
                         with markers.range(label):
                             start = time.perf_counter()
                             result = verify_qwen35_gguf_native_b2_target(
-                                session, teacher[:width], bulk_attention_mode='native',
+                                session, teacher[:width], bulk_attention_mode=mode,
                                 capture_layer_output_hidden=layers, capture_linear_state_rows=True,
                                 defer_linear_state_commit=True, fallback=True,
                             )
                             rt.device_synchronize()
                             elapsed = (time.perf_counter() - start) * 1000
-                        return dict(context=context, width=width, wall_ms=elapsed,
+                        return dict(context=context, width=width, wall_ms=elapsed, attention_mode=mode,
                                     graph=bool(session.last_native_spec_target_submitted),
                                     fallback_reason=session.last_native_spec_target_fallback_reason,
                                     capture_ms=session.last_native_spec_target_capture_ms,

@@ -480,6 +480,9 @@ class ModelStartup:
                     guidance,
                 )
                 self._fail("scratch_probe", exc, guidance=guidance)
+        if result is None and not failed_attempts:
+            _LOGGER.info("STARTUP_SCRATCH_PROBE: skipped; backend has no scratch probe")
+            return {"enabled": True, "status": "skipped", "reason": "backend_hook_unavailable"}
         check |= {"max_batch_size": width, "result": result}
         if reduction is not None:
             check |= {

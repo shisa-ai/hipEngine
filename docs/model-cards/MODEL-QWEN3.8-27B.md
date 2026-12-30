@@ -32,11 +32,12 @@ hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
   --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
 ```
 
-Requests use it by default, up to four at a time. They share its weights and
-one check of the target per cycle, and each takes about 220 MB for its own draft
-context. The shared check holds up to 4 GB while two or more are running; without
-that much memory they take turns. A request that arrives while
-four are running joins the ordinary AR batch instead of waiting, as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
+With DFlash2 configured, requests use it by default, up to four at a time.
+They share its weights and one target check per cycle. Each request needs
+about 220 MB for its own draft context. The shared check holds up to 4 GB while
+two or more requests run. With less memory they take turns. A fifth request
+joins the ordinary AR batch instead of waiting, as does one with
+`"speculative": false`, a grammar, `n` above 1 or INT8 KV.
 `"speculative": true` insists on it, and queues or fails rather than fall back.
 Startup loads the drafter. Sampling, penalties, thinking budgets, stops,
 logprobs, JSON mode and tool calls are supported: each verified position is
@@ -45,12 +46,17 @@ Greedy output can differ from AR at near-ties, and a seeded sample can differ
 where a draw lands on a probability boundary, because block and single-row
 target kernels round differently. Repeats of one request are exact.
 
-A prompt that continues an earlier one prefills only its new part, also when other
-conversations came between. The state is stored near the end of the prompt, at the
-end of the reply, and where an earlier prompt diverged, such as after a shared
-system prompt. Each stored state takes about 0.2 GiB, plus the K/V rows that the one
-before it lacks. All of them together stay within a quarter of the free memory, or
-`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES`. `--prefix-cache off` turns this off.
+A following turn resumes from the longest stored prefix that matches, even after
+other conversations. DFlash2 starts storing state at 128 tokens read by the
+target. The last token of a reply has been selected but not read yet, so a
+109-token prompt and a 17-token reply count as 125, not 126. That short turn
+will be read again. The provider can store state near the end of the prompt,
+at the end of the reply, and where an earlier prompt diverged, such as after a
+shared system prompt. Each stored state takes about 0.2 GiB, plus the K/V rows
+that the one before it lacks. The store normally budgets a quarter of free
+memory. It can use up to half to fit one full context, with a 32 GiB cap.
+`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` replaces this budget.
+`--prefix-cache off` disables reuse.
 `usage.prompt_tokens_details.cached_tokens` reports the reused tokens.
 Resuming rounds differently from one full prefill, as any other chunk split does.
 
@@ -62,7 +68,7 @@ four). The MTP head is faster for four short questions (45.8 against 40.7), for
 two or more long prompts, and for eight requests of any kind, so it is the default.
 Measured on a Radeon 8060S (`gfx1151`) in total tok/s with prompt reading.
 
-Without a drafter, the built-in MTP head drafts three tokens per cycle. A lone
+Without an external drafter, the built-in MTP head drafts three tokens per cycle. A lone
 greedy request drafts two more when the first three are likely right: 29.2
 against 27.9 tok/s. `--speculative-candidate-budget` fixes the depth instead.
 

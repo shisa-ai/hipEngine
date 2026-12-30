@@ -65,19 +65,28 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
                 assert got.generated_token_ids == want.generated_token_ids
                 assert got.finish_details == want.finish_details
                 assert got.finish_details.reasoning_tokens == 12 + len(close)
-            # A following turn resumes after the previous reply and answers as a cold run does.
-            encode = llm._get_text_generator().tokenize
-            native = llm._get_text_generator()._speculative_provider._native
-            turn = tuple(encode("List the planets and one fact about each. " * 12))
-            reply = llm.generate_speculative_detailed([turn], params)[0].generated_token_ids
-            turn = turn + tuple(reply) + tuple(encode("\nNow name the largest one."))
-            resumed = llm.generate_speculative_detailed([turn], params)[0]
-            cache = resumed.telemetry.diagnostics["prefix_cache"]
-            assert cache["reused_tokens"] == len(turn) - len(encode("\nNow name the largest one.")) - 1
-            native.prefix_cache.clear()
-            cold = llm.generate_speculative_detailed([turn], params)[0]
-            assert cold.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
-            assert resumed.generated_token_ids == cold.generated_token_ids
+            # Storage starts at 128 committed tokens. The last emitted token
+            # has not run through the target, so it is not in the checkpoint.
+            generator = llm._get_text_generator()
+            store = generator._speculative_provider._prompts
+            history = tuple(generator.tokenize("List the planets and one fact about each. " * 24))
+            question = tuple(generator.tokenize("\nNow name the largest one."))
+            for committed, expected in ((125, 0), (127, 0), (128, 128), (129, 129), (178, 178)):
+                store.clear()
+                first = history[:committed - params.max_tokens + 1]
+                reply = llm.generate_speculative_detailed([first], params)[0].generated_token_ids
+                assert len(first) + len(reply) - 1 == committed
+                turn = first + tuple(reply) + question
+                chunks = list(llm.stream_speculative_detailed(turn, params))
+                resumed = chunks[-1]
+                cache = resumed.telemetry.diagnostics["prefix_cache"]
+                assert cache["reused_tokens"] == expected
+                assert cache["prefilled_tokens"] == len(turn) - expected
+                store.clear()
+                cold = llm.generate_speculative_detailed([turn], params)[0]
+                assert cold.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+                assert resumed.generated_token_ids == cold.generated_token_ids
+                assert "".join(chunk.text for chunk in chunks) == cold.text
         # Closing the public iterator must retire its service child, even though
         # the target and draft caches remain available for subsequent requests.
         stream = llm.stream_speculative_detailed("Write a detailed story about a cat.",

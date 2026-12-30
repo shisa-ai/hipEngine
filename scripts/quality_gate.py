@@ -39,6 +39,7 @@ result with full-vocabulary ``logits``. Inkling GGUF uses a fresh text session
 per item and its profile's prompt block width instead. Muse Glimmer reuses its
 resident session and budgets graph creation by the remaining decode steps. Qwen
 hybrid GGUF acquires a session and prefills through the call serving makes.
+Gemma 4 uses its session interface over the selected profile's target runner.
 
 Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
 
@@ -477,9 +478,16 @@ class _Qwen35ForcingRunner:
 
 
 def forcing_runner(generator: Any) -> Any:
+    from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
     from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
     from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 
+    if isinstance(generator, Gemma4GGUFGenerator):
+        from hipengine.runtime.gemma4_session import Gemma4ResidentSession
+
+        return Gemma4ResidentSession(
+            generator._ensure_runner(), backend=generator.backend, target_arch=generator.target_arch,
+        )
     if isinstance(generator, MuseGlimmerGGUFGenerator):
         return _MuseForcingRunner(generator)
     if isinstance(generator, Qwen35GGUFBringupGenerator):

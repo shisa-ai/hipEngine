@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261221T075249.634158Z-lhl-nemochonk-mtp-dedup-a627c0.md",
+  "sha256": "ab47d4537c5375ba2365c9c7218d89c1a70b439ef93b30fa8d947a5db230ccdf",
+  "defects": [
+    "incomplete_frontmatter"
+  ],
+  "reason": "The transposed commit_base field records the parent of the introducing commit.",
+  "base_commit": "d49bc314a15514b105f3cde8298467a6ba1bae0f",
+  "superseded_by": "worklog/entries/20261229T180600.132742Z-lhl-historical-schema-december-d549a8.md"
+}

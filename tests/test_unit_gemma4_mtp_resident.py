@@ -97,6 +97,8 @@ def _driver(capacity=4):
         config=SpeculativeProviderConfig(provider="gemma4_mtp", draft_model="unused", candidate_budget=3),
         drafter=drafter)
     generator._speculative_provider = provider
+    # EngineService consults the provider via the real generator's delegated capability.
+    generator.speculative_capabilities = provider.capabilities
     resident = Gemma4ResidentModelRunner(generator, capacity=capacity)
     resident._workspace = _Workspace()
     resident._available = [_ResidentFakeRunner() for _ in range(capacity)]
@@ -271,6 +273,56 @@ def test_mtp_int8_fails_by_capability_without_leaking_registration():
         driver.submit_speculative_detailed(replace(_request(5), kv_storage="int8_per_token_head"))
     assert resident.active_request_ids == ()
     assert len(resident._available) == 4
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_resident_service_streams_committed_text_before_the_terminal_result(draft):
+    driver, resident = _driver()
+    request = _request(3, 12, logprobs=True, top_logprobs=2)
+    service = EngineService(driver)
+    try:
+        if draft:
+            chunks = list(service.stream_speculative_mtp_detailed(request))
+            output = service.generate_speculative_mtp_detailed(request)[0]
+        else:
+            chunks = list(service.stream_detailed(request))
+            output = service.generate_detailed(request)[0]
+    finally:
+        service.close()
+    assert bool(resident._proposal_widths) == draft
+    assert chunks[0].text and chunks[0].finish_details is None
+    assert chunks[0].telemetry.decode_state.phase != 'done'
+    assert sum(bool(chunk.text) for chunk in chunks) > 1
+    assert ''.join(chunk.text for chunk in chunks) == output.text
+    assert tuple(log for chunk in chunks for log in chunk.token_logprobs) == output.token_logprobs
+    assert chunks[-1].finish_details == output.finish_details
+    assert chunks[-1].generated_token_ids == output.generated_token_ids
+
+
+@pytest.mark.parametrize("draft", [True, False])
+@pytest.mark.parametrize("width", [1, 2])
+def test_stop_after_gemma_byte_fallback_preserves_the_last_visible_character(draft, width):
+    from hipengine.tokenization.gguf import Gemma4GGUFTokenizer
+
+    ids = _greedy_reference(3, 8)
+    tokens = [str(i) for i in range(_VOCAB)]
+    types = [1] * _VOCAB
+    for token, byte in zip(ids[:2], ("<0xC3>", "<0xA9>")):
+        tokens[token] = byte
+        types[token] = 6
+    driver, resident = _driver()
+    resident.generator.tokenizer = Gemma4GGUFTokenizer(tokens, (), types)
+    stop = tuple(ids[2:2 + width])
+    request = _request(3, 8, stop_token_sequences=(stop,))
+    service = EngineService(driver)
+    try:
+        stream = service.stream_speculative_mtp_detailed if draft else service.stream_detailed
+        chunks = list(stream(request))
+    finally:
+        service.close()
+    assert ''.join(chunk.text for chunk in chunks) == 'é'
+    assert chunks[-1].finish_details.stop_sequence == stop
+    assert chunks[-1].generated_token_ids == tuple(ids[:2 + width])
 
 
 @pytest.mark.parametrize("stop_at", [1, 3, 7])

@@ -545,9 +545,11 @@ small: the server then reports an out-of-memory error.
 
 Set the length with `--max-context-tokens`, or `max_sequence_length` in Python.
 Without it, Qwen GGUF models take the longest context that fits, as described
-above. Other models take their published length if its history fits in half of
-the memory left after the weights and 4 GiB, and a shorter one if not. Each
-model also has a minimum, from 4,096 to 32,768 tokens.
+above. [NemoChonk Flash](model-cards/MODEL-NEMOCHONK-FLASH.md#what-stays-in-memory)
+sizes the shared cache and request slots together, including rollback state
+and any draft or vision weights. Other models take their published length if
+its history fits in half the memory left after the weights and 4 GiB, and a
+shorter one if not. Each model also has a minimum, from 4,096 to 32,768 tokens.
 
 **Qwen4-35B-A3B with 262,144 tokens on a 24 GB card.** Use the `UD-IQ3_XXS`
 quantization; `UD-Q4_K_XL` leaves almost no room for context.
