@@ -411,7 +411,7 @@ def test_qwen4_exp_engine_loop_prefills_arrivals_while_decoding() -> None:
     # The engine-wide default ``protect_decode`` drains an active request
     # before it prefills an arrival, and ``fair`` still prefilled one request
     # to completion before the next. The generator declares the token-budget
-    # round (prefill chunks rotate across requests, decode runs every round)
+    # round (a chunk of the shortest prompt, and decode in every round)
     # with its own chunk as the prefill budget; explicit env knobs still win.
     from hipengine.generation.engine_loop import EngineLoopConfig
     from hipengine.llm import _engine_loop_config_with_generator_defaults
@@ -422,7 +422,6 @@ def test_qwen4_exp_engine_loop_prefills_arrivals_while_decoding() -> None:
             "prefill_decode_policy": "token_budget",
             "max_prefill_chunk_tokens": _FakeRunner.prefill_chunk_size,
             "round_prefill_token_budget": _FakeRunner.prefill_chunk_size,
-            "decode_prefill_token_budget": _FakeRunner.prefill_chunk_size,
             "round_decode_row_budget": 32,
         }
         base = EngineLoopConfig()

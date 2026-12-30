@@ -878,8 +878,7 @@ round runs one prefill segment and one decode step for every decoding request.
 The segment goes to the shortest rest of a prompt. A prompt that has begun only
 gives way to one of less than half its rest, and every fourth segment belongs to
 the request that waits the longest. Idle prefill keeps the runner's
-large-chunk budget. While decode is due, Flash-Next uses up to 1,024 prompt tokens
-per chunk in the same prepared workspace and returns at a completed-layer
+large-chunk budget, also while decode is due. Then it returns at a completed-layer
 boundary after about 150 ms of prefill work, or at the end of the chunk if that
 comes within about 400 ms. Unfinished chunks keep their state
 and resume on a later round. A layer cannot be interrupted, so this is time
