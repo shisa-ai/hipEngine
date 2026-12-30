@@ -2361,25 +2361,25 @@ class Qwen4ExpGGUFBatchRunner:
                 self.ple_state.prepare(plan.slots)
         replay = getattr(self, '_step_replay', None)
         mode = None
-        if (replay is not None and owner_plans.reuse_single and self.state_slots == 1
+        if (replay is not None and owner_plans.reuse_single
                 and self._graphs is not None and self._graphs.enabled):
             from hipengine.runtime.qwen4_exp_step_replay import capture_mode, capture_span
-            position = int(position_host[0])
-            mode = capture_mode(self.index_states, position)
+            position, slot = int(position_host[0]), plan.slots[0]
+            mode = capture_mode(self.index_states, position, slot)
             if mode is not None:
                 policy = (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
                           self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
                           self.router_producer_variant, self.selection.split_sparse)
                 # Pool capacity is page-rounded and can overstate the request budget.
-                remaining = capture_span(position, self._admissions[0].requested_end, mode,
+                remaining = capture_span(position, self._admissions[slot].requested_end, mode,
                                          self.index_states[0].dense_equivalent_limit)
-                if not replay.can_run(mode, policy, remaining):
+                if not replay.can_run(mode, policy, remaining, slot):
                     mode = None
         if mode is None:
             self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
         else:
             replay.run(self.index_states, position, mode, policy,
-                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True))
+                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True), slot=slot)
 
     def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None,
                         *, chain_residuals: bool = False, checking: bool = False) -> None:

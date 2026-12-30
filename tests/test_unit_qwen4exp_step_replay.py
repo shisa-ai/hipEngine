@@ -1,4 +1,4 @@
-"""One-slot replay owns its queue and advances host mirrors only once."""
+"""Replay of a single row owns its queue and advances host mirrors only once."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,7 +25,7 @@ def test_capture_mode_requires_current_pool(position, pooled, expected):
 
 @pytest.mark.parametrize('slots,injected,override,expected', [
     (1, True, None, 'pm4'), (1, True, 'hipgraph', None), (1, True, 'aql', 'aql'),
-    (2, True, None, None), (1, False, None, None),
+    (8, True, None, 'pm4'), (1, False, None, None),
 ])
 def test_transport_policy(monkeypatch, slots, injected, override, expected):
     monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
@@ -44,11 +44,15 @@ def test_transport_policy(monkeypatch, slots, injected, override, expected):
 def test_capture_budget_is_per_mode_and_policy(remaining, expected):
     owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4', min_capture_steps=96)
     assert owner.can_run(False, (), remaining) is expected
-    owner.entries[False, ()] = Mock()
+    owner.entries[False, (), 0] = Mock()
     assert owner.can_run(False, (), 1)
     assert not owner.can_run(False, ('changed',), 1)
     assert not owner.can_run(True, (), 1)
     assert owner.can_run(True, (), remaining) is expected
+    # A short context is recorded for every slot at once, a long one for each.
+    assert owner.can_run(False, (), 1, 5)
+    owner.entries[True, (), 5] = Mock()
+    assert owner.can_run(True, (), 1, 5) and not owner.can_run(True, (), 1, 4)
 
 
 @pytest.mark.parametrize('position,end,sparse,expected', [
@@ -89,8 +93,27 @@ def test_only_a_kind_of_check_that_comes_often_is_recorded(monkeypatch):
     often = [owner.pays(True, 'five rows') for _ in range(replay.VERIFY_CAPTURE_CHECKS)]
     assert often == [False] * (replay.VERIFY_CAPTURE_CHECKS - 1) + [True]
     assert not owner.pays(True, 'two rows') and not owner.pays(False, 'five rows')
-    owner.entries[False, 'two rows'] = Mock()  # Recorded before: replayed from the first check.
+    owner.entries[False, 'two rows', 0] = Mock()  # Recorded before: replayed from the first check.
     assert owner.pays(False, 'two rows')
+
+
+def test_each_slot_has_its_own_cursors(monkeypatch):
+    monkeypatch.setattr(replay, 'create_graph_submission_context', lambda **kw: Mock())
+    monkeypatch.setattr(replay, 'create_graph_submission', lambda **kw: Mock())
+    owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4')
+    ix = index(14, 3)
+    ix.cursor_host, ix.pooled_count_host = [2, 14], [0, 3]
+    assert replay.capture_mode([ix], 14) is None and replay.capture_mode([ix], 14, 1) is True
+    captured = []
+
+    def capture(stream):
+        captured.append(stream)
+        ix.cursor_host[1] += 1
+
+    owner.run([ix], 14, True, (), capture, slot=1)
+    owner.run([ix], 15, True, (), capture, slot=1)
+    assert len(captured) == 1 and ix.cursor_host == [2, 16] and ix.pooled_count_host == [0, 4]
+    assert set(owner.entries) == {(True, (), 1)}
 
 
 def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypatch):

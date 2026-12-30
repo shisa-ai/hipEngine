@@ -1,7 +1,9 @@
-"""Retained one-slot Qwen4 decode, from the first layer through logits.
+"""Retained Qwen4 decode of one request, from the first layer through logits.
 
 Embeddings and packed metadata are published before replay. The captured
 kernels only reference runner-owned allocations, never a request's host data.
+The slot of the request comes from those tables, except for its index keys:
+once attention is sparse, a recording holds for one slot.
 """
 from __future__ import annotations
 
@@ -77,8 +79,8 @@ def verify_replay_plan(runner, start, rows):
 
 
 def create_step_replay(batch, *, min_capture_steps: int = 0):
-    """Capture only fixed, single-slot bindings with ordered attention scratch."""
-    if batch.state_slots != 1 or batch.selection.ordered_c1_workspace is None:
+    """Capture only fixed bindings with ordered attention scratch, for steps of a single row."""
+    if batch.selection.ordered_c1_workspace is None:
         return None
     layers = (*batch.gdn_bindings.values(), *batch.qsa_bindings.values())
     if any(layer.attention_gr.inject is None or layer.ffn_gr.inject is None for layer in layers):
@@ -97,11 +99,11 @@ def capture_span(position: int, end: int | None, sparse: bool, dense_limit: int)
     return (end if sparse else min(end, dense_limit)) - position
 
 
-def capture_mode(indices, position: int) -> bool | None:
-    """Return dense (False), sparse (True), or segmented (None) for a step."""
+def capture_mode(indices, position: int, slot: int = 0) -> bool | None:
+    """Return dense (False), sparse (True), or segmented (None) for a step of ``slot``."""
     mode = None
     for ix in indices:
-        if ix.cursor_host[0] != position:
+        if ix.cursor_host[slot] != position:
             return None
         blocks, tail = divmod(position + 1, ix.compression_ratio)
         sparse = blocks > ix.block_budget
@@ -109,14 +111,14 @@ def capture_mode(indices, position: int) -> bool | None:
             return None
         # Import and the dense-to-sparse transition may require pooling many
         # blocks. The replay kernel can only publish the just-completed one.
-        if sparse and (blocks > ix.complete_blocks or ix.pooled_count_host[0] != blocks - int(not tail)):
+        if sparse and (blocks > ix.complete_blocks or ix.pooled_count_host[slot] != blocks - int(not tail)):
             return None
         mode = sparse
     return mode
 
 
 class StepReplay:
-    """One persistent transport context with one generation per attention mode."""
+    """One persistent transport context with one generation per attention mode, and per slot in sparse mode."""
 
     def __init__(self, runtime, backend: str, transport: str, *, min_capture_steps: int = 0):
         self.runtime = runtime
@@ -131,11 +133,15 @@ class StepReplay:
         self.checks = Counter()
         self.tap_key = None
 
-    def can_run(self, sparse, policy, remaining: int) -> bool:
-        return remaining >= self.min_capture_steps or (sparse, policy) in self.entries
+    @staticmethod
+    def _key(sparse, policy, slot: int) -> tuple:
+        return sparse, policy, slot if sparse else 0
 
-    def run(self, indices, position, sparse, policy, execute):
-        key = sparse, policy
+    def can_run(self, sparse, policy, remaining: int, slot: int = 0) -> bool:
+        return remaining >= self.min_capture_steps or self._key(sparse, policy, slot) in self.entries
+
+    def run(self, indices, position, sparse, policy, execute, *, slot: int = 0):
+        key = self._key(sparse, policy, slot)
         if key not in self.entries:
             if self.stream is None:
                 self.stream = self.runtime.stream_create(nonblocking=True)
@@ -174,16 +180,16 @@ class StepReplay:
         # Never retry an issued native step: the runner poisons the slot on
         # failure. Only successful replay needs an explicit host-side append.
         for ix in indices:
-            ix.cursor_host[0] = position + 1
+            ix.cursor_host[slot] = position + 1
             if sparse:
                 ix.reuse_attention_positions_after_append()
-                ix.pooled_count_host[0] = (position + 1) // ix.compression_ratio
+                ix.pooled_count_host[slot] = (position + 1) // ix.compression_ratio
         self.replays += 1
         return self.outputs[key]
 
     def pays(self, sparse, policy) -> bool:
         """Whether this kind of draft check is there to replay, or comes often enough to record it."""
-        key = sparse, policy
+        key = self._key(sparse, policy, 0)
         self.checks[key] += 1
         return key in self.entries or self.checks[key] >= VERIFY_CAPTURE_CHECKS
 

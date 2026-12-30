@@ -73,3 +73,42 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
     after = memory_stats()
     for key in ('current_allocated_bytes', 'active_allocations'):
         assert after[key] == before[key]
+
+
+def test_a_lone_request_replays_in_any_slot(hip_test_target_arch, monkeypatch):
+    """Short, long, and across the change to sparse attention; steps of two requests lie in between."""
+
+    target = os.getenv('QWEN4_TEST_TARGET')
+    if hip_test_target_arch not in ('gfx1100', 'gfx1151') or not target:
+        pytest.skip('requires gfx1100 or gfx1151 and QWEN4_TEST_TARGET')
+    monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
+    with closing(LLM(target, backend=f'hip_{hip_test_target_arch}', kv_storage='bf16', max_sequence_length=4352,
+                     max_active_requests=3, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True)
+        llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
+        batch = llm._get_text_generator()._resident_model_runner._ar_batch.runner
+        replay = batch._step_replay
+        assert batch.state_slots == 3 and replay is not None
+
+        def run(prompt):
+            return llm.generate_detailed([prompt], params)[0].generated_token_ids
+
+        prompts = [tuple(100 + i % 1000 for i in range(length)) for length in (512, 2045, 4096)]
+        batch._step_replay = None
+        expected = [run(prompt) for prompt in prompts]
+        batch._step_replay = replay
+        for slot in (0, 1):
+            # Whoever holds the first slot sends the request to the second.
+            other = batch.admit(0, positions=64) if slot else None
+            for prompt, tokens in zip(prompts, expected, strict=True):
+                before = replay.replays
+                assert run(prompt) == tokens
+                assert replay.replays - before > 100
+            if other is not None:
+                batch.release(0, other)
+        assert {(sparse, at) for sparse, _, at in replay.entries} == {(False, 0), (True, 0), (True, 1)}
+        # Two requests share steps of two rows, which are not recorded. A lone one after them replays again.
+        before = replay.replays
+        assert all(len(out.generated_token_ids) == 129 for out in llm.generate_detailed(prompts[:2], params))
+        assert replay.replays - before < 20
+        assert run(prompts[0]) == expected[0] and replay.replays - before > 100

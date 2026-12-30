@@ -886,9 +886,13 @@ class Qwen4ExpBatchQsaIndexState:
             if self.capture_step:
                 # Replay crosses compression boundaries. Neither the destination
                 # offset nor the decision to pool may be baked into the graph.
+                blocks_before = slot * self.complete_blocks
                 qwen4_exp_qsa_pool_norm_rope_f32(
-                    self.raw_keys.ptr, self.member_indices.ptr, self.block_starts.ptr,
-                    norm, self.pooled_keys.ptr, self.complete_blocks, self.compression_ratio,
+                    self.raw_keys.ptr,
+                    self.member_indices.ptr + blocks_before * self.compression_ratio * DType.INT32.itemsize,
+                    self.block_starts.ptr + blocks_before * DType.INT64.itemsize, norm,
+                    self.pooled_keys.ptr + blocks_before * self.index_dim * DType.FP32.itemsize,
+                    self.complete_blocks, self.compression_ratio,
                     self.index_dim, rotate, theta_value, eps_value,
                     position_ptr=self.attention.active.position.ptr, stream=stream, runtime=self.runtime,
                 )
