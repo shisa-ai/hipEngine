@@ -168,9 +168,10 @@ artifacts become the next baseline; update the paths above.
 for quiet cross-shape regressions after a kernel or dispatch change. It runs
 quantized-linear decode/prefill shapes, full-attention decode, GDN operators,
 and an optional short c1/c4 serving load; each group is measured best-of-two
-with a clock-ramp warmup and a minimum sample window. Kernel groups use an 8%
-tolerance and serving groups 6%. A metric that looks worse is re-measured once
-(best-of-two again) and fails only if it is still over tolerance.
+with a clock-ramp warmup, a brief device-memory copy warmup that pins the memory
+clock out of its idle DPM state, and a minimum sample window. Kernel groups use
+an 8% tolerance and serving groups 6%. A metric that looks worse is re-measured
+once (best-of-two again) and fails only if it is still over tolerance.
 
 Baselines live in `benchmarks/perf-baselines/<gpu-slug>.json`, keyed by GPU
 architecture and device name; serving metric keys also carry the model slug

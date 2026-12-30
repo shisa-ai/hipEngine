@@ -110,6 +110,35 @@ def _bench_us(
     return elapsed / calls * 1e6
 
 
+def _warm_memory_clock(
+    runtime: Any, *, duration_ms: float = 200.0, size_bytes: int = 64 << 20
+) -> None:
+    """Raise the device memory clock out of its idle DPM state before timing.
+
+    Short kernels such as rows-1 Q8 decode are memory-bound, and on gfx1100 a
+    cold process can sit at the lower memory DPM level for the whole run.  A
+    brief device-to-device copy loop pins the memory clock high so the saved
+    baseline and a later check measure the same state.
+    """
+
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.core.memory import free, malloc
+
+    first = second = None
+    try:
+        first = malloc(size_bytes, runtime=runtime)
+        second = malloc(size_bytes, runtime=runtime)
+        started = time.perf_counter()
+        while (time.perf_counter() - started) * 1000.0 < duration_ms:
+            runtime.memcpy(second.ptr, first.ptr, size_bytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+            runtime.device_synchronize()
+    finally:
+        if first is not None:
+            free(first, runtime=runtime)
+        if second is not None:
+            free(second, runtime=runtime)
+
+
 def _upload(array: np.ndarray, runtime: Any) -> tuple[Any, np.ndarray]:
     from hipengine.core.memory import copy_host_to_device, host_array_ptr, malloc
 
@@ -821,6 +850,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise PerfBaselineError("tolerances must be non-negative and finite")
 
             def measure(groups: Sequence[str] | None) -> dict[str, Any]:
+                _warm_memory_clock(runtime)
                 chosen = selected if groups is None else list(groups)
                 merged: dict[str, Any] = {}
                 for group in chosen:

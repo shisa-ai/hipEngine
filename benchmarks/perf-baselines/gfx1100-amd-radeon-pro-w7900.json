@@ -1,5 +1,5 @@
 {
-  "commit": "1c180602471fa89fa57487f3fd51109962aa7d03",
+  "commit": "2128e6e67112daf0e96e9fc1715737c8dde01b05",
   "created_at": "2026-12-26T16:34:27Z",
   "gpu": {
     "arch": "gfx1100",
@@ -22,7 +22,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 213.84599998176176
+      "value": 209.42145007817695
     },
     "attention.full_decode.rows64.ctx2048.us": {
       "group": "attention.full_decode",
@@ -39,7 +39,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 2124.0997502900427
+      "value": 2056.4777514664456
     },
     "gdn.recurrent_prefill_f32.us": {
       "group": "gdn",
@@ -55,7 +55,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 48.062027781270444
+      "value": 45.1857981845803
     },
     "gdn.rmsnorm_gate_bf16.us": {
       "group": "gdn",
@@ -70,7 +70,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 9.700266539137093
+      "value": 7.132095215894596
     },
     "linear.q4_k.decode.rows1.2048x2048.us": {
       "group": "linear.q4_k.decode",
@@ -85,7 +85,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 23.854599996758182
+      "value": 21.845334145821564
     },
     "linear.q4_k.decode.rows16.2048x2048.us": {
       "group": "linear.q4_k.decode",
@@ -100,7 +100,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 273.6902083900835
+      "value": 283.1949994692372
     },
     "linear.q4_k.decode.rows4.2048x2048.us": {
       "group": "linear.q4_k.decode",
@@ -115,7 +115,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 71.94640000105008
+      "value": 76.58214237766737
     },
     "linear.q8_0.decode.rows1.2048x2048.us": {
       "group": "linear.q8_0.decode",
@@ -130,7 +130,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 11.184959820249267
+      "value": 9.101791669229936
     },
     "linear.q8_0.decode.rows2.2048x2048.us": {
       "group": "linear.q8_0.decode",
@@ -145,7 +145,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 12.480699507589224
+      "value": 10.965215087394583
     },
     "linear.q8_0.decode.rows4.2048x2048.us": {
       "group": "linear.q8_0.decode",
@@ -160,7 +160,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 16.62529802591675
+      "value": 15.146535138011954
     },
     "linear.q8_0.decode.rows8.2048x2048.us": {
       "group": "linear.q8_0.decode",
@@ -175,7 +175,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 24.221983655409602
+      "value": 23.167687942515368
     },
     "linear.q8_0.prefill.rows16.2048x2048.us": {
       "group": "linear.q8_0.prefill",
@@ -190,7 +190,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 43.153120689033855
+      "value": 40.696993575341274
     },
     "linear.q8_0.prefill.rows2048.2048x2048.us": {
       "group": "linear.q8_0.prefill",
@@ -205,7 +205,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 751.4758527737713
+      "value": 912.915393460675
     },
     "linear.q8_0.prefill.rows512.2048x2048.us": {
       "group": "linear.q8_0.prefill",
@@ -220,7 +220,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 196.77629998813455
+      "value": 193.43980776074415
     },
     "linear.q8_0.prefill.rows64.2048x2048.us": {
       "group": "linear.q8_0.prefill",
@@ -235,7 +235,7 @@
       },
       "tolerance": 0.08,
       "unit": "us",
-      "value": 80.28068750718376
+      "value": 94.64144823141396
     }
   },
   "schema": "hipengine.perf_regression_baseline.v1",
@@ -243,5 +243,9 @@
     "e2e": 0.06,
     "kernel": 0.08
   },
-  "updated_at": "2026-12-26T18:28:45Z"
+  "toolchain": {
+    "compiler_version": "AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)",
+    "hipcc_version": "HIP version: 7.17.26434-0000000"
+  },
+  "updated_at": "2026-12-30T10:57:26Z"
 }
