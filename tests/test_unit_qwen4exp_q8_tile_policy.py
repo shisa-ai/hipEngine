@@ -662,7 +662,7 @@ def test_a_suspended_resumable_prefill_keeps_its_pair_and_restores_the_caller() 
         with runner_module._qwen4_exp_q8_tile_scope(runner):
             for _ in range(2):
                 inside.append(q8.current_wmma_tile_policy())
-                yield None
+                yield 1
             return SimpleNamespace(token_id=7)
 
     runner._prefill_chunked_steps = steps

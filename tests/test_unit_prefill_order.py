@@ -58,6 +58,27 @@ def test_short_prompts_do_not_hold_up_a_long_one_for_good():
     assert order.count(long) == 10 and max(b - a for a, b in zip(places, places[1:])) <= 4
 
 
+def test_several_long_prompts_end_in_the_order_they_came_beside_short_ones():
+    """The oldest gets every fourth turn until it is done, then the next. In rotation all three would end last."""
+
+    scheduler, longs = _scheduler(40, 44, 40)
+    requests, order, ended = scheduler.active_batch.requests, [], {}
+    while len(ended) < 3:
+        while sum(requests[i].remaining_prefill > 0 for i in requests if i not in longs) < 2:
+            scheduler.submit([1] * 4, max_new_tokens=1)
+            assert scheduler.admit_pending()
+        order += _turns(scheduler, 1)
+        if order[-1] not in longs:
+            scheduler.active_batch.finish(order[-1])
+            scheduler.active_batch.reclaim(order[-1])
+        elif not requests[order[-1]].remaining_prefill:
+            ended[order[-1]] = len(order)
+    assert list(ended) == longs
+    # 10, 11 and 10 pieces, each in the fourth turn at the latest, and the short ones went in between.
+    assert all(end <= most for end, most in zip(ended.values(), (40, 84, 124), strict=True))
+    assert sum(request_id not in longs for request_id in order) > len(order) / 2
+
+
 def test_a_request_that_ended_before_its_prompt_was_read_gets_no_turn():
     scheduler, (a, b) = _scheduler(12, 12)
     scheduler.active_batch.finish(a)
