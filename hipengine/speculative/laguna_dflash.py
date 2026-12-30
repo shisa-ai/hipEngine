@@ -72,6 +72,10 @@ from hipengine.speculative.dflash_drafter import (
     project_laguna_dflash_target_hidden_bf16,
 )
 
+# Prompt rows per step. Other requests wait for a step, so it is no wider than
+# the slice that the scheduler hands to plain requests.
+_PROMPT_ROWS = 1024
+
 
 @dataclass(frozen=True)
 class LagunaDFlashDraftResult:
@@ -157,13 +161,13 @@ class LagunaDFlashCaptureOwner:
     def nbytes(self) -> int:
         return sum(buffer.nbytes for buffer in self.buffers)
 
-    def prefix_tensors(self, rows: int) -> tuple[Tensor, ...]:
-        """Return non-owning leading-row views for accepted-prefix commit."""
+    def prefix_tensors(self, rows: int, *, start: int = 0) -> tuple[Tensor, ...]:
+        """Return non-owning views of ``rows`` rows, the leading ones by default."""
 
-        count = self._validate_prefix_rows(rows)
+        count = self._validate_prefix_rows(start + rows) - start
         return tuple(
             Tensor.from_handle(
-                tensor.ptr,
+                tensor.ptr + start * self.hidden_size * DType.BF16.itemsize,
                 (count, self.hidden_size),
                 tensor.dtype,
                 tensor.device,
@@ -407,6 +411,19 @@ class LagunaDFlashResidentDrafter:
             if self.kv_cache.pending_positions:
                 self.kv_cache.discard_rows()
             raise
+
+    @property
+    def context_window(self) -> int:
+        """The last rows of context that a draft can see."""
+
+        return max(self.config.sliding_windows)
+
+    def skip_context(self, rows: int) -> None:
+        """Pass over context rows. A whole window must follow before the next draft."""
+
+        self._check_open()
+        assert self.kv_cache is not None
+        self.kv_cache.skip_rows(rows)
 
     def reset_state(self) -> None:
         """Reset projected draft context while retaining weights and addresses."""
@@ -1054,9 +1071,12 @@ class LagunaDFlashResidentCycle:
         self.request_id = int(request_id)
         self._closed = False
         self._failed = False
-        self.prefill_chunk_size = min(target.prefill_chunk_size, drafter.max_append_rows)
+        self.prefill_chunk_size = min(target.prefill_chunk_size, _PROMPT_ROWS)
         # Copies share a check with the root and may outgrow the drafter's chain.
-        self.max_copied = min(max(drafter.candidate_budget, COPIED_DRAFTS), self.prefill_chunk_size - 1)
+        self.max_copied = min(
+            max(drafter.candidate_budget, COPIED_DRAFTS),
+            min(self.prefill_chunk_size, drafter.max_append_rows) - 1,
+        )
         with ExitStack() as cleanup:
             self._context_capture = drafter.allocate_captures(rows=self.prefill_chunk_size)
             cleanup.callback(self._context_capture.free)
@@ -1090,9 +1110,14 @@ class LagunaDFlashResidentCycle:
         self,
         token_ids: Sequence[int],
         *,
+        more: int = 0,
         stream: int = 0,
     ) -> LagunaEagerTokenResult:
-        """Seed both contexts in bounded chunks, consuming every post-layer tap."""
+        """Seed both contexts in bounded chunks.
+
+        The drafter gets only the rows it can still see after the prompt, of
+        which ``more`` tokens follow in later calls.
+        """
 
         self._check_open()
         tokens = tuple(int(value) for value in token_ids)
@@ -1106,16 +1131,24 @@ class LagunaDFlashResidentCycle:
                 chunk = tokens[start : start + self.prefill_chunk_size]
                 rows = len(chunk)
                 first = self.target.position + 1
+                after = len(tokens) - start - rows + more
+                unseen = min(rows, max(0, rows + after - self.drafter.context_window))
                 result = self.target.prefill(
-                    chunk, capture_rows=self._context_capture.prefix_targets(rows), stream=stream,
+                    chunk,
+                    capture_rows=None if unseen == rows else self._context_capture.prefix_targets(rows),
+                    stream=stream,
                 )
                 if result.position != first + rows - 1:
                     raise RuntimeError("Laguna target did not commit the entire prompt chunk")
-                self.drafter.append_target_hidden(
-                    self._context_capture.prefix_tensors(rows),
-                    positions=range(first, first + rows),
-                    stream=stream,
-                )
+                if unseen:
+                    self.drafter.skip_context(unseen)
+                for row in range(unseen, rows, self.drafter.max_append_rows):
+                    count = min(self.drafter.max_append_rows, rows - row)
+                    self.drafter.append_target_hidden(
+                        self._context_capture.prefix_tensors(count, start=row),
+                        positions=range(first + row, first + row + count),
+                        stream=stream,
+                    )
         except BaseException:
             self._fail_closed()
             raise

@@ -783,6 +783,23 @@ class LagunaKVCache:
         _copy_i64(self._row_position, parsed[0], self.runtime)
         self._pending_positions = parsed
 
+    def skip_rows(self, rows: int) -> None:
+        """Leave out rows that no later query will see.
+
+        A ring slot depends only on the position written to it. Once a whole
+        window of rows follows, the rings hold what they would hold without the
+        skip. The caller must append that window before it attends.
+        """
+
+        self._check_open()
+        if self._pending_positions:
+            raise RuntimeError("cannot skip rows while bulk positions are pending")
+        if any(state.attention_type != SLIDING_ATTENTION for state in self.layers):
+            raise ValueError("only a cache of sliding windows can skip rows")
+        if rows < 0 or self.position + rows >= self.context_length:
+            raise ValueError("skipped rows must be within the admitted context")
+        self.position += int(rows)
+
     def commit_rows(self) -> None:
         """Commit the currently prepared chunk after every layer has appended it."""
 

@@ -105,8 +105,9 @@ class _Cycle:
         self.closed = False
         self.index = 0
 
-    def prefill(self, token_ids):
+    def prefill(self, token_ids, *, more=0):
         self.events.append("prefill")
+        self.more = more
         self.target.position += len(tuple(token_ids))
         self.index = 1
         return SimpleNamespace(next_token_id=self.sequence[0], next_token_logit=1.0)
@@ -199,7 +200,7 @@ def test_laguna_dflash_children_are_private_and_bounded(tmp_path, monkeypatch):
     assert not sessions
     assert first.advance() is None
     assert events.count("prefill") == 1
-    assert first.prefilled == 3 and not first.generated
+    assert first.prefilled == 3 and first.cycle.more == 8 and not first.generated
     assert second.advance() is None
     assert second.prefilled == 3 and not second.generated
     assert sessions[0] is not sessions[1]

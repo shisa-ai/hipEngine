@@ -185,8 +185,9 @@ class _FakeCapture:
         self.buffers = tuple(SimpleNamespace(ptr=base + index * 0x100) for index in range(2))
         self.freed = False
 
-    def prefix_tensors(self, rows: int):
-        return tuple((rows, index) for index in range(2))
+    def prefix_tensors(self, rows: int, *, start: int = 0):
+        assert start + rows <= self.rows
+        return tuple((start, rows, index) for index in range(2))
 
     def prefix_targets(self, rows: int):
         return SimpleNamespace(rows=rows)
@@ -244,6 +245,7 @@ class _FakeDrafter:
         self._closed = False
         self.candidate_budget = 2
         self.max_append_rows = 3
+        self.context_window = 100
         self.committed_context_tokens = 5
         self.allocations = 0
         self.append_calls: list[tuple] = []
@@ -252,8 +254,12 @@ class _FakeDrafter:
         self.allocations += 1
         return _FakeCapture(rows, 0xA000 + self.allocations * 0x1000)
 
+    def skip_context(self, rows: int) -> None:
+        self.committed_context_tokens += rows
+
     def append_target_hidden(self, captures, *, positions, stream=0) -> None:
         parsed = tuple(positions)
+        assert parsed[0] == self.committed_context_tokens
         self.append_calls.append((captures, parsed, stream))
         self.committed_context_tokens = parsed[-1] + 1
 
@@ -288,32 +294,48 @@ def test_laguna_resident_cycle_requires_b_plus_one_append_capacity() -> None:
         LagunaDFlashResidentCycle(target, drafter)
 
 
-@pytest.mark.parametrize("target_rows,expected", [(2, [2, 2, 2, 1]), (3, [3, 3, 1]), (8, [3, 3, 1])])
-def test_prompt_chunks_append_every_tap_at_absolute_positions(target_rows, expected):
+@pytest.mark.parametrize("calls", [[7], [4, 3]])  # A whole prompt, or steps that tell what follows.
+@pytest.mark.parametrize("window", [100, 7, 5, 3, 1])
+@pytest.mark.parametrize("target_rows", [2, 3, 8])
+def test_the_drafter_gets_the_rows_it_can_still_see_at_absolute_positions(target_rows, window, calls):
     target = _FakeTarget()
     target.prefill_chunk_size = target_rows
     target._check_open = target._check_no_staged_verifier = lambda: None
     drafter = _FakeDrafter(target)
+    drafter.max_append_rows, drafter.context_window = 3, window
     executed = []
 
-    def execute(tokens, *, capture_rows, stream, **kwargs):
-        assert stream == 7 and capture_rows.rows == len(tokens)
-        executed.append(tuple(tokens))
+    def execute(tokens, *, capture_rows=None, capture_last=None, stream=0):
+        assert stream == 7 and capture_last is None
+        assert capture_rows is None or capture_rows.rows == len(tokens)
+        executed.append((target.position + 1, tuple(tokens), capture_rows is not None))
         target.position += len(tokens)
 
-    target._execute_rows = execute
+    def forward(token, *, captures, stream):
+        execute([token], stream=stream)
+        return SimpleNamespace(position=target.position, input_token_id=token, row_index=0)
+
+    target._execute_rows, target.forward_token = execute, forward
     target._project_rows_last = lambda **kw: SimpleNamespace(**kw)
     cycle = LagunaDFlashResidentCycle(target, drafter)
     addresses = cycle.address_signature()
-    result = cycle.prefill(range(10, 17), stream=7)
-    assert list(map(len, executed)) == expected
-    assert [token for chunk in executed for token in chunk] == list(range(10, 17))
-    assert [(taps, stream) for taps, _, stream in drafter.append_calls] == [
-        (((rows, 0), (rows, 1)), 7) for rows in expected
-    ]
-    assert [p for _, positions, _ in drafter.append_calls for p in positions] == list(range(5, 12))
-    assert result.position == target.position == drafter.committed_context_tokens - 1 == 11
-    assert result.input_token_id == 16 and result.row_index == 0
+    done = 0
+    for count in calls:
+        prompt = range(10 + done, 10 + done + count)
+        done += count
+        result = cycle.prefill(prompt, more=7 - done, stream=7)
+        assert target.position == drafter.committed_context_tokens - 1
+    assert [token for _, tokens, _ in executed for token in tokens] == list(range(10, 17))
+    seen = list(range(5, 12))[-window:]
+    assert [p for _, positions, _ in drafter.append_calls for p in positions] == seen
+    # Every row comes from the place where its own chunk put it.
+    for taps, positions, stream in drafter.append_calls:
+        first = next(at for at, tokens, _ in executed if at <= positions[0] < at + len(tokens))
+        assert taps == tuple((positions[0] - first, len(positions), index) for index in range(2)) and stream == 7
+        assert len(positions) <= 3
+    # Chunks that the drafter no longer sees run without captures.
+    assert [captured for at, tokens, captured in executed] == [at + len(tokens) > seen[0] for at, tokens, _ in executed]
+    assert result.position == 11 and result.input_token_id == 16
     assert addresses == cycle.address_signature() and drafter.allocations == 2
     cycle.close()
 
@@ -360,7 +382,7 @@ def test_failed_prompt_append_cannot_resume_partial_context():
     def fail(*args, **kwargs):
         raise RuntimeError("broken projection")
 
-    target.prefill = lambda tokens, **kw: SimpleNamespace(position=7)
+    target.prefill = lambda tokens, **kw: SimpleNamespace(position=8)
     drafter.append_target_hidden = fail
     with pytest.raises(RuntimeError, match="broken projection"):
         cycle.prefill([1, 2, 3, 4])
@@ -394,7 +416,7 @@ def test_laguna_resident_cycle_normalizes_chain_and_commits_capture_prefix() -> 
     assert result.draft_commit_enqueue_seconds >= 0.0
     assert result.cycle_host_seconds >= result.target_verify_seconds
     captures, positions, stream = drafter.append_calls[-1]
-    assert captures == ((2, 0), (2, 1))
+    assert captures == ((0, 2, 0), (0, 2, 1))
     assert positions == (5, 6)
     assert stream == 0
     assert target.position == 6
@@ -413,7 +435,7 @@ def test_prompt_and_copy_captures_fit_both_sessions(target_rows, append_rows, ex
     drafter.max_append_rows = append_rows
     cycle = LagunaDFlashResidentCycle(target, drafter)
     try:
-        assert cycle._context_capture.rows == cycle.prefill_chunk_size == min(target_rows, append_rows)
+        assert cycle._context_capture.rows == cycle.prefill_chunk_size == target_rows
         assert cycle.max_copied == expected
         assert cycle._verify_capture.rows == expected + 1  # The root also needs a row.
     finally:

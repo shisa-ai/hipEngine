@@ -131,8 +131,7 @@ LAGUNA_Q4_EXPERT_T16_DUAL_INTERLEAVED = True
 # top-1 at 512/1K/4K, and has max relative KL 1.25e-5 versus M512.
 # Other backends retain the 128-row runtime fallback until measured independently.
 LAGUNA_PREFILL_MATRIX_ROWS = 2048
-# Capture one attention tile per service tick. Splitting short prompts across
-# two 64-row passes can change the target prediction before drafting starts.
+# Rows that the drafter projects at a time, one attention tile.
 LAGUNA_DFLASH_APPEND_ROWS = 128
 # The post-350 LAP-7 screen reuses each streamed BF16 K/V row across four
 # adjacent queries. It is byte-identical to the admitted online-qrow2 arithmetic

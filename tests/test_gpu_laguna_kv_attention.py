@@ -10,6 +10,7 @@ import pytest
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind
+from hipengine.core.memory import DeviceBuffer
 from hipengine.core.tensor import Tensor
 from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.laguna_gguf import FULL_ATTENTION, SLIDING_ATTENTION
@@ -6903,3 +6904,79 @@ def test_a_context_beyond_4096_attends_to_any_number_of_live_tokens(gated) -> No
         for buffer in buffers:
             free(buffer, runtime=runtime)
         cache.free()
+
+
+@pytest.mark.skipif(not _gfx1151_available(), reason="requires gfx1151")
+@pytest.mark.parametrize("total,used", [(513, 0), (1500, 0), (1500, 700)])
+def test_a_ring_is_the_same_with_or_without_the_rows_that_leave_it(total, used) -> None:
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc)
+    from hipengine.kernels.hip_gfx1100.attention.laguna_kv import build_laguna_kv_attention
+    from hipengine.runtime.laguna_kv import allocate_laguna_kv_cache
+
+    runtime = get_hip_runtime()
+    library = build_laguna_kv_attention(load=True, require_cached=_require_cached_build())
+    config = SimpleNamespace(
+        block_count=2, layer_types=(SLIDING_ATTENTION,) * 2, head_counts=(72, 72), head_count_kv=8,
+        key_length=128, value_length=128, sliding_window=512)
+    rows = np.random.default_rng(7).normal(0.0, 0.3, size=(total, 8, 128)).astype(np.float32)
+    source = malloc(rows.nbytes, runtime=runtime)
+    states = []
+    try:
+        copy_host_to_device(source, host_array_ptr(rows), rows.nbytes, runtime=runtime)
+        for skip in (False, True):
+            cache = allocate_laguna_kv_cache(config, context_length=4096, backend="hip_gfx1151", runtime=runtime)
+            try:
+                at = 0
+                while at < total:
+                    if skip and at == used:
+                        cache.skip_rows(total - 512 - used)
+                        at = total - 512
+                    end = min(at + 128, total if at >= used else used)
+                    cache.prepare_rows(range(at, end))
+                    for layer in range(2):
+                        ptr = source.ptr + at * rows[0].nbytes
+                        cache.append_rows(layer, ptr, ptr, end - at, library=library)
+                    cache.commit_rows()
+                    at = end
+                runtime.device_synchronize()
+                assert cache.position == total - 1
+                state = []
+                for layer in cache.layers:
+                    spans = layer.spans
+                    metadata = [
+                        DeviceBuffer(held.ptr, held.numel * held.dtype.itemsize)
+                        for held in (spans.live_counts, spans.token_positions, spans.evict_mask)
+                    ]
+                    for held in (layer.key_cache, layer.value_cache, *metadata):
+                        host = np.empty(held.nbytes, dtype=np.uint8)
+                        copy_device_to_host(host_array_ptr(host), held, runtime=runtime)
+                        state.append(host)
+                states.append(state)
+            finally:
+                cache.free()
+    finally:
+        free(source, runtime=runtime)
+    assert all(np.array_equal(whole, short) for whole, short in zip(*states, strict=True))
+
+
+def test_only_a_cache_of_rings_skips_rows() -> None:
+    from hipengine.runtime.laguna_kv import LagunaKVCache
+
+    cache = object.__new__(LagunaKVCache)
+    cache._closed, cache._pending_positions, cache.position, cache.context_length = False, (), 9, 100
+    cache.layers = (SimpleNamespace(attention_type=SLIDING_ATTENTION),)
+    cache.skip_rows(20)
+    assert cache.position == 29
+    for rows in (-1, 71):
+        with pytest.raises(ValueError, match="within the admitted context"):
+            cache.skip_rows(rows)
+    cache._pending_positions = (30,)
+    with pytest.raises(RuntimeError, match="pending"):
+        cache.skip_rows(1)
+    cache._pending_positions = ()
+    cache.layers += (SimpleNamespace(attention_type=FULL_ATTENTION),)
+    with pytest.raises(ValueError, match="sliding windows"):
+        cache.skip_rows(1)
+    assert cache.position == 29
