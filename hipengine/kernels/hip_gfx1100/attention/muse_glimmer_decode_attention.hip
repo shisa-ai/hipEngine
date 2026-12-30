@@ -202,7 +202,7 @@ __device__ inline float8_t zero8() {
 
 }  // namespace glimmer_shared
 
-template<bool Tree>
+template<bool Tree, int Rows = 1>
 __global__ __launch_bounds__(32 * glimmer_shared::MAX_TOKENS)
 void muse_glimmer_decode_attn_shared_kernel(
     const uint16_t* __restrict__ q,        // [tokens, n_q_heads, 128] bf16
@@ -220,12 +220,13 @@ void muse_glimmer_decode_attn_shared_kernel(
   const int lane = threadIdx.x & 31;
   const int lane16 = lane & 15;
   const int half_id = lane >> 4;
-  const int nthreads = Tree ? 32 : blockDim.x;
+  constexpr bool grouped = Tree && Rows > 1;
+  const int nthreads = Tree ? 32 * Rows : blockDim.x;
   if (key_end_dev != nullptr) key_end = *key_end_dev;
   // Combine uses the same bound, so skipped slots can keep stale partials.
   if (block >= glimmer_live_blocks(n_blocks, key_end, split_keys)) return;
 
-  const int64_t first_token = static_cast<int64_t>(blockIdx.z) * (Tree ? 1 : MAX_TOKENS);
+  const int64_t first_token = static_cast<int64_t>(blockIdx.z) * (Tree ? Rows : MAX_TOKENS);
   const int64_t last_token = min<int64_t>(tokens, first_token + nthreads / 32) - 1;
   const int64_t token = first_token + wave;
   const bool active = token <= last_token;
@@ -239,9 +240,10 @@ void muse_glimmer_decode_attn_shared_kernel(
   if (window > 0) row_begin = max(row_begin, position - window + 1);
   const int64_t row_end = position + 1;
 
-  // Union of the block's visible ranges (rows are consecutive positions).
-  const int64_t first_pos = Tree ? position : prefix + first_token;
-  const int64_t last_pos = Tree ? position : prefix + last_token;
+  // Paths need not have consecutive depths. Use the root position and
+  // physical end as conservative bounds, then mask by each real row.
+  const int64_t first_pos = grouped ? prefix : Tree ? position : prefix + first_token;
+  const int64_t last_pos = grouped ? key_end - 1 : Tree ? position : prefix + last_token;
   int64_t union_begin = key_begin;
   if (window > 0) union_begin = max(union_begin, first_pos - window + 1);
   const int64_t union_end = last_pos + 1;
@@ -262,13 +264,14 @@ void muse_glimmer_decode_attn_shared_kernel(
 #pragma unroll
   for (int dt = 0; dt < HEAD_DIM / 16; ++dt) out_acc[dt] = zero8();
 
-  __shared__ __align__(1024) half_t k_tile[K_TILE * KV_STRIDE];
-  __shared__ __align__(1024) half_t v_tile[K_TILE * KV_STRIDE];
+  constexpr int kv_rows = grouped ? Rows * K_TILE : K_TILE;
+  __shared__ __align__(1024) half_t k_tile[kv_rows * KV_STRIDE];
+  __shared__ __align__(1024) half_t v_tile[kv_rows * KV_STRIDE];
   // Only the tail Q fragments live in shared memory ([wave][dim][head]); this
   // drops the 21 spilled VGPRs without paying per-tile loads for all eight.
   constexpr int Q_LDS_DIMS = (HEAD_DIM / 16 - Q_REG_FRAGS) * 16;
-  // Tree blocks launch one wave per branch, never a group of rows.
-  __shared__ __align__(1024) half_t q_tile[(Tree ? 1 : MAX_TOKENS) * Q_LDS_DIMS * GQA];
+  // Query fragments stay private to each wave.
+  __shared__ __align__(1024) half_t q_tile[(Tree ? Rows : MAX_TOKENS) * Q_LDS_DIMS * GQA];
   const int n_waves = nthreads >> 5;
   const int total_q = n_waves * GQA * Q_LDS_DIMS;
   for (int idx = threadIdx.x; idx < total_q; idx += nthreads) {
@@ -293,8 +296,12 @@ void muse_glimmer_decode_attn_shared_kernel(
     // Absolute 16-key tiles; skip those wholly before the union.
     int64_t k_base = max(split_begin, (union_begin / K_TILE) * K_TILE);
     for (; k_base < split_end; k_base += K_TILE) {
-      const int keys_this = static_cast<int>(min<int64_t>(K_TILE, split_end - k_base));
-      for (int slot = threadIdx.x; slot < K_TILE * HEAD_DIM / 8; slot += nthreads) {
+      // Common tiles are read once per block. In a tile containing any
+      // branch keys, each wave gathers exactly its own branch in private LDS.
+      const bool branch = grouped && k_base + K_TILE > prefix;
+      const int base_slot = branch ? wave * K_TILE : 0;
+      const int keys_this = int(min<int64_t>(K_TILE, (branch ? row_end : split_end) - k_base));
+      for (int slot = branch ? lane : threadIdx.x; slot < K_TILE * HEAD_DIM / 8; slot += branch ? 32 : nthreads) {
         const int key_local = slot / (HEAD_DIM / 8);
         const int dim = (slot % (HEAD_DIM / 8)) * 8;
         uint4 kraw = make_uint4(0, 0, 0, 0);
@@ -310,8 +317,8 @@ void muse_glimmer_decode_attn_shared_kernel(
         const uint16_t* vb = reinterpret_cast<const uint16_t*>(&vraw);
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          k_tile[key_local * KV_STRIDE + dim + e] = static_cast<half_t>(bf16_to_f32(kb[e]));
-          v_tile[key_local * KV_STRIDE + dim + e] = static_cast<half_t>(bf16_to_f32(vb[e]));
+          k_tile[(base_slot + key_local) * KV_STRIDE + dim + e] = static_cast<half_t>(bf16_to_f32(kb[e]));
+          v_tile[(base_slot + key_local) * KV_STRIDE + dim + e] = static_cast<half_t>(bf16_to_f32(vb[e]));
         }
       }
       __syncthreads();
@@ -337,7 +344,7 @@ void muse_glimmer_decode_attn_shared_kernel(
           half16_t k_frag;
           half16_t q_frag;
 #pragma unroll
-          for (int k = 0; k < 16; ++k) k_frag[k] = k_tile[lane16 * KV_STRIDE + dt * 16 + k];
+          for (int k = 0; k < 16; ++k) k_frag[k] = k_tile[(base_slot + lane16) * KV_STRIDE + dt * 16 + k];
           if (dt < Q_REG_FRAGS) {
             q_frag = q_frag_reg[dt];
           } else {
@@ -400,7 +407,7 @@ void muse_glimmer_decode_attn_shared_kernel(
         for (int dt = 0; dt < HEAD_DIM / 16; ++dt) {
           half16_t v_frag;
 #pragma unroll
-          for (int k = 0; k < 16; ++k) v_frag[k] = v_tile[k * KV_STRIDE + dt * 16 + lane16];
+          for (int k = 0; k < 16; ++k) v_frag[k] = v_tile[(base_slot + k) * KV_STRIDE + dt * 16 + lane16];
           if (partial) {
 #pragma unroll
             for (int k = 0; k < 16; ++k)
@@ -446,7 +453,13 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   const int64_t waves = tokens < MAX_TOKENS ? tokens : MAX_TOKENS;
   dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(n_kv_heads),
             static_cast<unsigned>(groups));
-  if (paths) {
+  if (paths && tokens == 16) {
+    constexpr int group_rows = 4;
+    grid.z = 16 / group_rows;
+    muse_glimmer_decode_attn_shared_kernel<true, group_rows><<<grid, 32 * group_rows, 0, stream>>>(
+        q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
+        window, scale, key_end_dev, paths);
+  } else if (paths) {
     grid.z = static_cast<unsigned>(tokens);
     muse_glimmer_decode_attn_shared_kernel<true><<<grid, 32, 0, stream>>>(
         q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,

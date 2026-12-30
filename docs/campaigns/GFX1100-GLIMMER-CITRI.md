@@ -328,6 +328,34 @@ Standalone `fast` took 44.404 s. On the [39 matched requests](#compact-fast-veri
 
 The aggregate hides a prompt-length effect. On the 12 canonical requests (512 input tokens), hipEngine spent 5.071 s outside decode vs 4.604 s for Citri. On the other 27 requests, it spent 2.268 s vs 2.900 s. These differences include host and first-token costs. They do not isolate prompt projection time.
 
+### Share committed keys across tree rows
+
+**Four rows can share a prefix without sharing branch keys.** A block reads each complete 16-key tile of committed history once. When a tile reaches a branch, each wave instead loads its own ancestors into private slots in shared memory. This preserves the absolute position and reduction order of each key, even when neighboring paths have different lengths. The split and merge still take two launches. Other tree widths and chains keep their earlier schedules.
+
+On the W7900, sharing only the prefix beat gathering every path from a common tile of up to 31 physical rows. None of the three gather schedules cleared the 0.30% wall-time floor. Layer times below are from warm HIP traces on the code prompt. Wall times are from the full PM4 comparison.
+
+| Rows per block and branch handling | Tree attention (µs/layer) | Wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: |
+| One at `fc7ba2def0` | 31.513 | 44.456 | — |
+| [Two, private](../../benchmarks/experiments/2026-12-30-glimmer-shared-private2-jXjeshKZia7m.md) | 27.933 | 44.304 | 0.357% |
+| [Four, private](../../benchmarks/experiments/2026-12-30-glimmer-shared-private4-H1qr3198cU9t.md) | 24.852 | 44.176 | 0.630% |
+| [Two, gather](../../benchmarks/experiments/2026-12-30-glimmer-shared-gather2-UTQHbeyTPPg1.md) | 30.488 | 44.504 | −0.090% |
+| [Four, gather](../../benchmarks/experiments/2026-12-30-glimmer-shared-gather4-I5eJEniWLB3t.md) | 29.232 | 44.451 | 0.026% |
+| [Eight, gather](../../benchmarks/experiments/2026-12-30-glimmer-shared-gather8-8tjAaSr2pkyo.md) | 30.958 | 44.497 | −0.091% |
+
+The installed four-row kernel won all six passes against `fc7ba2def0`: 44.497 → 44.138 s and 44.467 → 44.149 s in reverse order. Across both orders, decode fell from 31.513 to 31.320 ms/round on canonical prompts and from 31.192 to 30.874 on held-out prompts. All 42 outputs, 1,179 rounds and 1,029 trees matched. Changing a single leaf affected only that leaf in the replay test. All 392 replays matched the old kernel, including the partial results before the merge.
+
+On the [longer inputs](#skip-empty-attention-blocks), median wall time fell from 4.329 to 4.313 s at 4,096 tokens and from 7.203 to 7.196 s at 8,192. The latter change was below the floor. Two rows decoded faster than four at both lengths, but the median paired wall gains over four were only 0.125% and 0.011% with 129 output tokens.
+
+Standalone `fast` took 44.171 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 42.732 s vs 41.887 s for unpatched Citri**, a 2.02% wall gap. Both ran 1,140 rounds. Decode was 141.10 vs 145.19 tokens/s, or 31.035 vs 30.160 ms/round. The engines generated different text.
+
+| Matched requests | hipEngine wall (s) | Citri wall (s) | Extra decode (s) | Extra time outside decode (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 12 canonical | 12.797 | 11.971 | 0.351 | 0.475 |
+| 27 held-out | 29.935 | 29.916 | 0.646 | −0.626 |
+
+The short held-out requests are close in total time because hipEngine spends less time outside decode. That advantage disappears on the 512-token inputs. Both draft overhead and prompt processing still matter.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

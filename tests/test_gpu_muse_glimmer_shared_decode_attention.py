@@ -225,6 +225,64 @@ def test_tree_rows_equal_isolated_branch_decode(prefix, window):
         bufs.close()
 
 
+def test_full_tree_shares_prefix_but_not_branch_keys():
+    """Move a mixed tile across a split and a wrap without recapturing."""
+    from contextlib import ExitStack
+
+    from hipengine.core.memory import copy_host_array_to_device
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+
+    rng = np.random.default_rng(6741)
+    n, window = 16, 81
+    capacity = N_BLOCKS * SPLIT_KEYS + n
+    paths = np.full((n, n + 1), -1, np.int32)
+    branches = []
+    for row in range(n):
+        branch = ([] if not row else branches[(row - 1) // 2]) + [row]
+        branches.append(branch)
+        paths[row, :1 + len(branch)] = [len(branch), *branch]
+    q = _bf16(rng.standard_normal((n, N_Q * D)))
+    k, v = (x.reshape(capacity, -1) for x in _cache(rng, capacity))
+    with ExitStack() as stack:
+        bufs = _Bufs()
+        stack.callback(bufs.close)
+        rt = bufs.rt
+        dq, dk, dv, rows = map(bufs.up, (q, k, v, paths))
+        end = bufs.up(np.array([capacity], np.int64))
+        out = bufs.up(np.zeros_like(q))
+        parts = bufs.up(np.full(N_BLOCKS * n * N_Q * 130, 123., np.float32))
+        stream = rt.stream_create(nonblocking=True)
+        stack.callback(rt.stream_destroy, stream)
+        rt.stream_begin_capture(stream)
+        try:
+            muse_glimmer_decode_attention_shared(
+                dq.ptr, dk.ptr, dv.ptr, out.ptr, parts.ptr, n_q_heads=N_Q, n_kv_heads=N_KV,
+                key_begin=0, key_end=capacity, key_end_dev=end.ptr, split_keys=SPLIT_KEYS,
+                n_blocks=N_BLOCKS, tokens=n, window=window, scale=D ** -0.5, paths_ptr=rows.ptr,
+                stream=stream, runtime=rt)
+        finally:
+            graph = rt.stream_end_capture(stream)
+        stack.callback(rt.graph_destroy, graph)
+        executable = rt.graph_instantiate(graph)
+        stack.callback(rt.graph_exec_destroy, executable)
+        for prefix in (1023, 0, 61, 64, 173):
+            copy_host_array_to_device(end, np.array([prefix + n], np.int64), runtime=rt)
+            rt.graph_launch(executable, stream)
+            got = bufs.read(out, q.shape)
+            for row, branch in enumerate(branches):
+                indices = np.r_[0:prefix, prefix + np.array(branch)]
+                expected = _attend(bufs, q[row], bufs.up(k[indices]), bufs.up(v[indices]),
+                                   key_end=len(indices), tokens=1, window=window)
+                np.testing.assert_array_equal(got[row], expected[0])
+        # A split and its merge, not separate prefix and suffix dispatches.
+        nodes = [rt.graph_kernel_node_params(node) for node in rt.graph_nodes(graph)]
+        assert len(nodes) == 2
+        group, = (node for node in nodes if node.gridDim.y == N_KV)
+        assert group.blockDim.x > 32 and group.gridDim.z * group.blockDim.x == n * 32
+
+
 @pytest.mark.parametrize('tokens,prefix,window,blocks,tree', [
     (1, 0, 0, 16, False), (7, 62, 17, 16, True), (16, 512, 0, 16, False),
     (16, 1023, 2048, 32, True), (17, 2049, 2048, 64, False), (32, 4128, 257, 64, True),
