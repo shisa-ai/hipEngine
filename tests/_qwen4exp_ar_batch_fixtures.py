@@ -111,7 +111,7 @@ class FakeBatchRunner:
         self.check_calls = []  # One list of (slot, tokens) per check.
         self.commits = []  # What each check kept, None if it was discarded.
         self.fail_next_check = self.fail_next_commit = self.on_check = None
-        self._checking = None
+        self._checking, self.poisoned = None, set()  # A discard cannot take back a request without drafts.
         self.storage = storage
         self.resident = resident
         self.state_slots = int(state_slots)
@@ -296,6 +296,7 @@ class FakeBatchRunner:
     def discard_check(self):
         if self._checking is not None:
             self.commits.append(None)
+            self.poisoned.update(slot for slot, rows in self._checking if rows == 1)
         self._checking = None
 
     def _malform(self, decoded, logits):

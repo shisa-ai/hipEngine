@@ -1949,9 +1949,10 @@ def test_a_check_advances_each_request_by_the_rows_it_keeps(monkeypatch) -> None
     runner, events, owners = _checking_runner(monkeypatch)
     runner._admissions[2].position = 5
     result = runner.check([(2, owners[2], [7, 8, 9]), (0, owners[0], [4])])
-    assert result.first == (0, 3) and result.tokens.shape == (4,)
-    assert runner._check.calls == [("begin", ((2, 0, 5, (7, 8, 9)), (0, 3, 0, (4,))))]
-    assert runner.attention_states[0].prepared[-1] == ((2, 2, 2, 0), (5, 6, 7, 0))
+    # A request with a single row comes first, whatever the order of the caller.
+    assert result.first == (1, 0) and result.tokens.shape == (4,)
+    assert runner._check.calls == [("begin", ((2, 1, 5, (7, 8, 9)), (0, 0, 0, (4,))))]
+    assert runner.attention_states[0].prepared[-1] == ((0, 2, 2, 2), (0, 5, 6, 7))
     # The batch step's own state owners hear nothing of it, and nobody has moved.
     assert not runner.gdn_states[0].prepared and not runner.ple_state.prepared
     assert {event[1] for event in events if event[0] in ("gdn", "qsa", "ple", "lm_head")} == {4}
@@ -1983,6 +1984,18 @@ def test_a_discarded_check_leaves_every_request_where_it_was(monkeypatch) -> Non
     assert runner._check.calls[-1] == ("discard",) and runner.position(1) == 5
     assert runner.index_states[0].rewound == [(1, 5)] and not runner._ple_hash_states
     runner.step([1], slots=[1], owners=[owners[1]])
+
+
+def test_a_discarded_check_has_already_advanced_the_requests_without_drafts(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner.check([(1, owners[1], [7, 8]), (0, owners[0], [9])])
+    runner.discard_check()
+    assert runner._poisoned == {0}
+    with pytest.raises(RuntimeError):
+        runner.step([1], slots=[0], owners=[owners[0]])
+    runner.step([1], slots=[1], owners=[owners[1]])
+    runner.release(0, owners[0])
+    runner.step([1], slots=[0], owners=[runner.admit(0)])
 
 
 def test_a_check_refuses_what_it_cannot_run_before_any_state_changes(monkeypatch) -> None:
@@ -2027,6 +2040,6 @@ def test_each_request_of_a_check_taps_its_own_rows(monkeypatch) -> None:
         [(0, owners[0], [7, 8]), (1, owners[1], [9]), (2, owners[2], [5, 6, 7])],
         taps=[{layer: lambda *a: seen.append(("a", *a))}, None, {layer: lambda *a: seen.append(("c", *a))}])
     width = runner.config.hidden_size * 4
-    assert seen == [("a", 0x1000, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
+    assert seen == [("a", 0x1000 + width, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
     runner.discard_check()
     assert not runner._taps

@@ -1391,13 +1391,14 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         worst = 0.0
         for turn in range(6):
             before = [_live_state(checked, slot) for slot in range(3)]
-            wrong = [(slot, owners[0][slot], [5] * widths[slot]) for slot in order]
-            checked.check(wrong)
+            # Slot 0 has a single row, which advances in the pass. Only drafts can be taken back.
+            checked.check([(slot, owners[0][slot], [5] * widths[slot]) for slot in order if widths[slot] > 1])
             checked.discard_check()
             result = checked.check(
                 [(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]]) for slot in order],
                 capture_logits=True, capture_hidden=True)
-            assert [_live_state(checked, slot) for slot in range(3)] == before
+            after = [_live_state(checked, slot) for slot in range(3)]
+            assert after[1:] == before[1:] and after[0] != before[0]
             assert result.hidden.shape == (8, checked.config.residual_width) and np.isfinite(result.hidden).all()
             assert result.tokens.tolist() == result.logits.argmax(1).tolist()
             kept = [1 + (turn + slot) % widths[slot] for slot in order]
@@ -1420,6 +1421,25 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
         assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL
         assert left.tokens.tolist() == right.tokens.tolist()
+    finally:
+        checked.close()
+        stepped.close()
+
+
+def test_a_check_without_drafts_is_a_plain_step(two_qsa_model) -> None:
+    """Same kernels, so the same bits: logits, recurrent states and histories."""
+
+    checked, stepped = _batch(two_qsa_model, slots=3, check_rows=8), _batch(two_qsa_model, slots=3)
+    try:
+        owners = [checked.admit(slot) for slot in range(3)], [stepped.admit(slot) for slot in range(3)]
+        for turn, order in enumerate(((0, 1, 2), (2, 0), (1, 2, 0), (1,), (0, 1, 2))):
+            tokens = [3 + 5 * turn + slot for slot in order]
+            left = checked.check(
+                [(slot, owners[0][slot], [token]) for slot, token in zip(order, tokens)], capture_logits=True)
+            checked.commit_check([1] * len(order))
+            right = stepped.step(tokens, slots=order, owners=[owners[1][slot] for slot in order], capture_logits=True)
+            assert np.array_equal(left.logits, right.logits)
+            assert [_live_state(checked, slot) for slot in range(3)] == [_live_state(stepped, slot) for slot in range(3)]
     finally:
         checked.close()
         stepped.close()
@@ -1459,11 +1479,16 @@ def test_a_single_check_is_the_same_as_the_same_check_beside_others(two_qsa_mode
                 compact_rows=12 * fixture.TOP_K, out_features_total=max(fixture.HIDDEN, 2 * fixture.FFN)) == kept
         owners = [batch.admit(slot) for slot in range(3)]
         chains = {0: [3, 9, 27], 1: [4, 16, 7, 28], 2: [5]}
-        together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)
-        batch.discard_check()
-        for first, slot in zip(together.first, (1, 2, 0), strict=True):
-            alone = batch.check([(slot, owners[slot], chains[slot])], capture_logits=True)
+        alone = {}
+        for slot in (0, 1):
+            alone[slot] = batch.check([(slot, owners[slot], chains[slot])], capture_logits=True)
             batch.discard_check()
-            assert _max_abs(together.logits[first:first + len(chains[slot])], alone.logits) <= LOGIT_ATOL
+        together = batch.check([(slot, owners[slot], chains[slot]) for slot in (1, 2, 0)], capture_logits=True)
+        batch.commit_check([1, 1, 1])
+        batch.release(2, owners[2])
+        alone[2] = batch.check([(2, batch.admit(2), chains[2])], capture_logits=True)
+        batch.commit_check([1])
+        for first, slot in zip(together.first, (1, 2, 0), strict=True):
+            assert _max_abs(together.logits[first:first + len(chains[slot])], alone[slot].logits) <= LOGIT_ATOL
     finally:
         batch.close()

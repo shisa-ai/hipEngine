@@ -60,8 +60,8 @@ def _mixed_failure_mutation(*, commit_started, error):
     """Name a mixed-pass failure's mutation window, or ``'unknown'`` for none.
 
     ``'partial'`` is claimed only for a pass that provably never reached
-    ``target.commit``: every row it wrote is provisional and ``abort()`` rewound
-    it. A ``HipError`` anywhere in the chain means the device itself reported a
+    ``target.commit``: what it wrote for drafts is provisional, and it advanced
+    nothing but the requests that end with it. A ``HipError`` anywhere in the chain means the device itself reported a
     fault, so shared device state is unproven even before the commit.
 
     A failure raised *by* ``commit`` is never narrowable from here. The pass runs
@@ -331,8 +331,7 @@ class Qwen4ExpServingMixed:
                 if entry.row.mixed_mtp:
                     acceptance = accepted[entry.row.request_id] = self._accept(entry, result, first)
                     entry.kept = acceptance.consumed_rows
-            for row in rows:
-                self._check_request_live(row)
+            # Whoever is cancelled from here on ends after the pass: the requests without drafts have advanced in it.
             for entry, first in zip(entries, result.first, strict=True):
                 if entry.row.mixed_mtp:
                     entry.row.drafts.follow(

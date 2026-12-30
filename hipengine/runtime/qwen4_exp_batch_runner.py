@@ -2695,9 +2695,10 @@ class Qwen4ExpGGUFBatchRunner:
         capture_logits: bool = False,
         capture_hidden: bool = False,
     ) -> Qwen4ExpBatchCheckResult:
-        """Run several successive tokens of each request, and keep none of them yet.
+        """Run several successive tokens of each request, and keep none of the drafts yet.
 
         ``requests`` holds ``(slot, owner, tokens)``: the last token of the request, then its drafts.
+        A request without drafts advances at once, as in :meth:`step`.
         :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
         ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
         ``(ptr, rows, stream)``.
@@ -2706,14 +2707,15 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         if self._check is None:
             raise RuntimeError("this batch runner was built without room for checks")
-        slots, owners, tokens, checked = [], [], [], []
-        for slot, owner, chain in requests:
-            chain = [int(token) for token in chain]
-            if not chain:
-                raise ValueError("a check needs at least one token of every request")
-            if slot in {request.slot for request in checked}:
-                raise ValueError(f"slot {slot} appears twice in one check")
-            checked.append(CheckedRequest(int(slot), len(tokens), self.position(slot), tuple(chain)))
+        chains = [tuple(int(token) for token in chain) for _, _, chain in requests]
+        if not all(chains):
+            raise ValueError("a check needs at least one token of every request")
+        if len({slot for slot, _, _ in requests}) != len(chains):
+            raise ValueError("a slot appears twice in one check")
+        slots, owners, tokens, checked = [], [], [], [None] * len(chains)
+        for index in sorted(range(len(chains)), key=lambda index: len(chains[index]) > 1):
+            (slot, owner, _), chain = requests[index], chains[index]
+            checked[index] = CheckedRequest(int(slot), len(tokens), self.position(slot), chain)
             slots += [slot] * len(chain)
             owners += [owner] * len(chain)
             tokens += chain
@@ -2775,12 +2777,16 @@ class Qwen4ExpGGUFBatchRunner:
             raise
 
     def discard_check(self) -> None:
-        """Forget the last check, if there is one: every request stands where it stood before."""
+        """Forget the last check, if there is one: every request with drafts stands where it stood before.
+
+        One without drafts has advanced and lost its token, so it can only be released.
+        """
 
         plan, self._checking = self._checking, None
         if plan is not None:
             self._check.discard()
             self._rewind_index(plan, [0] * len(plan.requests))
+            self._poisoned.update(request.slot for request in plan.requests if len(request.tokens) == 1)
 
     def _rewind_index(self, plan: _StepPlan, counts: Sequence[int]) -> None:
         for index in self.index_states:
@@ -2870,7 +2876,8 @@ class Qwen4ExpGGUFBatchRunner:
         if np.any(tokens < 0) or np.any(tokens >= int(cfg.vocab_size)):
             raise ValueError("token ids must be inside the model vocabulary")
         positions = np.ascontiguousarray(
-            [request.position + place for request in requests for place in range(len(request.tokens))]
+            [request.position + place for request in sorted(requests, key=lambda request: request.first)
+             for place in range(len(request.tokens))]
             or [self.position(slot) for slot in chosen], dtype=np.int64)
         if np.any(positions < 0) or np.any(positions >= self.max_positions):
             raise ValueError(

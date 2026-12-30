@@ -285,7 +285,7 @@ def test_logits_are_read_back_only_for_a_request_that_needs_them():
 
 # -- when it goes wrong ---------------------------------------------------
 
-def test_cancellation_before_the_commit_puts_everything_back():
+def test_cancellation_before_the_pass_puts_everything_back():
     f = _cycle_fixture()
     for row in f.rows:
         row.sampling_state = RowSamplingState(prompt_tokens=(1, 2), generated_tokens=(11,),
@@ -296,7 +296,7 @@ def test_cancellation_before_the_commit_puts_everything_back():
 
     def check(row):
         visits.append(row.request_id)
-        if len(visits) == 3:  # After the pass.
+        if len(visits) == 2:  # The first request has made its drafts.
             raise _RequestRetired()
 
     f.native._check_request_live = check
@@ -304,13 +304,24 @@ def test_cancellation_before_the_commit_puts_everything_back():
     result = f.native._execute_mixed_cycle(f.plan)
     assert result.stage is SpecCycleStage.CANCELLED and result.transaction.rolled_back
     assert result.cancelled_request_ids == (1,)
-    assert f.batch.commits == [None] and f.batch._positions == [2, 2]
+    assert not f.batch.check_calls and not f.batch.commits and f.batch._positions == [2, 2]
     assert f.draft.position == f.rows[0].drafts.position == 2
     for row, state in zip(f.rows, snapshots, strict=True):
         assert row.generated_ids == [11] and not row.token_logprobs
         assert row.sampling_state.step_index == state.step_index
         assert row.sampling_state.generated_tokens == state.generated_tokens
         assert row.sampling_state.random_unit() == state.random_unit()
+
+
+def test_a_request_cancelled_during_the_pass_ends_after_it():
+    """The pass stands for all, as one without drafts has already advanced."""
+
+    f = _cycle_fixture()
+    f.batch.on_check = lambda: setattr(f.native, "request_cancel_reason", lambda rid: "disconnect" if rid == 1 else None)
+    result = f.native._execute_mixed_cycle(f.plan)
+    assert result.stage is SpecCycleStage.COMMITTED
+    assert len(f.batch.commits) == 1 and f.batch.commits[0] is not None
+    assert all(len(row.generated_ids) > 1 for row in f.rows)
 
 
 def test_a_failure_before_the_commit_ends_the_requests_of_the_pass():

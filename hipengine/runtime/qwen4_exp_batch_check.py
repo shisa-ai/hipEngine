@@ -8,17 +8,24 @@ capacity of the runner. The kernels that compute a row by itself do not care; th
 - The linear attention (GDN) and the PLE convolution continue from row to row. They read the live state of
   every request, leave it alone, and record here what a commit needs: update records of the recurrent state,
   and the inputs of the convolutions.
+
+A request without drafts always keeps its one row. It comes first in the pass and advances in place, as in a plain
+step, because the commit has to read and write the whole recurrent state once more: 0.8 ms per request on
+Qwen4-35B-A3B (Radeon 8060S).
 """
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind, HipRuntime
 from hipengine.core.memory import DeviceBuffer, enqueue_host_array_to_device, free, malloc
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.runtime.qwen4_exp_batch_gdn import (
+    Qwen4ExpBatchGdnMixerPlan, run_qwen4_exp_batch_gdn_recurrence)
+from hipengine.runtime.qwen4_exp_batch_ple import run_qwen4_exp_batch_ple_convolution
 
 
 @dataclass(frozen=True)
@@ -58,13 +65,14 @@ class Qwen4ExpBatchCheck:
         self.channels = (2 * self.k_heads + self.v_heads) * 128
         self.record_bytes = ((self.k_heads + self.v_heads) * 128 + 3 * self.v_heads) * 4
         self.requests: tuple[CheckedRequest, ...] = ()
+        self.direct = 0  # Rows that advance in place, one per request, before those of the requests with drafts.
         self._ple: dict | None = None
         self._buffers: list[DeviceBuffer] = []
         layers = len(self.gdn_states)
         jobs = max(1, layers * self.slots)
         try:
-            # The row table and the table of requests, int32[4] per entry.
-            self.tables = self._own(2 * self.rows * 16)
+            # The row table and the table of requests with drafts, int32[4] per entry, then int64 slots of the others.
+            self.tables = self._own(2 * self.rows * 16 + self.rows * 8)
             self.jobs = self._own(jobs * 5 * 8)
             self.records = self._own(max(1, layers) * self.rows * self.record_bytes)
             self.inputs = self._own(max(1, layers) * self.rows * self.channels * 4)
@@ -79,32 +87,61 @@ class Qwen4ExpBatchCheck:
 
     def begin(self, requests: Sequence[CheckedRequest]) -> None:
         self.requests, self._ple = tuple(requests), None
-        table = np.zeros((2 * self.rows, 4), dtype=np.int32)
-        for index, request in enumerate(self.requests):
-            count = len(request.tokens)
-            table[request.first:request.first + count, :2] = request.first, request.slot
-            table[self.rows + index, :3] = request.first, count, request.slot
-        enqueue_host_array_to_device(self.tables, table, table.nbytes, runtime=self.runtime)
+        chains = self._chains()
+        self.direct = direct = len(self.requests) - len(chains)
+        packed = np.zeros(10 * self.rows, dtype=np.int32)
+        table, slots = packed[:8 * self.rows].reshape(-1, 4), packed[8 * self.rows:].view(np.int64)
+        for request in self.requests:
+            if len(request.tokens) == 1:
+                if request.first >= direct:
+                    raise ValueError("requests without drafts come first in a check")
+                slots[request.first] = request.slot
+        for index, request in enumerate(chains):
+            count, first = len(request.tokens), request.first - direct
+            table[first:first + count, :2] = first, request.slot
+            table[self.rows + index, :3] = first, count, request.slot
+        enqueue_host_array_to_device(self.tables, packed, packed.nbytes, runtime=self.runtime)
+
+    def _chains(self) -> list[CheckedRequest]:
+        return [request for request in self.requests if len(request.tokens) > 1]
 
     def run_recurrence(self, layer: int, weights: object, scratch: object, rows: int, *, stream: int = 0) -> None:
-        """The convolution and recurrence of GDN layer ``layer``, from the live states, which stay as they are."""
-        state = self.gdn_states[layer]
+        """The convolution and recurrence of GDN layer ``layer``. The states of requests with drafts stay as they are."""
+        state, direct = self.gdn_states[layer], self.direct
+        if direct:
+            run_qwen4_exp_batch_gdn_recurrence(
+                Qwen4ExpBatchGdnMixerPlan(self.runtime, direct, state.qkv_width, state.core_width, self._slots_ptr),
+                state=state, scratch=scratch, conv_weight_ptr=weights.conv_weight_ptr,
+                dt_bias_ptr=weights.dt_bias_ptr, a_ptr=weights.a_ptr, norm_weight_ptr=weights.norm_weight_ptr,
+                stream=stream)
+        if rows == direct:
+            return
+        conv, core, heads = direct * self.channels * 4, direct * self.v_heads * 128 * 4, direct * self.v_heads * 4
         self._conv(
-            scratch.qkv.ptr, state.conv_state.ptr, weights.conv_weight_ptr, scratch.conv.ptr,
-            self.inputs.ptr + layer * self.rows * self.channels * 4, self.tables.ptr,
-            rows, self.channels, state.conv_kernel, stream=stream, runtime=self.runtime)
+            scratch.qkv.ptr + conv, state.conv_state.ptr, weights.conv_weight_ptr, scratch.conv.ptr + conv,
+            self.inputs.ptr + (layer * self.rows + direct) * self.channels * 4, self.tables.ptr,
+            rows - direct, self.channels, state.conv_kernel, stream=stream, runtime=self.runtime)
         self._recurrence(
-            scratch.conv.ptr, scratch.gate.ptr, scratch.alpha.ptr, scratch.beta.ptr, weights.dt_bias_ptr,
-            weights.a_ptr, weights.norm_weight_ptr, state.recurrent_state.ptr, scratch.core.ptr,
-            self.records.ptr + layer * self.rows * self.record_bytes, self.tables.ptr + self.rows * 16,
-            len(self.requests), rows, self.k_heads, self.v_heads, stream=stream, runtime=self.runtime)
+            scratch.conv.ptr + conv, scratch.gate.ptr + core, scratch.alpha.ptr + heads, scratch.beta.ptr + heads,
+            weights.dt_bias_ptr, weights.a_ptr, weights.norm_weight_ptr, state.recurrent_state.ptr,
+            scratch.core.ptr + core, self.records.ptr + (layer * self.rows + direct) * self.record_bytes,
+            self.tables.ptr + self.rows * 16, len(self.requests) - direct, rows - direct,
+            self.k_heads, self.v_heads, stream=stream, runtime=self.runtime)
+
+    @property
+    def _slots_ptr(self) -> int:
+        return self.tables.ptr + 2 * self.rows * 16
 
     def run_ple(self, plan: object, scratch: object, conv_weight_ptr: int, *, stream: int = 0) -> None:
-        """The PLE convolution of every request, each on a copy of its history."""
+        """The PLE convolution. Every request with drafts runs on a copy of its history."""
         from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import qwen4_exp_ple_dilated_depthwise_conv_f32
 
         state, size = self.ple_state, self.ple_state.history_bytes_per_slot
         row_bytes = plan.channels * 4
+        if self.direct:
+            run_qwen4_exp_batch_ple_convolution(
+                replace(plan, rows=self.direct, indices_ptr=self._slots_ptr), state=state, scratch=scratch,
+                conv_weight_ptr=conv_weight_ptr, stream=stream)
 
         def convolve(request: CheckedRequest, history: int, count: int) -> None:
             qwen4_exp_ple_dilated_depthwise_conv_f32(
@@ -112,7 +149,7 @@ class Qwen4ExpBatchCheck:
                 scratch.conv.ptr + request.first * row_bytes, count, plan.channels, state.conv_kernel,
                 state.dilation, stream=stream, runtime=self.runtime)
 
-        for request in self.requests:
+        for request in self._chains():
             history = self.history.ptr + request.slot * size
             self.runtime.memcpy_async(
                 history, state.history_slot_ptr(request.slot), size, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
@@ -122,11 +159,13 @@ class Qwen4ExpBatchCheck:
 
     def commit(self, kept: Sequence[int]) -> None:
         """Take the first ``kept[i]`` rows of request ``i`` into its live recurrent state and histories."""
-        requests, self.requests = self.requests, ()
-        jobs = np.empty((len(self.gdn_states) * len(requests), 5), dtype=np.int64)
+        chains = [(request, count) for request, count in zip(self.requests, kept, strict=True)
+                  if len(request.tokens) > 1]
+        self.requests = ()
+        jobs = np.empty((len(self.gdn_states) * len(chains), 5), dtype=np.int64)
         job = 0
         for layer, state in enumerate(self.gdn_states):
-            for request, count in zip(requests, kept, strict=True):
+            for request, count in chains:
                 row = layer * self.rows + request.first
                 jobs[job] = (
                     state.recurrent_slot_ptr(request.slot), self.records.ptr + row * self.record_bytes,
@@ -137,7 +176,7 @@ class Qwen4ExpBatchCheck:
             self._commit(self.jobs.ptr, job, self.k_heads, self.v_heads, self.channels,
                          self.gdn_states[0].conv_kernel, runtime=self.runtime)
         if self._ple is not None:
-            for request, count in zip(requests, kept, strict=True):
+            for request, count in chains:
                 self._ple["convolve"](request, self.ple_state.history_slot_ptr(request.slot), count)
             self._ple = None
 
