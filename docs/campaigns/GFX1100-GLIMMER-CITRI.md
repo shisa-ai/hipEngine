@@ -380,6 +380,21 @@ The canonical gap outside decode fell from 0.475 to 0.160 s. Across all matched 
 
 **Keep the existing weight reads.** In a separate rotation against `b96b2520a8`, [fetching the next group early](../../benchmarks/experiments/2026-12-30-glimmer-prefill-next-AzfDLG5WWzBn.md) reduced 512-token prefill from 398.22 to 390.89 ms. It won all three passes, but wall time fell only from 43.934 to 43.858 s. The 0.179% median paired gain missed the 0.30% floor. [Reading codes first](../../benchmarks/experiments/2026-12-30-glimmer-prefill-codefirst-AdUZDbpPV86d.md), [expanding factors first](../../benchmarks/experiments/2026-12-30-glimmer-prefill-factors-5CUJjHj3rWTK.md) and [batching both raw fields](../../benchmarks/experiments/2026-12-30-glimmer-prefill-rawbatch-QtFRi1R8gjjY.md) all did worse. The last schedule issued 12 loads before the first wait instead of six on the four-strip kernel, but its median wall gain was only 0.046%.
 
+### Hand off the verified tree to the drafter
+
+**Keep the existing handoff.** Moving greedy selection into the verification graph and writing BF16 taps in token order removed the separate tap conversion and concatenation. The fastest variant also chose the winning branch on the GPU, compacted its keys, values and taps, and returned the leaf and next token through mapped host memory. It saved 39.3 µs per tree in W7900 decode. The full workload needed 127.6 µs per tree to clear the 0.30% wall-time floor.
+
+| Tree result and tap handoff | Head to next injection (µs) | Wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: |
+| Control at `db756ac5e7` | 269.0 | 43.908 | — |
+| [Copy selected taps to the drafter](../../benchmarks/experiments/2026-12-30-glimmer-terminal-staged-hE5Xnpwi34lS.md) | 240.9 | 43.879 | 0.077% |
+| [Borrow target taps](../../benchmarks/experiments/2026-12-30-glimmer-terminal-borrow-lLMIK9PqTExG.md) | 228.6 | 43.879 | 0.073% |
+| [Borrow taps and map the picks](../../benchmarks/experiments/2026-12-30-glimmer-terminal-mapped-jDceJWILw5s2.md) | 203.4 | 43.869 | 0.092% |
+| [Compact in the graph and copy the result](../../benchmarks/experiments/2026-12-30-glimmer-terminal-commit-zjr2yCJdeiYq.md) | 223.0 | 43.867 | 0.090% |
+| [Compact in the graph and map the result](../../benchmarks/experiments/2026-12-30-glimmer-terminal-mappedcommit-DCcxrRMLCfiX.md) | 191.2 | 43.863 | 0.102% |
+
+The handoff column averages 26 transitions on the warm code prompt under HIP graph tracing. The wall column covers the full PM4 rotation. The 77.8 µs reduction in the trace did not carry over in full. All five variants matched the 42 outputs, 1,179 rounds and 1,029 trees. Separate tests compared accepted cache rows and taps against chain verification at four prefix lengths, including noncontiguous paths and ambiguous siblings.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
