@@ -1,0 +1,1 @@
+2026-12-31 | Qwen4-35B-A3B UD-Q4_K_XL DFlash2 / W7900 gfx1100 | DFlash2 65k decode | Change shared_experts_groups(rows>4) from 24 to 16 or 32 | Warmed 128-token decode wall 488.8 ms at 24; 500.3 ms at 16; 495.2 ms at 32; same accepted drafts and IDs | n/a | Reject: 24 remains best | /tmp/bench_q4_long_dflash.py |

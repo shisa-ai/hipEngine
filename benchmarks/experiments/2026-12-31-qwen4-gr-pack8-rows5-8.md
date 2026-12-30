@@ -1,0 +1,1 @@
+2026-12-31 | Qwen4-35B-A3B UD-Q4_K_XL DFlash2 / W7900 gfx1100 | DFlash2 65k decode GR up/down | Raise small-M WMMA GR row threshold from 5 to 9 so rows 5..8 use pack8 decode | Warmed 128-token decode wall 488.8 -> 522.6 ms (+6.9%); IDs unchanged | n/a | Reject: WMMA small-M is faster at rows 5..8 | /tmp/bench_q4_long_dflash.py |

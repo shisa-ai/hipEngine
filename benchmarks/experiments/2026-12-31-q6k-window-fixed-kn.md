@@ -1,0 +1,1 @@
+2026-12-31 | Qwen4-35B-A3B IQ3_XXS / W7900 gfx1100 | Q6_K window dense rows 1..8 | Template fixed K=2048/N=4096/8192 into dense_gemv_kernel to unroll the block loop | Microbench (warm, zeros) rows=1 K2048 N8192: 19.9 -> 38.7 us; rows=6: 37.0 -> 51.0 us; rows=8: 41.2 -> 64.7 us | n/a | Reject: unrolling raised register pressure and slowed every shape | /tmp/micro_q6k_rows.py |
