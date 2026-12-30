@@ -89,9 +89,8 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
-from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, SCREENED_HEAD_VARIANT
-from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.loading.qwen4_exp_materialize import LAYOUT_RAW_GGUF
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
+from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
     batch_rowtile_session,
 )
@@ -129,6 +128,7 @@ from hipengine.runtime.qwen4_exp_batch_state import (
     Qwen4ExpBatchStepMetadata,
 )
 from hipengine.runtime.qwen4_exp_batch_updates import RecurrentUpdates
+from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
     ExpertGridPolicy, resolve_expert_grid_policy,
@@ -1370,8 +1370,10 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
-        self._screen = self._build_screen()
-        if self._screen is not None:
+        sketch = head_sketch(self.resident, backend=self.backend, vocabulary=cfg.vocab_size, hidden=cfg.hidden_size,
+                             runtime=self.runtime)
+        if sketch is not None:
+            self._screen = ScreenedHead(sketch, min(self.row_capacity, SCREENED_HEAD_ROWS))
             self._owned.append(self._screen)
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
@@ -2161,18 +2163,6 @@ class Qwen4ExpGGUFBatchRunner:
         plan = self._plan_step(tokens, slots, owners)
         self._screened = self._screens(plan.rows, capture_logits)
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
-
-    def _build_screen(self) -> Any:
-        """The sketch of the output head, or None if there are no kernels for its shape and format."""
-
-        head, cfg = self.resident.weight("root.lm_head"), self.config
-        key = KernelKey(self.backend, "lm_head_argmax", head.spec.quant_key, SCREENED_HEAD_VARIANT)
-        if (head.spec.layout != LAYOUT_RAW_GGUF or tuple(head.spec.source.shape) != (cfg.vocab_size, cfg.hidden_size)
-                or cfg.hidden_size != 2048 or not is_registered(key)):
-            return None
-        return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
-            head.allocation("raw").tensor.ptr, quant=head.spec.quant_key, vocabulary=cfg.vocab_size,
-            rows=min(self.row_capacity, SCREENED_HEAD_ROWS), runtime=self.runtime)
 
     def _screens(self, rows: int, capture_logits: bool) -> bool:
         return self._screen is not None and not capture_logits and rows <= self._screen.rows

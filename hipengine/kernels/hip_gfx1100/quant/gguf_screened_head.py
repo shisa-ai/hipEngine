@@ -16,7 +16,7 @@ from hipengine.kernels.registry import KernelKey, register
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 
 _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
-SCREENED_HEAD_VARIANT = "sign_sketch_argmax_k2048"
+SCREENED_HEAD_VARIANT = "two_signs_k2048"
 SCREENED_HEAD_ROWS = 16
 _FEATURES = 2048
 _QUANTS = {"gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K)}
@@ -34,42 +34,56 @@ def build_gguf_screened_head(*, profile: str = "decode", load: bool = True, **kw
                      output_name="gguf_screened_head.so", extra_flags=[k_wave_flag()], load=load, **kwargs)
 
 
-class ScreenedHead:
-    """The sketch of one output head, and the launches that find the likeliest tokens with it.
+class _Owner:
+    """Device buffers that are freed once, the last one first."""
 
-    ``launch`` runs kernels only, always the same for a number of rows, so it can be recorded. ``tokens``
-    reads what the last launch found, or None if more rows could win than there was room for. The caller
-    then needs the full head.
-    """
-
-    ROOM = 1 << 19  # Rows that may be left over in a pass. One input leaves about 600, and 38,000 at most seen.
-
-    def __init__(self, weights_ptr: int, *, quant: str, vocabulary: int, rows: int, runtime: HipRuntime | None = None):
-        self.bits, block_bytes, kind = _QUANTS[quant]
-        if not 1 <= rows <= SCREENED_HEAD_ROWS:
-            raise ValueError(f"a screened head takes 1 to {SCREENED_HEAD_ROWS} rows")
-        self.weights_ptr, self.vocabulary, self.rows = weights_ptr, int(vocabulary), int(rows)
+    def __init__(self, runtime: HipRuntime | None) -> None:
         self.runtime = runtime or get_hip_runtime()
         self._library = build_gguf_screened_head(load=True)
         self._buffers: list[DeviceBuffer] = []
-        sizes = (ctypes.c_int64 * 9)()
-        self._library.hipengine_gguf_screened_head_bytes(ctypes.c_int64(vocabulary), ctypes.c_int64(rows), sizes)
-        try:
-            self._mean = self._own(_FEATURES * 4)
-            (self._signs, self._about, self._queries, self._upper, self._nominees, self._exact,
-             self._results, self._seconds, self._closer) = (self._own(int(size)) for size in sizes)
-            self._list, self._kept = self._own(self.ROOM * 4), self._own(self.ROOM * 4)
-            row_bytes = _FEATURES // 256 * block_bytes
-            copy_host_array_to_device(self._mean, self._common_direction(row_bytes, kind), runtime=self.runtime)
-            self._call("sketch", (weights_ptr, self._mean.ptr, self._signs.ptr, self._about.ptr, self._seconds.ptr,
-                                  self._closer.ptr), (self.bits, self.vocabulary), 0)
-        except BaseException:
-            self.close()
-            raise
 
     def _own(self, nbytes: int) -> DeviceBuffer:
         self._buffers.append(malloc(nbytes, runtime=self.runtime))
         return self._buffers[-1]
+
+    def _sizes(self, vocabulary: int, rows: int) -> tuple[list[int], int]:
+        """Bytes of the sketch's 4 buffers and of a user's 7, and the tokens that a row may keep."""
+
+        sizes = (ctypes.c_int64 * 11)()
+        kept = self._library.hipengine_gguf_screened_head_bytes(ctypes.c_int64(vocabulary), ctypes.c_int64(rows), sizes)
+        return [int(size) for size in sizes], int(kept)
+
+    def _call(self, name: str, pointers: tuple, numbers: tuple, stream: int) -> None:
+        fn = getattr(self._library, "hipengine_gguf_screened_head" + name)
+        fn.argtypes = [ctypes.c_void_p] * len(pointers) + [ctypes.c_int64] * len(numbers) + [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        error = fn(*pointers, *numbers, stream)
+        if error != HIP_SUCCESS:
+            raise HipError(error, f"screened head: {self.runtime.error_string(error)}")
+
+    def close(self) -> None:
+        while self._buffers:
+            free(self._buffers[-1], runtime=self.runtime)
+            self._buffers.pop()
+
+
+class HeadSketch(_Owner):
+    """Two signs per weight of an output head. It belongs to the weights, and any number of heads can use it."""
+
+    def __init__(self, weights_ptr: int, *, quant: str, vocabulary: int, runtime: HipRuntime | None = None) -> None:
+        super().__init__(runtime)
+        self.bits, block_bytes, kind = _QUANTS[quant]
+        self.weights_ptr, self.vocabulary = weights_ptr, int(vocabulary)
+        try:
+            self._mean = self._own(_FEATURES * 4)
+            row_bytes = _FEATURES // 256 * block_bytes
+            copy_host_array_to_device(self._mean, self._common_direction(row_bytes, kind), runtime=self.runtime)
+            signs = [self._own(size).ptr for size in self._sizes(self.vocabulary, 1)[0][:4]]
+            self.pointers = (weights_ptr, self._mean.ptr, *signs)
+            self._call("_sketch", self.pointers, (self.bits, self.vocabulary), 0)
+        except BaseException:
+            self.close()
+            raise
 
     def _common_direction(self, row_bytes: int, kind: GGMLQuantizationType) -> np.ndarray:
         """The mean of 64 groups of 64 rows. Any direction is correct, and one that many rows share helps."""
@@ -86,23 +100,54 @@ class ScreenedHead:
             raise ValueError("the output head has values that are not finite")
         return (total / length if length else total).astype(np.float32)
 
-    def _call(self, name: str, pointers: tuple, numbers: tuple, stream: int) -> None:
-        fn = getattr(self._library, "hipengine_gguf_screened_head" + (f"_{name}" if name else ""))
-        fn.argtypes = [ctypes.c_void_p] * len(pointers) + [ctypes.c_int64] * len(numbers) + [ctypes.c_void_p]
-        fn.restype = ctypes.c_int
-        error = fn(*pointers, *numbers, stream)
-        if error != HIP_SUCCESS:
-            raise HipError(error, f"screened head: {self.runtime.error_string(error)}")
+
+class ScreenedHead(_Owner):
+    """The launches that find likely tokens with a sketch, and their scratch for up to ``rows`` rows at once.
+
+    They run kernels only, always the same for a number of rows, so they can be recorded.
+    """
+
+    ROOM = 1 << 19  # Tokens that the first sign may leave in a pass: about 600 per input, and 79,000 at most seen.
+    DEVIATIONS = 6.5  # How far a bound lies above its estimate where the result has to be right.
+    DRAFT_DEVIATIONS = 1.0  # The same for proposals: 99.9% of the best 16 are found, and the target checks them.
+
+    def __init__(self, sketch: HeadSketch, rows: int) -> None:
+        if not 1 <= rows <= SCREENED_HEAD_ROWS:
+            raise ValueError(f"a screened head takes 1 to {SCREENED_HEAD_ROWS} rows")
+        super().__init__(sketch.runtime)
+        self.sketch, self.rows = sketch, int(rows)
+        try:
+            sizes, self._most_kept = self._sizes(sketch.vocabulary, self.rows)
+            (self._queries, self._upper, self._nominees, self._exact, self._results, self._kept,
+             self._logits) = map(self._own, sizes[4:])
+            self._list = self._own(self.ROOM * 4)
+        except BaseException:
+            self.close()
+            raise
+
+    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int) -> None:
+        sketch = self.sketch
+        self._call("", (x_ptr, *sketch.pointers, self._queries.ptr, self._upper.ptr, self._nominees.ptr,
+                        self._exact.ptr, self._list.ptr, self._kept.ptr, self._results.ptr, *lists),
+                   (sketch.bits, sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
 
     def launch(self, x_ptr: int, rows: int, *, stream: int = 0) -> None:
-        """Find the likeliest tokens after ``rows`` FP32 inputs of the head."""
+        """Find the likeliest token after each of ``rows`` FP32 inputs of the head, for ``tokens`` to read."""
 
         if not 1 <= rows <= self.rows:
             raise ValueError(f"this screened head has room for {self.rows} rows, got {rows}")
-        self._call("", (x_ptr, self.weights_ptr, self._mean.ptr, self._signs.ptr, self._about.ptr, self._seconds.ptr,
-                        self._closer.ptr, self._queries.ptr, self._upper.ptr, self._nominees.ptr, self._exact.ptr,
-                        self._list.ptr, self._kept.ptr, self._results.ptr),
-                   (self.bits, self.vocabulary, rows, self.ROOM), stream)
+        self._launch(x_ptr, rows, self.DEVIATIONS, (0, 0, 0), stream)
+
+    def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0) -> None:
+        """Write the 16 likeliest tokens after each input, best first, as ``int32`` and their FP32 logits.
+
+        They are proposals, which may lack a token now and then. Any number of rows runs
+        in parts.
+        """
+
+        for first in range(0, rows, self.rows):
+            self._launch(x_ptr + first * _FEATURES * 4, min(self.rows, rows - first), self.DRAFT_DEVIATIONS,
+                         (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
 
     @property
     def result(self) -> tuple[int, int]:
@@ -111,25 +156,26 @@ class ScreenedHead:
         return self._results.ptr, self._results.nbytes
 
     def tokens(self, rows: int) -> np.ndarray | None:
-        words = np.empty(SCREENED_HEAD_ROWS + 2, dtype=np.uint64)
-        copy_device_to_host(host_array_ptr(words), self._results, words.nbytes, runtime=self.runtime)
-        self.candidates, self.left = int(words[-2] & 0xFFFFFFFF), int(words[-1] & 0xFFFFFFFF)
-        if self.candidates > self.ROOM:
-            return None
-        return (~words[:rows] & 0xFFFFFFFF).astype(np.int64)
+        """What the last ``launch`` found, or None if more tokens could win than there was room for.
 
-    def close(self) -> None:
-        while self._buffers:
-            free(self._buffers[-1], runtime=self.runtime)
-            self._buffers.pop()
+        The caller then needs the full head.
+        """
+
+        words = np.empty(SCREENED_HEAD_ROWS * 3 + 2, dtype=np.uint32)
+        copy_device_to_host(host_array_ptr(words), self._results, words.nbytes, runtime=self.runtime)
+        self.candidates, left = int(words[2 * SCREENED_HEAD_ROWS]), words[2 * SCREENED_HEAD_ROWS + 2:][:rows]
+        self.left = int(left.sum())
+        if self.candidates > self.ROOM or int(left.max()) > self._most_kept:
+            return None
+        return (~words[:2 * rows:2]).astype(np.int64)
 
 
 def register_gguf_screened_head_kernels(*, replace: bool = False) -> None:
     for quant in _QUANTS:
-        register(KernelKey("hip_gfx1100", "lm_head_argmax", quant, SCREENED_HEAD_VARIANT), ScreenedHead, replace=replace)
+        register(KernelKey("hip_gfx1100", "head_sketch", quant, SCREENED_HEAD_VARIANT), HeadSketch, replace=replace)
 
 
 register_gguf_screened_head_kernels()
 
-__all__ = ["SCREENED_HEAD_ROWS", "SCREENED_HEAD_VARIANT", "ScreenedHead", "build_gguf_screened_head", "k_wave_flag",
+__all__ = ["HeadSketch", "SCREENED_HEAD_ROWS", "SCREENED_HEAD_VARIANT", "ScreenedHead", "build_gguf_screened_head", "k_wave_flag",
            "register_gguf_screened_head_kernels"]

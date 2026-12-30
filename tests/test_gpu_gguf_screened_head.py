@@ -48,8 +48,9 @@ class _Device:
         return self.buffers[-1]
 
     def head(self, raw, rows=16):
-        self.heads.append(module.ScreenedHead(
-            self.put(raw).ptr, quant="gguf_q6_k", vocabulary=len(raw), rows=rows, runtime=self.runtime))
+        self.heads.append(module.HeadSketch(
+            self.put(raw).ptr, quant="gguf_q6_k", vocabulary=len(raw), runtime=self.runtime))
+        self.heads.append(module.ScreenedHead(self.heads[-1], rows))
         return self.heads[-1]
 
 
@@ -57,7 +58,7 @@ class _Device:
 def device():
     owner = _Device()
     yield owner
-    for head in owner.heads:
+    for head in reversed(owner.heads):
         head.close()
         assert not head._buffers
     for buffer in owner.buffers:
@@ -90,6 +91,32 @@ def test_the_screen_finds_the_token_of_the_whole_head(device, vocabulary):
         assert 1 <= head.left <= head.candidates <= rows * vocabulary
         checked += rows
     assert checked == 200
+
+
+# Drafts use one deviation. These random heads have far more close calls than a trained one.
+@pytest.mark.parametrize("deviations,share", ((3.0, 0.995), (module.ScreenedHead.DRAFT_DEVIATIONS, 0.9)))
+@pytest.mark.parametrize("vocabulary", (9, 4096, 30011))
+def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviations, share, monkeypatch):
+    monkeypatch.setattr(module.ScreenedHead, "DRAFT_DEVIATIONS", deviations)
+    rng = np.random.default_rng(vocabulary)
+    raw = _head(rng, vocabulary)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    head, there, wanted = device.head(raw), 0, min(16, vocabulary)
+    for rows in (1, 7, 28, 28, 28, 28):
+        x = _inputs(rng, weights, rows)
+        ids, values = device.put(np.zeros((rows, 16), np.int32)), device.put(np.zeros((rows, 16), np.float32))
+        head.shortlist(device.put(x).ptr, rows, ids.ptr, values.ptr)
+        device.runtime.device_synchronize()
+        got, logits = np.empty((rows, 16), np.int32), np.empty((rows, 16), np.float32)
+        copy_device_to_host(host_array_ptr(got), ids, got.nbytes, runtime=device.runtime)
+        copy_device_to_host(host_array_ptr(logits), values, logits.nbytes, runtime=device.runtime)
+        exact = x.astype(np.float64) @ weights.T
+        got, logits = got[:, :wanted], logits[:, :wanted]
+        np.testing.assert_allclose(logits, np.take_along_axis(exact, got, axis=1), rtol=0, atol=2e-5 * np.abs(exact).max())
+        assert (np.diff(logits, axis=1) <= 0).all() and all(len(set(row)) == wanted for row in got.tolist())
+        best = np.argsort(-exact, axis=1, kind="stable")[:, :wanted]
+        there += sum(len(set(a) & set(b)) for a, b in zip(got.tolist(), best.tolist(), strict=True))
+    assert there > share * 120 * wanted
 
 
 def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device):
@@ -128,9 +155,9 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
     head.runtime.device_synchronize()
     upper, about = np.empty((16, 8192), np.float32), np.empty((8192, 4), np.float32)
     copy_device_to_host(host_array_ptr(upper), head._upper, upper.nbytes, runtime=head.runtime)
-    copy_device_to_host(host_array_ptr(about), head._about, about.nbytes, runtime=head.runtime)
+    copy_device_to_host(host_array_ptr(about), head.sketch._buffers[2], about.nbytes, runtime=head.runtime)
     mean = np.empty(FEATURES, np.float32)
-    copy_device_to_host(host_array_ptr(mean), head._mean, mean.nbytes, runtime=head.runtime)
+    copy_device_to_host(host_array_ptr(mean), head.sketch._mean, mean.nbytes, runtime=head.runtime)
     length = np.linalg.norm(x - np.outer(x @ mean, mean), axis=1)
     deviation = np.outer(length, about[:, 2])
     distance = (upper - x.astype(np.float64) @ weights.T) / deviation
@@ -140,8 +167,8 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
 
 def test_sizes_that_do_not_fit_are_refused(device):
     raw = _head(np.random.default_rng(8), 64)
-    with pytest.raises(ValueError, match="1 to 16"):
-        module.ScreenedHead(device.put(raw).ptr, quant="gguf_q6_k", vocabulary=64, rows=17, runtime=device.runtime)
     head = device.head(raw, rows=2)
+    with pytest.raises(ValueError, match="1 to 16"):
+        module.ScreenedHead(head.sketch, 17)
     with pytest.raises(ValueError, match="room for 2"):
         head.launch(device.put(np.zeros((3, FEATURES), np.float32)).ptr, 3)

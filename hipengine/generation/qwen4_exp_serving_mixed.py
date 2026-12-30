@@ -11,7 +11,7 @@ from hipengine.generation.qwen4_exp_ar_batch import CHECK_ROWS
 from hipengine.generation.qwen4_exp_mtp_stages import (
     Qwen4ExpMTPProposal, Qwen4ExpMTPTargetRows, consume_proposal_rows,
 )
-from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, rows_to_check
+from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, offer_together, rows_to_check
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
@@ -268,10 +268,12 @@ class Qwen4ExpServingMixed:
             choose_drafters(
                 [(entry.row.drafts, count) for entry, count in drafting], requests=width, most=most,
                 waiting=sum(not row.generated_ids for row in self._rows.values()), turn=int(plan.cycle_id) - 1)
-        for entry, count in drafting:
-            # A zero offer still validates the cursor and clears the last cost.
-            entry.offer = entry.row.drafts.offer(
-                entry.row.generated_ids, position=batch.position(entry.lease.slot), most=count)
+        # A zero offer still validates the cursor and clears the last cost.
+        offers = offer_together([
+            (entry.row.drafts, entry.row.generated_ids, batch.position(entry.lease.slot), count)
+            for entry, count in drafting])
+        for (entry, _), offer in zip(drafting, offers, strict=True):
+            entry.offer = offer
         if any(entry.offer.tokens for entry, _ in drafting):
             counts = rows_to_check(
                 [(entry.offer, entry.row.drafts.cost) for entry, _ in drafting],

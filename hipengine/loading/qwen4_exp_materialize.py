@@ -324,6 +324,7 @@ class Qwen4ExpResidentWeights:
     ple_staging: "Qwen4ExpPLEStagingRing"
     runtime: Any | None = None
     closed: bool = False
+    head_sketch: Any | None = None  # Made from the output head by its first user (runtime.qwen4_exp_head).
 
     def weight(self, slot_path: str) -> Any:
         if self.closed:
@@ -348,6 +349,9 @@ class Qwen4ExpResidentWeights:
     def close(self) -> None:
         if self.closed:
             return
+        if self.head_sketch is not None:
+            self.head_sketch.close()
+            self.head_sketch = None
         self.ple_staging.close()
         self.ple_table.close()
         for allocation in reversed(tuple(self.device_weights.values())):

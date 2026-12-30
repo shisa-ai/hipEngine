@@ -16,6 +16,9 @@
 // the best row lies above one of its own bounds, about once in 1e10 inputs at 6.5 deviations. The
 // exact products have the bits of the one-row head.
 //
+// The same bounds give the 16 likeliest tokens. The limit is then the 16th best of the nominees'
+// exact products, which the 16th best of all tokens cannot be below.
+//
 // A screen of the head by bounds, then one of sign bits, is an idea of gufo (MIT License,
 // Copyright (c) 2026 gufo contributors, qwen4exp_mmq/head_sketch.hpp at 7906f0e).
 
@@ -34,7 +37,8 @@ constexpr int kPlanes = 6;       // Bits per value of the turned input.
 constexpr int kMostRows = 16;
 constexpr int kNominees = 64;    // Per input row.
 constexpr int kExactWaves = 2560;
-constexpr float kDeviations = 6.5f;
+constexpr int kKept = 1 << 14;   // Tokens per input row that may be left after the second sign.
+constexpr int kShortlist = 16;
 
 // What the scan needs of one input row.
 struct Query {
@@ -56,9 +60,8 @@ struct Results {
   unsigned long long best[kMostRows];  // The logit in an order of unsigned numbers, then the inverted token.
   uint32_t candidates;                 // How many were found. More than there is room for: use the full head.
   uint32_t room;
-  uint32_t left;                       // Of these, after the second sign.
-  uint32_t unused;
-  float floor[kMostRows];              // The best exact logit among the nominees.
+  uint32_t left[kMostRows];            // Of these, after the second sign. More than kKept: use the full head.
+  float floor[kMostRows];              // The limit: the best or the 16th best exact logit among the nominees.
 };
 
 __device__ __forceinline__ uint32_t Flip(uint32_t round, uint32_t word) {
@@ -203,15 +206,16 @@ __global__ __launch_bounds__(256) void sketch_kernel(
 
 __global__ __launch_bounds__(256) void query_kernel(
     const float* __restrict__ x, const float* __restrict__ mean, Query* __restrict__ queries,
-    Results* __restrict__ results, uint32_t room) {
+    Results* __restrict__ results, uint32_t room, float deviations) {
   __shared__ float y[K];
   __shared__ float sums[8];
   __shared__ int totals[8];
   const int t = threadIdx.x, lane = t % 32, row = blockIdx.x;
   if (t == 0) {
     results->best[row] = 0;
+    results->left[row] = 0;
     if (row == 0) {
-      results->candidates = results->left = 0;
+      results->candidates = 0;
       results->room = room;
     }
   }
@@ -262,7 +266,7 @@ __global__ __launch_bounds__(256) void query_kernel(
   queries[row].scale = step;
   queries[row].offset = -most;
   queries[row].shift = -step * static_cast<float>(total);
-  queries[row].reach = kDeviations * sqrtf(square + 4.0f * rounded) * 1.0005f + 1.0e-3f;
+  queries[row].reach = deviations * sqrtf(square + 4.0f * rounded) * 1.0005f + 1.0e-3f;
 }
 
 template <typename T>
@@ -288,10 +292,10 @@ __device__ __forceinline__ uint32_t LevelSum(const uint32_t (&count)[kPlanes]) {
 template <int N>
 __global__ __launch_bounds__(32) void scan_kernel(
     const uint32_t* __restrict__ signs, const Row* __restrict__ about, const Query* __restrict__ queries,
-    float* __restrict__ upper, float2* __restrict__ nominees, int first, int vocabulary, int groups) {
+    float* __restrict__ upper, float2* __restrict__ nominees, int vocabulary, int groups) {
   constexpr int kAhead = 8;
   const int lane = threadIdx.x, group = blockIdx.x;
-  const auto* query = Constant(queries + first);
+  const auto* query = Constant(queries);
   const uint32_t* words = signs + static_cast<size_t>(group) * K + lane;
   uint32_t count[N][kPlanes] = {};
   uint32_t now[kAhead], next[kAhead];
@@ -323,13 +327,13 @@ __global__ __launch_bounds__(32) void scan_kernel(
     const float product = query[n].scale * static_cast<float>(2u * LevelSum(count[n])) +
         query[n].offset * (2.0f * r.w - K) + query[n].shift;
     const float estimate = valid ? r.x * query[n].common + r.y * product : -INFINITY;
-    if (valid) upper[static_cast<size_t>(first + n) * groups * 32 + row] = estimate + r.z * query[n].reach + 1.0e-3f;
+    if (valid) upper[static_cast<size_t>(n) * groups * 32 + row] = estimate + r.z * query[n].reach + 1.0e-3f;
     float most = estimate;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) most = fmaxf(most, __shfl_xor(most, offset));
     const uint32_t holders = __ballot(estimate == most);
     if (lane == 0)
-      nominees[static_cast<size_t>(first + n) * groups + group] =
+      nominees[static_cast<size_t>(n) * groups + group] =
           make_float2(most, __builtin_bit_cast(float, group * 32 + __ffs(holders) - 1));
   }
 }
@@ -385,16 +389,25 @@ __global__ __launch_bounds__(32) void nominee_kernel(
   }
 }
 
-// Lists the rows whose bounds reach the best exact logit.
+// Lists the rows whose bounds reach the limit, the exact logit at place ``rank`` of the nominees.
 __global__ __launch_bounds__(32) void select_kernel(
     const float* __restrict__ upper, const float* __restrict__ exact, uint32_t* __restrict__ list,
-    Results* __restrict__ results, int rows, int vocabulary, int groups) {
+    Results* __restrict__ results, int rows, int vocabulary, int groups, int rank) {
   const int lane = threadIdx.x;
   const uint32_t room = results->room;
   float floor[kMostRows];
 #pragma unroll 1
   for (int n = 0; n < rows; ++n) {
-    float most = fmaxf(exact[n * kNominees + lane], exact[n * kNominees + 32 + lane]);
+    const float a = exact[n * kNominees + lane], b = exact[n * kNominees + 32 + lane];
+    // Lanes hold the largest value that at least ``rank`` of the 64 reach.
+    int above_a = 0, above_b = 0;
+#pragma unroll 4
+    for (int i = 0; i < 32; ++i) {
+      const float c = __shfl(a, i), d = __shfl(b, i);
+      above_a += (c >= a) + (d >= a);
+      above_b += (c >= b) + (d >= b);
+    }
+    float most = fmaxf(above_a >= rank ? a : -INFINITY, above_b >= rank ? b : -INFINITY);
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) most = fmaxf(most, __shfl_xor(most, offset));
     floor[n] = most;
@@ -416,14 +429,13 @@ __global__ __launch_bounds__(32) void select_kernel(
   }
 }
 
-// Keeps the listed rows whose closer bounds still reach the best exact logit, from the start of the list on.
+// Keeps the listed rows whose closer bounds still reach the limit, in a list for each input row.
 __global__ __launch_bounds__(32) void refine_kernel(
     const uint32_t* __restrict__ seconds, const Row* __restrict__ about, const Closer* __restrict__ closer,
     const Query* __restrict__ queries, const float* __restrict__ upper, uint32_t* __restrict__ list,
     uint32_t* __restrict__ kept, Results* __restrict__ results, int groups) {
   const int lane = threadIdx.x;
-  const uint32_t count = results->candidates;
-  if (count > results->room) return;
+  const uint32_t count = min(results->candidates, results->room);
 #pragma unroll 1
   for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
     const int n = list[i] >> 28, row = list[i] & 0x0FFFFFFFu;
@@ -444,51 +456,120 @@ __global__ __launch_bounds__(32) void refine_kernel(
         ? (upper[static_cast<size_t>(n) * groups * 32 + row] - 1.0e-3f - r.z * query->reach - common) / r.y : 0.0f;
     const float second = query->scale * static_cast<float>(2u * sum) + query->offset * (2.0f * c.w - K) + query->shift;
     const float bound = common + c.x * (first + c.y * second) + c.z * query->reach + 1.0e-3f;
-    if (bound >= results->floor[n]) kept[atomicAdd(&results->left, 1u)] = list[i];
+    if (bound >= results->floor[n]) {
+      const uint32_t at = atomicAdd(&results->left[n], 1u);
+      if (at < kKept) kept[n * kKept + at] = row;
+    }
   }
 }
 
+// The products of all rows that are left. With ``logits``, they are stored beside the lists.
 template <int Q>
 __global__ __launch_bounds__(32) void exact_kernel(
-    const uint8_t* __restrict__ weights, const float* __restrict__ x, const uint32_t* __restrict__ list,
-    Results* __restrict__ results) {
-  const uint32_t count = results->left;
+    const uint8_t* __restrict__ weights, const float* __restrict__ x, const uint32_t* __restrict__ kept,
+    float* __restrict__ logits, Results* __restrict__ results, int rows) {
+  uint32_t i = blockIdx.x;
 #pragma unroll 1
-  for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
-    const uint32_t entry = list[i];
-    const int n = entry >> 28, row = entry & 0x0FFFFFFFu;
-    const float logit = Exact<Q>(weights, x + n * K, row, threadIdx.x);
-    if (threadIdx.x == 0) atomicMax(&results->best[n], Rank(logit, row));
+  for (int n = 0; n < rows; ++n) {
+    const uint32_t count = min(results->left[n], static_cast<uint32_t>(kKept));
+#pragma unroll 1
+    for (; i < count; i += gridDim.x) {
+      const int row = kept[n * kKept + i];
+      const float logit = Exact<Q>(weights, x + n * K, row, threadIdx.x);
+      if (threadIdx.x != 0) continue;
+      if (logits != nullptr) logits[n * kKept + i] = logit;
+      else atomicMax(&results->best[n], Rank(logit, row));
+    }
+    i -= count;  // The waves go through the lists as if they were one.
+  }
+}
+
+// The best 16 of each list in order, the lower token first among equals.
+__global__ __launch_bounds__(256) void shortlist_kernel(
+    const uint32_t* __restrict__ kept, const float* __restrict__ logits, const Results* __restrict__ results,
+    int32_t* __restrict__ ids, float* __restrict__ values) {
+  __shared__ unsigned long long best[8][kShortlist];
+  const int t = threadIdx.x, lane = t % 32, n = blockIdx.x;
+  const uint32_t count = min(results->left[n], static_cast<uint32_t>(kKept));
+  unsigned long long mine[kShortlist] = {};
+  const auto insert = [&](unsigned long long rank) {
+#pragma unroll
+    for (int j = 0; j < kShortlist; ++j) {
+      const unsigned long long held = mine[j];
+      const bool larger = rank > held;
+      mine[j] = larger ? rank : held;
+      rank = larger ? held : rank;
+    }
+  };
+#pragma unroll 1
+  for (uint32_t i = t; i < count; i += 256) insert(Rank(logits[n * kKept + i], kept[n * kKept + i]));
+  // The largest first element among the lanes is next, and its lane moves on. Then the same among the waves.
+  const auto winner = [&](unsigned long long rank) {
+    unsigned long long most = rank;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const unsigned long long other = __shfl_xor(most, offset);
+      most = other > most ? other : most;
+    }
+    return most;
+  };
+#pragma unroll 1
+  for (int j = 0; j < kShortlist; ++j) {
+    const unsigned long long most = winner(mine[0]);
+    if (lane == 0) best[t / 32][j] = most;
+    if (mine[0] == most) {
+#pragma unroll
+      for (int k = 0; k + 1 < kShortlist; ++k) mine[k] = mine[k + 1];
+      mine[kShortlist - 1] = 0;
+    }
+  }
+  __syncthreads();
+  if (t >= 32) return;
+  int at = 0;
+#pragma unroll 1
+  for (int j = 0; j < kShortlist; ++j) {
+    const unsigned long long head = lane < 8 && at < kShortlist ? best[lane][at] : 0;
+    const unsigned long long most = winner(head);
+    if (lane == 0) {
+      const uint32_t order = most >> 32;
+      ids[n * kShortlist + j] = most ? static_cast<int32_t>(~static_cast<uint32_t>(most)) : 0;
+      values[n * kShortlist + j] =
+          most ? __builtin_bit_cast(float, order & 0x80000000u ? order & 0x7FFFFFFFu : ~order) : -3.4028235e38f;
+    }
+    if (most && head == most) ++at;
   }
 }
 
 template <int First = 1>
 bool Scan(int rows, const uint32_t* signs, const Row* about, const Query* queries, float* upper,
-          float2* nominees, int first, int vocabulary, int groups, hipStream_t stream) {
+          float2* nominees, int vocabulary, int groups, hipStream_t stream) {
   if (rows == First) {
     hipLaunchKernelGGL(scan_kernel<First>, dim3(groups), dim3(32), 0, stream, signs, about, queries,
-                       upper, nominees, first, vocabulary, groups);
+                       upper, nominees, vocabulary, groups);
     return true;
   }
-  if constexpr (First < 8)
-    return Scan<First + 1>(rows, signs, about, queries, upper, nominees, first, vocabulary, groups, stream);
+  if constexpr (First < kMostRows)
+    return Scan<First + 1>(rows, signs, about, queries, upper, nominees, vocabulary, groups, stream);
   return false;
 }
 
 }  // namespace
 
+// The sketch: signs, about, second signs, closer. Then the scratch of a user with so many rows: queries,
+// upper bounds, nominees, their exact logits, results, kept rows, and as many logits.
 extern "C" int hipengine_gguf_screened_head_bytes(int64_t vocabulary, int64_t rows, int64_t* bytes) {
   const int64_t groups = (vocabulary + 31) / 32;
-  bytes[0] = groups * K * 4;                                   // signs
-  bytes[1] = vocabulary * static_cast<int64_t>(sizeof(Row));   // about
-  bytes[2] = rows * static_cast<int64_t>(sizeof(Query));       // queries
-  bytes[3] = rows * groups * 32 * 4;                           // upper bounds
-  bytes[4] = rows * groups * 8;                                // nominees
-  bytes[5] = rows * kNominees * 4;                             // their exact logits
-  bytes[6] = sizeof(Results);
-  bytes[7] = vocabulary * kWords * 4;                          // second signs
-  bytes[8] = vocabulary * static_cast<int64_t>(sizeof(Closer));
-  return 0;
+  bytes[0] = groups * K * 4;
+  bytes[1] = vocabulary * static_cast<int64_t>(sizeof(Row));
+  bytes[2] = vocabulary * kWords * 4;
+  bytes[3] = vocabulary * static_cast<int64_t>(sizeof(Closer));
+  bytes[4] = rows * static_cast<int64_t>(sizeof(Query));
+  bytes[5] = rows * groups * 32 * 4;
+  bytes[6] = rows * groups * 8;
+  bytes[7] = rows * kNominees * 4;
+  bytes[8] = sizeof(Results);
+  bytes[9] = bytes[10] = rows * static_cast<int64_t>(kKept) * 4;
+  return kKept;
 }
 
 extern "C" int hipengine_gguf_screened_head_sketch(
@@ -504,27 +585,29 @@ extern "C" int hipengine_gguf_screened_head_sketch(
 extern "C" int hipengine_gguf_screened_head(
     const float* x, const void* weights, const float* mean, const uint32_t* signs, const void* about,
     const uint32_t* seconds, const void* closer, void* queries, float* upper, void* nominees, float* exact,
-    uint32_t* list, uint32_t* kept, void* results,
-    int64_t bits, int64_t vocabulary, int64_t rows, int64_t room, hipStream_t stream) {
+    uint32_t* list, uint32_t* kept, void* results, float* logits, int32_t* ids, float* values,
+    int64_t bits, int64_t vocabulary, int64_t rows, int64_t room, int64_t hundredths, hipStream_t stream) {
   if (bits != 6 || vocabulary <= 0 || vocabulary >= 1 << 28 || rows < 1 || rows > kMostRows || room < 1 ||
-      room > 0x7FFFFFFF)
+      room > 0x7FFFFFFF || hundredths < 100 || !ids != !values || !ids != !logits)
     return static_cast<int>(hipErrorInvalidValue);
+  const int rank = ids ? min(static_cast<int>(vocabulary), kShortlist) : 1;
   const auto* w = static_cast<const uint8_t*>(weights);
   auto* q = static_cast<Query*>(queries);
   auto* out = static_cast<Results*>(results);
   auto* named = static_cast<float2*>(nominees);
   const int v = static_cast<int>(vocabulary), groups = (v + 31) / 32, n = static_cast<int>(rows);
-  hipLaunchKernelGGL(query_kernel, dim3(n), dim3(256), 0, stream, x, mean, q, out, static_cast<uint32_t>(room));
-  for (int first = 0; first < n; first += 8)
-    if (!Scan(n - first < 8 ? n - first : 8, signs, static_cast<const Row*>(about), q, upper, named, first, v,
-              groups, stream))
-      return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(query_kernel, dim3(n), dim3(256), 0, stream, x, mean, q, out, static_cast<uint32_t>(room),
+                     static_cast<float>(hundredths) * 0.01f);
+  if (!Scan(n, signs, static_cast<const Row*>(about), q, upper, named, v, groups, stream))
+    return static_cast<int>(hipErrorInvalidValue);
   hipLaunchKernelGGL(nominee_kernel<6>, dim3(kNominees, n), dim3(32), 0, stream, w, x, named, exact, out, groups);
   hipLaunchKernelGGL(select_kernel, dim3(groups < 1280 ? groups : 1280), dim3(32), 0, stream, upper, exact, list,
-                     out, n, v, groups);
+                     out, n, v, groups, rank);
   hipLaunchKernelGGL(refine_kernel, dim3(kExactWaves), dim3(32), 0, stream, seconds,
                      static_cast<const Row*>(about), static_cast<const Closer*>(closer), q, upper, list, kept, out,
                      groups);
-  hipLaunchKernelGGL(exact_kernel<6>, dim3(kExactWaves), dim3(32), 0, stream, w, x, kept, out);
+  hipLaunchKernelGGL(exact_kernel<6>, dim3(kExactWaves), dim3(32), 0, stream, w, x, kept, logits, out, n);
+  if (ids)
+    hipLaunchKernelGGL(shortlist_kernel, dim3(n), dim3(256), 0, stream, kept, logits, out, ids, values);
   return static_cast<int>(hipGetLastError());
 }

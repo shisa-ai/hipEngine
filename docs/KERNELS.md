@@ -722,9 +722,10 @@ take the routes below.
 
 `quant/gguf_screened_head.{hip,py}` finds the likeliest token after up to 16
 rows without reading the whole output head, for Q6_K heads of 2,048 features.
-It is registered as `lm_head_argmax / gguf_q6_k / sign_sketch_argmax_k2048`, and
-the key resolves to the class `ScreenedHead`, which owns the sketch: 156 MB for
-248,320 tokens and 16 rows, built on the device when the runner starts.
+The key `head_sketch / gguf_q6_k / two_signs_k2048` resolves to the class
+`HeadSketch`, which belongs to the weights: 130 MB for 248,320 tokens, made on the
+device by its first user (`hipengine/runtime/qwen4_exp_head.py`). Each user has a
+`ScreenedHead` with scratch of its own.
 
 Every head row has one sign per weight under a fixed random rotation. A scan
 of the signs gives each token an upper bound for its logit. The 64 best estimates
@@ -737,6 +738,9 @@ runs the whole head.
 
 The Qwen4 batch runner uses it for steps and checks in which nobody asks for
 logits. Sampled requests need them, and so do all others in the same pass.
+`shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
+64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
+drafter takes its candidates from it.
 
 ## Qwen4Exp routed-expert F16 GEMMs
 
