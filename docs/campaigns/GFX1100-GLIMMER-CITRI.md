@@ -4,7 +4,7 @@ owns: gfx1100 Muse Glimmer 1.5 Citri comparison, experiment sequence and accepta
 ---
 # gfx1100 Glimmer 1.5: Citri optimization campaign
 
-Opened 2026-12-29 against hipEngine `8999d5705c`. **The fast verifier now shares one compact weight layout with prefill and ordinary decode.** It checks a sixteen-row proposal tree in one pass. The [uncached W7900 comparison](#compact-fast-verifier-and-uncached-comparison) still shows a gap to Citri, mostly in time per round. Use `production` or `strict` for ordinary greedy arithmetic. `fast` can change the generated text.
+Opened 2026-12-29 against hipEngine `8999d5705c`. **The fast verifier now shares one compact weight layout with prefill and ordinary decode.** It checks a sixteen-row proposal tree in one pass. In the [latest uncached W7900 comparison](#finish-rotary-in-the-projection-kernel), wall time was within 0.13% of Citri. Citri still decoded faster. Use `production` or `strict` for ordinary greedy arithmetic. `fast` can change the generated text.
 
 The goal is to match or beat the best engine on the **same device, model files, workload and quality bar**. Citri is the primary comparator, Enigma the same-weight reference and the llama.cpp forks sources of HIP techniques. These are research notes, not release benchmark rows. The RX 7900 XTX failed firmware resume even after targeted recovery; use the isolated W7900 until the XTX is operational. Do not convert W7900 results into XTX claims.
 
@@ -507,6 +507,174 @@ All six variants lost all three passes in the W7900 rotation. All returned the o
 | [Repeat the final sum in each wave](../../benchmarks/experiments/2026-12-30-glimmer-norm-waves-e8WhqchSnkrn.md) | 2 | 0.972 | 1.435 | 43.862 |
 
 Even if the largest traced handoff saving carried over, 0.055 ms/round would be below the 0.111 ms needed to clear the timing floor. In the PM4 rotation none of the variants reduced total decode time. All matched the original residuals and INT8 buffers across 103 shapes, then reproduced all 42 outputs and 1,179 rounds.
+
+[Lane exchanges in the INT8 writer](../../benchmarks/experiments/2026-12-30-glimmer-lanes-group-2JXaLCRHfwNz.md) won three passes, but the median paired gain was only 0.145%. Changing [normalization alone](../../benchmarks/experiments/2026-12-30-glimmer-lanes-norm-c0qQm3mTEtbf.md) lost all three. [Combining both](../../benchmarks/experiments/2026-12-30-glimmer-lanes-both-5utqkhKjr0Kg.md) cut preparation time from 1.746 to 1.674 ms/round in the HIP trace, but improved PM4 wall time by only 0.162%. Keep the existing reductions.
+
+### Second shared drafting merge
+
+**The second merge preserved speed and output.** `c64280589a` includes upstream through `79cbb4634c`. On the [uncached W7900 workload](#reproduce-the-uncached-hipengine-workload), `fast` took 43.809 s before the merge and 43.743 s after. `production` took 91.085 and 90.976 s. Both changes were below the 0.30% timing floor. All 112 warmup and measured calls matched their pre-merge output IDs, routes and verification schedules. Peak tracked allocation stayed at 17,527,548,036 bytes.
+
+| Matched requests | hipEngine `fast` wall (s) | Citri wall (s) | hipEngine rounds | Citri rounds | Extra decode (s) | Extra time outside decode (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 canonical | 12.451 | 11.971 | 246 | 240 | 0.321 | 0.159 |
+| 27 held-out | 29.856 | 29.916 | 894 | 900 | 0.560 | −0.619 |
+| 39 combined | 42.308 | 41.887 | 1,140 | 1,140 | 0.881 | −0.460 |
+
+On those 39 requests, hipEngine took **1.00% longer** than the [same unpatched Citri control](#compact-fast-verifier-and-uncached-comparison). Decode ran at 141.56 vs 145.19 tokens/s, or 30.933 vs 30.160 ms/round. The engines produced different text. At the same round count and time outside decode, saving 0.369 ms/round would close the wall gap. Matching decode alone would require 0.773 ms/round.
+
+### Queue activation loads in compact verification
+
+**Keep all sixteen activation fragments in flight.** The [prefill improvement](#queue-activation-loads-in-compact-prefill) did not transfer to INT8 verification. We issued all packed weight reads but loaded fewer activations before the first matrix operation. Every four operations the wave requested the next four fragments. Even with more waves able to run concurrently, each alternative lost all three passes on the W7900.
+
+| Initial fragments | Compiler vector registers | Target projections (ms/round) | PM4 wall (s) | Held-out wall (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 16 at `c64280589a` | 147–149 | 21.866 | 43.855 | 31.336 |
+| [4](../../benchmarks/experiments/2026-12-30-glimmer-fragments-4-QqFG1tFrRMyn.md) | 99–101 | 22.207 | 44.580 | 31.909 |
+| [8](../../benchmarks/experiments/2026-12-30-glimmer-fragments-8-TETMWCxw47nC.md) | 115–117 | 22.004 | 44.283 | 31.675 |
+| [12](../../benchmarks/experiments/2026-12-30-glimmer-fragments-12-vLbhvgbWb1tV.md) | 131–133 | 21.865 | 43.974 | 31.430 |
+
+Projection times come from separate warm HIP traces of the code prompt. The four-fragment gate/up kernel waited for all pending loads after each refill. No variant spilled registers. Each passed the FP64 checks, matched the 42 timed outputs and used 1,179 rounds.
+
+### Share fewer rows on the full attention grid
+
+**[Two rows per block](../../benchmarks/experiments/2026-12-30-glimmer-long-tree-o3ssxzVm2pxv.md) beat four on all 24 long requests** with the installed `fast` kernel on `epyc` W7900. This comparison used 513 output tokens rather than the [earlier 129](#share-committed-keys-across-tree-rows). The improvement came from decode. Prefill time changed by less than 0.003 s per run order.
+
+| PM4 order | Four rows, median pass (s) | Two rows, median pass (s) | Median paired gain | Decode ms/round, four → two |
+| --- | ---: | ---: | ---: | ---: |
+| Alternating | 34.139 | 33.974 | 0.477% | 36.048 → 35.733 |
+| Reversed | 34.152 | 33.992 | 0.476% | 36.057 → 35.739 |
+
+Each arm took 1,533 rounds per order, including 1,464 tree launches. Output IDs, draft and copy counts, and peak tracked allocation matched. The choice depends on the captured grid, not the session's maximum length. A 16-row tree uses four rows per block on short grids and two on the full 64-block grid. The session switches to the full grid when a step starts beyond 2,048 tokens and retains it for subsequent requests. Chains and other tree widths are unchanged.
+
+On a request that crossed the boundary, the captured PM4 tree changed from 128 threads per block at position 2,041 to 64 at position 2,050. Replaying the short workload after a 3,072-token prompt gave 43.837 s with four rows and 43.851 s with two. All three passes were slightly slower, but the median paired loss was only 0.029%. Gold scores over 10,335 tokens, 16/16 retrieval answers, all four task answers and the replay checks matched the prior verifier.
+
+To repeat the long comparison, use the [uncached setup](#reproduce-the-uncached-hipengine-workload) with context 9,216 and PM4 tree submission. In order, end the 4,096- and 8,192-token inputs with `code` and `general_en`, filling their prefixes with repeated `mixed_ja_en` IDs. End the 3,072- and 5,120-token inputs with `heldout_general_en_incident` and `heldout_general_ja_migration`, filling their prefixes by cycling through the four canonical ID arrays. Truncate only the filler. The concatenated input ID digest is `b98fcc0e68a298f4e34d487a6e16273b4e1b459441ae79f9bc79669e99759878`. Warm each arm once per input, time three passes and repeat in reverse order.
+
+The standard 129-output workload measured 43.756 s before and 43.681 s after, below the 0.30% threshold for claiming a gain. The [39 matched requests](#compact-fast-verifier-and-uncached-comparison) took 42.247 s vs Citri's 41.887 s, at 141.82 vs 145.19 decode tokens/s. Both engines took 1,140 rounds but generated different text. This is a short-input comparison, not a long-context Citri result.
+
+### Schedule mixed attention projections
+
+**Keep the wide and narrow matrices in one 16-wave launch.** On the W7900, assigning one wide tile instead of two to each block increased the target grid from 288 to 544 blocks. Neither way of preserving the sixteen narrow partials beat the 0.30% timing floor. Launching K/V separately cost both kernel time and an extra launch per layer.
+
+| Schedule | Target (ms/round) | Draft (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Paired wide tiles at `e35961e5a2` | 2.706 | 0.193 | 43.740 | — |
+| [Two passes on narrow tiles](../../benchmarks/experiments/2026-12-30-glimmer-mixed-thin-xAhNaU8fe021.md) | 2.714 | 0.186 | 43.722 | 0.033% |
+| [Two accumulators per wave](../../benchmarks/experiments/2026-12-30-glimmer-mixed-dual-J6fcfX0rDkF9.md) | 2.707 | 0.188 | 43.740 | 0.005% |
+| [Separate launches](../../benchmarks/experiments/2026-12-30-glimmer-mixed-separate-KugBLcJTKLWD.md) | 2.914 | 0.214 | 44.083 | −0.773% |
+
+The stage times cover only the grouped projections in warm HIP traces of `code`. PM4 wall covers the [uncached generation workload](#reproduce-the-uncached-hipengine-workload), rotating which schedule ran first. All four reproduced the same output IDs and verification schedules with no fallback. The separate launches increased the target graph from 530 to 582 nodes.
+
+### Preserve the reduction order when splitting attention outputs
+
+**Keep eight waves for the 4,096-column input.** The [earlier sixteen-wave trial](#output-projections-and-exact-weight-factors) changed the sums and needed more rounds. Three new alternatives preserved both the fused multiply-add within each pair of groups and the order of the eight partial sums. They reproduced all 42 outputs in 1,179 rounds, but none won a generation pass on the W7900.
+
+| Schedule | Target output projection (ms/round) | Draft output projection (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Eight waves at `1b4c84dfdf` | 1.628 | 0.137 | 43.765 | — |
+| [Two four-wave blocks, then reduce](../../benchmarks/experiments/2026-12-30-glimmer-ordered-blocks-h7eG53rnWWzH.md) | 1.935 | 0.167 | 44.470 | −1.568% |
+| [Pair during reduction](../../benchmarks/experiments/2026-12-30-glimmer-ordered-pairs-s1B8v1La2M0V.md) | 1.619 | 0.133 | 43.808 | −0.095% |
+| [Pair before reduction](../../benchmarks/experiments/2026-12-30-glimmer-ordered-handoff-vjWnLbTj8kSH.md) | 1.593 | 0.129 | 43.817 | −0.108% |
+
+Two blocks could not simply add their subtotals. The first could store its sum, but the second had to store four separate partials. This added 221.512 MB of logical reads and writes per target round, not measured memory traffic. The target projection alone took 1.787 ms in the warm HIP `code` trace, before the 0.148 ms reduction. Both single-block alternatives improved trace time slightly but not [full generation](#reproduce-the-uncached-hipengine-workload).
+
+### Normalize and rotate each 128-element head in one wave
+
+**Prefill accounted for 89% of the wall time saved** across both W7900 confirmation runs. The [installed kernel](../../benchmarks/experiments/2026-12-30-glimmer-rotary-both-BydNWHjfUUbx.md) won all six passes on the [uncached workload](#reproduce-the-uncached-hipengine-workload). Each lane holds two rotary pairs. It adds the squares at strides 64 and 32 before exchanging partials with other lanes. This preserves the 256-thread reduction order without shared memory or a block barrier. Other head sizes and the batched draft key writer retain the original reduction.
+
+| PM4 order | Original wall (s) | One wave (s) | Median paired gain | Prefill saved (s) | Decode saved (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alternating | 43.795 | 43.646 | 0.359% | 0.133 | 0.015 |
+| Reversed | 43.672 | 43.536 | 0.298% | 0.120 | 0.015 |
+
+The first run cleared the 0.30% floor and the reverse run cleared the 0.15% confirmation threshold. In the initial rotation, [target only](../../benchmarks/experiments/2026-12-30-glimmer-rotary-target-vSPInWXUhvRo.md) gained 0.431%, target and draft gained 0.489%, and [four heads per block](../../benchmarks/experiments/2026-12-30-glimmer-rotary-packed-uZ81MXJAwlnq.md) gained 0.283%. The difference between the first two does not establish a separate draft gain.
+
+In warm HIP traces of `code`, target normalization, rotation and cache writes fell from 3.879 to 0.788 ms for the 512-token prefill and from 0.315 to 0.223 ms per decode round. The corresponding draft work rose from 0.028 to 0.031 ms per round. **The paired PM4 runs saved only 0.013 ms per round in decode.** They reproduced every output and verification schedule, including 1,179 rounds per arm per order. Peak tracked allocation remained 17,527,548,036 bytes.
+
+Standalone `fast` took 43.579 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine took 42.147 s vs Citri's 41.887 s (0.62% longer), at 141.84 vs 145.19 decode tokens/s. Both took 1,140 rounds but generated different text. Holding round count and prefill fixed, closing the wall gap would require 0.228 ms less per round. Matching decode alone would require 0.712 ms.
+
+### Compare draft paths before the outputs diverge
+
+**The Japanese round counts do not isolate a tree-selection problem.** On `general_ja`, hipEngine took 24 rounds and Citri took 15. They emitted the same first 28 token IDs. Both started neural drafts at offsets 0, 10 and 24 within that prefix. They accepted 9, 3 and 2 common tokens vs Citri's 9, 4 and 1. After the split, 17 of the next 98 overlapping four-token sequences in hipEngine's output also occurred in the prompt, vs 83 for Citri. The engines were completing different text with different amounts of repetition.
+
+Across [13 equal-length inputs](../../benchmarks/experiments/2026-12-30-glimmer-paths-pOKTp5l3E5Dp.md), each engine took 380 rounds per pass. Only `mixed_ja_en` had identical output IDs throughout. At 76 round starts, the generated prefixes were identical. hipEngine copied at three of them. For the other 73, compare paths by token sequence from the root, not by row number. Each engine proposed 1,095 paths, of which 690 were common. The engines accepted 281 vs 284 tokens before divergence. This comparison excludes unaligned starts and cannot predict round counts under a different policy.
+
+In hipEngine's own 360 neural rounds, eight accepted the full block and six ended at the output cap. Of the remaining 346 corrections, 145 were absent from the 16 candidate IDs at that depth. Another 201 were available but not selected under the accepted parent. Reordering candidates cannot recover absent IDs. Adding a branch also displaces another path from the fixed budget. Keep the current policy rather than tuning it to a single Japanese completion.
+
+### Measure the cost of extra target launches
+
+**Do not multiply the gap between profiled and unprofiled runs by the fraction of launches removed.** On `epyc` W7900 at `3f9c29e459`, [adding a single empty wave](../../benchmarks/experiments/2026-12-30-glimmer-dispatch-NBW5QjJMnZlA.md) before attention in every layer cost 0.082 ms per PM4 tree. Adding two per layer cost 0.096 ms relative to the same control, not twice as much.
+
+The control, 52-extra and 104-extra graphs had identical original dispatches. Device timestamps covered each verification on `code` and `heldout_general_ja_migration`, with one warm pass and six rotated passes of 74 trees per arm. The figures are medians of paired differences in mean tree time. At the [installed workload's](#normalize-and-rotate-each-128-element-head-in-one-wave) 1,029 tree launches, a tree-only improvement would need about 0.127 ms per tree to meet the 0.30% wall-time threshold. Adding empty launches does not measure the savings from removing real ones. Test fusions for reductions in computation and memory traffic as well.
+
+### Distribute value-cache writes across heads
+
+**Both per-head copies won all three generation passes, but neither cleared the 0.30% floor.** At `3f9c29e459`, one wave copied the whole value row in eight iterations on the target and 32 on the draft. For 128-element heads, a wave per head needs only four 16-bit transfers per lane. Both variants removed the loop without changing the cache slots or the order of normalization.
+
+| Value writer | Target (ms/round) | Draft (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| One wave per row | 0.224 | 0.030 | 43.622 | — |
+| [Use the key wave](../../benchmarks/experiments/2026-12-30-glimmer-value-keys-2ZFFFWc2qznC.md) | 0.190 | 0.014 | 43.515 | 0.250% |
+| [Separate wave per value head](../../benchmarks/experiments/2026-12-30-glimmer-value-values-023Al7HALiOV.md) | 0.194 | 0.013 | 43.523 | 0.218% |
+
+Stage times include normalization, rotary and cache writes from warm HIP `code` traces. The [W7900 generation runs](#reproduce-the-uncached-hipengine-workload) reproduced all 42 timed outputs and 1,179 rounds per arm. With the key wave, decode saved 0.083 ms per round. The compiled kernel waited for the value loads before loading the key.
+
+A second rotation on the same W7900 replaced the four striped transfers with one 64-bit transfer per lane. Against 43.620 s for the original row writer, [copying before normalization](../../benchmarks/experiments/2026-12-30-glimmer-value-wide-88QP3ILZHazK.md) took 43.512 s (0.256% paired gain). [Delaying the store](../../benchmarks/experiments/2026-12-30-glimmer-value-delayed-CpSMSLSeApql.md) removed the wait before loading the key but took 43.521 s (0.231%). Both variants passed 296 operator cases, including value pointers shifted by two, four and six bytes. Neither met the timing floor. Keep the row writer.
+
+### Mark packed weights for streaming reads
+
+**Keep ordinary cache behavior for both broad policies.** On `epyc` W7900, the compiler emitted `slc dlc` on the selected 32-bit weight loads. The source left activation and scale reads alone. The compiled kernels also differed in instruction scheduling, so these timings do not isolate cache misses.
+
+| Streaming reads | Target projections (ms/round) | Gate/up alone (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| None at `50a0072249` | 21.784 | 10.862 | 43.583 | — |
+| [All full compact tiles](../../benchmarks/experiments/2026-12-30-glimmer-cache-stream-NWqu7xDUMH7h.md) | 22.158 | 11.350 | 43.556 | 0.063% |
+| [Gate/up alone](../../benchmarks/experiments/2026-12-30-glimmer-cache-gate-KLw09bDdlvAI.md) | 21.894 | 10.811 | 43.546 | 0.076% |
+
+Neither [generation run](#reproduce-the-uncached-hipengine-workload) cleared the 0.30% floor. The warm HIP `code` trace showed opposing effects. With streaming reads across all full compact tiles, the target kernels from the grouped attention projections up to but excluding gate/up took 6.284 instead of 6.671 ms per round. Gate/up itself took 0.488 ms longer. This suggests testing the attention projections separately, not adding the apparent gains from individual kernels.
+
+### Quantize aligned SwiGLU tiles
+
+**Removing 52 launches did not speed up generation.** Unlike the [earlier direct quantizer](../../benchmarks/experiments/2026-12-29-glimmer-swiglu-stats-WebASWRL1twF.md), both W7900 trials kept all 1,248 projection blocks per layer. Each block wrote 16 columns of rounded products for every row. The last of 16 blocks to finish a group could quantize it without making the others wait.
+
+| Target handoff | Graph nodes | Gate/up and quantization (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Separate quantizer at `2f662752b9` | 530 | 11.056 | 43.551 | — |
+| [Pass tile maxima to the quantizer](../../benchmarks/experiments/2026-12-30-glimmer-aligned-maxima-VsZrmNycjv5b.md) | 530 | 11.087 | 43.603 | −0.117% |
+| [Quantize in the last block](../../benchmarks/experiments/2026-12-30-glimmer-aligned-finisher-BY9AwtzQ56n7.md) | 478 | 11.118 | 43.549 | 0.013% |
+
+The warm HIP `code` trace measured 0.170 ms less elapsed time per round from the start of gate/up to the start of the down projection with the last block, despite 0.062 ms more kernel time. That saving did not carry over to the [unprofiled PM4 run](#reproduce-the-uncached-hipengine-workload). All arms reproduced the same 42 outputs and 1,179 rounds. Keep the separate quantizer.
+
+### Merge short tree attention splits
+
+**Staging up to four live splits helped on short inputs, but not enough to change the default.** On `epyc` W7900 at `22c6706eac`, the held-out trees used one to four splits and the canonical trees used nine to eleven. The [bounded merge](../../benchmarks/experiments/2026-12-30-glimmer-merge-bounded-C4qOrNIqr3l3.md) loaded the short rows once and kept the two scans for longer rows. It preserved the order of both reductions. Held-out decode took 28.594 instead of 28.663 s. The [full PM4 comparison](#reproduce-the-uncached-hipengine-workload) went from 43.584 to 43.528 s, a median paired gain of 0.141% against a 0.30% floor.
+
+[Letting the last active split finish the merge](../../benchmarks/experiments/2026-12-30-glimmer-merge-finisher-AQfGSXybOrVs.md) removed 52 launches but left only eight blocks to merge the results instead of 256. On the warm HIP `code` trace, tree attention and merge time rose from 1.530 to 4.892 ms per round, averaged over all rounds. PM4 generation took 45.542 s. Both alternatives reproduced all 42 outputs, including after reusing the graph for shorter inputs. Keep the separate merge.
+
+### Stream only the attention weights
+
+**Keep streaming reads for both attention projections in `fast`.** Unlike the [all-tile test](#mark-packed-weights-for-streaming-reads), the W7900 trial at `b9b5395e15` left the draft, gate/up, down projection and vocabulary head on ordinary loads. Only the packed weight reads changed. The captured graphs had the same 530 nodes, arguments and grids.
+
+| Streaming reads | Attention through normalization (ms/round) | Gate/up (ms/round) | PM4 wall (s) | Median paired gain |
+|---|---:|---:|---:|---:|
+| None | 6.670 | 10.861 | 43.548 | — |
+| [Grouped Q/K/V/gate](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-inputs-EDJyQEl4bLDr.md) | 6.517 | 10.874 | 43.478 | 0.154% |
+| [Output](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-outputs-vEMdmPl05GbM.md) | 6.531 | 11.024 | 43.482 | 0.147% |
+| [Both](../../benchmarks/experiments/2026-12-30-glimmer-attn-cache-both-u0yjhjIBe4Zn.md) | 6.432 | 11.054 | 43.417 | 0.322% |
+
+The first two timing columns are warm HIP kernel times on `code`, not PM4 wall measurements. Even with ordinary gate/up reads, gate/up took 0.193 ms longer per round when both attention projections streamed. Only the combination cleared 0.30% in the four-way rotation. All arms reproduced the same 42 outputs and 1,179 rounds.
+
+The installed kernels won all six passes of the [paired generation test](#reproduce-the-uncached-hipengine-workload). Wall time fell from 43.374 to 43.205 s and from 43.491 to 43.318 s in reverse order. The median paired gains were 0.396% and 0.387%. Across both runs, decode saved 0.147 ms per round. Streaming applies to compact four-plane groups with narrow segments and to wide attention outputs at 16 rows. Other row counts and weight layouts keep their original readers.
+
+Standalone `fast` took 43.355 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), it took **41.928 s vs Citri's 41.887 s**. That 0.10% difference is smaller than the timing floor. Decode still took 30.690 vs 30.160 ms per round (142.68 vs 145.19 tokens/s). Both engines took 1,140 rounds but generated different text. hipEngine spent 0.604 s more in decode and 0.563 s less outside it.
+
+### Finish rotary in the projection kernel
+
+**Keep the separate rotary kernel.** With [attention streaming](#stream-only-the-attention-weights) installed at `32baaf448d`, the [fused trial](../../benchmarks/experiments/2026-12-30-glimmer-project-rotary-ExTKHcDWubfm.md) reduced the target tree graph from 530 to 478 nodes. The last block to finish each query or key head normalized and rotated all 16 rows. Value blocks wrote directly to the cache. Siblings with the same rotary position still occupied distinct slots. All 72 operator cases matched the separate kernels, including invalid positions and partial cache tails.
+
+The warm HIP `code` trace measured 3.105 → 2.801 ms per round from the start of the tree projections to attention, including the five independent tap copies regardless of their order. Of that saving, 0.217 ms was time between kernels. The [unprofiled PM4 comparison](#reproduce-the-uncached-hipengine-workload) went the other way. Wall time rose from 43.080 to 43.247 s, and decode took 0.148 ms more per round. All three passes lost. Summed over the passes, decode was slower on every prompt despite identical output IDs and verification schedules.
+
+The final standalone W7900 run took 43.366 s on `fast` and 90.781 s on `production`. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), `fast` took **41.940 s vs 41.887 s** for the same unpatched Citri control. Both took 1,140 rounds and generated different text. Decode ran at 142.67 vs 145.19 tokens/s (30.694 vs 30.160 ms/round). hipEngine spent 0.608 s more in decode and 0.555 s less outside it. The wall difference is below the 0.30% timing floor, not evidence of a win for either engine.
 
 ### Reproduce the uncached hipEngine workload
 

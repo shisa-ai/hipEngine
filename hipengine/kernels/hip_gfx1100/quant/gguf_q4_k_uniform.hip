@@ -30,7 +30,7 @@ union WaveStorage {
 
 // Each wave owns disjoint 256-value groups. Issue all operand loads
 // before the dependent WMMA chain, as in muse_fractional_q4.
-template<int Splits, int Pairs, bool Resident, bool Full>
+template<int Splits, int Pairs, bool Resident, bool Full, bool Stream = false>
 __device__ __forceinline__ void uniform_partials(
     const signed char* a, const int* sums, const float* scales,
     const unsigned* weights, int m, int k, int tile, int first,
@@ -57,6 +57,10 @@ __device__ __forceinline__ void uniform_partials(
             if (Full || row < m) x[j] = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
             if constexpr (Resident) {
                 packed[j] = w[80 + (j / 4) * 128 + (lane / 2) * 8 + lane % 2 + (j % 4) * 2];
+            } else if constexpr (Stream) {
+                // Only the packed codes are single-use. Keep activations and factors ordinary.
+                packed[2 * j] = __builtin_nontemporal_load(w + 16 * (1 + j * 2) + col);
+                packed[2 * j + 1] = __builtin_nontemporal_load(w + 16 * (2 + j * 2) + col);
             } else {
                 packed[2 * j] = w[16 * (1 + j * 2) + col];
                 packed[2 * j + 1] = w[16 * (2 + j * 2) + col];
@@ -127,13 +131,13 @@ __device__ __forceinline__ uint16_t round_bf16(float value) {
     return (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
 }
 
-template<int Splits, int Pairs, bool Resident, bool Full, typename Out>
+template<int Splits, int Pairs, bool Resident, bool Full, bool Stream = false, typename Out>
 __device__ __forceinline__ void uniform_tile(
     const signed char* a, const int* sums, const float* scales,
     const unsigned* weights, Out* y, int m, int k, int n, int tile,
     WaveStorage<Pairs, Resident>* storage) {
     const int first = blockIdx.y * 16;
-    uniform_partials<Splits, Pairs, Resident, Full>(a, sums, scales, weights, m, k, tile, first, storage);
+    uniform_partials<Splits, Pairs, Resident, Full, Stream>(a, sums, scales, weights, m, k, tile, first, storage);
     const int lane = threadIdx.x % 32, col = lane % 16, wave = threadIdx.x / 32 % Splits;
     for (int j = wave; j < Pairs; j += Splits) {
         const int r = first + 2 * j + lane / 16;
@@ -150,12 +154,12 @@ __device__ __forceinline__ void uniform_tile(
     }
 }
 
-template<int Splits, int Pairs, bool Resident, bool Full = false, typename Out = float>
+template<int Splits, int Pairs, bool Resident, bool Full = false, bool Stream = false, typename Out = float>
 __global__ __launch_bounds__(Splits * 32, 1)
 void uniform_project(const signed char* a, const int* sums, const float* scales,
                      const unsigned* weights, Out* y, int m, int k, int n) {
     __shared__ __align__(16) WaveStorage<Pairs, Resident> storage[Splits];
-    uniform_tile<Splits, Pairs, Resident, Full>(a, sums, scales, weights, y, m, k, n, blockIdx.x, storage);
+    uniform_tile<Splits, Pairs, Resident, Full, Stream>(a, sums, scales, weights, y, m, k, n, blockIdx.x, storage);
 }
 
 // Pair whole aligned tiles instead of interleaving half a tile from each
@@ -211,7 +215,7 @@ struct Segment {
 
 // The segments are copied into the launch arguments, not read through host
 // pointers at replay. Each block follows one path through the tile barrier.
-template<int Waves>
+template<int Waves, bool Stream = false>
 __global__ __launch_bounds__(Waves * 32, 1)
 void uniform_project_group(const signed char* a, int k, Segment p, Segment q, Segment r, Segment s) {
     __shared__ __align__(16) WaveStorage<8, false> storage[Waves];
@@ -224,22 +228,23 @@ void uniform_project_group(const signed char* a, int k, Segment p, Segment q, Se
         if (seg.n > 1024) {
             // Two wide tiles per block, each with its original eight partials.
             const int half = threadIdx.x / 256;
-            uniform_tile<8, 8, false, true>(a, sums, scales, seg.weights, seg.out,
-                                           16, k, seg.n, 2 * tile + half, storage + 8 * half);
+            uniform_tile<8, 8, false, true, Stream>(a, sums, scales, seg.weights, seg.out,
+                                                   16, k, seg.n, 2 * tile + half, storage + 8 * half);
             return;
         }
     }
-    uniform_tile<Waves, 8, false, true>(a, sums, scales, seg.weights, seg.out, 16, k, seg.n, tile, storage);
+    uniform_tile<Waves, 8, false, true, Stream>(a, sums, scales, seg.weights, seg.out, 16, k, seg.n, tile, storage);
 }
 
-template<int Splits, bool Resident = false, typename Out = float>
+template<int Splits, bool Resident = false, bool Stream = false, typename Out = float>
 void launch(const signed char* a, const unsigned* w, Out* out,
             int m, int k, int n, hipStream_t stream) {
     const auto sums = reinterpret_cast<const int*>(a + m * k);
     const auto scales = reinterpret_cast<const float*>(sums + m * (k / 256));
     const dim3 grid(n / 16, (m + 15) / 16);
     if (m == 16)
-        uniform_project<Splits, 8, Resident, true><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
+        uniform_project<Splits, 8, Resident, true, Stream><<<grid, Splits * 32, 0, stream>>>(
+            a, sums, scales, w, out, m, k, n);
     else if (m <= 8)
         uniform_project<Splits, 4, Resident><<<grid, Splits * 32, 0, stream>>>(a, sums, scales, w, out, m, k, n);
     else
@@ -311,7 +316,11 @@ extern "C" int uniform_group_bf16(const signed char* a, const unsigned* const* w
         seg[i] = {weights[i], outputs[i], widths[i], blocks};
         blocks += widths[i] / width;
     }
-    if (narrow) uniform_project_group<16><<<blocks, 512, 0, stream>>>(a, k, seg[0], seg[1], seg[2], seg[3]);
+    // The four-plane Q/K/V/gate group and its output benefit together.
+    // The draft's three-plane group retains its ordinary loads.
+    if (narrow && count == 4)
+        uniform_project_group<16, true><<<blocks, 512, 0, stream>>>(a, k, seg[0], seg[1], seg[2], seg[3]);
+    else if (narrow) uniform_project_group<16><<<blocks, 512, 0, stream>>>(a, k, seg[0], seg[1], seg[2], seg[3]);
     else uniform_project_group<8><<<blocks, 256, 0, stream>>>(a, k, seg[0], seg[1], seg[2], seg[3]);
     return hipGetLastError();
 }
@@ -320,6 +329,13 @@ extern "C" int uniform_project_bf16(const signed char* a, const unsigned* w, uin
                                     int m, int k, int n, hipStream_t stream) {
     if (n <= 1024) launch<16>(a, w, out, m, k, n, stream);
     else launch<8>(a, w, out, m, k, n, stream);
+    return hipGetLastError();
+}
+
+extern "C" int uniform_attention_output_bf16(const signed char* a, const unsigned* w, uint16_t* out,
+                                             int m, int k, int n, hipStream_t stream) {
+    if (m != 16 || n <= 1024) return uniform_project_bf16(a, w, out, m, k, n, stream);
+    launch<8, false, true>(a, w, out, m, k, n, stream);
     return hipGetLastError();
 }
 

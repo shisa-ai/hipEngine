@@ -85,8 +85,10 @@ Run `python3 scripts/bench_status.py` for a live summary including local changes
 Use `--since REF` to isolate impact since a release, `--details` for configurations,
 `--model NAME --explain` for examples, or `--paths` for every match. `--all`
 includes history. JSON includes the measurement identity and matching paths.
-`bench_tables.py --write` snapshots committed code, not dirty paths. `--check`
-replays that snapshot with the current evidence and needs its Git history.
+`bench_tables.py --write` uses only the target commit and its ancestors. A
+measurement from a separate branch stays `UNKNOWN` in the snapshot even if
+that branch exists locally. `--check` needs the target's Git history to replay
+the snapshot. `bench_status.py` can also compare local branches and dirty paths.
 Refresh flags are not performance regressions. For the operational refresh
 procedure and environment/version capture, follow
 [`reference/BENCHMARK-REFRESH-CHECKLIST.md`](reference/BENCHMARK-REFRESH-CHECKLIST.md).
