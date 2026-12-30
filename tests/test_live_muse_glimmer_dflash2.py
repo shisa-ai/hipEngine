@@ -8,9 +8,11 @@ tokens (not a silent AR fallback).
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
+from dataclasses import replace
 
 import pytest
+
+from tests.support.muse_glimmer_artifacts import DRAFT_15 as DRAFT, TARGET_15 as TARGET
 
 try:
     ctypes.CDLL("libamdhip64.so")
@@ -20,12 +22,6 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-TARGET = Path(
-    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
-)
-DRAFT = Path(
-    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
-)
 PROMPT = "The capital of France is"
 MAX_TOKENS = 24
 
@@ -76,15 +72,17 @@ def _request(prompt: str | tuple[int, ...], max_tokens: int = MAX_TOKENS):
 def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
     gen, provider = generator
     ar = gen.generate_detailed(_request(PROMPT))[0]
+    before = replace(provider.counters)
     spec = gen.generate_speculative_detailed(_request(PROMPT))[0]
     assert spec.generated_token_ids == ar.generated_token_ids
     assert spec.text == ar.text
     assert spec.generated_token_ids[0] == 13796  # " Paris"
+    # The country names change before the phrase is long enough for lookup.
+    # The verbatim sequence test below checks accepted copies separately.
     counters = provider.counters
-    assert counters.proposed > 0
-    assert counters.accepted > 0
-    # This continuation repeats: lookup replaces neural drafts on copy hits.
-    assert counters.lookup_accepted > 0
+    assert counters.draft_forwards > before.draft_forwards
+    assert counters.proposed > before.proposed
+    assert counters.accepted - before.accepted > counters.lookup_accepted - before.lookup_accepted
     print(
         f"\nDFlash2 1.5 economics: accepted {counters.accepted}/{counters.proposed} "
         f"({counters.accepted / counters.proposed:.1%}), committed {counters.committed}, "
@@ -274,8 +272,6 @@ def test_tree_commit_skips_siblings_and_resumes(generator):
 
 
 def test_tree_stops_and_repeated_requests_match_ar(generator):
-    from dataclasses import replace
-
     gen, provider = generator
     req = _request('Explain why the sky is blue in simple terms.', 48)
     expected = gen.generate_detailed(req)[0].generated_token_ids
@@ -294,8 +290,6 @@ def test_tree_stops_and_repeated_requests_match_ar(generator):
 
 
 def test_seeded_target_draws_survive_rejections_stops_and_reuse(generator):
-    from dataclasses import replace
-
     gen, provider = generator
     req = replace(_request(PROMPT, 37), temperature=.75, top_p=.95, min_p=.03, top_k=32,
                   seed=42, repetition_penalty=1.1, presence_penalty=.3, frequency_penalty=.1)
@@ -313,7 +307,6 @@ def test_seeded_target_draws_survive_rejections_stops_and_reuse(generator):
 
 @pytest.mark.parametrize('drafting', [False, True])
 def test_prefill_cancellation_stops_between_chunks_and_recovers(generator, monkeypatch, drafting):
-    from dataclasses import replace
     from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
 
     gen, provider = generator
@@ -350,8 +343,6 @@ def test_copy_lookup_is_verified_and_request_local(generator):
     source = " ".join(f"item_{i:03d}" for i in range(40))
     request = _request(f"Repeat the following sequence verbatim:\n{source}\n\nSequence:\n", 96)
     ar = gen.generate_detailed(request)[0]
-    from dataclasses import replace
-
     before = replace(provider.counters)
     spec = gen.generate_speculative_detailed(request)[0]
     assert spec.generated_token_ids == ar.generated_token_ids
@@ -431,7 +422,6 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
         ids = tuple(gen.tokenize(PROMPT))
         ordinary, = llm.generate_detailed([ids], params)
-        from dataclasses import replace
         from hipengine.runtime.muse_glimmer import UniformVerifier
 
         drafter = gen._speculative_provider._ensure_drafter()
