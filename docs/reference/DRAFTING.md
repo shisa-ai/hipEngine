@@ -55,6 +55,11 @@ that do not. The same file has what that takes:
 puts them together for one request. What it needs from a drafter beyond the table
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
+Qwen4 reserves one row for each request that needs a target step. An ordinary
+request that just finished takes none. When these rows fill the pass, even a
+fixed-depth request skips its drafter. It still commits the target step and
+catches up from the target's hidden rows or taps before it drafts again.
+
 A drafter with a large vocabulary should score only the common part of it while
 the recent text stays there. The Qwen4 MTP head and Qwen4 DFlash2 score the first
 98,304 of 248,320 tokens (`prepare_draft_vocabulary`).
@@ -64,8 +69,9 @@ A check that costs little for each more row wants lower thresholds.
 
 ## Who has them
 
-Speeds are on a Radeon 8060S (`gfx1151`). `gfx1100` runs the same code and has
-not been measured with it.
+The original measurements are on a Radeon 8060S (`gfx1151`). See also the
+W7900 (`gfx1100`) checks for [full Qwen4 passes](../../benchmarks/experiments/2026-12-30-qwen4-full-check-MAXsFF8YTtC0.md)
+and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-draft-policy).
 
 | Route | Copies | Depth |
 | --- | --- | --- |

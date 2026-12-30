@@ -51,7 +51,7 @@ class _Entry:
     row: object
     lease: object
     root: int
-    offer: object  # None for a request without a drafter.
+    offer: object = None  # None for a request without a drafter.
     candidates: tuple[int, ...] = ()
     kept: int = 1
 
@@ -239,19 +239,13 @@ class Qwen4ExpServingMixed:
         """What each request puts into the pass, and the tokens that rows without a drafter emit now."""
 
         from hipengine.generation.qwen4_exp_gguf import _token_finish
-        entries, ar_tokens, ar_finishes = [], {}, {}
-        # A server with more slots could check more rows, but what those cost is not measured.
-        most = max(len(rows), min(CHECK_ROWS, batch.check_rows))
-        choose_drafters(
-            [row.drafts for row in rows if row.mixed_mtp], requests=len(rows), most=most,
-            waiting=sum(not row.generated_ids for row in self._rows.values()))
+        entries, drafting, ar_tokens, ar_finishes = [], [], {}, {}
         for row, count in zip(rows, plan.candidate_counts, strict=True):
             self._check_request_live(row)
             lease = self._ar_batch._leases[row.request_id]
             if row.mixed_mtp:
-                root = row.generated_ids[-1]
-                offer = row.drafts.offer(
-                    row.generated_ids, position=batch.position(lease.slot), most=int(count))
+                entry = _Entry(row, lease, int(row.generated_ids[-1]))
+                drafting.append((entry, int(count)))
             else:
                 root = self.generator._controlled_token(
                     row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
@@ -263,14 +257,34 @@ class Qwen4ExpServingMixed:
                 )
                 if ar_finishes[row.request_id] is not None:
                     continue  # A terminal AR token never needs another target step.
-                offer = None
-            entries.append(_Entry(row, lease, int(root), offer))
-        drafting = [entry for entry in entries if entry.offer is not None]
-        counts = rows_to_check(
-            [(entry.offer, entry.row.drafts.cost) for entry in drafting],
-            requests=len(entries), most=most)
-        for entry, count in zip(drafting, counts, strict=True):
-            entry.candidates = tuple(entry.offer.tokens[:count])
+                entry = _Entry(row, lease, int(root))
+            entries.append(entry)
+
+        # Only unfinished peers occupy a root row. No candidate can use a
+        # mandatory row or extend the measured check width on a wider server.
+        width = len(entries)
+        most = max(width, min(CHECK_ROWS, batch.check_rows))
+        spare = most - width
+        if any(count for _, count in drafting):
+            choose_drafters(
+                [entry.row.drafts for entry, _ in drafting], requests=width, most=most,
+                waiting=sum(not row.generated_ids for row in self._rows.values()))
+        for entry, count in drafting:
+            row = entry.row
+            # A zero offer still validates the cursor and clears the last cost.
+            entry.offer = row.drafts.offer(
+                row.generated_ids, position=batch.position(entry.lease.slot), most=min(count, spare))
+            # At equal probability rows_worth_checking ranks first tokens
+            # before later depths, then by request order. No later offer can
+            # displace an earlier first token with probability one.
+            if entry.offer.likely and entry.offer.likely[0] == 1.0:
+                spare -= 1
+        if any(entry.offer.tokens for entry, _ in drafting):
+            counts = rows_to_check(
+                [(entry.offer, entry.row.drafts.cost) for entry, _ in drafting],
+                requests=width, most=most)
+            for (entry, _), count in zip(drafting, counts, strict=True):
+                entry.candidates = tuple(entry.offer.tokens[:count])
         return entries, ar_tokens, ar_finishes
 
     def _accept(self, entry, result, first):

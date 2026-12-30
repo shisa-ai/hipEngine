@@ -148,6 +148,12 @@ def choose_drafters(drafts: Sequence[RequestDrafts], *, requests: int, most: int
     """
 
     free = [request for request in drafts if request.policy is not None]
+    if most <= requests:
+        # A forced pause still ages the observations of each adaptive drafter.
+        for request in free:
+            request.resting = True
+            request.pace.goes(False)
+        return
     hoped = min(COPIED_DRAFTS, max(1.0, (most - requests) / requests))
     chosen = worth_drafting(
         [request.pace.expects(hoped, hoped + request.draft_cost(hoped)) for request in free],
