@@ -453,10 +453,16 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   const int64_t waves = tokens < MAX_TOKENS ? tokens : MAX_TOKENS;
   dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(n_kv_heads),
             static_cast<unsigned>(groups));
-  if (paths && tokens == 16) {
-    constexpr int group_rows = 4;
-    grid.z = 16 / group_rows;
-    muse_glimmer_decode_attn_shared_kernel<true, group_rows><<<grid, 32 * group_rows, 0, stream>>>(
+  // Use the captured split grid, not the key capacity: short graphs share
+  // four rows, while the full grid benefits from twice as many row groups.
+  if (paths && tokens == 16 && n_blocks >= 64) {
+    grid.z = 16 / 2;
+    muse_glimmer_decode_attn_shared_kernel<true, 2><<<grid, 32 * 2, 0, stream>>>(
+        q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
+        window, scale, key_end_dev, paths);
+  } else if (paths && tokens == 16) {
+    grid.z = 16 / 4;
+    muse_glimmer_decode_attn_shared_kernel<true, 4><<<grid, 32 * 4, 0, stream>>>(
         q, k, v, partials, n_q_heads, n_kv_heads, key_begin, key_end, split_keys, tokens,
         window, scale, key_end_dev, paths);
   } else if (paths) {

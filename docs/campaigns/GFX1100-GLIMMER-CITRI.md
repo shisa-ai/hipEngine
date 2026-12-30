@@ -535,6 +535,23 @@ On those 39 requests, hipEngine took **1.00% longer** than the [same unpatched C
 
 Projection times come from separate warm HIP traces of the code prompt. The four-fragment gate/up kernel waited for all pending loads after each refill. No variant spilled registers. Each passed the FP64 checks, matched the 42 timed outputs and used 1,179 rounds.
 
+### Share fewer rows on the full attention grid
+
+**[Two rows per block](../../benchmarks/experiments/2026-12-30-glimmer-long-tree-o3ssxzVm2pxv.md) beat four on all 24 long requests** with the installed `fast` kernel on `epyc` W7900. This comparison used 513 output tokens rather than the [earlier 129](#share-committed-keys-across-tree-rows). The improvement came from decode. Prefill time changed by less than 0.003 s per run order.
+
+| PM4 order | Four rows, median pass (s) | Two rows, median pass (s) | Median paired gain | Decode ms/round, four → two |
+| --- | ---: | ---: | ---: | ---: |
+| Alternating | 34.139 | 33.974 | 0.477% | 36.048 → 35.733 |
+| Reversed | 34.152 | 33.992 | 0.476% | 36.057 → 35.739 |
+
+Each arm took 1,533 rounds per order, including 1,464 tree launches. Output IDs, draft and copy counts, and peak tracked allocation matched. The choice depends on the captured grid, not the session's maximum length. A 16-row tree uses four rows per block on short grids and two on the full 64-block grid. The session switches to the full grid when a step starts beyond 2,048 tokens and retains it for subsequent requests. Chains and other tree widths are unchanged.
+
+On a request that crossed the boundary, the captured PM4 tree changed from 128 threads per block at position 2,041 to 64 at position 2,050. Replaying the short workload after a 3,072-token prompt gave 43.837 s with four rows and 43.851 s with two. All three passes were slightly slower, but the median paired loss was only 0.029%. Gold scores over 10,335 tokens, 16/16 retrieval answers, all four task answers and the replay checks matched the prior verifier.
+
+To repeat the long comparison, use the [uncached setup](#reproduce-the-uncached-hipengine-workload) with context 9,216 and PM4 tree submission. In order, end the 4,096- and 8,192-token inputs with `code` and `general_en`, filling their prefixes with repeated `mixed_ja_en` IDs. End the 3,072- and 5,120-token inputs with `heldout_general_en_incident` and `heldout_general_ja_migration`, filling their prefixes by cycling through the four canonical ID arrays. Truncate only the filler. The concatenated input ID digest is `b98fcc0e68a298f4e34d487a6e16273b4e1b459441ae79f9bc79669e99759878`. Warm each arm once per input, time three passes and repeat in reverse order.
+
+The standard 129-output workload measured 43.756 s before and 43.681 s after, below the 0.30% threshold for claiming a gain. The [39 matched requests](#compact-fast-verifier-and-uncached-comparison) took 42.247 s vs Citri's 41.887 s, at 141.82 vs 145.19 decode tokens/s. Both engines took 1,140 rounds but generated different text. This is a short-input comparison, not a long-context Citri result.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
