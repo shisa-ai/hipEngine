@@ -874,12 +874,14 @@ few blocks rather than a full-context window.
   requests by default).
 
 Flash-Next declares the `token_budget` prefill/decode policy: each scheduling
-round runs one prefill segment, rotating across the requests still prefilling,
-and one decode step for every decoding request. Idle prefill keeps the runner's
+round runs one prefill segment and one decode step for every decoding request.
+The segment goes to the shortest rest of a prompt. A prompt that has begun only
+gives way to one of less than half its rest, and every fourth segment belongs to
+the request that waits the longest. Idle prefill keeps the runner's
 large-chunk budget. While decode is due, Flash-Next uses up to 1,024 prompt tokens
 per chunk in the same prepared workspace and returns at a completed-layer
-boundary after about 150 ms of prefill work (80 ms for chunks below 257 tokens).
-Unfinished chunks keep their state
+boundary after about 150 ms of prefill work, or at the end of the chunk if that
+comes within about 400 ms. Unfinished chunks keep their state
 and resume on a later round. A layer cannot be interrupted, so this is time
 sharing, not a hard inter-token latency guarantee.
 `HIPENGINE_DECODE_PREFILL_TOKEN_BUDGET` changes the active-decode token bound.

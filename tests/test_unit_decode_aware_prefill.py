@@ -76,13 +76,13 @@ def test_active_budget_bounds_the_whole_round_not_only_each_chunk(monkeypatch):
     loop.submit((1,), max_new_tokens=10)
     loop.tick()
     loop.submit(tuple(range(19)), max_new_tokens=1)
-    loop.submit(tuple(range(11)), max_new_tokens=1)
+    shorter = loop.submit(tuple(range(11)), max_new_tokens=1)
     before = len(runner.chunks)
     loop.tick()
     assert sum(sum(chunk) for chunk in runner.chunks[before:]) == 3
     loop.tick()
     snapshots = loop.observability_snapshot()["scheduler_policy"]["recent_prefill_slices"]
-    assert snapshots[-1]["request_ids"] != snapshots[-2]["request_ids"]
+    assert snapshots[-1]["request_ids"] == snapshots[-2]["request_ids"] == [shorter]
 
 
 def test_cancelled_peer_no_longer_reduces_idle_prefill(monkeypatch):

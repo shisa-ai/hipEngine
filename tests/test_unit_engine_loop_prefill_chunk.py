@@ -6,7 +6,7 @@ chunks of ``min(prefill_chunk_size, prefill_budget)``::
 
     prefill_budget = self.round_prefill_token_budget
     while prefill_budget > 0 and self.scheduler.has_prefill_work():
-        work = self.scheduler.next_round_robin_prefill_work(
+        work = self.scheduler.next_waiting_prefill_work(
             chunk_size=min(self.prefill_chunk_size, prefill_budget)
         )
 

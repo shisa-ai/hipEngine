@@ -286,6 +286,27 @@ def test_resumed_short_quantum_does_not_consume_the_start_of_the_wide_tail():
         native.close()
 
 
+def test_a_piece_ends_where_a_stored_prompt_wants_its_state():
+    """What follows would otherwise run to its end in the same turn, however long it is."""
+
+    generator = _generator()
+    native = generator.create_resident_model_runner(capacity=1)
+    prompt = tuple(range(10))
+    request = GenerationRequest(prompts=(prompt,), max_tokens=2, temperature=0.0, top_p=1.0, ignore_eos=True)
+    try:
+        native.register_batch((1,), request, prompt_rows=request.prompts)
+        state = SimpleNamespace(request_id=1, remaining_prefill=len(prompt))
+        native.reserve_admission(state)
+        row = native._row(1)
+        row.prompt_run = SimpleNamespace(take=lambda at, most: min(most, 3 - at if at < 3 else most))
+        assert native.prefill_quantum(state, 8) == 3
+        row.prefill_tokens_seen, state.remaining_prefill = 3, 7
+        assert native.prefill_quantum(state, 5) == 5
+        row.prompt_run = None
+    finally:
+        native.close()
+
+
 def test_native_prefill_executes_each_chunk_without_replaying_the_prompt():
     generator = _generator()
     native = generator.create_resident_model_runner(capacity=1)

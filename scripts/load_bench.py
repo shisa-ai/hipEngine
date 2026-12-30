@@ -168,6 +168,8 @@ def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[
     first = first or [r["marks"][0][0] - r["start"] for r in results if r["marks"]] or [float("nan")]
     each = [(r["tokens"] - 1) / (r["marks"][-1][0] - r["marks"][0][0]) for r in results
             if len(r["marks"]) > 1 and r["tokens"] > 1]
+    # The longest time without new text in each answer, as while the server reads the prompt of another request.
+    pauses = [max(b[0] - a[0] for a, b in zip(r["marks"], r["marks"][1:])) for r in results if len(r["marks"]) > 1]
     drafts = [r["accepted_drafts"] or 0 for r in results]
     tokens = sum(r["tokens"] for r in results)
     return {
@@ -175,6 +177,7 @@ def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[
         "seconds": round(end - start, 2), "requests": len(results),
         "first_token_s": {"median": round(statistics.median(first), 3), "worst": round(max(first), 3)},
         "tokens_per_second_each": round(statistics.median(each), 2) if each else None,
+        "longest_pause_s": {"median": round(statistics.median(pauses), 3), "worst": round(max(pauses), 3)} if pauses else None,
         "answer_s": round(statistics.median(r["end"] - r["start"] for r in results), 2),
         "prompt_tokens": round(statistics.fmean(r["prompt_tokens"] or 0 for r in results), 1),
         "cached_tokens": round(statistics.fmean(r["cached_tokens"] or 0 for r in results), 1),
@@ -391,7 +394,8 @@ def main(argv: list[str] | None = None) -> int:
                      "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest()[:16]} for r in results]})
                 print(f"{args.engine} {name:10} {kind:7} x{width:<3} {figures['tokens_per_second']:7.1f} tok/s"
                       f"  each {figures['tokens_per_second_each'] or 0:6.1f}  first token {figures['first_token_s']['median']:6.2f} s"
-                      f" (worst {figures['first_token_s']['worst']:.2f})  drafts {figures['drafted_share']:.0%}"
+                      f" (worst {figures['first_token_s']['worst']:.2f})"
+                      f"  pause {(figures['longest_pause_s'] or {}).get('median', 0):.2f} s  drafts {figures['drafted_share']:.0%}"
                       f"  {figures['requests']} answers of {figures['answer_tokens']:.0f} tokens"
                       + (f"  {figures['empty_answers']} EMPTY" if figures["empty_answers"] else ""), flush=True)
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")

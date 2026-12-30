@@ -14395,9 +14395,8 @@ class Qwen4ExpGGUFResidentModelRunner:
                 prefetcher.close()
                 ple_prefetch["prefetch"] = None
         if yield_layers:
-            # Final hidden readback and head projection run outside the last layer window.
             self.runtime.device_synchronize()
-            yield 'prefill_layers_complete'
+            yield 0
             invalidate_f16_mirror()
         if last_layer_consumed_rows == ():
             self.position += count
@@ -14441,7 +14440,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 # Complete the residual before returning to the scheduler.
                 flush_pending(residual_ptr)
                 self.runtime.device_synchronize()
-                yield None
+                yield len(cfg.layer_types) - layer
                 invalidate_f16_mirror()
             deferred: list = []
             if layer in cfg.ple_layers:
@@ -14862,17 +14861,21 @@ class Qwen4ExpGGUFResidentModelRunner:
             ),
         )
 
-    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, final_chunk=True, **kwargs):
+    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, finish_seconds=0.0,
+                                 final_chunk=True, **kwargs):
         """Advance prepared prompt work to a quiescent layer boundary.
 
         The saved Python context isolates dispatch sessions while suspended.
         Device state and scratch remain owned by this request's staging runner.
         A layer cannot be interrupted; the time budget is a target, not a bound.
+        A piece that ends within ``finish_seconds``, judged by the pace of its
+        layers so far, goes on to its end: every turn more costs its request a
+        pass of the others.
         """
         tokens = tuple(int(token) for token in token_ids)
         if time_budget_seconds is None:
-            # Up to 160 tokens finish within one turn on a Radeon 8060S, instead of waiting for a pass in between.
-            time_budget_seconds = 0.15
+            # A Radeon 8060S reads 1,000 tokens in 0.4 s. The others wait no longer for them than in two turns together.
+            time_budget_seconds, finish_seconds = 0.15, 0.4
         if not math.isfinite(time_budget_seconds) or time_budget_seconds <= 0:
             raise ValueError("prefill time budget must be finite and positive")
         self._require_open()
@@ -14887,12 +14890,13 @@ class Qwen4ExpGGUFResidentModelRunner:
         context, steps, expected = pending
         if tokens != expected:
             raise ValueError("resumed prefill must name the same prompt chunk")
-        started = time.perf_counter()
+        started, ran = time.perf_counter(), 0
         try:
             while True:
-                boundary = context.run(next, steps)
-                if (boundary == "prefill_layers_complete"
-                        or time.perf_counter() - started >= time_budget_seconds):
+                left = context.run(next, steps)  # Layers that this piece still has to go through.
+                ran += 1
+                spent = time.perf_counter() - started
+                if left and spent >= time_budget_seconds and spent * (1 + left / ran) > finish_seconds:
                     return None
         except StopIteration as done:
             self._pending_prefill_append = None

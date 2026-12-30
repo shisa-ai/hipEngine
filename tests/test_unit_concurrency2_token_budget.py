@@ -166,7 +166,7 @@ class _BudgetRunner:
         del completed
 
 
-def test_token_budget_round_runs_multiple_fair_prefills_then_all_due_decode() -> None:
+def test_token_budget_round_runs_multiple_prefills_then_all_due_decode() -> None:
     runner = _BudgetRunner(capacity=4)
     loop = ResidentEngineLoop(
         runner,
@@ -183,15 +183,16 @@ def test_token_budget_round_runs_multiple_fair_prefills_then_all_due_decode() ->
         for request_id in range(4)
     )
 
+    # Equal prompts end one after the other, so the first two get their first tokens a round earlier.
     first = loop.tick()
-    assert [event.kind for event in first].count("work") == 4
-    assert runner.prefill_order == list(request_ids)
-    assert runner.decode_widths == []
+    assert [event.kind for event in first].count("work") == 5
+    assert runner.prefill_order == [0, 0, 1, 1]
+    assert runner.decode_widths == [2]
 
     second = loop.tick()
     assert [event.kind for event in second].count("work") == 5
-    assert runner.prefill_order == [*request_ids, *request_ids]
-    assert runner.decode_widths == [4]
+    assert runner.prefill_order == [0, 0, 1, 1, 2, 2, 3, 3]
+    assert runner.decode_widths == [2, 2]
     assert loop.active_count == 0
     assert set(loop.completed) == set(request_ids)
     policy = loop.observability_snapshot()["scheduler_policy"]

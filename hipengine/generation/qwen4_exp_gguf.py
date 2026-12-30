@@ -580,7 +580,7 @@ class Qwen4ExpGGUFTextGenerator:
         # decode tick or the AR batch step. Fair alternation still prefilled
         # one request to completion before the next, so a short request that
         # arrived behind a long prompt waited for its whole prefill. The
-        # token-budget round rotates prefill chunks across requests and steps
+        # token-budget round reads a chunk of the shortest prompt and steps
         # every decoding row in the same round; its prefill budget is this
         # runner's admitted chunk, including the per-slice limit. The smaller
         # decode-active round budget still bounds prefill when decode is due.
@@ -1725,7 +1725,11 @@ class Qwen4ExpResidentServingRunner(
         # A wider round can finish the suspended append and use the rest of
         # its planned slice, but must not cut through an in-flight append.
         pending = getattr(row.runner, "_pending_prefill_append", None)
-        return planned if pending is None else min(cap, max(planned, len(pending[2])))
+        if pending is not None:
+            return min(cap, max(planned, len(pending[2])))
+        # What follows a boundary of the stored prompts is another piece, with a turn of its own.
+        run = row.prompt_run
+        return planned if run is None else max(1, run.take(row.prefill_tokens_seen, planned))
 
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         if not commit:
