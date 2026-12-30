@@ -479,6 +479,22 @@ On the 39 matched requests, `fast` took **42.356 s vs 41.887 s for Citri** (1.12
 
 **Keep the full draft vocabulary over the [shared prefix](../../benchmarks/experiments/2026-12-30-glimmer-draft-prefix-6CqpHbD6q9Wu.md).** The rule qualified 136 of 368 neural calls in a control pass. Scoring 98,304 of 202,048 rows on eligible calls cut decode time per round from 30.901 to 30.700 ms but added 39 rounds. All 42 outputs matched. Wall rose from 43.836 to 44.797 s, including 31.324 → 31.979 s on held-out prompts. Glimmer's control tokens start at 200,000, outside this prefix.
 
+### Draft vocabulary with control tokens
+
+**Retaining message markers was not enough.** We kept the target head intact and skipped groups of 256 draft rows. Omitted rows received negative infinity, preserving token IDs, tie order and codebook addresses. The first three variants used `common_tokens`. The last three used `MTPDraftVocabulary.fits`, which allows repeated rare tokens once the request has seen them. Each kept the control and role tokens plus up to 1,024 other tokens from that request.
+
+| Scored rows | Reduced heads | Rounds | Wall (s) | Held-out wall (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Full | 0 | 1,179 | 43.849 | 31.325 |
+| [98,304 + controls](../../benchmarks/experiments/2026-12-30-glimmer-pages-markers-N1xPzNGr3qV6.md) | 429 | 1,215 | 44.756 | 31.916 |
+| [Also roles](../../benchmarks/experiments/2026-12-30-glimmer-pages-roles-PR52Gpf4RUxh.md) | 429 | 1,206 | 44.480 | 31.645 |
+| [Also committed tokens](../../benchmarks/experiments/2026-12-30-glimmer-pages-prior-ZYk1dXJyCfWi.md) | 423 | 1,197 | 44.232 | 31.386 |
+| [Same rows, recent misses](../../benchmarks/experiments/2026-12-30-glimmer-pages-seen-T6jd0UsIxhqB.md) | 708 | 1,206 | 44.353 | 31.567 |
+| [131,072 + extras](../../benchmarks/experiments/2026-12-30-glimmer-pages-half-Hw0ltU5hLTCx.md) | 825 | 1,212 | 44.608 | 31.785 |
+| [147,456 + extras](../../benchmarks/experiments/2026-12-30-glimmer-pages-wide-0s07DOl6FyRT.md) | 984 | 1,206 | 44.451 | 31.604 |
+
+All six variants lost all three passes in the W7900 rotation. All returned the original output IDs. Even the closest added 18 rounds and took longer on the held-out set. Keep the full head.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
