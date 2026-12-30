@@ -141,6 +141,9 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_routed_f16_tile_map_ordered,
     routed_f16_tile_capacity,
 )
+from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_shared_experts import (
+    SHARED_EXPERTS_ROWS, SHARED_EXPERTS_VARIANT, shared_experts_groups,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     Q4_GATE_DECODE_NATIVE_VARIANT,
     gguf_q4_k_quantize_bf16_q8_1,
@@ -7619,6 +7622,25 @@ def _verify_combine_kernel(backend: str, rows: int, top_k: int):
     return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
+def _shared_experts_kernels(weights, rows: int, hidden: int, ffn: int, experts: int, top_k: int):
+    """The map, gate/up and down kernels that read each expert of a small block once, or None.
+
+    Their rows have the bits of the one-row kernels, so no plan has to choose them.
+    """
+
+    if not _SMALL_BLOCK.get() or rows not in SHARED_EXPERTS_ROWS or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8):
+        return None
+    gate, up, down = (weights[name] for name in ("expert_gate", "expert_up", "expert_down"))
+    if gate.spec.quant_key != up.spec.quant_key or any(
+            weight.spec.layout != LAYOUT_RAW_GGUF or weight.backend != gate.backend for weight in (gate, up, down)):
+        return None
+    keys = [KernelKey(str(gate.backend), layer, quant, SHARED_EXPERTS_VARIANT) for layer, quant in (
+        ("moe_group_compact", "generic"), ("moe_linear_pair", gate.spec.quant_key), ("moe_linear", down.spec.quant_key))]
+    if not all(map(is_registered, keys)):
+        return None
+    return [resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant) for key in keys]
+
+
 def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     # Top-k selects distinct experts per token, so each expert sees at most
     # `rows` lanes. Each projection must cover that bound in one tile.
@@ -8727,13 +8749,15 @@ def run_qwen4_exp_moe(
         weights["expert_gate"].spec.quant_key,
         weights["expert_up"].spec.quant_key,
     }
+    shared_experts = _shared_experts_kernels(weights, rows, hidden, ffn, experts, top_k)
     # The narrow verifier keeps the selected down projection. It reads
     # grouped SwiGLU rows through the same sorted expert map as exact Q5_K.
-    verify_gate = routed_f16_enabled and q5_k_iu8_exact and _VERIFY_Q5K_GATE.get()
+    verify_gate = shared_experts is None and routed_f16_enabled and q5_k_iu8_exact and _VERIFY_Q5K_GATE.get()
     down_quant = weights["expert_down"].spec.quant_key
     down_alignment, down_tile_max = _ROUTED_F16_DOWN_LAYOUTS.get(down_quant, (1, 0))
     routed_f16 = verify_gate or (
-        routed_f16_enabled
+        shared_experts is None
+        and routed_f16_enabled
         and len(gate_quants) == 1
         and gate_quants <= _ROUTED_F16_GATE_UP_QUANTS
         and rows >= _ROUTED_F16_MIN_ROWS[weights["expert_gate"].spec.quant_key]
@@ -8753,7 +8777,8 @@ def run_qwen4_exp_moe(
         published=iq_grouped_prefill_enabled,
     )
     grouped_prefill = (
-        routed_f16
+        shared_experts is not None
+        or routed_f16
         or exact_grouped_down or exact_grouped_q4_gate or q5_k_iu8_exact
         or grouped_iq_gate_up_key is not None
         or (
@@ -8780,7 +8805,25 @@ def run_qwen4_exp_moe(
         else:
             active_runtime.memset_async(buffer.ptr, 0, buffer.nbytes, stream)
 
-    if verify_map is not None:
+    if shared_experts is not None:
+        sort_lanes, shared_gate_up, shared_expert_down = shared_experts
+        lists = scratch.group_tile_expert.ptr, scratch.group_wmma_total.ptr
+        launch = dict(groups=shared_experts_groups(rows), stream=stream, runtime=active_runtime)
+        sort_lanes(
+            scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
+            scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
+            scratch.group_sorted_weights.ptr, *lists, compact, stream=stream, runtime=active_runtime,
+        )
+        shared_gate_up(
+            scratch.hidden_bf16.ptr, scratch.group_expert_start.ptr, scratch.group_sorted_lanes.ptr, *lists,
+            weights["expert_gate"].allocation("raw").tensor.ptr, weights["expert_up"].allocation("raw").tensor.ptr,
+            scratch.expert_intermediate.ptr, **launch,
+        )
+        shared_expert_down(
+            scratch.expert_intermediate.ptr, scratch.group_expert_start.ptr, *lists,
+            weights["expert_down"].allocation("raw").tensor.ptr, scratch.expert_down.ptr, **launch,
+        )
+    elif verify_map is not None:
         verify_map(
             scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
             scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
@@ -8849,6 +8892,13 @@ def run_qwen4_exp_moe(
     )
     if loom_routed:
         pass  # The fused owner has already published scratch.routed.
+    elif shared_experts is not None:
+        if verify_combine is None:
+            weighted_lanes_sum_out_bf16_f32w(
+                scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
+                scratch.group_sorted_lanes.ptr, scratch.group_lane_to_row.ptr,
+                scratch.routed.ptr, rows, top_k, hidden, stream=stream, runtime=active_runtime,
+            )
     elif grouped_prefill:
         tile_capacity = scratch.group_tile_expert.nbytes // DType.INT64.itemsize
         wmma_total_rows = 0
