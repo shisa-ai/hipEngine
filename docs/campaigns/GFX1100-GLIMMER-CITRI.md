@@ -552,6 +552,19 @@ To repeat the long comparison, use the [uncached setup](#reproduce-the-uncached-
 
 The standard 129-output workload measured 43.756 s before and 43.681 s after, below the 0.30% threshold for claiming a gain. The [39 matched requests](#compact-fast-verifier-and-uncached-comparison) took 42.247 s vs Citri's 41.887 s, at 141.82 vs 145.19 decode tokens/s. Both engines took 1,140 rounds but generated different text. This is a short-input comparison, not a long-context Citri result.
 
+### Schedule mixed attention projections
+
+**Keep the wide and narrow matrices in one 16-wave launch.** On the W7900, assigning one wide tile instead of two to each block increased the target grid from 288 to 544 blocks. Neither way of preserving the sixteen narrow partials beat the 0.30% timing floor. Launching K/V separately cost both kernel time and an extra launch per layer.
+
+| Schedule | Target (ms/round) | Draft (ms/round) | PM4 wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Paired wide tiles at `e35961e5a2` | 2.706 | 0.193 | 43.740 | — |
+| [Two passes on narrow tiles](../../benchmarks/experiments/2026-12-30-glimmer-mixed-thin-xAhNaU8fe021.md) | 2.714 | 0.186 | 43.722 | 0.033% |
+| [Two accumulators per wave](../../benchmarks/experiments/2026-12-30-glimmer-mixed-dual-J6fcfX0rDkF9.md) | 2.707 | 0.188 | 43.740 | 0.005% |
+| [Separate launches](../../benchmarks/experiments/2026-12-30-glimmer-mixed-separate-KugBLcJTKLWD.md) | 2.914 | 0.214 | 44.083 | −0.773% |
+
+The stage times cover only the grouped projections in warm HIP traces of `code`. PM4 wall covers the [uncached generation workload](#reproduce-the-uncached-hipengine-workload), rotating which schedule ran first. All four reproduced the same output IDs and verification schedules with no fallback. The separate launches increased the target graph from 530 to 582 nodes.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
