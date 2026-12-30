@@ -1239,6 +1239,47 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_exact_checks_give_the_scores_of_single_steps(tmp_path: Path, batch: bool):
+    """Of every row, also in the step after a rejection at any place."""
+
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkBatchSegment
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    generator = NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+        backend="hip_gfx1151", context_length=128)
+    prompt, text = [5, 6, 7, 8], [130, 253, 24, 9, 77, 41, 12, 60, 18]
+    try:
+        runner = generator._ensure_runner()
+        runner.forward(prompt)
+        single = [np.array(runner.forward([token])[-1]) for token in text]
+        for rows in range(2, runner.max_snapshot_tokens + 1):
+            for kept in range(1, rows + 1):
+                runner.reset()
+                runner.forward(prompt)
+                options = dict(all_logits=True, return_hidden=True, save_snapshots=True, exact_arithmetic=True)
+                if batch:
+                    segment = NemochonkBatchSegment(slot=0, token_ids=tuple(text[:rows]), start_pos=len(prompt))
+                    scores, _ = runner.forward_batch([segment], **options)
+                else:
+                    scores, _ = runner.forward_device(
+                        text[:rows], start_pos=len(prompt), update_position=False, **options)
+                for row in range(rows):
+                    np.testing.assert_array_equal(runner.copy_logits_row(scores, row, rows), single[row])
+                if kept < rows:
+                    runner.restore_gdp_snapshot(kept)
+                runner.position = len(prompt) + kept
+                np.testing.assert_array_equal(runner.forward([text[kept]])[-1], single[kept])
+    finally:
+        generator.close()
+
+
 def test_generator_mtp_suffix_lookup_preserves_ar(
     tmp_path: Path, monkeypatch
 ):

@@ -19,7 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import numpy as np
 
@@ -3606,6 +3607,23 @@ class NemochonkDeviceRunner:
                 )
 
     # -- forward -----------------------------------------------------------
+    @contextmanager
+    def _arithmetic(self, exact: bool, *, decode: bool = False) -> Iterator[None]:
+        """The kernels of one pass. ``exact`` rows get the values that single steps give them.
+
+        W8 rowtile8/16 and F32 rowtile8 are decode routes. The rows of a prompt keep the
+        BF16-trunk / multirow route, so how it is cut into passes cannot change the arithmetic.
+        """
+
+        previous = self._exact_arithmetic, self._w8_max_rows, self._decode_batch_active
+        self._exact_arithmetic = bool(exact)
+        if exact or decode:
+            self._w8_max_rows, self._decode_batch_active = 16, True
+        try:
+            yield
+        finally:
+            self._exact_arithmetic, self._w8_max_rows, self._decode_batch_active = previous
+
     def forward(
         self,
         token_ids: Sequence[int],
@@ -3620,9 +3638,7 @@ class NemochonkDeviceRunner:
         images: ImageRows | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
         spec = self.spec
-        previous_exact = self._exact_arithmetic
-        self._exact_arithmetic = bool(exact_arithmetic)
-        try:
+        with self._arithmetic(exact_arithmetic):
             return self._forward_impl(
                 token_ids,
                 start_pos=start_pos,
@@ -3633,8 +3649,6 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 images=images,
             )
-        finally:
-            self._exact_arithmetic = previous_exact
 
     def forward_device(
         self,
@@ -3659,9 +3673,7 @@ class NemochonkDeviceRunner:
         either ``hidden_dst`` or the device final-hidden workspace.
         """
 
-        previous_exact = self._exact_arithmetic
-        self._exact_arithmetic = bool(exact_arithmetic)
-        try:
+        with self._arithmetic(exact_arithmetic):
             return self._forward_impl(
                 token_ids,
                 start_pos=start_pos,
@@ -3675,8 +3687,6 @@ class NemochonkDeviceRunner:
                 images=images,
                 argmax_only=bool(argmax_only),
             )
-        finally:
-            self._exact_arithmetic = previous_exact
 
     def _lm_head_screen_argmax(self, hidden_ptr: int, rows: int) -> None:
         self.glue.lm_head_screen_argmax(
@@ -4355,18 +4365,7 @@ class NemochonkDeviceRunner:
         GDP/MQA state isolated.
         """
 
-        previous_exact = self._exact_arithmetic
-        previous_w8_max_rows = self._w8_max_rows
-        previous_decode_batch = self._decode_batch_active
-        self._exact_arithmetic = bool(exact_arithmetic)
-        # W8 rowtile8/16 and F32 rowtile8 are decode-batch routes; multi-token
-        # prefill rows keep the original BF16-trunk / multirow route so prefill
-        # chunking cannot change the arithmetic path.
-        decode_like = all(len(segment.token_ids) == 1 for segment in segments)
-        if decode_like or self._exact_arithmetic:
-            self._w8_max_rows = 16
-            self._decode_batch_active = True
-        try:
+        with self._arithmetic(exact_arithmetic, decode=all(len(segment.token_ids) == 1 for segment in segments)):
             return self._forward_batch_impl(
                 segments,
                 all_logits=all_logits,
@@ -4379,10 +4378,6 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 argmax_only=bool(argmax_only),
             )
-        finally:
-            self._exact_arithmetic = previous_exact
-            self._w8_max_rows = previous_w8_max_rows
-            self._decode_batch_active = previous_decode_batch
 
     def _forward_batch_impl(
         self,
