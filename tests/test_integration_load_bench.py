@@ -13,7 +13,7 @@ STEP = 0.004
 
 @pytest.fixture
 def server():
-    state = {"now": 0, "most": 0, "bodies": [], "cut": 0, "fail": False}
+    state = {"now": 0, "most": 0, "bodies": [], "cut": 0, "fail": False, "leave_out": "", "finish": "length"}
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -42,11 +42,14 @@ def server():
                 for _ in range(body["max_tokens"] // 2):
                     time.sleep(STEP)
                     self._event({"choices": [{"delta": {"content": "ab cd "}}]})
-                self._event({"choices": [{"delta": {}, "finish_reason": "length"}]})
-                self._event({"choices": [], "usage": {
-                    "prompt_tokens": 7, "completion_tokens": body["max_tokens"],
-                    "completion_tokens_details": {"accepted_prediction_tokens": body["max_tokens"] // 2}}})
-                self.wfile.write(b"data: [DONE]\n\n")
+                if state["leave_out"] != "finish":
+                    self._event({"choices": [{"delta": {}, "finish_reason": state["finish"]}]})
+                if state["leave_out"] != "usage":
+                    self._event({"choices": [], "usage": {
+                        "prompt_tokens": 7, "completion_tokens": body["max_tokens"],
+                        "completion_tokens_details": {"accepted_prediction_tokens": body["max_tokens"] // 2}}})
+                if state["leave_out"] != "done":
+                    self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
                 state["cut"] += 1
             finally:
@@ -86,7 +89,9 @@ def test_a_steady_cell_keeps_the_requests_in_flight_and_measures_the_window(serv
     assert sorted(body["max_tokens"] for body in server["bodies"][:3]) == [16, 26, 40]
     # Each request gets two tokens per step, less the time between requests.
     assert 0.3 * 3 * 2 / STEP < figures["tokens_per_second"] < 1.02 * 3 * 2 / STEP
-    assert figures["drafted_share"] == 0.5 and figures["empty_answers"] == 0 and figures["counted_by_server"]
+    assert figures["drafted_share"] == 0.5 and figures["empty_answers"] == 0
+    # The order of the prompts is always the same, and every answer names its own.
+    assert all(result["prompt"].split("-")[0] in load_bench.KINDS for result in results)
     texts = [body["messages"][0]["content"] for body in server["bodies"]]
     assert len(set(texts)) == len(texts) and all(text.startswith("Request 5-") for text in texts)
 
@@ -101,6 +106,8 @@ def test_a_wave_and_the_report(server, tmp_path):
         ("a", 1, 0), ("b", 1, 0), ("a", 2, 0), ("b", 2, 0), ("b", 1, 1), ("a", 1, 1), ("b", 2, 1), ("a", 2, 1)]
     assert all(c["requests"] == c["in_flight"] and len(c["answers"]) == c["in_flight"] for c in report["cells"])
     assert report["model"] == "fake" and report["prompts_sha256"]
+    assert [[answer["prompt"] for answer in c["answers"]] for c in report["cells"][:4]] == [
+        ["prose-0"], ["prose-0"], ["prose-0", "prose-1"], ["prose-0", "prose-1"]]
     assert sum("speculative_mtp" in body for body in server["bodies"]) == 3 + 2 * 3
 
 
@@ -108,6 +115,19 @@ def test_a_failing_server_ends_the_run(server):
     server["fail"] = True
     client = load_bench.Client(server["url"], model="fake")
     with pytest.raises(RuntimeError, match="HTTP 500"):
+        load_bench.steady(client, load_bench.Prompts(load_bench.PROMPTS, "code"), {}, requests=2, seconds=5, tokens=8, series=1)
+
+
+@pytest.mark.parametrize("leave_out,finish,named", [
+    ("finish", "", "a finish reason"), ("usage", "length", "count of tokens"), ("done", "length", "DONE"),
+    ("", "cancelled", "got 'cancelled'"),
+])
+def test_an_answer_that_breaks_off_is_an_error(server, leave_out, finish, named):
+    server.update(leave_out=leave_out, finish=finish)
+    client = load_bench.Client(server["url"], model="fake")
+    with pytest.raises(RuntimeError, match=f"after 24 characters without .*{named}"):
+        client.chat({"messages": [], "max_tokens": 8})
+    with pytest.raises(RuntimeError, match="without"):
         load_bench.steady(client, load_bench.Prompts(load_bench.PROMPTS, "code"), {}, requests=2, seconds=5, tokens=8, series=1)
 
 

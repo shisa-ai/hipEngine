@@ -2,7 +2,7 @@
 
 Ryzen AI Max+ 395, `gfx1151`, TheRock 10.2, `hipengine serve`, measured with
 [`scripts/load_bench.py`](../../../scripts/load_bench.py) and its fresh prompts. Each cell is one window
-of 12 s or 3 s per request, whichever is longer, after all requests have begun to answer. Greedy, at most
+of 12 s or 3 s per request, whichever is longer, after each of the first requests has had its answer. Greedy, at most
 192 tokens per answer. Every pair is tok/s with drafts / without. It counts all tokens that arrive in the
 window, while new prompts are read in between.
 

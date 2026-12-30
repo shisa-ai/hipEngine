@@ -4,7 +4,8 @@
 Three patterns:
 
 - ``steady`` keeps N requests in flight, each new one with the next prompt, and counts what arrives in
-  a window. This is what a busy server delivers.
+  a window. This is what a busy server delivers. The window opens when each of the first N, whose answers
+  have different lengths, has ended. A faster server gets further in the same order of prompts.
 - ``wave`` sends N at once and waits for all. Batches shrink at its end, and prompts are read together.
 - ``agent`` replays a recorded coding session N times side by side, each turn with the whole history.
 
@@ -16,7 +17,9 @@ one cell run right after each other on the same server.
         --start "python3 -m hipengine.cli serve --model MODEL --port 8123 --max-active-requests 16" \\
         --url http://127.0.0.1:8123 --arm 'default={}' --arm 'plain={"speculative_mtp": false}'
 
-Tokens are the server's own count (``usage``). A token counts for the window by when its text arrived.
+Tokens are the server's own count (``usage``). An answer that crosses an edge of the window counts for it
+with the share of its characters that arrived inside, as servers send several tokens at once. An answer
+without its end (a finish reason, the count and ``[DONE]``) stops the run.
 """
 from __future__ import annotations
 
@@ -41,6 +44,7 @@ sys.path.insert(0, str(ROOT))
 PROMPTS = ROOT / "benchmarks/prompts/load-v1.json"
 SESSION = ROOT / "benchmarks/prompts/agentic-session-replay-v1.json"
 KINDS = ("prose", "code", "edit", "doc")
+FINISHED = {"stop", "length", "tool_calls"}
 
 
 class Stopped(Exception):
@@ -78,11 +82,12 @@ class Client:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}: {response.read()[:300]!r}")
             marks, text, tools, usage, finish = [], [], [], {}, None
-            size = 0
+            size, done = 0, False
             for line in response:
                 if stop is not None and stop.is_set():
                     raise Stopped
-                if not line.startswith(b"data: ") or line.startswith(b"data: [DONE]"):
+                done = done or line.startswith(b"data: [DONE]")
+                if not line.startswith(b"data: ") or done:
                     continue
                 event = json.loads(line[6:])
                 if "error" in event:
@@ -100,13 +105,18 @@ class Client:
                         marks.append((time.perf_counter(), size))
         finally:
             connection.close()
+        lacks = [name for name, there in (
+            (f"a finish reason of a whole answer (got {finish!r})", finish in FINISHED),
+            ("the server's count of tokens", isinstance(usage.get("completion_tokens"), int)), ("[DONE]", done)) if not there]
+        if lacks:
+            raise RuntimeError(f"an answer ended after {size} characters without {' and '.join(lacks)}")
         details = usage.get("completion_tokens_details") or {}
         words = "".join(text) + "".join(tools)
         return {
             "start": start, "end": time.perf_counter(), "marks": marks, "finish": finish, "text": words,
             "prompt_tokens": usage.get("prompt_tokens"),
             "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
-            "tokens": usage.get("completion_tokens", len(marks)), "counted_by_server": "completion_tokens" in usage,
+            "tokens": usage["completion_tokens"],
             "accepted_drafts": details.get("accepted_prediction_tokens"),
         }
 
@@ -117,15 +127,21 @@ class Prompts:
     def __init__(self, path: Path, kind: str) -> None:
         sets = json.loads(path.read_text())["prompts"]
         kinds = KINDS if kind == "mixed" else (kind,)
-        self._order = [sets[name][i % len(sets[name])]["text"]
+        self._order = [(f"{name}-{i % len(sets[name])}", sets[name][i % len(sets[name])]["text"])
                        for i in range(max(len(sets[name]) for name in kinds)) for name in kinds]
         self._numbers, self._lock = itertools.count(1), threading.Lock()
 
-    def next(self, place: int, series: int) -> list[dict[str, str]]:
+    def next(self, place: int, series: int) -> tuple[str, list[dict[str, str]]]:
+        """The name of a prompt in the file, and its messages."""
+
         with self._lock:
             number = next(self._numbers)
-        text = self._order[place % len(self._order)]
-        return [{"role": "user", "content": f"Request {series}-{number}.\n\n{text}"}]
+        name, text = self._order[place % len(self._order)]
+        return name, [{"role": "user", "content": f"Request {series}-{number}.\n\n{text}"}]
+
+    def ask(self, client: Client, place: int, series: int, body: dict, **options: Any) -> dict[str, Any]:
+        name, messages = self.next(place, series)
+        return {**client.chat({"messages": messages, **body}, **options), "prompt": name}
 
 
 def delivered(result: dict[str, Any], start: float, end: float) -> float:
@@ -169,7 +185,6 @@ def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[
         "least_packed_share": round(min(
             (len(zlib.compress(r["text"].encode())) / len(r["text"].encode()) for r in results if len(r["text"]) > 200),
             default=1.0), 2),
-        "counted_by_server": all(r["counted_by_server"] for r in results),
     }
 
 
@@ -196,14 +211,14 @@ def _together(jobs: list) -> list:
 
 def steady(client: Client, prompts: Prompts, body: dict, *, requests: int, seconds: float, tokens: int,
            series: int) -> tuple[list[dict], float, float]:
-    """Keep ``requests`` in flight. The window opens once each of the first ones has begun its answer.
+    """Keep ``requests`` in flight. The window opens once each of the first ones has had its answer.
 
     The first ones get answers of different length, so that they do not end together. Answers that began
     before the window closed are read to their end, beside fresh requests that nobody reads.
     """
 
     places, lock, stop = itertools.count(), threading.Lock(), threading.Event()
-    results, state = [], {"begun": 0, "open": None, "waiting": 0}
+    results, state = [], {"warm": 0, "open": None, "waiting": 0}
 
     def worker(index: int) -> None:
         for turn in itertools.count():
@@ -216,7 +231,7 @@ def steady(client: Client, prompts: Prompts, body: dict, *, requests: int, secon
                 stop.set()
             limit = tokens if turn else max(16, tokens * (index + 1) // requests)
             try:
-                result = client.chat({"messages": prompts.next(place, series), "max_tokens": limit, **body}, stop=stop)
+                result = prompts.ask(client, place, series, {"max_tokens": limit, **body}, stop=stop)
             except Stopped:
                 return
             except Exception:
@@ -224,8 +239,8 @@ def steady(client: Client, prompts: Prompts, body: dict, *, requests: int, secon
                 raise
             with lock:
                 if turn == 0:
-                    state["begun"] += 1
-                    if state["begun"] == requests:
+                    state["warm"] += 1
+                    if state["warm"] == requests:
                         state["open"] = time.perf_counter()
                 if counted:
                     results.append(result)
@@ -242,8 +257,8 @@ def steady(client: Client, prompts: Prompts, body: dict, *, requests: int, secon
 
 def wave(client: Client, prompts: Prompts, body: dict, *, requests: int, tokens: int,
          series: int) -> tuple[list[dict], float, float]:
-    results = _together([lambda place=place: client.chat(
-        {"messages": prompts.next(place, series), "max_tokens": tokens, **body}) for place in range(requests)])
+    results = _together([lambda place=place: prompts.ask(client, place, series, {"max_tokens": tokens, **body})
+                         for place in range(requests)])
     return results, min(r["start"] for r in results), max(r["end"] for r in results)
 
 
@@ -261,9 +276,9 @@ def agent(client: Client, body: dict, *, requests: int, turns: int, tokens: int,
     policy = json.loads(SESSION.read_text())["workloads"][0]["system_prompt"]
 
     def session(index: int) -> list[dict]:
-        return [client.chat({"messages": build_session_replay_turn_messages(
+        return [{**client.chat({"messages": build_session_replay_turn_messages(
             fixture, "session-tail", turn_index=turn, system_policy=f"Session {series}-{index}.\n{policy}"),
-            "tools": tools, "max_tokens": tokens, **body}) for turn in range(turns)]
+            "tools": tools, "max_tokens": tokens, **body}), "prompt": f"session-{index}-turn-{turn}"} for turn in range(turns)]
 
     results = [r for some in _together([lambda i=i: session(i) for i in range(requests)]) for r in some]
     return results, min(r["start"] for r in results), max(r["end"] for r in results)
@@ -322,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.server_log, "w") as log:
             process = subprocess.Popen(shlex.split(args.start), stdout=log, stderr=subprocess.STDOUT)
     report = {
-        "kind": "hipengine_load_bench", "schema_version": 1, "engine": args.engine, "pattern": args.pattern,
+        "kind": "hipengine_load_bench", "schema_version": 2, "engine": args.engine, "pattern": args.pattern,
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit(),
         "command": shlex.join(sys.argv).replace(str(Path.home()), "~"), "server": args.start, "arms": arms, "request": base,
         "tokens": args.tokens, "prompts_sha256": hashlib.sha256(PROMPTS.read_bytes()).hexdigest(), "cells": [],
@@ -347,7 +362,8 @@ def main(argv: list[str] | None = None) -> int:
                 results, start, end = cell
                 figures = summary(results, start=start, end=end)
                 report["cells"].append({"arm": name, "kind": kind, "in_flight": width, "run": turn, **figures, "answers": [
-                    {"tokens": r["tokens"], "prompt_tokens": r["prompt_tokens"], "finish": r["finish"],
+                    {"prompt": r["prompt"], "tokens": r["tokens"], "prompt_tokens": r["prompt_tokens"],
+                     "cached_tokens": r["cached_tokens"], "finish": r["finish"],
                      "accepted_drafts": r["accepted_drafts"], "start": round(r["start"] - start, 3),
                      "first": round(r["marks"][0][0] - start, 3) if r["marks"] else None, "end": round(r["end"] - start, 3),
                      "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest()[:16]} for r in results]})
@@ -355,7 +371,6 @@ def main(argv: list[str] | None = None) -> int:
                       f"  each {figures['tokens_per_second_each'] or 0:6.1f}  first token {figures['first_token_s']['median']:6.2f} s"
                       f" (worst {figures['first_token_s']['worst']:.2f})  drafts {figures['drafted_share']:.0%}"
                       f"  {figures['requests']} answers of {figures['answer_tokens']:.0f} tokens"
-                      + ("" if figures["counted_by_server"] else "  tokens estimated")
                       + (f"  {figures['empty_answers']} EMPTY" if figures["empty_answers"] else ""), flush=True)
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
     finally:
