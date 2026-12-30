@@ -35,31 +35,28 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
   return static_cast<uint16_t>(u >> 16);
 }
 
-// Graph-safe live split bound: with a zero-based unwindowed range, absolute
-// splits 0..ceil(live/split_keys)-1 are the only non-empty ones and they map
-// to the same-numbered blocks, so the -INF block suffix can be skipped.
-// Skipping is bit-exact: fmaxf(m, -INF) == m, and the accumulate loop already
-// continues on -INF entries. Windowed/offset ranges keep the full scan.
-__device__ __forceinline__ int64_t glimmer_combine_scan(
-    int64_t n_splits, const int64_t* key_end_dev, int64_t split_keys,
-    int64_t key_begin, int64_t window) {
-  if (key_end_dev == nullptr || key_begin != 0 || window != 0 || split_keys <= 0)
-    return n_splits;
-  const int64_t live = *key_end_dev;
-  const int64_t active = live <= 0 ? 0 : (live + split_keys - 1) / split_keys;
-  return active < n_splits ? active : n_splits;
+// Block b owns absolute splits b, b+n_blocks, ... . If the first of
+// those starts at or beyond the live end, no row can use that block.
+// Windows, offsets and shorter branch paths can only remove keys. Never
+// use the length of a clipped range: earlier blocks can own later wraps.
+__device__ __forceinline__ int64_t glimmer_live_blocks(
+    int64_t n_blocks, int64_t key_end, int64_t split_keys) {
+  if (key_end <= 0) return 0;
+  const int64_t last = (key_end - 1) / split_keys;
+  return min(n_blocks, last + 1);
 }
 
 __global__ void muse_glimmer_decode_attn_combine_kernel(
     const float* __restrict__ partials, uint16_t* __restrict__ out,
     int64_t n_q_heads, int64_t n_splits, int64_t tokens,
     const int64_t* __restrict__ key_end_dev, int64_t split_keys,
-    int64_t key_begin, int64_t window) {
+    int64_t key_end) {
   const int qh = blockIdx.x;
   const int token = blockIdx.y;
   const int lane = threadIdx.x;  // 128 threads, one per dim
   if (qh >= n_q_heads || token >= tokens) return;
-  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+  const int64_t scan = glimmer_live_blocks(
+      n_splits, key_end_dev ? *key_end_dev : key_end, split_keys);
   float m = -INFINITY;
   const int64_t stride = GLIMMER_HEAD_DIM + 2;
   const int64_t base = (int64_t)token * n_q_heads + qh;
@@ -127,9 +124,10 @@ __global__ void muse_glimmer_decode_attn_combine_gated_kernel(
     const float* __restrict__ partials, const uint16_t* __restrict__ gate,
     uint16_t* __restrict__ out, int64_t n_q_heads, int64_t n_splits, int64_t tokens,
     const int64_t* __restrict__ key_end_dev, int64_t split_keys,
-    int64_t key_begin, int64_t window) {
+    int64_t key_end) {
   const int64_t base = blockIdx.y * n_q_heads + blockIdx.x;
-  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+  const int64_t scan = glimmer_live_blocks(
+      n_splits, key_end_dev ? *key_end_dev : key_end, split_keys);
   out[base * GLIMMER_HEAD_DIM + threadIdx.x] =
       glimmer_gated_value(partials, gate, base, threadIdx.x, tokens * n_q_heads, scan);
 }
@@ -140,10 +138,11 @@ __global__ __launch_bounds__(256) void muse_glimmer_decode_attn_combine_int8_ker
     const float* __restrict__ partials, const uint16_t* __restrict__ gate,
     signed char* __restrict__ prepared, int64_t n_splits,
     const int64_t* __restrict__ key_end_dev, int64_t split_keys,
-    int64_t key_begin, int64_t window) {
+    int64_t key_end) {
   const int group = blockIdx.x;
   const int tid = threadIdx.x;
-  const int64_t scan = glimmer_combine_scan(n_splits, key_end_dev, split_keys, key_begin, window);
+  const int64_t scan = glimmer_live_blocks(
+      n_splits, key_end_dev ? *key_end_dev : key_end, split_keys);
   __shared__ float pair[256];
   pair[tid] = bf16_to_f32(glimmer_gated_value(
       partials, gate, group * 2 + tid / GLIMMER_HEAD_DIM, tid % GLIMMER_HEAD_DIM, gridDim.x * 2, scan));
@@ -223,6 +222,8 @@ void muse_glimmer_decode_attn_shared_kernel(
   const int half_id = lane >> 4;
   const int nthreads = Tree ? 32 : blockDim.x;
   if (key_end_dev != nullptr) key_end = *key_end_dev;
+  // Combine uses the same bound, so skipped slots can keep stale partials.
+  if (block >= glimmer_live_blocks(n_blocks, key_end, split_keys)) return;
 
   const int64_t first_token = static_cast<int64_t>(blockIdx.z) * (Tree ? 1 : MAX_TOKENS);
   const int64_t last_token = min<int64_t>(tokens, first_token + nthreads / 32) - 1;
@@ -460,15 +461,15 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
   dim3 cgrid(static_cast<unsigned>(n_q_heads), static_cast<unsigned>(tokens));
   if (prepared != nullptr) {
     muse_glimmer_decode_attn_combine_int8_kernel<<<tokens * n_q_heads / 2, 256, 0, stream>>>(
-        partials, gate, prepared, n_blocks, key_end_dev, split_keys, key_begin, window);
+        partials, gate, prepared, n_blocks, key_end_dev, split_keys, key_end);
   } else if (gate != nullptr) {
     muse_glimmer_decode_attn_combine_gated_kernel<<<cgrid, 128, 0, stream>>>(
         partials, gate, out, n_q_heads, n_blocks, tokens,
-        key_end_dev, split_keys, key_begin, window);
+        key_end_dev, split_keys, key_end);
   } else {
     muse_glimmer_decode_attn_combine_kernel<<<cgrid, 128, 0, stream>>>(
         partials, out, n_q_heads, n_blocks, tokens,
-        key_end_dev, split_keys, key_begin, window);
+        key_end_dev, split_keys, key_end);
   }
   return static_cast<int>(hipGetLastError());
 }

@@ -1703,13 +1703,11 @@ class MuseGlimmerResidentSession:
     # largest verify block the partial scratch holds.
     _DECODE_ATTN_SPLIT_KEYS = 64
     _DECODE_ATTN_BLOCKS = 64
-    # Short live ranges run fewer split blocks: empty blocks still launch and
-    # the combine still scans, so a 512-key range on 64 blocks costs ~24 us
-    # vs ~17 us on 16. The block count is chosen once per session (sticky,
-    # shared by the decode graph, verify graphs, and eager fallback because
-    # row bit-identity requires the same split config on both sides) and
-    # crosses to the full 64 blocks once the live range outgrows the
-    # threshold; both graph families re-capture together at the crossing.
+    # Short live ranges launch fewer split blocks. Blocks above the live
+    # end return early and the combine skips their partials, but the grid
+    # still costs work to dispatch. Decode, verify and eager fallback need
+    # the same split count for bit-identical rows. Both graph families
+    # recapture together when the session crosses to the full 64 blocks.
     _ATTN_SHORT_THRESHOLD = 2048
     _ATTN_SHORT_MIN_BLOCKS = 16
     _MAX_VERIFY_ROWS = 32

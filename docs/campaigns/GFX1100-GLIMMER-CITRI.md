@@ -288,6 +288,25 @@ The standalone run took 45.157 s and reduced peak engine allocation by 13,115,52
 
 On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), hipEngine reached **137.31 decode tokens/s** on the W7900, versus 145.19 for unpatched Citri. Both used 1,140 rounds. At 31.891 vs 30.160 ms per round, hipEngine spent 1.973 s more in decode but 0.166 s less outside it. Wall time was 43.693 vs 41.887 s, a 4.31% gap. Outputs differed between engines.
 
+### Skip empty attention blocks
+
+**The shorter prompts benefited most.** Block `b` owns absolute splits `b`, `b + n_blocks`, and so on. If the first split starts beyond the last live key, the block can return before reading the query. The merge must skip the same slots because a previous request may have left valid-looking results there. Windows and branches can remove keys, but cannot extend the absolute end.
+
+On the W7900, each short verification tree used 16 blocks per key/value head. Even allowing 128 generated positions and 16 verification rows on every round, at least 80.89% of the slots were empty on held-out prompts (33–62 input tokens), versus 31.25% on the canonical prompts (512 tokens). These are bounds on slots, not on time saved. Averaged across both orders of the installed comparison, decode fell from 31.840 to 31.273 ms/round on held-out prompts and from 31.897 to 31.655 ms/round on canonical prompts.
+
+| Attention schedule | Wall (s) | Median paired gain |
+| --- | ---: | ---: |
+| Control at `1fb5e60391` | 45.251 | — |
+| [Shorten only the merge scan](../../benchmarks/experiments/2026-12-30-glimmer-live-scan-gXFFpj0U7Rqb.md) | 45.196 | 0.119% |
+| [Skip empty writes and reads](../../benchmarks/experiments/2026-12-30-glimmer-live-skip-OahGH29WIAxH.md) | 44.676 | 1.285% |
+| [Also specialize for 64 keys per split](../../benchmarks/experiments/2026-12-30-glimmer-live-shift-60M9iVrO9oCU.md) | 44.682 | 1.265% |
+
+The general calculation won all six confirmation passes: 45.210 → 44.579 s and 45.154 → 44.624 s in reverse order. All 42 outputs, 1,179 rounds and 1,029 trees matched. So did 588 checks with stale workspace contents, including 168 replays with shorter histories. A warm HIP trace on code attributed only 0.044 ms/round less busy time to attention and merging in the four-way comparison. That trace does not explain the entire gain on the PM4 workload.
+
+**No clear long-context speedup.** With 64 blocks per head, median request time at 4,096 input tokens was 4.348 → 4.340 s and at 8,192 tokens was 7.207 → 7.214 s. Both differences were below 0.30%. The two tests used repeated mixed-language IDs followed by the canonical code or English prompt, respectively, with a 9,216-token capacity and the same output limit. IDs and round counts matched the control.
+
+Standalone `fast` took 44.569 s with unchanged peak allocation, gold loss, retrieval and task answers. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 43.127 s vs 41.887 s for unpatched Citri**, a 2.96% wall gap. Both ran 1,140 rounds. Decode rates were 139.48 and 145.19 tokens/s, respectively. At 31.394 vs 30.160 ms/round, hipEngine spent 1.407 s more in decode and 0.166 s less outside it. The engines produced different text.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

@@ -162,6 +162,42 @@ def test_device_key_end_matches_host_key_end() -> None:
         bufs.close()
 
 
+@pytest.mark.parametrize('live,split,blocks', [(63, 64, 16), (64, 64, 16), (65, 64, 16),
+                                             (67, 64, 16), (111, 48, 3), (145, 48, 3)])
+@pytest.mark.parametrize('tree', [False, True])
+def test_empty_split_suffix_is_neither_read_nor_written(live, split, blocks, tree):
+    """A one-key window can use a late split or wrap back to the first block."""
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        muse_glimmer_decode_attention_shared,
+    )
+
+    paths = np.array([[1, 0, 0, 0, 0], [2, 0, 1, 0, 0], [2, 0, 2, 0, 0], [3, 0, 2, 3, 0]], np.int32)
+    tokens, capacity = len(paths), live + split
+    v = np.random.default_rng(live).integers(-64, 65, (capacity, N_KV, D))
+    # A stale finite maximum can dominate the softmax, unlike an empty (-inf) slot.
+    stale = np.full((blocks, tokens, N_Q, D + 2), 120., np.float32)
+    bufs = _Bufs()
+    try:
+        q = bufs.up(np.zeros((tokens, N_Q, D), np.uint16))
+        out = bufs.up(np.zeros((tokens, N_Q, D), np.uint16))
+        parts = bufs.up(stale)
+        muse_glimmer_decode_attention_shared(
+            q.ptr, bufs.up(np.zeros_like(v, dtype=np.uint16)).ptr, bufs.up(_bf16(v)).ptr,
+            out.ptr, parts.ptr, n_q_heads=N_Q, n_kv_heads=N_KV, key_begin=11,
+            key_end=capacity if tree else live, split_keys=split, n_blocks=blocks,
+            tokens=tokens, window=1, scale=D ** -0.5, runtime=bufs.rt,
+            key_end_dev=bufs.up(np.array([live], np.int64)).ptr if tree else 0,
+            paths_ptr=bufs.up(paths).ptr if tree else 0, gate_ptr=q.ptr if tree else 0,
+        )
+        # Each row sees only its own physical value. A zero gate halves it.
+        expected = np.repeat(v[live - tokens:live], N_Q // N_KV, axis=1)
+        np.testing.assert_array_equal(bufs.read(out, expected.shape), _bf16(expected * (.5 if tree else 1.)))
+        active = min(blocks, (live + split - 1) // split)
+        np.testing.assert_array_equal(bufs.read(parts, stale.shape, np.float32)[active:], stale[active:])
+    finally:
+        bufs.close()
+
+
 @pytest.mark.parametrize('prefix,window', [(0, 0), (62, 17), (1023, 0), (2050, 2048)])
 def test_tree_rows_equal_isolated_branch_decode(prefix, window):
     rng = np.random.default_rng(312)
@@ -223,7 +259,7 @@ def test_gated_attention_prepares_exact_int8_groups(hip_test_target_arch, tokens
                   split_keys=SPLIT_KEYS, n_blocks=blocks, tokens=tokens, window=window, scale=D**-0.5,
                   key_end_dev=bufs.up(np.array([keys], np.int64)).ptr if tree else 0, gate_ptr=gate.ptr,
                   paths_ptr=bufs.up(paths).ptr if tree else 0, runtime=bufs.rt)
-        partials = bufs.up(np.zeros(blocks * tokens * N_Q * 130, np.float32))
+        partials = bufs.up(np.full(blocks * tokens * N_Q * 130, 120., np.float32))
         out = bufs.up(np.zeros(tokens * width, np.uint16))
         size = workspace_bytes(tokens, width)
         scratch = bufs.up(np.zeros(size, np.uint8))
