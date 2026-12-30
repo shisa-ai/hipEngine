@@ -170,3 +170,21 @@ def test_active_producer_capture_cannot_free_initial_state():
     storage.users = 0
     storage.close(memory)
     assert not allocator.live
+
+
+def test_layer_rows_grow_without_losing_a_layer_and_are_freed_once():
+    from hipengine.runtime.qwen35_gguf_state import LayerRowStorage
+
+    live = {}
+    memory = StateMemory(None, lambda size, *, runtime: live.setdefault(len(live) + 1, [size]) and len(live),
+                         lambda buffer, *, runtime: live[buffer].append("freed"))
+    store = LayerRowStorage()
+    store.ensure((5, 2), rows=4, row_bytes=10, memory=memory)
+    kept = dict(store.buffers)
+    store.ensure((2,), rows=3, row_bytes=10, memory=memory)
+    assert store.buffers == kept  # Large enough, and it has the layer.
+    store.ensure((7,), rows=2, row_bytes=10, memory=memory)
+    assert sorted(store.buffers) == [2, 5, 7] and store.rows == 4
+    assert [value for value in live.values()] == [[40, "freed"]] * 2 + [[40]] * 3
+    store.close(memory)
+    assert store.buffers == {} and all(value == [40, "freed"] for value in live.values())

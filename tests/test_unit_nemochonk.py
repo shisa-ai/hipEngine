@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 
@@ -371,7 +372,7 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
         )
         assert decision.admitted
         assert decision.selected_candidate_count == 3
-        assert not decision.automatic_eligible
+        assert decision.automatic_eligible
         sampled = generator.resolve_speculative_mtp_serving_plan(
             realized_group_rows=1,
             sampling_mode="sampled",
@@ -869,7 +870,7 @@ def test_mtp_telemetry_publishes_server_accounting_block():
     assert prefix["prefilled_tokens"] == 8
 
 
-def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
+def test_mtp_serving_evidence_artifact_supports_the_automatic_decision():
     import json
     from pathlib import Path
 
@@ -900,28 +901,56 @@ def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
         assert any(
             row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3
         )
-    implementation = NEMOCHONK.speculative_mtp_serving_implementations[0]
-    assert implementation.automatic_eligible is False
-    decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(
-        key=SpeculativeMTPServingKey(
-            artifact_sha256=None,
-            artifact_size_bytes=None,
-            content_verified=False,
-            backend="hip_gfx1151",
-            target_arch="gfx1151",
-            weight_quant=NEMOCHONK.default_quant,
-            kv_storage="bf16",
-            kv_layout="uniform",
-            realized_group_rows=8,
-            resident_capacity=8,
-            candidate_budget=3,
-            sampling_mode="greedy_fast",
-            memory_fit=True,
-        ),
-        request_mode="explicit",
+    for arch, mode, automatic in (
+        ("gfx1151", "greedy_fast", True), ("gfx1151", "sampled", False),
+        ("gfx1151", "processed_argmax", False), ("gfx1100", "greedy_fast", False),
+    ):
+        decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(
+            key=SpeculativeMTPServingKey(
+                artifact_sha256=None,
+                artifact_size_bytes=None,
+                content_verified=False,
+                backend=f"hip_{arch}",
+                target_arch=arch,
+                weight_quant=NEMOCHONK.default_quant,
+                kv_storage="bf16",
+                kv_layout="uniform",
+                realized_group_rows=8,
+                resident_capacity=8,
+                candidate_budget=3,
+                sampling_mode=mode,
+                memory_fit=True,
+            ),
+            request_mode="explicit",
+        )
+        assert decision.admitted is True
+        assert decision.automatic_eligible is automatic
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_only_two_requests_draft_without_asking(automatic):
+    """One that asks always drafts; a third that does not joins the plain batch."""
+
+    from types import SimpleNamespace
+
+    from hipengine.generation.nemochonk import NemochonkResidentModelRunner, _NemochonkResidentRow
+    from hipengine.generation.registry import GenerationRequest
+
+    request = GenerationRequest(
+        prompts=("x",), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=False, speculative_mtp_automatic=automatic)
+    resident = object.__new__(NemochonkResidentModelRunner)
+    resident._rows, resident.capacity, resident._mtp_runner = {}, 8, None
+    resident.generator = SimpleNamespace(
+        spec=SimpleNamespace(mtp=SimpleNamespace(depth=3)), _lock=contextlib.nullcontext(),
+        _validate_request=lambda request, *, speculative: None, _ensure_mtp_runner=lambda *, state_slots: object(),
+        speculative_candidate_budget=3,
     )
-    assert decision.admitted is True
-    assert decision.automatic_eligible is False
+    for request_id in range(3):
+        resident._rows[request_id] = _NemochonkResidentRow(
+            request_id=request_id, request=request, prompt_ids=(1,), row_index=0, sampling=None, grammar=None)
+        resident.register_speculative_request(request_id, 3)
+    depths = [resident.speculative_live_candidate_count(request_id, 3) for request_id in range(3)]
+    assert depths == ([3, 3, 0] if automatic else [3, 3, 3])
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

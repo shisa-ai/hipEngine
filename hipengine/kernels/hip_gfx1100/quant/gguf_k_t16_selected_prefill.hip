@@ -3919,6 +3919,20 @@ extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out(
       x, tiles, out, rows, in_features, out_features, stream);
 }
 
+// One wave per 16-column, 16-row tile: twice the work groups of shared_b2r1 for a matrix with few
+// outputs. For up to 16 rows; the arithmetic per output is the same.
+extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q4_t16_dense_wmma_prefill_shared_b_impl<1, 1, 1>(
+      x, tiles, out, rows, in_features, out_features, stream);
+}
+
 // B2 P1 F16-staged sibling (x bits are IEEE half).
 extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out(
     const uint16_t* x,
@@ -4327,6 +4341,32 @@ extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_
   return launch_q5_t16_dense_wmma_prefill_shared_bf16<8, 1, 2, half_t, true>(
       reinterpret_cast<const half_t*>(x),
       tiles, out, rows, in_features, out_features, stream);
+}
+
+// Small blocks for the row counts of target checks: 32 rows by 16 columns, and 64 by 32. The decode,
+// K order and WMMA arithmetic per output are those of 8r3.
+extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared2r1n1_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q5_t16_dense_wmma_prefill_shared_bf16<2, 1, 1>(
+      x, tiles, out, rows, in_features, out_features, stream);
+}
+
+extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared4r1_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q5_t16_dense_wmma_prefill_shared_bf16<4, 1>(
+      x, tiles, out, rows, in_features, out_features, stream);
 }
 
 // Q5T16 gate/up dual fused-SiLU prefill (2026-09-10, UD impact-list task 4):

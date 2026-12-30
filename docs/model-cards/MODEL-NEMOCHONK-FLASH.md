@@ -24,6 +24,67 @@ finally:
 `hipengine serve --model <directory>` serves it to up to eight requests at once.
 Read the `LICENSE.md` that comes with the model before offering it to others.
 
+## Drafting and images
+
+The ternary GGUF has neither a draft head nor a vision tower. Both come as
+separate files, made by others from Mistral's checkpoint:
+
+| File | Size | Adds |
+| --- | ---: | --- |
+| [MTP](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) (BF16, experts MXFP4) | 6.5 GB | one to five drafts per step |
+| [mmproj](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF), BF16 | 3.4 GB | images in any message |
+
+Put them in the model's folder, or in a folder beside it whose name says `MTP` or
+`mmproj`. They are found by their contents. `--vision-model` names a vision
+file elsewhere. On `gfx1151` the server drafts greedy requests while at most two
+run. Others draft when they ask for it with `"speculative_mtp": true`
+(`SamplingParams(speculative_mtp=True)`), except those with tools or a JSON schema.
+Prompts with images draft too. A lone greedy request gave the same text with and without
+it in every run. Two at once sometimes part from the plain text where two tokens are almost
+equally likely: 0.05 nats apart in the cases we looked at.
+
+A lone request drafts on while the draft head finds its drafts likely, and stops at
+one when it does not. Requests that generate together, and an explicit
+`--speculative-candidate-budget` (at most 3), use a fixed depth.
+
+For one user at the longest context that fits:
+
+```bash
+hipengine serve --model /models/gguf/TernaryNet-T-NemoChonk-Flash-422B \
+  --max-context-tokens 262144 --max-active-requests 1
+```
+
+Measured 2026-12-29 on a Strix Halo desktop at about 2.9 GHz and
+140 W, one greedy request through the served loop, context 32,768 or less:
+
+| Workload | Plain | Three drafts | Default depth |
+| --- | ---: | ---: | ---: |
+| Decode, twelve prompts, 256 tokens each | not run | 24.99 tok/s | 26.32 tok/s |
+| Decode, six of them, 128 tokens each | 15.65 tok/s | 26.37 tok/s | not run |
+| Reading 8,192 tokens | 601 tok/s | 551 tok/s | same |
+
+The default depth was faster on 11 of the 12 prompts and 2.7% slower on the arithmetic one.
+
+A laptop with the same chip, measured 2026-12-29 at `03a3d6064` with the
+[benchmark script](../../scripts/bench_nemochonk_flash.py)'s prompts, arms
+alternating. The profile was `accelerator-performance`, but the chip was held to
+45 W and the GPU to about 1.4 GHz. Compare these rates only with each other:
+
+| One request, greedy | Plain | Three drafts |
+| --- | ---: | ---: |
+| Decode, six prompts, 128 tokens each | 12.00 tok/s | 15.97 tok/s |
+| Reading 8,192 tokens | 325 tok/s | 303 tok/s |
+
+1.66 of 3 drafts are accepted per step. Images take 0.8 s at 560x448, 2.7 s at
+896x896 and 14.7 s at 1540x1540.
+
+That server uses 114.4 GiB with the draft head and 117.7 GiB after the first image.
+A prompt of 250,067 tokens took it to 119.98 of the 120 GiB and left 0.9 GiB of
+system memory. At 35 W it took 23.5 minutes to read: 133 tok/s at its end, 116 with
+the draft head. A fact placed 40% into it was found. An answer of 128 tokens to the
+stored prompt then took 15.4 s with drafts and 19.7 s without. Close other programs
+before running at this size.
+
 ## What stays in memory
 
 | Part | Format | Notes |
@@ -93,8 +154,8 @@ No task battery has been run on this checkpoint.
 
 ## Limits
 
-- **Longest real prompt tested:** 44,848 tokens. The model is published for 1M.
+- **Longest real prompt tested:** 250,067 tokens, once. The model is published for 1M.
 - **Streaming:** chat replies with `logprobs` arrive in one piece when they are
   complete. Without it, reasoning, text and tool arguments arrive as generated.
-- **Images and drafting:** the GGUF has no vision tower or draft head.
+- **Images:** tested on one drawing and one rendered page. No visual benchmark has been run.
 - **Hardware:** `gfx1151` only.

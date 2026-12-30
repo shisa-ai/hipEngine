@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hipengine import SamplingParams
+from hipengine.chat.reasoning import ReasoningControlSpec
 from hipengine.generation import FinishDetails, GenerationOutput, GenerationStreamChunk
 from hipengine.server import ServerConfig, create_app
 from hipengine.server.__main__ import build_parser
@@ -682,8 +683,12 @@ def test_effective_int8_resident_kv_rejects_generic_speculation_with_valid_scale
     assert fake.speculative_calls == []
 
 
-def test_startup_warms_the_configured_provider() -> None:
+@pytest.mark.parametrize("always_reasons", [False, True])
+def test_startup_warms_the_configured_provider(always_reasons) -> None:
     fake = _SpeculativeFakeLLM()
+    if always_reasons:
+        fake.reasoning_control_spec = ReasoningControlSpec(
+            native_levels=("low", "high"), supports_off=False, default_level="high")
     fake.generate = lambda prompts, sampling: ["warm" for _ in prompts]
     config = _config(eager_load=True, startup_chat_smoke=True)
     with TestClient(create_app(config, llm=fake)) as client:

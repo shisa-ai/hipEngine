@@ -37,7 +37,7 @@ def engine(monkeypatch):
     api, _, _ = driver(monkeypatch)
     # Exercise the real LLM -> submission adapter -> model -> provider forwarding.
     from hipengine.llm import LLM
-    llm = SimpleNamespace(speculative_provider='qwen4_exp_mtp', _get_text_generator=lambda: api)
+    llm = SimpleNamespace(independent_speculative_provider='qwen4_exp_mtp', _get_text_generator=lambda: api)
     result = SimpleNamespace(
         speculative_capabilities=LLM.speculative_capabilities.fget(llm),
         generate_speculative_detailed=lambda *a: None,
@@ -118,6 +118,41 @@ def test_withdrawing_one_control_restores_only_its_guard(engine, controls, field
     assert caught.value.detail['blockers'] == [field]
     with pytest.raises(SpeculationRefused, match=field):
         route(engine, SamplingParams(temperature=.8, **controls), 'speculative_mtp')
+
+
+GRAMMAR = dict(grammar={'format': 'json_schema', 'value': {'type': 'object'}})
+
+
+def automatic_route(engine, **controls):
+    return _speculative_mtp_route_for_request(config(speculative_mtp_serving='auto'), SpeculationIntent(),
+                                              engine=engine, sampling=SamplingParams(**controls))
+
+
+@pytest.mark.parametrize('own_head', [False, True])
+@pytest.mark.parametrize('temperature', [0.0, .8])
+def test_a_request_with_a_grammar_drafts_when_the_drafter_verifies_it(engine, own_head, temperature):
+    """Every request with tools has a grammar, so this is what drafts tool calls."""
+
+    engine.speculative_mtp_sampling_modes = ('greedy_fast', 'processed_argmax', 'sampled')
+    if own_head:  # A model's own draft head declares its controls here, not as a named provider.
+        engine.speculative_mtp_verifier_capabilities = engine.speculative_capabilities
+        engine.speculative_capabilities = {}
+    plain = automatic_route(engine, temperature=temperature)
+    assert plain == 'speculative_mtp_auto'
+    assert automatic_route(engine, temperature=temperature, **GRAMMAR) == plain
+    assert _speculative_mtp_route_for_request(
+        config(), SpeculationIntent(mtp=True), engine=engine,
+        sampling=SamplingParams(temperature=temperature, **GRAMMAR)) == 'speculative_mtp'
+
+
+def test_a_grammar_keeps_an_automatic_request_undrafted_without_support(engine):
+    engine.speculative_mtp_sampling_modes = ('greedy_fast', 'sampled')
+    assert automatic_route(engine, **GRAMMAR) == 'speculative_mtp_k0'
+    engine.speculative_mtp_sampling_modes = ('greedy_fast', 'processed_argmax', 'sampled')
+    assert automatic_route(engine, **GRAMMAR) == 'speculative_mtp_auto'
+    caps = engine.speculative_capabilities
+    caps['supported_sampling_fields'] = [item for item in caps['supported_sampling_fields'] if item != 'grammar']
+    assert automatic_route(engine, **GRAMMAR) == 'speculative_mtp_k0'
 
 
 def test_sampling_capabilities_match_admission_and_do_not_promote_automatic(engine):

@@ -55,7 +55,9 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative,
     _engine_supports_speculative_mtp,
     _engine_supports_speculative_streaming,
+    _independent_provider,
     _kv_capability_provenance,
+    _mtp_provider_verifies,
     _mtp_provider_verifies_thinking_budget,
     _provider_is_automatic,
     _provider_control_support,
@@ -911,6 +913,14 @@ def _speculative_mtp_route_for_request(
         sampling,
         thinking_policy=intent.thinking_policy(config.speculative_mtp_thinking, engine),
     )
+    if (
+        getattr(sampling, "grammar", None) is not None
+        and _engine_supports_mtp_mode(engine, "processed_argmax")
+        and _mtp_provider_verifies(engine, "grammar")
+    ):
+        # The drafter checks its tokens against the grammar, which every request
+        # with tools has, so only the other controls decide the route.
+        sampling = replace(sampling, grammar=None)
     # An explicit request is admitted only for the controls the loaded provider
     # declares and is otherwise refused. An implicit one keeps the route's own
     # blockers and falls back to K0, because the AR path can still answer it.
@@ -1149,7 +1159,7 @@ def _speculative_provider_route_for_request(
     if (
         intent.provider is None
         and not intent.explicit_mtp
-        and config.speculative_provider is not None
+        and _independent_provider(config, engine) is not None
         and _provider_is_automatic(engine)
     ):
         servable = not _speculative_provider_blockers(
@@ -1158,7 +1168,7 @@ def _speculative_provider_route_for_request(
         return _SPECULATIVE_PROVIDER_ROUTE if servable else None
     if not intent.provider:
         return None
-    configured_provider = config.speculative_provider
+    configured_provider = _independent_provider(config, engine)
     if configured_provider is None:
         # On a model with its own MTP route this request was recorded as MTP.
         raise SpeculationRefused(
@@ -1286,8 +1296,11 @@ def _generation_route_for_request(
     prompts: Sequence[PromptInput],
     stream: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
-    if any(prompt_images(prompt) is not None for prompt in prompts):
-        # No provider or MTP route reads image rows. Automatic drafting leaves
+    drafts_images = not intent.provider and getattr(
+        _model_chat_protocol_target(engine), "drafts_image_prompts", False
+    )
+    if not drafts_images and any(prompt_images(prompt) is not None for prompt in prompts):
+        # A route has to declare that it reads image rows. Automatic drafting leaves
         # such a prompt to the model's own decoding; a named one is refused.
         if intent.provider or intent.explicit_mtp:
             raise SpeculationRefused(
@@ -1458,15 +1471,15 @@ class _DispatchRoute:
             _SPECULATIVE_PROVIDER_ROUTE,
         }
 
-    def beside(self, active_requests: int) -> "_DispatchRoute":
+    def beside(self, active_requests: int, *, provider_limit: int = 1) -> "_DispatchRoute":
         """Decode as usual rather than wait for a provider nobody asked for.
 
-        A provider serves one request at a time. A request that named it waits
-        its turn; one the server put there joins the ordinary batch instead.
+        A provider serves ``provider_limit`` requests at a time. A request that named it
+        waits its turn; one the server put there joins the ordinary batch instead.
         """
 
         if (
-            active_requests > 0
+            active_requests >= provider_limit
             and self.route == _SPECULATIVE_PROVIDER_ROUTE
             and self.intent.provider is None
         ):

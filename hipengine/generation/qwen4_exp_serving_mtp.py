@@ -1,13 +1,17 @@
 """Flash-Next MTP provider support for the resident scheduler.
 
-Mixed-capable batch owners use the scheduler-owned shared target executor.
-Other owners keep the request-owned c1 iterator and serial partition hook.
+A request that has a slot in the shared batch drafts in the cycles that all requests there share
+(``qwen4_exp_serving_mixed``). One without a slot, because it is alone in a server for one request or too long
+for a slot, has a target runner and an iterator to itself, and takes turns with the others.
 """
 from __future__ import annotations
 
 from dataclasses import replace
 
+from hipengine.core.failure import is_out_of_memory
 from hipengine.generation.deadline import generation_deadline_expired
+from hipengine.generation.qwen4_exp_mtp import CHAIN_POLICY
+from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
 from hipengine.speculative import (
@@ -15,7 +19,6 @@ from hipengine.speculative import (
     SpecCycleStage, SpecCycleTransaction, SpecTransactionMode, SpeculativeCapability,
 )
 from hipengine.speculative.transaction import SpeculativeStateJournal
-
 
 class _RequestRetired(Exception):
     """Local unwind only; the scheduler owns cancellation and reclamation."""
@@ -38,29 +41,14 @@ class Qwen4ExpServingMTP:
         if not self._all_drafts:
             self._all_drafts.append(provider.draft)
             self._available_drafts.append(provider.draft)
-        # The draft pool bounds speculative admissions. Mixed rows return their
-        # staging runner after import, but retain a draft until retirement.
-        while len(self._all_drafts) < getattr(self, "staging_capacity", self.capacity):
-            if callable(getattr(provider, 'new_draft', None)):
-                draft = provider.new_draft()
-                self._all_drafts.append(draft)
-                self._available_drafts.append(draft)
-                continue
-            draft = Qwen4ExpGGUFMTPDraftRunner(
-                provider._resident, target_config=self.generator.runner.config,
-                max_sequence_length=self.generator.runner.max_sequence_length,
-                backend=self.generator.backend, runtime=self.generator.runner.runtime,
-            )
-            # Mirror the target runner's plan-published ordered decode
-            # prerequisite and ordered-v2 decision; the draft is a c1 H256
-            # decode consumer of the same plan.
-            draft.mtp_eh_prefill = bool(getattr(self.generator, 'mtp_eh_prefill', False))
-            draft.qsa_ordered_decode = bool(
-                getattr(self.generator.runner, "qsa_ordered_decode", False)
-            )
-            draft.qsa_ordered_decode_v2 = bool(
-                getattr(self.generator.runner, "qsa_ordered_decode_v2", False)
-            )
+        # One for every request that may run. A request in the batch keeps its draft until it ends.
+        while len(self._all_drafts) < self.capacity:
+            try:
+                draft = self._new_draft(provider)
+            except Exception as error:
+                if not is_out_of_memory(error) or len(self._all_drafts) < self.staging_capacity:
+                    raise
+                break  # Requests beyond these decode plainly, or wait if they asked for drafts.
             self._all_drafts.append(draft)
             self._available_drafts.append(draft)
         # Allocate reusable recurrent snapshots at model load, not admission.
@@ -74,6 +62,26 @@ class Qwen4ExpServingMTP:
                 record = getattr(provider, "record_widths", None)
                 if callable(record) and len(self._all_runners) == len(self._all_drafts) == 1:
                     record(target, self._all_drafts[0])
+
+    def _new_draft(self, provider):
+        if callable(getattr(provider, 'new_draft', None)):
+            return provider.new_draft()
+        draft = Qwen4ExpGGUFMTPDraftRunner(
+            provider._resident, target_config=self.generator.runner.config,
+            max_sequence_length=self.generator.runner.max_sequence_length,
+            backend=self.generator.backend, runtime=self.generator.runner.runtime,
+        )
+        # Mirror the target runner's plan-published ordered decode
+        # prerequisite and ordered-v2 decision; the draft is a c1 H256
+        # decode consumer of the same plan.
+        draft.mtp_eh_prefill = bool(getattr(self.generator, 'mtp_eh_prefill', False))
+        draft.qsa_ordered_decode = bool(
+            getattr(self.generator.runner, "qsa_ordered_decode", False)
+        )
+        draft.qsa_ordered_decode_v2 = bool(
+            getattr(self.generator.runner, "qsa_ordered_decode_v2", False)
+        )
+        return draft
 
     def bind_request_lifetime(self, request_ids, original_request):
         for request_id in request_ids:
@@ -123,14 +131,8 @@ class Qwen4ExpServingMTP:
             # and the plain path applies its own validation.
             row.mtp_budget = 0
             return
-        if automatic and len(self._rows) > 1:
-            # The server chose MTP on its own and other requests are already
-            # registered: the shared batch serves them all faster than a
-            # speculative row beside it, so this request decodes plainly.
-            row.mtp_budget = 0
-            return
-        row.requires_mixed_taps = getattr(provider, 'uses_mixed_taps', False)
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)
+        row.drafter = getattr(provider, "provider_name", row.drafter)
         # Keep the registered ceiling intact for mixed batching and accounting.
         if (row.mtp_budget == 3 and not getattr(provider.draft, 'adaptive', False)
                 and getattr(self.generator, 'mtp_adaptive_depth', False)
@@ -163,9 +165,8 @@ class Qwen4ExpServingMTP:
             return None  # Initial roots are emitted before any shared target step.
         if not row.mtp_budget or not row.generated_ids:
             return None  # The prompt's initial root is emitted by decode_batch.
-        if self._demotion_wanted(row):
-            return None  # decode_batch returns this automatic row to the batch.
         depth = row.mtp_next_depth or row.mtp_budget
+        most = self._most_drafts(row) if self._chooses_depth(row) else depth
         return SpeculativeCapability(
             capability_key="qwen4exp:request-owned-mtp:c1",
             target_key="qwen4_exp_gguf", provider_key=getattr(
@@ -175,9 +176,9 @@ class Qwen4ExpServingMTP:
             kv_backend_key="bf16", attachment=ProviderAttachment.TARGET_ATTACHED,
             catchup_mode=ProviderCatchupMode.TARGET_OUTPUT,
             supported_modes=("verify_chain",), supported_sampling_modes=("greedy", "processed"),
-            max_requests=1, max_candidates_per_request=depth,
-            max_frontier_rows=depth + 1, proposal_widths=(1,),
-            target_row_buckets=tuple(range(1, depth + 2)),
+            max_requests=1, max_candidates_per_request=depth, max_adaptive_candidates=most,
+            max_frontier_rows=most + 1, proposal_widths=(1,),
+            target_row_buckets=tuple(range(1, most + 2)),
             target_transaction_mode=SpecTransactionMode.REVERSIBLE_JOURNAL,
             provider_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
             graph_supported=False, eager_supported=True,
@@ -185,27 +186,32 @@ class Qwen4ExpServingMTP:
             max_context_tokens=row.runner.max_sequence_length,
         )
 
+    def _chooses_depth(self, row) -> bool:
+        """Whether the drafter decides how many drafts to check. A request with a depth of its own keeps that."""
+
+        provider = self.generator._speculative_provider
+        return row.mtp_budget == provider.candidate_budget and provider.chooses_depth
+
+    def _most_drafts(self, row) -> int:
+        return self.generator._speculative_provider.max_drafts if self._chooses_depth(row) else row.mtp_budget
+
     def speculative_eos_supported(self, request_id):
         return bool(self._row(request_id).mtp_budget)
 
     def speculative_live_candidate_count(self, request_id, registered):
-        """The registered depth, or 0 once a row no longer speculates.
-
-        An automatic MTP request that arrived while others were running never
-        speculates, and one returned to the shared batch stops; reporting 0
-        lets the engine decode those rows with every other plain row in one
-        batch step.
-        """
+        """The most drafts of a cycle, or 0 for a row that the server decodes plainly although it was registered."""
 
         row = self._rows.get(int(request_id))
         if row is None:
             return registered
-        if not row.mtp_budget or self._demotion_wanted(row):
+        if not row.mtp_budget:
             return 0
-        return registered
+        return self._most_drafts(row) if row.mixed_mtp else registered
 
     def speculative_partition_max_requests(self, work):
-        if work is not None and self._mixed_rows_ready(work.request_ids):
+        """A request that has yet to emit its first token is set aside by the planner, and the others stay together."""
+
+        if work is not None and self._in_shared_batch(work.request_ids):
             return min(self.capacity, 64)
         return 1
 
@@ -220,6 +226,9 @@ class Qwen4ExpServingMTP:
     def _reserve_mtp(self, row):
         if row.mtp_budget and row.request.max_tokens:
             if not self._available_drafts:
+                if getattr(row.request, "speculative_mtp_automatic", False):
+                    row.mtp_budget = 0  # It did not ask for drafts, so it does not wait for a drafter.
+                    return
                 raise RuntimeError("Flash-Next scheduler has no free draft owner")
             row.draft = self._available_drafts.pop()
             row.draft.reset()
@@ -249,7 +258,10 @@ class Qwen4ExpServingMTP:
         row.previous_hidden = result.hidden_seed
         if row.prefill_tokens_seen + len(chunk) == len(row.prompt_ids):
             if row.mixed_mtp:
-                row.mixed_root_hidden = result.hidden_seed
+                row.drafts = RequestDrafts(
+                    row.draft, row.prompt_ids, hidden=result.hidden_seed,
+                    policy=CHAIN_POLICY if self._chooses_depth(row) else None,
+                    sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer)
                 return
             # Lifetime is checked here and around each bounded step. Never let
             # a row's cancellation exception escape through a shared poll.
@@ -313,7 +325,7 @@ class Qwen4ExpServingMTP:
                 )
             self._check_request_live(row)
             progress = (next(row.mtp_steps) if not row.generated_ids
-                        else row.mtp_steps.send(budget))
+                        else row.mtp_steps.send(budget if plan is None else (budget, plan.max_candidate_counts[0])))
             terminal = None
             if progress.finished:
                 try:
@@ -328,8 +340,10 @@ class Qwen4ExpServingMTP:
             if plan is not None:
                 cycle = progress.cycle
                 proposed = 0 if cycle is None else len(cycle.candidates)
-                shorter = getattr(draft, 'adaptive', False)
-                if (cycle is None or not (proposed == budget or (shorter and 0 < proposed < budget))
+                free = plan.max_candidate_counts[0] > budget  # The drafter may choose no draft at all.
+                shorter = free or getattr(draft, 'adaptive', False)
+                copied = budget < proposed <= plan.max_candidate_counts[0]
+                if (cycle is None or not (proposed == budget or copied or (shorter and (free or proposed) and proposed < budget))
                         or not 0 <= cycle.accepted <= len(progress.token_ids)
                         or len(progress.token_ids) - cycle.accepted > 1):
                     raise RuntimeError("Flash-Next MTP step differs from the planned cycle")
@@ -383,7 +397,7 @@ class Qwen4ExpServingMTP:
         if row.mtp_steps is not None:
             row.mtp_steps.close()
             row.mtp_steps = None
-        draft, row.draft = row.draft, None
+        draft, row.draft, row.drafts = row.draft, None, None
         if row.runner is not None and hasattr(draft, 'taps'):
             row.runner.mixed_taps = None
         if draft is not None and draft not in self._available_drafts:

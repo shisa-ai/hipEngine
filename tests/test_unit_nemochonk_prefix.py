@@ -16,7 +16,7 @@ from hipengine.kvcache.prefix_store import prefix_keys
 from hipengine.kvcache.prompt_parts import SessionState
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.nemochonk_device import (
-    DeviceAllocator, NemochonkSlot, _NemochonkPagedKVStore,
+    DeviceAllocator, NemochonkSlot, PromptHiddenRows, _NemochonkPagedKVStore,
 )
 
 STEP, PAGE, SLOTS = 8, 4, 3
@@ -118,29 +118,35 @@ class Target(Head):
         for at, token in enumerate(tokens, start):
             self.states[slot] = (self.states[slot] * np.uint64(31) + np.uint64([token + 1, at])) % np.uint64(1 << 31)
             if hidden is not None:
-                hidden[at] = self.states[slot, 0]
+                hidden[at - start] = self.states[slot, 0]
         return self.read(slot, tokens, start), tuple(int(v) for v in self.states[slot])
 
 
 class Request:
     """A running prompt in one slot, read one call at a time as the scheduler does it."""
 
-    def __init__(self, reuse, target, slot, ids, *, draft=None, tags=None):
+    def __init__(self, reuse, target, slot, ids, *, draft=None, tags=None, most=64):
+        """``most`` is the largest call."""
         self.target, self.draft, self.slot, self.ids = target, draft, slot, tuple(ids)
         target.reset_slot(slot)
-        self.hidden = np.full(len(ids), 2**63, np.uint64)  # Rows that nobody computed or restored.
-        session = NemochonkSlot(target, slot, step=STEP, draft=draft, hidden_ptr=self.hidden.ctypes.data)
+        self.memory = np.full(min(len(ids), most + 1), 2**63, np.uint64)  # Rows that nobody computed or restored.
+        self.hidden = PromptHiddenRows(target.runtime, self.memory.ctypes.data, ROW, len(self.memory))
+        session = NemochonkSlot(target, slot, step=STEP, draft=draft, hidden=self.hidden)
         self.run = reuse.begin(session, ids, tags)
         self.at, self.logits = self.run.start, None
         if draft is not None and not self.at:
             draft.reset_slot(slot)
 
+    def rows_from(self, address):
+        return self.memory[(address - self.memory.ctypes.data) // ROW:]
+
     def step(self, most=64):
         end = self.at + self.run.take(self.at, most)
-        self.logits = self.target.forward(self.slot, self.ids[self.at:end], self.at, self.hidden)
+        rows = self.rows_from(self.hidden.write(self.at, end - self.at))
+        self.logits = self.target.forward(self.slot, self.ids[self.at:end], self.at, rows)
         if self.draft is not None:  # Token n is read with hidden row n - 1.
             first = max(0, self.at - 1)
-            values = [int(self.hidden[n]) + self.ids[n + 1] for n in range(first, end - 1)]
+            values = [int(self.rows_from(self.hidden.row(n))[0]) + self.ids[n + 1] for n in range(first, end - 1)]
             self.logits += (self.draft.read(self.slot, values, first) if values else None,)
         self.at = end
         self.run.done(end)
@@ -211,6 +217,20 @@ def test_a_drafting_prompt_goes_on_from_an_ordinary_one_and_leaves_more(model):
     assert draft_pages(model) == {32} and drafting(longer + (1,)) == 32
 
 
+@pytest.mark.parametrize("most", [1, 3, 8, 20])
+@pytest.mark.parametrize("stored", [(), A, A[:17]])
+def test_a_draft_head_reads_behind_calls_of_any_size(model, most, stored):
+    """With room for the hidden rows of one call and the row before it."""
+
+    if stored:
+        serve(model.reuse, model.target, stored, draft=model.draft)
+    request = Request(model.reuse, model.target, 1, A, draft=model.draft, most=most)
+    assert request.finish(most).logits == cold(A, drafts=True)
+    assert len(request.memory) == most + 1
+    with pytest.raises(IndexError):
+        request.hidden.row(0)
+
+
 def draft_pages(model):
     """Where stored prompts have pages of the draft head."""
 
@@ -230,7 +250,7 @@ def test_what_a_draft_head_has_not_read_is_zero(model, known):
     rows = [tuple(int(v) for v in row) for row in model.draft.rows(1, 0, 23)]
     held = max(0, known - 1)
     assert [at for _value, at in rows[:held]] == list(range(held)) and rows[held:] == [(0, 0)] * (23 - held)
-    assert bool(request.hidden[23]) == (known == 24)
+    assert bool(request.rows_from(request.hidden.row(23))[0]) == (known == 24)
     while request.at < len(A):
         request.step()
     request.end()
@@ -270,7 +290,7 @@ def test_a_pool_that_was_built_again_shares_nothing(model):
 def test_a_drafter_that_has_fallen_behind_is_not_stored(model):
     """Its last page is there, but not all rows of it."""
     request, before = Request(model.reuse, model.target, 0, A, draft=model.draft), model.held()
-    request.target.forward(0, A[:STEP], 0, request.hidden)
+    request.target.forward(0, A[:STEP], 0, request.rows_from(request.hidden.write(0, STEP)))
     request.draft.read(0, range(STEP - 2), 0)
     with pytest.raises(RuntimeError, match="holds 6 tokens of a prefix of 7"):
         request.run.done(STEP)

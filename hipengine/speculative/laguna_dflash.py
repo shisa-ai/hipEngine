@@ -56,6 +56,7 @@ from hipengine.speculative.interfaces import (
     TargetAcceptSummary,
     TargetVerifyBatch,
 )
+from hipengine.speculative.draft_policy import COPIED_DRAFTS
 from hipengine.speculative.dflash_drafter import (
     dflash_head_rmsnorm_rotary_f32,
     dflash_rmsnorm_bf16,
@@ -1004,7 +1005,7 @@ class LagunaDFlashResidentDrafter:
 class LagunaDFlashCycleResult:
     """One proposal plus provider-neutral target accept/commit result."""
 
-    proposal: LagunaDFlashDraftResult
+    proposal: LagunaDFlashDraftResult | None  # None where the drafts are copies.
     target_batch: TargetVerifyBatch
     target_result: LagunaDFlashVerifyResult
     accept_summary: TargetAcceptSummary
@@ -1048,8 +1049,11 @@ class LagunaDFlashResidentCycle:
         self._failed = False
         self._context_capture = drafter.allocate_captures(rows=1)
         try:
+            # Room for copies too, which may go deeper than the drafter does.
+            self.max_copied = min(
+                max(drafter.candidate_budget, COPIED_DRAFTS), drafter.max_append_rows - 1, target.prefill_chunk_size - 1)
             self._verify_capture = drafter.allocate_captures(
-                rows=drafter.candidate_budget + 1
+                rows=max(drafter.candidate_budget, self.max_copied) + 1
             )
         except BaseException:
             self._context_capture.free()
@@ -1112,11 +1116,15 @@ class LagunaDFlashResidentCycle:
         root_token_id: int,
         *,
         proposal: LagunaDFlashDraftResult | None = None,
+        copied: Sequence[int] = (),
         remaining_decode: int | None = None,
         stop_token_ids: Sequence[int] = (),
         stream: int = 0,
     ) -> LagunaDFlashCycleResult:
-        """Propose B rows, verify B+1 once, and commit only the accepted prefix."""
+        """Propose B rows, verify B+1 once, and commit only the accepted prefix.
+
+        ``copied`` holds up to ``max_copied`` drafts to check instead of the drafter's.
+        """
 
         cycle_started = time.perf_counter()
         self._check_open()
@@ -1132,14 +1140,16 @@ class LagunaDFlashResidentCycle:
         if int(root_token_id) in stops:
             raise ValueError("a stop root must not enter another Laguna DFlash cycle")
         proposal_started = time.perf_counter()
-        proposed = proposal or self.drafter.propose(
+        if len(copied) > self.max_copied:
+            raise ValueError(f"Laguna DFlash checks at most {self.max_copied} copied drafts")
+        proposed = None if copied else proposal or self.drafter.propose(
             root_token_id=int(root_token_id),
             root_position=root_position,
             stream=stream,
         )
         proposal_seconds = time.perf_counter() - proposal_started if proposal is None else 0.0
-        all_candidates = tuple(int(value) for value in proposed.candidate_token_ids)
-        if len(all_candidates) != self.drafter.candidate_budget:
+        all_candidates = tuple(int(value) for value in (copied or proposed.candidate_token_ids))
+        if not copied and len(all_candidates) != self.drafter.candidate_budget:
             raise ValueError("Laguna DFlash proposal candidate count does not match its budget")
         stop_depth = next(
             (index + 1 for index, token in enumerate(all_candidates) if token in stops),

@@ -1,8 +1,9 @@
 """Qwen3.5/3.8 GGUF DFlash2 speculative provider.
 
 Attachment is capability-gated on the drafter's declared geometry (hidden size,
-vocabulary, tap layers), never on names, paths or hashes. One request at a time;
-a prompt that continues an earlier one resumes from the state that one left.
+vocabulary, tap layers), never on names, paths or hashes. Requests that run at the
+same time share the drafter's weights and the target's checks. A prompt that continues
+an earlier one resumes from the state that one left.
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ from hipengine.generation.speculative_controls import (
     TARGET_DISTRIBUTION_CONTROLS,
     ControlSupport,
 )
+from hipengine.kernels.backends import backend_package_capability
+from hipengine.speculative.dflash2_shared import ANY_TARGET, CheckCosts, SharedChecks
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -133,6 +136,9 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
     provider_name = "dflash2"
     controls = ControlSupport(TARGET_DISTRIBUTION_CONTROLS, processed=True)
     execution_path = QWEN35_DFLASH2_EXECUTION_PATH
+    # Each request keeps its own target session and draft context. More than these decode without drafts.
+    max_active_requests = 4
+    _checking_context = 1024
     # Large enough that a 2048-token draft window already has its full K/V ring.
     _min_context = 8192
 
@@ -146,11 +152,14 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         self._loaded = False
         self._closed = False
         self._native = None
+        self._lender = None
+        self._weights = None
         self._config = None
         self._context_capacity = 0
         self.last_load_seconds: float | None = None
         self.last_decode_seconds: float | None = None
         self._prompts = stored_prompts()
+        self._checks = SharedChecks(self._check_costs(), lease=self._checking_session, with_room=self.with_room)
         self._init_request_owner()
 
     def _drafter_config(self):
@@ -188,14 +197,33 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
+        started = time.perf_counter()
+        self._drafter_config()
+        self._weights = self._read_weights()
+        self._loaded = True
+        self.last_load_seconds = time.perf_counter() - started
+
+    @contextlib.contextmanager
+    def _checking_session(self):
+        """A target session for the rows of several requests. They keep their K/V in their own ones."""
+        with self.target._resident_session_scope(
+                shared_runner=self.target._get_shared_runner(), pool_name=f"{self.provider_name}_checks",
+                max_sequence_length=self._checking_context) as (session, _reused):
+            yield session
+            session.release_idle_packed_workspace()
+            # The recurrent state behind each row that was checked: 4.9 GB for 32 rows of the 27B.
+            session._free_verify_linear_state_row_buffers(runtime=session.runtime)
+
+    def _check_costs(self) -> CheckCosts:
+        backend = getattr(self.target, "backend", None)
+        table = backend and backend_package_capability(backend, "GGUF_SHARED_TARGET_CHECK_COSTS", None)
+        return CheckCosts(**table) if table else ANY_TARGET
+
+    def _read_weights(self):
         from hipengine.loading.safetensors import load_weight_index
         from hipengine.speculative.dflash2_drafter import load_dflash2_numpy_weights
 
-        started = time.perf_counter()
-        self._drafter_config()
-        self._weights = load_dflash2_numpy_weights(load_weight_index(self.draft_model))
-        self._loaded = True
-        self.last_load_seconds = time.perf_counter() - started
+        return load_dflash2_numpy_weights(load_weight_index(self.draft_model))
 
     def _request_context(self, required: int) -> int:
         """Return a context shared across requests, so sessions pool and drafts persist.
@@ -227,6 +255,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             "compatibility_guard": "target_distribution_bf16_c1",
             "sampling_algorithm": "target_draw_match_deterministic_draft",
             "request_limits": self._request_limits(),
+            "max_active_requests": self.max_active_requests,
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
@@ -245,10 +274,18 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         return int(self._drafter_config().block_size) + 2
 
     def _make_native(self, session, max_seq):
+        """A drafter for one more request: the weights are loaded once, for all of them."""
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 
-        return DFlash2NativeDrafter(
-            self._config, self._weights, runtime=session.runtime, max_context_len=max_seq)
+        if self._lender is None or not self._lender.grow_context(max_seq):
+            weights = self._read_weights() if self._weights is None else self._weights
+            lender, self._lender = self._lender, None
+            if lender is not None:
+                lender.close()
+            self._lender = DFlash2NativeDrafter(
+                self._config, weights, runtime=session.runtime, max_context_len=max_seq, own_context=False)
+            self._weights = None  # They are on the device now.
+        return self._lender.for_another_request()
 
     def with_room(self, make):
         return self._prompts.with_room(make)
@@ -257,10 +294,16 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         try:
             super().close()
         finally:
-            self._prompts.close()
+            lender, self._lender = self._lender, None
+            try:
+                if lender is not None:
+                    lender.close()
+            finally:
+                self._prompts.close()
 
     def _cycle_steps(self, session, native, prompt_ids, request):
         from hipengine.speculative.dflash2_cycle import iter_dflash2_cycle
+        from hipengine.speculative.draft_policy import CopyDrafts
 
         control = TargetControl(request, prompt_ids, self.target.tokenizer)
         self._prompts.context = int(native.max_context_len)
@@ -268,7 +311,9 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         run = self._prompts.begin(DFlash2Prompt(session, native, len(prompt_ids)), prompt_ids)
         steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
-            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run)
+            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control, run=run,
+            copies=CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=self.target.tokenizer),
+            chunk=getattr(self.target, "single_request_max_prefill_chunk_tokens", None), checks=self._checks)
         with contextlib.closing(run), contextlib.closing(steps):
             for update in steps:
                 yield None if update is None else control.annotate(update)

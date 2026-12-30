@@ -131,6 +131,8 @@ class _Verifier:
     def graph_bucket(self, key, batch):
         return ("bucket", key)
 
+    last_device_proposal_fallback_reason = "target_graph_verify_mode_miss"
+
     def device_proposal_ready(self, budget, *, remaining_decode):
         return False
 

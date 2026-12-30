@@ -9,9 +9,11 @@ from hipengine.loading.nemochonk_gguf import (
 from hipengine.models.nemochonk import NemochonkCapabilityMiss
 from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.quant.gguf_ternary import rotate_input
+from hipengine.quant.mxfp import decode_mxfp4_expert, split_gguf_mxfp4
 from hipengine.runtime.nemochonk_reference import NemochonkReference
 from hipengine.tokenization.nemochonk import TekkenTokenizer, TekkenTokenizerError
-from tests._nemochonk_gguf_tiny import tiny_tokenizer, write_tiny_nemochonk_gguf
+from tests._nemochonk_gguf_tiny import (
+    tiny_tokenizer, write_tiny_mtp_gguf, write_tiny_nemochonk_gguf, write_tiny_vision_gguf)
 from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
 PATTERN = "M-M-M*E" + "MEMEM*E" * 6 + "MEMEMEM*E" + "MEMEM*E" * 4 + "MEM-M-"
@@ -191,3 +193,71 @@ def test_first_shard_finds_the_others(tmp_path):
     second.unlink()
     with pytest.raises(NemochonkCapabilityMiss, match="2 shards"):
         NemochonkGGUFWeights(first)
+
+
+def test_gguf_mxfp4_blocks_keep_their_values():
+    raw = np.random.default_rng(0).integers(0, 256, (3, 5, 4 * 17), dtype=np.uint8)
+    raw[..., ::17] = np.random.default_rng(1).integers(100, 140, (3, 5, 4))
+    weights, scales = split_gguf_mxfp4(raw)
+    assert weights.shape == (3, 5, 64) and scales.shape == (3, 5, 4)
+    decoded = np.stack([decode_mxfp4_expert(w, s) for w, s in zip(weights, scales, strict=True)])
+    assert np.array_equal(decoded, dequantize_gguf_data(raw, 39).reshape(3, 5, 128))
+
+
+@pytest.mark.parametrize("shortcut", [False, True])
+@pytest.mark.parametrize("place", ["model/head.gguf", "tiny-MTP/head.gguf"])
+def test_draft_head_is_found_near_the_model(tmp_path, place, shortcut):
+    model = write_tiny_nemochonk_gguf(tmp_path / "model")
+    host = NemochonkGGUFWeights(model)
+    assert host.spec.mtp is None and host.find_mtp_head() is None
+    size = host.file_bytes()
+    path = write_tiny_mtp_gguf(tmp_path / place, shortcut=shortcut)
+    host = NemochonkGGUFWeights(model)
+    assert host.find_mtp_head() == path
+    host.add_mtp_head(path)
+    assert host.file_bytes() == size + path.stat().st_size
+    assert (host.spec.mtp.depth, host.spec.mtp.shortcut_moe) == (3, shortcut)
+    assert host["mtp.linear.weight"].shape == (512, 1024)
+    assert host.has("mtp.layers.0.mlp.shortcut_norm.weight") == shortcut
+    logits = NemochonkReference(host.spec, host, capacity=8).mtp_forward([1, 2, 3], np.ones((3, 512), "f4"))
+    assert logits.shape == (3, 512) and np.isfinite(logits).all()
+
+
+@pytest.mark.parametrize("change", [
+    {"block_count": 9}, {"expert_used_count": 3}, {"expert_weights_scale": 1.0}, {"router_bias_space": "score"},
+    {"attention__indexer__head_count": 4}, {"nextn_predict_layers": 2}, {"drop": "blk.4.nextn.enorm.weight"}])
+def test_draft_heads_of_other_models_are_ignored(tmp_path, change):
+    model = write_tiny_nemochonk_gguf(tmp_path / "model")
+    host = NemochonkGGUFWeights(model)
+    path = write_tiny_mtp_gguf(tmp_path / "model" / "head.gguf", **change)
+    assert host.find_mtp_head() is None
+    with pytest.raises(NemochonkCapabilityMiss):
+        host.add_mtp_head(path)
+
+
+@pytest.mark.parametrize("place", ["model/mmproj.gguf", "tiny-mmproj/tower.gguf", "tiny-MTP/tower.gguf"])
+def test_vision_tower_is_found_near_the_model(tmp_path, place):
+    model = write_tiny_nemochonk_gguf(tmp_path / "model")
+    path = write_tiny_vision_gguf(tmp_path / place)
+    write_tiny_mtp_gguf(path.with_name("head.gguf") if "MTP" in place else tmp_path / "tiny-MTP" / "head.gguf")
+    host = NemochonkGGUFWeights(model)
+    assert host.spec.vision is None and host.find_vision_tower() == path
+    host.add_mtp_head(host.find_mtp_head())
+    host.add_vision_tower(path)
+    vision = host.spec.vision
+    assert host.spec.mtp is not None and (vision.hidden_size, vision.max_image_size) == (32, 16)
+    assert (vision.image_token_id, vision.image_break_token_id, vision.image_end_token_id) == (10, 20, 21)
+    weights = host.vision_weights()
+    assert weights["vision_encoder.patch_conv.weight"].shape == (32, 3, 2, 2)
+    assert all(value.dtype == np.uint16 for value in weights.values())
+
+
+@pytest.mark.parametrize("change", [
+    {"projector_type": "gemma3"}, {"vision__projection_dim": 1024}, {"use_silu": False},
+    {"vision__image_mean": [0.5, 0.5, 0.5]}, {"vision__feed_forward_length": 64}, {"drop": "mm.2.weight"}])
+def test_vision_towers_of_other_models_are_ignored(tmp_path, change):
+    host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "model"))
+    path = write_tiny_vision_gguf(tmp_path / "model" / "tower.gguf", **change)
+    assert host.find_vision_tower() is None
+    with pytest.raises(NemochonkCapabilityMiss):
+        host.add_vision_tower(path)

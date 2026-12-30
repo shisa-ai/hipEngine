@@ -1450,7 +1450,8 @@ class Gemma4MtpDrafter:
         token: int,
         *,
         hidden_row: int = -1,
-        select: Callable[[np.ndarray], int] | None = None,
+        select: Callable[[np.ndarray], int | None] | None = None,
+        goes_on: Callable[[], bool] | None = None,
     ) -> list[int]:
         """Propose up to ``max_drafts`` tokens to follow ``token``.
 
@@ -1462,7 +1463,8 @@ class Gemma4MtpDrafter:
         called once per step, in order; the next step is conditioned on what it
         returned. ``None`` takes the row's argmax. A sampling caller passes its
         own draw and keeps the distribution it drew from, which the exact
-        speculative accept needs.
+        speculative accept needs. It returns ``None`` to end the draft without this
+        token, and ``goes_on`` says after each token whether to draft a further one.
         """
 
         self.head.prime(self.runner.hidden_state(row=hidden_row))
@@ -1473,8 +1475,13 @@ class Gemma4MtpDrafter:
         drafts: list[int] = []
         for _ in range(self.max_drafts):
             logits, _h_next = self.head.forward(token, position=position, shared_kv=shared)
-            token = int(np.argmax(logits)) if select is None else int(select(logits))
+            chosen = int(np.argmax(logits)) if select is None else select(logits)
+            if chosen is None:
+                break
+            token = int(chosen)
             drafts.append(token)
+            if goes_on is not None and not goes_on():
+                break
         return drafts
 
 

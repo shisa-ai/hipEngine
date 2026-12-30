@@ -19,13 +19,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hipengine.generation.qwen4_exp_mtp_stages import Qwen4ExpMTPProposal
+from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import _RequestRetired
 from hipengine.generation.registry import GenerationOutput
-from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetResult
 from hipengine.server.speculation_report import _mtp_response_summary
 from hipengine.speculative import SpecCycleStage
+from tests._qwen4exp_ar_batch_fixtures import FakeDraft
 from tests.test_unit_qwen4exp_serving_mixed import _cycle_fixture
 
 
@@ -50,19 +50,6 @@ def _summary(native, row):
     )
 
 
-def _draft(*, position):
-    """The draft-owner stub ``_cycle_fixture`` builds, for a second MTP row."""
-
-    draft = SimpleNamespace(position=position)
-    draft.snapshot = lambda: SimpleNamespace(position=draft.position)
-    draft.restore = lambda snap: setattr(draft, "position", snap.position)
-    draft.trim = lambda pos: setattr(draft, "position", pos)
-    draft.forward = lambda *args, **kwargs: setattr(
-        draft, "position", draft.position + 1
-    )
-    return draft
-
-
 def _plan(plan, *, candidate_counts, cycle_id=2):
     """A plan shaped like ``SpecRequestPlan``, without the reasons field."""
 
@@ -84,8 +71,8 @@ def _k0_plan(plan, *, cycle_id=2):
     )
 
 
-def test_mixed_cycle_publishes_the_split_for_the_mtp_row_only(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_mixed_cycle_publishes_the_split_for_the_mtp_row_only():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
 
@@ -119,8 +106,8 @@ def test_mixed_cycle_publishes_the_split_for_the_mtp_row_only(monkeypatch):
     assert "cycle_count" not in f.native._mixed_telemetry(peer).diagnostics
 
 
-def test_mixed_bonus_row_is_attributed_to_the_cycle_that_committed_it(monkeypatch):
-    f = _cycle_fixture(monkeypatch, truth=(12, 13, 31, 18))
+def test_mixed_bonus_row_is_attributed_to_the_cycle_that_committed_it():
+    f = _cycle_fixture(truth=(12, 13, 31, 18))
 
     f.native._execute_mixed_cycle(f.plan)
 
@@ -135,8 +122,8 @@ def test_mixed_bonus_row_is_attributed_to_the_cycle_that_committed_it(monkeypatc
     assert len(mtp_row.generated_ids) == block["mtp_output_tokens"] + 1
 
 
-def test_mixed_cycle_truncated_at_the_output_horizon_counts_committed_tokens(monkeypatch):
-    f = _cycle_fixture(monkeypatch, truth=(12, 13, 31, 18))
+def test_mixed_cycle_truncated_at_the_output_horizon_counts_committed_tokens():
+    f = _cycle_fixture(truth=(12, 13, 31, 18))
     f.rows[0].request = replace(f.rows[0].request, max_tokens=3)
 
     f.native._execute_mixed_cycle(f.plan)
@@ -151,8 +138,8 @@ def test_mixed_cycle_truncated_at_the_output_horizon_counts_committed_tokens(mon
     assert block["mtp_output_tokens"] == 2
 
 
-def test_mixed_k0_pass_attributes_in_plan_autoregressive_output(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_mixed_k0_pass_attributes_in_plan_autoregressive_output():
+    f = _cycle_fixture()
     plan = _k0_plan(f.plan)
 
     f.native._execute_mixed_cycle(plan)
@@ -174,8 +161,8 @@ def test_mixed_k0_pass_attributes_in_plan_autoregressive_output(monkeypatch):
     assert len(mtp_row.generated_ids) == 1 + block["ar_output_tokens_in_cycles"]
 
 
-def test_k0_pass_after_a_cycle_reports_where_speculation_stopped(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_k0_pass_after_a_cycle_reports_where_speculation_stopped():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     f.native._execute_mixed_cycle(_k0_plan(f.plan))
@@ -192,8 +179,8 @@ def test_k0_pass_after_a_cycle_reports_where_speculation_stopped(monkeypatch):
     assert block["first_fallback_position"] == 3
 
 
-def test_cancelled_pass_before_commit_attributes_nothing(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_cancelled_pass_before_commit_attributes_nothing():
+    f = _cycle_fixture()
     visits = []
 
     def check(row):
@@ -223,8 +210,8 @@ def test_cancelled_pass_before_commit_attributes_nothing(monkeypatch):
     assert summary["output_accounting"]["reconciled"] is True
 
 
-def test_reclaim_trim_inside_a_cycle_reports_only_the_delivered_prefix(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_reclaim_trim_inside_a_cycle_reports_only_the_delivered_prefix():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     row = f.rows[0]
@@ -254,8 +241,8 @@ def test_reclaim_trim_inside_a_cycle_reports_only_the_delivered_prefix(monkeypat
     assert summary["output_accounting"]["reconciled_reasons"] == []
 
 
-def test_reclaim_trim_to_the_root_reports_intent_with_no_split(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_reclaim_trim_to_the_root_reports_intent_with_no_split():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     row = f.rows[0]
@@ -279,10 +266,9 @@ def test_reclaim_trim_to_the_root_reports_intent_with_no_split(monkeypatch):
 
 
 @pytest.mark.parametrize("delivered,mtp", [([11, 12], 1), ([11, 12, 13], 2)])
-def test_partial_bonus_cycle_keeps_only_delivered_accepted_drafts(
-    monkeypatch, delivered, mtp
+def test_partial_bonus_cycle_keeps_only_delivered_accepted_drafts(delivered, mtp
 ):
-    f = _cycle_fixture(monkeypatch, truth=(12, 13, 31, 18))
+    f = _cycle_fixture(truth=(12, 13, 31, 18))
 
     f.native._execute_mixed_cycle(f.plan)
     row = f.rows[0]
@@ -297,8 +283,8 @@ def test_partial_bonus_cycle_keeps_only_delivered_accepted_drafts(
     assert summary["output_accounting"]["reconciled"] is True
 
 
-def test_trim_between_cycles_drops_only_the_undelivered_cycle(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_trim_between_cycles_drops_only_the_undelivered_cycle():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     f.native._execute_mixed_cycle(_k0_plan(f.plan))
@@ -319,7 +305,7 @@ def test_trim_between_cycles_drops_only_the_undelivered_cycle(monkeypatch):
 
 def test_output_spans_straddling_a_trim_are_cut(monkeypatch):
     monkeypatch.setenv("HIPENGINE_MTP2_OUTPUT_SPANS", "1")
-    f = _cycle_fixture(monkeypatch)
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     f.native._execute_mixed_cycle(_k0_plan(f.plan))
@@ -388,8 +374,8 @@ def test_row_that_finished_on_its_root_publishes_intent_with_no_cycles():
     assert summary["output_accounting"]["reconciled"] is True
 
 
-def test_untrimmed_output_reproduces_the_committed_block(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_untrimmed_output_reproduces_the_committed_block():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     f.native._execute_mixed_cycle(_k0_plan(f.plan))
@@ -406,55 +392,17 @@ def test_untrimmed_output_reproduces_the_committed_block(monkeypatch):
     assert block["first_fallback_position"] == 3
 
 
-def test_two_mtp_rows_in_one_pass_keep_independent_counters(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_two_mtp_rows_in_one_pass_keep_independent_counters():
+    f = _cycle_fixture()
     second = f.rows[1]
     second.mixed_mtp = True
     second.mtp_budget = 2
-    second.mixed_root_hidden = f.rows[0].mixed_root_hidden
-    second.draft = _draft(position=2)
-
-    def proposal(draft, **kwargs):
-        draft.position += 2
-        return Qwen4ExpMTPProposal(
-            kwargs["start_position"], kwargs["root_token"], (12, 13)
-        )
-
+    second.draft = FakeDraft()
+    second.draft.position = 2
+    second.drafts = RequestDrafts(second.draft, (1, 2), hidden=np.zeros(1), policy=None)
     # Request 1 accepts its first draft; request 2's first draft is rejected, so
     # the two rows commit different numbers of tokens in the same pass.
-    truth = {1: (12, 29, 31), 2: (28, 29, 31)}
-
-    class Target:
-        def __init__(self, batch, layout):
-            self.batch, self.layout = batch, layout
-
-        def verify(self):
-            positions = [
-                truth[row.request_id][row.depth] for row in self.layout.rows
-            ]
-            return Qwen4ExpMixedTargetResult(
-                self.layout,
-                np.array(positions),
-                np.zeros((len(positions), 64)),
-                np.zeros((len(positions), 4)),
-            )
-
-        def commit(self, depths):
-            for request, depth in zip(self.layout.requests, depths, strict=True):
-                self.batch._positions[request.slot] += depth + 1
-
-        def abort(self):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(
-        "hipengine.generation.qwen4_exp_serving_mixed.prepare_proposal", proposal
-    )
-    monkeypatch.setattr(
-        "hipengine.generation.qwen4_exp_serving_mixed.Qwen4ExpMixedTargetPass", Target
-    )
+    f.batch.answer = lambda slot, tokens: ((12, 29, 31), (28, 29, 31))[slot]
 
     f.native._execute_mixed_cycle(_plan(f.plan, candidate_counts=(2, 2)))
 
@@ -474,8 +422,8 @@ def test_two_mtp_rows_in_one_pass_keep_independent_counters(monkeypatch):
     assert first_block is not second_block
 
 
-def test_server_accounting_reconciles_the_published_mixed_block(monkeypatch):
-    f = _cycle_fixture(monkeypatch)
+def test_server_accounting_reconciles_the_published_mixed_block():
+    f = _cycle_fixture()
 
     f.native._execute_mixed_cycle(f.plan)
     row = f.rows[0]

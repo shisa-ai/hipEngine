@@ -514,6 +514,7 @@ class LLM:
         # because the registry holds no provider for the loaded layout. Plain
         # decoding is unaffected; an explicit request still fails by name.
         self.speculative_auto_attach: dict[str, Any] | None = None
+        self._attached_provider: str | None = None
         # An omitted budget resolves from capability data when the resident
         # generator loads; ``requested`` keeps the caller's intent for reporting.
         self.speculative_candidate_budget_requested = candidate_budget
@@ -648,6 +649,9 @@ class LLM:
 
         generator = self._get_text_generator()
         params = sampling_params or SamplingParams()
+        image_prompt = getattr(generator, "image_prompt", None)
+        if callable(image_prompt):  # Images are part of its prompts, so this is a request like any other.
+            return self.generate_detailed([image_prompt(prompt, image)], params)[0]
         hook = "generate_multimodal_speculative_mtp_detailed" if params.speculative_mtp else "generate_multimodal_detailed"
         detailed = getattr(generator, hook, None)
         if not callable(detailed):
@@ -1272,10 +1276,21 @@ class LLM:
                 close()
 
     @property
-    def supports_speculative(self) -> bool:
-        """Whether an explicit public speculative provider is attached."""
+    def independent_speculative_provider(self) -> str | None:
+        """The drafter behind ``speculative`` requests: the one named, or one found beside the model.
 
-        if self.speculative_provider is None:
+        A drafter found for a model with an MTP route serves that route instead.
+        """
+
+        if self.speculative_provider is not None:
+            return self.speculative_provider
+        return None if self.supports_speculative_mtp else self._attached_provider
+
+    @property
+    def supports_speculative(self) -> bool:
+        """Whether a public speculative provider is attached."""
+
+        if self.independent_speculative_provider is None:
             return False
         generator = self._get_text_generator()
         supports = getattr(generator, "supports_speculative", None)
@@ -1287,7 +1302,7 @@ class LLM:
     def speculative_capabilities(self) -> dict[str, Any]:
         """Return truthful provider metadata without loading model weights."""
 
-        if self.speculative_provider is None:
+        if self.independent_speculative_provider is None:
             return {}
         generator = self._get_text_generator()
         capabilities = getattr(generator, "speculative_capabilities", None)
@@ -1826,6 +1841,7 @@ class LLM:
                 attach(provider)
                 # Successful attachment makes the target the provider's owner.
                 provider_ownership.release()
+        self._attached_provider = effective_provider
         loop_config = _engine_loop_config_with_generator_defaults(
             engine_loop_config_from_env(),
             generator,
@@ -2110,8 +2126,8 @@ def _resolve_speculative_owner(
     plugin's declared MTP provider, and a plugin that declares none refuses it
     by name. With neither, a plugin that declares a provider may discover the
     head shipped beside the target artifact, unless MTP serving is ``off``. A
-    plugin with a block drafter for this backend may name that one when there is
-    no head.
+    plugin with a block drafter may name that one when there is no head, or first
+    where it says that the block drafter is the faster one on this backend.
     """
 
     declared_provider = getattr(model_plugin, "speculative_mtp_provider", None)
@@ -2130,15 +2146,20 @@ def _resolve_speculative_owner(
         return provider, draft_model
     if speculative_mtp_serving == "off" or not declared_provider:
         return None, None
-    discover_head = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
-    discovered_head = discover_head(model) if callable(discover_head) else None
-    if discovered_head is not None:
-        return str(declared_provider), str(discovered_head)
-    discover_block = getattr(model_plugin, "resolve_block_draft", None)
-    block_draft = discover_block(model, backend=str(backend)) if callable(discover_block) else None
-    if block_draft is not None:
-        return str(model_plugin.speculative_provider_for(str(block_draft))), str(block_draft)
-    return None, None
+
+    def head():
+        discover = getattr(model_plugin, "resolve_speculative_mtp_draft_model", None)
+        found = discover(model) if callable(discover) else None
+        return None if found is None else (str(declared_provider), str(found))
+
+    def block():
+        discover = getattr(model_plugin, "resolve_block_draft", None)
+        found = discover(model, backend=str(backend)) if callable(discover) else None
+        return None if found is None else (str(model_plugin.speculative_provider_for(str(found))), str(found))
+
+    prefers_block = getattr(model_plugin, "prefers_block_draft", None)
+    order = (block, head) if callable(prefers_block) and prefers_block(str(backend)) else (head, block)
+    return next((found for find in order if (found := find()) is not None), (None, None))
 
 
 def _generation_request(prompt_tuple: tuple[Any, ...], params: SamplingParams):
@@ -2216,7 +2237,11 @@ def _resolve_model_metadata(model: str) -> tuple[Any, Any, str]:
     model_path = resolve_model_path(model)
     if _looks_like_gguf_path(model_path):
         gguf_files = discover_gguf_files(model_path)
-        index = load_gguf_index(gguf_files[0])
+        # A folder may also hold the model's vision tower, whose architecture is "clip".
+        indexes = (load_gguf_index(path) for path in gguf_files)
+        index = next((index for index in indexes if index.architecture != "clip"), None)
+        if index is None:
+            index = load_gguf_index(gguf_files[0])
         plugin = resolve_model(index.architecture or "")
         return index, plugin, str(model_path if len(gguf_files) > 1 else index.path)
     index = load_weight_index(model)

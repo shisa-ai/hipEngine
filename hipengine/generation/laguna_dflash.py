@@ -31,6 +31,7 @@ from hipengine.generation.registry import (
     GenerationTelemetry,
 )
 from hipengine.generation.speculative_controls import ControlSupport
+from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.speculative.laguna_dflash import (
     LagunaDFlashResidentCycle,
     LagunaDFlashResidentDrafter,
@@ -70,7 +71,7 @@ class _DFlashCounters:
             ),
             draft_tokens_proposed=(
                 self.draft_tokens_proposed
-                + len(tuple(result.proposal.candidate_token_ids))
+                + (len(result.proposal.candidate_token_ids) if result.proposal else len(result.target_batch.tokens) - 1)
             ),
             target_verify_rows=(
                 self.target_verify_rows + len(tuple(result.target_batch.tokens))
@@ -122,6 +123,18 @@ class LagunaDFlashTextProvider:
         # against the target, and the loader checks a repacked cache's source.
         if not self.drafter_model.is_dir():
             raise FileNotFoundError(f"Laguna DFlash drafter not found: {self.drafter_model}")
+
+    @property
+    def max_drafts(self) -> int | None:
+        """Most tokens of one check, ``None`` for as many as the cycle takes.
+
+        At the default depth copied text may be longer than a drafted chain. A depth
+        that somebody asked for, or one that may not adapt, is exact.
+        """
+
+        free = (getattr(self.target, "speculative_candidate_budget_is_default", False)
+                and self.config.adaptive_depth)
+        return None if free else LAGUNA_DFLASH_CANDIDATE_BUDGET
 
     def create_child(self, request: GenerationRequest) -> "_LagunaDFlashChild":
         self._check_open()
@@ -373,15 +386,12 @@ class LagunaDFlashTextProvider:
                     return
                 root = token_id
                 stop_ids = self._cycle_stop_token_ids(request)
+                copies = CopyDrafts(prompt_ids, tokenizer=self.target.tokenizer)
                 while len(generated) < int(request.max_tokens):
                     raise_if_generation_deadline_expired(request)
                     remaining = int(request.max_tokens) - len(generated)
                     cycle_started = time.perf_counter()
-                    cycle_result = self._cycle.run_cycle(
-                        root,
-                        remaining_decode=remaining,
-                        stop_token_ids=stop_ids,
-                    )
+                    cycle_result = self._run_cycle(self._cycle, copies, root, generated, remaining, stop_ids)
                     self._target_session.runtime.device_synchronize()
                     cycle_wall = time.perf_counter() - cycle_started
                     counters = counters.add_cycle(
@@ -424,6 +434,19 @@ class LagunaDFlashTextProvider:
                     root = int(next_token)
             finally:
                 self._reset_after_request_locked()
+
+    def _run_cycle(self, cycle: LagunaDFlashResidentCycle, copies: CopyDrafts, root: int, generated, remaining: int, stop_ids):
+        """Check copies of repeated text if there are enough of them, otherwise the drafter's tokens."""
+
+        most = cycle.max_copied if self.max_drafts is None else min(cycle.max_copied, self.max_drafts)
+        copied = copies.propose(generated, min(most, remaining), sure=True)
+        # A shorter copy than the drafter's own chain gains nothing.
+        if len(copied) < min(LAGUNA_DFLASH_CANDIDATE_BUDGET, remaining):
+            copied = ()
+        result = cycle.run_cycle(root, copied=copied, remaining_decode=remaining, stop_token_ids=stop_ids)
+        if copied:
+            copies.observe(int(result.target_result.accepted_draft_count))
+        return result
 
     def _cycle_stop_token_ids(self, request: GenerationRequest) -> tuple[int, ...]:
         stops = {
@@ -580,6 +603,7 @@ class _LagunaDFlashChild:
         self.prefilled = 0
         self.prefill_seconds = 0.0
         self.counters = _DFlashCounters()
+        self.copies: CopyDrafts | None = None
         self.root: int | None = None
         self.started: float | None = None
         self.closed = False
@@ -619,11 +643,12 @@ class _LagunaDFlashChild:
                 self.root = visible[0]
             else:
                 started = time.perf_counter()
-                result = self.cycle.run_cycle(
-                    self.root,
-                    remaining_decode=int(self.request.max_tokens) - len(self.generated),
-                    stop_token_ids=provider._cycle_stop_token_ids(self.request),
-                )
+                if self.copies is None:
+                    self.copies = CopyDrafts(self.prompt_ids, tokenizer=provider.target.tokenizer)
+                result = provider._run_cycle(
+                    self.cycle, self.copies, self.root, self.generated,
+                    int(self.request.max_tokens) - len(self.generated),
+                    provider._cycle_stop_token_ids(self.request))
                 self.session.runtime.device_synchronize()
                 self.counters = self.counters.add_cycle(
                     result, wall_seconds=time.perf_counter() - started)

@@ -112,7 +112,8 @@ class _Session:
         self.advance(ids[resume:])
         # The state of a full prefill is the hash of every prompt token.
         assert self.hash == _hash(ids)
-        self.captured = list(ids[dflash2_capture.start_row:])
+        if dflash2_capture is not None:  # The drafter needs no rows from before its window.
+            self.captured = list(ids[dflash2_capture.start_row:])
         return NS(token_id=self.hash % 50, logits=None)
 
     def _commit_verify_linear_state_row(self, row, *, position):
@@ -123,7 +124,7 @@ class _Session:
 
 def _drafter(session):
     memory = session.runtime
-    native = NS(block_size=8, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1, runtime=memory,
+    native = NS(block_size=8, vocab_size=1000, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1, runtime=memory,
                 max_context_len=KV_ROWS, config=NS(target_layer_ids=(0,), mask_token_id=0),
                 ctx_k=[DeviceBuffer(memory.malloc(KV_ROWS * 4), KV_ROWS * 4)],
                 ctx_v=[DeviceBuffer(memory.malloc(KV_ROWS * 2), KV_ROWS * 2)])
@@ -197,20 +198,20 @@ class _Rig:
         session.block = list(tokens)
         history = session.kv[:start].tolist()
         return NS(token_ids=[_hash(history + tokens[:i + 1]) % 50 for i in range(len(tokens))],
-                  layer_output_hidden_device={0: 1})
+                  layer_output_hidden_device={0: 1}, layer_output_device_dtype="fp32")
 
     @staticmethod
-    def propose(session, native, _ids, root, _runtime):
+    def propose(session, native, _ids, root, _runtime, _scored=None):
         native.check()
         history, drafts = session.kv[:session.position].tolist() + [root], []
         for i in range(7):
             drafts.append(_hash(history) % 50 if i != 4 else 99)
             history.append(drafts[-1])
-        return drafts
+        return cycle.Drafts(drafts, (1.0,) * 7)
 
     def ask(self, prompt, tokens=20):
         result = None
-        for update in self.provider._cycle_steps(self.session, self.native, tuple(prompt), NS(max_tokens=tokens)):
+        for update in self.provider._cycle_steps(self.session, self.native, tuple(prompt), NS(max_tokens=tokens, temperature=0.0)):
             result = result if update is None else update
         assert not any(entry.leases for entry in self.stored._store.held())
         return result
@@ -347,11 +348,25 @@ def test_a_request_that_is_given_up_returns_what_it_borrowed(monkeypatch):
     rig = _Rig(monkeypatch)
     prompt = _prompt(0, 700)
     rig.reused(prompt)
-    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(prompt), NS(max_tokens=40))
+    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(prompt), NS(max_tokens=40, temperature=0.0))
     next(steps), next(steps), next(steps)
     steps.close()
     assert not any(entry.leases for entry in rig.stored._store.held())
     assert rig.reused(prompt)[0] == 700 - TAIL
+
+
+def test_a_request_can_be_given_up_between_two_parts_of_its_prompt(monkeypatch):
+    rig = _Rig(monkeypatch)
+    rig.provider.target.single_request_max_prefill_chunk_tokens = 256
+    first = _prompt(0, 900)
+    rig.reused(first)
+    longer = first + _prompt(1, 900)
+    steps = rig.provider._cycle_steps(rig.session, rig.native, tuple(longer), NS(max_tokens=9, temperature=0.0))
+    assert next(steps) is None and 900 < rig.session.position < len(longer) - 256
+    steps.close()
+    assert not any(entry.leases for entry in rig.stored._store.held())
+    assert rig.reused(longer)[0] >= 900 - TAIL
+    assert rig.reused(first + _prompt(2, 300))[0] >= 900 - TAIL
 
 
 @pytest.mark.parametrize("name", ["out of memory", *FAULTS])
@@ -385,3 +400,35 @@ def test_stored_prompts_give_way_to_a_session(monkeypatch):
     rig.memory.free(ptr)
     rig.provider.close()
     assert len(rig.memory.live) == rig.owned
+
+
+def test_copied_drafts_leave_the_drafter_and_the_reply_as_they_should_be(monkeypatch):
+    """The drafter does not run for a copy. ``check`` in its next turn finds every row in place."""
+    rig = _Rig(monkeypatch, mode="off")
+    prompt = _prompt(0, 200)
+    want = []
+    for _ in range(60):
+        want.append(_hash(prompt + want) % 50)
+    offers = []
+
+    class Copies:
+        def __init__(self, ids, **_):
+            assert list(ids) == prompt
+
+        def propose(self, generated, limit, *, sure):
+            if len(offers) % 3 == 2:  # Let the drafter have a turn.
+                offers.append(None)
+                return ()
+            copied = want[len(generated):len(generated) + limit]
+            if len(offers) % 3 == 1 and len(copied) > 2:
+                copied[2] = 99  # A wrong one in the middle.
+            offers.append(len(copied))
+            return tuple(copied)
+
+        def observe(self, accepted, checked):
+            assert accepted in (2, offers[-1], offers[-1] - 1)
+
+    monkeypatch.setattr("hipengine.speculative.draft_policy.CopyDrafts", Copies)
+    got = rig.ask(prompt, tokens=60)
+    assert got["output_ids"] == want
+    assert got["copy_cycles"] >= 4 and got["draft_forwards"] == offers.count(None)

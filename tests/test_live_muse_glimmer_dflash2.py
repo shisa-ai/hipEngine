@@ -350,11 +350,20 @@ def test_copy_lookup_is_verified_and_request_local(generator):
     source = " ".join(f"item_{i:03d}" for i in range(40))
     request = _request(f"Repeat the following sequence verbatim:\n{source}\n\nSequence:\n", 96)
     ar = gen.generate_detailed(request)[0]
-    before = provider.counters.lookup_forwards
+    from dataclasses import replace
+
+    before = replace(provider.counters)
     spec = gen.generate_speculative_detailed(request)[0]
     assert spec.generated_token_ids == ar.generated_token_ids
-    assert provider.counters.lookup_forwards > before
-    assert provider.counters.lookup_accepted > 0
+    now = provider.counters
+    assert now.lookup_forwards > before.lookup_forwards
+    assert now.lookup_accepted > before.lookup_accepted
+    assert spec.telemetry.diagnostics['specdec2_mtp2'] == {
+        'cycles': (now.lookup_forwards - before.lookup_forwards) + (now.draft_forwards - before.draft_forwards),
+        'generated_draft_tokens': now.proposed - before.proposed,
+        'accepted_draft_tokens': now.accepted - before.accepted,
+        'mtp_output_tokens': len(ar.generated_token_ids),
+    }
     held = provider.counters.lookup_forwards
     gen.generate_speculative_detailed(_request(PROMPT, 8))
     assert provider.counters.lookup_forwards == held
@@ -548,6 +557,10 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
                 temperature=0, max_tokens=limit, ignore_eos=True, stop_token_ids=stops))
             assert tuple(short.generated_token_ids) == (seed,)
             assert short.finish_details.reason == reason
+            assert short.telemetry.diagnostics['specdec2_mtp2'] == {
+                'cycles': 0, 'generated_draft_tokens': 0, 'accepted_draft_tokens': 0, 'mtp_output_tokens': 1,
+            }
+            assert not any(short.telemetry.diagnostics['verify_graph']['launches'].values())
             assert provider.counters.draft_forwards == drafts
             assert tuple(session.history) == ids
         pair, = llm.generate_speculative_detailed([ids], SamplingParams(
@@ -571,6 +584,10 @@ def test_fast_verifier_shares_resident_tiles_and_isolates_generated_kv(hip_test_
         assert first.generated_token_ids == repeated.generated_token_ids
         native = session._verify_graph_exec[key]
         stats = repeated.telemetry.diagnostics['verify_graph']
+        counts = repeated.telemetry.diagnostics['specdec2_mtp2']
+        assert counts == first.telemetry.diagnostics['specdec2_mtp2']
+        assert counts['cycles'] >= cold.launches > 0
+        assert counts['mtp_output_tokens'] == len(repeated.generated_token_ids)
         assert cold.closed and not session._pending_tree
         assert native.name == 'pm4' and not stats['fallback']
         assert stats['launches']['pm4'] == native.launches == native.launch_attempts == cold.launches

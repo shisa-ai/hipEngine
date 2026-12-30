@@ -123,6 +123,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
 from hipengine.runtime.qwen4_exp_batch_state import (
     Qwen4ExpBatchAttentionState,
     Qwen4ExpBatchPackedMetadataViews,
+    places_in_slot,
 )
 
 # ``member_indices`` is int32, so a global physical position must fit it.
@@ -169,6 +170,12 @@ class Qwen4ExpBatchQsaIndexActiveRows:
     #: Device vector the selection kernel reads this row set's query positions
     #: from: either the owner's own buffer or the packed step-metadata view.
     positions_device: Tensor
+    #: Rows of the same slot after each row. The slot's cursor belongs to its last row.
+    later: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.later is None:
+            object.__setattr__(self, "later", np.zeros(len(self.slot_ids), dtype=np.int64))
 
     def row_of(self, slot: int) -> int:
         matches = np.nonzero(self.slots == int(slot))[0]
@@ -223,6 +230,7 @@ class Qwen4ExpBatchQsaIndexRowPlan:
     slots: np.ndarray
     positions: np.ndarray
     blocks: np.ndarray
+    chains: bool = False
 
     @property
     def rows(self) -> int:
@@ -314,6 +322,7 @@ class Qwen4ExpBatchQsaIndexState:
         budget = _positive_int(block_budget, "block_budget")
         capacity = int(attention_state.max_positions)
         slots = int(attention_state.state_slots)
+        row_count = int(getattr(attention_state, "row_capacity", slots))
         block_size = int(attention_state.block_size)
         blocks_per_request = int(attention_state.blocks_per_request)
         slot_capacity_tokens = int(attention_state.slot_capacity_tokens)
@@ -346,10 +355,10 @@ class Qwen4ExpBatchQsaIndexState:
         if position_view is not None:
             if not isinstance(position_view, DeviceBuffer):
                 raise TypeError("position_view must be a DeviceBuffer")
-            if int(position_view.nbytes) != slots * DType.INT64.itemsize:
+            if int(position_view.nbytes) != row_count * DType.INT64.itemsize:
                 raise ValueError(
-                    "position_view must hold exactly one int64 per state slot "
-                    f"({slots * DType.INT64.itemsize} bytes), got "
+                    "position_view must hold exactly one int64 per row "
+                    f"({row_count * DType.INT64.itemsize} bytes), got "
                     f"{int(position_view.nbytes)}"
                 )
 
@@ -383,17 +392,17 @@ class Qwen4ExpBatchQsaIndexState:
         reset_generation = np.zeros(slots, dtype=np.int64)
         output_stride = budget * ratio + ratio - 1
         selected_positions_host = np.empty(
-            (slots, output_stride), dtype=np.int64
+            (row_count, output_stride), dtype=np.int64
         )
-        selected_counts_host = np.zeros(slots, dtype=np.int32)
+        selected_counts_host = np.zeros(row_count, dtype=np.int32)
 
         sizes = (
             total_positions * dimension * DType.FP32.itemsize,
             member_flat.nbytes,
             block_starts_host.nbytes,
             slots * complete_blocks * dimension * DType.FP32.itemsize,
-            slots * complete_blocks * DType.FP32.itemsize,
-            slots * DType.INT64.itemsize,
+            row_count * complete_blocks * DType.FP32.itemsize,
+            row_count * DType.INT64.itemsize,
             selected_positions_host.nbytes,
             selected_counts_host.nbytes,
         )
@@ -514,8 +523,28 @@ class Qwen4ExpBatchQsaIndexState:
 
     # -- active rows ------------------------------------------------------
 
+    @property
+    def row_capacity(self) -> int:
+        return int(getattr(self.attention, "row_capacity", self.state_slots))
+
+    def row_cursors(self) -> np.ndarray:
+        """The cursor that each active row has, once the keys of all rows are appended."""
+
+        active = self._require_active()
+        return self.cursor_host[active.slots] - active.later
+
+    def rewind_slot(self, slot: int, cursor: int) -> None:
+        """Forget the keys of ``slot`` from ``cursor`` on. Reads stop at the counters, so nothing is copied."""
+
+        parsed = self._require_slot(slot)
+        if not 0 <= cursor <= int(self.cursor_host[parsed]):
+            raise ValueError(f"slot {parsed} cannot go from cursor {int(self.cursor_host[parsed])} to {cursor}")
+        self.cursor_host[parsed] = cursor
+        self.pooled_count_host[parsed] = min(int(self.pooled_count_host[parsed]), cursor // self.compression_ratio)
+        self.active = None
+
     def validate_rows(
-        self, slot_ids: Sequence[int]
+        self, slot_ids: Sequence[int], *, chains: bool = False
     ) -> Qwen4ExpBatchQsaIndexRowPlan:
         """Validate one row set and return its plan without publishing it.
 
@@ -523,7 +552,8 @@ class Qwen4ExpBatchQsaIndexState:
         is the caller's and every slot appears at most once. A row's query
         position is the last index key appended to its slot; a slot with no
         appended key is admitted so its first append has a row, and
-        ``select_active`` refuses it until a key exists.
+        ``select_active`` refuses it until a key exists. With ``chains`` a slot
+        may have several successive rows; the last one has the slot's cursor.
 
         Nothing here writes a device buffer, so a caller that must publish
         several owners atomically can validate all of them before its first
@@ -534,25 +564,22 @@ class Qwen4ExpBatchQsaIndexState:
         slots = _index_sequence(slot_ids, "slot_ids")
         if not slots:
             raise ValueError("a row set requires at least one active row")
-        if len(slots) > self.state_slots:
+        if len(slots) > self.row_capacity:
             raise ValueError(
-                f"a row set admits at most {self.state_slots} active rows, got "
+                f"a row set admits at most {self.row_capacity} active rows, got "
                 f"{len(slots)}"
             )
-        seen: set[int] = set()
         for slot in slots:
             if not 0 <= slot < self.state_slots:
                 raise ValueError(f"slot {slot} is outside [0, {self.state_slots})")
-            if slot in seen:
-                raise ValueError(f"slot {slot} appears twice in one active row set")
-            seen.add(slot)
         parsed_slots = np.asarray(slots, dtype=np.int64)
-        cursors = self.cursor_host[parsed_slots]
+        cursors = self.cursor_host[parsed_slots] - _later_rows(slots, chains=chains)
         return Qwen4ExpBatchQsaIndexRowPlan(
             slot_ids=tuple(slots),
             slots=parsed_slots,
             positions=cursors - 1,
             blocks=cursors // self.compression_ratio,
+            chains=bool(chains),
         )
 
     def publish(
@@ -571,7 +598,7 @@ class Qwen4ExpBatchQsaIndexState:
         """
 
         self._require_open()
-        rows = _require_row_plan(plan, state_slots=self.state_slots)
+        rows = _require_row_plan(plan, state_slots=self.state_slots, row_capacity=self.row_capacity)
         positions_buffer = self.positions
         if packed is None:
             positions = np.ascontiguousarray(plan.positions)
@@ -597,6 +624,7 @@ class Qwen4ExpBatchQsaIndexState:
             positions_device=Tensor.from_handle(
                 positions_buffer.ptr, (rows,), DType.INT64, Device("hip", 0)
             ),
+            later=_later_rows(plan.slot_ids, chains=plan.chains),
         )
         self.active = active
         return active
@@ -606,6 +634,7 @@ class Qwen4ExpBatchQsaIndexState:
         slot_ids: Sequence[int],
         *,
         packed: Qwen4ExpBatchPackedMetadataViews | None = None,
+        chains: bool = False,
     ) -> Qwen4ExpBatchQsaIndexActiveRows:
         """Validate and publish one row set in a single call.
 
@@ -614,7 +643,7 @@ class Qwen4ExpBatchQsaIndexState:
         views that already hold them.
         """
 
-        return self.publish(self.validate_rows(slot_ids), packed=packed)
+        return self.publish(self.validate_rows(slot_ids, chains=chains), packed=packed)
 
     def publish_single(self, cursor: int, packed: Qwen4ExpBatchPackedMetadataViews) -> None:
         """Refresh a validated single row without rebuilding its slot mapping."""
@@ -637,7 +666,7 @@ class Qwen4ExpBatchQsaIndexState:
         attention = self.attention.active
         if attention is None or active.slot_ids != attention.slot_ids:
             raise RuntimeError("QSA index must match the full attention row set")
-        cursors = self.cursor_host[active.slots]
+        cursors = self.row_cursors()
         positions = cursors - 1
         if not np.array_equal(positions, self.attention.position_host[:active.rows]):
             raise RuntimeError("QSA index query positions do not match the appended attention rows")
@@ -649,6 +678,7 @@ class Qwen4ExpBatchQsaIndexState:
             positions=positions,
             blocks=cursors // self.compression_ratio,
             positions_device=attention.position,
+            later=active.later,
         )
 
     def partition_rows(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -660,8 +690,7 @@ class Qwen4ExpBatchQsaIndexState:
         accepts.
         """
 
-        active = self._require_active()
-        blocks = self.cursor_host[active.slots] // self.compression_ratio
+        blocks = self.row_cursors() // self.compression_ratio
         sparse = tuple(int(row) for row in np.nonzero(blocks > self.block_budget)[0])
         dense = tuple(int(row) for row in np.nonzero(blocks <= self.block_budget)[0])
         return dense, sparse
@@ -683,11 +712,13 @@ class Qwen4ExpBatchQsaIndexState:
         self._require_open()
         active = self._require_active()
         source = _positive_ptr(raw_keys_ptr, "raw_keys_ptr")
-        if active.rows > self.state_slots:
+        if active.rows > self.row_capacity:
             raise ValueError("active row count exceeds the declared state slab")
         pending: list[int] = []
+        cursors = self.cursor_host.copy()
         for row, slot in enumerate(active.slot_ids):
-            cursor = int(self.cursor_host[slot])
+            cursor = int(cursors[slot])
+            cursors[slot] += 1
             expected = int(self.attention.position_host[row])
             if cursor != expected:
                 raise ValueError(
@@ -819,7 +850,7 @@ class Qwen4ExpBatchQsaIndexState:
         theta_value = _finite_positive(theta, "theta")
         eps_value = _finite_positive(eps, "eps")
         slots = active.slots
-        cursors = self.cursor_host[slots]
+        cursors = self.row_cursors()
         empty = np.nonzero(cursors <= 0)[0]
         if empty.size:
             first = int(empty[0])
@@ -1160,25 +1191,30 @@ class Qwen4ExpBatchQsaIndexState:
         return parsed
 
     def _require_packed_views(self, packed: Qwen4ExpBatchPackedMetadataViews) -> None:
-        """Refuse packed views that cannot carry one int64 per state slot."""
+        """Refuse packed views that cannot carry one int64 per row."""
 
         if not isinstance(packed, Qwen4ExpBatchPackedMetadataViews):
             raise TypeError("packed must be Qwen4ExpBatchPackedMetadataViews")
         view = packed.index_position
-        expected = self.state_slots * DType.INT64.itemsize
+        expected = self.row_capacity * DType.INT64.itemsize
         if not isinstance(view, DeviceBuffer):
             raise TypeError("packed.index_position must be a DeviceBuffer")
         if int(view.nbytes) != expected:
             raise ValueError(
-                "packed.index_position must hold exactly one int64 per state slot "
+                "packed.index_position must hold exactly one int64 per row "
                 f"({expected} bytes), got {int(view.nbytes)}"
             )
+
+
+def _later_rows(slots: Sequence[int], *, chains: bool) -> np.ndarray:
+    return places_in_slot(slots[::-1], chains=chains)[::-1].copy()
 
 
 def _require_row_plan(
     plan: object,
     *,
     state_slots: int,
+    row_capacity: int,
 ) -> int:
     """Check a plan's shape and return its row count, before any device write.
 
@@ -1192,9 +1228,9 @@ def _require_row_plan(
     rows = plan.rows
     if rows <= 0:
         raise ValueError("a row plan requires at least one active row")
-    if rows > state_slots:
+    if rows > row_capacity:
         raise ValueError(
-            f"a row plan admits at most {state_slots} active rows, got {rows}"
+            f"a row plan admits at most {row_capacity} active rows, got {rows}"
         )
     if (
         plan.slots.shape != (rows,)
@@ -1205,13 +1241,10 @@ def _require_row_plan(
             "a row plan must hold exactly one slot, query position, and block "
             "count per row"
         )
-    seen: set[int] = set()
     for slot in plan.slot_ids:
         if not 0 <= slot < state_slots:
             raise ValueError(f"slot {slot} is outside [0, {state_slots})")
-        if slot in seen:
-            raise ValueError(f"slot {slot} appears twice in one active row set")
-        seen.add(slot)
+    _later_rows(plan.slot_ids, chains=plan.chains)
     if not np.array_equal(plan.slots, np.asarray(plan.slot_ids, dtype=np.int64)):
         raise ValueError("a row plan's slot vector must match its slot ids")
     return rows

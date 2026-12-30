@@ -434,13 +434,12 @@ its `MTP/` subdirectory, the parent and its `MTP/`, then neighbouring
 directories whose names contain `mtp`), loads only a file that passes the MTP
 head's GGUF contract, and needs no `--speculative-provider` or `--draft-model`.
 `--draft-model <head.gguf>` alone pins a specific head. Under the default
-`--speculative-mtp-serving auto`, a greedy or processed-argmax request that is
-the only active request runs MTP; a sampled request runs it when it sends
-`speculative_mtp: true`. A Flash-Next MTP request verifies on its own c1 runner,
-so an automatic MTP request returns to the shared decode batch when another
-request arrives (see "Flash-Next concurrency"); an explicit one keeps MTP.
+`--speculative-mtp-serving auto`, greedy and processed-argmax requests draft
+without asking; a sampled request drafts when it sends `speculative_mtp: true`.
+Several requests draft side by side (see "Flash-Next concurrency").
 
-Generic draft-model providers are a separate explicit-only route. Laguna's
+Generic draft-model providers are a separate route. Some draft by default (Muse
+Glimmer's DFlash, Qwen3.8-27B's DFlash2); Laguna's is explicit-only. Laguna's
 DFlash drafter uses it on gfx1151, for one request at a time:
 
 ```bash
@@ -577,8 +576,9 @@ These paths still have a shorter limit:
 Use the 1.5 target GGUF for text on `hip_gfx1151` or `hip_gfx1100`. For
 images, pass the matching 1.5 projector with `--vision-model`. Do not mix
 versions: the tokenizer, patch layout and image positions changed. For
-optional drafting, use the `dflash` provider below with the 1.5 DFlash2
-sidecar. The provider reads the draft architecture from the file.
+faster text, put the 1.5 DFlash2 file (`dflash-*.gguf`) beside the model: the
+server finds it and drafts by default. The `dflash` provider below reads the
+draft architecture from the file.
 
 You do not need to align image dimensions yourself. Muse Glimmer preprocessing
 uses Lanczos resizing to fit each image to the 28-pixel merged patch grid and
@@ -593,25 +593,26 @@ and set `speculative_provider="dflash"` on `hipengine.LLM`. Use BF16 KV.
 The packed path does not accept a vision projector.
 
 Muse Glimmer 30B ships a block-diffusion drafter (DFlash) as a separate
-`dflash-*.gguf` sidecar beside the target artifact. DFlash is a generic
-speculative provider: explicit per request, not a default. An opted-in request
-drafts candidate tokens and verifies them against the target, so its greedy
-output is identical to autoregressive decoding
-(`exactness_mode: target_corrected_greedy`); a request that does not opt in
-decodes autoregressively. Start the server with the provider and its drafter
-pinned, and BF16 KV:
+`dflash-*.gguf` sidecar beside the target artifact. DFlash drafts candidate
+tokens and verifies them against the target, so its greedy output is identical
+to autoregressive decoding (`exactness_mode: target_corrected_greedy`). The
+server uses it for every request it can serve and decodes the others
+autoregressively. A single `dflash-*.gguf` in the model's folder is found
+without options. To use a drafter from somewhere else, name it:
 
 ```bash
 hipengine serve \
   --model /path/to/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf \
   --served-model-name muse-glimmer \
   --speculative-provider dflash \
-  --draft-model /path/to/dflash-Muse-Glimmer-30B-Q4_K_M.gguf \
-  --kv-storage bf16
+  --draft-model /path/to/dflash-Muse-Glimmer-30B-Q4_K_M.gguf
 ```
 
-Select DFlash per request with `"speculative": true`, or the object
-`{"enabled": true, "provider": "dflash", "candidate_budget": 4}`:
+`"speculative": false` turns it off for a request, and
+`--speculative-mtp-serving off` keeps the server from looking for a drafter.
+`"speculative": true`, or the object
+`{"enabled": true, "provider": "dflash", "candidate_budget": 4}`, requires it: a
+request that DFlash cannot serve is then refused, not decoded without it.
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -625,18 +626,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-The provider admits one prompt, `n=1`, raw greedy target top-1
-(`temperature=0`), and BF16 KV. Sampled logits, logprobs, grammar-constrained
-decoding, multi-token stop sequences, forced-token queues, and non-BF16 KV fail
-closed before allocation; single-token stops remain supported.
+The provider serves one prompt without images, `n=1`, raw greedy target top-1
+(`temperature=0`), and BF16 KV. It does not serve sampled logits, logprobs,
+grammar-constrained decoding, multi-token stop sequences, forced-token queues, or
+non-BF16 KV; single-token stops remain supported.
 `--speculative-candidate-budget` sets the draft depth (default 4). Streaming
 (`"stream": true`) is supported and returns the same tokens as the buffered
 response. The response reports the route under
 `hipengine.generation_shape.route`: `speculative` for DFlash, `default` for AR.
 
 `--speculative-mtp-serving` is the native-MTP policy for models that ship an MTP
-head (for example Qwen3.8 Flash-Next); it does not route Muse Glimmer. Use
-`--speculative-provider dflash` for Muse.
+head (for example Qwen3.8 Flash-Next). For Muse Glimmer only `off` matters.
 
 The same provider is available from the library API:
 
@@ -668,7 +668,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 
 | Target | What to pass | Request limits |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2` on `gfx1100` only) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
 | [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` | The drafter serves one request at a time; others join the ordinary batch. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
@@ -699,9 +699,10 @@ reply. Send tool results back with the matching `tool_call_id`.
 - **Images:** any message can hold them; see
   [Images in a conversation](#images-in-a-conversation). The first image loads
   Pixtral.
-- **Drafting:** set `"speculative_mtp": true` on eligible text requests to
-  use the built-in draft head. For grammar constraints, JSON close forcing
-  or logprobs, use ordinary decoding (`"speculative_mtp": false`).
+- **Drafting:** on `gfx1151`, a greedy request uses the built-in draft head while
+  at most two requests run. Set `"speculative_mtp": true` to use it for other
+  requests, or `false` to turn it off. Leave it out for grammar constraints
+  (tools, JSON), JSON close forcing and logprobs: those use ordinary decoding.
 - **Capacity:** the default context is the model's 1,048,576 tokens or
   [what memory holds](#context-length). Up to eight requests can share the
   resident model and its KV pool. The
@@ -709,8 +710,8 @@ reply. Send tool results back with the matching `tool_call_id`.
   long-context retrieval tests from short generation checks.
 
 The ternary GGUF of [NemoChonk Flash 422B](model-cards/MODEL-NEMOCHONK-FLASH.md)
-is served the same way, from the directory that holds its shards. It has no
-image input or draft head.
+is served the same way, from the directory that holds its shards. Separate
+files [add drafting and images](model-cards/MODEL-NEMOCHONK-FLASH.md#drafting-and-images).
 
 ### Hy4 Flash text inference
 
@@ -862,11 +863,11 @@ few blocks rather than a full-context window.
   slot or not enough pool blocks are free.
 - A request longer than a batch slot (65,536 positions) or than the whole pool
   decodes on its staging runner instead of in the batch.
-- Speculative MTP rows also decode on a staging runner. When the server selects
-  MTP automatically for a request that is running alone, that request returns
-  to the shared batch as soon as another request arrives, and a request that
-  arrives while others are running is not given MTP. A request that asks for
-  `speculative_mtp: true` keeps MTP for its whole life.
+- Requests that draft stay in the shared batch. One pass checks the drafts of all
+  of them, up to 16 rows, and advances the others by one token. Before each pass
+  the scheduler leaves out the drafters that would slow down the requests as a
+  whole ([how](reference/DRAFTING.md#several-requests-at-once)). With
+  `--max-active-requests 1` a request drafts on its staging runner.
 - `HIPENGINE_QWEN4_EXP_AR_BATCH=0` restores one c1 runner per request (two
   requests by default).
 
@@ -1053,7 +1054,7 @@ ignore comments. A buffered response cannot do this; stream long requests.
 
 ### Images in a conversation
 
-Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano read images
+Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano and Flash read images
 in any message, as many as fit the context. Such requests are ordinary chat
 requests: streaming, tools, structured output, `n`, logprobs and sessions work as
 they do for text. An agent can return a screenshot after a tool call and send the

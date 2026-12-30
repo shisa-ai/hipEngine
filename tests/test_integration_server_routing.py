@@ -206,6 +206,32 @@ def test_prepared_context_tokens_finds_resident_model_owner_session() -> None:
     assert _prepared_context_tokens(engine) == 8192
 
 
+def test_prepared_context_tokens_reads_generator_serving_context() -> None:
+    # SessionTextGenerator keeps its auto-selected context on the generator.
+    session_generator = SimpleNamespace(max_sequence_length=4096, context_length=131072)
+    assert _prepared_context_tokens(SimpleNamespace(_text_generator=session_generator)) == 4096
+
+    # NemoChonk sizes ``context_length`` from free memory and model positions,
+    # and exposes neither a resident session nor ``max_sequence_length``.
+    auto_generator = SimpleNamespace(context_length=65536)
+    engine = SimpleNamespace(
+        _text_generator=auto_generator,
+        _resident_model_runner=SimpleNamespace(),
+    )
+    assert _prepared_context_tokens(engine) == 65536
+
+    # A resident session's explicit length wins over the generator's own
+    # ``context_length`` (which may be the model's maximum, not the serving pin).
+    pinned = SimpleNamespace(
+        _text_generator=SimpleNamespace(
+            max_sequence_length=4096,
+            context_length=131072,
+            _resident_model_runner=SimpleNamespace(_session=SimpleNamespace(max_sequence_length=2048)),
+        )
+    )
+    assert _prepared_context_tokens(pinned) == 2048
+
+
 @pytest.mark.parametrize("explicit,status", [(True, 501), (False, 200), (None, 200)])
 def test_explicit_unimplemented_mtp_does_not_silently_downgrade(explicit, status):
     fake = SpeculativeMTPFakeLLM()

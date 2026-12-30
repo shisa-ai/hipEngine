@@ -10,10 +10,9 @@ concurrent requests is bounded by live tokens rather than by one full-context
 window per request.
 
 A request whose extent exceeds a batch slot (``batch_slot_positions``) or the
-whole pool decodes on its own c1 staging runner, as do MTP rows: a speculative
-row verifies a candidate chain, which the one-token-per-slot batch step does
-not express. An automatic MTP row is returned to the batch when other requests
-arrive (see ``Qwen4ExpResidentServingRunner``).
+whole pool decodes on its own c1 staging runner. Requests with a drafter share
+the batch: ``Qwen4ExpGGUFBatchRunner.check`` runs the drafts of all of them and
+the next token of the others in one pass (``qwen4_exp_serving_mixed``).
 
 Independent HTTP arrivals overlap because the generator declares the
 ``token_budget`` prefill/decode policy (``engine_loop_config_defaults``): prefill
@@ -46,8 +45,10 @@ from hipengine.runtime.qwen4_exp_runner import Qwen4ExpTokenResult
 QWEN4_EXP_MAX_BATCH_ROWS = 64
 #: Default concurrent requests when the operator sets no active-request count.
 QWEN4_EXP_DEFAULT_REQUEST_CAPACITY = 8
-#: c1 runners kept for prefill staging, MTP rows, and over-long requests.
+#: c1 runners kept for prefill staging and over-long requests.
 QWEN4_EXP_STAGING_RUNNERS = 2
+#: Rows of a shared check of drafts: as many as the kernels for a few rows take.
+CHECK_ROWS = 16
 #: Largest extent one batch slot holds. Each slot keeps per-position index
 #: slabs outside the shared pool, so a longer cap costs memory for every slot;
 #: a longer request decodes on its c1 staging runner instead.
@@ -199,6 +200,12 @@ class Qwen4ExpARBatchOwner:
 
         batch = self._batch
         return 0 if batch is None else int(batch.free_block_count)
+
+    @property
+    def checks_drafts(self) -> bool:
+        """Whether the slots' requests can have their drafts checked in one pass."""
+
+        return bool(getattr(self._batch, "check_rows", 0))
 
     @property
     def pool_blocks(self) -> int:
@@ -640,13 +647,14 @@ def serving_reserve_bytes(generator: object) -> int:
 
 def make_qwen4_exp_ar_batch_runner(
     generator: object, *, state_slots: int, max_positions: int | None = None,
-    storage: object | None = None,
+    storage: object | None = None, check_rows: int = 0,
 ) -> Any:
     """Build the production batch runner over the generator's shared weights.
 
     The slots share one block pool sized from the device memory that is free
     when the runner is built, so it is built after every other serving owner.
     A single slot uses the cache of ``storage``, its prefill runner, instead.
+    With ``check_rows`` it can also check that many rows of drafts in one pass.
     """
 
     from hipengine.runtime.qwen4_exp_batch_runner import Qwen4ExpGGUFBatchRunner
@@ -671,6 +679,7 @@ def make_qwen4_exp_ar_batch_runner(
         **({} if getattr(generator, "context_admission", None) is None
            else {"pool_reserve_bytes": serving_reserve_bytes(generator)}),
         **({} if storage is None else {"storage": storage}),
+        **({"check_rows": int(check_rows)} if check_rows else {}),
         **({} if (kv := getattr(runner, "kv_storage", "bf16")) == "bf16" else {"kv_storage": kv}),
         graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )
@@ -753,7 +762,23 @@ def make_qwen4_exp_ar_batch_runner(
     # unbound parent, so the carrier forwards the published value as-is.
     batch.q8_down_variant = getattr(generator, "q8_down_variant", None)
     batch.q8_selected_down_enabled = getattr(generator, 'q8_selected_down_enabled', None)
+    # Whatever else the plan decided and the batch runner knows by name. A choice missing here is not an
+    # error anywhere: the batch just runs the slower parent. Several exact expert kernels were lost so.
+    for name in _PLAN_FIELDS:
+        if hasattr(generator, name):
+            setattr(batch, name, getattr(generator, name))
     return batch
+
+
+#: The plan's decisions that ``make_qwen4_exp_ar_batch_runner`` hands over unchanged.
+_PLAN_FIELDS = (
+    "gr_dpp_reduction", "gr_wave_scale", "loom_q8_enabled",
+    "q4_bundle_prefill", "q4_iu8_exact_enabled", "q4_iu8_layers", "q4_iu8_planes",
+    "q4_iu8_prefill_enabled", "q4_iu8_risk_mult", "q4_pair_prefill",
+    "q51_iu8_exact_enabled", "q51_iu8_risk_mult", "q51_pair_prefill",
+    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult",
+    "verify_gr_decode_rows", "verify_q5k_gate",
+)
 
 
 __all__ = [

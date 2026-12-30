@@ -35,6 +35,7 @@ from hipengine.runtime.qwen4_exp_batch_state import (
     STEP_INDEX_POSITION_COLUMN,
     STEP_POSITION_COLUMN,
     Qwen4ExpBatchStepMetadata,
+    places_in_slot,
 )
 from hipengine.runtime.qwen4_exp_batch_gdn import Qwen4ExpBatchGdnState
 from hipengine.runtime.qwen4_exp_batch_ple import Qwen4ExpBatchPleState
@@ -196,14 +197,15 @@ class _FakeAttention(_ResetOwner):
         size = slots * blocks * self.block_size * row_bytes
         self.key_cache = DeviceBuffer(0x100000, size)
         self.value_cache = DeviceBuffer(0x200000, size)
-        self.position_host = np.zeros(slots, dtype=np.int64)
-        self.context_host = np.ones(slots, dtype=np.int64)
+        self.position_host = np.zeros(max(slots, 8), dtype=np.int64)
+        self.context_host = np.ones(max(slots, 8), dtype=np.int64)
         self.prepared: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
         self.published: list[tuple[tuple[int, ...], object]] = []
         self.active = None
         self.block_table = DeviceBuffer(0x300000, slots * blocks * 4)
 
-    def validate_rows(self, slot_ids, positions):
+    def validate_rows(self, slot_ids, positions, *, chains=False):
+        places_in_slot(slot_ids, chains=chains)
         slots = tuple(int(slot) for slot in slot_ids)
         values = tuple(int(position) for position in positions)
         self.prepared.append((slots, values))
@@ -266,13 +268,17 @@ class _FakeIndex(_ResetOwner):
         self.prepared: list[tuple[int, ...]] = []
         self.published: list[tuple[tuple[int, ...], object]] = []
         self.resets: list[int] = []
+        self.rewound: list[tuple[int, int]] = []
         self.active = None
 
     def reset_slot(self, slot, *, blocks=()):
         Qwen4ExpBatchQsaIndexState.reset_slot(self, slot, blocks=blocks)
         self.resets.append(int(slot))
 
-    def validate_rows(self, slot_ids):
+    def rewind_slot(self, slot, cursor):
+        self.rewound.append((int(slot), int(cursor)))
+
+    def validate_rows(self, slot_ids, *, chains=False):
         slots = tuple(int(slot) for slot in slot_ids)
         self.prepared.append(slots)
         parsed = np.asarray(slots, dtype=np.int64)
@@ -395,7 +401,7 @@ def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
     runner.config = config
     runner.backend = "hip_gfx1151"
     runner.runtime = _FakeRuntime()
-    runner.state_slots = slots
+    runner.state_slots = runner.row_capacity = slots
     runner.max_positions = fixture.MAX_POSITIONS
     runner.block_size = fixture.BLOCK_SIZE
     runner.closed = False
@@ -488,7 +494,7 @@ def _install_step_fakes(monkeypatch) -> list[tuple]:
         "ple_hash_rows",
         lambda tokens, *, positions, sequence_ids, states, **kwargs: (
             np.zeros((len(tokens), fixture.PLE_HEAD_COUNT), dtype=np.int64),
-            {
+            dict(states) | {
                 int(seq): SimpleNamespace(tokens=(0, 1), next_position=pos + 1)
                 for seq, pos in zip(sequence_ids, positions)
             },
@@ -538,7 +544,7 @@ def _install_step_fakes(monkeypatch) -> list[tuple]:
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gr_read", gr_read)
     monkeypatch.setattr(
         runner_module,
-        "launch_gguf_linear",
+        "launch_qwen4_exp_lm_head",
         lambda weight, x_ptr, out_ptr, rows, in_features, out_features, **kwargs: record(
             "lm_head", rows, out_features=int(out_features)
         ),
@@ -940,8 +946,8 @@ def test_runner_admission_record_tracks_owner_cursor_and_reuse() -> None:
     record = runner._admissions[0]
     assert record.owner == owner
     assert record.position == 0
-    runner.publish_position(0, owner, 7)
-    assert record.position == 7
+    record.position = 7
+    assert runner.position(0) == 7
     runner.release(0, owner)
     assert runner.owner_of(0) == 0
     assert record.owner == owner  # A retired record cannot alias the next admission.
@@ -949,21 +955,6 @@ def test_runner_admission_record_tracks_owner_cursor_and_reuse() -> None:
     assert runner._admissions[0] is not record
     assert again != owner
     assert runner.position(0) == 0
-
-
-def test_publish_position_rejects_stale_owner_and_capacity_before_mutation() -> None:
-    runner = _fake_runner(slots=2)
-    owner = runner.admit(0)
-    runner.publish_position(0, owner, 7)
-    assert runner.position(0) == 7
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.publish_position(0, owner + 1, 8)
-    with pytest.raises(ValueError):
-        runner.publish_position(0, owner, runner.max_positions + 1)
-    assert runner.position(0) == 7
-    runner.release(0, owner)
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.publish_position(0, owner, 8)
 
 
 @pytest.mark.parametrize("invalid_mapping", [None, "negative", "source_extent", "destination_extent"])
@@ -1599,9 +1590,11 @@ def _install_head_graph_fakes(monkeypatch, runner: Qwen4ExpGGUFBatchRunner) -> N
 
     def d2h(host_ptr, buffer, nbytes=None, runtime=None):
         runtime.calls.append(("d2h", int(buffer.ptr)))
+        data = runtime.device_read(buffer.ptr, int(buffer.nbytes if nbytes is None else nbytes))
+        ctypes.memmove(host_ptr, bytes(data), len(data))
 
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gr_read", gr_read)
-    monkeypatch.setattr(runner_module, "launch_gguf_linear", lm_head)
+    monkeypatch.setattr(runner_module, "launch_qwen4_exp_lm_head", lm_head)
     monkeypatch.setattr(runner_module, "argmax_f32_rows_i32", argmax)
     monkeypatch.setattr(runner_module, "copy_device_to_host", d2h)
 
@@ -1863,17 +1856,6 @@ def test_close_destroys_the_head_graph_before_its_buffers(monkeypatch) -> None:
     assert max(destroyed) < closed[0]
 
 
-def test_batch_owner_declares_mixed_target_support() -> None:
-    """Serving reads this off the owner to route a speculative row to the pass."""
-
-    assert Qwen4ExpGGUFBatchRunner.supports_mixed_target is True
-    # A class attribute, so the fixture's ``object.__new__`` instance has it too.
-    runner = _fake_runner(slots=1)
-    assert getattr(runner, "supports_mixed_target", False) is True
-    # An owner that does not declare it keeps the c1 MTP path.
-    assert getattr(SimpleNamespace(), "supports_mixed_target", False) is False
-
-
 # -- host-source ownership ---------------------------------------------------
 
 
@@ -1926,3 +1908,125 @@ def test_step_contiguizes_a_strided_ple_stage_without_changing_its_bytes(
     packet = runner.runtime.device_read(metadata.upload_buffer.ptr, metadata.upload_buffer.nbytes)
     uploaded = np.frombuffer(packet[:staged.nbytes], dtype=np.float32).reshape(staged.shape)
     np.testing.assert_array_equal(uploaded, staged)
+
+
+class _FakeCheck:
+    """What the runner asks of the owner of a check's leftovers."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.fail = False
+
+    def begin(self, requests):
+        self.calls.append(("begin", tuple((r.slot, r.first, r.position, r.tokens) for r in requests)))
+
+    def run_recurrence(self, *args, **kwargs):  # pragma: no cover - the layer is a fake as well
+        raise AssertionError
+
+    def commit(self, kept):
+        self.calls.append(("commit", tuple(kept)))
+        if self.fail:
+            raise RuntimeError("copy failed")
+
+    def discard(self):
+        self.calls.append(("discard",))
+
+
+def _checking_runner(monkeypatch, *, slots: int = 3, rows: int = 8):
+    events = _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=slots)
+    runner.row_capacity = rows
+    runner._check = _FakeCheck()
+    runner.step_metadata = Qwen4ExpBatchStepMetadata.allocate(
+        layers=len(runner.attention_states), state_slots=rows, runtime=runner.runtime,
+        ple_width=runner.config.hidden_size if runner._ple_layers else 0)
+    runner.token_ids = runner.step_metadata.token_ids
+    runner.ple_embedding = runner.step_metadata.ple_embedding
+    return runner, events, [runner.admit(slot) for slot in range(slots)]
+
+
+def test_a_check_advances_each_request_by_the_rows_it_keeps(monkeypatch) -> None:
+    runner, events, owners = _checking_runner(monkeypatch)
+    runner._admissions[2].position = 5
+    result = runner.check([(2, owners[2], [7, 8, 9]), (0, owners[0], [4])])
+    assert result.first == (0, 3) and result.tokens.shape == (4,)
+    assert runner._check.calls == [("begin", ((2, 0, 5, (7, 8, 9)), (0, 3, 0, (4,))))]
+    assert runner.attention_states[0].prepared[-1] == ((2, 2, 2, 0), (5, 6, 7, 0))
+    # The batch step's own state owners hear nothing of it, and nobody has moved.
+    assert not runner.gdn_states[0].prepared and not runner.ple_state.prepared
+    assert {event[1] for event in events if event[0] in ("gdn", "qsa", "ple", "lm_head")} == {4}
+    assert [runner.position(slot) for slot in (0, 1, 2)] == [0, 0, 5]
+
+    with pytest.raises(RuntimeError, match="waits for its commit"):
+        runner.step([1], slots=[1], owners=[owners[1]])
+    with pytest.raises(RuntimeError, match="waits for its commit"):
+        runner.release(2, owners[2])
+    for kept in ((3,), (0, 1), (4, 1), (3, 2)):
+        with pytest.raises(ValueError, match="at least the first row"):
+            runner.commit_check(kept)
+    runner.commit_check((2, 1))
+    assert runner._check.calls[-1] == ("commit", (2, 1))
+    assert [runner.position(slot) for slot in (0, 1, 2)] == [1, 0, 7]
+    assert runner.index_states[0].rewound == [(2, 7), (0, 1)]
+    assert {slot: state.next_position for slot, state in runner._ple_hash_states.items()} == {2: 7, 0: 1}
+    with pytest.raises(RuntimeError, match="no check"):
+        runner.commit_check((1, 1))
+    runner.step([1], slots=[1], owners=[owners[1]])
+
+
+def test_a_discarded_check_leaves_every_request_where_it_was(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner._admissions[1].position = 5
+    runner.discard_check()  # Nothing waits, nothing happens.
+    runner.check([(1, owners[1], [7, 8])])
+    runner.discard_check()
+    assert runner._check.calls[-1] == ("discard",) and runner.position(1) == 5
+    assert runner.index_states[0].rewound == [(1, 5)] and not runner._ple_hash_states
+    runner.step([1], slots=[1], owners=[owners[1]])
+
+
+def test_a_check_refuses_what_it_cannot_run_before_any_state_changes(monkeypatch) -> None:
+    runner, events, owners = _checking_runner(monkeypatch)
+    for requests, message in (
+        ([(0, owners[0], [])], "at least one token"),
+        ([(0, owners[0], [1]), (0, owners[0], [2])], "twice"),
+        ([(0, owners[0], [1] * 9)], "at most 8"),
+        ([(0, owners[1], [1, 2])], "owned by"),
+    ):
+        with pytest.raises((ValueError, RuntimeError), match=message):
+            runner.check(requests)
+    assert not events and not runner._check.calls and not runner._poisoned
+    runner._check = None
+    with pytest.raises(RuntimeError, match="without room for checks"):
+        runner.check([(0, owners[0], [1, 2])])
+
+
+def test_a_failed_commit_ends_only_the_requests_of_the_check(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner.check([(0, owners[0], [7, 8]), (2, owners[2], [9])])
+    runner._check.fail = True
+    with pytest.raises(RuntimeError, match="copy failed"):
+        runner.commit_check((1, 1))
+    assert runner._poisoned == {0, 2}
+    runner.step([1], slots=[1], owners=[owners[1]])
+
+
+def test_each_request_of_a_check_taps_its_own_rows(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    seen: list[tuple] = []
+
+    def gdn_layer(residual_ptr, weights, *, rows, mixed_tap=None, check=None, **kwargs):
+        assert check is not None
+        if mixed_tap is not None:
+            mixed_tap(0x1000, rows, 3)
+        return SimpleNamespace(ptr=residual_ptr + 0x10)
+
+    monkeypatch.setattr(runner_module, "run_qwen4_exp_batch_gdn_layer", gdn_layer)
+    layer = min(runner.gdn_bindings)
+    runner.check(
+        [(0, owners[0], [7, 8]), (1, owners[1], [9]), (2, owners[2], [5, 6, 7])],
+        taps=[{layer: lambda *a: seen.append(("a", *a))}, None, {layer: lambda *a: seen.append(("c", *a))}])
+    width = runner.config.hidden_size * 4
+    assert seen == [("a", 0x1000, 2, 3), ("c", 0x1000 + 3 * width, 3, 3)]
+    runner.discard_check()
+    assert not runner._taps

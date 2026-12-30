@@ -1092,6 +1092,8 @@ __global__ void __launch_bounds__(128) nemochonk_lowp_selected_rows_kernel(
   }
 }
 
+// ``out_probs`` takes the softmax probability of the winner among the scored rows.
+// Every thread keeps the sum of exp(score - its best), rescaled when the best changes.
 __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
     const float* __restrict__ prefix_logits,
     int prefix_count,
@@ -1099,7 +1101,7 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
     const int32_t* __restrict__ tail_ids,
     int tail_count,
     int32_t* __restrict__ out_ids,
-    float* __restrict__ out_values,
+    float* __restrict__ out_probs,
     int rows) {
   const int row = blockIdx.x;
   if (row >= rows) return;
@@ -1109,8 +1111,15 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
   const int32_t* ti = tail_ids + static_cast<size_t>(row) * tail_count;
   float best = -INFINITY;
   int32_t best_id = 0;
+  float mass = 0.0f;
+  const auto add = [&](float value, float weight) {
+    if (value == -INFINITY) return;
+    mass = value > best ? mass * expf(best - value) + weight
+                        : mass + weight * expf(value - best);
+  };
   for (int i = tid; i < prefix_count; i += blockDim.x) {
     const float value = p[i];
+    add(value, 1.0f);
     if (value > best || (value == best && i < best_id)) {
       best = value;
       best_id = i;
@@ -1119,12 +1128,14 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
   for (int i = tid; i < tail_count; i += blockDim.x) {
     const float value = t[i];
     const int32_t id = ti[i];
+    add(value, 1.0f);
     if (value > best || (value == best && id < best_id)) {
       best = value;
       best_id = id;
     }
   }
   __shared__ float sval[32];
+  __shared__ float smass[32];
   __shared__ int32_t sid[32];
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -1132,6 +1143,7 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
   for (int d = 16; d > 0; d >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffffffffffULL, best, d);
     const int32_t oi = __shfl_xor_sync(0xffffffffffffffffULL, best_id, d);
+    add(ov, __shfl_xor_sync(0xffffffffffffffffULL, mass, d));
     if (ov > best || (ov == best && oi < best_id)) {
       best = ov;
       best_id = oi;
@@ -1139,16 +1151,19 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
   }
   if (lane == 0) {
     sval[warp] = best;
+    smass[warp] = mass;
     sid[warp] = best_id;
   }
   __syncthreads();
   if (warp != 0) return;
   best = lane < (blockDim.x >> 5) ? sval[lane] : -INFINITY;
   best_id = lane < (blockDim.x >> 5) ? sid[lane] : 0;
+  mass = lane < (blockDim.x >> 5) ? smass[lane] : 0.0f;
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffffffffffULL, best, d);
     const int32_t oi = __shfl_xor_sync(0xffffffffffffffffULL, best_id, d);
+    add(ov, __shfl_xor_sync(0xffffffffffffffffULL, mass, d));
     if (ov > best || (ov == best && oi < best_id)) {
       best = ov;
       best_id = oi;
@@ -1156,7 +1171,7 @@ __global__ void __launch_bounds__(256) nemochonk_draft_select_kernel(
   }
   if (lane == 0) {
     out_ids[row] = best_id;
-    if (out_values) out_values[row] = best;
+    if (out_probs) out_probs[row] = 1.0f / mass;
   }
 }
 
@@ -1174,7 +1189,7 @@ extern "C" int hipengine_nemochonk_lowp_draft_argmax(
     int32_t* tail_ids,
     float* tail_scores,
     int32_t* out_ids,
-    float* out_values,
+    float* out_probs,
     hipStream_t stream) {
   if (!x || !values || !scales || !prior || rows < 1 || rows > 8 ||
       hidden <= 0 || (hidden % 128) != 0 || vocab <= 0 ||
@@ -1218,6 +1233,6 @@ extern "C" int hipengine_nemochonk_lowp_draft_argmax(
   if (status != hipSuccess) return status;
   nemochonk_draft_select_kernel<<<rows, 256, 0, stream>>>(
       prefix_logits, prefix, tail_scores, tail_ids, tail_count, out_ids,
-      out_values, rows);
+      out_probs, rows);
   return hipGetLastError();
 }

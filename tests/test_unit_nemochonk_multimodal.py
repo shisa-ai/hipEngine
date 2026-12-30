@@ -193,15 +193,13 @@ def test_typed_image_parts_become_image_tokens_and_text_never_does(tmp_path: Pat
         expanded, placed = generator.expand_prompt_images(ids, [PromptImage(rgb)] * 2)
         assert generator.count_multimodal_tokens(rendered, media) == len(expanded) == placed.length
         # Plain text is one user turn: images at its markers, or before it.
-        marked = generator._image_prompt("a[IMG]b[IMG]", media).media.spans
-        ahead = generator._image_prompt("a[IMG]b", media).media.spans
+        marked = generator.image_prompt("a[IMG]b[IMG]", media).media.spans
+        ahead = generator.image_prompt("a[IMG]b", media).media.spans
         assert marked[1].start - marked[0].end == 1 and ahead[1].start == ahead[0].end
-        # Drafting reads no image rows, so it must refuse the prompt instead of dropping its images.
-        request = GenerationRequest(prompts=(generator._image_prompt("a", media),), max_tokens=2, temperature=0.0,
+        request = GenerationRequest(prompts=(generator.image_prompt("a", media),), max_tokens=2, temperature=0.0,
                                     top_p=1.0, ignore_eos=True)
         generator._validate_request(request)
-        with pytest.raises(NotImplementedError, match="images with speculative MTP"):
-            generator._validate_request(request, speculative=True)
+        generator._validate_request(request, speculative=True)
     finally:
         generator.close()
 

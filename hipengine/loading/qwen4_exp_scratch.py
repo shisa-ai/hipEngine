@@ -6,7 +6,7 @@ Optional MMQ, graph, verification and transaction resources are not included.
 """
 
 
-GR_SMALL_M_MAX_ROWS = 8
+GR_SMALL_M_MAX_ROWS = 16  # One WMMA tile.
 GR_SMALL_M_SPLIT_K = 8
 
 

@@ -21,6 +21,12 @@ QWEN4_EXP_UD_Q4_K_XL = "gguf_ud_q4_k_xl"
 QWEN4_35B_A3B_UD_Q4_K_XL = "gguf_qwen4_35b_a3b_ud_q4_k_xl"
 
 
+#: Backends where DFlash2 is the faster drafter for Qwen4-35B. On gfx1151 it was 12 %
+#: faster than the MTP head on short prompts, 5 to 8 % at 1,000 to 3,000 tokens and level
+#: at 8,000. On a W7900 the head was faster on 9 of 10 prompts.
+_BLOCK_DRAFT_FIRST = frozenset({"hip_gfx1151"})
+
+
 @dataclass(frozen=True)
 class Qwen4ExpGGUFModel:
     """Frozen architecture contract for the Qwen3.8-Flash-Next text target.
@@ -50,15 +56,15 @@ class Qwen4ExpGGUFModel:
     vision_scope: str = "one_32x32_rgb_image_to_one_token"
     mtp_supported: bool = True
     speculative_mtp_provider: str = "qwen4_exp_mtp"
-    # The MTP sidecar drafts with its own NextN block and verifies the chain in
-    # one prefill-shaped target pass on a request-owned c1 runner, so a
-    # speculative request is always physically one row. These declarations are
+    # The drafts of all requests are checked in one pass of the batch, or on the
+    # request's own runner where the server has one slot. These declarations are
     # the whole admission scope: no artifact hash or model-name axis. Greedy and
-    # processed-argmax requests are automatic-eligible because MTP is faster
-    # than plain decoding for a request that runs alone (1.26x served, single
-    # request, gfx1151); the resident runner returns an automatic MTP request to
-    # the batched decode path when other requests arrive. Sampled requests run
-    # MTP when they ask for it, but are not selected automatically.
+    # processed-argmax requests are automatic-eligible because drafts are faster
+    # for a request that runs alone (1.26x served, gfx1151); beside others the
+    # resident runner decides before each pass who drafts. Sampled requests run
+    # MTP when they ask for it, but are not selected automatically. One with a
+    # grammar (tools, JSON) plans as processed_argmax at any temperature, so it
+    # is: tool calls at 0.8 took 27 s instead of 34 (10 requests, gfx1151).
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
@@ -66,7 +72,7 @@ class Qwen4ExpGGUFModel:
             name="gguf_qwen4exp_mtp_bf16_c1_chain",
             kv_storage="bf16",
             backends=_MTP_BACKENDS,
-            max_candidate_count=4,
+            max_candidate_count=7,
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
             sampling_modes=("greedy_fast", "processed_argmax"),
@@ -88,7 +94,7 @@ class Qwen4ExpGGUFModel:
             name="gguf_qwen4exp_mtp_bf16_c1_sampled_chain",
             kv_storage="bf16",
             backends=_MTP_BACKENDS,
-            max_candidate_count=4,
+            max_candidate_count=7,
             max_group_rows=1,
             group_rejection_reason="qwen4exp_mtp_group_above_one_row",
             sampling_modes=("sampled",),
@@ -226,18 +232,38 @@ class Qwen4ExpGGUFModel:
         return discover_qwen4_exp_mtp_sidecar(model_path)
 
     def resolve_block_draft(self, model_path: str, *, backend: str):
-        """Find a DFlash2 drafter shipped beside the target, for a load without an MTP head.
+        """Find a DFlash2 drafter shipped beside the target that can draft for it.
 
-        The head is the default where both exist: with UD-Q4_K_XL on a W7900 it
-        was faster on 9 of 10 prompts. Only gfx1100 is measured with DFlash2.
+        One that the loader would refuse is passed over: nobody asked for it by name.
         """
 
+        from functools import cache
+
+        from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
+        from hipengine.loading.qwen4_dflash2 import qwen4_dflash2_contract
+        from hipengine.loading.qwen4_exp_gguf import qwen4_exp_gguf_config_from_metadata
         from hipengine.loading.qwen4_exp_mtp_gguf import (
             discover_qwen4_exp_mtp_sidecar, is_qwen4_dflash2)
 
-        if backend != "hip_gfx1100":
-            return None
-        return discover_qwen4_exp_mtp_sidecar(model_path, accept=is_qwen4_dflash2)
+        @cache
+        def target():
+            return qwen4_exp_gguf_config_from_metadata(load_gguf_index(discover_gguf_files(model_path)[0]))
+
+        def fits(info) -> bool:
+            if not is_qwen4_dflash2(info):
+                return False
+            try:
+                qwen4_dflash2_contract(info, target())
+            except ValueError:
+                return False
+            return True
+
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=fits, folders=("mtp", "dflash"))
+
+    def prefers_block_draft(self, backend: str) -> bool:
+        """Whether DFlash2 comes before the MTP head where both files exist."""
+
+        return backend in _BLOCK_DRAFT_FIRST
 
     def speculative_provider_for(self, draft_model: str) -> str:
         """The provider that runs this draft file, by what the file is."""

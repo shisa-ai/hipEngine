@@ -79,7 +79,7 @@ def test_qwen4_dflash2_prompt_chunk_skips_before_window():
         sliding_window=4, ctx_len=0, _kv_start=0,
         skip_to=lambda position: setattr(draft.model, "ctx_len", position) or setattr(draft.model, "_kv_start", position),
     )
-    draft.captured = {0: 2}
+    draft.captured, draft.held = {0: 2}, 0
     calls = []
     draft.trim = lambda end: calls.append(end)
     out = draft.prime_prompt_device_chunk(

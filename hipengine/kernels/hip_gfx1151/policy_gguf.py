@@ -673,6 +673,31 @@ GGUF_Q4_T16_F16_MEASURED_OWNERS = frozenset(
         (19_968, 6_656, 129, 1024, "shared_b6w8r2s"),
     }
 )
+# The same for BF16 activations, which target checks of several requests' drafts take. On the
+# Radeon 8060S (2026-12-30, Qwen3.8-27B Q4_K_M, real tensors, 9 to 129 rows) every owner is
+# bit-identical to the ladder's and faster at every measured count of its band, by up to 2.9
+# times. A check of 20 rows spent twice the time in the 5,120-output projections that it does
+# now: the ladder's owner gives them too few work groups to keep the memory busy.
+GGUF_Q4_T16_BF16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 9, 96, "shared_b2r1"),
+        (5_120, 1_024, 97, 128, "shared_b_row64"),
+        (17_408, 5_120, 9, 16, "shared_b1r1"),
+        (17_408, 5_120, 17, 32, "shared_b2r1"),
+        (17_408, 5_120, 33, 128, "shared_b_row64"),
+        (6_144, 5_120, 9, 16, "shared_b1r1"),
+        (6_144, 5_120, 17, 32, "shared_b2r1"),
+        (6_144, 5_120, 33, 128, "shared_b_row64"),
+        (5_120, 6_144, 9, 16, "shared_b1r1"),
+        (5_120, 6_144, 17, 32, "shared_b2r1"),
+        (5_120, 6_144, 33, 128, "shared_b_row64"),
+        (5_120, 10_240, 17, 32, "shared_b2r1"),
+        (5_120, 10_240, 33, 96, "shared_b_row64"),
+        (5_120, 12_288, 17, 32, "shared_b2r1"),
+        (5_120, 12_288, 33, 96, "shared_b_row64"),
+        (5_120, 17_408, 49, 128, "shared_b_row64"),
+    }
+)
 GGUF_Q4_T16_DENSE_LOWVGPR_MAX_ROWS = 32
 GGUF_Q4_T16_DENSE_LOWVGPR48_MAX_ROWS = 48
 GGUF_Q4_T16_DENSE_LOWVGPR64_MAX_ROWS = 64
@@ -751,6 +776,15 @@ GGUF_Q5_T16_F16_MEASURED_OWNERS = frozenset(
         (17_408, 5_120, 37, 52, "lowvgpr48"),
         (17_408, 5_120, 53, 255, "shared8r1_pair"),
         (6_144, 5_120, 53, 255, "shared8r1_pair"),
+    }
+)
+# The same for BF16 activations at the row counts of target checks (2026-12-30, Q4_K_M: its only
+# Q5_K matrix is the linear layers' output). Bit-identical to the ladder's owners, which take 1.8
+# to 2 times as long.
+GGUF_Q5_T16_BF16_MEASURED_OWNERS = frozenset(
+    {
+        (6_144, 5_120, 17, 32, "shared2r1n1"),
+        (6_144, 5_120, 33, 64, "shared4r1"),
     }
 )
 GGUF_Q5_T16_DENSE_LOWVGPR_MAX_ROWS = 32
@@ -872,25 +906,22 @@ GGUF_T16_TARGET_VERIFIER_ROWTILE_SHAPES_BY_QUANT = {
     ),
 }
 # Physical target rows above the native rowtile limit must be admitted
-# separately. Keep this bounded to observed C3 K2/K3 R9/R12 cells; C4+ and
-# arbitrary verifier widths retain their prior owners even when the shape is
-# listed. C3/K1 R6 already fits the exact native Q5/Q6 rowtile scope.
+# separately. Requests that check different numbers of drafts together make
+# every count up to 16 (2026-12-30, whole check on a Radeon 8060S: 10 rows
+# 255 -> 184 ms, 13 rows 258 -> 197). Wider groups retain their prior owners.
 GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT = {
-    "gguf_q5_k_t16_v1": frozenset({9, 12}),
+    "gguf_q5_k_t16_v1": frozenset({9, 10, 11, 12, 13, 14, 15}),
     # M1 measured the R20-R32 chunk classes under the single-group wide cycle;
     # they stay unengaged at the certified width-4 default and return when a
     # profile re-lists a bound >= 5.
-    "gguf_q6_k_t16_v1": frozenset({9, 12, 16}),
-    "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 12, 16}),
+    "gguf_q6_k_t16_v1": frozenset({9, 10, 11, 12, 13, 14, 15, 16}),
+    "gguf_q6_k_t16_qmicro_planar_v1": frozenset({9, 10, 11, 12, 13, 14, 15, 16}),
 }
 # E2 standard-Q6 true-R12: exact one-sweep col8 wins its actual K5120/N10240
 # target shape. Planar K5120/N1024 and K17408/N5120 lose their all-shape leaf
 # screen and retain R8+R4.
 GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
     ("gguf_q4_k_t16_v1", 16, 5_120, 1_024): (
-        "t16_wmma_prefill_shared_b2r1_bf16_bf16_out"
-    ),
-    ("gguf_q4_k_t16_v1", 16, 17_408, 5_120): (
         "t16_wmma_prefill_shared_b2r1_bf16_bf16_out"
     ),
     ("gguf_q6_k_t16_v1", 12, 5_120, 10_240): (
@@ -1139,12 +1170,18 @@ GGUF_Q6_DENSE_INTEGER_MMQ_PREFILL_POLICY = {
 # rowtiles for C2/K3 R8 and bounded C3/K1-K3 R6/R9/R12 physical targets on
 # actual shapes. Narrow K5120/N1024 is excluded because the historical broad
 # native-verify divergence localized there; strict small-M/shared-B WMMA
-# remains the manifest fallback.
-GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS = frozenset({6, 8, 9, 12})
-# Successor C6/K1 screen: one exact two-wave R12 gate/up owner replaces the
-# R8+R4 rowtile chain. R16 regresses and deliberately remains absent.
-GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_PAIR_VARIANTS = {
-    (12, 5_120, 17_408): "dense_dual_wmma_smallm_bf16_bf16_out",
+# remains the manifest fallback. Above 8 rows the one-tile WMMA blocks are
+# faster: the whole 27B check takes 170 to 187 ms for 9 to 15 rows, where row
+# tiles took 181 to 205 (2026-12-30).
+GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS = frozenset(range(2, 9))
+# Milliseconds of one target check by the rows of all its requests, and of the drafting and
+# committing that each request adds. For Qwen3.8-27B Q4_K_M with 2 to 4 requests of 300 tokens on a
+# Radeon 8060S, and for any other target too: only the proportions decide how many drafts to check.
+GGUF_SHARED_TARGET_CHECK_COSTS = {
+    "rows": {2: 95.0, 3: 97.0, 4: 100.0, 5: 105.0, 6: 106.0, 7: 111.0, 8: 116.0, 9: 170.0, 10: 174.0, 11: 176.0,
+             12: 172.0, 13: 185.0, 14: 187.0, 15: 191.0, 16: 190.0, 17: 209.0, 20: 212.0, 24: 219.0, 28: 229.0,
+             32: 236.0},
+    "request": 21.0,
 }
 GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_SHAPES = frozenset(
     {
@@ -1754,7 +1791,9 @@ __all__ = [
     "GGUF_Q4_T16_DENSE_SHARED2_384_MAX_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_MIN_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_SHAPES",
+    "GGUF_Q4_T16_BF16_MEASURED_OWNERS",
     "GGUF_Q4_T16_F16_MEASURED_OWNERS",
+    "GGUF_Q5_T16_BF16_MEASURED_OWNERS",
     "GGUF_Q5_T16_F16_MEASURED_OWNERS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_ROWS",
@@ -1878,6 +1917,7 @@ __all__ = [
     "GGUF_RAW_Q8_F32_PREFILL_ROWBATCH_SUPPORTED",
     "GGUF_ROUTER_F32_BF16_HIDDEN_THREADS",
     "GGUF_SHARED_SLOT_AR_PHYSICAL_WIDTHS",
+    "GGUF_SHARED_TARGET_CHECK_COSTS",
     "GGUF_SHORT_C1_BATCH_ATTN_MAX_CONTEXT",
     "GGUF_SHORT_C1_BATCH_ATTN_THREADS",
     "GGUF_SHORT_C1_SPLIT_ATTN_POLICIES",
@@ -1900,7 +1940,6 @@ __all__ = [
     "GGUF_T16_NATIVE_ROWTILE_MAX_ROWS_BY_QUANT",
     "GGUF_T16_NATIVE_ROWTILE_VARIANTS_BY_QUANT",
     "GGUF_T16_NATIVE_SPLIT_ROW_CHUNKS_BY_QUANT_SHAPE",
-    "GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_PAIR_VARIANTS",
     "GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ROWS",
     "GGUF_T16_TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_SHAPES",
     "GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT",

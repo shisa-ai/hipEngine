@@ -117,7 +117,7 @@ def recorder(monkeypatch) -> Recorder:
 
 
 class Fixture:
-    def __init__(self, *, budget: int = BUDGET) -> None:
+    def __init__(self, *, budget: int = BUDGET, row_capacity: int = 0) -> None:
         self.runtime = FakeRuntime()
         self.attention = Qwen4ExpBatchAttentionState.allocate(
             state_slots=SLOTS,
@@ -126,6 +126,7 @@ class Fixture:
             kv_heads=1,
             head_dim=4,
             runtime=self.runtime,
+            row_capacity=row_capacity,
         )
         self.state = Qwen4ExpBatchQsaIndexState.allocate(
             attention_state=self.attention,
@@ -549,6 +550,7 @@ def test_select_active_rejects_dense_rows_and_malformed_calls(
         slot_ids=(0,),
         slots=np.asarray([0], dtype=np.int64),
         positions=np.asarray([7], dtype=np.int64),
+        later=np.zeros(1, dtype=np.int64),
         blocks=np.asarray([4], dtype=np.int64),
         row_of=lambda slot: 0,
     )
@@ -1069,7 +1071,7 @@ def test_publish_rejects_a_malformed_index_plan_before_uploading() -> None:
             layers=1, state_slots=SLOTS + 1, runtime=state.runtime
         )
         try:
-            with pytest.raises(ValueError, match="one int64 per state slot"):
+            with pytest.raises(ValueError, match="one int64 per row"):
                 state.publish(plan, packed=other.views(0))
             assert state.active is None
             assert len(state.runtime.copies) == copies_before
@@ -1097,7 +1099,7 @@ def test_index_allocate_rejects_a_packed_view_of_the_wrong_width() -> None:
         runtime=runtime,
     )
     try:
-        with pytest.raises(ValueError, match="one int64 per state slot"):
+        with pytest.raises(ValueError, match="one int64 per row"):
             Qwen4ExpBatchQsaIndexState.allocate(
                 attention_state=attention,
                 index_heads=INDEX_HEADS,
@@ -1199,3 +1201,34 @@ def test_map_slot_upload_preserves_its_device_offset_and_uses_an_owner(
     assert uploaded.nbytes == complete * row_bytes
     assert uploaded is not fixture.state.member_host[1, :complete]
     assert uploaded.tolist() == fixture.state.member_host[1, :complete].tolist()
+
+
+def test_each_row_of_a_check_selects_from_the_keys_up_to_its_own(recorder: Recorder, monkeypatch) -> None:
+    built = Fixture(row_capacity=6)
+    try:
+        state = built.state
+        state.cursor_host[:] = (7, 0, 8, 0)
+        state.pooled_count_host[:] = (3, 0, 4, 0)
+        rows, positions = [0, 0, 0, 2, 2], [7, 8, 9, 8, 9]
+        built.attention.publish(built.attention.validate_rows(rows, positions, chains=True))
+        # The keys go in one after another, each at its own position.
+        state.prepare(rows, chains=True)
+        state.append_active(0x9000)
+        assert len(recorder.all("qwen4_exp_qsa_scatter_index_key_device_position_f32")) == 5
+        assert state.cursor_host.tolist() == [10, 0, 10, 0]
+        state.prepare(rows, chains=True)
+        assert state.row_cursors().tolist() == [8, 9, 10, 9, 10]
+        assert state.active.blocks.tolist() == [4, 4, 5, 4, 5]
+        with pytest.raises(ValueError, match="appears twice"):
+            state.prepare(rows)
+
+        # Of slot 0 one row stays, of slot 2 none.
+        state.pooled_count_host[:] = (5, 0, 5, 0)
+        state.rewind_slot(0, 8)
+        state.rewind_slot(2, 8)
+        assert state.cursor_host.tolist() == [8, 0, 8, 0]
+        assert state.pooled_count_host.tolist() == [4, 0, 4, 0]
+        with pytest.raises(ValueError, match="cannot go"):
+            state.rewind_slot(0, 9)
+    finally:
+        built.close()

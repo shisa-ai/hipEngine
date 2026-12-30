@@ -20,11 +20,11 @@ class Hy4VisionRunner:
 
     def __init__(self, tower: Hy4Vision, backend: str, *, runtime=None):
         from hipengine.kernels.hip_gfx1151.vision.hy4_vision import (
-            HEAD_TILES, VARIANT, attention_scratch_bytes, register_hy4_vision_kernels,
+            VARIANT, attention_scratch_bytes, attention_supports, register_hy4_vision_kernels,
         )
 
         c = self.config = tower.config
-        if (c.head_dim + 15) // 16 != HEAD_TILES or any(k % 16 for k in (c.hidden, c.ff, 3 * c.patch ** 2)):
+        if not attention_supports(c.head_dim) or any(k % 16 for k in (c.hidden, c.ff, 3 * c.patch ** 2)):
             raise NotImplementedError(f"no Hy4 vision kernel for {c.heads} heads of {c.head_dim}, hidden {c.hidden}, "
                                       f"feed-forward {c.ff} and patch {c.patch}")
         register_hy4_vision_kernels()
@@ -74,7 +74,7 @@ class Hy4VisionRunner:
         sizes = {name: n * h * 4 for name in ("x", "y", "q", "k", "v", "a")}
         sizes.update(patches=image.patches.nbytes, wide=blocks * wide * 4, out=blocks * c.out_hidden * 4,
                      ff=min(n, _MLP_ROWS) * c.ff * 4,
-                     scratch=max(self._attention_bytes(n, c.heads), 2 * n * max(h, 3 * c.patch ** 2),
+                     scratch=max(self._attention_bytes(n, c.heads, c.head_dim), 2 * n * max(h, 3 * c.patch ** 2),
                                  2 * min(n, _MLP_ROWS) * c.ff))
         offsets, total = {}, 0
         for name, size in sizes.items():

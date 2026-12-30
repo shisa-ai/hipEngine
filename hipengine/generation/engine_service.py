@@ -793,6 +793,9 @@ class EngineService:
         return self._control("prepare", **kwargs)
 
     def prepare_request_scratch(self, **kwargs: Any) -> Any:
+        # The hook is optional. This method hides from callers that a model lacks it.
+        if not callable(getattr(self._driver, "prepare_request_scratch", None)):
+            return None
         return self._control("prepare_request_scratch", **kwargs)
 
     def reconfigure_engine_loop(self, config: Any) -> None:

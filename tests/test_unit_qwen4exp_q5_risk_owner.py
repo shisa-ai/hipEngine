@@ -1,5 +1,6 @@
 """Q5 risk controls belong to an invocation, never ambient process state."""
 from types import SimpleNamespace
+import dataclasses
 import inspect
 
 import pytest
@@ -58,8 +59,8 @@ def test_clones_and_batch_capture_keys_preserve_multiplier_ownership():
     owner.q51_iu8_risk_mult = 32.0
     second = Qwen4ExpGGUFBatchRunner._expert_down_policy(owner)
     assert baseline != first != second
-    assert baseline[-2:] == (16.0, 16.0)
-    assert second[-2:] == (24.0, 32.0)
+    assert baseline[-4:-2] == (16.0, 16.0)
+    assert second[-4:-2] == (24.0, 32.0)
 
 
 def test_all_layer_surfaces_forward_explicit_q5_controls():
@@ -73,3 +74,29 @@ def test_all_layer_surfaces_forward_explicit_q5_controls():
         parameters = inspect.signature(surface).parameters
         for field in ("q5k_iu8_risk_mult", "q51_iu8_risk_mult"):
             assert parameters[field].default is None
+
+
+def test_risk_buffers_of_a_recording_owner_never_move(monkeypatch):
+    """A graph recorded for two rows used to write to the block that four rows had made it free."""
+
+    freed, sizes = [], []
+
+    def allocate(nbytes, *, runtime):
+        sizes.append(nbytes)
+        return SimpleNamespace(ptr=0x1000 * len(sizes), nbytes=nbytes)
+
+    monkeypatch.setattr(runner, "malloc", allocate)
+    monkeypatch.setattr(runner, "free", lambda buffer, *, runtime: freed.append(buffer))
+    buffers = {name: object() for name in (
+        field.name for field in dataclasses.fields(runner.Qwen4ExpMoEScratch)
+        if field.default is dataclasses.MISSING and field.name != "runtime")}
+    scratch = runner.Qwen4ExpMoEScratch(**buffers, runtime=object())
+    scratch.keep_risk_buffers(rows=16, top_k=8, hidden=2048, ffn=512)
+    first = scratch.ensure_group_risk_buffers(compact_rows=2 * 8, out_features_total=1024)
+    for rows in range(1, 17):
+        for width in (1024, 2048):
+            assert scratch.ensure_group_risk_buffers(compact_rows=rows * 8, out_features_total=width) == first
+    assert not freed and scratch.risk_generation == 1
+    with pytest.raises(RuntimeError, match="recorded launches"):
+        scratch.ensure_group_risk_buffers(compact_rows=17 * 8, out_features_total=2048)
+    assert not freed

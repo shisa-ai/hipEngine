@@ -2296,6 +2296,7 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
         root_hidden_buffer=SimpleNamespace(ptr=1),
     )
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.candidate_budget = 2
     adapter.owner = SimpleNamespace(
         capacity=1,
         _row=lambda request_id: row,
@@ -2309,6 +2310,7 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
     plan = SimpleNamespace(
         speculative_request_ids=(10,),
         request_ids=(10,),
+        max_candidate_counts=(2,),
         candidate_counts=(2,),
         provider_key="nextn",
         cycle_id=3,
@@ -2384,6 +2386,7 @@ def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids
         root_hidden_buffer=SimpleNamespace(ptr=1),
     )
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.candidate_budget = 2
     adapter.owner = SimpleNamespace(
         capacity=1,
         _row=lambda request_id: row,

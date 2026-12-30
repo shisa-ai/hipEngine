@@ -17,7 +17,7 @@ Sample only reachable target rows, in ordinary decode order.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -34,7 +34,7 @@ from hipengine.generation.registry import (
 )
 from hipengine.kvcache.prompt_parts import CopiedRows
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
-from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
+from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.generation.speculative_controls import ControlSupport, requested_controls
 from hipengine.speculative.registry import (
@@ -302,7 +302,7 @@ class MuseGlimmerDFlashTextProvider:
             "tree_supported": tree,
             "transaction_mode": "kv_truncate",
             "resource_ownership": "provider draft weights/KV; target session shared",
-            "policy": "explicit_attach",
+            "policy": "automatic",
             "streaming_compatible": True,
             "candidate_budget": self._budget(integer),
             "adaptive_depth": self.adaptive_depth and not integer,
@@ -342,7 +342,7 @@ class MuseGlimmerDFlashTextProvider:
         tap_layers = dcfg.target_layers
         verifier = getattr(session, '_int8_verify', None)
         integer = verifier is not None
-        before = session.verify_launches.copy() if integer else None
+        launches_before = session.verify_launches.copy() if integer else None
         draft_options = {'verifier': verifier} if integer else {}
         depth_controller = AdaptiveDepthController(
             enabled=self.adaptive_depth and not integer,
@@ -353,6 +353,7 @@ class MuseGlimmerDFlashTextProvider:
             full_accept_streak=2 if dcfg.is_dflash2 else None,
         )
         stop_ids = self.target.stop_ids(request)
+        before = replace(self.counters)
 
         started = time.perf_counter()
         reused = self._resume(session, drafter, prompt_ids)
@@ -395,14 +396,9 @@ class MuseGlimmerDFlashTextProvider:
         pending_root: int | None = None
 
         generated: list[int] = []
-        shadow_tokenizer = getattr(self.target, 'tokenizer', None)
-        if not (
-            callable(getattr(shadow_tokenizer, 'encode', None))
-            and callable(getattr(shadow_tokenizer, 'decode', None))
-        ):
-            shadow_tokenizer = None
-        lookup = PromptLookup(shadow_tokenizer=shadow_tokenizer)
-        indexed = 0
+        copies = CopyDrafts(prompt_ids, sampled=request.temperature > 0, tokenizer=getattr(self.target, 'tokenizer', None))
+        # An explicit depth without adaptation bounds the copies too.
+        most_copied = dcfg.block_size - 1 if self.adaptive_depth else 0
         finish_reason = "length"
         eos_token_id: int | None = None
 
@@ -455,18 +451,15 @@ class MuseGlimmerDFlashTextProvider:
                 _stop_check(first)
                 break
             n_draft = min(depth_controller.begin_cycle(), room - 1)
-            # Index only committed text, never speculative KV. Defer the prompt
-            # scan until the answer is long enough to match a copy source.
-            copied = ()
-            if len(generated) >= MIN_MATCH:
-                if not indexed:
-                    lookup.propose(prompt_ids + (generated[0],), n_draft)
-                    indexed = 1
-                copied = lookup.propose_extension(generated[indexed:], n_draft, require_full=True)
-                indexed = len(generated)
+            # A short match may replace the planned block, not widen it. A
+            # long match can skip the drafter and fill the whole verifier.
+            copied = copies.propose(generated, max(n_draft, min(most_copied, room - 1)), short_limit=n_draft)
+            if len(copied) < n_draft:
+                copied = ()
             tree = None
             if copied:
                 draft_ids = list(copied)
+                n_draft = len(draft_ids)
                 self.counters.lookup_forwards += 1
             else:
                 # INT8 already pays for a full tile. Spend unused depth on
@@ -527,9 +520,8 @@ class MuseGlimmerDFlashTextProvider:
                 session.truncate(length + root_rows + len(accepted_ids))
             self.counters.target_forwards += 1
             accepted = len(accepted_ids)
-            self.counters.accepted += accepted
             if copied:
-                lookup.observe(accepted)
+                copies.observe(accepted)
                 self.counters.lookup_accepted += accepted
             # The pending root and accepted candidates form a contiguous
             # prefix. Neither rejected rows nor the next root have valid taps.
@@ -551,6 +543,7 @@ class MuseGlimmerDFlashTextProvider:
                 accepted_tokens=accepted,
                 proposed_tokens=n_draft,
             )
+            start = len(generated)
             for token in commit:
                 if len(generated) >= request.max_tokens:
                     break
@@ -558,6 +551,9 @@ class MuseGlimmerDFlashTextProvider:
                 self.counters.committed += 1
                 if _stop_check(token):
                     break
+            # A tree can accept beyond a stop or the output limit. Only its
+            # returned prefix, never the correction, counts as drafted output.
+            self.counters.accepted += min(accepted, len(generated) - start)
             if finish_reason == "stop":
                 break
 
@@ -591,11 +587,23 @@ class MuseGlimmerDFlashTextProvider:
             telemetry=prefix_cache_telemetry(
                 mode=self.target.prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
-                verify_graph=session.verify_graph_stats(before) if integer else None,
+                verify_graph=session.verify_graph_stats(launches_before) if integer else None,
                 execution_path=(_INT8_PATH if integer else
                                 _PROCESSED_PATH if processed else MUSE_GLIMMER_DFLASH_EXECUTION_PATH),
+                drafts=self._draft_counts(before, len(generated)),
             ),
         )
+
+    def _draft_counts(self, before: _CycleCounters, output_tokens: int) -> dict[str, int]:
+        """What one request drafted, as the server reports it for every drafter."""
+
+        now = self.counters
+        return {
+            "cycles": now.draft_forwards + now.lookup_forwards - before.draft_forwards - before.lookup_forwards,
+            "generated_draft_tokens": now.proposed - before.proposed,
+            "accepted_draft_tokens": min(now.accepted - before.accepted, output_tokens),
+            "mtp_output_tokens": output_tokens,
+        }
 
     # -- provider protocol -------------------------------------------------
     def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:

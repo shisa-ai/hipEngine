@@ -410,6 +410,47 @@ def test_sliding_attention_h128_matches_full_block_tree(_dflash2_lib, _runtime, 
         _free_all(_runtime, bufs)
 
 
+@pytest.mark.parametrize('length,window,causal', [(8, 2048, True), (129, 126, False), (520, 2048, True), (2056, 2048, True), (2056, 2048, False)])
+@pytest.mark.parametrize('heads', [(32, 8), (16, 8), (16, 2)])
+def test_window_attention_matches_the_reference(_dflash2_lib, _runtime, length, window, causal, heads):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
+        dflash2_sliding_attention_f32_bf16, dflash2_window_attention, dflash2_window_attention_parts_nbytes)
+
+    rng, (qh, kvh) = np.random.default_rng(length), heads
+    q = rng.standard_normal((1, 8, qh, 128), dtype=np.float32) * 2
+    k = rng.standard_normal((1, length, kvh, 128), dtype=np.float32)
+    # The kernel rounds queries and keys to BF16. Rounded ones leave only its own errors.
+    q, k = (_from_bf16_bits(_to_bf16_bits(x)) for x in (q, k))
+    v = _to_bf16_bits(rng.standard_normal(k.shape, dtype=np.float32))
+    kp = np.arange(100, 100 + length, dtype=np.int32)
+    bufs, errors = [], []
+    try:
+        inputs = [_upload(_runtime, bufs, x).ptr for x in (q, k, v, np.ascontiguousarray(kp[-8:]), kp)]
+        parts = _upload(_runtime, bufs, np.zeros(dflash2_window_attention_parts_nbytes(length, qh, kvh) // 4, np.float32))
+        # Float64, with the mask of every query.
+        distance = np.abs(kp[-8:, None] - kp[None])
+        masked = (distance >= window) | (causal & (kp[None] > kp[-8:, None]))
+        keys, values = (np.repeat(x[0].astype(np.float64), qh // kvh, axis=1) for x in (k, _from_bf16_bits(v)))
+        scores = np.einsum('rhd,khd->rhk', q[0].astype(np.float64), keys) / 128 ** 0.5
+        scores = np.where(masked[:, None], -np.inf, scores)
+        weights = np.exp(scores - scores.max(axis=2, keepdims=True))
+        want = np.einsum('rhk,khd->rhd', weights / weights.sum(axis=2, keepdims=True), values)
+        for run in ('window', 'plain'):
+            out = _upload(_runtime, bufs, np.zeros(q.shape, np.uint16))
+            if run == 'window':
+                dflash2_window_attention(*inputs, out.ptr, parts.ptr, length, qh, kvh, sliding_window=window,
+                                         is_causal=causal, library=_dflash2_lib, runtime=_runtime)
+            else:
+                dflash2_sliding_attention_f32_bf16(*inputs, out.ptr, 1, 8, length, qh, kvh, 128, sliding_window=window,
+                                                   is_causal=causal, library=_dflash2_lib, runtime=_runtime)
+            _runtime.device_synchronize()
+            got = _from_bf16_bits(_download(_runtime, out, q.shape, np.uint16))[0]
+            errors.append(np.sqrt(np.mean((got - want) ** 2)))
+        assert errors[0] <= 1.05 * errors[1] and errors[0] < 2e-3 * np.sqrt(np.mean(want ** 2))
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_sliding_attention_red(_dflash2_lib, _runtime):
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
         dflash2_sliding_attention_f32_bf16,

@@ -715,11 +715,178 @@ extern "C" int hipengine_dflash2_sliding_attention_f32_bf16(
   return 0;
 }
 
+// The same attention for one block of eight rows, in two launches. A workgroup reads a tile
+// of keys once for every query of a K/V head: GROUP query heads times eight rows. It leaves
+// each query's best score, weight sum and weighted values. The merge joins the tiles.
+// Scores come from the BF16 matrix instruction, so queries and keys are rounded to BF16.
+constexpr int WINDOW_ROWS = 8;
+// Keys of a tile: fewer where more queries share them, so that the weights fit in 32 KiB.
+template <int GROUP> constexpr int WINDOW_TILE = GROUP == 8 ? 64 : 128;
+constexpr int WINDOW_DIM = 128;
+constexpr int WINDOW_AHEAD = 8;
+
+typedef uint16_t __attribute__((ext_vector_type(16))) window_bf16x16;
+typedef float __attribute__((ext_vector_type(8))) window_float8;
+
+__device__ inline window_bf16x16 window_load(const float* from) {
+  window_bf16x16 to;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) to[i] = float_to_bf16_bits(from[i]);
+  return to;
+}
+
+template <int GROUP>
+__global__ void dflash2_window_attention_tiles_kernel(
+    const float* __restrict__ query, const float* __restrict__ key, const uint16_t* __restrict__ value,
+    const int32_t* __restrict__ query_positions, const int32_t* __restrict__ key_positions,
+    float* __restrict__ parts, int64_t kv_len, int64_t num_kv_heads,
+    int32_t sliding_window, int32_t is_causal, float scale) {
+  constexpr int QUERIES = GROUP * WINDOW_ROWS;
+  constexpr int PER_WAVE = QUERIES / 4;
+  constexpr int TILE = WINDOW_TILE<GROUP>;
+  __shared__ float weights[QUERIES][TILE];
+  __shared__ float joined[QUERIES][2];
+  const int kv_head = blockIdx.x, tile = blockIdx.y, tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int64_t first = static_cast<int64_t>(tile) * TILE;
+  const int keys = static_cast<int>(kv_len - first < TILE ? kv_len - first : TILE);
+
+  // Scores: a wave takes 16 queries and its share of the keys, 16 at a time.
+  constexpr int WAVES = QUERIES / 16;          // Waves that cover every query once.
+  constexpr int SHARE = TILE / (4 / WAVES);    // Keys of one wave.
+  const int first_query = wave % WAVES * 16, first_key = wave / WAVES * SHARE, half = lane >> 4, line = lane & 15;
+  const int my_query = first_query + line;
+  const float* query_row = query + (static_cast<int64_t>(my_query / GROUP) * num_kv_heads * GROUP
+                                    + kv_head * GROUP + my_query % GROUP) * WINDOW_DIM;
+  window_bf16x16 q[WINDOW_DIM / 16];
+#pragma unroll
+  for (int part = 0; part < WINDOW_DIM / 16; ++part) q[part] = window_load(query_row + part * 16);
+  int32_t qpos[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) qpos[j] = query_positions[(first_query + 2 * j + half) / GROUP];
+  for (int at = first_key; at < first_key + SHARE && at < keys; at += 16) {
+    const bool present = at + line < keys;
+    const int64_t row = first + (present ? at + line : keys - 1);
+    const int32_t kpos = key_positions[row];
+    const float* key_row = key + (row * num_kv_heads + kv_head) * WINDOW_DIM;
+    window_float8 dot = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int part = 0; part < WINDOW_DIM / 16; ++part) {
+      dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q[part], window_load(key_row + part * 16), dot);
+    }
+    if (!present) continue;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int32_t distance = qpos[j] > kpos ? qpos[j] - kpos : kpos - qpos[j];
+      const bool masked = (sliding_window > 0 && distance >= sliding_window) || (is_causal && kpos > qpos[j]);
+      weights[first_query + 2 * j + half][at + line] = masked ? -3.4028234663852886e+38F : dot[j] * scale;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int n = 0; n < PER_WAVE; ++n) {
+    float* row = weights[wave * PER_WAVE + n];
+    float top = -3.4028234663852886e+38F;
+    for (int at = lane; at < keys; at += 32) top = fmaxf(top, row[at]);
+#pragma unroll
+    for (int step = 16; step; step >>= 1) top = fmaxf(top, __shfl_xor(top, step, 32));
+    float sum = 0.0f;
+    for (int at = lane; at < keys; at += 32) {
+      const float weight = expf(row[at] - top);
+      row[at] = weight;
+      sum += weight;
+    }
+#pragma unroll
+    for (int step = 16; step; step >>= 1) sum += __shfl_xor(sum, step, 32);
+    if (lane == 0) {
+      joined[wave * PER_WAVE + n][0] = top;
+      joined[wave * PER_WAVE + n][1] = sum;
+    }
+  }
+  __syncthreads();
+  float total[QUERIES];
+#pragma unroll
+  for (int n = 0; n < QUERIES; ++n) total[n] = 0.0f;
+  for (int at = 0; at < keys; at += WINDOW_AHEAD) {
+    float v[WINDOW_AHEAD];
+#pragma unroll
+    for (int j = 0; j < WINDOW_AHEAD; ++j) {
+      const int64_t row = first + (at + j < keys ? at + j : keys - 1);
+      v[j] = bf16_bits_to_float(value[(row * num_kv_heads + kv_head) * WINDOW_DIM + tid]);
+    }
+#pragma unroll
+    for (int j = 0; j < WINDOW_AHEAD; ++j) {
+      if (at + j >= keys) break;
+#pragma unroll
+      for (int n = 0; n < QUERIES; ++n) total[n] += weights[n][at + j] * v[j];
+    }
+  }
+  // [kv head][query][tile] of best, sum and the values.
+  const int64_t tiles = (kv_len + WINDOW_TILE<GROUP> - 1) / WINDOW_TILE<GROUP>;
+#pragma unroll
+  for (int n = 0; n < QUERIES; ++n) {
+    float* to = parts + ((static_cast<int64_t>(kv_head) * QUERIES + n) * tiles + tile) * (WINDOW_DIM + 2);
+    to[2 + tid] = total[n];
+    if (tid < 2) to[tid] = joined[n][tid];
+  }
+}
+
+template <int GROUP>
+__global__ void dflash2_window_attention_merge_kernel(
+    const float* __restrict__ parts, uint16_t* __restrict__ out, int64_t tiles, int64_t num_kv_heads) {
+  constexpr int QUERIES = GROUP * WINDOW_ROWS;
+  const int kv_head = blockIdx.x, query_index = blockIdx.y, tid = threadIdx.x;
+  const float* from = parts + (static_cast<int64_t>(kv_head) * QUERIES + query_index) * tiles * (WINDOW_DIM + 2);
+  float best = -3.4028234663852886e+38F;
+  for (int64_t tile = 0; tile < tiles; ++tile) best = fmaxf(best, from[tile * (WINDOW_DIM + 2)]);
+  float total = 0.0f, sum = 0.0f;
+  for (int64_t tile = 0; tile < tiles; ++tile) {
+    const float* part = from + tile * (WINDOW_DIM + 2);
+    const float share = expf(part[0] - best);
+    sum += share * part[1];
+    total += share * part[2 + tid];
+  }
+  const int64_t row = query_index / GROUP, head = kv_head * GROUP + query_index % GROUP;
+  out[(row * num_kv_heads * GROUP + head) * WINDOW_DIM + tid] = float_to_bf16_bits(sum > 0.0f ? total / sum : 0.0f);
+}
+
+template <int GROUP>
+int launch_window_attention(
+    const float* query, const float* key, const uint16_t* value, const int32_t* query_positions,
+    const int32_t* key_positions, uint16_t* out, float* parts, int64_t kv_len, int64_t num_kv_heads,
+    int32_t sliding_window, int32_t is_causal, float scale, hipStream_t stream) {
+  const int64_t tiles = (kv_len + WINDOW_TILE<GROUP> - 1) / WINDOW_TILE<GROUP>;
+  hipLaunchKernelGGL(dflash2_window_attention_tiles_kernel<GROUP>, dim3(num_kv_heads, tiles), dim3(WINDOW_DIM), 0,
+                     stream, query, key, value, query_positions, key_positions, parts, kv_len, num_kv_heads,
+                     sliding_window, is_causal, scale);
+  hipLaunchKernelGGL(dflash2_window_attention_merge_kernel<GROUP>, dim3(num_kv_heads, GROUP * WINDOW_ROWS),
+                     dim3(WINDOW_DIM), 0, stream, parts, out, tiles, num_kv_heads);
+  return hipGetLastError();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Host-callable wrappers
 // ---------------------------------------------------------------------------
+
+extern "C" int hipengine_dflash2_window_attention(
+    const float* query, const float* key, const uint16_t* value, const int32_t* query_positions,
+    const int32_t* key_positions, uint16_t* out, float* parts, int64_t kv_len, int64_t num_q_heads,
+    int64_t num_kv_heads, int32_t sliding_window, int32_t is_causal, float scale, hipStream_t stream) {
+  if (num_q_heads == num_kv_heads * 8) {
+    return launch_window_attention<8>(query, key, value, query_positions, key_positions, out, parts, kv_len,
+                                      num_kv_heads, sliding_window, is_causal, scale, stream);
+  }
+  if (num_q_heads == num_kv_heads * 4) {
+    return launch_window_attention<4>(query, key, value, query_positions, key_positions, out, parts, kv_len,
+                                      num_kv_heads, sliding_window, is_causal, scale, stream);
+  }
+  if (num_q_heads == num_kv_heads * 2) {
+    return launch_window_attention<2>(query, key, value, query_positions, key_positions, out, parts, kv_len,
+                                      num_kv_heads, sliding_window, is_causal, scale, stream);
+  }
+  return static_cast<int>(hipErrorInvalidValue);
+}
 
 extern "C" int hipengine_dflash2_grouped_conv(
     const uint16_t* hidden,

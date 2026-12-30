@@ -289,6 +289,7 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
                         lambda owner, tokens, **kwargs: owner.verify(tokens, **kwargs))
     ends = [None]
     native = NS(max_context_len=256, ctx_len=0, block_size=BUDGET + 1, close=lambda: None,
+                sliding_window=0, vocab_size=VOCAB,
                 config=NS(target_layer_ids=(0,)))
     if method == "dflash2":
         provider._config = NS(block_size=BUDGET + 1)
@@ -298,8 +299,8 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
         monkeypatch.setattr(cycle, "_append_verified_taps", lambda *a: None)
         monkeypatch.setattr(cycle, "_prefill_with_taps",
                             lambda owner, native, ids, *a, **k: owner.prefill(ids))
-        monkeypatch.setattr(cycle, "_propose", lambda owner, native, ids, root, runtime:
-                            drafts.after([*owner.history, root], BUDGET))
+        monkeypatch.setattr(cycle, "_propose", lambda owner, native, ids, root, runtime, scored:
+                            cycle.Drafts(drafts.after([*owner.history, root], BUDGET), (1.0,) * BUDGET))
     else:
         def capture(owner, ids, *_):
             return np.zeros((len(ids), 1), np.float32), owner.prefill(ids).token_id
@@ -366,6 +367,8 @@ def laguna(monkeypatch, tmp_path):
             pass
 
     class Cycle:
+        max_copied = 7
+
         def __init__(self, target, drafter):
             self.target = target
 
@@ -373,9 +376,9 @@ def laguna(monkeypatch, tmp_path):
             self.target.history = [int(i) for i in ids]
             return NS(next_token_id=int(np.argmax(target_scores(self.target.history))), next_token_logit=1.0)
 
-        def run_cycle(self, root, *, remaining_decode, stop_token_ids=()):
+        def run_cycle(self, root, *, remaining_decode, stop_token_ids=(), copied=()):
             history = [*self.target.history, int(root)]
-            candidates = drafts.after(history, 4)
+            candidates = list(copied) or drafts.after(history, 4)
             visible, accepted = [], 0
             for candidate in candidates:
                 token = int(np.argmax(target_scores(history)))

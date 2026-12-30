@@ -133,7 +133,7 @@ def _run(rows, hidden, low_rank, inject):
 
 
 @pytest.mark.parametrize("hidden,low_rank", [(2048, 256), (2560, 320)])
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 8])
+@pytest.mark.parametrize("rows", [2, 3, 4, 5, 8, 9, 13, 16])
 @pytest.mark.parametrize("inject", [True, False])
 def test_small_m_wmma_gr_matches_pack8_chain(rows, hidden, low_rank, inject):
     _run(rows, hidden, low_rank, inject)

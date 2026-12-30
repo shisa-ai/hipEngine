@@ -473,6 +473,55 @@ def test_draft_rope_rejects_invalid_extent_before_launch(start, rows, queries):
         )
 
 
+def test_draft_counts_cover_one_request() -> None:
+    from types import SimpleNamespace
+
+    from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider, _CycleCounters
+
+    now = _CycleCounters(draft_forwards=9, lookup_forwards=3, proposed=48, accepted=30)
+    counts = MuseGlimmerDFlashTextProvider._draft_counts(
+        SimpleNamespace(counters=now), _CycleCounters(draft_forwards=5, lookup_forwards=1, proposed=24, accepted=12), 25)
+    assert counts == {
+        "cycles": 6, "generated_draft_tokens": 24, "accepted_draft_tokens": 18, "mtp_output_tokens": 25}
+
+
+@pytest.mark.parametrize('limit,stops,visible', [(3, (), 2), (6, (ord('x'),), 1)])
+def test_fast_tree_reports_only_visible_drafts_and_request_launches(monkeypatch, tmp_path, limit, stops, visible):
+    from types import SimpleNamespace
+    from tests.support.speculative_contract import muse, request_for
+
+    case = muse(monkeypatch, tmp_path)
+    provider = case.provider
+    session = case.generator._ensure_session()
+    provider.adaptive_depth = True
+    provider._dcfg.block_size, provider._dcfg.selector_top_k = 16, 2
+    session._int8_verify = object()
+    session.can_verify_tree = lambda *args: True
+    session.verify_launches = {'pm4': 7}
+    session.verify_graph_stats = lambda start: {'launches': {'pm4': session.verify_launches['pm4'] - start['pm4']}}
+    provider._drafter.select_tree = None
+    provider._drafter.draft_block_edges = lambda *args, **kwargs: (
+        np.tile([ord('x'), ord('y')], (15, 1)), np.zeros((15, 2, 2)))
+
+    def verify(tree, *args):
+        assert len(tree.tokens) == 16
+        session.verify_launches['pm4'] += 1
+        return SimpleNamespace(accepted_tokens=(tuple(b'xxx'),), next_tokens=(ord('y'),))
+
+    session.verify_tree_greedy = verify
+    provider._drafter.inject_staged = lambda n, start, **kwargs: provider._drafter.truncate(start + n)
+    req = request_for(max_tokens=limit, stop_token_ids=stops, ignore_eos=True)
+    for _ in range(2):
+        output = case.generate(req)
+        assert output.generated_token_ids[1:] == (ord('x'),) * visible
+        diagnostics = output.telemetry.diagnostics
+        assert diagnostics['verify_graph']['launches'] == {'pm4': 1}
+        assert diagnostics['specdec2_mtp2'] == {
+            'cycles': 1, 'generated_draft_tokens': 15, 'accepted_draft_tokens': visible,
+            'mtp_output_tokens': visible + 1,
+        }
+
+
 def test_upload_glimmer_tensor_bf16_uses_dense_bf16_layout() -> None:
     from hipengine.loading.materialize import DeviceWeightMap
     from hipengine.loading.muse_glimmer_gguf import upload_glimmer_tensor

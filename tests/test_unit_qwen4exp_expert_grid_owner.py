@@ -96,8 +96,7 @@ def test_every_dispatch_call_forwards_policy():
         'run_qwen4_exp_dense_qsa_layer', 'run_qwen4_exp_qsa_prefill_layer',
         'run_qwen4_exp_batch_gdn_layer', 'run_qwen4_exp_batch_qsa_layer',
         '_run_layer_ffn', '_qwen4_exp_q4_gate_up_key', '_qwen4_exp_q51_down_key'}
-    from hipengine.runtime import qwen4_exp_mixed_target as mixed
-    for module in (runtime, batch, mixed):
+    for module in (runtime, batch):
         for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names:
                 assert any(k.arg == 'expert_grid_policy' for k in node.keywords), (node.func.id, node.lineno)

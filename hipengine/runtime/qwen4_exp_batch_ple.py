@@ -443,6 +443,7 @@ def validate_qwen4_exp_batch_ple_stage(
     dilation: int,
     eps: float = 1e-6,
     runtime: HipRuntime | None = None,
+    one_row_per_slot: bool = True,
 ) -> Qwen4ExpBatchPlePlan:
     """Check the complete PLE call before dispatching any stage."""
 
@@ -452,10 +453,10 @@ def validate_qwen4_exp_batch_ple_stage(
         norm_query_ptr=norm_query_ptr, norm_conv_ptr=norm_conv_ptr,
         conv_weight_ptr=conv_weight_ptr, rows=rows, branches=branches,
         hidden=hidden, conv_kernel=conv_kernel, dilation=dilation, eps=eps,
-        runtime=runtime,
+        runtime=runtime, one_row_per_slot=one_row_per_slot,
     )
     return Qwen4ExpBatchPlePlan(
-        active_runtime, count, channels, state.indices_ptr, conv_stage,
+        active_runtime, count, channels, state.indices_ptr if one_row_per_slot else 0, conv_stage,
         int(branches), int(hidden), float(eps),
     )
 
@@ -479,6 +480,7 @@ def run_qwen4_exp_batch_ple_stage(
     eps: float = 1e-6,
     stream: int = 0,
     runtime: HipRuntime | None = None,
+    check: object | None = None,
 ) -> DeviceBuffer:
     """Run one PLE token for every admitted row, one dispatch per stage.
 
@@ -486,6 +488,9 @@ def run_qwen4_exp_batch_ple_stage(
     this call consumes that row-to-slot mapping and never re-uploads or reorders
     it. Row ``r`` reads and shifts only history slot ``slot_ids[r]``. Returns the
     ``[rows, branches, hidden]`` BF16 output buffer owned by ``scratch``.
+
+    With ``check`` the rows are those of a :class:`Qwen4ExpBatchCheck`, several
+    successive ones per request, and the histories stay as they are.
     """
 
     plan = validate_qwen4_exp_batch_ple_stage(
@@ -494,17 +499,20 @@ def run_qwen4_exp_batch_ple_stage(
         norm_query_ptr=norm_query_ptr, norm_conv_ptr=norm_conv_ptr,
         conv_weight_ptr=conv_weight_ptr, rows=rows, branches=branches,
         hidden=hidden, conv_kernel=conv_kernel, dilation=dilation, eps=eps,
-        runtime=runtime,
+        runtime=runtime, one_row_per_slot=check is None,
     )
     run_qwen4_exp_batch_ple_prepare(
         plan, residual_ptr, embedding_ptr, weights, scratch=scratch,
         norm_key_ptr=norm_key_ptr, norm_query_ptr=norm_query_ptr,
         norm_conv_ptr=norm_conv_ptr, stream=stream,
     )
-    run_qwen4_exp_batch_ple_convolution(
-        plan, state=state, scratch=scratch, conv_weight_ptr=conv_weight_ptr,
-        stream=stream,
-    )
+    if check is not None:
+        check.run_ple(plan, scratch, conv_weight_ptr, stream=stream)
+    else:
+        run_qwen4_exp_batch_ple_convolution(
+            plan, state=state, scratch=scratch, conv_weight_ptr=conv_weight_ptr,
+            stream=stream,
+        )
     return run_qwen4_exp_batch_ple_finish(
         plan, residual_ptr, scratch=scratch, stream=stream,
     )
@@ -679,6 +687,7 @@ def _validate(
     dilation: int,
     eps: float,
     runtime: HipRuntime | None,
+    one_row_per_slot: bool = True,
 ) -> tuple[HipRuntime, int, int, Callable[..., None]]:
     """Admit one batch stage call before any dispatch touches the history."""
 
@@ -737,23 +746,24 @@ def _validate(
     ):
         _positive_int(pointer, f"{name}_ptr")
 
-    active = state.active
-    if active is None:
-        raise RuntimeError(
-            "Qwen4Exp batch PLE state has no active rows; call prepare first"
+    if one_row_per_slot:
+        active = state.active
+        if active is None:
+            raise RuntimeError(
+                "Qwen4Exp batch PLE state has no active rows; call prepare first"
+            )
+        if count != active.rows:
+            raise ValueError(
+                f"stage rows {count} does not match the {active.rows} rows prepared on "
+                "the PLE state"
+            )
+        # Re-admit the published row set: this rejects a caller that rewrote the
+        # vector after ``prepare`` and keeps one authoritative rule for the ABI.
+        qwen4_exp_ple_indexed_state_indices(
+            active.indices_host, rows=count, state_slots=state.state_slots
         )
-    if count != active.rows:
-        raise ValueError(
-            f"stage rows {count} does not match the {active.rows} rows prepared on "
-            "the PLE state"
-        )
-    # Re-admit the published row set: this rejects a caller that rewrote the
-    # vector after ``prepare`` and keeps one authoritative rule for the ABI.
-    qwen4_exp_ple_indexed_state_indices(
-        active.indices_host, rows=count, state_slots=state.state_slots
-    )
-    if active.indices.ptr % 8:
-        raise ValueError("state indices must be 8-byte aligned for int64 loads")
+        if active.indices.ptr % 8:
+            raise ValueError("state indices must be 8-byte aligned for int64 loads")
 
     _require_scratch(scratch, count, parsed_branches, parsed_hidden)
     _require_projection_geometry(

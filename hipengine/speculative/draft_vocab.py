@@ -24,6 +24,7 @@ __all__ = [
     "DEFAULT_PREFIX_SIZE",
     "DEFAULT_WINDOW",
     "MTPDraftVocabulary",
+    "common_tokens",
 ]
 
 #: Draft-head rows covered by the fixed prefix, before clipping to the model's
@@ -35,6 +36,19 @@ DEFAULT_EXTRA_CAPACITY = 1024
 
 #: Committed tokens the recent-miss rule looks back over.
 DEFAULT_WINDOW = 32
+
+
+def common_tokens(committed: Sequence[int], vocab_size: int) -> int | None:
+    """How many first tokens of the vocabulary a block drafter should score; ``None`` for all.
+
+    The first rows hold the more common tokens. A draft that is not among them is lost,
+    so text that recently used two others gets the whole vocabulary.
+    """
+
+    if vocab_size <= DEFAULT_PREFIX_SIZE:
+        return None
+    rare = sum(token >= DEFAULT_PREFIX_SIZE for token in committed[-DEFAULT_WINDOW:])
+    return DEFAULT_PREFIX_SIZE if rare < 2 else None
 
 
 def _as_int(value: object, name: str) -> int:

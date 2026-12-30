@@ -51,13 +51,21 @@ class StandalonePackedBackingLease:
             self.token = None
 
 
+def slots_holding(session: object) -> tuple["PackedSlots", ...]:
+    """Every record that lists ``session``: a session can be checked in the slots of another one."""
+
+    return getattr(session, "_held_in_slots", ())
+
+
 @dataclass
 class PackedSlots:
     """What each packed slot holds, and whether a newer copy waits there.
 
     Prefill, decode, verification and graph replay reuse the same slots, so they
     share this one record. A row is listed only once its session has committed
-    it: a rejected or failed speculative row is imported again.
+    it: a rejected or failed speculative row is imported again. A listed session
+    knows of the record, and tells it when it is reset, replaced or rewound:
+    a pool gives the same object to the next request.
     """
 
     sessions: tuple = ()
@@ -95,6 +103,11 @@ class PackedSlots:
         self.kv_rows = tuple(int(rows) for rows in kv_rows)
         if len(self.kv_rows) != len(self.sessions):
             raise ValueError("packed slots need one KV row count per session")
+        for session in self.sessions:
+            attributes = getattr(session, "__dict__", None)
+            if attributes is not None:
+                others = (slots for slots in slots_holding(session) if slots is not self and slots.sessions)
+                attributes["_held_in_slots"] = (self, *others)
         self.tickets = tuple(object() for _ in self.sessions)
         self.linear_current = bool(linear_current)
         self.deferred_layout = deferred_layout

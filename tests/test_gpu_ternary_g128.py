@@ -113,6 +113,33 @@ def test_product(kind, n, k, block):
                     assert np.linalg.norm(y[j] - ref) <= 9e-3 * np.linalg.norm(ref)
 
 
+@pytest.mark.parametrize("kind,n,k,block", [(T3_2, 200, 1536, 512), (T3_2, 70, 7168, 1024), (U9_2, 70, 1536, 512),
+                                           (U9_2, 33, 7168, 1024)])
+@pytest.mark.parametrize("ids", [[2, 0, 2, 1, 2, 2, 0, 2, 3, 2], [1, 1], [0], [0, 2, 3, 1] * 9])
+def test_jobs_that_share_a_matrix_give_the_same_bits(kind, n, k, block, ids):
+    """One to nine uses of a matrix, one matrix that this tier does not hold."""
+    rng = np.random.default_rng(n + len(ids))
+    raw, _dense = matrices(rng, kind, 3, n, k)
+    jobs = len(ids)
+    with Device() as d:
+        job_ids = d.up(np.int32(ids))
+        options = dict(row_scale=d.up(rng.uniform(0.5, 2, (3, n)).astype("f4")), ids=job_ids,
+                       id_map=d.up(np.int32([1, 0, 2, -1])), jobs=jobs, **d.opts)
+        staged, w = d.stage(rng.standard_normal((jobs, k)), rng.choice([-1, 1], k), block), d.up(raw)
+        groups, weight = d.up(np.full((jobs, 4), 7, np.int32)), d.up(rng.uniform(1, 2, jobs).astype("f4"))
+        d.k.ternary_share_jobs(job_ids, groups, jobs, **d.opts)
+        table = d.read(groups, (jobs * 4,), np.int32)
+        runs = [*table[:2 * jobs].reshape(-1, 2).tolist(), *table[2 * jobs:2 * jobs + jobs // 3 * 4].reshape(-1, 4).tolist()]
+        assert sorted(job for run in runs for job in run if job >= 0) == list(range(jobs))
+        assert all(len({ids[job] for job in run if job >= 0}) <= 1 for run in runs)
+        assert (table[2 * jobs + jobs // 3 * 4:] == 7).all()
+        for mode in (dict(job_weight=weight), dict(clamp=16., jobs_per_x=2)):
+            apart, shared = (d.up(np.full((jobs + 1, n), GUARD)) for _ in range(2))
+            d.k.ternary_product(kind, staged, w, apart, n, k, **mode, **options)
+            d.k.ternary_product(kind, staged, w, shared, n, k, groups=groups, **mode, **options)
+            np.testing.assert_array_equal(d.read(shared, (jobs + 1, n), np.uint32), d.read(apart, (jobs + 1, n), np.uint32))
+
+
 def test_a_plain_product_needs_no_ids_or_row_scale():
     rng = np.random.default_rng(1)
     raw, dense = matrices(rng, U27_1, 1, 200, 5632)

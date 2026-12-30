@@ -475,8 +475,10 @@ class PromptLookup:
         self._proposed_tokens += raw_count
         return tuple(tokens[match.start : match.start + raw_count])
 
-    def observe(self, accepted: int) -> None:
+    def observe(self, accepted: int, checked: int | None = None) -> None:
         """Attribute ``accepted`` verified tokens to the pending proposal.
+
+        ``checked`` says that only that many of its first tokens were verified.
 
         The accepted count is recorded once and the pending proposal is cleared,
         so a repeated call cannot double count. ``accepted`` of zero after a
@@ -493,8 +495,13 @@ class PromptLookup:
                 raise ValueError("observe() has no pending proposal to attribute")
             return
         start, proposed = pending
+        if checked is not None:
+            proposed = min(proposed, _as_int(checked, "checked"))
         if kept > proposed:
             raise ValueError("accepted must not exceed the proposed token count")
+        if not proposed:  # None of it was verified, so nothing is known about it.
+            self._pending = None
+            return
         self._pending = None
         self._accepted_tokens += kept
         if start < 0:

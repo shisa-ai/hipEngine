@@ -57,6 +57,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     run_qwen4_exp_dense_qsa_layer,
     run_qwen4_exp_gr_read,
 )
+from hipengine.speculative.draft_policy import COPIED_DRAFTS, ChainPolicy, top_probability
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,9 @@ class Qwen4ExpMTPDraftSnapshot:
 
 class Qwen4ExpGGUFMTPDraftRunner:
     """One request-owned dense MTP draft with model-capacity admission."""
+
+    gives_probabilities = True  # ``propose_chain`` can stop by a depth policy.
+    draft_cost = 1.0  # The time of one draft, in rows of the target: about as long as one on both models.
 
     # QSA ordered sparse-decode prerequisite for the draft layer, published by
     # the target runner's provider at construction (see
@@ -214,7 +218,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
             argmax_blocks * DType.FP32.itemsize,
             argmax_blocks * DType.INT64.itemsize,
             DType.FP32.itemsize,
-            4 * DType.INT64.itemsize,
+            COPIED_DRAFTS * DType.INT64.itemsize,
         )
         self._buffers.extend(malloc(size, runtime=self.runtime) for size in sizes)
 
@@ -628,6 +632,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
             )
             if score_count != self.config.vocab_size:
                 subset_head.remap(self.token_id_buffer.ptr)
+            self._scored_tokens = score_count
             token_id_result = -1
             if capture_token_id:
                 token_host = np.empty(1, dtype=np.int64)
@@ -756,6 +761,15 @@ class Qwen4ExpGGUFMTPDraftRunner:
         else:
             self.forward(tokens[-1], previous if len(tokens) == 1 else hidden[-2], run_head=False)
 
+    def read_checked_tokens(self, tokens: Sequence[int], target_hidden_rows: np.ndarray,
+                            previous_hidden: np.ndarray) -> None:
+        """Read tokens that the target has accepted already, in one pass and with its rows.
+
+        ``previous_hidden`` is the target's row before the first token.
+        """
+
+        self.prime_prompt_chunk(tokens, target_hidden_rows, previous_hidden=previous_hidden)
+
     def prime_prompt_device_chunk(self, token_ids, hidden_buffer, *, previous_hidden,
                                   check_cancelled=None,
                                   total_prompt_tokens: int | None = None) -> np.ndarray:
@@ -779,10 +793,20 @@ class Qwen4ExpGGUFMTPDraftRunner:
         draft_n_max: int,
         target_hidden_seed_ptr: int | None = None,
         compact_output: bool = False,
+        policy: ChainPolicy | None = None,
     ) -> tuple[Qwen4ExpMTPDraftResult, ...]:
+        """Draft up to ``draft_n_max`` tokens; with a policy, only as far as it goes on.
+
+        Under a policy the result holds the drafts worth a check, which may be none. The
+        layer has read the root token and all of them but the last, as without a policy.
+        """
+
         count = int(draft_n_max)
-        if count <= 0 or count > 4:
-            raise ValueError("Qwen4Exp MTP draft_n_max must be in 1..4")
+        most = self.candidate_packet.nbytes // DType.INT64.itemsize
+        if count <= 0 or count > most:
+            raise ValueError(f"Qwen4Exp MTP draft_n_max must be in 1..{most}")
+        if policy is not None and not compact_output:
+            raise ValueError("a depth policy needs compact output")
         if self.position + count > self.max_sequence_length:
             raise ValueError("Qwen4Exp MTP proposal exceeds capacity")
         results: list[Qwen4ExpMTPDraftResult] = []
@@ -803,6 +827,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
             )
         elif hidden is None:
             raise ValueError("Qwen4Exp MTP target hidden seed or device pointer is required")
+        chain = 1.0
+        reach: list[float] = []
         for depth in range(count):
             result = self.forward(
                 token,
@@ -826,7 +852,20 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 stage_totals[name] = stage_totals.get(name, 0.0) + elapsed_ms
             token = result.token_id
             hidden = None if compact_output else result.hidden_seed
-        if compact_output:
+            if policy is not None:
+                chain *= self._draft_probability()
+                reach.append(chain)
+                if not policy.keeps(chain):
+                    count = depth
+                    # The layer read the token before the dropped draft, which nobody checks a draft after.
+                    if depth:
+                        self.trim(self.position - 1)
+                    break
+                if not policy.goes_on(chain, depth + 1):
+                    count = depth + 1
+                    break
+        self.last_proposal_reach, self.last_proposal_runs = tuple(reach[:count]), len(results)
+        if compact_output and count:
             packet = np.empty(count, dtype=np.int64)
             started = time.perf_counter()
             copy_device_to_host(
@@ -843,7 +882,30 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 for index in range(count)
             ]
         self.last_proposal_stage_timings_ms = stage_totals
-        return tuple(results)
+        return tuple(results[:count])
+
+    def propose_likely(self, start_token: int, hidden: np.ndarray, most: int, *,
+                       policy: ChainPolicy | None = None) -> tuple[tuple[int, ...], tuple[float, ...], float]:
+        """Up to ``most`` drafts, the chance of each that it and all before it are right, and what they cost.
+
+        Without a policy there are exactly ``most``, as sure as whoever asked for them.
+        """
+
+        if policy is not None:
+            most = min(most, policy.max_drafts)
+        drafts = self.propose_chain(
+            start_token=start_token, target_hidden_seed=hidden, draft_n_max=most, compact_output=True, policy=policy)
+        cost = self.last_proposal_runs * self.draft_cost
+        return (tuple(draft.token_id for draft in drafts),
+                self.last_proposal_reach if policy is not None else (1.0,) * len(drafts), cost)
+
+    def _draft_probability(self) -> float:
+        """The probability of the last draft, from the best score of every vocabulary block."""
+
+        maxima = np.empty(lm_head_argmax_stage1_blocks(self._scored_tokens), dtype=np.float32)
+        copy_device_to_host(
+            host_array_ptr(maxima), self.argmax_block_values, maxima.nbytes, runtime=self.runtime)
+        return top_probability(maxima)
 
     def propose_lookup_chain(
         self, *, start_token: int, target_hidden_seed: np.ndarray,

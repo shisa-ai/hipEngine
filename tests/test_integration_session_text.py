@@ -167,6 +167,34 @@ def test_a_new_model_reuses_its_prompts(made):
         assert read == [len(p) + 11 - cached(o) for p, o in zip(PROMPTS, outputs, strict=True)]
 
 
+def test_a_session_that_drafts_by_itself_reports_each_request(made, monkeypatch):
+    """Every check of three rows here serves its own token and one accepted draft."""
+
+    def step(self, token):
+        if self.ahead:
+            self.stats["accepted"] += 1
+        else:
+            self.stats["drafts"] += 1
+            self.stats["verified_rows"] += 3
+        self.ahead = not self.ahead
+        return self.prefill_chunk([token], logits=True, check=None)
+
+    for session in (Paged, Resident):
+        monkeypatch.setattr(session, "step", step)
+        monkeypatch.setattr(session, "ahead", False, raising=False)
+        monkeypatch.setattr(session, "stats", property(
+            lambda self: self.__dict__.setdefault("counts", {"drafts": 0, "verified_rows": 0, "accepted": 0})))
+    config = ServerConfig(model="unused", served_model_name="new", backend="fake_backend", quant="fake_quant",
+                          eager_load=False, startup_chat_smoke=False, startup_scratch_probe=False)
+    with llm() as one, TestClient(create_app(config, llm=one)) as client:
+        for _ in range(2):
+            usage = client.post("/v1/completions", json=dict(
+                model="new", prompt="Hello there", max_tokens=9, temperature=0)).json()["usage"]
+            details = usage["completion_tokens_details"]
+            assert usage["completion_tokens"] == 9
+            assert (details["accepted_prediction_tokens"], details["rejected_prediction_tokens"]) == (4, 4)
+
+
 def test_a_closed_model_answers_nothing(made):
     with llm() as one:
         one.generate_detailed(["Hello there"], SamplingParams(max_tokens=2, temperature=0))

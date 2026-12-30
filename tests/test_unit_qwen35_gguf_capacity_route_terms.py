@@ -325,7 +325,7 @@ def test_bf16_mtp_prices_verify_rows_and_scales_with_width(monkeypatch) -> None:
     assert c4["speculative_bytes_resolver"](32_768) > wide
 
 
-@pytest.mark.parametrize("capacity,extra_rows", [(1, 2), (2, 0), (8, 0)])
+@pytest.mark.parametrize("capacity,extra_rows", [(1, 4), (2, 0), (8, 0)])
 def test_default_mtp_prices_adaptive_rows_only_beyond_packed_width(monkeypatch, capacity, extra_rows):
     generator = _route_generator(monkeypatch)
     runner = _dense_27b_runner()

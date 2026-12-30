@@ -250,14 +250,11 @@ def plan_nemochonk_vision_tensors(
 
 
 def read_nemochonk_vision_tensor(info: TensorInfo) -> np.ndarray:
-    """Read one vision tensor as contiguous float32."""
+    """Read one vision tensor as contiguous float32, or as uint16 bits if it is stored as BF16."""
 
     payload = read_tensor_storage_bytes(info)
     if info.dtype == "BF16":
-        bits = np.frombuffer(payload, dtype=np.uint16)
-        return np.ascontiguousarray(
-            bf16_bits_to_float32(bits).reshape(info.shape), dtype=np.float32
-        )
+        return np.frombuffer(payload, dtype=np.uint16).reshape(info.shape)
     if info.dtype == "F32":
         return np.ascontiguousarray(
             np.frombuffer(payload, dtype=np.float32).reshape(info.shape), dtype=np.float32
@@ -314,7 +311,6 @@ def expected_nemochonk_mtp_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, 
         shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
         plan.update(
             {
-                "mtp.layers.0.mlp.shortcut_norm.weight": ("f32", (hidden,)),
                 "mtp.layers.0.mlp.gate.weight": ("bf16", (spec.num_experts, hidden)),
                 "mtp.layers.0.mlp.router_biases": ("f32", (spec.num_experts,)),
                 "mtp.layers.0.mlp.routed_expert_down_proj.weight": ("bf16", (latent, hidden)),
@@ -346,6 +342,8 @@ def expected_nemochonk_mtp_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, 
                 ),
             }
         )
+        if mtp.shortcut_moe:
+            plan["mtp.layers.0.mlp.shortcut_norm.weight"] = ("f32", (hidden,))
     else:
         inter = spec.intermediate_size
         plan.update(

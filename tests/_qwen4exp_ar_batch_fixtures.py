@@ -61,7 +61,7 @@ class FakeC1Runner:
             token_id=sum(self.prompt_ids) % 50 + self.bias,
             logits=logits,
             hidden_seeds=(),
-            hidden_seed=None,
+            hidden_seed=np.zeros(1, dtype=np.float32) if kwargs.get("capture_hidden_seeds") else None,
         )
 
     def prefill(self, tokens, **kwargs):
@@ -104,9 +104,14 @@ class FakeBatchRunner:
 
     def __init__(
         self, resident=None, *, state_slots, max_positions, backend=None, runtime=None,
-        pool_blocks=None, graph_segments=True, storage=None,
+        pool_blocks=None, graph_segments=True, storage=None, check_rows=0,
     ):
         del graph_segments
+        self.check_rows = int(check_rows)
+        self.check_calls = []  # One list of (slot, tokens) per check.
+        self.commits = []  # What each check kept, None if it was discarded.
+        self.fail_next_check = self.fail_next_commit = self.on_check = None
+        self._checking = None
         self.storage = storage
         self.resident = resident
         self.state_slots = int(state_slots)
@@ -247,6 +252,52 @@ class FakeBatchRunner:
             logits=logits,
         )
 
+    def answer(self, slot, tokens):
+        """The target's token after each row of a check. By default it agrees with every draft."""
+
+        return (*tokens[1:], int(tokens[-1]) + 1)
+
+    def check(self, requests, *, taps=(), capture_logits=False, capture_hidden=False):
+        assert self._checking is None and requests
+        assert sum(len(tokens) for _, _, tokens in requests) <= self.check_rows
+        for slot, owner, _ in requests:
+            if self._owners[slot] != owner:
+                raise RuntimeError(f"slot {slot} is owned by request {self._owners[slot]}, not {owner}")
+        self.check_calls.append([(slot, tuple(tokens)) for slot, _, tokens in requests])
+        self._checking = [(slot, len(tokens)) for slot, _, tokens in requests]
+        if self.fail_next_check is not None:
+            error, self.fail_next_check = self.fail_next_check, None
+            raise error
+        first, answers = [], []
+        for (slot, _, tokens), tap in zip(requests, taps or [None] * len(requests), strict=True):
+            first.append(len(answers))
+            answers += self.answer(slot, tuple(tokens))
+            for layer, callback in (tap or {}).items():
+                callback(0x1000 * (layer + 1), len(tokens), 0)
+        if self.on_check is not None:
+            self.on_check()
+        logits = np.zeros((len(answers), VOCAB), dtype=np.float32)
+        logits[np.arange(len(answers)), np.asarray(answers) % VOCAB] = 1.0
+        return SimpleNamespace(
+            first=tuple(first), tokens=np.asarray(answers, dtype=np.int64),
+            logits=logits if capture_logits else None,
+            hidden=np.arange(len(answers), dtype=np.float32)[:, None] if capture_hidden else None)
+
+    def commit_check(self, kept):
+        checking, self._checking = self._checking, None
+        assert len(kept) == len(checking) and all(1 <= n <= rows for n, (_, rows) in zip(kept, checking))
+        if self.fail_next_commit is not None:
+            error, self.fail_next_commit = self.fail_next_commit, None
+            raise error
+        self.commits.append(tuple(kept))
+        for count, (slot, _) in zip(kept, checking):
+            self._positions[slot] += count
+
+    def discard_check(self):
+        if self._checking is not None:
+            self.commits.append(None)
+        self._checking = None
+
     def _malform(self, decoded, logits):
         mode = self.malformed
         if mode == "short_tokens":
@@ -288,6 +339,9 @@ class FakeDraft:
         self.position = 0
         self.closed = False
         self.primed = []
+        self.read = []  # Tokens that shared cycles gave it to read later.
+        self.chain = lambda start, most: tuple(start + 1 + i for i in range(most))
+        self.likely, self.draft_cost = 1.0, 1.0
 
     def reset(self):
         self.position = 0
@@ -305,6 +359,24 @@ class FakeDraft:
     def restore(self, snapshot):
         self.position = int(snapshot.position)
 
+    def propose_likely(self, start_token, hidden, most, *, policy=None):
+        assert hidden is not None
+        tokens = tuple(self.chain(start_token, most))
+        self.position += max(1, len(tokens))  # The root, and all drafts but the last.
+        return tokens, tuple(self.likely ** (i + 1) for i in range(len(tokens))), 1.0
+
+    def forward(self, token, hidden, **kwargs):
+        self.position += 1
+
+    def trim(self, position):
+        assert position <= self.position
+        self.position = int(position)
+
+    def read_checked_tokens(self, tokens, hidden_rows, previous_hidden):
+        assert len(tokens) == len(hidden_rows) and previous_hidden is not None
+        self.read.append(tuple(tokens))
+        self.position += len(tokens)
+
     def close(self):
         self.closed = True
 
@@ -312,7 +384,8 @@ class FakeDraft:
 class FakeMTPProvider:
     """One root token per request, then a finished iterator."""
 
-    candidate_budget = 2
+    candidate_budget = max_drafts = 2
+    chooses_depth = False
     root_token = 21
 
     def __init__(self):
@@ -322,6 +395,9 @@ class FakeMTPProvider:
 
     def close(self):
         self.draft.close()
+
+    def capabilities(self):
+        return {}
 
     def _validate_sampling(self, request):
         del request

@@ -11,11 +11,13 @@ from typing import Any
 from hipengine.kvcache import resolve_prefix_cache_mode
 from hipengine.server.config import ServerConfig, _LOGGER, _server_model_identity
 from hipengine.server.engine_probes import (
-    _configured_provider_is_loaded,
+    _independent_provider,
+    _independent_provider_is_loaded,
     _engine_speculative_mtp_callable,
     _engine_speculative_mtp_serving_capability,
     _engine_supports_speculative_mtp,
     _provider_is_automatic,
+    _provider_max_active_requests,
 )
 from hipengine.server.metrics import _nested_mapping
 from hipengine.server.metrics_collection import (
@@ -195,12 +197,25 @@ def _parse_visible_devices(value: str | None) -> list[str]:
 
 def _prepared_context_tokens(engine: Any) -> int | None:
     session = _resident_session_for_engine(engine)
-    if session is None:
-        return None
-    value = getattr(session, "max_sequence_length", None)
-    if value is None:
-        return None
-    return max(1, int(value))
+    if session is not None:
+        value = getattr(session, "max_sequence_length", None)
+        if value is not None:
+            return max(1, int(value))
+    # Generators that own their context publish it either as the serving
+    # ``max_sequence_length`` (SessionTextGenerator) or as ``context_length``
+    # when they size it themselves from free memory and the checkpoint limit.
+    # The resident session above wins: a generator's ``context_length`` can be
+    # the model maximum while the pinned serving context is smaller.
+    generator = getattr(engine, "_text_generator", None)
+    for owner in (generator, getattr(generator, "_resident_model_runner", None)):
+        if owner is None:
+            continue
+        value = getattr(owner, "max_sequence_length", None)
+        if value is None:
+            value = getattr(owner, "context_length", None)
+        if value is not None:
+            return max(1, int(value))
+    return None
 
 
 def _format_bytes(value: int) -> str:
@@ -538,10 +553,11 @@ def _speculation_startup_text(
     its provenance is not a measurement on this cell.
     """
 
-    if _configured_provider_is_loaded(config, engine):
-        use = ("default when idle" if _provider_is_automatic(engine)
-               else 'per request, "speculative": true')
-        return f"{config.speculative_provider} ({use})"
+    if _independent_provider_is_loaded(config, engine):
+        limit = _provider_max_active_requests(engine)
+        use = ('per request, "speculative": true' if not _provider_is_automatic(engine)
+               else f"default for up to {limit} requests at once" if limit > 1 else "default when idle")
+        return f"{_independent_provider(config, engine)} ({use})"
     if not capability["serving_route"]:
         return f"MTP unavailable (policy {config.speculative_mtp_serving})"
     plan = _engine_speculative_mtp_serving_capability(engine)

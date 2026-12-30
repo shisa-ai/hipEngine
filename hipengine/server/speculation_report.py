@@ -19,7 +19,8 @@ from hipengine.generation import (
 from hipengine.generation.speculative_controls import SESSION_CONTROL
 from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
-    _configured_provider_is_loaded,
+    _independent_provider,
+    _independent_provider_is_loaded,
     _engine_speculative_capabilities,
     _engine_speculative_mtp_serving_capability,
     _engine_supports_speculative_mtp,
@@ -197,14 +198,14 @@ def _speculative_provider_capability(
 ) -> dict[str, Any]:
     """Describe the generic provider and whether ordinary requests use it."""
 
-    configured = config.speculative_provider is not None
-    supported = _configured_provider_is_loaded(config, engine)
+    provider = _independent_provider(config, engine)
+    supported = _independent_provider_is_loaded(config, engine)
     resolved_budget = _effective_speculative_candidate_budget(config, engine=engine)
     payload: dict[str, Any] = {
-        "configured": bool(configured),
+        "configured": provider is not None,
         "serving_route": bool(supported),
         "request_field": "speculative",
-        "configured_provider": config.speculative_provider,
+        "configured_provider": provider,
         "policy": "explicit_only",
         "default_enabled": False,
         "streaming_compatible": bool(
@@ -227,7 +228,7 @@ def _speculative_provider_capability(
             "configured": True,
             "serving_route": True,
             "request_field": "speculative",
-            "configured_provider": config.speculative_provider,
+            "configured_provider": provider,
             "policy": "automatic" if automatic else "explicit_only",
             "default_enabled": automatic,
             "streaming_compatible": _engine_supports_speculative_streaming(engine),

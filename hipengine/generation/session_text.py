@@ -38,6 +38,7 @@ class TextSession:
     rows = None  # The most tokens of one ``prefill_chunk``, if there is a limit.
     position = 0
     held_tokens = (np.empty(0, np.int64), None)  # Those whose rows are still there. Only if it ``stays``.
+    stats = None  # If it drafts by itself, running counts: ``drafts`` checked, ``verified_rows``, ``accepted``.
 
     def resume(self, tokens, tags):
         """The state after ``tokens`` is in place. Go on from there, also if more has been read."""
@@ -270,6 +271,7 @@ class SessionTextGenerator:
                 if not hasattr(session, "set_media"):
                     raise NotImplementedError(f"{self.family} images need the device session; this request uses the host session")
                 session.set_media(media)
+            before = dict(getattr(session, "stats", None) or {})
             logits, run = self._prefill_reusing(session, ids, media, check=check)
             state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)
@@ -325,5 +327,17 @@ class SessionTextGenerator:
             telemetry=GenerationTelemetry(
                 decode_state=DecodeState(prompt_tokens=len(ids), generated_tokens=len(state.generated_tokens),
                                          step_index=len(state.generated_tokens)),
-                event="generation_complete", diagnostics={"prefix_cache": run.diagnostics()}),
+                event="generation_complete",
+                diagnostics={"prefix_cache": run.diagnostics(), **_draft_diagnostics(session, before)}),
         )
+
+
+def _draft_diagnostics(session, before):
+    """What the drafts of one request did, for a session that makes them itself and counts them in ``stats``."""
+    stats = getattr(session, "stats", None)
+    if not stats:
+        return {}
+    cycles, rows, accepted = (stats[name] - before[name] for name in ("drafts", "verified_rows", "accepted"))
+    # Each check of drafts serves one token of its own and the accepted ones.
+    return {"specdec2_mtp2": {"cycles": cycles, "generated_draft_tokens": rows - cycles,
+                              "accepted_draft_tokens": accepted, "mtp_output_tokens": cycles + accepted}}

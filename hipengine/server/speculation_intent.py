@@ -15,6 +15,7 @@ from typing import Any
 from hipengine.server.config import ServerConfig, _SPECULATIVE_MTP_THINKING_MODES
 from hipengine.server.engine_probes import (
     _engine_supports_speculative_mtp,
+    _independent_provider,
     _mtp_provider_verifies_thinking_budget,
 )
 from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
@@ -112,7 +113,8 @@ def _speculation_intent(
     mtp = _request_speculative_mtp_enabled(request)
     if provider and mtp:
         raise _bad_field("speculative", "speculative and speculative_mtp cannot both be enabled")
-    if provider and config.speculative_provider is None and _engine_supports_speculative_mtp(engine):
+    independent = _independent_provider(config, engine)
+    if provider and independent is None and _engine_supports_speculative_mtp(engine):
         # ``speculative: true`` is the generic client spelling. With no separate
         # provider configured it asks for the model's own MTP route, on the
         # same terms as ``speculative_mtp: true``.
@@ -125,7 +127,7 @@ def _speculation_intent(
                 "speculative", f"speculative provider {provider_name!r} is not configured on this server",
             )
         mtp, provider = True, None
-    elif provider is False and config.speculative_provider is None:
+    elif provider is False and independent is None:
         # The same spelling turns it off: there is nothing else it could mean.
         if mtp:
             raise _bad_field(

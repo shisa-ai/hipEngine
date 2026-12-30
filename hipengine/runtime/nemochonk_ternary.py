@@ -3,7 +3,8 @@
 Attention, dense, shared and expert matrices stay in their packed GGUF formats.
 So does the Q6_K embedding. The Q6_K head is uploaded twice: packed for a few
 rows of logits, and as BF16 for the greedy screen and larger batches. Weights the
-release stores as BF16 values are uploaded as BF16.
+release stores as BF16 values are uploaded as BF16. A draft head keeps its MXFP4
+experts; its matrices are BF16 for prompts and 4-bit for drafting.
 """
 from __future__ import annotations
 
@@ -20,12 +21,16 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_embedding import (
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     build_gguf_q6_k_t16_gemv, gguf_q6_k_t16_gemv_decode_bf16_f32_out, gguf_q6_k_t16_gemv_rowtile_bf16_f32_out)
 from hipengine.kernels.hip_gfx1151 import ternary_g128
+from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
 from hipengine.kernels.hip_gfx1151.nemochonk_expand import nemochonk_bf16_tile_product_packed
+from hipengine.kernels.hip_gfx1151.nemochonk_lowp import build_nemochonk_lowp, nemochonk_pack_g32
 from hipengine.loading.nemochonk import float32_to_bf16_bits
 from hipengine.loading.nemochonk_gguf import EXPERT_STACKS, NemochonkGGUFWeights
 from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.quant.gguf_t16 import GGUF_Q6_K_T16_BLOCK_BYTES, GGUF_T16_COLS, repack_gguf_q6_k_tile16
-from hipengine.runtime.nemochonk_device import NemochonkDeviceError, NemochonkDeviceWeights, _pread_into
+from hipengine.quant.mxfp import split_gguf_mxfp4
+from hipengine.runtime.nemochonk_device import (
+    NemochonkDeviceError, NemochonkDeviceWeights, _lowp_trunk_bits, _pread_into)
 
 # Largest prompt batch; longer prompts run in several.
 _MAX_BATCH = 4096
@@ -64,7 +69,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
     """Uploads ``NemochonkGGUFWeights`` and runs its packed products."""
 
     def __init__(self, host: NemochonkGGUFWeights, *, target_arch: str = "gfx1151", runtime=None, allocator=None,
-                 progress: bool = False) -> None:
+                 progress: bool = False, use_lowp_trunk: bool = False) -> None:
         self.host = host
         self._matrices: dict[int, _Matrix] = {}
         self._experts: dict[int, dict[str, _Experts]] = {}
@@ -72,7 +77,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         self._shapes: dict[int, tuple[int, int]] = {}
         self._reserved = 0
         super().__init__(host.spec, host, target_arch=target_arch, runtime=runtime, allocator=allocator,
-                         progress=progress)
+                         progress=progress, use_lowp_trunk=use_lowp_trunk)
 
     # -- loading -----------------------------------------------------------
     def _load(self) -> None:
@@ -100,6 +105,8 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
             self._put_f32("final_read", "model.wide_residual_readout.read_logit")
             for block in spec.blocks:
                 self._load_block(block, names)
+            if spec.mtp is not None:
+                self._load_mtp()
         finally:
             self.runtime.host_free(self._staging)
             for fd in self._files.values():
@@ -110,7 +117,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
     def reserve(self, max_tokens: int) -> int:
         spec, tokens = self.spec, min(max_tokens, _MAX_BATCH)
         if tokens > self._reserved:
-            for key in ("ternary.staged", "ternary.hidden", "ternary.inputs", "ternary.weights"):
+            for key in ("ternary.staged", "ternary.hidden", "ternary.groups", "ternary.inputs", "ternary.weights"):
                 if key in self.ptrs:
                     self.allocator.free(self.ptrs.pop(key))
             inputs = max((shape[1] for shape in self._shapes.values()), default=512)
@@ -120,6 +127,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                 pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
             self._hidden = self._alloc(
                 "ternary.hidden", _ROUTED_TOKENS * spec.num_experts_per_tok * spec.expert_hidden_dim * 4)
+            self._groups = self._alloc("ternary.groups", _ROUTED_TOKENS * spec.num_experts_per_tok * 4 * 4)
             if tokens >= _BF16_ROWS:
                 self._inputs = self._alloc("ternary.inputs", -(-tokens // 128) * 128 * inputs * 2)
                 self._weights = self._alloc("ternary.weights", max(n * k for n, k in self._shapes.values()) * 2)
@@ -170,6 +178,69 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                           ("shared_w1", "shared_experts.w1"), ("shared_w2", "shared_experts.w2")):
             self._put_packed(f"b{b}.{key}", [f"{mlp}.{leaf}.weight"])
         self._experts[b] = {projection: self._put_experts(b, projection) for projection in EXPERT_STACKS}
+
+    def _load_mtp(self) -> None:
+        mtp, layer = self.spec.mtp, "mtp.layers.0"
+        attn, idx, mlp = f"{layer}.self_attn", f"{layer}.self_attn.indexer", f"{layer}.mlp"
+        for key, name in (("norm_e", "mtp.norm_e.weight"), ("norm_h", "mtp.norm_h.weight"), ("norm", "mtp.norm.weight"),
+                          ("attn_norm", f"{layer}.input_layernorm.weight"),
+                          ("ffn_norm", f"{layer}.post_attention_layernorm.weight"),
+                          ("idx_q_norm_w", f"{idx}.q_input_norm.weight"), ("idx_q_norm_b", f"{idx}.q_input_norm.bias"),
+                          ("idx_k_norm_w", f"{idx}.k_norm.weight"), ("idx_k_norm_b", f"{idx}.k_norm.bias"),
+                          ("router_bias", f"{mlp}.router_biases"), ("routed_norm", f"{mlp}.routed_expert_norm.weight"),
+                          *([("shortcut_norm", f"{mlp}.shortcut_norm.weight")] if mtp.shortcut_moe else [])):
+            self._put_f32(f"mtp.{key}", name)
+        for key, *names in (("linear", "mtp.linear"), ("qkv", f"{attn}.wq", f"{attn}.wk", f"{attn}.wv"),
+                            ("o_proj", f"{attn}.o_proj"), ("idx_wq_b", f"{idx}.wq_b"),
+                            ("idx_wk_weights", f"{idx}.wk", f"{idx}.weights_proj"), ("gate_w", f"{mlp}.gate"),
+                            ("routed_down", f"{mlp}.routed_expert_down_proj"),
+                            ("routed_up", f"{mlp}.routed_expert_up_proj"),
+                            ("shared_w1", f"{mlp}.shared_experts.w1"), ("shared_w2", f"{mlp}.shared_experts.w2")):
+            self._put_draft_matrix(f"mtp.{key}", [self.host.names[f"{name}.weight"] for name in names])
+        glue = NemochonkGlue(self.target_arch, runtime=self.runtime)
+        for projection in EXPERT_STACKS:
+            self._put_mxfp4(glue, f"mtp.expert_{projection}", self.host.names[f"{mlp}.experts.{projection}.weight"])
+
+    def _put_draft_matrix(self, key: str, names: list[str]) -> None:
+        """BF16 matrices stacked by row, with a low-bit copy for a few rows at a time."""
+        shapes = [self.host.tensors[name][1].shape for name in names]
+        rows, width = sum(shape[0] for shape in shapes), shapes[0][1]
+        ptr, done = self._alloc(key, rows * width * 2), 0
+        for name in names:
+            done += self._copy(name, ptr + done)
+        bits = _lowp_trunk_bits(key)
+        if not self.use_lowp_trunk or bits is None or rows % 32 or width % 128 or min(rows, width) < 128:
+            return
+        codes = self._alloc(f"{key}.lowp_codes", rows * width * bits // 8)
+        scales = self._alloc(f"{key}.lowp_scales", rows * (width // 32) * 2)
+        nemochonk_pack_g32(ptr, codes, codes + rows * width // 2 if bits > 4 else 0, scales, rows, width, bits=bits,
+                           runtime=self.runtime, library=build_nemochonk_lowp(self.target_arch))
+        self.runtime.stream_synchronize(0)
+        self._lowp_by_bf16_ptr[ptr] = (bits, codes, scales)
+
+    def _put_mxfp4(self, glue: NemochonkGlue, key: str, name: str) -> None:
+        raw, (count, rows, width) = self.host.storage(name), self.host.tensors[name][1].shape
+        weights = self._alloc(key, count * rows * width // 2)
+        scales = self._alloc(f"{key}_scale", count * rows * width // 32)
+        with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+            for expert, parts in enumerate(pool.map(lambda e: split_gguf_mxfp4(raw[e]), range(count))):
+                for ptr, part in zip((weights, scales), parts, strict=True):
+                    self.runtime.memcpy(ptr + expert * part.nbytes, part.ctypes.data, part.nbytes,
+                                        HipMemcpyKind.HOST_TO_DEVICE)
+        self._repack_expert_bank(glue, key, count, rows, width // 2)
+
+    def _lm_head_chunks(self, step: int):
+        name = self.host.names["lm_head.weight"]
+        raw, info = self.host.storage(name), self.host.tensors[name][1]
+        if name in self.host.rotations.blocks:
+            raise NemochonkDeviceError(f"rotated {name} is not supported")
+
+        def decode(at: int) -> tuple[int, np.ndarray]:
+            values = dequantize_gguf_data(np.asarray(raw[at:at + step]), info.ggml_type)
+            return at, np.ascontiguousarray(float32_to_bf16_bits(np.asarray(values, np.float32)))
+
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            yield from pool.map(decode, range(0, info.shape[0], step))
 
     def _put(self, key: str, values: np.ndarray) -> int:
         values = np.ascontiguousarray(values)
@@ -336,6 +407,9 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                                    **options)
         if tokens <= _ROUTED_TOKENS:
             routed = dict(ids=ws["router_ids"], jobs=pairs, **options)
+            if tokens > 1:  # Neighbouring tokens of one text repeat a third of their experts and more.
+                ternary_g128.ternary_share_jobs(ws["router_ids"], self._groups, pairs, **options)
+                routed.update(groups=self._groups, jobs_per_row=routes)
             for tier in up.tiers:
                 ternary_g128.ternary_product(tier.kind, self._staged, tier.weight, self._hidden, inner, latent,
                                              row_scale=tier.scale, id_map=tier.id_map, jobs_per_x=routes, clamp=clamp,

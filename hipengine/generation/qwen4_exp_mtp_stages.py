@@ -202,6 +202,7 @@ def prepare_proposal(
     draft_n_max: int,
     compact_output: bool = False,
     lookup_candidates: Sequence[int] = (),
+    policy: Any = None,
 ) -> Qwen4ExpMTPProposal:
     """Prepare one draft chain. Performs no target work.
 
@@ -226,6 +227,7 @@ def prepare_proposal(
         rows = draft_runner.propose_chain(
             start_token=root, target_hidden_seed=target_hidden_seed,
             draft_n_max=budget, compact_output=bool(compact_output),
+            **({} if policy is None else {"policy": policy}),
         )
     return Qwen4ExpMTPProposal(
         start_position=start,

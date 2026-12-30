@@ -147,6 +147,15 @@ def test_catalog_resolves_the_prepared_context_under_auto() -> None:
     prepared = _Engine(_session=SimpleNamespace(max_sequence_length=131072))
     assert _offering(prepared, max_context_tokens=None)["limits"]["contextWindow"] == 131072
 
+    # Generators that size their own context from free memory and the
+    # checkpoint's limit publish it as ``context_length``, with no resident
+    # session exposing ``max_sequence_length``.
+    auto_sized = _Engine(_text_generator=SimpleNamespace(context_length=65536))
+    assert _offering(auto_sized, max_context_tokens=None)["limits"] == {
+        "contextWindow": 65536,
+        "maxOutputTokens": 65536,
+    }
+
 
 @pytest.mark.parametrize(
     ("engine", "readiness"),

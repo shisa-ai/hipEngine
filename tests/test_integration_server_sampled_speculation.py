@@ -30,7 +30,7 @@ class ResidentLLM(_SpeculativeFakeLLM):
         from hipengine.generation.engine_service import EngineService
         self.api = EngineService(api, idle_wait_seconds=0)
         self._text_generator = self.api
-        self.speculative_provider = 'qwen4_exp_mtp'
+        self.speculative_provider = self.independent_speculative_provider = 'qwen4_exp_mtp'
 
     def _get_text_generator(self):
         return self.api

@@ -23,10 +23,10 @@ does not make an arbitrary target and draft checkpoint compatible.
 | Provider | Target and scope |
 | --- | --- |
 | `dflash` | [Muse Glimmer 30B and 1.5](API.md#muse-glimmer-prefix-reuse) with a matching draft file, BF16 cache and greedy sampling. Use `dflash` for the 1.5 DFlash2 file too. [Laguna](campaigns/LAGUNA.md) uses its own drafter. |
-| `dflash2` | [Qwen3.8-27B `Q4_K_M` GGUF](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) with its DFlash2 drafter on `hip_gfx1151`. Serves ordinary requests by default, one at a time. |
+| `dflash2` | [Qwen3.8-27B `Q4_K_M` GGUF](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) with its DFlash2 drafter on `hip_gfx1151`. Serves ordinary requests by default, up to four at a time. |
 | `dspark` | [Inkling 2 Mini GGUF](model-cards/MODEL-INKLING2-MINI.md), both AMD backends. Keep verification non-streaming. |
 | `dspine`, `eagle4` | Qwen3.5 `Q4_K_M` GGUF on `hip_gfx1151`, with a compatible feature drafter for greedy generation. |
-| `qwen4_exp_dflash2` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md#artifact) with a matching DFlash2 GGUF on `hip_gfx1100` only. |
+| `qwen4_exp_dflash2` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md#artifact) with a matching DFlash2 GGUF, on both AMD backends. Used without options on `gfx1151`, and on `gfx1100` where the target has no MTP head. |
 | `qwen4_exp_mtp` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) with an explicit matching head. Do not infer a speedup from the presence of the head. |
 
 See the [server examples](API.md) for configuration and request bodies. The
@@ -159,13 +159,15 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151 | bf16 | 1–8 active requests, depth 1–3 | greedy_fast, processed_argmax, sampled | No: mixed batches can be slower than AR | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most two run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
 MTP/target hidden rows and verification logits on the device, perform row
-argmax in a split GPU kernel, and adapt the candidate depth between the
-checkpoint depth 3 and depth 1 from recent draft acceptance; sampled and
+argmax in a split GPU kernel. A lone request drafts up to five tokens, as long
+as the head is sure of them, and copies up to seven where text repeats
+([Drafting](reference/DRAFTING.md)). Several requests share a depth between 3
+and 1, chosen from recent draft acceptance. Sampled and
 processed-argmax requests keep host logits for their sampler. Short
 real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
 and sampled 16-token requests. At widths 4–7, a row can revert to AR if

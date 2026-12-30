@@ -178,7 +178,10 @@ checks. It teacher-forces both profiles through the gold answers in
 output defines the gold) and the long retrieval suite, then applies the limits above. Exit status 0 is a
 pass. A `--limit` run is a harness smoke test, not a gate result. Ownership and
 the rest of the task battery are not covered by the tool; the report lists them
-under `not_covered`.
+under `not_covered`. [`scripts/model_evals.py`](../scripts/model_evals.py) is the
+clearing command for the battery's tool calls, code, math and instructions,
+including Japanese ones: run it against a `strict` and a `production` server,
+then `compare` ([how](reference/MODEL-EVALS.md)).
 
 ```bash
 uv run python scripts/quality_gate.py --model <gguf path> --output <report.json>
