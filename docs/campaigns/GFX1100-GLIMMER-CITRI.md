@@ -619,6 +619,8 @@ The control, 52-extra and 104-extra graphs had identical original dispatches. De
 
 Stage times include normalization, rotary and cache writes from warm HIP `code` traces. The [W7900 generation runs](#reproduce-the-uncached-hipengine-workload) reproduced all 42 timed outputs and 1,179 rounds per arm. With the key wave, decode saved 0.083 ms per round. The compiled kernel waited for the value loads before loading the key.
 
+A second rotation on the same W7900 replaced the four striped transfers with one 64-bit transfer per lane. Against 43.620 s for the original row writer, [copying before normalization](../../benchmarks/experiments/2026-12-30-glimmer-value-wide-88QP3ILZHazK.md) took 43.512 s (0.256% paired gain). [Delaying the store](../../benchmarks/experiments/2026-12-30-glimmer-value-delayed-CpSMSLSeApql.md) removed the wait before loading the key but took 43.521 s (0.231%). Both variants passed 296 operator cases, including value pointers shifted by two, four and six bytes. Neither met the timing floor. Keep the row writer.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
