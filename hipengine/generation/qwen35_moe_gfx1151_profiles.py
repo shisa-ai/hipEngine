@@ -13,7 +13,8 @@ chain, and no rowtile.
 The ``production`` profile is the incumbent measured package route: the
 cooperative persistent F32 router, direct c2 with the package-floor (rows >= 4)
 Q8T16 rowtile policy, and the strict selection as the rollback key for every
-scope. The cooperative router is a fused ``router_topk_split_shared`` kernel
+scope. Eight-row verification reuses Q8 weights across rows without changing
+how each dot product is summed. The cooperative router is a fused ``router_topk_split_shared`` kernel
 that replaces the base ``router_logits`` chain, so the manifest records the
 ``router_logits`` family selection for both profiles and binds the fused route
 through the evidence artifact and the cold-path binder.
@@ -122,11 +123,28 @@ def _pack8_selection(*, production: bool) -> VariantSelection:
     )
 
 
+def _verify_selections(*, production: bool) -> tuple[VariantSelection, ...]:
+    """Full eight-row Q8 tiles and the per-row kernels with the same summation order."""
+    from hipengine.kernels.backends import backend_package_capability
+
+    tiles = backend_package_capability(QWEN36_GGUF_BACKEND, "GGUF_Q8_T16_VERIFY_ROWTILE8")
+    selections = []
+    for arity, shape in (("dual", (2048, 8192, 4096)), ("triple", (2048, 8192, 512, 512))):
+        reference = f"t16_{arity}_gemv_decode_bf16_bf16_out"
+        selections.append(_selection(
+            layer="linear", scope=f"verify_rows8_{arity}", registry_quant="gguf_q8_0_t16_v1",
+            selected_variant=tiles[shape] if production else reference,
+            strict_fallback_variant=reference,
+        ))
+    return tuple(selections)
+
+
 def _strict_selections() -> tuple[VariantSelection, ...]:
     """Fully-exact/unfused baseline: base F32 router, exact decode, no rowtile."""
 
     return (
         _pack8_selection(production=False),
+        *_verify_selections(production=False),
         _selection(
             layer="router_logits",
             scope="c1_router",
@@ -168,6 +186,7 @@ def _production_selections() -> tuple[VariantSelection, ...]:
     gdn_strict = strict[("linear_attn_chain_conv_decode", "gdn_chain")]
     return (
         _pack8_selection(production=True),
+        *_verify_selections(production=True),
         _selection(
             layer=router_strict.layer,
             scope=router_strict.scope,

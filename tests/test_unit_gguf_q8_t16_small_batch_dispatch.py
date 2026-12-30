@@ -17,6 +17,7 @@ import pytest
 import hipengine.runtime.gguf_linear as gl
 from hipengine.kernels.registry import KernelKey, _KERNELS
 from hipengine.loading.qwen35_gguf_materialize import LAYOUT_GGUF_Q8_0_T16
+from hipengine.runtime.gguf_launch_policy import LaunchDecisionOwner, launch_decision_session
 
 _Q8 = "gguf_q8_0_t16_v1"
 _SMALL_BATCH = KernelKey(
@@ -89,6 +90,103 @@ def test_single_rows_four_to_eight_route_to_small_batch(monkeypatch, rows) -> No
     assert calls == [
         ((100, 14, 200, rows, 2048, 4096), {"stream": 7, "runtime": "runtime-sentinel"})
     ]
+
+
+@pytest.mark.parametrize("rows", [4, 5, 8])
+def test_decode_order_verifier_isolates_prefill_cache_and_all_q8_projections(monkeypatch, rows):
+    calls = []
+    for key in (_GEMV, _SMALL_BATCH):
+        monkeypatch.setitem(_KERNELS, key, lambda *a, key=key, **kw: calls.append(key))
+    gl.clear_gguf_linear_dispatch_cache()
+    weight = _fake_weight(in_features=4096, out_features=2048)
+
+    def launch():
+        gl.launch_gguf_linear(weight, 100, 200, rows, 4096, 2048, runtime="fake")
+
+    with gl.native_batch_decode_session(True):
+        launch()
+        with gl.q8_t16_verifier_decode_session(True):
+            launch()
+            assert gl._resolve_gguf_linear_pair_plan(
+                _fake_weight(out_features=8192), _fake_weight(out_features=4096),
+                rows=rows, in_features=2048, out_features=8192, out_features_b=4096,
+                use_wmma_prefill=False,
+            ).q8_split_mode == 'rowtile'
+            assert gl._resolve_gguf_linear_pair_concat_plan(
+                _fake_weight(out_features=512), _fake_weight(out_features=512),
+                rows=rows, in_features=2048, out_features=512, use_wmma_prefill=False,
+            ).operation == 'q8_t16_dual_concat_rows_gt1'
+            # A wide Q projection otherwise falls through to prefill WMMA above four rows.
+            wide = gl.GGUFLinearDispatch(
+                KernelKey(_GEMV.backend, 'linear', _Q8, 't16_wmma_prefill_bf16_bf16_out'), 't16',
+            )
+            assert gl._q8_t16_tiles_small_rows_dispatch(
+                wide, weight=_fake_weight(out_features=8192), rows=rows,
+                in_features=2048, out_features=8192,
+            ).key == _GEMV
+            with gl.q8_t16_verifier_decode_session(False):
+                launch()
+            launch()
+        launch()
+    assert calls == [_SMALL_BATCH, _GEMV, _SMALL_BATCH, _GEMV, _SMALL_BATCH]
+
+
+@pytest.mark.parametrize("outputs", [(8192, 4096), (8192, 512, 512)])
+def test_eight_row_verifier_binds_exact_projection_only_for_its_shape(monkeypatch, outputs):
+    triple = len(outputs) == 3
+    stem = 'triple' if triple else 'dual'
+    key = KernelKey('hip_gfx1151', 'linear', _Q8, f't16_{stem}_gemv_decode_rowtile8_bf16_bf16_out')
+    calls = []
+    monkeypatch.setitem(_KERNELS, key, lambda *args, **kw: calls.append((args, kw)))
+    weights = tuple(_fake_weight(out_features=n, slot_path=f'layers.0.attn_{i}')
+                    for i, n in enumerate(outputs))
+    resolve = gl._resolve_gguf_linear_triple_plan if triple else gl._resolve_gguf_linear_pair_plan
+    execute = gl._execute_gguf_linear_triple_plan if triple else gl._execute_gguf_linear_pair_plan
+    pointers = (100, 200, 300, 400) if triple else (100, 200, 300)
+
+    def plan(rows=8, threads=0, backend='hip_gfx1151'):
+        extra = {'out_features_c': outputs[2]} if triple else {}
+        return resolve(*weights, rows=rows, in_features=2048, out_features=outputs[0],
+                       out_features_b=outputs[1], backend=backend, threads=threads,
+                       use_wmma_prefill=False, **extra)
+
+    def owner(resolved):
+        return resolved.owner_key if triple else resolved.pair_key
+
+    assert owner(plan()) != key
+    with gl.q8_t16_verifier_decode_session(True):
+        for other in (plan(rows=7), plan(rows=9), plan(rows=3), plan(threads=64), plan(backend='hip_gfx1100')):
+            assert owner(other) != key
+        bound = plan()
+        assert owner(bound) == key
+    assert execute(bound, *weights, *pointers, stream=7, runtime='fake')
+    assert calls == [((100, *(14 for _ in weights), *pointers[1:], 8, 2048, *outputs),
+                      {'threads': 128, 'stream': 7, 'runtime': 'fake'})]
+    with gl.q8_t16_verifier_decode_session(True):
+        monkeypatch.delitem(_KERNELS, key)
+        assert owner(plan()) != key
+
+
+@pytest.mark.parametrize('profile,pair,col8,expected', [
+    (False, None, None, 'exact'), (True, None, None, 'rowtile8'),
+    (True, '0', None, 'exact'), (True, '1', '1', 'rowtile_col8'),
+])
+def test_verify_keeps_decode_arithmetic_without_overriding_strict_or_pair_controls(
+    monkeypatch, profile, pair, col8, expected,
+):
+    for name, value in [('HIPENGINE_GGUF_Q8_T16_PAIR_ROWTILE', pair), ('HIPENGINE_GGUF_Q8_T16_PAIR_COL8', col8)]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    with launch_decision_session(LaunchDecisionOwner(production=profile)), gl.q8_t16_verifier_decode_session(True):
+        plan = gl._resolve_gguf_linear_pair_plan(
+            _fake_weight(out_features=8192), _fake_weight(out_features=4096),
+            rows=8, in_features=2048, out_features=8192, out_features_b=4096,
+            backend='hip_gfx1151', use_wmma_prefill=False, q8_t16_rowtile_all=False,
+        )
+        assert plan.q8_split_mode == expected
+        assert gl._use_q8_t16_all_rowtile(rows=8, in_features=2048, rowtile_all=False) is profile
 
 
 @pytest.mark.parametrize("rows", [2, 3])

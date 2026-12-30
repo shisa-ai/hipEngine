@@ -516,6 +516,7 @@ from hipengine.runtime.gguf_linear import (
     q8_t16_dual_wmma_prefill_session,
     q8_t16_pair_rowtile_min_rows_session,
     q8_t16_rowtile_all_session,
+    q8_t16_verifier_decode_session,
     wide_f16_activation_enabled,
     wide_f16_activation_session,
     resolve_gguf_linear_dispatch,
@@ -7462,10 +7463,9 @@ class Qwen35GGUFFullStackRunner:
     ) -> None:
         """Run exact serial attention cores with row-bulk independent work.
 
-        Dense linear-attention rows stage projections around token-serial
-        Conv/GDN. Eligible dense full-attention rows stage independent work
-        around serial KV append/attention. MoE and unsupported contexts retain
-        scalar attention helpers. Every path keeps the row-bulk FFN.
+        Stage projections around token-serial Conv/GDN and per-row cache
+        writes. Rows without the required state or attention leaves retain
+        the scalar helpers.
         """
 
         if rows <= 0:
@@ -7503,16 +7503,28 @@ class Qwen35GGUFFullStackRunner:
                 ),
             )
         )
-        staged_dense_linear = (
+        # A graph cannot span two split-K schedules, but its projections are
+        # independent of the split count. Eager verification across a split
+        # uses the same chain with each row's own attention limit.
+        stage_projections = not self.weights.config.is_moe or (
+            2 <= rows <= 8
+            and _use_gguf_full_attention_split_decode(start_position + rows)
+            and decode_row_scratches is not None
+            and not self.fp16_recurrent_state
+            and production_or_unprofiled_enabled()
+            and backend_package_capability(self.backend, "GGUF_MOE_STAGE_VERIFY_ROWS", False)
+            and all(getattr(view, "kv_storage_dtype", None) == DType.BF16 for view in decode_row_scratches)
+        )
+        staged_linear = (
             layer_type == LINEAR_ATTENTION
             and rows > 1
-            and not bool(self.weights.config.is_moe)
+            and stage_projections
             and not strict_long_rows
         )
-        staged_dense_full = (
+        staged_full = (
             layer_type == FULL_ATTENTION
             and rows > 1
-            and not bool(self.weights.config.is_moe)
+            and stage_projections
             and decode_row_scratches is not None
             and attention_context_limit is not None
             and 0 < int(attention_context_limit)
@@ -7535,7 +7547,7 @@ class Qwen35GGUFFullStackRunner:
                 )
             )
         )
-        if staged_dense_linear:
+        if staged_linear:
             self._run_linear_attention_attn_chain_rows_exact(
                 layer_id,
                 hidden_ptr,
@@ -7550,7 +7562,7 @@ class Qwen35GGUFFullStackRunner:
                 commit_final_linear_state=commit_final_linear_state,
                 stream=stream,
             )
-        elif staged_dense_full:
+        elif staged_full:
             assert decode_row_scratches is not None
             assert attention_context_limit is not None
             self._run_full_attention_attn_chain_rows_exact(
@@ -7696,9 +7708,8 @@ class Qwen35GGUFFullStackRunner:
         else:
             use_scalar_pair_grid = (
                 verifier_scalar_pair_grid
-                and (staged_dense_linear or (
-                    layer_type == FULL_ATTENTION and not self.weights.config.is_moe
-                ))
+                and not self.weights.config.is_moe
+                and (staged_linear or layer_type == FULL_ATTENTION)
                 and 2 <= rows <= 4
                 and hidden_f32_ptr is None
                 and out_f32_ptr is None
@@ -22056,12 +22067,28 @@ class Qwen35GGUFResidentSession:
                     runtime=runtime,
                 )
 
+            # Both schedules verify the same continuation. Above three rows
+            # the Q8 prefill kernels change the QKV and shared expert reductions,
+            # even when the caller did not request WMMA.
+            moe_decode_order = (
+                4 <= rows <= 8
+                and not block_wmma_prefill
+                and self.runner.weights.config.is_moe
+                and not self.runner.fp16_recurrent_state
+                and self.kv_storage_dtype == DType.BF16
+                and backend_package_capability(self.runner.backend, "GGUF_MOE_STAGE_VERIFY_ROWS", False)
+            )
             with (
                 launch_decision_session(getattr(self, "launch_decision_owner", None)),
                 wmma_prefill_session(block_wmma_prefill),
                 gemv_decode_session(self.use_gemv_decode),
                 native_batch_decode_session(bulk_attention_mode == "native"),
                 single_native_verifier_session(bulk_attention_mode == "native"),
+                q8_t16_verifier_decode_session(moe_decode_order),
+                # Share repeated gate/up expert weights, never down reductions.
+                _gguf_t16_selected_pairreuse_min_rows_scope(
+                    backend_package_capability(self.runner.backend, "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS", 0)
+                ) if moe_decode_order and rows == 8 and production_or_unprofiled_enabled() else nullcontext(),
                 self._iq_dense_mmq_verify_context(rows=rows),
             ):
                 layer_stack = run_verify_single_layer_stack(
