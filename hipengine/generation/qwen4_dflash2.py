@@ -13,6 +13,7 @@ from hipengine.core.memory import free, malloc
 from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DENSE_VARIANT
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_wave_rows
 from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
@@ -63,6 +64,15 @@ class MixedTaps(dict):
 
     def publish_replay(self, rows):
         self.captured.update(dict.fromkeys(self, rows))
+
+
+def narrow_products(backend):
+    """The products of up to eight rows for ``DFlash2NativeDrafter``, or None where the backend has none."""
+
+    products = {form: resolve(backend=backend, layer='linear', quant='gguf_q8_0',
+                              variant=gguf_q8_0_wave_rows.variant(form), missing='none')
+                for form in ('bf16_f32', 'bf16_bf16')}
+    return products if all(products.values()) else None
 
 
 class Qwen4DFlash2Draft:
@@ -129,7 +139,7 @@ class Qwen4DFlash2Draft:
                                      hidden=cfg.hidden_size, runtime=rt)
                 self.model = stack.enter_context(DFlash2NativeDrafter(
                     cfg, weights, runtime=rt, max_context_len=self.max_sequence_length,
-                    several_blocks=sketch is not None))
+                    several_blocks=sketch is not None, narrow=narrow_products(target.backend)))
                 self.model._attention_is_causal = cfg.causal
             else:
                 self.model = stack.enter_context(lender.model.for_another_request())
@@ -218,14 +228,12 @@ class Qwen4DFlash2Draft:
     def _append(self, rows):
         from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
         from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
-            dflash_dense_bf16_to_bf16_wmma, dflash_rmsnorm_bf16,
+            dflash_rmsnorm_bf16,
         )
         m = self.model
         dspine_concat_taps([self.buffers[i].ptr for i in self.layers], self.concat.ptr,
                            rows, 2048, runtime=self.runtime)
-        dflash_dense_bf16_to_bf16_wmma(self.concat.ptr, m._w('fc.weight'), self.fc.ptr,
-                                       rows, 2048 * len(self.layers), 2048,
-                                       library=m._lib1, runtime=self.runtime)
+        m.product(self.concat.ptr, 'fc.weight', self.fc.ptr, rows, 2048 * len(self.layers), 2048)
         dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), self.concat.ptr, rows, 2048,
                              eps=m.eps, library=m._lib1, runtime=self.runtime)
         m.append_projected_rows_device(
