@@ -1,7 +1,7 @@
 """Expert projections of 2 to 16 rows that read each expert once, over raw GGUF weights.
 
 Rows arrive and leave as BF16, sorted by expert, as with the routed F16 kernels. Every row gets
-the bits that the one-row kernels give it. See ``qwen4_exp_shared_experts.hip``.
+the same bits alone and in any company. See ``qwen4_exp_shared_experts.hip``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_shared_experts.hip")
 SHARED_EXPERTS_VARIANT = "shared_experts_k2048_n512_e256_top8"
-SHARED_EXPERTS_ROWS = range(2, 17)
+SHARED_EXPERTS_ROWS = range(2, 17)  # One row alone is faster in its own kernels.
 TOP_K = 8
 
 
@@ -63,31 +63,29 @@ def shared_experts_map(
 def _gate_up(bits: int):
     def gate_up(
         x_ptr: int, bounds_ptr: int, lanes_ptr: int, experts_ptr: int, count_ptr: int,
-        gate_ptr: int, up_ptr: int, out_ptr: int, *, groups: int, stream: int = 0,
+        gate_ptr: int, up_ptr: int, out_ptr: int, *, stream: int = 0,
         library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
     ) -> None:
         """out[r] = silu(gate[e] x) * (up[e] x) for the lanes r of every expert e in use.
 
-        ``x`` holds one row per token. Each of ``groups`` workgroups per column takes every
-        ``groups``-th expert of the list, so any number computes all of them.
+        ``x`` holds one row per token.
         """
 
         _launch("shared_gate_up", (x_ptr, bounds_ptr, lanes_ptr, experts_ptr, count_ptr, gate_ptr, up_ptr, out_ptr),
-                (bits, groups), stream, library, runtime)
+                (bits,), stream, library, runtime)
 
     return gate_up
 
 
 def _down(bits: int):
     def down(
-        x_ptr: int, bounds_ptr: int, experts_ptr: int, count_ptr: int, weights_ptr: int, out_ptr: int, *,
-        groups: int, columns: int = 2, stream: int = 0,
+        x_ptr: int, bounds_ptr: int, experts_ptr: int, count_ptr: int, weights_ptr: int, out_ptr: int, *, stream: int = 0,
         library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
     ) -> None:
-        """out[r] = down[e] x[r] for the lanes r of every expert e in use, ``columns`` outputs per wave."""
+        """out[r] = down[e] x[r] for the lanes r of every expert e in use."""
 
         _launch("shared_down", (x_ptr, bounds_ptr, experts_ptr, count_ptr, weights_ptr, out_ptr),
-                (bits, columns, groups), stream, library, runtime)
+                (bits,), stream, library, runtime)
 
     return down
 
@@ -96,12 +94,6 @@ qwen4_exp_q4_k_shared_gate_up = _gate_up(4)
 qwen4_exp_q5_k_shared_gate_up = _gate_up(5)
 qwen4_exp_q5_k_shared_down = _down(5)
 qwen4_exp_q6_k_shared_down = _down(6)
-
-
-def shared_experts_groups(rows: int) -> int:
-    """Workgroups per column: more of them make the experts of a wide step wait for each other (gfx1151)."""
-
-    return 16 if rows <= 4 else 24
 
 
 def register_qwen4_exp_shared_experts_kernels(*, replace: bool = False) -> None:
@@ -126,6 +118,5 @@ __all__ = [
     "qwen4_exp_q5_k_shared_gate_up",
     "qwen4_exp_q6_k_shared_down",
     "register_qwen4_exp_shared_experts_kernels",
-    "shared_experts_groups",
     "shared_experts_map",
 ]

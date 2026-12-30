@@ -8,6 +8,7 @@ import re
 
 KERNELS = Path(__file__).resolve().parents[1] / "hipengine/kernels"
 WAITS = {
+    "hip_gfx1100/fused/qwen4_exp_mixer.hip": 1,  # For items that running workgroups have taken from a counter.
     "hip_gfx1100/moe/router.hip": 1,  # For the launch before it on the same queue.
 }
 

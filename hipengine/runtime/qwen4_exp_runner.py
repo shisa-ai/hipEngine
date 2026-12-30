@@ -145,7 +145,7 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     routed_f16_tile_capacity,
 )
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_shared_experts import (
-    SHARED_EXPERTS_ROWS, SHARED_EXPERTS_VARIANT, shared_experts_groups,
+    SHARED_EXPERTS_ROWS, SHARED_EXPERTS_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     Q4_GATE_DECODE_NATIVE_VARIANT,
@@ -181,6 +181,7 @@ from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
     qwen4_exp_gdn_prefill_f32,
     qwen4_exp_gdn_prefill_tiled16_f32,
 )
+from hipengine.kernels.hip_gfx1100.fused import qwen4_exp_mixer
 from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
     GR_WRITE_NORM_DECODE,
     qwen4_exp_gated_mean_f32,
@@ -207,6 +208,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
 )
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.loading.row_prefetch import ChunkRowPrefetcher
+from hipengine.runtime.gguf_few_rows import few_rows, few_rows_enabled, launch_few_rows
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     _batch_rowtile_width,
@@ -2600,6 +2602,8 @@ class Qwen4ExpGRScratch:
     runtime: HipRuntime
     closed: bool = False
     wmma_partial: DeviceBuffer | None = None
+    # What the phases of the one-launch mixer share, all zero between its launches.
+    mixer_state: DeviceBuffer | None = None
 
     @classmethod
     def allocate(
@@ -2615,7 +2619,7 @@ class Qwen4ExpGRScratch:
             raise ValueError("rows, branches, hidden, and low_rank must be positive")
         active_runtime = runtime or get_hip_runtime()
         buffers: list[DeviceBuffer] = []
-        wmma_partial = None
+        wmma_partial = mixer_state = None
         try:
             for elements in (
                 rows * branches * hidden,
@@ -2629,14 +2633,18 @@ class Qwen4ExpGRScratch:
                 GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low_rank * 4,
                 runtime=active_runtime,
             )
+            if qwen4_exp_mixer.supports(1, branches, hidden, low_rank):
+                mixer_state = malloc(qwen4_exp_mixer.STATE_BYTES, runtime=active_runtime)
+                active_runtime.memset(mixer_state.ptr, 0, mixer_state.nbytes)
         except Exception:
-            if wmma_partial is not None:
-                free(wmma_partial, runtime=active_runtime)
+            for buffer in (mixer_state, wmma_partial):
+                if buffer is not None:
+                    free(buffer, runtime=active_runtime)
             for buffer in reversed(buffers):
                 free(buffer, runtime=active_runtime)
             raise
         return cls(
-            *buffers, runtime=active_runtime, wmma_partial=wmma_partial,
+            *buffers, runtime=active_runtime, wmma_partial=wmma_partial, mixer_state=mixer_state,
         )
 
     def _borrow(self, owner: DeviceBuffer, rows: int, width: int, itemsize: int) -> DeviceBuffer:
@@ -2666,6 +2674,7 @@ class Qwen4ExpGRScratch:
                 self.inject_logits,
                 self.mixed,
                 self.wmma_partial,
+                self.mixer_state,
             )
         ):
             if buffer is not None:
@@ -4305,6 +4314,7 @@ def small_block_kernels(owner: Any, rows: int, *, check: bool = False, rounded_g
     of one request or one token of each of several. The owner's plan decides about the ones that round
     differently. ``check`` keeps them on for a draft check of any size, up to each kernel's own limit.
     ``rounded_gate`` admits the Q5_K gate that skips the exact repair, for up to four rows.
+    The kernels of ``few_rows`` also run a single row, so that a row has the same bits alone.
     """
 
     small = check or rows in SMALL_BLOCK_ROWS
@@ -4317,7 +4327,8 @@ def small_block_kernels(owner: Any, rows: int, *, check: bool = False, rounded_g
     )
     tokens = [(variable, variable.set(value)) for variable, value in values]
     try:
-        yield
+        with few_rows(bool(getattr(owner, 'verify_gr_decode_rows', False))):
+            yield
     finally:
         for variable, token in reversed(tokens):
             variable.reset(token)
@@ -4389,6 +4400,19 @@ def _qwen4_exp_gr_small_m_wmma_route(
     if selected_down is None and selected_up is None:
         return None, None, 0
     return selected_down, selected_up, split_k
+
+
+def _one_launch_mixer(scratch, down, up, inject, *, rows, branches, hidden, low_rank):
+    """The kernel that runs this whole read in one launch, or None. ``down`` and ``up`` have to be raw Q8_0."""
+
+    if (not few_rows_enabled() or scratch.mixer_state is None or down is None or up is None
+            or not qwen4_exp_mixer.supports(rows, branches, hidden, low_rank)):
+        return None
+    if any(weight.spec.quant_key != quant or "raw" not in weight.allocations
+           for weight, quant in ((down, "gguf_q8_0"), (up, "gguf_q8_0"), (inject, "f32")) if weight is not None):
+        return None
+    key = KernelKey(str(down.backend), "gr_mixer", "gguf_q8_0", qwen4_exp_mixer.MIXER_VARIANT)
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant) if is_registered(key) else None
 
 
 def _fill_zero(ptr: int, nbytes: int, *, stream: int, runtime: HipRuntime) -> None:
@@ -4476,6 +4500,22 @@ def run_qwen4_exp_gr_read(
     # Every read rewrites ``mixed``; an image declared by an earlier read must
     # not outlive it.
     invalidate_f16_mirror()
+    mixer = _one_launch_mixer(scratch, down_weight, up_weight, inject_weight,
+                              rows=rows, branches=branches, hidden=hidden, low_rank=low_rank)
+    if mixer is not None:
+        source_ptr, block_ptr, logits_ptr, block_bf16 = pending_write or (residual_ptr, 0, 0, False)
+        mixer(
+            source_ptr, block_ptr, logits_ptr, residual_ptr, norm_weight_ptr,
+            down_weight.allocation("raw").tensor.ptr, up_weight.allocation("raw").tensor.ptr,
+            0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
+            scratch.normalized.ptr, scratch.mixed.ptr, scratch.gate.ptr, scratch.inject_logits.ptr,
+            scratch.mixer_state.ptr, rows=rows, hidden=hidden, rank=low_rank, eps=eps, block_bf16=block_bf16,
+            stream=stream, runtime=active_runtime,
+        )
+        # Nothing reads the gate, so its place holds the rows in half precision for the next products.
+        declare_f16_mirror(scratch.mixed.ptr, rows * hidden, scratch.gate.ptr)
+        return Qwen4ExpGRReadDeviceResult(normalized=scratch.normalized, gate=scratch.gate,
+                                          mixed=scratch.mixed, inject_logits=scratch.inject_logits)
     residual_width = branches * hidden
     if (
         _qwen4_exp_gr_decode_fused_enabled(1 if decode_rows else rows, branches, hidden, low_rank)
@@ -7717,10 +7757,10 @@ def _verify_combine_kernel(backend: str, rows: int, top_k: int):
 def _shared_experts_kernels(weights, rows: int, hidden: int, ffn: int, experts: int, top_k: int):
     """The map, gate/up and down kernels that read each expert of a small block once, or None.
 
-    Their rows have the bits of the one-row kernels, so no plan has to choose them.
+    Their rows have the same bits in any company, but not those of the exact kernels, so the plan has to choose them.
     """
 
-    if not _SMALL_BLOCK.get() or rows not in SHARED_EXPERTS_ROWS or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8):
+    if not few_rows_enabled() or rows not in SHARED_EXPERTS_ROWS or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8):
         return None
     gate, up, down = (weights[name] for name in ("expert_gate", "expert_up", "expert_down"))
     if gate.spec.quant_key != up.spec.quant_key or any(
@@ -8896,7 +8936,7 @@ def run_qwen4_exp_moe(
     if shared_experts is not None:
         sort_lanes, shared_gate_up, shared_expert_down = shared_experts
         lists = scratch.group_tile_expert.ptr, scratch.group_wmma_total.ptr
-        launch = dict(groups=shared_experts_groups(rows), stream=stream, runtime=active_runtime)
+        launch = dict(stream=stream, runtime=active_runtime)
         sort_lanes(
             scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
             scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
@@ -11472,9 +11512,13 @@ def run_qwen4_exp_gdn_token_mixer(
         and qwen4_exp_gdn_colwarps_layer_allowed(
             weights['attn_qkv'], published=gdn_colwarps_layers)
     )
+    together = launch_few_rows(
+        ((weights["attn_qkv"], scratch.qkv.ptr, qkv_width), (weights["attn_gate"], scratch.gate.ptr, core_width),
+         (weights["ssm_alpha"], scratch.alpha.ptr, num_v_heads), (weights["ssm_beta"], scratch.beta.ptr, num_v_heads)),
+        mixed_ptr, rows=rows, width=hidden, stream=stream, runtime=active_runtime)
     inputs = _gdn_verify_inputs_kernel(
         weights, rows, hidden, qkv_width, core_width, num_v_heads,
-    ) if state_rows_capture else None
+    ) if state_rows_capture and not together else None
     fused_conv_inputs = None
     if (inputs is not None and rows >= 2 and conv_kernel == 4
             and (colwarps_prefill or not peer_prefill)):
@@ -11506,7 +11550,7 @@ def run_qwen4_exp_gdn_token_mixer(
             weights['ssm_alpha'].allocation().tensor.ptr, weights['ssm_beta'].allocation().tensor.ptr,
             scratch.alpha.ptr, scratch.beta.ptr, rows, stream=stream, runtime=active_runtime,
         )
-    else:
+    elif not together:
         _launch_qwen4_exp_dense_pair(
             weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
             scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,

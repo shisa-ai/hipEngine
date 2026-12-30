@@ -2,11 +2,11 @@
 // requests and checks of drafts.
 //
 // A wave decodes one weight row and multiplies it with every row that chose the expert, so an
-// expert that several rows share is read from memory once. The one-row kernels already read at
-// full speed; these keep their arithmetic: the same decoded weights, four partial sums per
-// output in the same order, and the same reduction. A row therefore gets the same bits alone and
-// in any company. See q4_k_selected_dual_silu_logical128_k2048_t32_kernel and
-// down_k512_block_t32_decode_kernel.
+// expert that several rows share is read from memory once. The time is that of reading the weights,
+// if memory has enough to do: a lane takes a whole word of a block, so one load of the wave brings
+// all codes of 256 weights, and the loads of several blocks and of the rows go out together before
+// the first product. On a Radeon 8060S that reads 200 to 220 GB/s, where byte loads, 32 weights
+// each, stayed at 150 to 195. A row has the same bits alone and in any company.
 //
 // That shared experts are worth reading once at this width is a finding of gufo
 // (MIT License, Copyright (c) 2026 gufo contributors, mul_mat_vec_moe_grouped at 7906f0e).
@@ -25,113 +25,244 @@ constexpr int kTopK = 8;
 constexpr int kHidden = 2048;
 constexpr int kWidth = 512;   // Of an expert.
 constexpr int kMostLanes = 128;
+constexpr int kWaves = 5120;  // They share the outputs of all experts in use evenly.
+constexpr int kColumns = 4;   // Outputs of the projection back per wave.
+constexpr int kMostRows = 4;  // Per reading of an expert. With 8 the kernel's registers leave room for fewer waves.
+constexpr int kAhead = 4;     // Blocks of gate and up that are under way at once.
+
+template <int kOffset>
+__device__ __forceinline__ float Crossed(float value) {
+  const uint32_t bits = __builtin_bit_cast(uint32_t, value);
+  if constexpr (kOffset == 16)
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(
+        bits, bits, 0x76543210u, 0xFEDCBA98u, false, false));
+  else
+    return Moved<0x160 | kOffset>(value);
+}
+
+__device__ __forceinline__ float WaveSum(float v) {
+  v += Crossed<16>(v);
+  v += Crossed<8>(v);
+  v += Crossed<4>(v);
+  v += Crossed<2>(v);
+  return v + Crossed<1>(v);
+}
+
+// A lane's eight weights of a block: four from At(lane) on, and four kNext further.
+template <int Q>
+struct Weights {
+  static constexpr int kNext = Q == 6 ? 64 : 32;
+  uint32_t head[4], codes, high;
+
+  __device__ __forceinline__ static int At(int lane) {
+    return Q == 6 ? lane / 16 * 128 + lane / 8 % 2 * 32 + lane % 8 * 4 : lane / 8 * 64 + lane % 8 * 4;
+  }
+
+  __device__ __forceinline__ void Load(const uint8_t* block, int lane) {
+    if constexpr (Q == 6) {
+      __builtin_memcpy(&codes, block + lane * 4, 4);
+      __builtin_memcpy(&high, block + 128 + lane / 16 * 32 + lane % 8 * 4, 4);
+      const int scale = 192 + lane / 16 * 8 + lane / 8 % 2 * 2 + lane / 4 % 2;
+      head[0] = block[scale];
+      head[1] = block[scale + 4];
+      uint16_t d;
+      __builtin_memcpy(&d, block + 208, 2);
+      head[2] = d;
+    } else {
+      Shared(block, head);
+      __builtin_memcpy(&codes, block + (Q == 5 ? 48 : 16) + lane * 4, 4);
+      if constexpr (Q == 5) __builtin_memcpy(&high, block + 16 + lane % 8 * 4, 4);
+    }
+  }
+
+  __device__ __forceinline__ void Decode(int lane, float (&w)[8]) const {
+    uint32_t low = codes & 0x0F0F0F0Fu, upper = codes >> 4 & 0x0F0F0F0Fu;
+    if constexpr (Q == 6) {
+      const int part = lane / 8 % 2 * 2;
+      low |= (high >> part & 0x03030303u) << 4;
+      upper |= (high >> (part + 4) & 0x03030303u) << 4;
+      const float d = FromF16(head[2]);
+      const float a = d * static_cast<float>(static_cast<int8_t>(head[0]));
+      const float b = d * static_cast<float>(static_cast<int8_t>(head[1]));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        w[i] = a * (static_cast<float>(low >> 8 * i & 255u) - 32.0f);
+        w[4 + i] = b * (static_cast<float>(upper >> 8 * i & 255u) - 32.0f);
+      }
+    } else {
+      // Sub-blocks 2 c and 2 c + 1. See Decode in gguf_k_wave.h for the places of their scales.
+      const int c = lane / 8, at = c % 2 * 16;
+      if constexpr (Q == 5) {
+        low |= (high >> 2 * c & 0x01010101u) << 4;
+        upper |= (high >> (2 * c + 1) & 0x01010101u) << 4;
+      }
+      uint32_t scale[2], offset[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int k = at + 8 * j;
+        scale[j] = c < 2 ? head[1] >> k & 63u : (head[3] >> k & 15u) | (head[1] >> (k + 2) & 48u);
+        offset[j] = c < 2 ? head[2] >> k & 63u : (head[3] >> (k + 4) & 15u) | (head[2] >> (k + 2) & 48u);
+      }
+      const float d = FromF16(head[0]), dm = FromF16(head[0] >> 16);
+      const float a = d * static_cast<float>(scale[0]), a0 = dm * static_cast<float>(offset[0]);
+      const float b = d * static_cast<float>(scale[1]), b0 = dm * static_cast<float>(offset[1]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        w[i] = fmaf(a, static_cast<float>(low >> 8 * i & 255u), -a0);
+        w[4 + i] = fmaf(b, static_cast<float>(upper >> 8 * i & 255u), -b0);
+      }
+    }
+  }
+};
+
+// The BF16 values that belong to a lane's eight weights.
+struct Values {
+  uint32_t pairs[4];
+  __device__ __forceinline__ void Load(const uint16_t* from, int next) {
+    __builtin_memcpy(pairs, from, 8);
+    __builtin_memcpy(pairs + 2, from + next, 8);
+  }
+  __device__ __forceinline__ float operator[](int i) const {
+    const uint32_t pair = pairs[i / 2];
+    return __builtin_bit_cast(float, i % 2 ? pair & 0xFFFF0000u : pair << 16);
+  }
+};
+
 // silu(gate x) * (up x) of one output column for T rows of an expert.
 template <int Q, int T>
 __device__ __forceinline__ void GateUp(
     const uint16_t* __restrict__ x, const int64_t* __restrict__ lanes,
     const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
     uint16_t* __restrict__ out, int lane) {
+  constexpr int kBlocks = kHidden / kBlock;
+  static_assert(kBlocks % kAhead == 0);
   const uint16_t* rows[T];
 #pragma unroll
-  for (int t = 0; t < T; ++t) rows[t] = x + static_cast<int>(lanes[t]) / kTopK * kHidden;
-  float acc[2 * T][4] = {};
-#pragma unroll 2
-  for (int b = 0; b < kHidden / kBlock; ++b) {
-    float g[8], u[8];
-    Decode<Q>(gate + b * kBlockBytes<Q>, lane, g);
-    Decode<Q>(up + b * kBlockBytes<Q>, lane, u);
+  for (int t = 0; t < T; ++t) rows[t] = x + static_cast<int>(lanes[t]) / kTopK * kHidden + Weights<Q>::At(lane);
+  float a[T] = {}, b[T] = {};
+#pragma unroll 1
+  for (int from = 0; from < kBlocks; from += kAhead) {
+    Weights<Q> g[kAhead], u[kAhead];
+    Values v[kAhead][T];
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
+    for (int j = 0; j < kAhead; ++j) {
+      g[j].Load(gate + (from + j) * kBlockBytes<Q>, lane);
+      u[j].Load(up + (from + j) * kBlockBytes<Q>, lane);
+    }
 #pragma unroll
-      for (int s = 0; s < 8; ++s) {
-        const float v = FromBf16(rows[t][b * kBlock + s * 32 + lane]);
-        acc[2 * t][s & 3] += v * g[s];
-        acc[2 * t + 1][s & 3] += v * u[s];
+    for (int j = 0; j < kAhead; ++j) {
+#pragma unroll
+      for (int t = 0; t < T; ++t) v[j][t].Load(rows[t] + (from + j) * kBlock, Weights<Q>::kNext);
+    }
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j) {
+      float wg[8], wu[8];
+      g[j].Decode(lane, wg);
+      u[j].Decode(lane, wu);
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float value = v[j][t][i];
+          a[t] = fmaf(value, wg[i], a[t]);
+          b[t] = fmaf(value, wu[i], b[t]);
+        }
       }
     }
   }
-  float total[2 * T];
-  Reduce<2 * T>(acc, total);
-  if (lane != 0) return;
 #pragma unroll
   for (int t = 0; t < T; ++t) {
-    const float a = FromBf16(ToBf16(total[2 * t])), b = FromBf16(ToBf16(total[2 * t + 1]));
-    const float sig = 1.0f / (1.0f + expf(-a));
-    out[t * kWidth] = ToBf16(a * sig * b);
+    const float p = WaveSum(a[t]), q = WaveSum(b[t]);
+    if (lane == 0) out[t * kWidth] = ToBf16(p / (1.0f + expf(-p)) * q);
   }
 }
 
 template <int Q>
-__launch_bounds__(32, 4)
+__launch_bounds__(32)
 __global__ void shared_gate_up_kernel(
     const uint16_t* __restrict__ x, const int64_t* __restrict__ bounds,
     const int64_t* __restrict__ lanes, const int32_t* __restrict__ experts,
     const int32_t* __restrict__ count, const uint8_t* __restrict__ gate,
     const uint8_t* __restrict__ up, uint16_t* __restrict__ out) {
-  const int column = blockIdx.x, lane = threadIdx.x, n = *count;
-  for (int entry = blockIdx.y; entry < n; entry += gridDim.y) {
-    const int e = experts[entry];
+  const int lane = threadIdx.x, items = *count * kWidth;
+  for (int item = blockIdx.x; item < items; item += gridDim.x) {
+    const int e = experts[item / kWidth], column = item % kWidth;
     const int64_t at = static_cast<int64_t>(e * kWidth + column) * (kHidden / kBlock) * kBlockBytes<Q>;
     const int end = static_cast<int>(bounds[e + 1]);
-    for (int r = static_cast<int>(bounds[e]); r < end; r += 4) {
+    for (int r = static_cast<int>(bounds[e]); r < end; r += kMostRows) {
       uint16_t* to = out + r * kWidth + column;
+#define GATE_UP(T) GateUp<Q, T>(x, lanes + r, gate + at, up + at, to, lane)
       switch (end - r) {
-        case 1: GateUp<Q, 1>(x, lanes + r, gate + at, up + at, to, lane); break;
-        case 2: GateUp<Q, 2>(x, lanes + r, gate + at, up + at, to, lane); break;
-        case 3: GateUp<Q, 3>(x, lanes + r, gate + at, up + at, to, lane); break;
-        default: GateUp<Q, 4>(x, lanes + r, gate + at, up + at, to, lane); break;
+        case 1: GATE_UP(1); break;
+        case 2: GATE_UP(2); break;
+        case 3: GATE_UP(3); break;
+        default: GATE_UP(kMostRows); break;
       }
+#undef GATE_UP
     }
   }
 }
 
-// C output columns of the projection back, for T rows of an expert.
-template <int Q, int C, int T>
+// kColumns outputs of the projection back, for T rows of an expert.
+template <int Q, int T>
 __device__ __forceinline__ void Down(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     uint16_t* __restrict__ out, int lane) {
-  float acc[T * C][4] = {};
+  constexpr int kBlocks = kWidth / kBlock;
+  Weights<Q> w[kColumns][kBlocks];
+  Values v[T][kBlocks];
 #pragma unroll
-  for (int b = 0; b < kWidth / kBlock; ++b) {
-    float w[C][8];
+  for (int c = 0; c < kColumns; ++c) {
 #pragma unroll
-    for (int c = 0; c < C; ++c) Decode<Q>(weight + (c * 2 + b) * kBlockBytes<Q>, lane, w[c]);
+    for (int b = 0; b < kBlocks; ++b) w[c][b].Load(weight + (c * kBlocks + b) * kBlockBytes<Q>, lane);
+  }
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
+  for (int t = 0; t < T; ++t) {
 #pragma unroll
-      for (int s = 0; s < 8; ++s) {
-        const float v = FromBf16(x[t * kWidth + b * kBlock + s * 32 + lane]);
+    for (int b = 0; b < kBlocks; ++b)
+      v[t][b].Load(x + t * kWidth + b * kBlock + Weights<Q>::At(lane), Weights<Q>::kNext);
+  }
 #pragma unroll
-        for (int c = 0; c < C; ++c) acc[t * C + c][s & 3] += v * w[c][s];
+  for (int c = 0; c < kColumns; ++c) {
+    float acc[T] = {};
+#pragma unroll
+    for (int b = 0; b < kBlocks; ++b) {
+      float q[8];
+      w[c][b].Decode(lane, q);
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t] = fmaf(v[t][b][i], q[i], acc[t]);
       }
     }
-  }
-  float total[T * C];
-  Reduce<T * C>(acc, total);
-  if (lane != 0) return;
 #pragma unroll
-  for (int i = 0; i < T * C; ++i) out[i / C * kHidden + i % C] = ToBf16(total[i]);
+    for (int t = 0; t < T; ++t) {
+      const float total = WaveSum(acc[t]);
+      if (lane == 0) out[t * kHidden + c] = ToBf16(total);
+    }
+  }
 }
 
-template <int Q, int C>
-__launch_bounds__(32, 4)
+template <int Q>
+__launch_bounds__(32)
 __global__ void shared_down_kernel(
     const uint16_t* __restrict__ x, const int64_t* __restrict__ bounds,
     const int32_t* __restrict__ experts, const int32_t* __restrict__ count,
     const uint8_t* __restrict__ weights, uint16_t* __restrict__ out) {
-  const int column = blockIdx.x * C, lane = threadIdx.x, n = *count;
-  for (int entry = blockIdx.y; entry < n; entry += gridDim.y) {
-    const int e = experts[entry];
-    const uint8_t* w = weights + static_cast<int64_t>(e * kHidden + column) * 2 * kBlockBytes<Q>;
+  constexpr int kParts = kHidden / kColumns;
+  const int lane = threadIdx.x, items = *count * kParts;
+  for (int item = blockIdx.x; item < items; item += gridDim.x) {
+    const int e = experts[item / kParts], column = item % kParts * kColumns;
+    const uint8_t* w = weights + static_cast<int64_t>(e * kHidden + column) * (kWidth / kBlock) * kBlockBytes<Q>;
     const int end = static_cast<int>(bounds[e + 1]);
-    for (int r = static_cast<int>(bounds[e]); r < end; r += 4) {
+    for (int r = static_cast<int>(bounds[e]); r < end; r += kMostRows) {
       const uint16_t* from = x + r * kWidth;
       uint16_t* to = out + r * kHidden + column;
       switch (end - r) {
-        case 1: Down<Q, C, 1>(from, w, to, lane); break;
-        case 2: Down<Q, C, 2>(from, w, to, lane); break;
-        case 3: Down<Q, C, 3>(from, w, to, lane); break;
-        default: Down<Q, C, 4>(from, w, to, lane); break;
+        case 1: Down<Q, 1>(from, w, to, lane); break;
+        case 2: Down<Q, 2>(from, w, to, lane); break;
+        case 3: Down<Q, 3>(from, w, to, lane); break;
+        default: Down<Q, kMostRows>(from, w, to, lane); break;
       }
     }
   }
@@ -194,33 +325,18 @@ extern "C" int hipengine_qwen4_exp_shared_experts_map(
 extern "C" int hipengine_qwen4_exp_shared_gate_up(
     const uint16_t* x, const int64_t* bounds, const int64_t* lanes, const int32_t* experts,
     const int32_t* count, const uint8_t* gate, const uint8_t* up, uint16_t* out, int64_t bits,
-    int64_t groups, hipStream_t stream) {
-  if (groups < 1 || (bits != 4 && bits != 5)) return static_cast<int>(hipErrorInvalidValue);
-  const dim3 grid(kWidth, static_cast<unsigned>(groups));
-  if (bits == 4)
-    hipLaunchKernelGGL(shared_gate_up_kernel<4>, grid, dim3(32), 0, stream, x, bounds, lanes,
-                       experts, count, gate, up, out);
-  else
-    hipLaunchKernelGGL(shared_gate_up_kernel<5>, grid, dim3(32), 0, stream, x, bounds, lanes,
-                       experts, count, gate, up, out);
+    hipStream_t stream) {
+  if (bits != 4 && bits != 5) return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(bits == 4 ? shared_gate_up_kernel<4> : shared_gate_up_kernel<5>, dim3(kWaves), dim3(32), 0,
+                     stream, x, bounds, lanes, experts, count, gate, up, out);
   return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_qwen4_exp_shared_down(
     const uint16_t* x, const int64_t* bounds, const int32_t* experts, const int32_t* count,
-    const uint8_t* weights, uint16_t* out, int64_t bits, int64_t columns, int64_t groups,
-    hipStream_t stream) {
-  if (groups < 1 || (columns != 1 && columns != 2 && columns != 4))
-    return static_cast<int>(hipErrorInvalidValue);
-  const dim3 grid(static_cast<unsigned>(kHidden / columns), static_cast<unsigned>(groups));
-#define SHARED_DOWN(Q, C)                                                                \
-  if (bits == Q && columns == C) {                                                       \
-    hipLaunchKernelGGL((shared_down_kernel<Q, C>), grid, dim3(32), 0, stream, x, bounds, \
-                       experts, count, weights, out);                                    \
-    return static_cast<int>(hipGetLastError());                                          \
-  }
-  SHARED_DOWN(5, 1) SHARED_DOWN(5, 2) SHARED_DOWN(5, 4)
-  SHARED_DOWN(6, 1) SHARED_DOWN(6, 2) SHARED_DOWN(6, 4)
-#undef SHARED_DOWN
-  return static_cast<int>(hipErrorInvalidValue);
+    const uint8_t* weights, uint16_t* out, int64_t bits, hipStream_t stream) {
+  if (bits != 5 && bits != 6) return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(bits == 5 ? shared_down_kernel<5> : shared_down_kernel<6>, dim3(kWaves), dim3(32), 0,
+                     stream, x, bounds, experts, count, weights, out);
+  return static_cast<int>(hipGetLastError());
 }

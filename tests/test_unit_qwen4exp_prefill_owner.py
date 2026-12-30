@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from hipengine.kernels.hip_gfx1100.fused import qwen4_exp_mixer as mixer
 from hipengine.loading.qwen4_exp_gguf import qwen4_exp_gguf_config_from_metadata
 from hipengine.loading.qwen4_exp_scratch import qwen4_exp_scratch_breakdown
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpPrefillWorkspace
@@ -54,6 +55,9 @@ def test_allocation_sequence_matches_frozen_census_with_moe_and_barrier_deltas()
                 gr_owners.remove(owner)
                 expected.append({"owner": f"{owner}.wmma_partial", "nbytes": partial_bytes})
                 owners[owner.split(".")[0]] += partial_bytes
+                if mixer.supports(1, config().residual_branch_count, hidden, config().residual_low_rank):
+                    expected.append({"owner": f"{owner}.mixer_state", "nbytes": mixer.STATE_BYTES})
+                    owners[owner.split(".")[0]] += mixer.STATE_BYTES
         assert not gr_owners
         for name, nbytes in retired.items():
             owners[name.split(".")[0]] -= nbytes
