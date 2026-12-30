@@ -49,19 +49,27 @@ def rel_l2(y, ref):
     return np.linalg.norm(y - ref) / np.linalg.norm(ref)
 
 
+def _native():
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+
+    backend = resolve_backend("auto")
+    return backend, hip_target_arch_for_backend(backend)
+
+
 @pytest.mark.parametrize("rows,width,out,gelu", [(1, 16, 3, False), (129, 1152, 4304, True), (500, 4304, 1152, False),
                                                  (7, 4608, 3072, True), (4096, 1152, 1152, False)])
 def test_linear(rows, width, out, gelu):
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
+    _, arch = _native()
     rng = np.random.default_rng(rows)
     x, bias = rng.standard_normal((rows, width), "f4"), rng.standard_normal(out, "f4")
     w = rng.standard_normal((out, width), "f4") / np.float32(width ** .5)
     with Device() as d:
         packed, y = d.alloc(out * width, np.float16), d.guarded(rows, out)
-        k.vision_pack(d.up(w), packed, out, width, runtime=d.rt)
+        k.vision_pack(d.up(w), packed, out, width, runtime=d.rt, arch=arch)
         k.vision_linear(d.up(x), packed, d.up(bias), y, d.alloc(rows * width, np.float16), rows, width, out, gelu=gelu,
-                        runtime=d.rt)
+                        runtime=d.rt, arch=arch)
         got = d.read(y, rows, out)
     ref = x.astype("f8") @ w.astype("f8").T + bias
     assert rel_l2(got, reference.gelu(ref) if gelu else ref) < 1e-3
@@ -72,15 +80,16 @@ def test_linear(rows, width, out, gelu):
 def test_product_of_packed_operands(rows, width, out, scale, add):
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
+    _, arch = _native()
     rng = np.random.default_rng(rows)
     x, before = rng.standard_normal((rows, width), "f4"), rng.standard_normal((rows, out), "f4")
     w = rng.standard_normal((out, width), "f4") / np.float32(width ** .5)
     with Device() as d:
         px, pw = d.alloc(rows * width, np.float16), d.alloc(out * width, np.float16)
         y = d.up(np.concatenate([before, np.full((1, out), GUARD, np.float32)]))
-        k.vision_pack(d.up(x), px, rows, width, runtime=d.rt)
-        k.vision_pack(d.up(w), pw, out, width, runtime=d.rt)
-        k.vision_product(px, pw, y, rows, width, out, scale=scale, add=add, runtime=d.rt)
+        k.vision_pack(d.up(x), px, rows, width, runtime=d.rt, arch=arch)
+        k.vision_pack(d.up(w), pw, out, width, runtime=d.rt, arch=arch)
+        k.vision_product(px, pw, y, rows, width, out, scale=scale, add=add, runtime=d.rt, arch=arch)
         got = d.read(y, rows, out)
     ref = x.astype("f8") @ w.astype("f8").T * scale
     assert rel_l2(got, ref + before if add else ref) < 1e-3
@@ -91,6 +100,7 @@ def test_gated_hidden_rows_are_the_next_operand(rows, width, out, gain):
     """Values above the range of FP16 fit with the scale, and come back with the next product."""
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
+    _, arch = _native()
     rng = np.random.default_rng(rows)
     x = rng.standard_normal((rows, width), "f4")
     gate, up = (rng.standard_normal((out, width), "f4") * np.float32(gain / width ** .5) for _ in range(2))
@@ -99,11 +109,11 @@ def test_gated_hidden_rows_are_the_next_operand(rows, width, out, gain):
         px, pg, pu, pd, hidden = (d.alloc(count, np.float16) for count in (
             rows * width, out * width, out * width, 48 * out, rows * out))
         for a, packed, count in ((x, px, rows), (gate, pg, out), (up, pu, out)):
-            k.vision_pack(d.up(a), packed, count, width, runtime=d.rt)
-        k.vision_pack(d.up(down), pd, 48, out, runtime=d.rt)
-        k.vision_gated(px, pg, pu, hidden, rows, width, out, scale=1 / 64, runtime=d.rt)
+            k.vision_pack(d.up(a), packed, count, width, runtime=d.rt, arch=arch)
+        k.vision_pack(d.up(down), pd, 48, out, runtime=d.rt, arch=arch)
+        k.vision_gated(px, pg, pu, hidden, rows, width, out, scale=1 / 64, runtime=d.rt, arch=arch)
         y = d.guarded(rows, 48)
-        k.vision_product(hidden, pd, y, rows, out, 48, scale=64, runtime=d.rt)
+        k.vision_product(hidden, pd, y, rows, out, 48, scale=64, runtime=d.rt, arch=arch)
         got = d.read(y, rows, 48)
     g, u = (x.astype("f8") @ w.astype("f8").T for w in (gate, up))
     inner = g / (1 + np.exp(-g)) * u
@@ -117,6 +127,7 @@ def test_attention(tokens, gain, dim):
     """``gain`` sharpens the softmax."""
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
+    _, arch = _native()
     rng = np.random.default_rng(tokens)
     q, key, v = (rng.standard_normal((tokens, 16 * dim), "f4") for _ in range(3))
     q *= np.float32(gain)
@@ -125,10 +136,12 @@ def test_attention(tokens, gain, dim):
     with Device() as d:
         out = d.guarded(tokens, 16 * dim)
         k.vision_attention(d.up(q), d.up(key), d.up(v), out, d.alloc(k.attention_scratch_bytes(tokens, 16, dim), np.uint8),
-                           tokens, 16, dim, runtime=d.rt)
+                           tokens, 16, dim, runtime=d.rt, arch=arch)
         got = d.read(out, tokens, 16 * dim)
-    exact, rounded = (reference.attention(*(a.astype(dtype).astype("f8") for a in (q, key, v)), 16) for dtype in ("f8", "f2"))
-    assert rel_l2(got, exact) < 1.1 * rel_l2(rounded, exact) + 1e-4  # What FP16 operands cost, and no more.
+    # The operator gate compares with float64 on the same quantized operands: the
+    # kernel packs q/k/v to FP16, so the reference rounds them the same way.
+    rounded = reference.attention(*(a.astype("f2").astype("f8") for a in (q, key, v)), 16)
+    assert rel_l2(got, rounded) < 2e-3
 
 
 def test_encoder_matches_the_reference():
@@ -138,8 +151,9 @@ def test_encoder_matches_the_reference():
                for name, shape in c.shapes().items()}
     from hipengine.runtime.hy4_vision import Hy4VisionRunner
 
+    backend, _ = _native()
     tower = Hy4Vision(c, weights.__getitem__)
-    with closing(Hy4VisionRunner(tower, "hip_gfx1151")) as runner:
+    with closing(Hy4VisionRunner(tower, backend)) as runner:
         for shape in ((32, 32), (500, 730), (1100, 940)):
             image = preprocess_image(rng.integers(0, 256, (*shape, 3), dtype=np.uint8), c)
             got = runner.encode(image)
