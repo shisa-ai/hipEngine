@@ -508,6 +508,33 @@ All six variants lost all three passes in the W7900 rotation. All returned the o
 
 Even if the largest traced handoff saving carried over, 0.055 ms/round would be below the 0.111 ms needed to clear the timing floor. In the PM4 rotation none of the variants reduced total decode time. All matched the original residuals and INT8 buffers across 103 shapes, then reproduced all 42 outputs and 1,179 rounds.
 
+[Lane exchanges in the INT8 writer](../../benchmarks/experiments/2026-12-30-glimmer-lanes-group-2JXaLCRHfwNz.md) won three passes, but the median paired gain was only 0.145%. Changing [normalization alone](../../benchmarks/experiments/2026-12-30-glimmer-lanes-norm-c0qQm3mTEtbf.md) lost all three. [Combining both](../../benchmarks/experiments/2026-12-30-glimmer-lanes-both-5utqkhKjr0Kg.md) cut preparation time from 1.746 to 1.674 ms/round in the HIP trace, but improved PM4 wall time by only 0.162%. Keep the existing reductions.
+
+### Second shared drafting merge
+
+**The second merge preserved speed and output.** `c64280589a` includes upstream through `79cbb4634c`. On the [uncached W7900 workload](#reproduce-the-uncached-hipengine-workload), `fast` took 43.809 s before the merge and 43.743 s after. `production` took 91.085 and 90.976 s. Both changes were below the 0.30% timing floor. All 112 warmup and measured calls matched their pre-merge output IDs, routes and verification schedules. Peak tracked allocation stayed at 17,527,548,036 bytes.
+
+| Matched requests | hipEngine `fast` wall (s) | Citri wall (s) | hipEngine rounds | Citri rounds | Extra decode (s) | Extra time outside decode (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 canonical | 12.451 | 11.971 | 246 | 240 | 0.321 | 0.159 |
+| 27 held-out | 29.856 | 29.916 | 894 | 900 | 0.560 | −0.619 |
+| 39 combined | 42.308 | 41.887 | 1,140 | 1,140 | 0.881 | −0.460 |
+
+On those 39 requests, hipEngine took **1.00% longer** than the [same unpatched Citri control](#compact-fast-verifier-and-uncached-comparison). Decode ran at 141.56 vs 145.19 tokens/s, or 30.933 vs 30.160 ms/round. The engines produced different text. At the same round count and time outside decode, saving 0.369 ms/round would close the wall gap. Matching decode alone would require 0.773 ms/round.
+
+### Queue activation loads in compact verification
+
+**Keep all sixteen activation fragments in flight.** The [prefill improvement](#queue-activation-loads-in-compact-prefill) did not transfer to INT8 verification. We issued all packed weight reads but loaded fewer activations before the first matrix operation. Every four operations the wave requested the next four fragments. Even with more waves able to run concurrently, each alternative lost all three passes on the W7900.
+
+| Initial fragments | Compiler vector registers | Target projections (ms/round) | PM4 wall (s) | Held-out wall (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 16 at `c64280589a` | 147–149 | 21.866 | 43.855 | 31.336 |
+| [4](../../benchmarks/experiments/2026-12-30-glimmer-fragments-4-QqFG1tFrRMyn.md) | 99–101 | 22.207 | 44.580 | 31.909 |
+| [8](../../benchmarks/experiments/2026-12-30-glimmer-fragments-8-TETMWCxw47nC.md) | 115–117 | 22.004 | 44.283 | 31.675 |
+| [12](../../benchmarks/experiments/2026-12-30-glimmer-fragments-12-vLbhvgbWb1tV.md) | 131–133 | 21.865 | 43.974 | 31.430 |
+
+Projection times come from separate warm HIP traces of the code prompt. The four-fragment gate/up kernel waited for all pending loads after each refill. No variant spilled registers. Each passed the FP64 checks, matched the 42 timed outputs and used 1,179 rounds.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.
