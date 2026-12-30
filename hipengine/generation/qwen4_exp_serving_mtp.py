@@ -11,7 +11,7 @@ from dataclasses import replace
 from hipengine.core.failure import is_out_of_memory
 from hipengine.generation.deadline import generation_deadline_expired
 from hipengine.generation.qwen4_exp_mtp import CHAIN_POLICY
-from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
+from hipengine.generation.qwen4_exp_request_drafts import LONGEST_COPY, RequestDrafts
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
 from hipengine.speculative import (
@@ -193,7 +193,11 @@ class Qwen4ExpServingMTP:
         return row.mtp_budget == provider.candidate_budget and provider.chooses_depth
 
     def _most_drafts(self, row) -> int:
-        return self.generator._speculative_provider.max_drafts if self._chooses_depth(row) else row.mtp_budget
+        """Of one cycle. Copied text can fill a chain of the shared check, which is longer than one of the runner's own."""
+
+        if not self._chooses_depth(row):
+            return row.mtp_budget
+        return LONGEST_COPY if row.mixed_mtp else self.generator._speculative_provider.max_drafts
 
     def speculative_eos_supported(self, request_id):
         return bool(self._row(request_id).mtp_budget)
@@ -262,7 +266,8 @@ class Qwen4ExpServingMTP:
                     row.draft, row.prompt_ids, hidden=result.hidden_seed,
                     policy=CHAIN_POLICY if self._chooses_depth(row) else None,
                     sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer,
-                    common=getattr(self, '_draft_pace', None))
+                    common=getattr(self, '_draft_pace', None),
+                    most=self.generator._speculative_provider.max_drafts)
                 return
             # Lifetime is checked here and around each bounded step. Never let
             # a row's cancellation exception escape through a shared poll.

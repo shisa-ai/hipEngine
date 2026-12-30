@@ -314,7 +314,8 @@ def test_drafts_fit_the_check_and_resume_after_a_full_pass(monkeypatch, serving,
             describe=lambda rid: SpeculativeRequestSemantics(
                 request_id=rid, sampling_mode='greedy', mode='verify_chain', context_tokens=2 + number,
                 remaining_decode=8 - number))
-        assert group.drafts and group.plan.candidate_counts == (2,) * len(active)
+        # The drafter has two tokens. Copied text could have as many as the answer has left.
+        assert group.drafts and group.plan.candidate_counts == (8 - number - 1 if adaptive else 2,) * len(active)
         native.execute_speculative_cycle(group.plan, commit=True)
         assert len(batch.check_calls) == len(batch.commits) == number and not batch.step_calls
         return native._last_mixed_pass

@@ -24,8 +24,9 @@ COSTS = CycleCosts(fixed=6.7, request=0.5, even=28.0, further=0.35)
 
 SMALL_BLOCK = 16  # Rows of a pass that runs in the kernels for a few rows.
 
-# A shorter copy is left to the drafter, which has more to offer.
+# A shorter copy is left to the drafter, which has more to offer. A long one fills a chain of the check.
 SHORTEST_COPY = 4
+LONGEST_COPY = CHAIN_ROWS - 1
 
 _NOTHING = Drafts((), ())
 
@@ -39,8 +40,10 @@ class RequestDrafts:
     """
 
     def __init__(self, draft: Any, prompt_ids: Sequence[int], *, hidden: Any, policy: ChainPolicy | None,
-                 sampled: bool = False, tokenizer: Any = None, common: DraftPace | None = None) -> None:
+                 sampled: bool = False, tokenizer: Any = None, common: DraftPace | None = None,
+                 most: int = COPIED_DRAFTS) -> None:
         self.draft, self.hidden, self.policy = draft, hidden, policy
+        self.most = most  # The drafter's own tokens in one go. Copies can be longer.
         self.taps = getattr(draft, "taps", None)
         self.copies = CopyDrafts(prompt_ids, sampled=sampled, tokenizer=tokenizer)
         self.pace = DraftPace(common)
@@ -53,7 +56,7 @@ class RequestDrafts:
         # What ``choose_drafters`` decides for the next offer: how many rows its drafts can have at most,
         self.room = COPIED_DRAFTS
         self.resting = False  # whether it has to do without the drafter,
-        self.deepest = COPIED_DRAFTS  # and how many drafts that one is worth asking for.
+        self.deepest = most  # and how many drafts that one is worth asking for.
         self.cost = 0.0  # What the last offer took to draft, in rows of the target.
 
     @property
@@ -92,7 +95,7 @@ class RequestDrafts:
         if callable(prepare):
             prepare(self._history, anchor=int(generated[-1]))
         self._start = self.draft.snapshot()
-        self._ask = int(generated[-1]), most if self.policy is None else min(most, self.deepest)
+        self._ask = int(generated[-1]), min(most, self.most if self.policy is None else self.deepest)
         return True
 
     def propose(self, answer: tuple[Sequence[int], Sequence[float], float]) -> None:
@@ -219,8 +222,8 @@ def choose_drafters(
     # One more than its share of the rows, as others may have less likely drafts. A block costs the same at any depth.
     deepest = min(left, 1 + left // max(1, sum(chosen)))
     for request, drafting in zip(free, chosen, strict=True):
-        request.room, request.resting = min(left, CHAIN_ROWS - 1), not drafting
-        request.deepest = COPIED_DRAFTS if request.drafts_blocks else deepest
+        request.room, request.resting = min(left, LONGEST_COPY), not drafting
+        request.deepest = request.most if request.drafts_blocks else min(request.most, deepest)
         request.pace.goes(drafting)
     for common in {id(request.pace.common): request.pace.common for request in free}.values():
         if common is not None:
@@ -243,4 +246,4 @@ def rows_to_check(offers: Sequence[tuple[Drafts, float]], *, requests: int, most
     return counts[:len(offers)]
 
 
-__all__ = ["COSTS", "RequestDrafts", "choose_drafters", "offer_together", "rows_to_check"]
+__all__ = ["COSTS", "LONGEST_COPY", "RequestDrafts", "choose_drafters", "offer_together", "rows_to_check"]

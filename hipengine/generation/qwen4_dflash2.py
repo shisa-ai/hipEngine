@@ -16,6 +16,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DEN
 from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
+from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
@@ -98,7 +99,7 @@ class Qwen4DFlash2Draft:
         cfg, weights = (lender.model.config, None) if lender is not None else load_qwen4_dflash2(path, target.config)
         self.layers = cfg.target_layer_ids
         self.max_sequence_length = target.max_sequence_length
-        self.capacity = max(8, min(target.prefill_chunk_size, self.max_sequence_length))
+        self.capacity = max(CHAIN_ROWS, min(target.prefill_chunk_size, self.max_sequence_length))
         self.captured = {}
         self.held = 0  # Accepted rows at the start of the tap scratch that the context has not read yet.
         self.taps = MixedTaps({layer: partial(self.capture, layer) for layer in self.layers}, self.captured)
@@ -237,7 +238,7 @@ class Qwen4DFlash2Draft:
             raise RuntimeError('invalid DFlash2 capture for committed prefix')
         self.held += rows
         self.captured.clear()
-        if self.held + 8 > self.capacity:
+        if self.held + CHAIN_ROWS > self.capacity:
             self.read_held()
 
     def read_held(self):

@@ -11,7 +11,9 @@ from hipengine.generation.qwen4_exp_ar_batch import CHECK_ROWS
 from hipengine.generation.qwen4_exp_mtp_stages import (
     Qwen4ExpMTPProposal, Qwen4ExpMTPTargetRows, consume_proposal_rows,
 )
-from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, offer_together, rows_to_check
+from hipengine.generation.qwen4_exp_request_drafts import (
+    LONGEST_COPY, choose_drafters, offer_together, rows_to_check,
+)
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.generation.row_scores import RowScores, draw_temperatures
 from hipengine.generation.speculative_failure import has_device_fault
@@ -191,7 +193,7 @@ class Qwen4ExpServingMixed:
         if not any(self._row(item.request_id).mixed_mtp for item in semantics):
             return None
         provider = self.generator._speculative_provider
-        max_candidates = provider.max_drafts
+        max_candidates = max(provider.max_drafts, LONGEST_COPY)
         width = min(self.capacity, 64)
         max_rows = width * (max_candidates + 1)
         return SpeculativeCapability(

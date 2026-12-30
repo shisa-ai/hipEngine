@@ -28,8 +28,8 @@ from hipengine.runtime.qwen4_exp_batch_gdn import (
 from hipengine.runtime.qwen4_exp_batch_ple import run_qwen4_exp_batch_ple_convolution
 
 
-#: Most rows of one request in a check. The ring of updates of every slot has room for so many.
-CHAIN_ROWS = 16
+#: Most rows of one request in a check. The ring of updates of every slot has room for so many, 24 KB each per layer.
+CHAIN_ROWS = 32
 
 
 @dataclass(frozen=True)

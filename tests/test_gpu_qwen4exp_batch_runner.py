@@ -282,7 +282,7 @@ def _build_bundle(monkey, backend, config):
     weights, allocations = _build_weights(runtime, backend, config)
     table = fixture.FakePleTable()
     staging = Qwen4ExpPLEStagingRing.create(
-        table, row_capacity=16 * fixture.PLE_HEAD_COUNT, runtime=None
+        table, row_capacity=64 * fixture.PLE_HEAD_COUNT, runtime=None
     )
     resident = SimpleNamespace(
         plan=SimpleNamespace(config=config),
@@ -1420,6 +1420,37 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
         assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL
         assert left.tokens.tolist() == right.tokens.tolist()
+    finally:
+        checked.close()
+        stepped.close()
+
+
+def test_the_longest_chains_match_single_steps(two_qsa_model) -> None:
+    """Copied text has up to 32 rows in a check, all of which can be kept, before and after a write of the state."""
+
+    checked = _batch(two_qsa_model, slots=2, check_rows=64, max_positions=160)
+    stepped = _batch(two_qsa_model, slots=2, max_positions=160)
+    texts = np.random.default_rng(11).integers(1, fixture.VOCAB - 2, size=(2, 160)).tolist()
+    try:
+        owners = [checked.admit(slot) for slot in range(2)], [stepped.admit(slot) for slot in range(2)]
+        at, worst = [0, 0], 0.0
+        for widths, kept in (((1, 32), (1, 32)), ((32, 32), (32, 7)), ((9, 32), (5, 32)), ((32, 1), (1, 1)), ((32, 20), (31, 20))):
+            result = checked.check([(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]])
+                                    for slot in range(2)], capture_logits=True)
+            checked.commit_check(kept)
+            for slot in range(2):
+                for row in range(kept[slot]):
+                    alone = stepped.step([texts[slot][at[slot] + row]], slots=[slot], owners=[owners[1][slot]],
+                                         capture_logits=True)
+                    worst = max(worst, _max_abs(result.logits[result.first[slot] + row], alone.logits[0]))
+                at[slot] += kept[slot]
+        assert at == [70, 92]
+        left, right = (batch.step([5, 6], slots=[0, 1], owners=owned, capture_logits=True)
+                       for batch, owned in zip((checked, stepped), owners, strict=True))
+        print(f"chains vs steps: {worst:.3e}, step after them: {_max_abs(left.logits, right.logits):.3e}")
+        assert worst <= LOGIT_ATOL and _max_abs(left.logits, right.logits) <= LOGIT_ATOL
+        with pytest.raises(ValueError, match="at most 32 rows"):
+            checked.check([(0, owners[0][0], [5] * 33)])
     finally:
         checked.close()
         stepped.close()
