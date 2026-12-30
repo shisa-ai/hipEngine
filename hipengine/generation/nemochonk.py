@@ -142,8 +142,7 @@ class _AdaptiveMTPDepth:
     ) -> None:
         # A resident batch can fall back to a target-only AR cycle when depth 1
         # still rejects enough drafts that verification is pure overhead.  The
-        # fallback is sticky for the row so MTP state never has to be replayed
-        # after a gap; widths 1-2 already beat AR and width 8 is close to AR.
+        # resident runner reconsiders the decision when the batch narrows.
         if not (4 <= int(width) <= 7) or int(budget) != 1:
             return
         self._depth_one_recent.append((int(accepted), int(budget)))
@@ -1755,17 +1754,11 @@ class NemochonkGenerator:
         cycles = max(0, int(stats.get("iterations", 0)))
         accepted = max(0, int(stats.get("drafts_accepted", 0)))
         drafted = max(0, int(stats.get("drafts_drafted", 0)))
-        # The prompt-root token is emitted before the first speculative cycle;
-        # every later token comes from a committed verify cycle, except tokens
-        # produced by a sticky target-only AR fallback cycle.
+        # The direct path drafts after prefill. A resident request can pause
+        # and resume several times, so it counts deliveries as they happen.
         fallback_tokens = max(0, int(stats.get("ar_fallback_tokens", 0)))
         first_fallback_position = stats.get("first_fallback_position")
-        if cycles <= 0:
-            mtp_output_tokens = 0
-        elif fallback_tokens and first_fallback_position is not None:
-            mtp_output_tokens = max(0, int(first_fallback_position) - 1)
-        else:
-            mtp_output_tokens = max(0, int(generated_tokens) - 1)
+        mtp_output_tokens = int(stats.get("mtp_output_tokens", max(0, generated_tokens - 1) if cycles else 0))
         histogram = {
             str(int(depth)): int(count)
             for depth, count in (stats.get("depth_histogram") or {}).items()
@@ -1883,6 +1876,15 @@ def _prompt_hidden_rows(
 
 
 @dataclass(slots=True)
+class _PausedDraft:
+    """One batch of selected tokens and their preceding target rows, owned by the request."""
+
+    hidden: int
+    capacity: int
+    tokens: list[int] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _NemochonkResidentRow:
     request_id: int
     request: GenerationRequest
@@ -1916,7 +1918,7 @@ class _NemochonkResidentRow:
     prompt_hidden: PromptHiddenRows | None = None  # Until the first draft.
     mtp_prefill_count: int = 0
     mtp_prefill_initialized: bool = False
-    mtp_fallback_transitioned: bool = False
+    paused_draft: _PausedDraft | None = None
     mtp_stats: dict[str, Any] = field(default_factory=dict)
 
 
@@ -2178,20 +2180,9 @@ class NemochonkResidentModelRunner:
             return 0
         return max(1, min(int(mtp.depth), max(1, int(request.max_tokens))))
 
-    def _may_draft_unasked(self, row: _NemochonkResidentRow) -> bool:
-        """Whether drafts help a request that did not ask for them: only while few are running.
-
-        Speed with drafts over speed without on gfx1151, for one to four requests: Nano
-        1.43, 0.99, 0.72 and 0.65; ternary Flash 1.61, 1.46, 1.14 and 1.11.
-        """
-
-        if len(self._rows) > _UNASKED_DRAFT_ROWS:
-            return False
-        try:
-            self.generator._validate_request(row.request, speculative=True)
-        except NotImplementedError:
-            return False
-        return True
+    def _crowded(self) -> bool:
+        # Registered requests waiting for a slot or enough KV pages do not run yet.
+        return self.capacity - len(self._free_slots) > _UNASKED_DRAFT_ROWS
 
     def register_speculative_request(
         self,
@@ -2202,9 +2193,12 @@ class NemochonkResidentModelRunner:
     ) -> None:
         del static_eligibility
         row = self._row(request_id)
-        if row.request.speculative_mtp_automatic and not self._may_draft_unasked(row):
-            return  # The row is decoded plainly.
-        self.generator._validate_request(row.request, speculative=True)
+        try:
+            self.generator._validate_request(row.request, speculative=True)
+        except NotImplementedError:
+            if row.request.speculative_mtp_automatic:
+                return  # Incompatible requests never draft, even when alone.
+            raise
         mtp = self.generator.spec.mtp
         if mtp is None:
             raise NemochonkCapabilityMiss(
@@ -2214,10 +2208,12 @@ class NemochonkResidentModelRunner:
             self._mtp_runner = self.generator._ensure_mtp_runner(
                 state_slots=self.capacity
             )
-        row.speculative = True
+        # The budget stays registered while the row is temporarily decoding plainly.
+        row.speculative = not (row.request.speculative_mtp_automatic and self._crowded())
         row.candidate_budget = max(1, min(int(desired), int(mtp.depth)))
         row.depth_controller = _mtp_depth_controller(self.generator, mtp)
         row.mtp_stats = {
+            "mtp_output_tokens": 0,
             "iterations": 0,
             "drafts_drafted": 0,
             "drafts_accepted": 0,
@@ -2308,10 +2304,10 @@ class NemochonkResidentModelRunner:
         row.draft_next_token = None
         row.copies = CopyDrafts(
             row.prompt_ids, sampled=row.request.temperature > 0, tokenizer=self.generator.tokenizer
-        ) if row.speculative else None
+        ) if row.candidate_budget else None
         row.draft_hidden_buf = 0
         self._free_prompt_hidden(row, device)
-        if row.speculative and self._mtp_runner is not None:
+        if row.candidate_budget and self._mtp_runner is not None:
             self._mtp_runner.reset_slot(slot)
         row.sampling = self.generator._row_sampling_state(
             row.request, row.prompt_ids, row.row_index
@@ -2338,6 +2334,9 @@ class NemochonkResidentModelRunner:
             row.reading.close()
         if self._device_runner is not None:
             self._free_prompt_hidden(row, self._device_runner)
+            if row.paused_draft is not None:
+                self._device_runner.allocator.free(row.paused_draft.hidden)
+                row.paused_draft = None
             if row.draft_hidden_buf:
                 try:
                     self._device_runner.allocator.free(int(row.draft_hidden_buf))
@@ -2349,7 +2348,7 @@ class NemochonkResidentModelRunner:
             return
         slot = row.slot
         row.slot = None
-        if row.speculative and self._mtp_runner is not None:
+        if row.candidate_budget and self._mtp_runner is not None:
             self._mtp_runner.reset_slot(slot)
         row.pending = deque()
         row.mtp_ready = False
@@ -2414,7 +2413,7 @@ class NemochonkResidentModelRunner:
             device,
             row.slot,
             step=self._prefill_step(device),
-            draft=self._mtp_runner if row.speculative else None,
+            draft=self._mtp_runner if row.candidate_budget else None,
             hidden=row.prompt_hidden,
         )
         row.reading = self.generator._reuse.begin(
@@ -2422,7 +2421,7 @@ class NemochonkResidentModelRunner:
         )
         row.position = row.reading.start
         # A restored draft head is one token behind. Otherwise its slot is cleared before its first token.
-        row.mtp_prefill_initialized = row.speculative and row.position > 0
+        row.mtp_prefill_initialized = bool(row.candidate_budget) and row.position > 0
         row.mtp_prefill_count = max(0, row.position - 1)
 
     def _append_speculative_pending(
@@ -2452,7 +2451,7 @@ class NemochonkResidentModelRunner:
         *,
         up_to: int,
     ) -> None:
-        if not row.speculative or row.prompt_hidden is None:
+        if not row.candidate_budget or row.prompt_hidden is None:
             return
         if int(row.request.max_tokens) == 0:
             return
@@ -2483,8 +2482,6 @@ class NemochonkResidentModelRunner:
             raise RuntimeError("NemoChonk speculative row has no MTP runner")
         if row.slot is None:
             raise RuntimeError("NemoChonk speculative row has no slot")
-        spec = self.generator.spec
-        hidden = spec.hidden_size
         if row.prompt_hidden is None:
             raise RuntimeError("NemoChonk speculative prefill lost its hidden buffer")
         self._advance_speculative_mtp_prefill(
@@ -2496,34 +2493,69 @@ class NemochonkResidentModelRunner:
             raise RuntimeError(
                 "NemoChonk MTP prefill did not reach the root token position"
             )
-        slot = int(row.slot)
-        mtp_runner.set_draft_prior(scores_ptr, slot=slot)
-        row.mtp_stats["mtp_forwards"] = int(
-            row.mtp_stats.get("mtp_forwards", 0)
-        ) + 1
-        logits_ptr, hidden_ptr = mtp_runner.forward_device(
-            (int(root_token),),
-            target_hidden_ptr=row.prompt_hidden.row(root_pos),
-            start_pos=root_pos,
-            compute_logits=True,
-            return_hidden=True,
-            slot=slot,
-        )
-        row.mtp_prefill_count = root_pos + 1
-        if logits_ptr == 0 or hidden_ptr == 0:
-            raise RuntimeError("NemoChonk MTP prefill returned no draft logits")
-        draft_next_token = int(mtp_runner.argmax_logits(logits_ptr, 1)[0])
-        probabilities = mtp_runner.draft_probabilities(1)
-        row.draft_next_probability = None if probabilities is None else probabilities[0]
-        if not row.draft_hidden_buf:
-            row.draft_hidden_buf = device.allocator.alloc(hidden * 2)
-        mtp_runner.copy_hidden_row(row.draft_hidden_buf, int(hidden_ptr))
+        hidden = row.prompt_hidden.row(root_pos)
+        if row.request.speculative_mtp_automatic and self._crowded():
+            # The target has already selected the first plain token.
+            self._defer_draft_token(row, device, root_token, hidden, scores_ptr)
+        else:
+            mtp_runner.set_draft_prior(scores_ptr, slot=row.slot)
+            self._read_draft_rows(row, device, (root_token,), hidden, prime=True)
+            row.mtp_prefill_count = root_pos + 1
+            row.pending.append(root_token)
         self._free_prompt_hidden(row, device)
-        row.pending = deque([int(root_token)])
-        row.verify_root = int(root_token)
-        row.draft_next_token = draft_next_token
-        row.mtp_ready = True
-        row.next_token = None
+
+    def _read_draft_rows(
+        self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner,
+        tokens: Sequence[int], hidden: int, *, prime: bool,
+    ) -> None:
+        """Advance only the head. On resume, the last token is already sampled and delivered."""
+
+        draft = self._mtp_runner
+        assert draft is not None and row.slot is not None
+        start = draft.position_for(row.slot)
+        # A full buffer is flushed just before adding the newest target row.
+        if not tokens or start + len(tokens) != row.position - int(not prime):
+            raise RuntimeError("NemoChonk draft rows do not reach the target cursor")
+        logits, output = draft.forward_device(
+            tokens, target_hidden_ptr=hidden, start_pos=start, slot=row.slot,
+            compute_logits=prime, return_hidden=prime,
+        )
+        row.mtp_stats["mtp_forwards"] += 1
+        if not prime:
+            return
+        if not logits or not output:
+            raise RuntimeError("NemoChonk MTP returned no draft logits or hidden rows")
+        stride = device.spec.hidden_size * 2
+        if not row.draft_hidden_buf:
+            row.draft_hidden_buf = device.allocator.alloc(stride)
+        draft.copy_hidden_row(row.draft_hidden_buf, output + (len(tokens) - 1) * stride)
+        row.draft_next_token = int(draft.argmax_logits(logits, 1)[0])
+        probabilities = draft.draft_probabilities(1)
+        row.draft_next_probability = None if probabilities is None else probabilities[0]
+        row.verify_root, row.next_token = tokens[-1], None
+        row.speculative = row.mtp_ready = True
+
+    def _defer_draft_token(
+        self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner,
+        token: int, hidden: int, scores: int,
+    ) -> None:
+        """Keep at most one head pass, including the target scores for the next prediction."""
+
+        draft = self._mtp_runner
+        assert draft is not None and row.slot is not None
+        stride = device.spec.hidden_size * 2
+        if row.paused_draft is None:
+            capacity = min(draft.max_tokens, row.request.max_tokens)
+            ptr = self.generator._reuse.with_room(lambda: device.allocator.alloc(capacity * stride))
+            row.paused_draft = _PausedDraft(ptr, capacity)
+        batch = row.paused_draft
+        if len(batch.tokens) == batch.capacity:
+            self._read_draft_rows(row, device, batch.tokens, batch.hidden, prime=False)
+            batch.tokens.clear()
+        draft.copy_hidden_row(batch.hidden + len(batch.tokens) * stride, hidden)
+        draft.set_draft_prior(scores, slot=row.slot)
+        batch.tokens.append(token)
+        row.speculative = row.mtp_ready = False
 
     def _run_speculative_cycles(
         self,
@@ -2533,7 +2565,7 @@ class NemochonkResidentModelRunner:
         mtp_runner = self._mtp_runner
         if mtp_runner is None:
             raise RuntimeError("NemoChonk speculative decode has no MTP runner")
-        unasked = [row for row in rows if row.request.speculative_mtp_automatic] if len(self._rows) > _UNASKED_DRAFT_ROWS else []
+        unasked = [row for row in rows if row.request.speculative_mtp_automatic] if self._crowded() else []
         if unasked:
             asked = [row for row in rows if not row.request.speculative_mtp_automatic]
             if asked:
@@ -2567,16 +2599,8 @@ class NemochonkResidentModelRunner:
             # At full eight-row capacity depth 1 already amortizes weights and
             # matches or beats depth 3 even with perfect acceptance.
             group_depth = 1
-        if active_rows and any(
-            bool(unasked or row.depth_controller and row.depth_controller.ar_fallback)
-            for row, _ in active_rows
-        ):
-            # One row below the AR-fallback acceptance floor makes the shared
-            # target-only cycle faster than verifying drafts for the batch. Rows
-            # that did not ask for drafts stop here once there are too many.
-            for row, _ in active_rows:
-                if row.depth_controller is not None:
-                    row.depth_controller.ar_fallback = True
+        if unasked or any(row.depth_controller.ar_fallback for row, _ in active_rows):
+            # The whole group takes one target-only step before joining the plain batch.
             group_depth = 0
         # What the head thinks of a lone request's chain, or None where the depth is fixed.
         chain: float | None = None
@@ -2705,23 +2729,15 @@ class NemochonkResidentModelRunner:
             greedy_flags = [
                 _greedy_device_path_allowed(row.request) for row, _c, _n in group
             ]
-            if group_depth == 0:
-                logits_ptr, hidden_ptr = device.forward_batch(
-                    segments,
-                    all_logits=True,
-                    compute_logits=True,
-                    argmax_only=all(greedy_flags),
-                )
-            else:
-                logits_ptr, hidden_ptr = device.forward_batch(
-                    segments,
-                    all_logits=True,
-                    compute_logits=True,
-                    return_hidden=True,
-                    exact_arithmetic=True,
-                    save_snapshots=True,
-                    argmax_only=all(greedy_flags),
-                )
+            logits_ptr, hidden_ptr = device.forward_batch(
+                segments,
+                all_logits=True,
+                compute_logits=True,
+                return_hidden=True,
+                exact_arithmetic=group_depth > 0,
+                save_snapshots=group_depth > 0,
+                argmax_only=all(greedy_flags),
+            )
             argmax_tokens = (
                 device.argmax_logits(logits_ptr, total_tokens)
                 if any(greedy_flags)
@@ -2819,10 +2835,7 @@ class NemochonkResidentModelRunner:
                     continue
                 bonus = select_target(budget)
                 if budget == 0:
-                    # Hand the row to the plain AR decode path after this
-                    # target-only step.  ``bonus`` is emitted by decode_batch
-                    # in this same tick, so no pending queue or MTP update is
-                    # needed and subsequent ticks pay no speculative overhead.
+                    # Save the preceding target row before another pass reuses it.
                     stats["ar_fallback_tokens"] = (
                         int(stats.get("ar_fallback_tokens", 0)) + 1
                     )
@@ -2830,8 +2843,8 @@ class NemochonkResidentModelRunner:
                         stats["first_fallback_position"] = len(row.generated_ids)
                     row.position = int(start_pos) + 1
                     row.pending.clear()
-                    row.speculative = False
-                    row.mtp_fallback_transitioned = True
+                    self._defer_draft_token(row, device, bonus, hidden_ptr + offset * hidden * 2,
+                                            device.row_scores(logits_ptr, offset))
                     row.next_token = int(bonus)
                     row.next_token_logprob = None
                     row.verify_root = None
@@ -2927,7 +2940,7 @@ class NemochonkResidentModelRunner:
             if not chunk:
                 continue
             if (
-                row.speculative
+                row.candidate_budget
                 and row.prompt_hidden is None
                 and int(row.request.max_tokens) > 0
             ):
@@ -2963,7 +2976,7 @@ class NemochonkResidentModelRunner:
                 part = row.prompt_ids[row.position : row.position + take]
                 hidden_dst = (
                     row.prompt_hidden.write(int(row.position), take)
-                    if row.speculative
+                    if row.candidate_budget
                     else 0
                 )
                 batch_entries.append((row, part, is_last, hidden_dst))
@@ -3029,7 +3042,7 @@ class NemochonkResidentModelRunner:
                         row_index=selected_output_index[batch_index],
                         row_count=len(selected_indices),
                     )
-                    if row.speculative:
+                    if row.candidate_budget:
                         self._prime_speculative_row(
                             row, device, root_token,
                             device.row_scores(logits_ptr, selected_output_index[batch_index]),
@@ -3102,6 +3115,8 @@ class NemochonkResidentModelRunner:
                     # pending tokens so the next cycle keeps every row together.
                     continue
                 token_id = int(row.pending.popleft())
+                if row.generated_ids:  # Prefill produced the first token.
+                    row.mtp_stats["mtp_output_tokens"] += 1
             else:
                 if row.next_token is None:
                     raise RuntimeError("NemoChonk resident row has no next token")
@@ -3128,7 +3143,16 @@ class NemochonkResidentModelRunner:
             if finish is not None:
                 row.finish_details = finish
             elif not row.speculative:
-                advancing.append((row, token_id))
+                batch = row.paused_draft
+                if batch is not None and not self._crowded():
+                    if batch.tokens[-1] != token_id:
+                        raise RuntimeError("NemoChonk paused head lost the delivered token")
+                    self._read_draft_rows(row, device, batch.tokens, batch.hidden, prime=True)
+                    device.allocator.free(batch.hidden)
+                    row.paused_draft = None
+                    row.depth_controller = _mtp_depth_controller(self.generator, self.generator.spec.mtp)
+                else:
+                    advancing.append((row, token_id))
             events.append(
                 GeneratedToken(
                     int(request_id),
@@ -3161,10 +3185,11 @@ class NemochonkResidentModelRunner:
                 _greedy_device_path_allowed(row.request)
                 for row, _token_id in advancing
             ]
-            logits_ptr, _ = device.forward_batch(
+            logits_ptr, hidden_ptr = device.forward_batch(
                 segments,
                 all_logits=True,
                 compute_logits=True,
+                return_hidden=any(row.paused_draft is not None for row, _ in advancing),
                 argmax_only=all(greedy_allowed),
             )
             for row, _token_id in advancing:
@@ -3203,6 +3228,10 @@ class NemochonkResidentModelRunner:
                             selection.top_logprobs,
                         )
                 row.next_token = next_token
+                if row.paused_draft is not None:
+                    self._defer_draft_token(row, device, next_token,
+                                            hidden_ptr + index * device.spec.hidden_size * 2,
+                                            device.row_scores(logits_ptr, index))
                 deadline_request = row.lifetime or row.request
                 raise_if_generation_deadline_expired(deadline_request)
         return tuple(events)
@@ -3225,7 +3254,7 @@ class NemochonkResidentModelRunner:
             finish = completed.finish_details
         generated = tuple(int(token) for token in row.generated_ids)
         reading = row.reading or self.generator._reuse.unread(row.prompt_ids)
-        if row.speculative or row.mtp_fallback_transitioned:
+        if row.mtp_stats.get("drafts_drafted"):
             stats = row.mtp_stats
             stats["emitted_tokens"] = len(generated)
             telemetry = self.generator._mtp_telemetry(

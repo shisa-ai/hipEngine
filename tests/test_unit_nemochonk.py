@@ -951,6 +951,7 @@ def test_only_two_requests_draft_without_asking(automatic):
         prompts=("x",), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=False, speculative_mtp_automatic=automatic)
     resident = object.__new__(NemochonkResidentModelRunner)
     resident._rows, resident.capacity, resident._mtp_runner = {}, 8, None
+    resident._free_slots = list(range(resident.capacity))
     resident.generator = SimpleNamespace(
         spec=SimpleNamespace(mtp=SimpleNamespace(depth=3)), _lock=contextlib.nullcontext(),
         _validate_request=lambda request, *, speculative: None, _ensure_mtp_runner=lambda *, state_slots: object(),
@@ -959,9 +960,11 @@ def test_only_two_requests_draft_without_asking(automatic):
     for request_id in range(3):
         resident._rows[request_id] = _NemochonkResidentRow(
             request_id=request_id, request=request, prompt_ids=(1,), row_index=0, sampling=None, grammar=None)
+        resident._rows[request_id].slot = resident._free_slots.pop(0)
         resident.register_speculative_request(request_id, 3)
     depths = [resident.speculative_live_candidate_count(request_id, 3) for request_id in range(3)]
     assert depths == ([3, 3, 0] if automatic else [3, 3, 3])
+    assert all(row.candidate_budget == 3 for row in resident._rows.values())
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

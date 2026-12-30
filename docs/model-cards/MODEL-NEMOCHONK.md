@@ -541,8 +541,10 @@ distinct-prompt width 4/5/6/7 MTP/AR ratios improving from
 aggregate tok/s) while all-accepted width 4-7 results stayed at
 1.185/1.124/1.138/1.038; widths 1-3 and 8 keep the prior policy. The telemetry
 block reports `ar_output_tokens_in_cycles`, `first_fallback_position` and
-`ar_step_reason_counts` and excludes post-fallback AR tokens from
-`mtp_output_tokens`.
+`ar_step_reason_counts`. A request can now resume drafting when at most two
+slots remain occupied. The head catches up without running the target again.
+`mtp_output_tokens` counts tokens delivered from verified cycles before
+and after a pause, not the intervening plain tokens.
 
 Canonical llama.cpp-compatible `scripts/mtp-bench.py` prompt-suite results
 (`--mode server`, 9 prompts, `max_tokens=192`, context 8192, explicit
@@ -626,9 +628,9 @@ elementwise/normalization glue.
   width and verifies up to eight token rows at once. Wider groups changed
   sampled output in `scripts/nemochonk_mtp_edge_smoke.py` on the W7900.
 - **MTP depth and tree scope.** The checkpoint declares a single-layer MTP
-  head with depth 3; resident adaptive depth selects 1-3 with the sticky AR
-  fallback at widths 4-7. Depth 4-5 is not supported: probes were slower than
-  depth 3 and changed greedy tokens on the capital prompt. Tree speculation is
+  head with depth 3. Concurrent requests draft up to three tokens, with
+  temporary AR fallback at widths 4-7 under the adaptive policy. A lone
+  request can reach five when the head is confident. Tree speculation is
   not implemented; it would require tree-mask attention/indexer handling and
   per-branch rollback in the NemoChonk path.
 - **Resident capacity up to eight.** The scheduler-owned runner keeps one

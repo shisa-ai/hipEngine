@@ -171,8 +171,10 @@ and 1, chosen from recent draft acceptance. Sampled and
 processed-argmax requests keep host logits for their sampler. Short
 real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
 and sampled 16-token requests. At widths 4–7, a row can revert to AR if
-acceptance stays below 90% for two cycles at depth one. Use AR for logprobs,
-grammar constraints and JSON close forcing. The `bf16` serving setting does
+acceptance stays below 90% for two cycles at depth one. When at most two
+slots remain occupied, paused requests can draft again. Requests waiting
+for a slot do not count. Use AR for logprobs, grammar constraints and JSON
+close forcing. The `bf16` serving setting does
 not disable the checkpoint's internal FP8 cache. See [the model card](model-cards/MODEL-NEMOCHONK.md).
 
 ### Compact DMS

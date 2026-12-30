@@ -105,7 +105,11 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
 - **Each request for itself.** Four requests that draft side by side can gain where
   one alone does not. When each took its own pauses, they never drafted together again.
 - **More drafts are not free.** From three requests on, NemoChonk Nano is faster
-  without drafts, so a request that did not ask for them stops drafting there.
+  without drafts, so a request that did not ask for them pauses there. Count
+  occupied slots, not queued requests. To resume, the head reads each token
+  chosen in the meantime with the preceding target row. It keeps at most one
+  batch of these pairs, reading a full batch without predicting a token when
+  it needs the space. The target and sampler never repeat a step.
 - **Prompts read without the drafter.** A target cache hit alone used to leave
   the Qwen GGUF NextN head without the prompt, reducing acceptance. Plain prefill
   now [saves the missing rows](QWEN-GGUF-RUNTIME.md) when the host budget allows.
