@@ -356,6 +356,28 @@ Standalone `fast` took 44.171 s. On the [39 matched requests](#compact-fast-veri
 
 The short held-out requests are close in total time because hipEngine spends less time outside decode. That advantage disappears on the 512-token inputs. Both draft overhead and prompt processing still matter.
 
+### Queue activation loads in compact prefill
+
+**Loading four pairs of activation fragments together cut 512-token prefill by 6.18% on the W7900.** In the compact FP16 path with more than 128 rows and more than 1,024 output columns, each wave handles two 16-row tiles. Load four successive groups of 16 input columns for both tiles before issuing the matrix instructions. A lane past the last row reads the last valid input and never stores its result. This keeps the loads together without changing the order of accumulation.
+
+Unrolling alone did not help. The compiler still waited between pairs. The four-pair schedule issued 16 vector loads before the first wait. All six schedules ran through [uncached generation](#reproduce-the-uncached-hipengine-workload) in one rotation, with the same PM4 verification graph. The trace column is the median sum of 427 compact projections on the warm code prompt, measured separately with `rocprofv3`. It did not select the winner.
+
+| Schedule | Trace (ms) | Mean 512-token prefill (ms) | Wall (s) | Median paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Control at `38e54ea94f` | 375.727 | 425.269 | 44.268 | — |
+| [Unroll twice](../../benchmarks/experiments/2026-12-30-glimmer-prefill-unroll2-KS0UR95mfhBS.md) | 375.631 | 427.198 | 44.290 | −0.044% |
+| [Unroll four times](../../benchmarks/experiments/2026-12-30-glimmer-prefill-unroll4-vLprfZvVzTdT.md) | 384.898 | 437.203 | 44.416 | −0.334% |
+| [Clamp only](../../benchmarks/experiments/2026-12-30-glimmer-prefill-maskless-Dus2Gax2PFX3.md) | 356.566 | 404.513 | 44.026 | 0.545% |
+| [Queue two pairs](../../benchmarks/experiments/2026-12-30-glimmer-prefill-queue2-3LvIful0VfAg.md) | 358.789 | 407.885 | 44.056 | 0.474% |
+| [Queue four pairs](../../benchmarks/experiments/2026-12-30-glimmer-prefill-queue4-aWAsapAkWdz6.md) | 350.852 | 398.810 | 43.960 | 0.706% |
+| [Look ahead one pair](../../benchmarks/experiments/2026-12-30-glimmer-prefill-ahead-S62GDs0ZIe8v.md) | 388.501 | 440.149 | 44.443 | −0.380% |
+
+The installed kernel won all six passes against the control, 44.215 → 43.911 s and 44.111 → 43.809 s in reverse order. Across both orders, mean prefill fell from 422.86 to 396.72 ms on canonical prompts and changed from 85.33 to 85.37 ms on held-out prompts. All 42 outputs, 1,179 rounds and 1,029 trees matched in each comparison. This change speeds up prompt processing, not decode.
+
+Standalone `fast` took 43.886 s. On the [39 matched requests](#compact-fast-verifier-and-uncached-comparison), **hipEngine took 42.448 s vs 41.887 s for unpatched Citri**, a 1.34% wall gap. Both ran 1,140 rounds. Decode was 141.00 vs 145.19 tokens/s, or 31.057 vs 30.160 ms/round. The engines generated different text.
+
+The canonical gap outside decode fell from 0.475 to 0.160 s. Across all matched requests, hipEngine spent 0.460 s less outside decode but 1.022 s more in decode. The short prompts still offset part of the per-round deficit.
+
 ### Reproduce the uncached hipEngine workload
 
 1. Load the [local target and draft](#local-baseline) together with `backend="hip_gfx1100"`, `execution_profile="fast"`, `speculative_provider="dflash"`, `max_sequence_length=4096`, `max_active_requests=1` and `prefix_cache="off"`. Do not force a submission transport.

@@ -111,27 +111,38 @@ void uniform_prefill(const uint16_t* __restrict__ x, const unsigned* __restrict_
         __syncthreads();
         // Inactive waves still participate in both slab barriers.
         if (row < m) {
+            // Queue four pairs of activation fragments on long FP16 slabs.
+            // Clamping only affects rows masked at the final store. It keeps
+            // the loads together without a branch between successive pairs.
+            constexpr int steps = HalfInput && Rows == 2 ? 4 : 1;
             #pragma unroll 1
-            for (int j = 0; j < 16; ++j) {
-                H16 a[Rows] = {};
+            for (int j = 0; j < 16; j += steps) {
+                H16 a[steps][Rows] = {};
                 #pragma unroll
-                for (int r = 0; r < Rows; ++r) {
-                    const int i = row + r * 16 + col;
-                    if (i < m) {
-                        const auto src = x + i * k + g * 256 + j * 16;
-                        if constexpr (HalfInput) a[r] = *reinterpret_cast<const H16*>(src);
+                for (int s = 0; s < steps; ++s) {
+                    #pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        int i = row + r * 16 + col;
+                        if constexpr (steps > 1) i = min(i, m - 1);
+                        else if (i >= m) continue;
+                        const auto src = x + i * k + g * 256 + (j + s) * 16;
+                        if constexpr (HalfInput) a[s][r] = *reinterpret_cast<const H16*>(src);
                         else {
                             #pragma unroll
-                            for (int l = 0; l < 16; ++l) a[r][l] = _Float16(bf16(src[l]));
+                            for (int l = 0; l < 16; ++l) a[s][r][l] = _Float16(bf16(src[l]));
                         }
                     }
                 }
+                if constexpr (steps > 1) __builtin_amdgcn_sched_barrier(0);
                 #pragma unroll
-                for (int t = 0; t < Tiles; ++t) {
-                    const auto b = *reinterpret_cast<const H16*>(slab + (t * 16 + col) * stride + j * 16);
+                for (int s = 0; s < steps; ++s) {
                     #pragma unroll
-                    for (int r = 0; r < Rows; ++r)
-                        acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[r], b, acc[t][r]);
+                    for (int t = 0; t < Tiles; ++t) {
+                        const auto b = *reinterpret_cast<const H16*>(slab + (t * 16 + col) * stride + (j + s) * 16);
+                        #pragma unroll
+                        for (int r = 0; r < Rows; ++r)
+                            acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[s][r], b, acc[t][r]);
+                    }
                 }
             }
         }
