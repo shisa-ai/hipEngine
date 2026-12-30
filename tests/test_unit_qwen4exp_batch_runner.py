@@ -696,16 +696,18 @@ class _FakeScreen:
         return None if self.found is None else np.array(self.found[:rows], dtype=np.int64)
 
 
-@pytest.mark.parametrize("rows,logits,found,heads", [
-    (2, False, (7, 8), ["screen"]),
-    (2, True, (7, 8), ["lm_head"]),  # Somebody samples and needs all logits.
-    (3, False, (7, 8, 9), ["lm_head", "argmax"]),  # More rows than the screen has room for.
-    (2, False, None, ["screen", "lm_head", "argmax"]),
+@pytest.mark.parametrize("production,rows,logits,found,heads", [
+    (True, 2, False, (7, 8), ["screen"]),
+    (True, 2, True, (7, 8), ["lm_head"]),  # Somebody samples and needs all logits.
+    (True, 3, False, (7, 8, 9), ["lm_head", "argmax"]),  # More rows than the screen has room for.
+    (True, 2, False, None, ["screen", "lm_head", "argmax"]),
+    (False, 2, False, (7, 8), ["lm_head", "argmax"]),  # Strict is the reference.
 ])
-def test_only_a_step_without_logits_uses_the_screened_head(monkeypatch, rows, logits, found, heads) -> None:
+def test_only_a_step_without_logits_uses_the_screened_head(
+        monkeypatch, production, rows, logits, found, heads) -> None:
     events = _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=3)
-    runner._screen = _FakeScreen(events, found)
+    runner._screen, runner.screened_head = _FakeScreen(events, found), production
     owners = [runner.admit(slot) for slot in range(rows)]
     result = runner.step([3] * rows, slots=list(range(rows)), owners=owners, capture_logits=logits)
     assert [event[0] for event in events if event[0] in ("screen", "lm_head", "argmax")] == heads

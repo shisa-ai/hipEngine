@@ -2045,6 +2045,8 @@ def _bind(
         row['selected_variant'] == Q5K_VERIFY_GATE_VARIANT for row in resolved.manifest['selections']
     )
     generator.verify_gr_decode_rows = verify_gr_decode_rows
+    # The screen leaves out a likeliest token about once in 10^10. Strict is the reference and reads the whole head.
+    generator.screened_head = production
     generator.mtp_adaptive_depth = mtp_adaptive_depth
     generator.mtp_eh_prefill = mtp_eh_prefill
     generator.gr_wave_scale = production

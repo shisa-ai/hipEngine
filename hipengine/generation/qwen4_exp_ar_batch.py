@@ -776,7 +776,7 @@ _PLAN_FIELDS = (
     "q4_bundle_prefill", "q4_iu8_exact_enabled", "q4_iu8_layers", "q4_iu8_planes",
     "q4_iu8_prefill_enabled", "q4_iu8_risk_mult", "q4_pair_prefill",
     "q51_iu8_exact_enabled", "q51_iu8_risk_mult", "q51_pair_prefill",
-    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult",
+    "q5k_iu8_exact_enabled", "q5k_iu8_risk_mult", "screened_head",
     "verify_gr_decode_rows", "verify_q5k_gate",
 )
 

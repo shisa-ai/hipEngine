@@ -736,8 +736,9 @@ above its estimate, so the result is that of the whole head but for about one
 token in 10^10. If a pass leaves more candidates than the list holds, the caller
 runs the whole head.
 
-The Qwen4 batch runner uses it for steps and checks in which nobody asks for
-logits. Sampled requests need them, and so do all others in the same pass.
+The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
+which nobody asks for logits. Sampled requests need them, and so do all others in
+the same pass. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it.

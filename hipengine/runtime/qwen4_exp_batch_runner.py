@@ -1066,6 +1066,7 @@ class Qwen4ExpGGUFBatchRunner:
     # The plan's decisions about the kernels for 2 to 8 rows, see ``small_block_kernels``.
     verify_gr_decode_rows: bool = False
     verify_q5k_gate: bool = False
+    screened_head: bool = False  # Whether greedy passes may find their tokens with the head's sketch.
     loom_q8_enabled: bool = False
 
     def __init__(
@@ -2165,7 +2166,7 @@ class Qwen4ExpGGUFBatchRunner:
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
 
     def _screens(self, rows: int, capture_logits: bool) -> bool:
-        return self._screen is not None and not capture_logits and rows <= self._screen.rows
+        return self.screened_head and self._screen is not None and not capture_logits and rows <= self._screen.rows
 
     def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
         """Execute the validated rows of a step or of a check, then ``finish``."""
