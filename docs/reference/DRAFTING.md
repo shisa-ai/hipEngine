@@ -86,7 +86,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `fast` greedy uses 15 when the block allows it. An explicit budget fixes the depth on both. |
 | Laguna DFlash | up to 7 | 4 |
-| Inkling DSpark | none: the target checks one row at a time, so a copy saves only the draft | fixed |
+| Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
 | PARO MTP | none: its session holds four checked rows, and its checks can already choose other tokens than single steps do, so deeper ones need a quality check first | fixed, up to 3 |
 
 The measurements are in `benchmarks/experiments/2026-12-29-*`.
