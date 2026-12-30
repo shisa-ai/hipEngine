@@ -4042,16 +4042,38 @@ def _q4_t16_dual_rowtile_silu_dispatch(
 
 
 _batch_rowtile_width: ContextVar[int] = ContextVar("batch_rowtile_width", default=0)
+_batch_wide_rows: ContextVar[bool] = ContextVar("batch_wide_rows", default=False)
+
+# One launch of the prompts' FP16 matrix kernel reads the weights once for 9 to 16 rows, where two launches of
+# the row kernel read them twice. For 16 rows of Q8_0 on a Radeon 8060S, in x out, us: 2,048 x 8,192 180 -> 97,
+# 2,048 x 4,096 90 -> 49, 4,096 x 2,048 98 -> 73, but 2,048 x 512 22 -> 30.
+BATCH_WIDE_VARIANT = "dense_wide64x128_f32_f32_out"
+_BATCH_WIDE_LEAST_FEATURES = 2048
 
 
 @contextlib.contextmanager
-def batch_rowtile_session(rows: int) -> Iterator[None]:
-    """Bind the physical decode width, not an expert or prefill row count."""
-    token = _batch_rowtile_width.set(rows)
+def batch_rowtile_session(rows: int, *, wide: bool = False) -> Iterator[None]:
+    """Bind the physical decode width, not an expert or prefill row count.
+
+    ``wide`` admits FP16 weights for more than 8 rows, as prompts have them. Without it every row keeps the
+    bits of the kernels for up to 8.
+    """
+    tokens = _batch_rowtile_width.set(rows), _batch_wide_rows.set(wide)
     try:
         yield
     finally:
-        _batch_rowtile_width.reset(token)
+        _batch_wide_rows.reset(tokens[1])
+        _batch_rowtile_width.reset(tokens[0])
+
+
+def _batch_wide_kernel(parent: KernelKey, in_features: int, out_features: int) -> KernelKey | None:
+    """The kernel that takes 9 to 16 rows of this projection at once, where that is faster."""
+
+    if not _batch_wide_rows.get() or min(in_features, out_features) < _BATCH_WIDE_LEAST_FEATURES or in_features % 256:
+        return None
+    key = KernelKey(parent.backend, parent.layer, parent.quant, BATCH_WIDE_VARIANT)
+    _ensure_linear_kernel_registered(key)
+    return key if is_registered(key) else None
 
 
 def _batch_rowtile_groups(rows: int) -> list[tuple[int, int]] | None:
@@ -6578,6 +6600,9 @@ def _launch_gguf_linear_impl(
             child = _rowtile_dispatch(
                 parent, rows=groups[0][0], in_features=in_features, use_rowtile=True,
             )
+            wide = _batch_wide_kernel(parent.key, in_features, out_features)
+            if wide is not None:
+                child, groups = GGUFLinearDispatch(wide, abi), [(rows, 0)]
             if child != parent and is_registered(child.key):
                 tile = resolve(
                     backend=dispatch_backend, layer=layer, quant=quant, variant=child.key.variant,

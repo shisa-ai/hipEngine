@@ -179,13 +179,13 @@ def test_k0_pass_after_a_cycle_reports_where_speculation_stopped():
     assert block["first_fallback_position"] == 3
 
 
-def test_cancelled_pass_before_commit_attributes_nothing():
+def test_cancellation_before_the_pass_attributes_nothing():
     f = _cycle_fixture()
     visits = []
 
     def check(row):
         visits.append(row.request_id)
-        if len(visits) == 3:
+        if len(visits) == 2:
             raise _RequestRetired()
 
     f.native._check_request_live = check

@@ -1942,6 +1942,17 @@ def test_generation_batcher_uses_registered_plain_ar_cap_without_widening_mtp() 
     asyncio.run(run())
 
 
+def test_as_many_answers_can_stream_as_requests_may_run(monkeypatch) -> None:
+    from hipengine.server import generation_service
+    from hipengine.server.stream_bridge import StreamBridgePool
+
+    pool = StreamBridgePool(max_workers=2)
+    monkeypatch.setattr(generation_service, "_STREAM_BRIDGE_POOL", pool)
+    for requests, streams in ((None, 2), (1, 2), (12, 12)):
+        create_app(ServerConfig(model="fake", max_active_requests=requests, eager_load=False), llm=FakeLLM("ok"))
+        assert pool._max_workers == streams
+
+
 def test_server_auto_quant_keeps_gguf_route_group_limits() -> None:
     app = create_app(
         ServerConfig(

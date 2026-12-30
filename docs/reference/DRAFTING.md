@@ -56,9 +56,11 @@ puts them together for one request. What it needs from a drafter beyond the tabl
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
 Qwen4 reserves one row for each request that needs a target step. An ordinary
-request that just finished takes none. When these rows fill the pass, even a
-fixed-depth request skips its drafter. It still commits the target step and
-catches up from the target's hidden rows or taps before it drafts again.
+request that just finished takes none. Nobody drafts for rows that are not there:
+requests with a fixed depth share what is left, and take turns where it is less than
+a row for each. A request without drafts still commits the target step, which costs
+no more than a plain one, and catches up from the target's hidden rows or taps before
+it drafts again.
 
 The Qwen4 MTP head and Qwen4 DFlash2 can score the first 98,304 of 248,320
 tokens while recent text stays in that part of the vocabulary
@@ -77,7 +79,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 
 | Route | Copies | Depth |
 | --- | --- | --- |
-| NemoChonk MTP | up to 7, one request | probability, up to 5, one request; several share 3 to 1 by acceptance |
+| NemoChonk MTP | up to 7 | probability, up to 5; several requests share a pass of 8 rows |
 | Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
 | Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 16 rows |
@@ -104,8 +106,11 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
   fast by itself gained nothing, because the check already used another.
 - **Each request for itself.** Four requests that draft side by side can gain where
   one alone does not. When each took its own pauses, they never drafted together again.
-- **More drafts are not free.** From three requests on, NemoChonk Nano is faster
-  without drafts, so a request that did not ask for them stops drafting there.
+- **More drafts are not free.** From four requests on, NemoChonk Nano is as fast or
+  faster without drafts, so a request that did not ask for them stops drafting there.
+- **A second pass.** A pass can hold few rows. Three NemoChonk requests with three
+  drafts each needed two, and lost 28 %. With one pass for the likeliest drafts
+  they gain 8 %.
 - **Prompts read without the drafter.** If a plain request reads a prompt first,
   a later drafting request reuses it, but its drafter has not read it and is
   accepted less. Do not start a benchmark with the plain arm.

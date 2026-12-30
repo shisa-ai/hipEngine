@@ -13,8 +13,11 @@ from hipengine.core.memory import free, malloc
 from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
 from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DENSE_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
+from hipengine.runtime.qwen4_exp_head import head_sketch
+from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
 from hipengine.speculative.draft_vocab import common_tokens
 
@@ -63,13 +66,26 @@ class MixedTaps(dict):
 class Qwen4DFlash2Draft:
     """KV is append-only: speculative rows stay in tap scratch until trim.
 
-    ``lender`` is the draft of another request. This one then uses its weights and scratch, so the two
-    draft one after another, and has a context and tap scratch of its own.
+    ``lender`` is the draft of another request. This one then uses its weights and scratch, and has a
+    context and tap scratch of its own. ``propose_together`` drafts for several of them in one pass.
     """
 
     _prefill_workspace = None
-    # The time of a block, in rows of the target. Radeon 8060S, UD-Q4_K_XL: 5.5 ms, and 2.8 ms for a row.
-    block_cost = 2.0
+    BLOCKS = 8  # Most blocks in a pass.
+    batch = screen = None
+
+    @property
+    def block_cost(self):
+        """The time of a block alone, in rows of the target."""
+        return self.cost_beside(1)
+
+    def cost_beside(self, blocks):
+        """The time of each of so many blocks that draft together, in rows of the target.
+
+        Radeon 8060S, UD-Q4_K_XL, where a row takes 2.9 ms: 3.5, 4.7, 7.1 and 12.2 ms for 1, 2, 4 and 8 blocks,
+        and 5.5 ms for each where they run one after another.
+        """
+        return 2.0 if self._first.batch is None else 0.42 + 0.8 / min(max(1, blocks), self.BLOCKS)
 
     def __init__(self, target, path, *, adaptive=False, lender=None):
         self.scored_tokens = None  # All of them.
@@ -100,6 +116,7 @@ class Qwen4DFlash2Draft:
         # The same scores, from whole-word reads of the weight that all rows share. FP32 rows only.
         self.wide_linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
                                    variant=WINDOW_DENSE_VARIANT, missing='none')
+        self._first = self if lender is None else lender._first
         with ExitStack() as stack:
             def alloc(size):
                 buf = malloc(size, runtime=rt)
@@ -107,8 +124,11 @@ class Qwen4DFlash2Draft:
                 return buf
 
             if lender is None:
+                sketch = head_sketch(target.resident, backend=target.backend, vocabulary=cfg.vocab_size,
+                                     hidden=cfg.hidden_size, runtime=rt)
                 self.model = stack.enter_context(DFlash2NativeDrafter(
-                    cfg, weights, runtime=rt, max_context_len=self.max_sequence_length))
+                    cfg, weights, runtime=rt, max_context_len=self.max_sequence_length,
+                    several_blocks=sketch is not None))
                 self.model._attention_is_causal = cfg.causal
             else:
                 self.model = stack.enter_context(lender.model.for_another_request())
@@ -117,8 +137,14 @@ class Qwen4DFlash2Draft:
             if lender is None:
                 self.concat = alloc(self.capacity * cfg.target_hidden_concat_size * 2)
                 self.fc = alloc(self.capacity * 2048 * 2)
-                self.ids = alloc(self.tokens.nbytes)
-                self.wide = alloc(7 * 2048 * 4)
+                if sketch is not None and DFlash2BlockBatch.supports(self.model):
+                    self.batch = DFlash2BlockBatch(self.model, self.BLOCKS, backend=target.backend)
+                    stack.callback(self.batch.close)
+                    self.screen = ScreenedHead(sketch, SCREENED_HEAD_ROWS)
+                    stack.callback(self.screen.close)
+                blocks = 1 if self.batch is None else self.BLOCKS
+                self.ids = alloc(blocks * self.tokens.nbytes)
+                self.wide = alloc(blocks * 7 * 2048 * 4)
                 factory = draft_head_factory(target.backend, head.spec.quant_key, cfg.vocab_size)
                 if factory is not None:
                     self.loom_head = stack.enter_context(factory(
@@ -262,13 +288,45 @@ class Qwen4DFlash2Draft:
 
         A block has all of them, so a policy only decides whether they may be left out.
         """
-        path, scores = self._block(start_token)
-        reach = np.ones(most) if policy is None else chain_reach(scores[:most])
-        # Scores that say nothing do not stop a chain: the target decides.
-        likely = np.where(np.isfinite(reach), reach, 1.0).tolist()
-        return tuple(int(token) for token in path[:most]), tuple(likely), self.block_cost
+        return self.propose_together([self], [start_token], [most], [policy])[0]
+
+    @staticmethod
+    def propose_together(drafts, starts, mosts, policies):
+        """``propose_likely`` for several requests, in as few passes of the drafter as they fit into."""
+        first, results = drafts[0]._first, []
+        blocks = 1 if first.batch is None else first.BLOCKS
+        for at in range(0, len(drafts), blocks):
+            some = drafts[at:at + blocks]
+            drawn = ([some[0]._block(starts[at])] if first.batch is None
+                     else first._blocks(some, starts[at:at + blocks]))
+            for (path, scores), most, policy in zip(drawn, mosts[at:], policies[at:]):
+                reach = np.ones(most) if policy is None else chain_reach(scores[:most])
+                # Scores that say nothing do not stop a chain: the target decides.
+                likely = np.where(np.isfinite(reach), reach, 1.0).tolist()
+                results.append((tuple(int(token) for token in path[:most]), tuple(likely),
+                                first.cost_beside(len(some))))
+        return results
+
+    def _blocks(self, drafts, starts):
+        for draft in drafts:
+            draft.read_held()
+
+        def embed(out, blocks):
+            tokens = np.tile(self.tokens, (blocks, 1))
+            tokens[:, 0] = starts
+            self.model._enqueue(self.ids, tokens)
+            self.lookup(self.ids.ptr, self.embedding, out, tokens.size, 2048, self.model.vocab_size,
+                        runtime=self.runtime)
+
+        def shortlist(hidden, rows, ids, values):
+            bf16_to_f32(hidden, self.wide.ptr, rows * 2048, runtime=self.runtime)
+            self.screen.shortlist(self.wide.ptr, rows, ids, values)
+
+        return self.batch.propose([draft.model for draft in drafts], starts, embed=embed, shortlist=shortlist)
 
     def _block(self, start_token):
+        if self._first.batch is not None:
+            return self._first._blocks([self], [start_token])[0]
         self.read_held()
         m = self.model
         self.tokens[0] = start_token

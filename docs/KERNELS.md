@@ -285,6 +285,9 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_window.h` | The decoder that `gguf_iq_expert_decode` and `gguf_iq_routed_gemm` share. It unpacks eight values of an IQ4_XS, IQ3_S, IQ3_XXS, Q4_K, Q5_K or Q6_K block from whole words. |
 | `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
 | `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
+| `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 16 rows, each expert in use read once. |
+| `quant/gguf_screened_head.hip` | Decode. The likeliest token of up to 16 rows from a sketch of a Q6_K output head, with exact products of the few tokens that can win. |
+| `quant/gguf_k_wave.h` | The decoder and the reduction that `qwen4_exp_shared_experts` and `gguf_screened_head` share: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
 | `quant/gguf_dense_unpack.hip` | Prefill. Unpacks one Q4_K, Q5_K, Q6_K or Q8_0 matrix to FP16 in storage the runner lends, then multiplies with `linear/dense_f16_gemm`. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
 | `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill. On gfx1151, bulk IQ3_S, IQ4_NL, and Q3_K shapes can share weight expansion across waves. Qualified IQ4_XS projections use the same cooperative kernel with activations cast once into resident FP16 scratch; inline conversion and per-slot strict routes remain available. On gfx1151, IQ4_XS projections of 8 to 64 rows run the one-row-tile variant of that kernel (`coop64_r1`), which does not change the per-output arithmetic. |
@@ -545,10 +548,13 @@ hipengine/kernels/hip_gfx1100/
 │   ├── gguf_iq_window.h
 │   ├── qwen4_exp_q5_1.hip
 │   ├── qwen4_exp_routed_f16.hip
+│   ├── qwen4_exp_shared_experts.hip
 │   ├── gguf_iq_selected_prefill.hip
 │   ├── gguf_iq_source_mmq_prefill.hip
 │   ├── gguf_k_gemv.hip
 │   ├── gguf_k_mmq_prefill.hip
+│   ├── gguf_k_wave.h
+│   ├── gguf_screened_head.hip
 │   ├── gguf_k_selected_pack8_gemv.hip
 │   ├── gguf_k_selected_prefill.hip
 │   ├── gguf_k_t16_selected_prefill.hip
@@ -694,6 +700,47 @@ On gfx1151, `router_logits/f32/f32_hidden_k2048_e256_vector_dpp_exact`
 refines the tile4 route for K2048, 256 experts, and 33–4096 rows. It uses
 aligned vector operand loads and preserves the same FP32 reduction tree.
 Unaligned inputs use the dense tile4 parent.
+
+## Qwen4Exp experts of 2 to 16 rows
+
+`quant/qwen4_exp_shared_experts.{hip,py}` serves steps of several requests and
+checks of drafts at K2048, N512, 256 experts and top 8, from the raw GGUF
+tensors. All keys have the variant `shared_experts_k2048_n512_e256_top8`:
+
+- `moe_group_compact/generic`: sorts up to 128 routed lanes by expert, with the
+  bounds of each expert's lanes and the list of experts in use, in one launch.
+- `moe_linear_pair/{gguf_q4_k,gguf_q5_k}`: gate, up and SwiGLU in one launch.
+- `moe_linear/{gguf_q5_k,gguf_q6_k}`: the projection back.
+
+A wave decodes one weight row and multiplies it with every row that chose the
+expert, so memory is read once per expert in use. Decoding, the four partial
+sums and the reduction are those of the one-row kernels, and a row has the same
+bits alone and in company, in every execution profile. Other shapes and formats
+take the routes below.
+
+## Screened output head
+
+`quant/gguf_screened_head.{hip,py}` finds the likeliest token after up to 16
+rows without reading the whole output head, for Q6_K heads of 2,048 features.
+The key `head_sketch / gguf_q6_k / two_signs_k2048` resolves to the class
+`HeadSketch`, which belongs to the weights: 130 MB for 248,320 tokens, made on the
+device by its first user (`hipengine/runtime/qwen4_exp_head.py`). Each user has a
+`ScreenedHead` with scratch of its own.
+
+Every head row has one sign per weight under a fixed random rotation. A scan
+of the signs gives each token an upper bound for its logit. The 64 best estimates
+are computed exactly, and the tokens whose bounds reach the best of them are looked at
+again with a second sign per weight. The few that are still left are computed
+exactly, with the bits of the one-row head. A bound lies 6.5 standard deviations
+above its estimate, so the result is that of the whole head but for about one
+token in 10^10. If a pass leaves more candidates than the list holds, the caller
+runs the whole head.
+
+The Qwen4 batch runner uses it for steps and checks in which nobody asks for
+logits. Sampled requests need them, and so do all others in the same pass.
+`shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
+64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
+drafter takes its candidates from it.
 
 ## Qwen4Exp routed-expert F16 GEMMs
 
@@ -893,16 +940,28 @@ workspace accounting and commit routing.
 
 ## Qwen4Exp GDN rows of several requests
 
-For a check of several requests' drafts, `gdn_chains / f32_state` has three
-launches: `conv` (`linear_attn/conv.hip`), `recurrence` and `commit`
-(`linear_attn/qwen4_exp_gdn.hip`). The rows of a request are successive tokens.
-A small table names the first row, the row count and the state slot of each
-request, so one launch per layer covers all of them. The first two leave the live
-state alone and keep the convolution's inputs and the replay records of every row.
-`commit` then takes the kept rows of all layers and requests in one launch pair.
-Results are bit-identical to each request alone
-(`tests/test_gpu_qwen4exp_gdn_chains.py`). `Qwen4ExpGGUFBatchRunner.check`,
-`commit_check` and `discard_check` use them.
+The batch runner does not write a request's recurrent state after every token.
+A pass notes what it adds to the state in a ring of records per layer and slot,
+and the next passes repeat that on the state they read. After eight tokens a pass
+writes the state with everything noted before it
+(`hipengine/runtime/qwen4_exp_batch_updates.py`). The kernels are in
+`linear_attn/qwen4_exp_gdn.hip` (`GdnUpdates`):
+
+- `gdn_updates / f32_state / decode`: a step of independent rows, as the indexed
+  decode below, which notes its update.
+- `gdn_updates / f32_state / settle`: writes the states of some slots with all
+  their updates, in every layer.
+- `gdn_chains / f32_state / recurrence`: a check of several requests' drafts. The
+  rows of a request are successive tokens, and a small table names the first row,
+  the row count, the state slot and the updates of each request, so one launch per
+  layer covers all of them. Keeping some of the rows moves a count and takes no launch.
+- `gdn_chains / f32_state / conv` (`linear_attn/conv.hip`) and `commit`: the
+  convolution of a check, which leaves the live history alone, and the launch that
+  takes the inputs of the kept rows into it.
+
+Results are bit-identical to each request alone and to steps that write the
+state (`tests/test_gpu_qwen4exp_gdn_chains.py`). `Qwen4ExpGGUFBatchRunner.check`,
+`commit_check` and `discard_check` use the check.
 
 ## Qwen4Exp indexed GDN decode primitive
 
@@ -921,9 +980,7 @@ The single-row `qwen4exp_gdn_rowsplit_decode` and
 Focused tests are `tests/test_unit_qwen4exp_gdn_indexed_decode.py` and
 `tests/test_gpu_qwen4exp_gdn_indexed_decode.py`. Evidence and hardware scope:
 [primitive worklog](../worklog/entries/20261018T000834.117311Z-lhl-qwen4exp-gdn-indexed-decode-380030.md).
-This primitive is not selected by serving. Conv/PLE history, QSA index/KV
-ownership, runner integration and C2/C4 serving qualification are separate
-requirements; no model-level numerical or throughput claim follows from it.
+The batch runner uses the form that notes its updates, `gdn_updates`.
 
 ## Qwen4Exp indexed F32 convolution decode primitive
 

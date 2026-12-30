@@ -51,6 +51,7 @@ def _draft(*, capacity=32):
     draft.captured = {i: 4 for i in range(5)}
     draft.layers = tuple(draft.captured)
     draft.max_sequence_length, draft.capacity, draft.held = 64, capacity, 0
+    draft._first = draft
     return draft
 
 
@@ -113,6 +114,28 @@ def test_likely_drafts_come_with_their_chances():
     assert draft.propose_likely(10, None, 2)[1] == (1.0, 1.0), "a depth that was asked for is not questioned"
     scores[0, 0] = np.nan
     assert draft.propose_likely(10, None, 2, policy=object())[1] == (1.0, 1.0)
+
+
+def test_several_requests_draft_in_as_few_passes_as_they_fit_into():
+    first, passes = _draft(), []
+    others = [_draft() for _ in range(9)]
+    for draft in others:
+        draft._first = first
+    first.batch = object()
+
+    def blocks(drafts, starts):
+        passes.append((tuple(drafts), tuple(starts)))
+        return [([start + i for i in range(1, 8)], _scores(*[0.9] * 7)) for start in starts]
+
+    first._blocks = blocks
+    starts, mosts = list(range(10, 100, 10)), [1, 2, 3, 4, 5, 6, 7, 1, 2]
+    answers = Qwen4DFlash2Draft.propose_together(others, starts, mosts, [None] * 8 + [object()])
+    assert passes == [(tuple(others[:8]), tuple(starts[:8])), ((others[8],), (90,))]
+    assert [tokens for tokens, _, _ in answers] == [
+        tuple(start + i for i in range(1, most + 1)) for start, most in zip(starts, mosts)]
+    assert [cost for _, _, cost in answers] == [first.cost_beside(8)] * 8 + [first.block_cost]
+    assert first.cost_beside(8) < first.cost_beside(2) < first.block_cost < 2.0
+    assert np.allclose(answers[8][1], (0.9, 0.81), atol=1e-6) and set(answers[0][1]) == {1.0}
 
 
 def _scores(*winners):

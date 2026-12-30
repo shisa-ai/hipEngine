@@ -192,6 +192,9 @@ class Qwen4ExpBatchStepMetadata:
     _upload_host: np.ndarray | None = None
     token_ids: DeviceBuffer | None = None
     ple_embedding: DeviceBuffer | None = None
+    # One word per row about the recurrent updates of its slot (qwen4_exp_batch_updates).
+    update_words: DeviceBuffer | None = None
+    update_words_host: np.ndarray | None = None
     _token_host: np.ndarray | None = None
     _ple_host: np.ndarray | None = None
 
@@ -211,7 +214,7 @@ class Qwen4ExpBatchStepMetadata:
         ``layers`` may be zero (a configuration with no QSA layer); the buffer is
         then a single unused int64 for a metadata-only allocation, and
         ``views`` rejects every layer index. Passing ``ple_width`` also
-        reserves token IDs and, if positive, PLE embeddings in the packet.
+        reserves token IDs, a word per row and, if positive, PLE embeddings in the packet.
         """
 
         parsed_layers = _int_index(layers, "layers")
@@ -224,7 +227,8 @@ class Qwen4ExpBatchStepMetadata:
         ple_bytes = slots * ple * DType.FP32.itemsize
         # The PLE operand starts at the allocation base; align the following
         # int64 views even when the PLE geometry is odd.
-        ids_offset = (ple_bytes + 7) & ~7
+        words_offset = (ple_bytes + 15) & ~15
+        ids_offset = words_offset + slots * DType.INT64.itemsize
         meta_offset = ids_offset + slots * DType.INT64.itemsize if ple_width is not None else 0
         shape = (parsed_layers, STEP_METADATA_COLUMNS, slots)
         meta_bytes = parsed_layers * STEP_METADATA_COLUMNS * slots * DType.INT64.itemsize
@@ -257,6 +261,8 @@ class Qwen4ExpBatchStepMetadata:
             _upload_host=upload_host if meta_offset else None,
             token_ids=DeviceBuffer(owner.ptr + ids_offset, token_host.nbytes) if token_host is not None else None,
             ple_embedding=DeviceBuffer(owner.ptr, ple_bytes) if ple else None,
+            update_words=DeviceBuffer(owner.ptr + words_offset, slots * 8) if meta_offset else None,
+            update_words_host=upload_host[words_offset:ids_offset].view(np.int64) if meta_offset else None,
             _token_host=token_host,
             _ple_host=ple_host,
         )

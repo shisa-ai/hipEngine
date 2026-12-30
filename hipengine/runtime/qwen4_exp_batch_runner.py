@@ -79,6 +79,7 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
+from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
 from hipengine.kernels.backends import load_backend_kernel_package
 from hipengine.kernels.cpu_reference.qwen4_exp import PLEHashState, ple_hash_rows
 from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
@@ -88,6 +89,7 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32_rows_i32,
     lm_head_argmax_stage1_blocks,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
     batch_rowtile_session,
@@ -109,11 +111,13 @@ from hipengine.runtime.qwen4_exp_batch_ple import (
 from hipengine.runtime.qwen4_exp_batch_qsa import (
     Qwen4ExpBatchQsaSelectionScratch,
     _ordered_c1_key,
+    _stage_selection,
     run_qwen4_exp_batch_qsa_attention,
     run_qwen4_exp_batch_qsa_input_projections,
     run_qwen4_exp_batch_qsa_output_projection,
     validate_qwen4_exp_batch_qsa_mixed_mixer,
 )
+from hipengine.runtime.qwen4_exp_step_replay import CannotRecord
 from hipengine.runtime.qwen4_exp_batch_qsa_index import (
     Qwen4ExpBatchQsaIndexRowPlan,
     Qwen4ExpBatchQsaIndexState,
@@ -123,6 +127,8 @@ from hipengine.runtime.qwen4_exp_batch_state import (
     Qwen4ExpBatchAttentionState,
     Qwen4ExpBatchStepMetadata,
 )
+from hipengine.runtime.qwen4_exp_batch_updates import RecurrentUpdates
+from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
     ExpertGridPolicy, resolve_expert_grid_policy,
@@ -321,6 +327,7 @@ def run_qwen4_exp_batch_gdn_layer(
     graph_key: Hashable | None = None,
     mixed_tap: Callable[[int, int, int], None] | None = None,
     check: Callable[..., None] | None = None,
+    updates: tuple[object, int, int] | None = None,
     q51_down_m1: bool = False,
     q51_fold128_prefill: bool = False,
     q51_fold_pair_prefill: bool = False,
@@ -493,6 +500,7 @@ def run_qwen4_exp_batch_gdn_layer(
             a_ptr=weights.mixer.a_ptr,
             norm_weight_ptr=weights.mixer.norm_weight_ptr,
             stream=stream,
+            updates=updates,
         )
     _run_segment(
         graph, graph_key, "post_mixer", post_mixer,
@@ -630,15 +638,8 @@ def _run_layer_ffn(
     """
 
     attention_inject = scratch.attention_gr.inject_logits
-    pending_write = None
-    if (rows, branches, hidden) == (1, 4, 2048):
-        pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
-    else:
-        qwen4_exp_gr_write_bf16_f32(
-            residual_ptr, mixer_output_ptr, attention_inject.ptr,
-            scratch.after_attention.ptr, rows, branches, hidden,
-            stream=stream, runtime=runtime,
-        )
+    # The read launches this write, in one kernel with its norm where there is one for the shape.
+    pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
     ffn_read = run_qwen4_exp_gr_read(
         scratch.after_attention.ptr,
         weights.ffn_gr.norm_weight_ptr,
@@ -1153,6 +1154,7 @@ class Qwen4ExpGGUFBatchRunner:
         # so a step publishes it with one upload instead of three per layer.
         self.step_metadata: Qwen4ExpBatchStepMetadata | None = None
         self.gdn_states: tuple[Qwen4ExpBatchGdnState, ...] = ()
+        self.updates: RecurrentUpdates | None = None
         self.ple_state: Qwen4ExpBatchPleState | None = None
         self.selection: Qwen4ExpBatchQsaSelectionScratch | None = None
         self.gdn_scratch: Qwen4ExpGDNLayerScratch | None = None
@@ -1164,6 +1166,9 @@ class Qwen4ExpGGUFBatchRunner:
         self.ple_embedding: DeviceBuffer | None = None
         self.residual: DeviceBuffer | None = None
         self.logits: DeviceBuffer | None = None
+        # Finds the likeliest tokens without the whole output head, where nobody asks for the logits.
+        self._screen: Any = None
+        self._screened = False
         self.argmax_ids: DeviceBuffer | None = None
         self.argmax_values: DeviceBuffer | None = None
         self.argmax_blocks_i32: DeviceBuffer | None = None
@@ -1220,6 +1225,11 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self.gdn_states = gdn_states
         self._owned.extend(gdn_states)
+        if gdn_states:
+            self.updates = RecurrentUpdates(
+                gdn_states, backend=self.backend, slots=self.state_slots,
+                rows=self.row_capacity if self._builds_check else 1, runtime=self.runtime)
+            self._owned.append(self.updates)
         if self._ple_layers:
             ple_state = Qwen4ExpBatchPleState.allocate(
                 state_slots=self.state_slots,
@@ -1360,10 +1370,15 @@ class Qwen4ExpGGUFBatchRunner:
             self.argmax_values,
             self.argmax_blocks_i32,
         ) = buffers.buffers
+        sketch = head_sketch(self.resident, backend=self.backend, vocabulary=cfg.vocab_size, hidden=cfg.hidden_size,
+                             runtime=self.runtime)
+        if sketch is not None:
+            self._screen = ScreenedHead(sketch, min(self.row_capacity, SCREENED_HEAD_ROWS))
+            self._owned.append(self._screen)
         if self._builds_check:
             self._check = Qwen4ExpBatchCheck(
                 cfg, backend=self.backend, rows=self.row_capacity, slots=self.state_slots,
-                gdn_states=self.gdn_states, ple_state=self.ple_state, runtime=self.runtime)
+                gdn_states=self.gdn_states, updates=self.updates, ple_state=self.ple_state, runtime=self.runtime)
             self._owned.append(self._check)
         # The K/V and raw index-key slabs come last so a pooled layout can be
         # sized from the memory every other allocation left.
@@ -1686,6 +1701,8 @@ class Qwen4ExpGGUFBatchRunner:
         blocks = [int(block) for block in self._block_host[slot, :held]]
         for state in (*attention_states, *self.index_states, *self.gdn_states):
             state.reset_slot(slot, blocks=blocks)
+        if self.updates is not None:
+            self.updates.forget(slot)
         if self.ple_state is not None:
             self.ple_state.reset_slot(slot, blocks=blocks)
 
@@ -1955,6 +1972,7 @@ class Qwen4ExpGGUFBatchRunner:
             index_state.cursor_host[slot] = position
             index_state.pooled_count_host[slot] = 0
         if self.gdn_states:
+            self.updates.forget(slot)
             layers = len(self.gdn_states)
             conv_bytes = int(self.gdn_states[0].conv_bytes_per_slot)
             matrix_bytes = int(self.gdn_states[0].recurrent_bytes_per_slot)
@@ -2143,7 +2161,11 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         tokens = _token_ids(token_ids)
         plan = self._plan_step(tokens, slots, owners)
+        self._screened = self._screens(plan.rows, capture_logits)
         return self._run(plan, tokens, lambda: self._finish_step(plan, capture_logits))
+
+    def _screens(self, rows: int, capture_logits: bool) -> bool:
+        return self._screen is not None and not capture_logits and rows <= self._screen.rows
 
     def _run(self, plan: _StepPlan, tokens: np.ndarray, finish: Callable[[], Any]) -> Any:
         """Execute the validated rows of a step or of a check, then ``finish``."""
@@ -2168,7 +2190,8 @@ class Qwen4ExpGGUFBatchRunner:
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
-            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
+            wide = bool(getattr(self, "verify_gr_decode_rows", False))
+            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows, wide=wide):
                 with small_block_kernels(self, plan.rows):
                     self._execute_step(
                         plan,
@@ -2321,6 +2344,12 @@ class Qwen4ExpGGUFBatchRunner:
                 contexts=attention_plan.contexts,
                 index_positions=index_plan.positions,
             )
+        # A request's rows follow each other, and those with one row come first.
+        words: dict[int, int] = {}
+        if self.updates is not None:
+            words = self.updates.plan(
+                [(request.slot, len(request.tokens)) for request in plan.requests] or [(slot, 1) for slot in plan.slots])
+            step_metadata.update_words_host[:rows] = [words[slot] for slot in plan.slots]
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
         if self._ple_layers and not plan.requests:
@@ -2353,7 +2382,7 @@ class Qwen4ExpGGUFBatchRunner:
                 index_plan, packed=step_metadata.views(layer)
             )
         if plan.requests:
-            self._check.begin(plan.requests)
+            self._check.begin(plan.requests, words)
         elif not owner_plans.reuse_single:
             for gdn_state in self.gdn_states:
                 gdn_state.prepare(plan.slots)
@@ -2361,28 +2390,123 @@ class Qwen4ExpGGUFBatchRunner:
                 self.ple_state.prepare(plan.slots)
         replay = getattr(self, '_step_replay', None)
         mode = None
-        if (replay is not None and owner_plans.reuse_single and self.state_slots == 1
+        if (replay is not None and owner_plans.reuse_single
                 and self._graphs is not None and self._graphs.enabled):
             from hipengine.runtime.qwen4_exp_step_replay import capture_mode, capture_span
-            position = int(position_host[0])
-            mode = capture_mode(self.index_states, position)
+            position, slot = int(position_host[0]), plan.slots[0]
+            mode = capture_mode(self.index_states, position, slot)
             if mode is not None:
-                policy = (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
-                          self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
-                          self.router_producer_variant, self.selection.split_sparse)
+                policy = self._replay_policy(rows)
                 # Pool capacity is page-rounded and can overstate the request budget.
-                remaining = capture_span(position, self._admissions[0].requested_end, mode,
+                remaining = capture_span(position, self._admissions[slot].requested_end, mode,
                                          self.index_states[0].dense_equivalent_limit)
-                if not replay.can_run(mode, policy, remaining):
+                if not replay.can_run(mode, policy, remaining, slot):
                     mode = None
         if mode is None:
-            self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
+            key = None if replay is None else self._rows_replay_key(plan)
+            if key is not None and replay.often(key):
+                self._replay_rows(plan, key, replay)
+            else:
+                self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
         else:
             replay.run(self.index_states, position, mode, policy,
-                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True))
+                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True), slot=slot)
+        if self.updates is not None and not plan.requests:
+            for slot in plan.slots:
+                self.updates.keep(slot, 1)
+
+    def _replay_policy(self, rows: int) -> tuple:
+        return (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
+                self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
+                self.router_producer_variant, self.selection.split_sparse, self._screened)
+
+    def _rows_replay_key(self, plan: _StepPlan) -> tuple | None:
+        """What the launches of this step depend on, or None if it cannot be recorded.
+
+        With every request in the range of dense attention, slots and positions only come from tables.
+        """
+
+        if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
+                or (plan.rows == 1 and not plan.requests)
+                or int(plan.positions.max()) >= min(
+                    (index.dense_equivalent_limit for index in self.index_states), default=1 << 62)):
+            return None
+        return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
+                self._replay_policy(plan.rows))
+
+    def _replay_rows(self, plan: _StepPlan, key: tuple, replay: Any) -> None:
+        """Run a step of several rows, or a check, from its recording. The layers up to the PLE stage run as usual."""
+
+        rows, checking = plan.rows, bool(plan.requests)
+        _stage_selection(
+            self.selection, rows=rows, contexts=self.attention_states[0].context_host, sparse_rows=(),
+            sparse_counts=None, sparse_positions=None, runtime=self.runtime)
+        first = max(self._ple_layers, default=0)
+        cursors = [index.cursor_host.copy() for index in self.index_states]
+        start = self._execute_layers(rows, 0, self._graphs, checking=checking, stop=first)
+        if first in self._ple_layers:
+            start = self._run_ple_stage(first, start, rows, 0, self._check if checking else None)
+        taps, width = self._taps, int(self.config.hidden_size) * DType.FP32.itemsize
+        places = {layer: self._check.tap_rows(layer, width) for layer in taps}
+
+        def keep(place: int, ptr: int, count: int, stream: int) -> None:
+            # A recording holds kernels only. This one copies the bits.
+            bf16_copy_strided_rows(ptr, place, count, width // 2, width // 2, 0, stream=stream, runtime=self.runtime)
+
+        def execute(stream: int) -> int:
+            self._taps = {layer: partial(keep, place) for layer, place in places.items()}
+            try:
+                return self._execute_layers(
+                    rows, stream, None, chain_residuals=True, checking=checking, first=first, start=start)
+            finally:
+                self._taps = taps
+
+        try:
+            output, recorded = replay.run_rows(key, execute, single=rows == 1)
+        except CannotRecord:
+            for index, before in zip(self.index_states, cursors, strict=True):
+                index.cursor_host[:] = before
+            self._execute_layers(rows, 0, self._graphs, checking=checking, first=first, start=start)
+            return
+        if not recorded:
+            for index in self.index_states:
+                for slot in plan.slots:
+                    index.cursor_host[slot] += 1
+        self._last_residual = DeviceBuffer(output, rows * self.config.residual_width * DType.BF16.itemsize)
+        for layer, callback in taps.items():
+            callback(places[layer], rows, 0)
+
+    def _run_ple_stage(self, layer: int, residual_ptr: int, rows: int, stream: int, check: object | None) -> int:
+        cfg, prefix = self.config, f"layers.{layer}."
+        raw = lambda name: self.resident.weight(prefix + name).allocation("raw").tensor.ptr
+        return run_qwen4_exp_batch_ple_stage(
+            residual_ptr,
+            self.ple_embedding.ptr,
+            {name: self.resident.weight(prefix + name) for name in ("ple_key", "ple_value")},
+            state=self.ple_state,
+            scratch=self.ple_scratch,
+            norm_key_ptr=raw("ple_norm_key"),
+            norm_query_ptr=raw("ple_norm_query"),
+            norm_conv_ptr=raw("ple_norm_conv"),
+            conv_weight_ptr=raw("ple_conv1d"),
+            rows=rows,
+            branches=cfg.residual_branch_count,
+            hidden=cfg.hidden_size,
+            conv_kernel=cfg.ple_conv_kernel,
+            dilation=cfg.ple_ngram_size,
+            stream=stream,
+            runtime=self.runtime,
+            check=check,
+        ).ptr
 
     def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None,
-                        *, chain_residuals: bool = False, checking: bool = False) -> None:
+                        *, chain_residuals: bool = False, checking: bool = False,
+                        first: int = 0, stop: int | None = None, start: int | None = None) -> int:
+        """Run the layers from ``first`` to before ``stop``, or to the logits. Returns the last residual.
+
+        ``start`` is the residual to begin with, after the PLE stage if layer ``first`` has one.
+        """
+
         cfg = self.config
         check = self._check if checking else None
         taps = self._taps if checking else {}
@@ -2390,47 +2514,17 @@ class Qwen4ExpGGUFBatchRunner:
         selection = self.selection
         gdn_scratch = self.gdn_scratch
         qsa_scratch = self.qsa_scratch
-        ple_scratch = self.ple_scratch
         head_scratch = self.head_scratch
-        residual_ptr = self.residual.ptr
+        residual_ptr = self.residual.ptr if start is None else start
+        update_words = self._require_step_metadata().update_words.ptr
         # Only whole-stack capture guarantees the next read runs before any
         # scratch reuse. A PLE stage needs the previous output materialized.
         deferred = []
-        for layer, kind in enumerate(cfg.layer_types):
+        for layer, kind in list(enumerate(cfg.layer_types))[first:stop]:
             pending = deferred.pop() if deferred else None
             defer = deferred if chain_residuals and layer + 1 not in self._ple_layers else None
-            if layer in self._ple_layers:
-                layer_prefix = f"layers.{layer}."
-                residual_ptr = run_qwen4_exp_batch_ple_stage(
-                    residual_ptr,
-                    self.ple_embedding.ptr,
-                    {
-                        "ple_key": self.resident.weight(layer_prefix + "ple_key"),
-                        "ple_value": self.resident.weight(layer_prefix + "ple_value"),
-                    },
-                    state=self.ple_state,
-                    scratch=ple_scratch,
-                    norm_key_ptr=self.resident.weight(
-                        layer_prefix + "ple_norm_key"
-                    ).allocation("raw").tensor.ptr,
-                    norm_query_ptr=self.resident.weight(
-                        layer_prefix + "ple_norm_query"
-                    ).allocation("raw").tensor.ptr,
-                    norm_conv_ptr=self.resident.weight(
-                        layer_prefix + "ple_norm_conv"
-                    ).allocation("raw").tensor.ptr,
-                    conv_weight_ptr=self.resident.weight(
-                        layer_prefix + "ple_conv1d"
-                    ).allocation("raw").tensor.ptr,
-                    rows=rows,
-                    branches=cfg.residual_branch_count,
-                    hidden=cfg.hidden_size,
-                    conv_kernel=cfg.ple_conv_kernel,
-                    dilation=cfg.ple_ngram_size,
-                    stream=stream,
-                    runtime=self.runtime,
-                    check=check,
-                ).ptr
+            if layer in self._ple_layers and (start is None or layer > first):
+                residual_ptr = self._run_ple_stage(layer, residual_ptr, rows, stream, check)
             if kind == "gdn":
                 gdn_binding = self.gdn_bindings[layer]
                 residual_ptr = run_qwen4_exp_batch_gdn_layer(
@@ -2439,7 +2533,8 @@ class Qwen4ExpGGUFBatchRunner:
                     pending_write=pending, defer_write=defer,
                     mixed_tap=taps.get(layer),
                     check=None if check is None else partial(
-                        check.run_recurrence, gdn_binding.gdn_state_index),
+                        check.run_recurrence, gdn_binding.gdn_state_index, words_ptr=update_words),
+                    updates=(self.updates, self.updates.ring_ptr(gdn_binding.gdn_state_index), update_words),
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,
@@ -2573,12 +2668,15 @@ class Qwen4ExpGGUFBatchRunner:
                     q51_iu8_exact_enabled=self.q51_iu8_exact_enabled,
                     q5k_iu8_exact_enabled=self.q5k_iu8_exact_enabled,
                 ).ptr
+        if stop is not None:
+            return residual_ptr
         head_norm_ptr = self.resident.weight(
             "root.head_hc_norm"
         ).allocation("raw").tensor.ptr
         head_down = self.resident.weight("root.head_hc_down")
         head_up = self.resident.weight("root.head_hc_up")
         lm_head = self.resident.weight("root.lm_head")
+        screened = self._screened
 
         def head_unit(segment_stream: int) -> None:
             """Final GR read plus the tied lm_head projection, as one unit."""
@@ -2598,6 +2696,9 @@ class Qwen4ExpGGUFBatchRunner:
                 stream=segment_stream,
                 runtime=self.runtime,
             )
+            if screened:
+                self._screen.launch(head_read.mixed.ptr, rows, stream=segment_stream)
+                return
             launch_qwen4_exp_lm_head(
                 lm_head, head_read.mixed.ptr, self.logits.ptr, rows,
                 cfg.hidden_size, cfg.vocab_size, stream=segment_stream, runtime=self.runtime,
@@ -2622,12 +2723,13 @@ class Qwen4ExpGGUFBatchRunner:
             "head",
             head_unit,
             outputs=(
-                (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
+                self._screen.result if screened else (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
             ),
             stream=stream,
-            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows)),
+            key=("head", rows, residual_ptr, bool(self.verify_gr_decode_rows), screened),
         )
         self._last_residual = DeviceBuffer(residual_ptr, rows * cfg.residual_width * DType.BF16.itemsize)
+        return residual_ptr
 
     def _read_rows(self, rows: int, capture_logits: bool) -> tuple[np.ndarray, np.ndarray | None]:
         """The likeliest token after every row, and the logits if they are wanted."""
@@ -2647,6 +2749,14 @@ class Qwen4ExpGGUFBatchRunner:
             )
         else:
             logits = None
+            if self._screened:
+                tokens_out = self._screen.tokens(rows)
+                if tokens_out is not None:
+                    return tokens_out, None
+                # Too many tokens could win. The input of the head is still there.
+                launch_qwen4_exp_lm_head(
+                    self.resident.weight("root.lm_head"), self.head_scratch.mixed.ptr, self.logits.ptr, rows,
+                    cfg.hidden_size, cfg.vocab_size, runtime=self.runtime)
             argmax_f32_rows_i32(
                 self.logits.ptr,
                 self.argmax_values.ptr,
@@ -2695,9 +2805,10 @@ class Qwen4ExpGGUFBatchRunner:
         capture_logits: bool = False,
         capture_hidden: bool = False,
     ) -> Qwen4ExpBatchCheckResult:
-        """Run several successive tokens of each request, and keep none of them yet.
+        """Run several successive tokens of each request, and keep none of the drafts yet.
 
         ``requests`` holds ``(slot, owner, tokens)``: the last token of the request, then its drafts.
+        A request without drafts advances at once, as in :meth:`step`.
         :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
         ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
         ``(ptr, rows, stream)``.
@@ -2706,14 +2817,15 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         if self._check is None:
             raise RuntimeError("this batch runner was built without room for checks")
-        slots, owners, tokens, checked = [], [], [], []
-        for slot, owner, chain in requests:
-            chain = [int(token) for token in chain]
-            if not chain:
-                raise ValueError("a check needs at least one token of every request")
-            if slot in {request.slot for request in checked}:
-                raise ValueError(f"slot {slot} appears twice in one check")
-            checked.append(CheckedRequest(int(slot), len(tokens), self.position(slot), tuple(chain)))
+        chains = [tuple(int(token) for token in chain) for _, _, chain in requests]
+        if not all(chains):
+            raise ValueError("a check needs at least one token of every request")
+        if len({slot for slot, _, _ in requests}) != len(chains):
+            raise ValueError("a slot appears twice in one check")
+        slots, owners, tokens, checked = [], [], [], [None] * len(chains)
+        for index in sorted(range(len(chains)), key=lambda index: len(chains[index]) > 1):
+            (slot, owner, _), chain = requests[index], chains[index]
+            checked[index] = CheckedRequest(int(slot), len(tokens), self.position(slot), chain)
             slots += [slot] * len(chain)
             owners += [owner] * len(chain)
             tokens += chain
@@ -2730,6 +2842,7 @@ class Qwen4ExpGGUFBatchRunner:
                 callback(ptr + offset, count, stream)
 
         self._taps = {layer: partial(show, calls) for layer, calls in callbacks.items()}
+        self._screened = self._screens(plan.rows, capture_logits)
 
         def finish() -> Qwen4ExpBatchCheckResult:
             tokens_out, logits = self._read_rows(plan.rows, capture_logits)
@@ -2775,12 +2888,16 @@ class Qwen4ExpGGUFBatchRunner:
             raise
 
     def discard_check(self) -> None:
-        """Forget the last check, if there is one: every request stands where it stood before."""
+        """Forget the last check, if there is one: every request with drafts stands where it stood before.
+
+        One without drafts has advanced and lost its token, so it can only be released.
+        """
 
         plan, self._checking = self._checking, None
         if plan is not None:
             self._check.discard()
             self._rewind_index(plan, [0] * len(plan.requests))
+            self._poisoned.update(request.slot for request in plan.requests if len(request.tokens) == 1)
 
     def _rewind_index(self, plan: _StepPlan, counts: Sequence[int]) -> None:
         for index in self.index_states:
@@ -2870,7 +2987,8 @@ class Qwen4ExpGGUFBatchRunner:
         if np.any(tokens < 0) or np.any(tokens >= int(cfg.vocab_size)):
             raise ValueError("token ids must be inside the model vocabulary")
         positions = np.ascontiguousarray(
-            [request.position + place for request in requests for place in range(len(request.tokens))]
+            [request.position + place for request in sorted(requests, key=lambda request: request.first)
+             for place in range(len(request.tokens))]
             or [self.position(slot) for slot in chosen], dtype=np.int64)
         if np.any(positions < 0) or np.any(positions >= self.max_positions):
             raise ValueError(

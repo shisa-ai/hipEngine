@@ -1774,7 +1774,7 @@ def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, q
         assert batch._step_replay.options['transport'] == 'pm4'
     for slots in (2, 8):
         wider = make_qwen4_exp_ar_batch_runner(owner, state_slots=slots)
-        assert wider.graph_segments and wider._step_replay is None
+        assert wider.graph_segments and (wider._step_replay is not None) is enabled
     monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
     assert make_qwen4_exp_ar_batch_runner(owner, state_slots=1)._step_replay is None
 

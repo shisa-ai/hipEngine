@@ -159,19 +159,20 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts for one request, 1–3 for several | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most two run: with three or more, plain decoding can be faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts per request, 8 rows for all together | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most three run: with more, plain decoding is as fast or faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
 MTP/target hidden rows and verification logits on the device, perform row
 argmax in a split GPU kernel. A lone request drafts up to five tokens, as long
 as the head is sure of them, and copies up to seven where text repeats
-([Drafting](reference/DRAFTING.md)). Several requests share a depth between 3
-and 1, chosen from recent draft acceptance. Sampled and
+([Drafting](reference/DRAFTING.md)). Several requests share one pass of eight
+rows, which go to the likeliest drafts of all. Sampled and
 processed-argmax requests keep host logits for their sampler. Short
 real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
-and sampled 16-token requests. At widths 4–7, a row can revert to AR if
-acceptance stays below 90% for two cycles at depth one. Use AR for logprobs,
+and sampled 16-token requests.
+With a fixed depth, a row at widths 4–7 reverts to AR if acceptance stays below
+90% for two cycles at depth one. Use AR for logprobs,
 grammar constraints and JSON close forcing. The `bf16` serving setting does
 not disable the checkpoint's internal FP8 cache. See [the model card](model-cards/MODEL-NEMOCHONK.md).
 

@@ -15,7 +15,6 @@ import pytest
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_BATCH_SLOT_POSITIONS, QWEN4_EXP_DEFAULT_REQUEST_CAPACITY, QWEN4_EXP_MAX_BATCH_ROWS, QWEN4_EXP_STAGING_RUNNERS, batch_slot_positions
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
-from hipengine.server.config import ServerConfig, _gguf_mtp_batch_route_max_active_requests
 from tests._fake_streaming import StreamsByDecode
 
 
@@ -135,22 +134,13 @@ def test_capacity_policy_is_per_instance_and_leaves_the_class_bound(monkeypatch)
     assert Qwen4ExpGGUFTextGenerator.server_plain_ar_max_active_requests == class_bound
 
 
-def test_batch_capacity_does_not_raise_the_mixed_mtp_capability(monkeypatch) -> None:
-    config = ServerConfig(
-        model="/models/gguf/x.gguf",
-        served_model_name="x",
-        eager_load=False,
-        max_active_requests=4,
-        max_context_tokens=2048,
-    )
-    monkeypatch.setenv(AR_BATCH_ENV, "0")
-    mtp_bound_off = _gguf_mtp_batch_route_max_active_requests(config)
-    monkeypatch.delenv(AR_BATCH_ENV)
-    generator = _generator(max_sequence_length=2048, resident_capacity=4)
-    try:
-        # MTP rows never join the AR batch and the plugin publishes no MTP
-        # width, so the batch capacity cannot widen it.
-        assert getattr(generator, "server_mtp_batch_max_active_requests", None) is None
-        assert _gguf_mtp_batch_route_max_active_requests(config) == mtp_bound_off
-    finally:
-        generator.close()
+@pytest.mark.parametrize("checks", [True, False])
+def test_as_many_requests_may_draft_as_there_are_slots(checks) -> None:
+    from hipengine.generation.qwen4_exp_gguf import Qwen4ExpResidentServingRunner
+
+    runner = object.__new__(Qwen4ExpResidentServingRunner)
+    runner.capacity, runner._ar_batch = 12, None
+    assert runner.server_mtp_batch_max_active_requests is None  # Nothing is known before the batch is built.
+    runner._ar_batch = SimpleNamespace(checks_drafts=checks)
+    # Where drafting requests cannot share a pass, the server keeps its own limit.
+    assert runner.server_mtp_batch_max_active_requests == (12 if checks else None)

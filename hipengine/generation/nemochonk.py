@@ -41,7 +41,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.nemochonk_suffix import SuffixDrafter
-from hipengine.speculative.draft_policy import ChainPolicy, CopyDrafts
+from hipengine.speculative.draft_policy import ChainPolicy, CopyDrafts, CycleCosts, rows_worth_checking
 from hipengine.generation.sampling import (
     RowSamplingState,
     row_seed_for_index,
@@ -100,10 +100,14 @@ _PREFILL_STEP = 512
 _WIDE_PREFILL_TOKENS = 4096
 
 
-# How deep a lone request drafts, from the probabilities of the draft head.
+# How deep a request drafts, from the probabilities of the draft head.
 _CHAIN = ChainPolicy()
-# Most tokens that a lone request copies from earlier text for one check.
-_UNASKED_DRAFT_ROWS = 2  # Most running requests with which one that did not ask for drafts gets them.
+# Nano on a Radeon 8060S, in units of one more row of a check, 3.3 ms: a pass of n requests takes 13.5 ms + 5.0 ms
+# each, the rows of their drafts come on top, and the head takes 1.0 ms for a token of each request.
+_COSTS = CycleCosts(fixed=4.0, request=0.5)
+_HEAD_COST = 0.3
+_UNASKED_DRAFT_ROWS = 3  # Most running requests with which one that did not ask for drafts gets them.
+# Most tokens that a request copies from earlier text for one check.
 _COPIED_DRAFTS = 7
 
 
@@ -1947,6 +1951,12 @@ class NemochonkResidentModelRunner:
     EXECUTION_PATH = "nemochonk_resident_batch"
     supports_buffered_speculative_decode = True
 
+    @property
+    def server_mtp_batch_max_active_requests(self) -> int:
+        """Requests with and without drafts share the slots, so the server needs no other limit."""
+
+        return self.capacity
+
     def __init__(self, generator: NemochonkGenerator, *, capacity: int) -> None:
         self.generator = generator
         self.capacity = int(capacity)
@@ -2181,8 +2191,9 @@ class NemochonkResidentModelRunner:
     def _may_draft_unasked(self, row: _NemochonkResidentRow) -> bool:
         """Whether drafts help a request that did not ask for them: only while few are running.
 
-        Speed with drafts over speed without on gfx1151, for one to four requests: Nano
-        1.43, 0.99, 0.72 and 0.65; ternary Flash 1.61, 1.46, 1.14 and 1.11.
+        Speed with drafts over speed without on gfx1151 under steady load: Nano 1.10 for two
+        requests, 1.08 for three, 1.00 for four and 0.93 for six; ternary Flash 1.18 for three
+        and 1.03 for four. One pass has eight rows for all of them.
         """
 
         if len(self._rows) > _UNASKED_DRAFT_ROWS:
@@ -2525,6 +2536,92 @@ class NemochonkResidentModelRunner:
         row.mtp_ready = True
         row.next_token = None
 
+    def _draft_position(self, row: _NemochonkResidentRow, mtp_runner: NemochonkMTPDeviceRunner) -> int:
+        """Where the head stands for this row, which has to be where the target does."""
+
+        if row.draft_next_token is None or not row.draft_hidden_buf:
+            raise RuntimeError("NemoChonk speculative row lost its draft state")
+        position = mtp_runner.position_for(int(row.slot))
+        if position != int(row.position):
+            raise RuntimeError(f"NemoChonk MTP position {position} drifted from target {row.position}")
+        return position
+
+    def _shared_drafts(
+        self,
+        active_rows: Sequence[tuple[_NemochonkResidentRow, int]],
+        device: NemochonkDeviceRunner,
+        mtp_runner: NemochonkMTPDeviceRunner,
+    ) -> tuple[list[list[Any]], set[int]]:
+        """Drafts of several requests for one pass, whose free rows go to the likeliest of them.
+
+        A pass that checks drafts holds few rows, and a second pass costs more than the drafts in it
+        are worth. The head has made the first draft of each request already. A chain goes on only
+        while its next token could still win a row.
+        """
+
+        most = device.verification_rows
+        room = max(0, most - len(active_rows))
+        items: list[list[Any]] = []
+        likely: list[list[float]] = []
+        copies: set[int] = set()
+        limits: list[int] = []
+        spent = _HEAD_COST * len(active_rows)
+        for row, remaining in active_rows:
+            position = self._draft_position(row, mtp_runner)
+            limit = min(room, remaining - 1)
+            copied = () if row.copies is None or limit < 1 else row.copies.propose(
+                row.generated_ids, min(_COPIED_DRAFTS, limit), first=row.draft_next_token)
+            if copied:
+                copies.add(row.request_id)
+                tokens, chances = list(copied), [row.copies.confidence ** (i + 1) for i in range(len(copied))]
+            else:
+                tokens, chances = [int(row.draft_next_token)][:limit], [float(row.draft_next_probability)][:limit]
+            items.append([row, tokens, len(tokens), position])
+            likely.append(chances)
+            limits.append(limit)
+        for step in range(1, _CHAIN.max_drafts):
+            offered = [chance for chances in likely for chance in chances]
+            active = [
+                index for index, (item, chances) in enumerate(zip(items, likely, strict=True))
+                if item[0].request_id not in copies and len(chances) == step < limits[index]
+                and _CHAIN.goes_on(chances[-1], step) and sum(other >= chances[-1] for other in offered) < room
+            ]
+            if not active:
+                break
+            spent += _HEAD_COST * len(active)
+            tokens, chances = self._next_drafts([items[index] for index in active], device, mtp_runner)
+            for index, token, chance in zip(active, tokens, chances, strict=True):
+                items[index][1].append(token)
+                likely[index].append(likely[index][-1] * chance)
+        counts = rows_worth_checking(
+            likely, lambda rows: spent + _COSTS.check(len(items), rows), most=most)
+        for item, count in zip(items, counts, strict=True):
+            item[0].mtp_stats["iterations"] = int(item[0].mtp_stats.get("iterations", 0)) + 1
+            item[1], item[2] = item[1][:count], count
+            if not count:
+                copies.discard(item[0].request_id)
+        return items, copies
+
+    def _next_drafts(
+        self, items: Sequence[list[Any]], device: NemochonkDeviceRunner, mtp_runner: NemochonkMTPDeviceRunner,
+    ) -> tuple[list[int], list[float]]:
+        """The head reads the last draft of each item. Returns its next ones and their probabilities."""
+
+        logits_ptr, hidden_ptr = mtp_runner.forward_batch_device(
+            [NemochonkMTPBatchSegment(
+                slot=int(row.slot), token_ids=(int(tokens[-1]),), target_hidden_ptr=int(row.draft_hidden_buf),
+                start_pos=int(position)) for row, tokens, _, position in items],
+            compute_logits=True, return_hidden=True)
+        tokens = mtp_runner.argmax_logits(int(logits_ptr), len(items))
+        chances = mtp_runner.draft_probabilities(len(items)) or [1.0] * len(items)
+        size = self.generator.spec.hidden_size * 2
+        for index, item in enumerate(items):
+            stats = item[0].mtp_stats
+            stats["mtp_forwards"] = int(stats.get("mtp_forwards", 0)) + 1
+            mtp_runner.copy_hidden_row(int(item[0].draft_hidden_buf), int(hidden_ptr) + index * size)
+            item[3] = int(item[3]) + 1
+        return [int(token) for token in tokens], chances
+
     def _run_speculative_cycles(
         self,
         rows: Sequence[_NemochonkResidentRow],
@@ -2581,6 +2678,9 @@ class NemochonkResidentModelRunner:
         # What the head thinks of a lone request's chain, or None where the depth is fixed.
         chain: float | None = None
         copied: tuple[int, ...] = ()
+        copies: set[int] = set()  # The requests whose drafts are copied text.
+        shared = len(active_rows) > 1 and group_depth > 0 and all(
+            row.depth_controller.confident_depth and row.draft_next_probability is not None for row, _ in active_rows)
         if len(active_rows) == 1 and group_depth > 0:
             row, remaining = active_rows[0]
             if row.copies is not None:
@@ -2590,8 +2690,12 @@ class NemochonkResidentModelRunner:
             if row.depth_controller.confident_depth and row.draft_next_probability is not None:
                 chain = row.draft_next_probability
                 group_depth = row.depth_controller.confident_depth
+            if copied:
+                copies.add(row.request_id)
         draft_items: list[list[Any]] = []
-        for row, remaining in active_rows:
+        if shared:
+            draft_items, copies = self._shared_drafts(active_rows, device, mtp_runner)
+        for row, remaining in () if shared else active_rows:
             controller = row.depth_controller
             assert controller is not None
             stats = row.mtp_stats
@@ -2602,21 +2706,14 @@ class NemochonkResidentModelRunner:
                 draft_items.append([row, [], 0, int(row.position)])
                 continue
             budget = max(1, min(group_depth, remaining))
-            slot = int(row.slot)
-            if row.draft_next_token is None or not row.draft_hidden_buf:
-                raise RuntimeError("NemoChonk speculative row lost its draft state")
-            cur_pos = mtp_runner.position_for(slot)
-            if cur_pos != int(row.position):
-                raise RuntimeError(
-                    f"NemoChonk MTP position {cur_pos} drifted from target {row.position}"
-                )
+            cur_pos = self._draft_position(row, mtp_runner)
             draft_items.append(
                 [row, list(copied), len(copied), cur_pos]
                 if copied
                 else [row, [int(row.draft_next_token)], budget, cur_pos]
             )
         max_budget = max((int(item[2]) for item in draft_items), default=1)
-        for step in range(1, 1 if copied else max_budget):
+        for step in range(1, 1 if copied or shared else max_budget):
             active = [item for item in draft_items if int(item[2]) > step]
             if not active or (chain is not None and not _CHAIN.goes_on(chain, step)):
                 break
@@ -2705,11 +2802,12 @@ class NemochonkResidentModelRunner:
             greedy_flags = [
                 _greedy_device_path_allowed(row.request) for row, _c, _n in group
             ]
-            if group_depth == 0:
+            if total_tokens == len(group):  # Nobody has a draft: an ordinary step.
                 logits_ptr, hidden_ptr = device.forward_batch(
                     segments,
                     all_logits=True,
                     compute_logits=True,
+                    return_hidden=group_depth > 0,
                     argmax_only=all(greedy_flags),
                 )
             else:
@@ -2742,6 +2840,7 @@ class NemochonkResidentModelRunner:
                     int(stats.get("verification_rows", 0)) + len(candidates) + 1
                 )
                 budget = len(candidates)
+                was_copied = row.request_id in copies
                 accepted_drafts = 0
                 stopped = False
                 correction: int | None = None
@@ -2782,15 +2881,15 @@ class NemochonkResidentModelRunner:
                 stats["drafts_accepted"] = (
                     int(stats.get("drafts_accepted", 0)) + accepted_drafts
                 )
-                if copied:
+                if was_copied:
                     stats["copied_drafts"] = int(stats.get("copied_drafts", 0)) + budget
                     stats["copied_accepted"] = int(stats.get("copied_accepted", 0)) + accepted_drafts
                 if stopped:
                     continue
-                if copied:
-                    row.copies.observe(accepted_drafts)
+                if was_copied:
+                    row.copies.observe(accepted_drafts, budget)
                 controller = row.depth_controller
-                if controller is not None and not copied:
+                if controller is not None and not was_copied and not shared:
                     controller.update(accepted_drafts, budget, width=cycle_width)
                 slot = int(row.slot)
                 if correction is not None:
@@ -2800,7 +2899,7 @@ class NemochonkResidentModelRunner:
                     device.restore_gdp_snapshot(accepted, slot=slot)
                     row.position = int(start_pos) + accepted
                     # The head has read the accepted drafts, but nothing of a copy.
-                    read = 0 if copied else accepted_drafts
+                    read = 0 if was_copied else accepted_drafts
                     trim_pos = int(start_pos) + read
                     mtp_runner.trim(trim_pos, slot=slot)
                     mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + accepted - 1), slot=slot)
@@ -2818,7 +2917,7 @@ class NemochonkResidentModelRunner:
                     row.verify_root = int(correction)
                     continue
                 bonus = select_target(budget)
-                if budget == 0:
+                if group_depth == 0:
                     # Hand the row to the plain AR decode path after this
                     # target-only step.  ``bonus`` is emitted by decode_batch
                     # in this same tick, so no pending queue or MTP update is
@@ -2836,13 +2935,13 @@ class NemochonkResidentModelRunner:
                     row.next_token_logprob = None
                     row.verify_root = None
                     continue
-                stats["bonus_tokens"] = int(stats.get("bonus_tokens", 0)) + 1
+                stats["bonus_tokens"] = int(stats.get("bonus_tokens", 0)) + bool(budget)
                 if self._append_speculative_pending(row, bonus):
                     continue
                 batch_rows = budget + 1
                 row.position = int(start_pos) + batch_rows
                 # The head may have read the last draft already, to make one that was not checked.
-                read = 0 if copied else budget - 1
+                read = 0 if was_copied else max(0, budget - 1)
                 trim_pos = int(start_pos) + read
                 mtp_runner.trim(trim_pos, slot=slot)
                 mtp_runner.set_draft_prior(device.row_scores(logits_ptr, offset + batch_rows - 1), slot=slot)

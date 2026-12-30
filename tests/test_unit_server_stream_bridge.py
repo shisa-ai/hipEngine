@@ -221,6 +221,30 @@ def test_server_stream_uses_bounded_bridge_and_finalizes_on_disconnect(many, mon
     asyncio.run(check())
 
 
+def test_the_pool_grows_to_what_the_server_admits():
+    async def check():
+        pool, release = StreamBridgePool(max_workers=1), threading.Event()
+
+        def source():
+            yield "first"
+            release.wait(5)
+
+        streams = [pool.stream(source) for _ in range(3)]
+        assert await asyncio.wait_for(anext(streams[0]), 1) == "first"
+        waiting = [asyncio.create_task(anext(stream)) for stream in streams[1:]]
+        await asyncio.sleep(0.05)
+        assert not any(task.done() for task in waiting)
+        pool.admit(3)  # Those who wait already profit as well.
+        assert await asyncio.wait_for(asyncio.gather(*waiting), 1) == ["first"] * 2
+        pool.admit(2)  # Never less than before.
+        release.set()
+        for stream in streams:
+            assert [item async for item in stream] == []
+        assert pool._free == 3
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("workers,buffer", [(0, 1), (1, 0), (-1, 2)])
 def test_pool_rejects_unbounded_geometry(workers, buffer):
     with pytest.raises(ValueError):

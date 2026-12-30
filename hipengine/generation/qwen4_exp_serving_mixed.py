@@ -11,7 +11,7 @@ from hipengine.generation.qwen4_exp_ar_batch import CHECK_ROWS
 from hipengine.generation.qwen4_exp_mtp_stages import (
     Qwen4ExpMTPProposal, Qwen4ExpMTPTargetRows, consume_proposal_rows,
 )
-from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, rows_to_check
+from hipengine.generation.qwen4_exp_request_drafts import choose_drafters, offer_together, rows_to_check
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
@@ -60,8 +60,8 @@ def _mixed_failure_mutation(*, commit_started, error):
     """Name a mixed-pass failure's mutation window, or ``'unknown'`` for none.
 
     ``'partial'`` is claimed only for a pass that provably never reached
-    ``target.commit``: every row it wrote is provisional and ``abort()`` rewound
-    it. A ``HipError`` anywhere in the chain means the device itself reported a
+    ``target.commit``: what it wrote for drafts is provisional, and it advanced
+    nothing but the requests that end with it. A ``HipError`` anywhere in the chain means the device itself reported a
     fault, so shared device state is unproven even before the commit.
 
     A failure raised *by* ``commit`` is never narrowable from here. The pass runs
@@ -264,21 +264,16 @@ class Qwen4ExpServingMixed:
         # mandatory row or extend the measured check width on a wider server.
         width = len(entries)
         most = max(width, min(CHECK_ROWS, batch.check_rows))
-        spare = most - width
         if any(count for _, count in drafting):
             choose_drafters(
-                [entry.row.drafts for entry, _ in drafting], requests=width, most=most,
-                waiting=sum(not row.generated_ids for row in self._rows.values()))
-        for entry, count in drafting:
-            row = entry.row
-            # A zero offer still validates the cursor and clears the last cost.
-            entry.offer = row.drafts.offer(
-                row.generated_ids, position=batch.position(entry.lease.slot), most=min(count, spare))
-            # At equal probability rows_worth_checking ranks first tokens
-            # before later depths, then by request order. No later offer can
-            # displace an earlier first token with probability one.
-            if entry.offer.likely and entry.offer.likely[0] == 1.0:
-                spare -= 1
+                [(entry.row.drafts, count) for entry, count in drafting], requests=width, most=most,
+                waiting=sum(not row.generated_ids for row in self._rows.values()), turn=int(plan.cycle_id) - 1)
+        # A zero offer still validates the cursor and clears the last cost.
+        offers = offer_together([
+            (entry.row.drafts, entry.row.generated_ids, batch.position(entry.lease.slot), count)
+            for entry, count in drafting])
+        for (entry, _), offer in zip(drafting, offers, strict=True):
+            entry.offer = offer
         if any(entry.offer.tokens for entry, _ in drafting):
             counts = rows_to_check(
                 [(entry.offer, entry.row.drafts.cost) for entry, _ in drafting],
@@ -345,8 +340,7 @@ class Qwen4ExpServingMixed:
                 if entry.row.mixed_mtp:
                     acceptance = accepted[entry.row.request_id] = self._accept(entry, result, first)
                     entry.kept = acceptance.consumed_rows
-            for row in rows:
-                self._check_request_live(row)
+            # Whoever is cancelled from here on ends after the pass: the requests without drafts have advanced in it.
             for entry, first in zip(entries, result.first, strict=True):
                 if entry.row.mixed_mtp:
                     entry.row.drafts.follow(
