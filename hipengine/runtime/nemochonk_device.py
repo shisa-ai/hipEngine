@@ -14,6 +14,7 @@ import ctypes
 import logging
 import mmap
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -24,7 +25,8 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
-    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, plan_runtime, pool_page_count,
+    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
+    plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -939,6 +941,8 @@ class NemochonkDeviceWeights:
         self._quant_workers = min(16, os.cpu_count() or 1)
         self._progress = progress
         self.load_seconds = 0.0
+        self._reclaim_lock = threading.Lock()
+        self._reclaimer = None
         try:
             self._load()
         except BaseException:
@@ -1291,7 +1295,53 @@ class NemochonkDeviceWeights:
             self._alloc("embed", embed_bytes)
         self._reader.copy_to_device(embed, self.ptrs["embed"], 0, self.runtime)
         self._reader.close()
+        self._register_reclaimer()
         self.load_seconds = time.perf_counter() - started
+
+    def _register_reclaimer(self) -> None:
+        """Let later allocations spill a hot expert bank when memory runs out."""
+        if self._reclaimer is not None or self.residency.next_hot_block() is None:
+            return
+        reclaimers = getattr(self.runtime, "reclaimers", None)
+        if reclaimers is None:
+            return
+        self._reclaimer = self._reclaim_expert_bank
+        reclaimers.append(self._reclaimer)
+
+    def _unregister_reclaimer(self) -> None:
+        if self._reclaimer is None:
+            return
+        reclaimers = getattr(self.runtime, "reclaimers", ())
+        try:
+            reclaimers.remove(self._reclaimer)
+        except ValueError:
+            pass
+        self._reclaimer = None
+
+    def _reclaim_expert_bank(self) -> bool:
+        """Move one device-resident expert bank to mapped host memory.
+
+        Called by the HIP allocator when an allocation runs out of device
+        memory, so vision and draft workspace can reclaim an expert bank on
+        demand instead of reserving that room for every model.
+        """
+        with self._reclaim_lock:
+            block = self.residency.next_hot_block()
+            if block is None:
+                return False
+            prefix = f"b{block}.expert_"
+            bank = sum(int(self.sizes.get(prefix + key, 0) or 0)
+                       for key in ("w1", "w1_scale", "w2", "w2_scale"))
+            if not host_spill_fits(bank):
+                return False
+            if not self.residency.demote(self, block):
+                return False
+            logging.getLogger("hipengine.residency").info(
+                "NemoChonk: moved expert bank %d to host memory on demand "
+                "(%.2f GiB, %d GPU banks remain)",
+                block, bank / 2**30, self.residency.hot_block_count,
+            )
+            return True
 
     def _upload_expert_banks(
         self,
@@ -1748,6 +1798,7 @@ class NemochonkDeviceWeights:
         return self._lowp_lm_head
 
     def free(self) -> None:
+        self._unregister_reclaimer()
         self._shutdown_quant_pool()
         self._reader.close()
         self.residency.close()

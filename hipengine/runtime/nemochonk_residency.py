@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from hipengine.core.runtime import MemcpyKind
+
 # Experts one promotion can hold at once (NEMO_POOL_PAIRS in nemochonk.hip).
 MAX_POOL_PAIRS = 256
 # Host memory left for the page cache, the process and everything else.
@@ -21,6 +23,12 @@ def available_host_bytes() -> int | None:
 def host_expert_budget() -> int | None:
     available = available_host_bytes()
     return None if available is None else max(0, available - _HOST_MARGIN)
+
+
+def host_spill_fits(nbytes: int) -> bool:
+    """Whether one more mapped expert bank fits while keeping the host margin."""
+    available = available_host_bytes()
+    return available is None or available >= int(nbytes) + _HOST_MARGIN
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,11 @@ class ExpertResidency:
         self.limit = 0
         self.state = 0
         self.pool: tuple[int, ...] = ()
+        self._hot_blocks: list[int] = []
+        self._owner_bytes = 0
+        self._all_blocks: list[int] = []
+        self.experts = 0
+        self._next_cache_base = 0
 
     @staticmethod
     def _state_bytes(keys: int, slots: int) -> int:
@@ -106,6 +119,9 @@ class ExpertResidency:
                     break
                 cold -= 1
         self.cold = set(blocks[hot:])
+        self._hot_blocks = list(blocks[:hot])
+        self._all_blocks = list(blocks)
+        self.experts = int(experts)
 
     def enable(self, weights) -> None:
         """Build the device pool shared by the spilled banks."""
@@ -116,8 +132,11 @@ class ExpertResidency:
         if width % 256:
             return  # vectorized copies include a 16-byte scale vector
         experts = weights.spec.num_experts
+        self.experts = int(experts)
         self.vectors = width // 16
-        self.keys = len(self.cold) * experts
+        # Size the pool's metadata for every bank, so an on-demand demotion
+        # can join the promotion pool without reallocating its state.
+        self.keys = (len(self._all_blocks) or len(self.cold)) * experts
         self.limit = min(MAX_POOL_PAIRS, slots)
         plane = width * slots
         scales = plane // 16
@@ -126,6 +145,7 @@ class ExpertResidency:
         self.state = weights.allocator.alloc(self._state_bytes(self.keys, slots), zero=True)
         for i, block in enumerate(sorted(self.cold)):
             self.caches[block] = i * experts, self.original(weights, block)
+        self._next_cache_base = len(self.cold) * experts
 
     @staticmethod
     def original(weights, block):
@@ -162,15 +182,81 @@ class ExpertResidency:
                           ws['chunk_pooled'], ws['chunk_host'], max_chunks)
         return (self.pool, ws['chunk_pooled']), (original[0], ws['chunk_host'])
 
-    def mapped(self, size: int) -> int:
+    @property
+    def mapped_bytes(self) -> int:
+        return self._owner_bytes
+
+    def mapped_both(self, size: int) -> tuple[int, int]:
+        """Pin ``size`` bytes of host memory and return (host, device) pointers."""
         host = self.runtime.host_malloc(size)
         self._owners.append(host)
-        return self.runtime.host_get_device_pointer(host)
+        self._owner_bytes += int(size)
+        return host, self.runtime.host_get_device_pointer(host)
+
+    def mapped(self, size: int) -> int:
+        return self.mapped_both(size)[1]
+
+    @property
+    def hot_block_count(self) -> int:
+        return len(self._hot_blocks)
+
+    def next_hot_block(self) -> int | None:
+        """The hot expert bank to spill next, or None when every bank is cold."""
+        return self._hot_blocks[-1] if self._hot_blocks else None
+
+    def demote(self, weights, block: int) -> bool:
+        """Move one whole expert bank from device memory to mapped host memory.
+
+        The copy and pointer swap are ordered so a failed mapping or copy leaves
+        the device bank intact. The block then reads through its host mapping;
+        it is not added to the shared promotion pool.
+        """
+        block = int(block)
+        if block not in self._hot_blocks:
+            return False
+        prefix = f'b{block}.expert_'
+        names = tuple(prefix + key for key in ('w1', 'w1_scale', 'w2', 'w2_scale'))
+        sizes = [int(weights.sizes.get(name, 0) or 0) for name in names]
+        sources = [int(weights.ptrs.get(name, 0) or 0) for name in names]
+        if any(not size or not source for size, source in zip(sizes, sources)):
+            return False
+        start = len(self._owners)
+        placed: list[tuple[int, int]] = []
+        try:
+            for size in sizes:
+                placed.append(self.mapped_both(size))
+            self.runtime.stream_synchronize(0)
+            for source, size, (host, _device) in zip(sources, sizes, placed):
+                self.runtime.memcpy(host, source, size, MemcpyKind.DEVICE_TO_HOST)
+        except BaseException:
+            added_sizes = sizes[:len(self._owners) - start]
+            while len(self._owners) > start:
+                host = self._owners.pop()
+                self._owner_bytes -= added_sizes.pop()
+                try:
+                    self.runtime.host_free(host)
+                except Exception:
+                    pass
+            raise
+        for source in sources:
+            weights.allocator.free(source)
+        for name, size, (_host, device) in zip(names, sizes, placed):
+            weights.ptrs[name] = device
+            weights.sizes[name] = size
+        self._hot_blocks.remove(block)
+        self.cold.add(block)
+        if self.pool and self.slots:
+            base = self._next_cache_base
+            self._next_cache_base += self.experts
+            self.caches[block] = (base, tuple(device for _host, device in placed))
+        return True
 
     def close(self) -> None:
         if self._owners:
             self.runtime.stream_synchronize(0)
         self.caches.clear()
+        self._hot_blocks.clear()
         while self._owners:
             self.runtime.host_free(self._owners[-1])
             self._owners.pop()
+        self._owner_bytes = 0

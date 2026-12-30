@@ -622,6 +622,12 @@ elementwise/normalization glue.
   experts, draft head and early routed layers on the GPU. Later banks use
   pinned system RAM and share one pool of GPU slots for recently used
   experts. Prompts read pooled experts from the GPU and the rest from RAM.
+  When an allocation for vision, MTP workspace or a later runner runs out of
+  device memory, the loader moves one hot expert bank to pinned host memory on
+  demand and adds it to that shared promotion pool; this needs no reserve for
+  text-only loads. On a W7900 one bank was reclaimed for an 896x896 image with
+  MTP: image encode took 0.20 s warm, 1540x1540 took 0.15 s warm, and 32-token
+  plain/MTP text after the image took 0.32/0.29 s.
   Offload caps each prefill call at 2048 tokens, not the context length.
   With a packed router, the scheduler groups short prompts by projection
   width and verifies up to eight token rows at once. Wider groups changed

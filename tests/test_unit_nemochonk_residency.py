@@ -149,6 +149,7 @@ class Runtime:
     def __init__(self):
         self.live = set()
         self.events = []
+        self.copies = []
 
     def host_malloc(self, size):
         self.live.add(size)
@@ -159,6 +160,9 @@ class Runtime:
 
     def stream_synchronize(self, stream):
         self.events.append(('sync', stream))
+
+    def memcpy(self, dst, src, nbytes, kind):
+        self.copies.append((dst, src, nbytes, int(kind)))
 
     def host_free(self, ptr):
         self.events.append(('free', ptr))
@@ -275,3 +279,75 @@ def test_release_after_last_use_and_failed_mapping(monkeypatch):
     tier.close()
     assert not rt.live
     assert rt.events == [('sync', 0), ('free', 10), ('free', 9)]
+
+
+def _expert_weights(tier, blocks, sizes=(10, 2, 10, 2)):
+    keys = ('w1', 'w1_scale', 'w2', 'w2_scale')
+    ptrs, allocator_freed = {}, []
+    for block in blocks:
+        for i, key in enumerate(keys):
+            ptrs[f'b{block}.expert_{key}'] = 1000 * block + i + 1
+    weights = SimpleNamespace(
+        residency=tier, ptrs=ptrs,
+        sizes={f'b{block}.expert_{key}': sizes[i]
+               for block in blocks for i, key in enumerate(keys)},
+        allocator=SimpleNamespace(free=allocator_freed.append),
+    )
+    return weights, allocator_freed
+
+
+def test_demote_moves_one_bank_to_mapped_host_and_keeps_the_rest():
+    rt, tier = Runtime(), ExpertResidency(Runtime())
+    tier.runtime = rt
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    weights, freed = _expert_weights(tier, [1, 2, 3])
+    assert tier.next_hot_block() == 2
+    assert tier.demote(weights, 2)
+    assert tier.cold == {2, 3} and tier.next_hot_block() == 1
+    assert freed == [2001, 2002, 2003, 2004]
+    assert [weights.ptrs[f'b2.expert_{k}'] for k in ('w1', 'w1_scale', 'w2', 'w2_scale')] == [
+        10 + 100, 2 + 100, 10 + 100, 2 + 100]
+    assert weights.ptrs['b1.expert_w1'] == 1001
+    assert tier.mapped_bytes == 24
+    assert [(src, size) for _dst, src, size, _kind in rt.copies] == [
+        (2001, 10), (2002, 2), (2003, 10), (2004, 2)]
+    assert all(kind == 2 for *_rest, kind in rt.copies)
+    assert not tier.demote(weights, 2)
+
+
+def test_failed_demotion_leaves_the_device_bank_intact():
+    rt, tier = Runtime(), ExpertResidency(Runtime())
+    tier.runtime = rt
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    weights, freed = _expert_weights(tier, [1, 2, 3])
+    rt.memcpy = lambda *args: (_ for _ in ()).throw(RuntimeError('copy failed'))
+    with pytest.raises(RuntimeError, match='copy failed'):
+        tier.demote(weights, 2)
+    assert not freed and tier.cold == {3} and tier.next_hot_block() == 2
+    assert weights.ptrs['b2.expert_w1'] == 2001
+    assert tier.mapped_bytes == 0 and not rt.live
+
+
+def test_reclaimer_spills_a_bank_until_the_host_budget_is_reached(monkeypatch):
+    import threading
+    from hipengine.runtime import nemochonk_device as device
+
+    tier = ExpertResidency(Runtime())
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    base, freed = _expert_weights(tier, [1, 2, 3])
+    weights = object.__new__(device.NemochonkDeviceWeights)
+    weights.residency, weights.ptrs, weights.sizes = tier, base.ptrs, base.sizes
+    weights.allocator = base.allocator
+    weights._reclaim_lock = threading.Lock()
+    weights._reclaimer = None
+    weights.runtime = SimpleNamespace(reclaimers=[])
+    fits = [True, False]
+    monkeypatch.setattr(device, 'host_spill_fits', lambda nbytes: fits.pop(0))
+    weights._register_reclaimer()
+    assert weights._reclaimer in weights.runtime.reclaimers
+    assert weights._reclaim_expert_bank()
+    assert freed == [2001, 2002, 2003, 2004] and tier.cold == {2, 3}
+    assert not weights._reclaim_expert_bank()  # host memory holds the second bank
+    assert tier.next_hot_block() == 1
+    weights._unregister_reclaimer()
+    assert weights.runtime.reclaimers == []
