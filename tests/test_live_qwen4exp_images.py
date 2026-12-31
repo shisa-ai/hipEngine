@@ -17,10 +17,10 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def llm():
+def llm(loom_backend):
     from hipengine import LLM
 
-    llm = LLM(str(MODEL), backend="hip_gfx1151", execution_profile="production", vision_model=str(VISION),
+    llm = LLM(str(MODEL), backend=loom_backend, execution_profile="production", vision_model=str(VISION),
               max_sequence_length=4096, max_active_requests=2, prefix_cache="radix")
     yield llm
     llm.close()
