@@ -404,9 +404,10 @@ def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
 
 @contextlib.contextmanager
 def _small_piece(owner, rows):
-    """Read a piece of up to 16 tokens with the kernels of a shared step, where the plan has F16 projections anyway."""
+    """Read a short piece with the kernels of a shared pass of so many rows, where the plan has F16 projections anyway."""
     if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:
-        yield
+        with few_rows(rows <= FEW_ROWS and bool(getattr(owner, 'verify_gr_decode_rows', False))):
+            yield
         return
     with small_block_kernels(owner, rows), batch_rowtile_session(rows):
         yield
