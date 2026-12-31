@@ -321,6 +321,7 @@ def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
         for host, buf in zip(outputs, dst, strict=True):
             copy_device_to_host(host_array_ptr(host[0]), buf, runtime=rt)
             rt.memset(buf.ptr, 0, host[0].nbytes)
+        rt.device_synchronize()  # `stream` does not wait for the fills
         qwen4_exp_gdn_verify_inputs(
             dx.ptr, qkv.ptr, gate.ptr, dst[0].ptr, dst[1].ptr, alpha.ptr, beta.ptr,
             dst[2].ptr, dst[3].ptr, rows, stream=stream, runtime=rt)
@@ -558,6 +559,7 @@ def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):
             rt.stream_synchronize(stream)
             copy_device_to_host(host_array_ptr(logits[0]), dl, runtime=rt)
             rt.memset(dl.ptr, 0, dl.nbytes)
+            rt.device_synchronize()  # `stream` does not wait for the fill
             kwargs = dict(scalar_ptr=ds.ptr, logits_ptr=dl.ptr)
         qwen4_exp_shared_verify_gate(dx.ptr, dg.ptr, du.ptr, g.ptr, rows,
                                     stream=stream, runtime=rt, **kwargs)
@@ -619,10 +621,13 @@ def test_q6_k_fixed_vocab_matches_pack8_and_cpu(rows):
         for b in reversed(buffers):
             free(b, runtime=rt)
     np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
-    np.testing.assert_allclose(host[1], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
-    decoded = dequantize_gguf_data(weight, GGMLQuantizationType.Q6_K)
-    reference = x.astype(np.float64) @ decoded.astype(np.float64).T
-    assert np.linalg.norm(host[1] - reference) <= 1e-5 * np.linalg.norm(reference)
+    decoded = dequantize_gguf_data(weight, GGMLQuantizationType.Q6_K).astype(np.float64)
+    reference = x.astype(np.float64) @ decoded.T
+    error = np.abs(host[1] - reference)
+    assert np.linalg.norm(error) <= 1e-5 * np.linalg.norm(reference)
+    # A value near zero is the rest of large terms, so its rounding error goes by their size.
+    terms = np.abs(x).astype(np.float64) @ np.abs(decoded).T
+    assert (error <= 2 * np.finfo(np.float32).eps * terms).all()
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
