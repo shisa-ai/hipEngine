@@ -18,6 +18,9 @@ def _model():
         "HIPENGINE_TEST_PARO_MTP_MODEL", "/models/hipengine/Qwen3.6-35B-A3B-PARO-packed-MTP-BF16"))
     if not model.is_dir():
         pytest.skip("packed PARO model is unavailable")
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        if not (model / name).exists():
+            pytest.skip(f"packed PARO model is incomplete: missing {name}")
     return model
 
 
@@ -40,7 +43,9 @@ def test_a_lone_request_records_its_steps_until_another_prompt_is_read(policy, m
         return steps[-1]
 
     with_other = False
-    llm = LLM(str(_model()), max_sequence_length=1024)  # With room for several requests, as by default.
+    # Two slots suffice for the concurrent one-token prompt. The default
+    # capacity 8 allocates enough KV/recurrent state to OOM a 24GB W7900.
+    llm = LLM(str(_model()), max_active_requests=2, max_sequence_length=1024)
     try:
         monkeypatch.setattr(Runner, "_try_greedy_graph", lambda self, row, position: False)
         eager = llm.generate_detailed([prompt], params)[0].generated_token_ids

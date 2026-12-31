@@ -971,6 +971,8 @@ GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS = frozenset({"dense", "moe"})
 # frontier only. C2/C4 remains absent until physical multi-request kernels pass.
 PARO_SPECDEC2_MTP2_C1 = True
 PARO_SPECDEC2_MTP2_C4 = False
+# Amortize graph inspection and native submission setup over greedy steps.
+PARO_GREEDY_GRAPH_MIN_STEPS = 128
 # Clean W7900 GPF-3A full-model 512/4K evidence admits byte-exact shared-X
 # selected-dual Q4T16 prefill after the predeclared borderline-decode repeat.
 GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE = "shared_x"
@@ -1751,6 +1753,7 @@ __all__ = [
     "GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS",
     "PARO_SPECDEC2_MTP2_C1",
     "PARO_SPECDEC2_MTP2_C4",
+    "PARO_GREEDY_GRAPH_MIN_STEPS",
     "GGUF_Q8_T16_DECODE_PAIR_ROWTILE_MIN_ROWS",
     "GGUF_Q8_T16_DUAL_SPLIT_THREADS_BY_SHAPE",
     "GGUF_Q8_T16_DECODE_ROWTILE_ALL",
