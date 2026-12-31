@@ -185,7 +185,7 @@ def test_pool_spills_twice_the_shortfall_within_budget(budget, hot):
     tier.plan(blocks, bank_bytes=10000000, budget=budget * 1000, experts=500, top_k=10)
     assert tier.cold == set(blocks[hot:])
     if tier.cold:
-        cost = lambda n: hot * 10000000 + 20000 * n + tier._state_bytes(len(tier.cold) * 500, n)
+        cost = lambda n: hot * 10000000 + 20000 * n + tier._state_bytes(len(blocks) * 500, n)
         assert 10 <= tier.slots <= len(tier.cold) * 500
         assert cost(tier.slots) <= budget * 1000 < cost(tier.slots + 1)
 
@@ -213,6 +213,7 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     tier = ExpertResidency(Runtime())
     tier.slots, tier.limit, tier.keys, tier.vectors, tier.state = 50, 21, 64, 16, 1
     tier.pool = (6, 7, 8, 9)
+    tier._pool_valid = True
     tier.caches[3] = (32, (2, 3, 4, 5))
     ws = dict(router_ids=100, router_weights=200, grouped_hidden=300,
               grouped_accum=400, routed_in=500)
@@ -241,6 +242,7 @@ def test_failed_promotion_disables_the_shared_pool():
     tier = ExpertResidency(Runtime())
     tier.slots = tier.limit = 2
     tier.keys, tier.vectors, tier.state, tier.pool = 16, 64, 9, (5, 6, 7, 8)
+    tier._pool_valid = True
     src = (1, 2, 3, 4)
     tier.caches = {3: (0, src), 4: (8, src)}
     weights = SimpleNamespace(ptr=lambda key: 42)
@@ -264,6 +266,7 @@ def test_sorted_batches_cover_pooled_and_host_experts():
     glue = SimpleNamespace(stream=0, split_chunks=lambda *a: calls.append(a))
     assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((42,) * 4, 10),)
     tier.caches, tier.state, tier.pool = {4: (8, (1, 2, 3, 4))}, 100, (5, 6, 7, 8)
+    tier._pool_valid = True
     assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((5, 6, 7, 8), 12), ((42,) * 4, 13))
     assert calls == [(10, 11, 100 + 4 * 9, 12, 13, 7)]
 
@@ -326,6 +329,72 @@ def test_failed_demotion_leaves_the_device_bank_intact():
     assert not freed and tier.cold == {3} and tier.next_hot_block() == 2
     assert weights.ptrs['b2.expert_w1'] == 2001
     assert tier.mapped_bytes == 0 and not rt.live
+
+
+def test_partial_free_failure_publishes_the_host_bank_before_retiring_storage():
+    rt, tier = Runtime(), ExpertResidency(Runtime())
+    tier.runtime = rt
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    weights, _freed = _expert_weights(tier, [1, 2, 3])
+    attempted = []
+    real_free = weights.allocator.free
+
+    def free(ptr):
+        attempted.append(ptr)
+        if len(attempted) == 2:
+            raise RuntimeError('free failed')
+        real_free(ptr)
+
+    weights.allocator.free = free
+    with pytest.raises(RuntimeError, match='could not retire old allocation'):
+        tier.demote(weights, 2)
+    # The pointer table no longer names the freed first allocation, and the
+    # moved bank is complete on the host mapping.
+    assert [weights.ptrs[f'b2.expert_{k}'] for k in ('w1', 'w1_scale', 'w2', 'w2_scale')] == [
+        110, 102, 110, 102]
+    assert weights.ptrs['b1.expert_w1'] == 1001 and weights.ptrs['b3.expert_w1'] == 3001
+    assert attempted == [2001, 2002, 2003, 2004]
+    assert tier.cold == {2, 3} and tier.next_hot_block() == 1 and tier.mapped_bytes == 24
+    # The failed allocation is not freed; the others retired normally.
+    assert _freed == [2001, 2003, 2004]
+
+
+def test_demotion_does_not_revive_an_invalidated_promotion_pool():
+    tier = ExpertResidency(Runtime())
+    tier.runtime = Runtime()
+    tier.slots = tier.limit = 2
+    tier.keys, tier.vectors, tier.state, tier.pool = 16, 64, 9, (5, 6, 7, 8)
+    tier._pool_valid = True
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    weights, _freed = _expert_weights(tier, [1, 2, 3])
+    weights.ptr = weights.ptrs.__getitem__
+    src = (1, 2, 3, 4)
+    tier.caches = {3: (0, src)}
+    tier.experts = 2
+    tier._next_cache_base = 2
+
+    def fail(*args):
+        raise RuntimeError('copy launch failed')
+
+    glue = SimpleNamespace(stream=0, promote_experts=fail)
+    with pytest.raises(RuntimeError, match='copy launch failed'):
+        tier.banks(weights, 3, 11, 2, glue)
+    assert not tier._pool_valid and not tier.caches
+    assert tier.demote(weights, 2)
+    assert not tier._pool_valid and not tier.caches
+    assert tier.banks(weights, 2, 11, 2, glue) == (110, 102, 110, 102)
+
+
+def test_pool_metadata_budget_accounts_for_every_bank_and_slot():
+    tier = ExpertResidency(Runtime())
+    blocks = list(range(28))
+    budget = 211_600_000
+    tier.plan(blocks, bank_bytes=10_000_000, budget=budget, experts=500, top_k=10)
+    allocated = (len(blocks) - len(tier.cold)) * 10_000_000 + 20_000 * tier.slots
+    allocated += tier._state_bytes(len(blocks) * 500, tier.slots)
+    assert allocated <= budget
+    # The old cold-only metadata budget would have allowed another slot here.
+    assert allocated + 20_000 > budget
 
 
 def test_reclaimer_spills_a_bank_until_the_host_budget_is_reached(monkeypatch):

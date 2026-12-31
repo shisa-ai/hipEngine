@@ -85,6 +85,9 @@ class ExpertResidency:
         self.limit = 0
         self.state = 0
         self.pool: tuple[int, ...] = ()
+        # A promotion failure may leave the shared slot metadata partial. Until
+        # it is rebuilt, no block may join the pool again.
+        self._pool_valid = False
         self._hot_blocks: list[int] = []
         self._owner_bytes = 0
         self._all_blocks: list[int] = []
@@ -112,7 +115,9 @@ class ExpertResidency:
             if host_budget is not None:
                 cold = min(cold, max(count - hot, host_budget // bank_bytes))
             while cold >= count - hot:
-                spare = budget - (count - cold) * bank_bytes - self._state_bytes(cold * experts, 0)
+                # The shared metadata covers every bank so an on-demand
+                # demotion can join the pool without growing it.
+                spare = budget - (count - cold) * bank_bytes - self._state_bytes(count * experts, 0)
                 slots = min(cold * experts, max(0, spare) // (expert + 8))
                 if slots >= top_k:
                     hot, self.slots = count - cold, slots
@@ -125,6 +130,7 @@ class ExpertResidency:
 
     def enable(self, weights) -> None:
         """Build the device pool shared by the spilled banks."""
+        self._pool_valid = False
         slots = self.slots
         if not slots or not self.cold:
             return
@@ -146,6 +152,7 @@ class ExpertResidency:
         for i, block in enumerate(sorted(self.cold)):
             self.caches[block] = i * experts, self.original(weights, block)
         self._next_cache_base = len(self.cold) * experts
+        self._pool_valid = True
 
     @staticmethod
     def original(weights, block):
@@ -158,7 +165,7 @@ class ExpertResidency:
         A block without a cache, or a batch over ``limit``, keeps its IDs.
         """
         cache = self.caches.get(block)
-        if cache is None or pairs > self.limit:
+        if not self._pool_valid or cache is None or pairs > self.limit:
             return self.original(weights, block)
         base, source = cache
         # One stream uses the pool at a time: a caller off stream zero orders
@@ -168,6 +175,7 @@ class ExpertResidency:
             glue.promote_experts(ids, self.state, source, self.pool[0], self.keys, self.slots,
                                  pairs, self.vectors, base)
         except BaseException:
+            self._pool_valid = False
             self.caches.clear()
             raise
         return self.pool
@@ -176,7 +184,7 @@ class ExpertResidency:
         """(bank, chunk experts) pairs that together cover a batch sorted by expert."""
         original = self.original(weights, block), ws['chunk_expert']
         cache = self.caches.get(block)
-        if cache is None or glue.stream:
+        if not self._pool_valid or cache is None or glue.stream:
             return (original,)
         glue.split_chunks(ws['chunk_expert'], ws['chunk_count'], self.state + 4 * (1 + cache[0]),
                           ws['chunk_pooled'], ws['chunk_host'], max_chunks)
@@ -209,7 +217,8 @@ class ExpertResidency:
 
         The copy and pointer swap are ordered so a failed mapping or copy leaves
         the device bank intact. The block then reads through its host mapping;
-        it is not added to the shared promotion pool.
+        it joins the shared promotion pool only while that pool's metadata is
+        known valid.
         """
         block = int(block)
         if block not in self._hot_blocks:
@@ -238,22 +247,36 @@ class ExpertResidency:
                 except Exception:
                     pass
             raise
-        for source in sources:
-            weights.allocator.free(source)
+        # Publish the complete replacement before retiring any old storage. A
+        # failed free then leaves valid mapped pointers in place instead of a
+        # table that still names an allocation that is already gone.
         for name, size, (_host, device) in zip(names, sizes, placed):
             weights.ptrs[name] = device
             weights.sizes[name] = size
         self._hot_blocks.remove(block)
         self.cold.add(block)
-        if self.pool and self.slots:
+        if self._pool_valid and self.pool and self.slots:
             base = self._next_cache_base
             self._next_cache_base += self.experts
             self.caches[block] = (base, tuple(device for _host, device in placed))
+        failures = []
+        for source in sources:
+            try:
+                weights.allocator.free(source)
+            except BaseException as error:  # Ownership of this old allocation is now uncertain.
+                failures.append((source, error))
+        if failures:
+            source, error = failures[0]
+            raise RuntimeError(
+                f"moved expert bank {block} to host memory but could not retire old allocation "
+                f"{source}; {len(failures)} of {len(sources)} old allocations remain unretired"
+            ) from error
         return True
 
     def close(self) -> None:
         if self._owners:
             self.runtime.stream_synchronize(0)
+        self._pool_valid = False
         self.caches.clear()
         self._hot_blocks.clear()
         while self._owners:
