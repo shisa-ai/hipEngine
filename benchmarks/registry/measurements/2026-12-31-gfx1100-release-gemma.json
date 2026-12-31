@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1100-release/rates.json",
+  "artifact_key": "gemma",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "gemma",
+    "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+    "gemma.json"
+  ],
+  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "family": "gemma4",
+  "host": "gfx1100",
+  "id": "2026-12-31-gfx1100-release-gemma",
+  "measured_at": "2026-12-31",
+  "model": "Gemma 4 26B-A4B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/generation/gemma4*",
+    "hipengine/chat/gemma4*",
+    "hipengine/runtime/gemma4*",
+    "hipengine/loading/gemma4*",
+    "hipengine/kernels/**/*gemma4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 71.55918591109285,
+      "median": 71.29371373335033,
+      "min": 70.73395127754478,
+      "relative_stdev": 0.0031627929583661835
+    },
+    "prefill_tok_s": {
+      "max": 3879.7780757276055,
+      "median": 3837.818642275729,
+      "min": 3777.3312792621177,
+      "relative_stdev": 0.008564034330558192
+    },
+    "wall_s": {
+      "max": 1.9422700830036774,
+      "median": 1.928606205037795,
+      "min": 1.9206954359542578,
+      "relative_stdev": 0.0032227096071104524
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1100-release/rates.json",
+  "artifact_key": "tiny_Q4_1",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "dense",
+    "/models/gguf/Qwen3.5-0.8B-Q4_1.gguf",
+    "tiny_Q4_1.json"
+  ],
+  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "family": "qwen35",
+  "host": "gfx1100",
+  "id": "2026-12-31-gfx1100-release-tiny_Q4_1",
+  "measured_at": "2026-12-31",
+  "model": "Qwen3.5-0.8B",
+  "notes": "",
+  "quant": "GGUF Q4_1",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 162.52801210524095,
+      "median": 162.00587357318705,
+      "min": 160.20115197237274,
+      "relative_stdev": 0.004972301675686815
+    },
+    "prefill_tok_s": {
+      "max": 3019.8626454267696,
+      "median": 3007.543221610241,
+      "min": 2983.2336729166304,
+      "relative_stdev": 0.003439413260287703
+    },
+    "wall_s": {
+      "max": 0.9694787509506568,
+      "median": 0.9603044479736127,
+      "min": 0.9578348629875109,
+      "relative_stdev": 0.003990062992599059
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

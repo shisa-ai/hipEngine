@@ -1,0 +1,81 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1100-release/rates.json",
+  "artifact_key": "ornith-mtp",
+  "benchmark": "mtp-rates",
+  "command": [
+    "w7900.py",
+    "ornith",
+    "/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf",
+    "ornith-mtp.json",
+    "--mtp"
+  ],
+  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "family": "ornith",
+  "host": "gfx1100",
+  "id": "2026-12-31-gfx1100-release-ornith-mtp",
+  "measured_at": "2026-12-31",
+  "model": "Ornith 1.5 35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/ornith*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/kernels/**/*ornith*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 77.59365373034873,
+      "median": 72.88850962090115,
+      "min": 70.33653633492241,
+      "relative_stdev": 0.0352813123297532
+    },
+    "prefill_tok_s": {
+      "max": 1655.1036664541027,
+      "median": 1638.7079206591443,
+      "min": 1585.4910278112532,
+      "relative_stdev": 0.015998501481609948
+    },
+    "wall_s": {
+      "max": 2.133582473034039,
+      "median": 2.0680065319756977,
+      "min": 1.9712402449804358,
+      "relative_stdev": 0.027092249155918704
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
