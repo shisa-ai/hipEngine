@@ -441,6 +441,38 @@ class Qwen4ExpServingMixed:
             kept = 0 if entry is None else entry.kept
             target_deltas.append(kept)
             provider_deltas.append(kept if row.mixed_mtp else 0)
+            if row.mixed_mtp and entry is not None:
+                resting = not entry.candidates and row.drafts is not None and row.drafts.resting
+                row.mtp_rest_streak = getattr(row, "mtp_rest_streak", 0) + 1 if resting else 0
+        # An automatic request that has rested for a while is better served by
+        # the plain AR path: it stops paying hidden capture, draft bookkeeping
+        # and verify rows. Consume its last committed token once so the plain
+        # path has a fresh next_result, then release the draft owner. Explicit
+        # MTP requests never take this fallback.
+        switched = []
+        for row in rows:
+            entry = by_request.get(row.request_id)
+            if (
+                width == 1
+                and row.mixed_mtp
+                and entry is not None
+                and getattr(row, "mtp_rest_streak", 0) >= 2
+                and bool(getattr(row.request, "speculative_mtp_automatic", False))
+                and row.generated_ids
+                and self._finish(row) is None
+            ):
+                switched.append(row)
+        for row in switched:
+            last_token = int(row.generated_ids[-1])
+            results = self._ar_batch.step(
+                [(row.request_id, last_token)],
+                capture_logits=draw_temperatures([row]),
+            )
+            row.next_result = results[row.request_id]
+            row.mtp_budget = 0
+            row.mixed_mtp = False
+            row.mtp_rest_streak = 0
+            self._release_mtp(row)
         self._mixed_passes = getattr(self, '_mixed_passes', 0) + 1
         accepted_by_request = dict(zip(plan.request_ids, accept_counts, strict=True))
         self._last_mixed_pass = dict(

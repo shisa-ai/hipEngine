@@ -209,6 +209,47 @@ def test_a_cycle_checks_all_requests_in_one_pass():
     assert 0 <= sum(last['stages_ms'].values()) <= last['wall_ms']
 
 
+
+
+def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.draft.likely = 0.1
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 1
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert not row.mixed_mtp and row.mtp_budget == 0
+    assert row.draft is None and row.drafts is None
+    assert f.draft in f.native._available_drafts
+    assert row.next_result.token_id == 99 and row.mtp_rest_streak == 0
+
+
+def test_an_explicit_mtp_request_never_switches_to_plain_when_resting():
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.draft.likely = 0.1
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 8
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert row.mixed_mtp and row.mtp_budget == 2 and row.draft is f.draft
+
+
 @pytest.mark.parametrize('truth,depth,tokens', [
     ((28, 29, 31, 18), 0, (28,)),
     ((12, 29, 31, 18), 1, (12, 29)),
