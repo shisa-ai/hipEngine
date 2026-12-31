@@ -648,9 +648,51 @@ def test_switching_reports_actual_target_cursor_advance_and_route():
     telemetry = f.native._mixed_telemetry(row)
     assert telemetry.decode_state.execution_path == "qwen4exp_shared_mtp_ar_target"
     assert telemetry.diagnostics["candidate_budget"] == 2
+    switch_position = row.mixed_plain_switch_position
+    assert switch_position == len(row.generated_ids)
     row.generated_ids.append(int(row.next_result.token_id))
-    block = f.native._mixed_telemetry(row).diagnostics["specdec2_mtp2"]
-    assert block["first_fallback_position"] == len(row.generated_ids) - 1
+    telemetry = f.native._mixed_telemetry(row)
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    # No speculative output was delivered in this fixture, so the ledger does
+    # not invent a fallback position; the permanent switch is separate.
+    assert block["first_fallback_position"] is None
+    assert telemetry.diagnostics["plain_switch_position"] == switch_position
+
+
+def test_switching_keeps_the_earliest_fallback_position():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    # A committed speculative cycle delivers tokens before the row rests.
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    delivered = len(row.generated_ids)
+    f.draft.likely = 0.1
+    row.drafts.pace._seen = 100
+    row.drafts.pace._accepted = 0
+    row.drafts.pace._rows = 300
+    row.drafts.pace._cost = 300
+    # The first resting cycle emits a depth-zero token and establishes the
+    # first fallback position; the next resting cycle retires the drafter.
+    f.plan.cycle_id = 2
+    f.native._execute_mixed_cycle(f.plan)
+    assert row.mixed_mtp and row.mtp_rest_streak == 1
+    f.plan.cycle_id = 3
+    f.native._execute_mixed_cycle(f.plan)
+    assert not row.mixed_mtp
+    row.generated_ids.append(int(row.next_result.token_id))
+    telemetry = f.native._mixed_telemetry(row)
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    assert block["first_fallback_position"] == delivered
+    assert telemetry.diagnostics["plain_switch_position"] == row.mixed_plain_switch_position
+    assert telemetry.diagnostics["plain_switch_position"] > delivered
 
 
 @pytest.mark.parametrize("failure", ["before", "during", "after"])
@@ -690,3 +732,77 @@ def test_switch_handoff_device_fault_stays_fatal():
         caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
     ) is None
     assert f.owner.failure is not None
+
+
+def test_switch_handoff_release_failure_refuses_containment():
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
+
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    f.batch.fail_next_release = RuntimeError("slot release failed")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    step_error = caught.value.cause
+    assert isinstance(step_error, Qwen4ExpARBatchStepError)
+    assert not step_error.contained and step_error.cleanup_error is not None
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None and "release of slot" in f.owner.failure
+    assert f.owner.owns(2)
+
+
+def test_switch_handoff_synchronization_failure_refuses_containment():
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    f.batch.runtime.device_synchronize = lambda: (_ for _ in ()).throw(
+        RuntimeError("handoff synchronization failed"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None and "synchronization failed" in f.owner.failure
+
+
+@pytest.mark.parametrize("cleanup", ["release", "synchronize"])
+def test_switch_handoff_hip_fault_during_cleanup_stays_fatal(cleanup):
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    if cleanup == "release":
+        f.batch.fail_next_release = HipError(700, "cleanup release fault")
+    else:
+        f.batch.runtime.device_synchronize = lambda: (_ for _ in ()).throw(
+            HipError(700, "cleanup synchronization fault"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None
+
+
+def test_switch_handoff_retirement_allows_released_slot_reuse():
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
+
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    step_error = caught.value.cause
+    assert isinstance(step_error, Qwen4ExpARBatchStepError)
+    assert step_error.contained and step_error.cleanup_error is None
+    assert "unrelated batch slots remain available" in str(step_error)
+    contained = f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    )
+    assert contained is not None and contained.request_ids == (1,)
+    assert not f.owner.owns(1) and f.owner.owns(2)
+    assert f.owner.failure is None
+    assert f.owner.reserve(3, positions=8) == 0
+    f.owner.import_prefilled(3, SimpleNamespace(position=2))
+    decoded = f.owner.step([(3, 5)], capture_logits=False)
+    assert decoded[3].token_id == 5 + FakeBatchRunner.token_bias

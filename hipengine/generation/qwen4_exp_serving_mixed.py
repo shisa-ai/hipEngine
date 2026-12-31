@@ -153,9 +153,6 @@ def _mixed_output_accounting(row):
             output_position=commit.position,
             plan_reason=commit.reason,
         )
-    switch_position = getattr(row, "mixed_plain_switch_position", None)
-    if switch_position is not None and delivered > int(switch_position):
-        record.mtp2_first_fallback_position = int(switch_position)
     return speculative_output_accounting(record)
 
 
@@ -538,12 +535,25 @@ class Qwen4ExpServingMixed:
                 self._release_mtp(row)
         except BaseException as error:
             affected = tuple(row.request_id for row in switched)
-            if has_device_fault(error):
+            try:
+                batch.runtime.device_synchronize()
+            except BaseException as sync_error:
+                fail_closed = getattr(self._ar_batch, "fail_closed", None)
+                if callable(fail_closed):
+                    fail_closed(f"handoff synchronization failed: {sync_error}")
+                raise Qwen4ExpMixedCycleError(
+                    affected, sync_error, mutation='unknown') from error
+            owner_failure = getattr(self._ar_batch, "failure", None)
+            if owner_failure is not None or has_device_fault(error):
+                if owner_failure is None:
+                    fail_closed = getattr(self._ar_batch, "fail_closed", None)
+                    if callable(fail_closed):
+                        fail_closed(f"handoff failure left shared state unproven: {error}")
                 raise Qwen4ExpMixedCycleError(
                     affected, error, mutation='unknown') from error
-            # The mixed pass already committed; the failed handoff step is
-            # row-local and the affected row is retired while its peers stay
-            # canonical.
+            # The mixed pass already committed and both quiescence and cleanup
+            # succeeded: the failed handoff step is row-local and the affected
+            # row is retired while its peers stay canonical.
             raise Qwen4ExpMixedCycleError(
                 affected, error, mutation='committed') from error
         target_deltas = tuple(
@@ -581,8 +591,10 @@ class Qwen4ExpServingMixed:
         """Retire a quiesced mixed pass without disabling unrelated batch slots."""
         if not isinstance(error, Qwen4ExpMixedCycleError):
             return None
+        ar_batch = getattr(self, '_ar_batch', None)
         if (
-            error.mutation == 'unknown'
+            getattr(ar_batch, 'failure', None) is not None
+            or error.mutation == 'unknown'
             or has_device_fault(error)
             or has_device_fault(error.cause)
         ):
@@ -654,6 +666,9 @@ class Qwen4ExpServingMixed:
         accounting = _mixed_output_accounting(row)
         if accounting is not None:
             diagnostics['specdec2_mtp2'] = accounting
+        switch_position = getattr(row, 'mixed_plain_switch_position', None)
+        if switch_position is not None:
+            diagnostics['plain_switch_position'] = int(switch_position)
         return GenerationTelemetry(
             decode_state=DecodeState(prompt_tokens=len(row.prompt_ids), generated_tokens=len(row.generated_ids),
                                      execution_path=execution_path),
