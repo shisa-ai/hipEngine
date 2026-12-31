@@ -13711,6 +13711,13 @@ class Qwen4ExpGGUFResidentModelRunner:
             index.restore_count(position)
         self._ple_hash_states = dict(ple_hash_states)
         self.position = position
+        self._forget_pending_verify()
+
+    def _forget_pending_verify(self) -> None:
+        """The rows of a check that nobody committed describe a state that is gone."""
+
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
 
     def reset(self) -> None:
         self._require_open()
@@ -13738,6 +13745,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             index.reset()
         self._ple_hash_states = {}
         self.position = 0
+        self._forget_pending_verify()
 
     @property
     def ple_hash_states(self) -> Mapping[int, PLEHashState]:

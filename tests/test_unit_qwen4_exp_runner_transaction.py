@@ -615,3 +615,30 @@ def test_qwen4_exp_device_transaction_commit_keeps_current_state() -> None:
     assert transaction.closed
     with pytest.raises(RuntimeError, match="already finalized"):
         runner.commit_device_transaction(transaction)
+
+
+@pytest.mark.parametrize("way", ["rollback", "restore", "reset"])
+def test_a_check_that_failed_before_its_commit_does_not_block_the_next_request(uploads, way) -> None:
+    # Whoever draws the tokens can raise between a check and its commit.
+    runner = _cursor_runner(states=2)
+    runner.bounded_kv_reset = True
+    runner.state.zero = lambda: None
+    for attention in runner.attention_states:
+        attention.clear_written_cache = lambda: None
+    for index in runner.index_states:
+        index.reset = lambda index=index: index.restore_count(0)
+    transaction = runner.begin_device_transaction()
+    runner._pending_verify_block = ((10, 11), int(runner.position), {}, 2)
+    runner._pending_verify_replay = True
+    if way == "rollback":
+        runner.rollback_device_transaction(transaction)
+    elif way == "restore":
+        runner.adopt_prefix_cursor(3, {})  # What ``restore`` does with a snapshot's cursor.
+    else:
+        runner.reset()
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    with pytest.raises(RuntimeError, match="no Qwen4Exp verify block is pending"):
+        runner.commit_target_block_rows(1)
+    with pytest.raises(ValueError, match="needs 2..8 rows"):  # Past the check for a pending block.
+        runner._verify_state_rows([1])
