@@ -267,7 +267,9 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror, lookup_f16_mirror,
 )
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_register_tiles as register_tiles
 from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
     IQ_EXPERT_GATE_UP_VARIANT,
     IQ_EXPERT_GEMV_VARIANT,
@@ -417,7 +419,40 @@ def _small_piece(owner, rows):
         yield
 
 
+def _register_tiles(weight, layer, variant, rows, k, n):
+    """A product of ``gguf_q8_0_register_tiles`` for this weight in a long production piece, or None."""
+    if (_LOOM_PREFILL.get() is None or not register_tiles.supports(rows, k, n)
+            or weight.spec.layout != LAYOUT_RAW_GGUF or weight.spec.source.shape != (n, k)):
+        return None
+    key = KernelKey(weight.backend, layer, weight.spec.quant_key, variant)
+    if not is_registered(key):
+        return None
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+def _f16_rows(x, count, *, stream, runtime) -> int:
+    """The FP16 image of ``count`` FP32 values: the producer's, or one in the staging area. 0 if neither is there."""
+    half = lookup_f16_mirror(x, count)
+    if half:
+        return half
+    stage = wide_f16_activation_workspace()
+    if stage is None or stage.nbytes < count * 2:
+        return 0
+    _invalidate_wide_f16_pair()
+    f32_to_f16(x, stage.ptr, count, stream=stream, runtime=runtime)
+    return stage.ptr
+
+
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
+    tiles = (_register_tiles(weight, 'linear', register_tiles.REGISTER_TILES_VARIANT, rows, k, n)
+             if activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32 else None)
+    half = _f16_rows(x, rows * k, stream=stream, runtime=runtime) if tiles is not None else 0
+    if half:
+        tiles(half, weight.allocation('raw').tensor.ptr, y, rows, k, n, stream=stream, runtime=runtime)
+        _record_gguf_linear_dispatch(backend=weight.backend, layer='linear', quant=weight.spec.quant_key,
+            variant=register_tiles.REGISTER_TILES_VARIANT, abi='raw', rows=rows, in_features=k, out_features=n,
+            activation_dtype=activation_dtype, output_dtype=output_dtype)
+        return
     owner = _LOOM_PREFILL.get()
     if (owner is not None and prefer_loom_q8(rows, k, n)
             and activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32
@@ -11602,6 +11637,7 @@ def run_qwen4_exp_gdn_token_mixer(
         weights, rows, hidden, qkv_width, core_width, num_v_heads,
     ) if state_rows_capture and not together else None
     fused_conv_inputs = None
+    convolved = False
     if (inputs is not None and rows >= 2 and conv_kernel == 4
             and (colwarps_prefill or not peer_prefill)):
         key = KernelKey(
@@ -11633,11 +11669,29 @@ def run_qwen4_exp_gdn_token_mixer(
             scratch.alpha.ptr, scratch.beta.ptr, rows, stream=stream, runtime=active_runtime,
         )
     elif not together:
-        _launch_qwen4_exp_dense_pair(
-            weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
-            scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
-            stream=stream, runtime=active_runtime,
-        )
+        # In a long piece the products of q, k and v go through the convolution in the same launch.
+        convolve = (_register_tiles(weights["attn_qkv"], "linear_conv", register_tiles.CONVOLVE_VARIANT, rows, hidden,
+                                    qkv_width)
+                    if (gdn_exact_bulk_conv and conv_kernel == 4 and hidden <= register_tiles.WIDEST_REGISTER_K
+                        and not state_rows_capture) else None)
+        half = _f16_rows(mixed_ptr, rows * hidden, stream=stream, runtime=active_runtime) if convolve is not None else 0
+        if half:
+            convolve(
+                half, weights["attn_qkv"].allocation("raw").tensor.ptr, conv_weight_ptr, conv_state_ptr,
+                scratch.qkv.ptr, scratch.conv.ptr, rows, hidden, qkv_width, stream=stream, runtime=active_runtime,
+            )
+            convolved = True
+            _prefill_projection(
+                weights["attn_gate"], mixed_ptr, scratch.gate.ptr, rows, hidden, core_width,
+                activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32, stream=stream,
+                runtime=active_runtime,
+            )
+        else:
+            _launch_qwen4_exp_dense_pair(
+                weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
+                scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
+                stream=stream, runtime=active_runtime,
+            )
         overlap_next(active_runtime, stream)
         if not try_qwen4_exp_gdn_coeff_pair(
             weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
@@ -11685,7 +11739,7 @@ def run_qwen4_exp_gdn_token_mixer(
         )
     else:
         if gdn_exact_bulk_conv:
-            if fused_conv_inputs is None:
+            if fused_conv_inputs is None and not convolved:
                 resolve(
                     backend=str(weights["attn_qkv"].backend),
                     layer="linear_attn_conv_prefill",

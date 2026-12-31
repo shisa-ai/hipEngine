@@ -290,6 +290,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K output head, 16 rows at a time, with exact products of the few tokens that can win. |
 | `quant/gguf_k_wave.h` | Block layouts and small helpers that `qwen4_exp_shared_experts` and `gguf_screened_head` share, and the head's decoder: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
 | `quant/gguf_q8_0_wave_rows.hip` | Decode. Raw Q8_0 matrices times one to eight rows, one output per wave: one matrix (drafters), or up to four that read the same rows in one launch (Qwen4Exp). |
+| `quant/gguf_q8_0_register_tiles.hip` | Prompts on gfx1151, from 96 rows on. FP16 rows times raw Q8_0 matrices to FP32 in tiles of 128 rows by 256 outputs (from Gufo): weight fragments in registers up to K 2,560, both operands in LDS above; a second form runs each output through a four-tap convolution in the same launch. |
 | `quant/gguf_dense_unpack.hip` | Prefill. Unpacks one Q4_K, Q5_K, Q6_K or Q8_0 matrix to FP16 in storage the runner lends, then multiplies with `linear/dense_f16_gemm`. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
 | `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill. On gfx1151, bulk IQ3_S, IQ4_NL, and Q3_K shapes can share weight expansion across waves. Qualified IQ4_XS projections use the same cooperative kernel with activations cast once into resident FP16 scratch; inline conversion and per-slot strict routes remain available. On gfx1151, IQ4_XS projections of 8 to 64 rows run the one-row-tile variant of that kernel (`coop64_r1`), which does not change the per-output arithmetic. |
@@ -583,6 +584,7 @@ hipengine/kernels/hip_gfx1100/
 │   ├── gguf_q6_k_pack8_gemv.hip
 │   ├── gguf_q6_k_t16_gemv.hip
 │   ├── gguf_q8_0_dense_wide.hip
+│   ├── gguf_q8_0_register_tiles.hip
 │   ├── gguf_q8_0_dp4a_gemv.hip
 │   ├── gguf_q8_0_mmq_prefill.hip
 │   ├── gguf_q8_0_pack8_gemv.hip
