@@ -149,18 +149,18 @@ use different experts. All of them together, after 300-token prompts at `a98cfec
 
 ## Speed
 
-Measured 2026-12-28 on Strix Halo (Radeon 8060S) at `f38178a37`: one request, prefix
+Measured 2026-12-31 on Strix Halo (Radeon 8060S) at `499e72122`: one request, prefix
 cache off, medians of 12 runs over four categories
-([rates](../../benchmarks/results/2026-12-28-gfx1151-release/README.md),
-[prompt lengths](../../benchmarks/results/2026-12-28-gfx1151-prefill-lengths.md)).
+([rates](../../benchmarks/results/2026-12-31-gfx1151-release/README.md),
+[prompt lengths](../../benchmarks/results/2026-12-31-gfx1151-prefill-lengths.md)).
 The fork is TernaryNet's llama.cpp at `ce0c72e` with its HIP backend on the same
 machine, measured with `llama-bench`, which uses random tokens.
 
 | Workload | hipEngine | TernaryNet's fork |
 | --- | ---: | ---: |
-| Prompt, 512 tokens | 439.7 tok/s | 208.1 tok/s |
-| Prompt, 1,024 tokens | 522.8 tok/s | not measured |
-| Prompt, 4,096 tokens | 627.6 tok/s | 229.3 tok/s |
+| Prompt, 512 tokens | 438.7 tok/s | 208.1 tok/s |
+| Prompt, 1,024 tokens | 522.9 tok/s | not measured |
+| Prompt, 4,096 tokens | 630.3 tok/s | 229.3 tok/s |
 | Decode, short prompt | 16.1 tok/s, after 512 tokens | 14.0 tok/s, first 32 tokens |
 | Decode after 4,096 tokens | 15.4 tok/s, at `a40b4ce4c` | 13.0 tok/s |
 

@@ -9,6 +9,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
 _LOCAL_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -283,23 +284,26 @@ def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> st
     return expected
 
 
-def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
+@pytest.mark.parametrize('date, remeasured', [('2026-12-31', True), ('2026-12-28', False)])
+def test_gfx1151_release_rates_match_repeated_public_requests(date: str, remeasured: bool) -> None:
+    """The newest run has no Laguna and Maple, whose rows still show the one before."""
     root = Path(__file__).resolve().parents[1]
-    results = root / 'benchmarks/results/2026-12-28-gfx1151-release/rates.json'
+    results = root / f'benchmarks/results/{date}-gfx1151-release/rates.json'
     report = json.loads(results.read_text(encoding='utf-8'))
     assert report['output_tokens'] == report['decode_transitions'] + 1 == 129
     assert report['prompt_tokens'] == 512 and report['capacity'] == 1
     assert report['prefix_cache'] == 'off'
     checked = {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'ornith'}
-    assert set(report['models']) == checked | {
-        'nemo', 'nemo-flash', 'packed', 'hy4', 'hy41', 'laguna', 'maple'
-    }
-    prefill_results = root / 'benchmarks/results/2026-12-28-gfx1151-prefill-lengths.json'
+    older = {'laguna', 'maple'}
+    assert set(report['models']) == checked | {'nemo', 'nemo-flash', 'packed', 'hy4', 'hy41'} | (
+        set() if remeasured else older
+    )
+    prefill_results = root / f'benchmarks/results/{date}-gfx1151-prefill-lengths.json'
     prefill_report = json.loads(prefill_results.read_text(encoding='utf-8'))
     assert set(prefill_report['models']) == set(report['models'])
     sweep_table = prefill_results.with_suffix('.md').read_text(encoding='utf-8')
     drafted = json.loads(
-        (root / 'benchmarks/results/2026-12-28-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+        (root / f'benchmarks/results/{date}-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
     drafts = {
         'gemma': 'gemma', 'hy41': 'hy41-dfly', 'packed': 'packed', 'muse': 'muse', 'ornith': 'ornith',
@@ -326,6 +330,8 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
             if category == 'code' and key in checked:
                 assert rows[0]['prompt'] == model['logits']['prompt']
+        if not remeasured and key not in older:
+            continue  # The tables show the newer run.
         expected = _expected_public_row(model, key, prefill_report)
         if key in drafts:
             entry = drafted['models'][drafts[key]]
@@ -412,14 +418,14 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     for key in ("numerical_passed", "state_passed", "lifecycle_passed"):
         assert gate["decision"][key] is True
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
-    release = json.loads((repo_root / 'benchmarks/results/2026-12-28-gfx1151-release/rates.json').read_text())
+    release = json.loads((repo_root / 'benchmarks/results/2026-12-31-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
     prefill = json.loads(
-        (repo_root / 'benchmarks/results/2026-12-28-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
+        (repo_root / 'benchmarks/results/2026-12-31-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
     )
     prefill_4096 = prefill['models']['flash']['summary']['4096']['prefill_tok_s']
     speculative = json.loads(
-        (results.parent / '2026-12-28-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+        (results.parent / '2026-12-31-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
     flash = speculative['models']['flash']
     measured = [row for row in flash['rows'] if row['visit'] >= 0]
@@ -686,10 +692,10 @@ def test_gfx1151_legacy_paro_diagnostic_is_not_published() -> None:
 def test_gfx1151_qwen4_prefix_cache_public_rows_match_artifacts() -> None:
     root = Path(__file__).resolve().parents[1]
     multiturn = json.loads(
-        (root / 'benchmarks/results/2026-12-28-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
+        (root / 'benchmarks/results/2026-12-31-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
     )
     session = json.loads(
-        (root / 'benchmarks/results/2026-12-28-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
+        (root / 'benchmarks/results/2026-12-31-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
     )
     assert multiturn['provenance']['dirty'] is False
     assert session['provenance']['dirty'] is False

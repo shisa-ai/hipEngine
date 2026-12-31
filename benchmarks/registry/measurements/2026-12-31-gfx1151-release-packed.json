@@ -1,0 +1,81 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1151-release/rates.json",
+  "artifact_key": "packed",
+  "benchmark": "release-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--family",
+    "packed",
+    "--model",
+    "/models/inkling2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "--output",
+    "/models/evals/release-014b/ar/packed.json",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "499e72122c70e90920b2c7d78524faa1bfacb5e8",
+  "family": "inkling",
+  "host": "gfx1151",
+  "id": "2026-12-31-gfx1151-release-packed",
+  "measured_at": "2026-12-31",
+  "model": "Inkling 2 Mini",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/inkling*",
+    "hipengine/chat/inkling*",
+    "hipengine/runtime/inkling*",
+    "hipengine/loading/inkling*",
+    "hipengine/kernels/**/*inkling*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 41.0951044498419,
+      "median": 41.05615492168831,
+      "min": 41.009258273940624,
+      "relative_stdev": 0.0006102243783220247
+    },
+    "prefill_tok_s": {
+      "max": 817.4446156204559,
+      "median": 809.7530315859012,
+      "min": 803.8788599487837,
+      "relative_stdev": 0.00525846230165991
+    },
+    "wall_s": {
+      "max": 3.756525045959279,
+      "median": 3.7506590090342797,
+      "min": 3.74415516492445,
+      "relative_stdev": 0.0009707596723389866
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1151-mtp/rates.json",
+  "artifact_key": "ornith",
+  "benchmark": "mtp-rates",
+  "command": [
+    "benchmarks/results/2026-12-22-gfx1151-mtp/w7900.py",
+    "ornith",
+    "/models/gguf/rel010/ornith/Ornith-1.5-35B-Q4_K_M.gguf",
+    "/models/evals/release-014b/mtp/ornith.json",
+    "--mtp"
+  ],
+  "commit": "499e72122c70e90920b2c7d78524faa1bfacb5e8",
+  "family": "ornith",
+  "host": "gfx1151",
+  "id": "2026-12-31-gfx1151-mtp-ornith",
+  "measured_at": "2026-12-31",
+  "mode": "MTP",
+  "model": "Ornith 1.5 35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/ornith*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/kernels/**/*ornith*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 107.43416469870952,
+      "median": 64.56841737190246,
+      "min": 64.00282037765625,
+      "relative_stdev": 0.30089483559146063
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
