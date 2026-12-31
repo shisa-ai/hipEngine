@@ -265,7 +265,11 @@ def test_switching_to_plain_keeps_detailed_speculative_accounting():
     f.native._execute_mixed_cycle(f.plan)
     assert not row.mixed_mtp and row.mtp_budget == 0
     assert row.mtp_accounting_budget == 2
-    block = f.native._mixed_telemetry(row).diagnostics["specdec2_mtp2"]
+    telemetry = f.native._mixed_telemetry(row)
+    assert telemetry.decode_state.execution_path == "qwen4exp_shared_mtp_ar_target"
+    assert telemetry.diagnostics["candidate_budget"] == 2
+    assert telemetry.diagnostics["speculative_provider"] == "qwen4_exp_mtp"
+    block = telemetry.diagnostics["specdec2_mtp2"]
     assert block["requested_budget"] == 2
     assert block["mtp_output_tokens"] > 0
     assert block["cycles"] >= 2
@@ -597,3 +601,92 @@ def test_mixed_cycle_draws_sampled_mtp_rows_on_native_sampler():
     assert f.batch.native_rows == [0, 1]
     assert [row.generated_ids for row in f.rows] == [[11, 12, 29], [11, 17]]
 
+
+
+def _switch_fixture_with_owner():
+    """A switch fixture over the real AR batch owner, with peer request 2 holding a slot."""
+
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchOwner
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy(), slots=2)
+    for slot in range(2):
+        if f.batch._owners[slot]:
+            f.batch.release(slot, f.batch._owners[slot])
+    owner = Qwen4ExpARBatchOwner(
+        batch_factory=lambda: f.batch, state_slots=2, max_positions=64,
+    )
+    for request_id in (1, 2):
+        owner.reserve(request_id, positions=8)
+        owner.import_prefilled(request_id, SimpleNamespace(position=2))
+    f.owner = owner
+    f.native._ar_batch = owner
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.draft.likely = 0.1
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 1
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    return f
+
+
+def test_switching_reports_actual_target_cursor_advance_and_route():
+    f = _switch_fixture_with_owner()
+    slot = f.owner.lease(1)[0]
+    before = f.batch.position(slot)
+    result = f.native._execute_mixed_cycle(f.plan)
+    after = f.batch.position(slot)
+    row = f.rows[0]
+    assert result.accept_result.target_cursor_deltas == (after - before,)
+    assert after - before == len(result.committed_output_ids[0]) + 1
+    assert row.mtp_accounting_budget == 2
+    assert row.next_result is not None
+    telemetry = f.native._mixed_telemetry(row)
+    assert telemetry.decode_state.execution_path == "qwen4exp_shared_mtp_ar_target"
+    assert telemetry.diagnostics["candidate_budget"] == 2
+    row.generated_ids.append(int(row.next_result.token_id))
+    block = f.native._mixed_telemetry(row).diagnostics["specdec2_mtp2"]
+    assert block["first_fallback_position"] == len(row.generated_ids) - 1
+
+
+@pytest.mark.parametrize("failure", ["before", "during", "after"])
+def test_switch_handoff_failures_retire_only_the_switching_row(failure):
+    f = _switch_fixture_with_owner()
+    original_step = f.owner.step
+    if failure == "before":
+        f.owner.step = lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("handoff precheck failed"))
+    elif failure == "during":
+        f.batch.fail_next_step = RuntimeError("handoff step failed")
+    else:
+        f.native._release_mtp = lambda row: (_ for _ in ()).throw(
+            RuntimeError("handoff release failed"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    contained = f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    )
+    assert contained is not None
+    assert contained.request_ids == (1,)
+    assert f.owner.failure is None
+    assert f.owner.owns(2)
+    if failure == "during":
+        assert not f.owner.owns(1)
+    f.owner.step = original_step
+    decoded = f.owner.step([(2, 5)], capture_logits=False)
+    assert decoded[2].token_id == 5 + FakeBatchRunner.token_bias * 2
+
+
+def test_switch_handoff_device_fault_stays_fatal():
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = HipError(700, "device fault")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None

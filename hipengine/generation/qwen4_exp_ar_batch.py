@@ -40,6 +40,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from hipengine.generation.row_scores import RowScores
+from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpTokenResult
 
 #: Rows the indexed GDN, conv, and PLE decode kernels accept in one step.
@@ -377,6 +378,7 @@ class Qwen4ExpARBatchOwner:
         *,
         capture_logits: bool | Sequence[float],
         native_sampling: Sequence[tuple[Any, Any] | None] | None = None,
+        contained_failure: bool = False,
     ) -> Mapping[int, Qwen4ExpTokenResult]:
         """Advance every row by one token in a single N-row batch call.
 
@@ -393,6 +395,11 @@ class Qwen4ExpARBatchOwner:
         validated before any output is attributed: a step that advances state
         but returns an unusable row set fails its rows exactly like a failed
         call, because the state cannot be re-stepped or re-attributed.
+
+        ``contained_failure=True`` is the explicit single-row handoff contract:
+        an ordinary request-local failure retires only that row's slot and
+        leaves the owner healthy for unrelated slots. Device faults still fail
+        the whole owner closed.
         """
 
         if not rows:
@@ -403,6 +410,8 @@ class Qwen4ExpARBatchOwner:
         )
         if len(set(request_ids)) != len(request_ids):
             raise ValueError("a request appears twice in one AR batch step")
+        if contained_failure and len(request_ids) != 1:
+            raise ValueError("contained failure requires exactly one AR batch row")
         tokens = tuple(
             _require_integer(token, label=f"row {index} token id")
             for index, (_, token) in enumerate(rows)
@@ -452,7 +461,10 @@ class Qwen4ExpARBatchOwner:
                 **step_kwargs,
             )
         except BaseException as error:
-            self._fail_rows(request_ids, f"step failed: {error}")
+            if contained_failure and not has_device_fault(error):
+                self._fail_request(request_ids[0])
+            else:
+                self._fail_rows(request_ids, f"step failed: {error}")
             raise Qwen4ExpARBatchStepError(request_ids, slots, error) from error
         try:
             decoded = self._decode_rows(request_ids, slots, result, capture=capture)
@@ -475,9 +487,12 @@ class Qwen4ExpARBatchOwner:
             # The step already advanced device state, so a malformed result is
             # as unrecoverable as a failed call: fail the rows instead of
             # attributing output from a row set we cannot trust.
-            self._fail_rows(
-                request_ids, f"step returned a malformed result: {error}"
-            )
+            if contained_failure and not has_device_fault(error):
+                self._fail_request(request_ids[0])
+            else:
+                self._fail_rows(
+                    request_ids, f"step returned a malformed result: {error}"
+                )
             raise Qwen4ExpARBatchStepError(request_ids, slots, error) from error
         with self._state_lock:
             self._steps += 1
@@ -677,6 +692,17 @@ class Qwen4ExpARBatchOwner:
         for request_id in request_ids:
             self._failed_requests.add(request_id)
             self.release(request_id)
+
+    def _fail_request(self, request_id: int) -> None:
+        """Retire one row after a request-local handoff failure.
+
+        The batch runner poisoned only that row's slot. Releasing it leaves
+        unrelated slots canonical; if the release itself fails, ``release``
+        records the owner failure so the path still fails closed.
+        """
+
+        self._failed_requests.add(int(request_id))
+        self.release(request_id)
 
     def _record_failure(self, message: str) -> None:
         with self._state_lock:

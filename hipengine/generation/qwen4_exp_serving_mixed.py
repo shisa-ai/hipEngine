@@ -153,6 +153,9 @@ def _mixed_output_accounting(row):
             output_position=commit.position,
             plan_reason=commit.reason,
         )
+    switch_position = getattr(row, "mixed_plain_switch_position", None)
+    if switch_position is not None and delivered > int(switch_position):
+        record.mtp2_first_fallback_position = int(switch_position)
     return speculative_output_accounting(record)
 
 
@@ -435,7 +438,7 @@ class Qwen4ExpServingMixed:
                 mutation=_mixed_failure_mutation(commit_started=commit_started, error=error),
             ) from error
         committed_tokens, accept_counts, finish_reasons = [], [], []
-        corrections, target_deltas, provider_deltas = [], [], []
+        corrections, provider_deltas = [], []
         by_request = {entry.row.request_id: entry for entry in entries}
         width, target_rows = len(entries), sum(1 + len(entry.candidates) for entry in entries)
         # A real plan carries one reason per request. The scheduler's K0 pass is
@@ -495,7 +498,6 @@ class Qwen4ExpServingMixed:
             corrections.append(tokens[count] if len(tokens) > count else None)
             finish_reasons.append(None if finish is None else finish.reason)
             kept = 0 if entry is None else entry.kept
-            target_deltas.append(kept)
             provider_deltas.append(kept if row.mixed_mtp else 0)
             if row.mixed_mtp and entry is not None:
                 resting = not entry.candidates and row.drafts is not None and row.drafts.resting
@@ -509,7 +511,8 @@ class Qwen4ExpServingMixed:
         for row in rows:
             entry = by_request.get(row.request_id)
             if (
-                width == 1
+                len(rows) == 1
+                and width == 1
                 and row.mixed_mtp
                 and entry is not None
                 and getattr(row, "mtp_rest_streak", 0) >= 2
@@ -518,18 +521,36 @@ class Qwen4ExpServingMixed:
                 and self._finish(row) is None
             ):
                 switched.append(row)
-        for row in switched:
-            last_token = int(row.generated_ids[-1])
-            results = self._ar_batch.step(
-                [(row.request_id, last_token)],
-                capture_logits=draw_temperatures([row]),
-            )
-            row.next_result = results[row.request_id]
-            row.mtp_accounting_budget = int(row.mtp_budget)
-            row.mtp_budget = 0
-            row.mixed_mtp = False
-            row.mtp_rest_streak = 0
-            self._release_mtp(row)
+        try:
+            for row in switched:
+                last_token = int(row.generated_ids[-1])
+                results = self._ar_batch.step(
+                    [(row.request_id, last_token)],
+                    capture_logits=draw_temperatures([row]),
+                    contained_failure=True,
+                )
+                row.next_result = results[row.request_id]
+                row.mtp_accounting_budget = int(row.mtp_budget)
+                row.mixed_plain_switch_position = len(row.generated_ids)
+                row.mtp_budget = 0
+                row.mixed_mtp = False
+                row.mtp_rest_streak = 0
+                self._release_mtp(row)
+        except BaseException as error:
+            affected = tuple(row.request_id for row in switched)
+            if has_device_fault(error):
+                raise Qwen4ExpMixedCycleError(
+                    affected, error, mutation='unknown') from error
+            # The mixed pass already committed; the failed handoff step is
+            # row-local and the affected row is retired while its peers stay
+            # canonical.
+            raise Qwen4ExpMixedCycleError(
+                affected, error, mutation='committed') from error
+        target_deltas = tuple(
+            int(batch.position(self._ar_batch._leases[row.request_id].slot))
+            - int(transaction.pre_target_cursors[index])
+            for index, row in enumerate(rows)
+        )
         self._mixed_passes = getattr(self, '_mixed_passes', 0) + 1
         accepted_by_request = dict(zip(plan.request_ids, accept_counts, strict=True))
         self._last_mixed_pass = dict(
@@ -615,12 +636,14 @@ class Qwen4ExpServingMixed:
                      for rid, token in zip(work.request_ids, result.accept_result.correction_or_bonus_tokens, strict=True))
 
     def _mixed_telemetry(self, row):
-        execution_path = ('qwen4exp_shared_mtp_ar_target' if row.mtp_budget
+        budget = int(row.mtp_budget) or int(getattr(row, 'mtp_accounting_budget', 0) or 0)
+        speculative_history = bool(budget or row.mixed_cycles)
+        execution_path = ('qwen4exp_shared_mtp_ar_target' if speculative_history
                           else 'qwen4exp_shared_target_ar_peer')
         provider = ({'speculative_provider': getattr(row, 'drafter', 'qwen4_exp_mtp'),
-                     'cycle_count': row.mixed_cycles} if row.mtp_budget else {})
+                     'cycle_count': row.mixed_cycles} if speculative_history else {})
         diagnostics = dict(execution_path=execution_path, **provider,
-                           candidate_budget=row.mtp_budget, proposed_draft_tokens=row.mixed_proposed,
+                           candidate_budget=budget, proposed_draft_tokens=row.mixed_proposed,
                            accepted_draft_tokens=row.mixed_accepted, cycles_count=row.mixed_cycles,
                            prompt_lookup=(row.drafts.diagnostics()
                                if getattr(row, 'drafts', None) is not None else {}),
