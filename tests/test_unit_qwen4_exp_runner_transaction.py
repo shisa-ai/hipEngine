@@ -621,7 +621,10 @@ def test_qwen4_exp_device_transaction_commit_keeps_current_state() -> None:
         runner.commit_device_transaction(transaction)
 
 
-def test_failed_native_verify_sampling_rolls_back_and_allows_reuse() -> None:
+def test_failed_native_verify_sampling_rolls_back_and_allows_reuse(monkeypatch) -> None:
+    from contextlib import nullcontext
+    import ctypes
+
     runner = _runner()
     runner.closed = False
     runner.config = SimpleNamespace(vocab_size=128)
@@ -642,12 +645,68 @@ def test_failed_native_verify_sampling_rolls_back_and_allows_reuse() -> None:
     assert runner._pending_verify_block is None
     assert runner._pending_verify_replay is False
     assert runner.position == 7
-    # The restored runner can verify and sample a subsequent request.
-    runner._pending_verify_block = ((20, 21, 22), 7, {1: "before"}, 3)
+    # The restored runner can establish and sample a subsequent verification
+    # through the normal verification path, without restoring pending state by
+    # hand.
+    plane = SimpleNamespace(ptr=0x3000, nbytes=32)
+    runner.state = SimpleNamespace(ple_conv=plane)
+    runner.config = SimpleNamespace(
+        residual_width=8, hidden_size=8, vocab_size=128,
+        residual_branch_count=1, residual_low_rank=1,
+    )
+    runner.mixed_taps = None
+    runner.gr_wave_scale = False
+    runner.gr_wide = False
+    runner.gr_dpp_reduction = False
+    runner.gr_iu8_policy = None
+    runner.runtime = SimpleNamespace(memcpy_async=lambda *args: None)
+    runner._ple_hash_states = {}
+    runner._shared_position_context = None
+    runner._shared_position_context_host = None
+    runner.gdn_bindings = {}
+    runner.backend = "hip_gfx1151"
+    runner.resident = SimpleNamespace(
+        weight=lambda name: SimpleNamespace(
+            allocation=lambda stage: SimpleNamespace(tensor=SimpleNamespace(ptr=0x4000)),
+        )
+    )
+    runner._verify_rows_workspace = lambda count, *, replay: {
+        "ple_conv": plane,
+        "argmax_ids": DeviceBuffer(0x5000, count * 4),
+        "argmax_values": DeviceBuffer(0x5100, count * 16),
+        "argmax_blocks": DeviceBuffer(0x5200, count * 4),
+    }
+    runner._state_row_strides = lambda: (1, 1)
+    runner._verify_replay_records_available = lambda: False
+    runner._verify_replay = None
+    runner.target_verify_output = lambda count: SimpleNamespace(
+        logits_rows=DeviceBuffer(0x6000, count * 128 * 4),
+        head_scratch=SimpleNamespace(ptr=0x6100),
+    )
+    runner._prefill_chunk = lambda tokens, **kwargs: (0x7000, None)
+    monkeypatch.setattr(runner_module, "_qwen4_exp_q8_tile_scope", lambda owner: nullcontext())
+    monkeypatch.setattr(runner_module, "small_block_kernels", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(
+        runner_module, "run_qwen4_exp_gr_read",
+        lambda *args, **kwargs: SimpleNamespace(mixed=SimpleNamespace(ptr=0x8000)),
+    )
+    monkeypatch.setattr(runner_module, "launch_qwen4_exp_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner_module, "argmax_f32_rows_i32", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runner_module, "copy_device_to_host",
+        lambda dst, src, nbytes, *, runtime=None: ctypes.memmove(
+            int(dst), np.array([5, 6, 7], dtype=np.int32).ctypes.data, int(nbytes)
+        ),
+    )
+    result = runner.verify_target_block_state_rows((20, 21, 22))
+    assert result.token_ids == (5, 6, 7)
+    assert runner._pending_verify_block == ((20, 21, 22), 7, {}, 3)
     runner._native_sampler_workspace_obj = SimpleNamespace(
         sample=lambda *args, **kwargs: SimpleNamespace(token_id=5),
     )
     assert runner.sample_verify_row_native(1, "params", "state").token_id == 5
+    runner.commit_target_block_rows(3)
+    assert runner._pending_verify_block is None
 
 
 def test_reset_clears_a_pending_verify_block() -> None:
