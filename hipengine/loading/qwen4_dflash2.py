@@ -1,6 +1,7 @@
 """Translate a Qwen4 DFlash2 GGUF into the native drafter tensor contract."""
 from hipengine.loading.dflash import DFlashDraftConfig
 from hipengine.loading.gguf import GGUFReader
+from hipengine.quant.gguf import GGMLQuantizationType, dequantization_supported
 
 
 def qwen4_dflash2_contract(info, target):
@@ -57,7 +58,8 @@ def qwen4_dflash2_contract(info, target):
         tensor = tensors.get(source)
         if tensor is None:
             raise ValueError(f'DFlash2 file has no tensor {source}')
-        if tensor.shape != shape or tensor.ggml_type_name not in ('F32', 'BF16', 'Q8_0'):
+        # The drafter makes copies of its own from FP32, so any format that can be unpacked will do.
+        if tensor.shape != shape or not dequantization_supported(GGMLQuantizationType[tensor.ggml_type_name]):
             raise ValueError(f'incompatible DFlash2 tensor {source}: {tensor.shape} {tensor.ggml_type_name}')
         sources[name] = source
 
