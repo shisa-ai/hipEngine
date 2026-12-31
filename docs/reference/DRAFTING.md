@@ -101,6 +101,13 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 
 The measurements are in `benchmarks/experiments/2026-12-29-*`.
 
+## Comparing with another engine
+
+Measure both engines with and without drafts, on the same prompts and in turns, and look at the gain of each:
+`scripts/load_bench.py` for every engine, then `scripts/drafting_gain.py` over the results. The speed with drafts alone
+does not say whether the target or the drafting is behind. The last such table is that of
+[Qwen4-35B beside Gufo](../../benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/README.md).
+
 ## What went wrong before
 
 - **Hidden rows.** A drafter that read copied tokens with its own hidden rows, or

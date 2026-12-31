@@ -30,6 +30,33 @@ What it says:
   `0e8957d6c` (1.6 s against 0.8).
 - The cells of mixed text vary most: 101 and 130 tok/s for `default` at eight requests, 68 and 92 without drafts at four.
 
+What drafts bring each engine, tok/s at `5f3ac01ce`:
+
+| Text, requests at once | hipEngine: no drafts | hipEngine: drafts | hipEngine: gain | Gufo: no drafts | Gufo: drafts | Gufo: gain | hipEngine / Gufo: no drafts | hipEngine / Gufo: drafts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| prose, 1 | 62 | 83 | +35% | 68 | 102 | +51% | 91% | 81% |
+| prose, 4 | 135 | 132 | -2% | 144 | 167 | +16% | 94% | 79% |
+| prose, 8 | 180 | 175 | -3% | 196 | 213 | +9% | 92% | 82% |
+| code, 1 | 62 | 120 | +93% | 67 | 136 | +104% | 93% | 88% |
+| code, 4 | 132 | 177 | +34% | 145 | 233 | +60% | 91% | 76% |
+| code, 8 | 180 | 224 | +24% | 197 | 279 | +42% | 91% | 80% |
+| edit, 1 | 57 | 176 | +211% | 62 | 221 | +256% | 91% | 79% |
+| edit, 4 | 111 | 214 | +92% | 127 | 250 | +97% | 88% | 86% |
+| edit, 8 | 145 | 230 | +59% | 166 | 271 | +63% | 87% | 85% |
+| mixed, 1 | 53 | 96 | +82% | 61 | 113 | +85% | 87% | 85% |
+| mixed, 4 | 80 | 126 | +58% | 109 | 152 | +39% | 74% | 83% |
+| mixed, 8 | 105 | 115 | +10% | 131 | 170 | +30% | 80% | 68% |
+
+- Without drafts hipEngine reaches 87 to 94% of Gufo's speed, but 74 and 80% on mixed text at 4 and 8 requests.
+- Drafts bring both engines about the same for edits. For code at 4 and 8 requests they bring Gufo 60 and 42% and
+  hipEngine 34 and 24%, and for prose there Gufo gains 16 and 9% where hipEngine loses 2 and 3%.
+- So edits lack plain speed, code and prose lack gain from drafts, and mixed text at 8 requests lacks both.
+
+```bash
+python3 scripts/drafting_gain.py benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/cells.json --state 5f3ac01ce \
+  --engine hipEngine=default/plain --engine Gufo=gufo-dflash2/gufo-off
+```
+
 One cell again:
 
 ```bash
