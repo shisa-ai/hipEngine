@@ -1547,7 +1547,10 @@ def test_generation_batcher_drains_pending_controlled_cancellation_on_exit() -> 
 
         assert fake.drain_calls == 1
         assert token.cancelled is True
-        assert batcher.active_requests() == 0
+        # The slot is free once the event loop has seen the worker thread return, just after it drained.
+        async with asyncio.timeout(5.0):
+            while batcher.active_requests():
+                await asyncio.sleep(0.001)
 
     asyncio.run(run())
 
