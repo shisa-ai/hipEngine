@@ -13553,6 +13553,10 @@ class Qwen4ExpGGUFResidentModelRunner:
         assert self.state is not None
         self.state.restore_device_snapshot(transaction.decode_state)
         self.adopt_prefix_cursor(transaction.position, transaction.ple_hash_states)
+        # A rollback invalidates any verify block whose rows or logits were
+        # produced after the snapshot.
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
         transaction.rolled_back = True
         transaction.close()
         if transaction.reusable_snapshot:
@@ -13636,6 +13640,8 @@ class Qwen4ExpGGUFResidentModelRunner:
 
     def reset(self) -> None:
         self._require_open()
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
         pending = getattr(self, "_pending_prefill_append", None)
         if pending is not None:
             context, steps, _ = pending

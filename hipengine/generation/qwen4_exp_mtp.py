@@ -304,6 +304,10 @@ class Qwen4ExpMTPTextProvider:
                 and not tuple(getattr(request, "force_sequence_completion_token_sequences", ()) or ())
                 and callable(getattr(target_runner, "sample_native", None))
                 and (
+                    grammar is None
+                    or callable(getattr(target_runner, "sample_native_with_grammar", None))
+                )
+                and (
                     not hasattr(target_runner, "verify_target_block_state_rows")
                     or callable(getattr(target_runner, "sample_verify_row_native", None))
                 )

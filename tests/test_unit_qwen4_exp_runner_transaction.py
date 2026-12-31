@@ -170,10 +170,14 @@ def test_qwen4_exp_device_transaction_rolls_back_all_owned_cursors() -> None:
 
     runner.position = 11
     runner._ple_hash_states = {2: "after"}
+    runner._pending_verify_block = ((10, 11), 7, {1: "before"}, 2)
+    runner._pending_verify_replay = True
     runner.rollback_device_transaction(transaction)
 
     assert runner.position == 7
     assert runner._ple_hash_states == {1: "before"}
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
     assert runner.state.restored == [transaction.decode_state]
     assert [row.positions for row in runner.attention_states] == [[6], [6]]
     assert [row.counts for row in runner.index_states] == [[7], [7]]
@@ -615,3 +619,51 @@ def test_qwen4_exp_device_transaction_commit_keeps_current_state() -> None:
     assert transaction.closed
     with pytest.raises(RuntimeError, match="already finalized"):
         runner.commit_device_transaction(transaction)
+
+
+def test_failed_native_verify_sampling_rolls_back_and_allows_reuse() -> None:
+    runner = _runner()
+    runner.closed = False
+    runner.config = SimpleNamespace(vocab_size=128)
+    runner._pending_verify_block = ((10, 11, 12), 7, {1: "before"}, 3)
+    runner._pending_verify_replay = True
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("sampler failed")),
+    )
+    runner.target_verify_output = lambda count: SimpleNamespace(
+        logits_rows=DeviceBuffer(0x1000, count * 128 * 4),
+    )
+    transaction = runner.begin_device_transaction()
+    runner.position = 10
+    with pytest.raises(RuntimeError, match="sampler failed"):
+        runner.sample_verify_row_native(0, "params", "state")
+    assert runner._pending_verify_block is not None
+    runner.rollback_device_transaction(transaction)
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    assert runner.position == 7
+    # The restored runner can verify and sample a subsequent request.
+    runner._pending_verify_block = ((20, 21, 22), 7, {1: "before"}, 3)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args, **kwargs: SimpleNamespace(token_id=5),
+    )
+    assert runner.sample_verify_row_native(1, "params", "state").token_id == 5
+
+
+def test_reset_clears_a_pending_verify_block() -> None:
+    runner = _runner()
+    runner.state = SimpleNamespace(zero=lambda: None)
+    runner.attention_states = ()
+    runner.index_states = ()
+    runner._pending_prefill_append = None
+    runner._pending_verify_block = ((10, 11), 7, {1: "before"}, 2)
+    runner._pending_verify_replay = True
+    runner.position = 9
+    runner._ple_hash_states = {1: "after"}
+
+    runner.reset()
+
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    assert runner.position == 0
+    assert runner._ple_hash_states == {}

@@ -101,3 +101,16 @@ def test_native_mtp_sampling_matches_host_for_grammar_and_tool_routes(spec, text
         assert native_target.native_calls
         assert any(call[0] == 'verify' and call[2] is False for call in native_target.calls)
         assert all(call[2] is True for call in host_target.calls if call[0] in ('prefill', 'step', 'verify'))
+
+
+def test_native_grammar_route_requires_the_grammar_sampling_hook():
+    obj, target, _ = native_provider()
+    target.sample_native_with_grammar = None
+    spec, text = next((spec, text) for spec, text in CASES if spec is not None)
+    configure(obj.target_generator, target, text,
+              invalid_argmax=not spec.get('reasoning_open'))
+    req = request(max_tokens=12, temperature=0.8, grammar=spec)
+    output = obj.generate_detailed(req)[0]
+    assert output.generated_token_ids
+    assert any(call[0] == 'verify' and call[2] is True for call in target.calls)
+    assert not target.native_calls
