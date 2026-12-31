@@ -6,7 +6,8 @@ answers of up to 192 tokens, eight slots of 16,384 tokens. A cell lasts 12 s wit
 each. The engines ran in turns, one at a time.
 hipEngine at `5f3ac01ce` and at `0e8957d6c`, Gufo's released container (its sources: `7906f0e`). Medians of two rounds
 for `5f3ac01ce` and the Gufo columns beside it, of three for `0e8957d6c`. `default` drafts when its rule says so, with
-the DFlash2 head in Q8_0. Gufo's DFlash2 head is Q4_K_M. No answer was empty. Every cell is in `cells.json`.
+the DFlash2 head in Q8_0. Gufo's DFlash2 head is Q4_K_M, the only format it takes. With the same file
+hipEngine is [0 to 2% slower](../../experiments/2026-12-31-qwen4-dflash2-drafter-format-T5cPKm9I7NQ2.md) than with Q8_0, so the heads do not explain the gap. No answer was empty. Every cell is in `cells.json`.
 
 | Text, requests at once | tok/s: default at 0e8957d6c | default | no drafts | Gufo DFlash2 | Gufo no drafts | first token, s: default at 0e8957d6c | default | no drafts | Gufo DFlash2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
