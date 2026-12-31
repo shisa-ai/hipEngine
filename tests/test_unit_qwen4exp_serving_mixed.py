@@ -161,7 +161,7 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     from hipengine.generation.registry import GenerationRequest
 
     generator = make_generator()
-    generator.backend = 'hip_gfx1100'  # Where a request that rests gives up its drafter.
+    generator.backend = 'hip_gfx1100'
     rows = [_Qwen4ExpServingRow(i, i - 1, GenerationRequest(prompts=((1, 2),), max_tokens=8,
                                 temperature=0.0, top_p=1.0, ignore_eos=True), (1, 2), 0.0) for i in (1, 2)]
     for row in rows:
@@ -213,7 +213,15 @@ def test_a_cycle_checks_all_requests_in_one_pass():
 
 
 
-def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
+@pytest.fixture
+def retire_after_two_rests(monkeypatch):
+    """Exercise the optional permanent handoff without tying it to a production backend."""
+    from hipengine.kernels import hip_gfx1100
+
+    monkeypatch.setattr(hip_gfx1100, 'GGUF_AUTO_MTP_RESTS_BEFORE_PLAIN', 2, raising=False)
+
+
+def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path(retire_after_two_rests):
     from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
 
     f = _cycle_fixture(policy=ChainPolicy())
@@ -238,21 +246,30 @@ def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
     assert row.next_result.token_id == 99 and row.mtp_rest_streak == 0
 
 
-def test_a_backend_that_does_not_say_so_lets_a_resting_request_keep_its_drafter():
+@pytest.mark.parametrize('backend', ['hip_gfx1100', 'hip_gfx1151'])
+def test_a_backend_that_does_not_say_so_lets_a_resting_request_keep_its_drafter(backend):
     """Prose may turn into code, and without the target's rows of the time between a drafter cannot go on."""
 
     f = _cycle_fixture(policy=ChainPolicy())
-    f.native.generator.backend = 'hip_gfx1151'
+    f.native.generator.backend = backend
     f.draft.likely = 0.1
     f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
     f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
     f.rows[0].drafts.pace._seen, f.rows[0].drafts.pace._rows, f.rows[0].drafts.pace._cost = 100, 300, 300
     f.rows[0].mtp_rest_streak = 50
     f.native._execute_mixed_cycle(f.plan)
-    assert f.rows[0].mixed_mtp and f.rows[0].draft is f.draft and f.rows[0].mtp_rest_streak == 51
+    row = f.rows[0]
+    assert row.mixed_mtp and row.draft is f.draft and row.mtp_rest_streak == 51
+    # When the pace estimator favors drafting again, catch up on the skipped row.
+    row.drafts.pace._accepted = row.drafts.pace._rows
+    f.draft.likely = 1.0
+    f.plan.cycle_id += 1
+    f.native._execute_mixed_cycle(f.plan)
+    assert f.native._last_mixed_pass['candidate_counts'] == [2]
+    assert row.mtp_rest_streak == 0 and row.draft.position == f.batch.position(0)
 
 
-def test_switching_to_plain_keeps_detailed_speculative_accounting():
+def test_switching_to_plain_keeps_detailed_speculative_accounting(retire_after_two_rests):
     from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
 
     f = _cycle_fixture(policy=ChainPolicy())
@@ -291,7 +308,7 @@ def test_switching_to_plain_keeps_detailed_speculative_accounting():
     assert block["first_fallback_position"] == delivered
 
 
-def test_an_explicit_mtp_request_never_switches_to_plain_when_resting():
+def test_an_explicit_mtp_request_never_switches_to_plain_when_resting(retire_after_two_rests):
     f = _cycle_fixture(policy=ChainPolicy())
     f.draft.likely = 0.1
     f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
@@ -649,7 +666,7 @@ def _switch_fixture_with_owner():
     return f
 
 
-def test_switching_reports_actual_target_cursor_advance_and_route():
+def test_switching_reports_actual_target_cursor_advance_and_route(retire_after_two_rests):
     f = _switch_fixture_with_owner()
     slot = f.owner.lease(1)[0]
     before = f.batch.position(slot)
@@ -674,7 +691,7 @@ def test_switching_reports_actual_target_cursor_advance_and_route():
     assert telemetry.diagnostics["plain_switch_position"] == switch_position
 
 
-def test_switching_keeps_the_earliest_fallback_position():
+def test_switching_keeps_the_earliest_fallback_position(retire_after_two_rests):
     from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
 
     f = _cycle_fixture(policy=ChainPolicy())
@@ -711,7 +728,7 @@ def test_switching_keeps_the_earliest_fallback_position():
 
 
 @pytest.mark.parametrize("failure", ["before", "during", "after"])
-def test_switch_handoff_failures_retire_only_the_switching_row(failure):
+def test_switch_handoff_failures_retire_only_the_switching_row(failure, retire_after_two_rests):
     f = _switch_fixture_with_owner()
     original_step = f.owner.step
     if failure == "before":
@@ -738,7 +755,7 @@ def test_switch_handoff_failures_retire_only_the_switching_row(failure):
     assert decoded[2].token_id == 5 + FakeBatchRunner.token_bias * 2
 
 
-def test_switch_handoff_device_fault_stays_fatal():
+def test_switch_handoff_device_fault_stays_fatal(retire_after_two_rests):
     f = _switch_fixture_with_owner()
     f.batch.fail_next_step = HipError(700, "device fault")
     with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
@@ -749,7 +766,7 @@ def test_switch_handoff_device_fault_stays_fatal():
     assert f.owner.failure is not None
 
 
-def test_switch_handoff_release_failure_refuses_containment():
+def test_switch_handoff_release_failure_refuses_containment(retire_after_two_rests):
     from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
 
     f = _switch_fixture_with_owner()
@@ -768,7 +785,7 @@ def test_switch_handoff_release_failure_refuses_containment():
     assert f.owner.owns(2)
 
 
-def test_switch_handoff_synchronization_failure_refuses_containment():
+def test_switch_handoff_synchronization_failure_refuses_containment(retire_after_two_rests):
     f = _switch_fixture_with_owner()
     f.batch.fail_next_step = RuntimeError("handoff step failed")
     f.batch.runtime.device_synchronize = lambda: (_ for _ in ()).throw(
@@ -783,7 +800,7 @@ def test_switch_handoff_synchronization_failure_refuses_containment():
 
 
 @pytest.mark.parametrize("cleanup", ["release", "synchronize"])
-def test_switch_handoff_hip_fault_during_cleanup_stays_fatal(cleanup):
+def test_switch_handoff_hip_fault_during_cleanup_stays_fatal(cleanup, retire_after_two_rests):
     f = _switch_fixture_with_owner()
     f.batch.fail_next_step = RuntimeError("handoff step failed")
     if cleanup == "release":
@@ -800,7 +817,7 @@ def test_switch_handoff_hip_fault_during_cleanup_stays_fatal(cleanup):
     assert f.owner.failure is not None
 
 
-def test_switch_handoff_retirement_allows_released_slot_reuse():
+def test_switch_handoff_retirement_allows_released_slot_reuse(retire_after_two_rests):
     from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
 
     f = _switch_fixture_with_owner()

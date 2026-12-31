@@ -474,10 +474,6 @@ GGUF_SHARED_TARGET_CHECK_COSTS = {
     },
     "request": 13.0,
 }
-# After so many passes without a draft in a row, a lone request that did not ask for drafts goes on without a drafter
-# until its end: prose of Qwen4-35B at 90 instead of 87 tok/s on the W7900. On a Radeon 8060S an answer that went from
-# prose to code ran at 64 instead of 98 to 129 tok/s with this, so gfx1151 does without.
-GGUF_AUTO_MTP_RESTS_BEFORE_PLAIN = 2
 # Automatic Qwen4 MTP break-even costs measured on the W7900 (gfx1100) with
 # Qwen4-35B-A3B UD-Q4_K_XL and the Q8 MTP head: priming the draft over a prompt
 # adds about 23 us per prompt token, while MTP decode saves about 4.5 ms per
@@ -1698,7 +1694,6 @@ __all__ = [
     "GGUF_Q4_T16_BF16_MEASURED_OWNERS",
     "GGUF_Q5_T16_BF16_MEASURED_OWNERS",
     "GGUF_AUTO_MTP_DRAFT_COSTS",
-    "GGUF_AUTO_MTP_RESTS_BEFORE_PLAIN",
     "GGUF_Q4_T16_F16_MEASURED_OWNERS",
     "MUSE_GLIMMER_DECODE_GEMV_WAVES",
     "GGUF_SPECDEC2_PRODUCTION_PHYSICAL_PROMPT_STREAMING",
