@@ -77,6 +77,7 @@ class FakeHipLibrary:
         self.hipEventElapsedTime = FakeFunction(self._event_elapsed_time)
         self.hipDeviceSynchronize = FakeFunction(lambda: 0)
         self.hipGetErrorString = FakeFunction(lambda code: b"fake hip error")
+        self.hipGetLastError = FakeFunction(lambda: 0)
 
     def _event_query(self, event):
         return self.event_query_result
@@ -221,6 +222,26 @@ def test_pinned_host_allocation_and_release() -> None:
     assert ptr == 0x1000
     runtime.host_free(ptr)
     assert lib.freed == [ptr]
+
+
+def test_a_handled_malloc_shortage_clears_the_sticky_hip_error() -> None:
+    lib = FakeHipLibrary()
+    runtime = HipRuntime(lib)  # type: ignore[arg-type]
+    runtime._configure()
+    outcomes = iter([2, 0])
+
+    def malloc(out_ptr, nbytes):
+        code = next(outcomes)
+        if code == 0:
+            out_ptr._obj.value = 0x2000
+        return code
+
+    lib.hipMalloc = FakeFunction(malloc)
+    with pytest.raises(HipError):
+        runtime.malloc(16)
+    assert len(lib.hipGetLastError.calls) == 1
+    assert runtime.malloc(16) == 0x2000
+    assert len(lib.hipGetLastError.calls) == 1
 
 
 def test_fake_runtime_malloc_free_memcpy_stream_and_graph_helpers() -> None:

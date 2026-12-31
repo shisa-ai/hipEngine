@@ -5757,10 +5757,10 @@ def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.nda
 @pytest.mark.parametrize("bf16", [False, True])
 @pytest.mark.parametrize("shape", [(8, 8), (8, 4)])
 @pytest.mark.parametrize("backend,h,heads,inter,error,gain,text_hidden", [
-    ("hip_gfx1151", 12, 3, 20, 2e-5, 1, 10),  # No matrix-unit shape: FP32 throughout.
-    ("hip_gfx1151", 256, 2, 384, 3e-3, 1, 32),
-    ("hip_gfx1151", 256, 2, 384, 3e-3, 1 << 17, 32),  # Gated values above the FP16 range, as for some photos.
-    ("hip_gfx1151", 256, 2, 384, 3e-3, 1, 10),  # An adapter that cannot be packed.
+    ("native", 12, 3, 20, 2e-5, 1, 10),  # No matrix-unit shape: FP32 throughout.
+    ("native", 256, 2, 384, 3e-3, 1, 32),
+    ("native", 256, 2, 384, 3e-3, 1 << 17, 32),  # Gated values above the FP16 range, as for some photos.
+    ("native", 256, 2, 384, 3e-3, 1, 10),  # An adapter that cannot be packed.
     ("other", 256, 2, 384, 3e-3, 1, 32),  # A backend with no fused attention and no packed products.
 ])
 def test_vision_runner_matches_numpy_reference(
@@ -5768,11 +5768,13 @@ def test_vision_runner_matches_numpy_reference(
     text_hidden: int, monkeypatch
 ):
     from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
+    from hipengine.kernels.backends import resolve_backend
     from hipengine.models.nemochonk import NemochonkVisionConfig
     from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
 
-    if backend == "other":
-        backend = "hip_gfx1151"
+    fallback = backend == "other"
+    backend = resolve_backend("auto")
+    if fallback:
         monkeypatch.setattr("hipengine.runtime.nemochonk_vision._FUSED_ATTENTION", "absent")
         fused = False
     else:

@@ -195,7 +195,7 @@ __global__ void pack_heads(const float* __restrict__ x, h16* __restrict__ packed
 constexpr int kKeys = 32, kStride = 8;  // Keys per step.
 constexpr float kHeadroom = 8.f;
 template<int kDepth>  // Head width in tiles.
-__global__ void attention_wmma(const h16* __restrict__ q, const h16* __restrict__ k, const h16* __restrict__ v,
+__global__ void attention_wmma(const float* __restrict__ q, const h16* __restrict__ k, const h16* __restrict__ v,
                                float* __restrict__ out, int tokens, int heads, int dim, float scale) {
   __shared__ h16 key[kDepth * kKeys];
   __shared__ h16 value[kDepth * kKeys];
@@ -203,12 +203,21 @@ __global__ void attention_wmma(const h16* __restrict__ q, const h16* __restrict_
   __shared__ float sums[128];
   const int tid = threadIdx.x, lane = tid & 15, half = (tid >> 4) & 1, wave = tid / 32;
   const int h = blockIdx.y, first = blockIdx.x * 128 + wave * 16, depth = (tokens + 15) / 16;
-  const h16* hq = q + (int64_t)h * kDepth * tokens;
   const h16* hk = k + (int64_t)h * kDepth * tokens;
   const h16* hv = v + (int64_t)h * depth * kDepth * 16;
+  const int token = first + lane;
+  const float* qrow = token < tokens ? q + (int64_t)token * (heads * dim) + h * dim : q;
   h16 query[kDepth];
 #pragma unroll
-  for (int t = 0; t < kDepth; ++t) query[t] = first + lane < tokens ? hq[t * tokens + first + lane] : h16{};
+  for (int t = 0; t < kDepth; ++t) {
+    h16 v = {};
+    if (token < tokens) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+        if (t * 16 + j < dim) v[j] = qrow[t * 16 + j];
+    }
+    query[t] = v;
+  }
   float origin = 0.f, total = 0.f, peak = -INFINITY;
   f8 acc[kDepth] = {};
   retry[0] = 0;
@@ -367,14 +376,13 @@ template<int kDepth>
 static int attention(const float* q, const float* k, const float* v, float* out, h16* scratch, int tokens, int heads,
                      int dim, hipStream_t stream) {
   const int64_t rows = (int64_t)heads * kDepth * tokens;
-  h16 *pq = scratch, *pk = pq + rows, *pv = pk + rows;
+  h16 *pk = scratch, *pv = pk + rows;
   const dim3 operands((heads * kDepth + 7) / 8, (tokens + 31) / 32), values((heads * kDepth + 15) / 16, (tokens + 15) / 16);
-  pack_heads<false><<<operands, 256, 0, stream>>>(q, pq, tokens, heads, dim, kDepth);
   pack_heads<false><<<operands, 256, 0, stream>>>(k, pk, tokens, heads, dim, kDepth);
   pack_heads<true><<<values, 256, 0, stream>>>(v, pv, tokens, heads, dim, kDepth);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
-  attention_wmma<kDepth><<<dim3((tokens + 127) / 128, heads), 256, 0, stream>>>(pq, pk, pv, out, tokens, heads, dim,
+  attention_wmma<kDepth><<<dim3((tokens + 127) / 128, heads), 256, 0, stream>>>(q, pk, pv, out, tokens, heads, dim,
                                                                                1.f / sqrtf((float)dim));
   return hipGetLastError();
 }

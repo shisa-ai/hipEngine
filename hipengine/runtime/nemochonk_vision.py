@@ -273,6 +273,13 @@ class NemochonkVisionRunner:
                 copy_host_array_to_device(buffer, array, array.nbytes)
             return buffer.ptr
 
+        def release(ptr: int) -> None:
+            for index, buffer in enumerate(buffers):
+                if buffer.ptr == ptr:
+                    buffers.pop(index)
+                    free(buffer)
+                    return
+
         def norm(x: int, name: str, y: int, rows: int = n, width: int = h) -> None:
             pixtral_vision_norm(x, self._ptr(name), y, rows, width, _VISION_NORM_EPS)
 
@@ -310,29 +317,12 @@ class NemochonkVisionRunner:
             xy_h = alloc(pos_h.shape, dtype=np.int32, value=pos_h)
             xy_w = alloc(pos_w.shape, dtype=np.int32, value=pos_w)
             x = alloc((n, h))
-            normed = alloc((n, h))
-            work = alloc((n, h)) if self._products is None else 0
-            # One activation as an operand of the matrix units.
-            operand = 0 if self._products is None else alloc((max(n * h, m * self.text_hidden_size),), np.float16)
-            qh = alloc((n, h))
-            kh = alloc((n, h))
-            vh = alloc((n, h))
-            ffn_rows = min(n, _FFN_ROWS)
-            # A layer's feed-forward and its fused attention take turns.
-            fused = 0 if self._attention is None else attention_scratch_bytes(n, heads, dim)
-            gated = 2 * ffn_rows * inter * 4 if self._products is None else n * inter * 2
-            gate = alloc((-(-max(gated, fused) // 4),))
-            up = gate + ffn_rows * inter * 4
-            # The largest matrix that rocBLAS multiplies.
+            # The largest BF16 matrix that a non-packed path expands to FP32,
+            # including the patch convolution whose width is not a GEMM multiple.
             expanded = alloc((max((
-                self._weights[name].nbytes // 2 for name, width in self._widths.items()
-                if width % DENSE_F16_GEMM_K_MULTIPLE
+                self._weights[name].nbytes // 2 for name in self._widths
             ), default=1),))
-            qblock = min(n, _ATTENTION_QUERY_BLOCK)
-            scores = alloc((qblock, n)) if self._attention is None else 0
-            adapter_in = alloc((m, self.text_hidden_size))
-            output = alloc((m, self.text_hidden_size))
-
+            operand = 0
             # Patch convolution (14x14 stride 14) as one matmul.
             linear(
                 patches,
@@ -342,6 +332,35 @@ class NemochonkVisionRunner:
                 width=patch_cols.shape[1],
                 out=h,
             )
+            # The patch matrix is only read by the convolution; its buffer is the
+            # largest single scratch allocation before the transformer blocks.
+            runtime.stream_synchronize(0)
+            release(patches)
+            normed = alloc((n, h))
+            work = alloc((n, h)) if self._products is None else 0
+            qh = alloc((n, h))
+            kh = alloc((n, h))
+            vh = alloc((n, h))
+            ffn_rows = min(n, _FFN_ROWS)
+            # A layer's feed-forward and its fused attention take turns. On the packed
+            # path the operand of the matrix units and the attention scratch share one
+            # buffer: attention does not use the operand, and the feed-forward is
+            # chunked so its packed output fits beside a chunk operand.
+            fused = 0 if self._attention is None else attention_scratch_bytes(n, heads, dim)
+            if self._products is None:
+                gated = 2 * ffn_rows * inter * 4
+                gate = alloc((-(-max(gated, fused) // 4),))
+                up = gate + ffn_rows * inter * 4
+            else:
+                chunk_operand = ((ffn_rows * h * 2 + 31) // 32) * 32
+                shared = max(fused, n * h * 2, m * self.text_hidden_size * 2,
+                             chunk_operand + ffn_rows * inter * 2)
+                gate = alloc((-(-shared // 4),))
+                operand = gate
+                up = 0
+            qblock = min(n, _ATTENTION_QUERY_BLOCK)
+            scores = alloc((qblock, n)) if self._attention is None else 0
+
             norm(x, "vision_encoder.ln_pre.weight", normed)
             x, normed = normed, x
 
@@ -363,10 +382,16 @@ class NemochonkVisionRunner:
                     pack(normed, operand, n, h, runtime=runtime)
                     product_of(operand, self._ptr(f"{prefix}.attention.wo.weight"), x, n, h, h, add=True, runtime=runtime)
                     norm(x, f"{prefix}.ffn_norm.weight", normed)
-                    pack(normed, operand, n, h, runtime=runtime)
                     w1, w2, w3 = (self._ptr(f"{prefix}.feed_forward.w{i}.weight") for i in (1, 2, 3))
-                    gated_of(operand, w1, w3, gate, n, h, inter, scale=1 / _GATED_SCALE, runtime=runtime)
-                    product_of(gate, w2, x, n, inter, h, scale=_GATED_SCALE, add=True, runtime=runtime)
+                    chunk_gate = ((ffn_rows * h * 2 + 31) // 32) * 32
+                    for start in range(0, n, ffn_rows):
+                        rows = min(ffn_rows, n - start)
+                        at = start * h * 4
+                        pack(normed + at, operand, rows, h, runtime=runtime)
+                        gated_of(operand, w1, w3, gate + chunk_gate, rows, h, inter,
+                                 scale=1 / _GATED_SCALE, runtime=runtime)
+                        product_of(gate + chunk_gate, w2, x + at, rows, inter, h,
+                                   scale=_GATED_SCALE, add=True, runtime=runtime)
                     continue
                 for projection, y in (("wq", qh), ("wk", kh), ("wv", vh)):
                     linear(normed, f"{prefix}.attention.{projection}.weight", y)
@@ -418,6 +443,9 @@ class NemochonkVisionRunner:
             norm(x, "pre_mm_projector_norm.weight", normed)
             merged, merged_proj = qh, kh  # (m, h * merge * merge) is (n, h).
             pixtral_vision_merge(normed, merged, gh, gw, h, merge)
+            # The residual and normed buffers are dead now; the adapter uses them.
+            adapter_in = x if n * h >= m * self.text_hidden_size else alloc((m, self.text_hidden_size))
+            output = normed if n * h >= m * self.text_hidden_size else alloc((m, self.text_hidden_size))
             linear(
                 merged,
                 "patch_merger.merging_layer.weight",
