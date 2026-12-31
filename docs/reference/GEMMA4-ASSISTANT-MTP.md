@@ -273,10 +273,12 @@ drawn draft gains and is still exact.
 
 A verify row is the target's logits for one drafted position. Whether it equals
 the logits a one-token decode step produces at that position, bit for bit, is
-controlled by `Gemma4Runner.verify_dense_exact`. The resident scheduler sets it
-for both profiles: a packed request uses the same arithmetic as an independent
-request. The prompt still uses the selected profile. The table below describes
-the direct generator outside that scheduler.
+controlled by `Gemma4Runner.verify_dense_exact`. The profile sets it, for the
+resident scheduler as for the direct generator. Until 2026-12-31 the scheduler
+kept exact rows in both profiles, which cost production 20 to 30% on the Radeon
+8060S: 86, 122 and 121 tok/s for three prompts instead of 104, 158 and 157, with
+the same text. Of 24 answers of 160 tokens, 12 part from plain decoding with the
+production setting, all where two words are about equally likely.
 
 | Profile | `verify_dense_exact` | A verify block runs | Rows against one-token decode | Telemetry `verify_equivalence` |
 | --- | --- | --- | --- | --- |

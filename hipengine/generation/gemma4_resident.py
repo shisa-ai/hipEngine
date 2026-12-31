@@ -84,10 +84,9 @@ class Gemma4ResidentModelRunner:
             max_block=max(source.max_block, logits_rows),
             max_logits_rows=logits_rows,
             sliding_reserve=source.sliding_reserve,
-            # The resident verifier uses the registered row-exact fallback.
-            # Packing requests changes ownership/launch shape, not target math.
-            # Prompt prefill still uses the selected profile's variants.
-            verify_dense_exact=True,
+            # Packing requests changes ownership and launch shape, not target math: the profile says whether a check
+            # repeats one-token decode exactly or runs on the kernels for prompts.
+            verify_dense_exact=bool(getattr(self.generator, "verify_dense_exact", True)),
             prefill_attention_variants=source.prefill_attention_variants,
             decode_attention_variants=source.decode_attention_variants,
             exact_prefill_attention_variants=source.exact_prefill_attention_variants,

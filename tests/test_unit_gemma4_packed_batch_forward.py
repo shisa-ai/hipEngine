@@ -736,11 +736,10 @@ def test_int8_kv_storage_is_refused_by_name(stubs: _Stubs) -> None:
 def test_packed_verify_issues_the_same_launches_as_row_by_row_forwards(
     stubs: _Stubs,
 ) -> None:
-    """The shipping configuration: row-exact dense, router and attention.
+    """The strict configuration: row-exact dense, router and attention.
 
-    The resident target is built with ``verify_dense_exact=True`` even under the
-    production profile, and a production profile also carries prefill and
-    exact-prefill variant requests. This runs one request twice -- once through
+    A runner with ``verify_dense_exact=True`` may still carry the prefill and
+    exact-prefill variant requests of a profile. This runs one request twice -- once through
     the packed workspace beside nothing, once through its own ``forward`` -- and
     requires the attention requests and the dense schedule to be identical, so
     packing cannot promote a different arithmetic.
