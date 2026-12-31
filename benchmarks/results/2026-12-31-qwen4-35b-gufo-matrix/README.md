@@ -1,7 +1,9 @@
 # Qwen4-35B-A3B on hipEngine and Gufo, 2026-12-31
 
 Radeon 8060S (gfx1151), Qwen4-35B-A3B UD-Q4_K_XL, the same prompts for both engines over HTTP, greedy, thinking off,
-answers of up to 192 tokens, 12 s per cell, eight slots of 16,384 tokens. The engines ran in turns, one at a time.
+answers of up to 192 tokens, eight slots of 16,384 tokens. A cell lasts 12 s with 1 and 4 requests and 24 s with 8:
+`load_bench.py` takes at least 3 s per request, whatever `--seconds` says, and `cells.json` has the measured time of
+each. The engines ran in turns, one at a time.
 hipEngine at `5f3ac01ce` and at `0e8957d6c`, Gufo's released container (its sources: `7906f0e`). Medians of two rounds
 for `5f3ac01ce` and the Gufo columns beside it, of three for `0e8957d6c`. `default` drafts when its rule says so, with
 the DFlash2 head in Q8_0. Gufo's DFlash2 head is Q4_K_M. No answer was empty. Every cell is in `cells.json`.
