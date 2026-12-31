@@ -2239,17 +2239,6 @@ class Qwen35ParoResidentSession:
 
         return self._native_batch_width_profile
 
-    def greedy_decode_graph_eligible(self) -> bool:
-        """Return whether greedy c=1 graph replay is correctness-certified.
-
-        gfx1100 retains the validated graph path. The 2026-07-13 gfx1151
-        graph/eager fixture gate rejected graph replay, so unvalidated targets
-        use the numerically canonical eager resident step path.
-        """
-
-        target_arch = str(self.target_arch).split(":", 1)[0]
-        return target_arch == "gfx1100"
-
     def __enter__(self) -> "Qwen35ParoResidentSession":
         return self
 
@@ -2369,20 +2358,26 @@ class Qwen35ParoResidentSession:
                     0,
                     value_stride,
                 )
+        # A recorded step advances its slot on the device only, so the host copy of another slot
+        # can be behind: write the selected slots and nothing else.
         for host, buffer in (
             (self.position_arr, self.position_buf),
             (self.context_arr, self.context_buf),
-            (self.position_arr, self.batch_compact_position_buf),
-            (self.context_arr, self.batch_compact_context_buf),
             (self.token_id_arr, self.token_id_buf),
             (self.active_mask_arr, self.active_mask_buf),
         ):
-            copy_host_array_to_device(
-                buffer,
-                host,
-                host.nbytes,
-                runtime=self.runtime,
-            )
+            for slot in slot_ids:
+                copy_host_array_to_device(
+                    DeviceBuffer(buffer.ptr + slot * host.itemsize, host.itemsize),
+                    host[slot : slot + 1],
+                    runtime=self.runtime,
+                )
+        # Indexed by batch row, not by slot, and written again before every batch step.
+        for host, buffer in (
+            (self.position_arr, self.batch_compact_position_buf),
+            (self.context_arr, self.batch_compact_context_buf),
+        ):
+            copy_host_array_to_device(buffer, host, host.nbytes, runtime=self.runtime)
         if self._host_sampling_states_by_slot is not None:
             for slot in slot_ids:
                 self._host_sampling_states_by_slot.pop(slot, None)

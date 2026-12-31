@@ -737,49 +737,72 @@ def test_qwen35_paro_generator_runs_multi_token_resident_decode_graph(monkeypatc
     ]
 
 
-def test_qwen35_paro_generator_uses_eager_decode_when_graph_is_unvalidated(monkeypatch) -> None:
-    calls = []
+class _BurstSession:
+    """Counts up from the seed token, 100. The recorded steps run only when they are replayed."""
 
-    class FakeSession:
-        tokenizer = SimpleNamespace(token_to_id=lambda token: None)
+    def __init__(self, end_token=None, after_burst=lambda: None):
+        self.tokenizer = SimpleNamespace(eos_token_id=end_token, decode=lambda ids: f"<{int(ids[0])}>")
+        self.after_burst, self.bursts, self.closed = after_burst, [], False
 
-        def __init__(self, runner, *, max_sequence_length, **kwargs):
-            calls.append(("init", runner, max_sequence_length))
+    def prefill_native(self, token_ids, *, sample=True):
+        return _result(100, "<100>")
 
-        def greedy_decode_graph_eligible(self):
-            return False
+    def capture_decode_graph(self, **kwargs):
+        return self
 
-        def prefill_native(self, token_ids, *, sample: bool = True):
-            calls.append(("prefill_native", tuple(token_ids), sample))
-            return _result(100, "A") if sample else None
+    def __enter__(self):
+        return self
 
-        def capture_decode_graph(self, **kwargs):  # pragma: no cover - policy must bypass graph capture
-            raise AssertionError(f"unexpected graph capture: {kwargs}")
+    def __exit__(self, *error):
+        self.closed = True
 
-        def step(self, token_id: int, *, position: int, sample: bool = True):
-            calls.append(("step", token_id, position, sample))
-            return _result(token_id + 1, chr(ord("A") + token_id - 99)) if sample else None
+    def replay(self, steps):
+        self.bursts.append(steps)
+        self.after_burst()
 
-    monkeypatch.setattr(qwen35, "_select_token", lambda model, prompt, token_id: (11, [10, 11]))
-    monkeypatch.setattr(qwen35, "Qwen35ParoResidentSession", FakeSession)
+    def read_generated_token_ids(self, count):
+        assert count == sum(self.bursts)
+        return [101 + step for step in range(count)]
 
+
+def _burst_output(monkeypatch, session, *, max_tokens, ignore_eos=False, cancellation_token=None):
     generator = qwen35.Qwen35ParoOneTokenGenerator(
-        model_path="/tmp/model",
-        weight_index=SimpleNamespace(),
-        model_plugin=SimpleNamespace(),
+        model_path="/tmp/model", weight_index=SimpleNamespace(), model_plugin=SimpleNamespace(),
     )
-    runner = object()
-    generator._runner = runner
+    monkeypatch.setattr(generator, "_get_session", lambda *args, **kwargs: session)
+    return generator._generate_one(
+        object(), (10, 11), max_tokens, ignore_eos=ignore_eos, kv_policy=None,
+        sampler_mode="greedy_fast", deadline_at=None, cancellation_token=cancellation_token,
+    )
 
-    out = generator.generate(_request(max_tokens=3))
 
-    assert out == ["ABC"]
-    assert calls == [
-        ("init", runner, 4096),
-        ("prefill_native", (10, 11), True),
-        ("step", 100, 2, True),
-        ("step", 101, 3, True),
-    ]
+@pytest.mark.parametrize("max_tokens", [2, 16, 17, 18, 50])
+def test_qwen35_paro_generator_replays_every_token_in_bursts(monkeypatch, max_tokens) -> None:
+    session = _BurstSession()
+    output = _burst_output(monkeypatch, session, max_tokens=max_tokens, ignore_eos=True)
+    assert list(output.generated_token_ids) == list(range(100, 100 + max_tokens))
+    assert sum(session.bursts) == max_tokens - 1 and max(session.bursts) <= qwen35._GREEDY_GRAPH_BURST
+    assert session.closed
+
+
+@pytest.mark.parametrize("end_token", [101, 116, 117, 120])
+def test_qwen35_paro_generator_stops_replaying_soon_after_the_end_token(monkeypatch, end_token) -> None:
+    session = _BurstSession(end_token)
+    output = _burst_output(monkeypatch, session, max_tokens=4096)
+    assert list(output.generated_token_ids) == list(range(100, end_token + 1))
+    assert output.finish_details.reason == "eos"
+    assert sum(session.bursts) < end_token - 100 + qwen35._GREEDY_GRAPH_BURST
+    assert session.closed
+
+
+def test_qwen35_paro_generator_can_be_cancelled_between_bursts(monkeypatch) -> None:
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+
+    token = GenerationCancellationToken()
+    session = _BurstSession(after_burst=token.cancel)
+    with pytest.raises(GenerationCancelled):
+        _burst_output(monkeypatch, session, max_tokens=4096, cancellation_token=token)
+    assert len(session.bursts) == 1 and session.closed
 
 
 def test_qwen35_paro_generator_allows_inert_greedy_filters(monkeypatch) -> None:

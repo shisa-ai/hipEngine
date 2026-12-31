@@ -105,8 +105,8 @@ def test_explicit_request_eos_stops_public_generator(monkeypatch, streaming, pro
         def prefill_native(self, tokens, *, sample=True):
             return Qwen35ParoAutoregressiveStepResult(token_id=7, token_text="EOS", logit=1.0)
 
-        def greedy_decode_graph_eligible(self):
-            return False
+        def capture_decode_graph(self, **kwargs):
+            raise AssertionError("decode continued past the explicit EOS")
 
         def step(self, *args, **kwargs):
             raise AssertionError("decode continued past the explicit EOS")
