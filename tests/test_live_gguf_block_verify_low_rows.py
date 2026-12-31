@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 MODEL = Path("/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
@@ -66,3 +67,54 @@ def test_block_verify_matches_serial_exact_below_conv_kernel(
             session._free_linear_state_snapshot(snap)
 
     assert not failures, "; ".join(failures)
+
+
+def test_block_verify_goes_on_past_1024_tokens(hip_test_target_arch: str) -> None:
+    """A block that ends beyond 1,023 tokens takes another attention route."""
+    try:
+        ctypes.CDLL("libamdhip64.so")
+    except OSError:
+        pytest.skip("HIP runtime is not available")
+
+    from hipengine.loading.gguf import GGUFReader
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+    from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+
+    text = (Path(__file__).parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(GGUFReader(MODEL).info).encode(text)[:1506]
+    with Qwen35GGUFResidentSession(MODEL, use_wmma_prefill=True, use_gemv_decode=True,
+                                   max_sequence_length=2048) as session:
+        for start in (1016, 1020, 1500):
+            session.reset()
+            session.prefill(tokens[:start], return_logits=False)
+            block = tokens[start:start + 6]
+            snapshot = session._linear_state_snapshot()
+            try:
+                want_result = session.verify_target_block_serial_exact(block)
+                session._restore_linear_state_snapshot(snapshot, position=start)
+                got_result = session.verify_target_block(
+                    block,
+                    bulk_attention_mode="bulk",
+                    require_logits=True,
+                    capture_lm_head_logits=True,
+                )
+            finally:
+                session._free_linear_state_snapshot(snapshot)
+            want = [int(t) for t in want_result.token_ids]
+            got = [int(t) for t in got_result.token_ids]
+            assert got_result.start_position == want_result.start_position == start
+            assert np.isfinite(got_result.hidden_seeds).all()
+            logits = got_result.lm_head_logits_f32
+            assert logits is not None
+            assert logits.ndim == 2 and logits.shape[0] == len(block)
+            assert logits.shape[1] == int(session.runner.vocab_size)
+            assert np.isfinite(logits).all()
+            for row, (got_token, want_token) in enumerate(zip(got, want)):
+                assert got_token == int(logits[row].argmax())
+                if got_token == want_token:
+                    continue
+                # Bulk prefill on gfx1100 uses F16 WMMA flash attention while
+                # serial-exact uses BF16 decode. A near-tie logit can flip; a
+                # wrong route shows up as a large margin, not a sub-0.5 gap.
+                gap = abs(float(logits[row, got_token]) - float(logits[row, want_token]))
+                assert gap <= 0.5, (start, row, got_token, want_token, gap)

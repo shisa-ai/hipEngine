@@ -47,9 +47,19 @@ class FractionalTextSession(MuseGlimmerResidentSession):
     def _decode_linears(self, x_ptr, in_features, items, *, waves, kw):
         self._block_linears(x_ptr, in_features, items, rows=1, kw=kw)
 
-    def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
+    def _block_linears(self, x_ptr, in_features, items, *, rows, kw,
+                       boundary=None, swiglu_out=None):
         # The norm output is shared by Q/K/V/gate or by FFN gate/up. The
         # workspace belongs to this group only; normed.ptr is reused by layers.
+        if boundary is not None:
+            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                muse_glimmer_add_rmsnorm_rmsnorm,
+            )
+            cfg = self.config
+            muse_glimmer_add_rmsnorm_rmsnorm(
+                *boundary, x_ptr, rows=rows, hidden_size=in_features,
+                post_eps=cfg.post_norm_eps, pre_eps=cfg.rms_eps, **kw,
+            )
         stream = kw.get('stream', 0)
         if rows * in_features * 4 > self._x.nbytes or any(rows * n * 4 > self._y.nbytes for _, _, n in items):
             raise ValueError('fractional projection exceeds the session scratch')
@@ -79,12 +89,16 @@ class FractionalDrafter(MuseGlimmerDFlashDrafter):
 
     _embedding = FractionalTextSession._embedding
 
-    def _linear(self, x, name, out, rows, inf, outf):
+    def _linear(self, x, name, out, rows, inf, outf,
+                f32_out=False, f32_in=False, *, verifier=None, prepared=False):
+        del f32_out, f32_in, verifier, prepared
         self._product(x, self._ptr(name), out, rows, inf, outf, runtime=self.runtime)
+        return False
 
     _inject_linear = _linear
 
-    def _project_head(self, tokens):
+    def _project_head(self, tokens, *, verifier=None):
+        del verifier
         self._product(self.normed.ptr, self.target_weights.ptr('output.weight'), self.logits_bf16.ptr,
                       tokens, self.config.n_embd, self.vocab_size, runtime=self.runtime)
 

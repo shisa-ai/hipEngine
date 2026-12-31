@@ -18,6 +18,7 @@ from hipengine.core.memory import DeviceBuffer, free, malloc
 from hipengine.core.tensor import Tensor
 from hipengine.speculative.accounting import speculative_output_accounting
 from hipengine.speculative.delegation import StagedAdapterDelegation
+from hipengine.speculative.prompt_lookup import PromptLookup
 from hipengine.dispatch import (
     BatchWidthGroup,
     NativeBatchWidthProfile,
@@ -89,6 +90,8 @@ def _prompt_ids(model_path: Path, prompt: PromptInput) -> tuple[int, ...]:
 
 
 _EXACT_HYBRID_C2_MAX_CONTEXT = 1023
+# Decode steps between two looks at the tokens, for an end token, a deadline or a cancellation.
+_GREEDY_GRAPH_BURST = 16
 
 
 def _exact_hybrid_c2_route_blockers(
@@ -1144,41 +1147,26 @@ class Qwen35ParoOneTokenGenerator:
         remaining = max_tokens - 1
         if remaining:
             raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-            graph_policy = getattr(session, "greedy_decode_graph_eligible", None)
-            graph_eligible = True if not callable(graph_policy) else bool(graph_policy())
-            if graph_eligible:
-                with session.capture_decode_graph(
-                    position=len(prompt_ids),
-                    steps_per_replay=1,
-                    max_replay_steps=remaining,
-                    record_steps=remaining,
-                ) as graph:
+            with session.capture_decode_graph(
+                position=len(prompt_ids),
+                steps_per_replay=1,
+                max_replay_steps=remaining,
+                record_steps=remaining,
+            ) as graph:
+                done = 0
+                while done < remaining:
                     raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-                    graph.replay(remaining)
-                    raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-                    token_ids = graph.read_generated_token_ids(remaining)
-                    raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-                for token_id in token_ids:
-                    generated_text.append(_decode_token_cached(session.tokenizer, token_id))
-                    generated_token_ids.append(int(token_id))
-                    if not ignore_eos and _is_eos(session.tokenizer, token_id, eos_token_id):
-                        break
-            else:
-                current_result = next_result
-                for offset in range(remaining):
-                    raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-                    current_result = session.step(
-                        current_result.token_id,
-                        position=len(prompt_ids) + offset,
-                        sample=True,
-                    )
-                    raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
-                    if current_result is None:
-                        raise RuntimeError("eager decode did not produce next-token logits")
-                    generated_text.append(current_result.token_text)
-                    generated_token_ids.append(int(current_result.token_id))
-                    if not ignore_eos and _is_eos(session.tokenizer, current_result.token_id, eos_token_id):
-                        break
+                    burst = min(_GREEDY_GRAPH_BURST, remaining - done)
+                    graph.replay(burst)
+                    token_ids = graph.read_generated_token_ids(done + burst)[done:]
+                    done += burst
+                    for token_id in token_ids:
+                        generated_text.append(_decode_token_cached(session.tokenizer, token_id))
+                        generated_token_ids.append(int(token_id))
+                        if not ignore_eos and _is_eos(session.tokenizer, token_id, eos_token_id):
+                            done = remaining
+                            break
+                raise_if_generation_deadline_expired(deadline_at, cancellation_token=cancellation_token)
         finish_details = _finish_details_for_tokens(
             session.tokenizer,
             generated_token_ids,
@@ -2343,6 +2331,7 @@ class _ParoResidentLoopRow:
     last_execution_path: str = "paro_resident_model_loop"
     decode_graph: Qwen35ParoDecodeGraph | None = None
     mtp2_candidate_budget: int = 0
+    prompt_lookup: PromptLookup | None = None
     mtp2_prompt_hidden_buffer: DeviceBuffer | None = None
     mtp2_cycles: int = 0
     mtp2_candidate_counts: list[int] = field(default_factory=list)
@@ -2750,6 +2739,10 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         if not commit:
             raise ValueError("PARO resident prefill requires commit=True")
         assert self._session is not None
+        # A prompt writes the token and the scratch that a recorded step reads. The request that
+        # recorded one goes on from its own state, step by step.
+        for row in self._rows.values():
+            self._close_decode_graph(row)
         for request_id, token_row in zip(work.request_ids, work.token_rows, strict=True):
             row = self._row(request_id)
             if row.model_slot is None:
@@ -3298,13 +3291,13 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         return (final_result,)
 
     def _try_greedy_graph(self, row: _ParoResidentLoopRow, position: int) -> bool:
-        # Only a dedicated slot can retain the device argmax between ticks.
-        # A verifier or another request can overwrite it and the captured scratch.
+        # The step reads the device argmax of the one before. A verifier or another request
+        # overwrites it and the captured scratch, so ``prefill_batch`` closes the graph.
         session = self._session
         assert session is not None
         if row.decode_graph is None:
             if (
-                self.capacity != 1 or row.model_slot != 0 or not row.native_prefill
+                len(self._rows) != 1 or row.model_slot != 0 or not row.native_prefill
                 or row.mtp2_requested_budget or row.mtp2_candidate_budget
             ):
                 return False
@@ -3339,6 +3332,12 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         row.last_execution_path = "paro_resident_greedy_graph"
         self._route_counts["graph_steps"] += 1
         return True
+
+    @staticmethod
+    def _close_decode_graph(row: _ParoResidentLoopRow) -> None:
+        graph, row.decode_graph = row.decode_graph, None
+        if graph is not None:
+            graph.close()
 
     def _step_greedy_rows(self, rows: Sequence[_ParoResidentLoopRow]) -> None:
         assert self._session is not None
@@ -3732,6 +3731,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
             "specdec2_mtp2_prompt_prime_ms": float(row.mtp2_prompt_prime_ms),
             "specdec2_mtp2_bulk_prompt_chunks": int(row.mtp2_bulk_prompt_chunks),
             "specdec2_mtp2_bulk_prompt_rows": int(row.mtp2_bulk_prompt_rows),
+            **({"prompt_lookup": row.prompt_lookup.diagnostics()} if row.prompt_lookup is not None else {}),
             "specdec2_mtp2_candidate_device_handoffs": int(
                 row.mtp2_candidate_device_handoffs
             ),
@@ -3745,9 +3745,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         slot = row.model_slot
         if slot is None:
             return
-        if row.decode_graph is not None:
-            row.decode_graph.close()
-            row.decode_graph = None
+        self._close_decode_graph(row)
         self._reset_session_slots((int(slot),))
         if int(slot) in self._available_model_slots:
             raise RuntimeError(f"PARO model slot {slot} was released twice")

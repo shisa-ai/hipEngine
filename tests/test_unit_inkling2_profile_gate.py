@@ -343,8 +343,9 @@ def test_route_metadata_requires_the_profile_and_the_routes_under_test():
     projection = SimpleNamespace(device_routes_enabled=lambda: True, _target_arch="gfx1100")
     model = SimpleNamespace(projection=projection, resident_decode=True, decode_graph=False)
     llm = SimpleNamespace(resolved_execution_profile="fast", execution_profile_fell_back_to_strict=False,
-                          execution_profile_manifest_sha256="m", backend="hip_gfx1100")
+                          execution_profile_manifest_sha256="m", backend="auto", resolved_backend="hip_gfx1100")
     route = gate._route_metadata(llm, model, gate.CANDIDATES["fast_resident"])
+    assert route["backend"] == "hip_gfx1100"
     assert route["routes"] == {"device_routes": True, "resident_decode": True, "decode_graph": False}
     assert route["target_arch"] == "gfx1100" and route["profile"] == "fast"
     with pytest.raises(gate.GateError, match="engaged"):

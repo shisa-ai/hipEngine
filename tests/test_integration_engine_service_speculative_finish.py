@@ -43,6 +43,23 @@ def test_speculative_default_eos_at_limit_preserves_finish_and_logprobs(count, b
         service.close()
 
 
+@pytest.mark.parametrize('prompt_tokens', [None, 0, 27])
+@pytest.mark.parametrize('stop', [False, True])
+def test_speculative_finish_preserves_the_provider_prompt_count(prompt_tokens, stop):
+    driver = EOSDriver(3)
+    driver.output = GenerationOutput(text='ABC', generated_token_ids=(10, 11, 12), prompt_tokens=prompt_tokens,
+                                     finish_details=FinishDetails(reason='length', length_limit=3))
+    service = EngineService(driver)
+    try:
+        request = replace(_request('image', max_tokens=3), stop_token_ids=(11,) if stop else ())
+        output, = service.generate_speculative_mtp_detailed(request)
+        assert output.generated_token_ids == ((10, 11) if stop else (10, 11, 12))
+        assert output.finish_details.reason == ('stop' if stop else 'length')
+        assert output.prompt_tokens == prompt_tokens
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize('controls', [dict(ignore_eos=True), dict(eos_token_id=8)])
 def test_normalization_keeps_request_eos_policy_and_sampler_metadata(controls):
     driver = EOSDriver(2)

@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1100-release/rates.json",
+  "artifact_key": "moe",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "moe",
+    "/models/gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf",
+    "moe.json"
+  ],
+  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "family": "qwen35",
+  "host": "gfx1100",
+  "id": "2026-12-31-gfx1100-release-moe",
+  "measured_at": "2026-12-31",
+  "model": "Qwen3.6-35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 91.71564106033739,
+      "median": 91.24493393569159,
+      "min": 90.78899493255817,
+      "relative_stdev": 0.0035841731744713228
+    },
+    "prefill_tok_s": {
+      "max": 2111.5029267334335,
+      "median": 2079.680385776615,
+      "min": 2064.751660646929,
+      "relative_stdev": 0.006853255348119772
+    },
+    "wall_s": {
+      "max": 1.657834216952324,
+      "median": 1.649021471006563,
+      "min": 1.6380993169732392,
+      "relative_stdev": 0.004024978977321661
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -461,8 +461,7 @@ budget controls, forced/suppressed tool controls, structured processors, custom
 EOS policy, non-BF16 KV, another provider, or another budget fail closed before
 resident target/drafter allocation. Token/string stops remain supported. The capabilities manifest
 reports this under `sampling.speculative`. Drafting is slower than plain
-decoding on this model, so it runs only when a request asks for it. Laguna
-serves at most 4,096 tokens of context, with or without drafting.
+decoding on this model, so it runs only when a request asks for it.
 
 ### Several models
 
@@ -671,7 +670,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 | Target | What to pass | Request limits |
 | --- | --- | --- |
 | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. For [images](#images-and-videos-with-qwen4-35b-and-flash-next), its own `mmproj` with `--vision-model`. |
-| [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` | The drafter serves one request at a time; others join the ordinary batch. |
+| [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` and `gfx1100` | The drafter serves up to four active requests at a time; wider batches use the ordinary batch. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | [Images in any message](#images-in-a-conversation), not audio. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |

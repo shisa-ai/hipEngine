@@ -86,12 +86,13 @@ def _sampling_state(request, prompt_ids, row_index=0):
     return row_sampling_state(request, prompt_ids, row_index=row_index)
 
 
-def _native_sampler_eligible(request, grammar, sampling_state) -> bool:
+def _native_sampler_eligible(request, grammar, sampling_state, *, resolved_plain=False) -> bool:
     """Whether an ordinary stochastic row can select on the native GPU sampler."""
     if grammar is not None or sampling_state is None:
         return False
-    if bool(getattr(request, "speculative_mtp", False)) or bool(
-        getattr(request, "speculative_mtp_automatic", False)
+    if not resolved_plain and (
+        bool(getattr(request, "speculative_mtp", False))
+        or bool(getattr(request, "speculative_mtp_automatic", False))
     ):
         return False
     if float(getattr(request, "temperature", 0.0)) <= 0.0:
@@ -118,12 +119,13 @@ def _native_sampler_params(request, tokenizer):
     return replace(request, eos_token_id=int(eos))
 
 
-def _native_grammar_eligible(request, grammar, sampling_state) -> bool:
+def _native_grammar_eligible(request, grammar, sampling_state, *, resolved_plain=False) -> bool:
     """Whether a grammar row can select on GPU without full-logits readback."""
     if grammar is None or sampling_state is None:
         return False
-    if bool(getattr(request, "speculative_mtp", False)) or bool(
-        getattr(request, "speculative_mtp_automatic", False)
+    if not resolved_plain and (
+        bool(getattr(request, "speculative_mtp", False))
+        or bool(getattr(request, "speculative_mtp_automatic", False))
     ):
         return False
     if getattr(sampling_state, "has_token_text_constraint", False):
@@ -1196,6 +1198,9 @@ class _Qwen4ExpServingRow:
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
+    # Registered budget kept for accounting after an automatic row switches to
+    # plain AR; mtp_budget itself becomes 0 on the resolved execution path.
+    mtp_accounting_budget: int = 0
     mtp_next_depth: int | None = None
     draft: Any | None = None
     mtp_steps: Any | None = None
@@ -1603,7 +1608,8 @@ class Qwen4ExpResidentServingRunner(
 
         if row.mtp_budget or row.mixed_mtp:
             return False
-        if not _native_sampler_eligible(row.request, row.grammar, row.sampling_state):
+        if not _native_sampler_eligible(
+            row.request, row.grammar, row.sampling_state, resolved_plain=True):
             return False
         if not callable(getattr(row.runner, "sample_native", None)):
             return False
@@ -1622,8 +1628,6 @@ class Qwen4ExpResidentServingRunner(
             and int(row.request.max_tokens) > 0
             and not row.mtp_budget
             and row.draft is None
-            and not bool(getattr(row.request, "speculative_mtp", False))
-            and not bool(getattr(row.request, "speculative_mtp_automatic", False))
             and len(row.prompt_ids) > MIN_COHORT_PREFIX_TOKENS
         )
 
@@ -1820,7 +1824,8 @@ class Qwen4ExpResidentServingRunner(
             row.prefill_started_at = time.perf_counter()
         native_grammar = (
             not row.mtp_budget
-            and _native_grammar_eligible(row.request, row.grammar, row.sampling_state)
+            and _native_grammar_eligible(
+                row.request, row.grammar, row.sampling_state, resolved_plain=True)
             and callable(getattr(row.runner, "sample_native_with_grammar", None))
         )
         native_sampling = (
@@ -1989,7 +1994,8 @@ class Qwen4ExpResidentServingRunner(
             if finish is None:
                 native_grammar = (
                     not row.mtp_budget
-                    and _native_grammar_eligible(row.request, row.grammar, row.sampling_state)
+                    and _native_grammar_eligible(
+                        row.request, row.grammar, row.sampling_state, resolved_plain=True)
                     and callable(getattr(row.runner, "sample_native_with_grammar", None))
                 )
                 step_kwargs = _qwen4_exp_compact_step_kwargs()

@@ -13699,6 +13699,10 @@ class Qwen4ExpGGUFResidentModelRunner:
         assert self.state is not None
         self.state.restore_device_snapshot(transaction.decode_state)
         self.adopt_prefix_cursor(transaction.position, transaction.ple_hash_states)
+        # A rollback invalidates any verify block whose rows or logits were
+        # produced after the snapshot.
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
         transaction.rolled_back = True
         transaction.close()
         if transaction.reusable_snapshot:
@@ -13779,9 +13783,18 @@ class Qwen4ExpGGUFResidentModelRunner:
             index.restore_count(position)
         self._ple_hash_states = dict(ple_hash_states)
         self.position = position
+        self._forget_pending_verify()
+
+    def _forget_pending_verify(self) -> None:
+        """The rows of a check that nobody committed describe a state that is gone."""
+
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
 
     def reset(self) -> None:
         self._require_open()
+        self._pending_verify_block = None
+        self._pending_verify_replay = False
         pending = getattr(self, "_pending_prefill_append", None)
         if pending is not None:
             context, steps, _ = pending
@@ -13806,6 +13819,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             index.reset()
         self._ple_hash_states = {}
         self.position = 0
+        self._forget_pending_verify()
         if self.prompt_rope is not None:
             self.read_images(None, None)
 
@@ -13932,6 +13946,46 @@ class Qwen4ExpGGUFResidentModelRunner:
             )
             self._native_sampler_workspace_obj = workspace
         return workspace
+
+    def sample_verify_row_native(
+        self,
+        row: int,
+        params: Any,
+        state: Any,
+        *,
+        grammar_mask_words: np.ndarray | None = None,
+        stream: int = 0,
+    ) -> Any:
+        """Sample one row of the pending state-row verify on the native sampler.
+
+        The verify logits stay on the device until the caller commits or
+        discards the block. Sampling a row advances only the supplied state;
+        the caller passes a private prefix state for each candidate row and
+        commits the live state only for rows it keeps.
+        """
+        if self.closed:
+            raise RuntimeError("Qwen4Exp resident runner is closed")
+        pending = self._pending_verify_block
+        if pending is None:
+            raise RuntimeError("no Qwen4Exp verify block is pending")
+        count = int(pending[3])
+        index = int(row)
+        if isinstance(row, bool) or not 0 <= index < count:
+            raise ValueError(f"verify row {row!r} is outside the pending {count} row(s)")
+        output = self.target_verify_output(count)
+        stride = int(self.config.vocab_size) * DType.FP32.itemsize
+        ptr = output.logits_rows.ptr + index * stride
+        workspace = self._native_sampler_workspace()
+        if grammar_mask_words is not None:
+            mask = np.ascontiguousarray(np.asarray(grammar_mask_words, dtype=np.uint32)).reshape(-1)
+            if mask.size == 0:
+                raise ValueError("grammar mask must be non-empty")
+            if int(mask.size) * 32 < int(self.config.vocab_size):
+                raise ValueError("grammar mask words do not cover the vocabulary")
+            return workspace.sample(
+                ptr, params, state, grammar_mask_words=mask, stream=int(stream)
+            )
+        return workspace.sample(ptr, params, state, stream=int(stream))
 
     def sample_native(
         self,

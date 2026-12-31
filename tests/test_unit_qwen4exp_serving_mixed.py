@@ -11,7 +11,7 @@ from hipengine.generation import qwen4_exp_serving_mixed as module
 from hipengine.generation.decode_groups import plan_decode_groups
 from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.generation.qwen4_exp_serving_mtp import _RequestRetired
-from hipengine.generation.sampling import RowSamplingState
+from hipengine.generation.sampling import RowSamplingState, select_token
 from hipengine.speculative import SpecCycleStage, SpecTransactionMode
 from hipengine.speculative.draft_policy import ChainPolicy
 from hipengine.speculative.provider import SpeculativeRequestSemantics
@@ -153,7 +153,8 @@ def test_drafters_beyond_the_memory_are_left_out(monkeypatch, serving):
 
 # -- one cycle ------------------------------------------------------------
 
-def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2):
+def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2,
+                   batch_cls=FakeBatchRunner):
     """Request 1 drafts 12, 13 after 11. Request 2 has no drafter and emits 17."""
 
     from hipengine.generation.qwen4_exp_gguf import _Qwen4ExpServingRow, _token_finish
@@ -170,8 +171,8 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     rows[0].mixed_mtp, rows[0].mtp_budget, rows[0].draft = True, 2, draft
     rows[0].drafts = RequestDrafts(draft, (1, 2), hidden=np.zeros(1), policy=policy)
     rows[1].request = replace(rows[1].request, max_tokens=ar_max_tokens)
-    batch = FakeBatchRunner(state_slots=slots, max_positions=64, check_rows=room,
-                            runtime=SimpleNamespace(device_synchronize=lambda: None))
+    batch = batch_cls(state_slots=slots, max_positions=64, check_rows=room,
+                      runtime=SimpleNamespace(device_synchronize=lambda: None))
     leases = {}
     for slot in range(slots):
         leases[slot + 1] = SimpleNamespace(slot=slot, owner=batch.admit(slot))
@@ -207,6 +208,86 @@ def test_a_cycle_checks_all_requests_in_one_pass():
     assert last['accepted_draft_tokens'] == [1, 0] and last['committed_input_rows'] == [2, 1]
     assert set(last['stages_ms']) == {'proposal', 'verify', 'acceptance_catchup', 'commit'}
     assert 0 <= sum(last['stages_ms'].values()) <= last['wall_ms']
+
+
+
+
+def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.draft.likely = 0.1
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 1
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert not row.mixed_mtp and row.mtp_budget == 0
+    assert row.draft is None and row.drafts is None
+    assert f.draft in f.native._available_drafts
+    assert row.next_result.token_id == 99 and row.mtp_rest_streak == 0
+
+
+def test_switching_to_plain_keeps_detailed_speculative_accounting():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    # A committed speculative cycle delivers tokens before the row rests.
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert row.mtp_budget == 2 and row.mixed_commits
+    delivered = len(row.generated_ids)
+
+    # The resting cycles then switch it to the plain AR path.
+    f.draft.likely = 0.1
+    row.drafts.pace._seen = 100
+    row.drafts.pace._accepted = 0
+    row.drafts.pace._rows = 300
+    row.drafts.pace._cost = 300
+    row.mtp_rest_streak = 1
+    f.plan.cycle_id = 2
+    f.native._execute_mixed_cycle(f.plan)
+    assert not row.mixed_mtp and row.mtp_budget == 0
+    assert row.mtp_accounting_budget == 2
+    telemetry = f.native._mixed_telemetry(row)
+    assert telemetry.decode_state.execution_path == "qwen4exp_shared_mtp_ar_target"
+    assert telemetry.diagnostics["candidate_budget"] == 2
+    assert telemetry.diagnostics["speculative_provider"] == "qwen4_exp_mtp"
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    assert block["requested_budget"] == 2
+    assert block["mtp_output_tokens"] > 0
+    assert block["cycles"] >= 2
+    assert block["first_fallback_position"] == delivered
+
+
+def test_an_explicit_mtp_request_never_switches_to_plain_when_resting():
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.draft.likely = 0.1
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 8
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert row.mixed_mtp and row.mtp_budget == 2 and row.draft is f.draft
 
 
 @pytest.mark.parametrize('truth,depth,tokens', [
@@ -486,3 +567,242 @@ def test_containment_refuses_a_device_fault_even_in_a_partial_wrapper():
     contain = module.Qwen4ExpServingMixed().contain_execution_failure
     assert contain(error, phase='speculative_cycle', request_ids=(1,), work_kind='verify_chain') is None
     assert contain(RuntimeError('unknown'), phase='decode', request_ids=(1,), work_kind='decode') is None
+
+class NativeFakeBatchRunner(FakeBatchRunner):
+    """Fake batch that exposes the native row sampler over the check's logits."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.native_rows = []
+        self._last_logits = None
+
+    def check(self, requests, *, taps=(), capture_logits=False, capture_hidden=False,
+              require_logits=False):
+        result = super().check(
+            requests, taps=taps, capture_logits=capture_logits,
+            capture_hidden=capture_hidden,
+        )
+        self._last_logits = result.logits
+        return result
+
+    def sample_native_row(self, row, params, state, *, grammar_mask_words=None):
+        self.native_rows.append(int(row))
+        return select_token(self._last_logits[int(row)], params, state)
+
+
+def test_mixed_cycle_draws_sampled_mtp_rows_on_native_sampler():
+    f = _cycle_fixture(batch_cls=NativeFakeBatchRunner)
+    f.rows[0].request = replace(f.rows[0].request, temperature=0.001)
+    f.rows[0].sampling_state = RowSamplingState(
+        prompt_tokens=(1, 2), seed=7, generated_tokens=[11],
+    )
+    result = f.native._execute_mixed_cycle(f.plan)
+    assert result.committed_output_ids == ((12, 29), (17,))
+    assert f.batch.native_rows == [0, 1]
+    assert [row.generated_ids for row in f.rows] == [[11, 12, 29], [11, 17]]
+
+
+
+def _switch_fixture_with_owner():
+    """A switch fixture over the real AR batch owner, with peer request 2 holding a slot."""
+
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchOwner
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy(), slots=2)
+    for slot in range(2):
+        if f.batch._owners[slot]:
+            f.batch.release(slot, f.batch._owners[slot])
+    owner = Qwen4ExpARBatchOwner(
+        batch_factory=lambda: f.batch, state_slots=2, max_positions=64,
+    )
+    for request_id in (1, 2):
+        owner.reserve(request_id, positions=8)
+        owner.import_prefilled(request_id, SimpleNamespace(position=2))
+    f.owner = owner
+    f.native._ar_batch = owner
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.draft.likely = 0.1
+    f.rows[0].drafts.pace._seen = 100
+    f.rows[0].drafts.pace._accepted = 0
+    f.rows[0].drafts.pace._rows = 300
+    f.rows[0].drafts.pace._cost = 300
+    f.rows[0].mtp_rest_streak = 1
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    return f
+
+
+def test_switching_reports_actual_target_cursor_advance_and_route():
+    f = _switch_fixture_with_owner()
+    slot = f.owner.lease(1)[0]
+    before = f.batch.position(slot)
+    result = f.native._execute_mixed_cycle(f.plan)
+    after = f.batch.position(slot)
+    row = f.rows[0]
+    assert result.accept_result.target_cursor_deltas == (after - before,)
+    assert after - before == len(result.committed_output_ids[0]) + 1
+    assert row.mtp_accounting_budget == 2
+    assert row.next_result is not None
+    telemetry = f.native._mixed_telemetry(row)
+    assert telemetry.decode_state.execution_path == "qwen4exp_shared_mtp_ar_target"
+    assert telemetry.diagnostics["candidate_budget"] == 2
+    switch_position = row.mixed_plain_switch_position
+    assert switch_position == len(row.generated_ids)
+    row.generated_ids.append(int(row.next_result.token_id))
+    telemetry = f.native._mixed_telemetry(row)
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    # No speculative output was delivered in this fixture, so the ledger does
+    # not invent a fallback position; the permanent switch is separate.
+    assert block["first_fallback_position"] is None
+    assert telemetry.diagnostics["plain_switch_position"] == switch_position
+
+
+def test_switching_keeps_the_earliest_fallback_position():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    # A committed speculative cycle delivers tokens before the row rests.
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    delivered = len(row.generated_ids)
+    f.draft.likely = 0.1
+    row.drafts.pace._seen = 100
+    row.drafts.pace._accepted = 0
+    row.drafts.pace._rows = 300
+    row.drafts.pace._cost = 300
+    # The first resting cycle emits a depth-zero token and establishes the
+    # first fallback position; the next resting cycle retires the drafter.
+    f.plan.cycle_id = 2
+    f.native._execute_mixed_cycle(f.plan)
+    assert row.mixed_mtp and row.mtp_rest_streak == 1
+    f.plan.cycle_id = 3
+    f.native._execute_mixed_cycle(f.plan)
+    assert not row.mixed_mtp
+    row.generated_ids.append(int(row.next_result.token_id))
+    telemetry = f.native._mixed_telemetry(row)
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    assert block["first_fallback_position"] == delivered
+    assert telemetry.diagnostics["plain_switch_position"] == row.mixed_plain_switch_position
+    assert telemetry.diagnostics["plain_switch_position"] > delivered
+
+
+@pytest.mark.parametrize("failure", ["before", "during", "after"])
+def test_switch_handoff_failures_retire_only_the_switching_row(failure):
+    f = _switch_fixture_with_owner()
+    original_step = f.owner.step
+    if failure == "before":
+        f.owner.step = lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("handoff precheck failed"))
+    elif failure == "during":
+        f.batch.fail_next_step = RuntimeError("handoff step failed")
+    else:
+        f.native._release_mtp = lambda row: (_ for _ in ()).throw(
+            RuntimeError("handoff release failed"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    contained = f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    )
+    assert contained is not None
+    assert contained.request_ids == (1,)
+    assert f.owner.failure is None
+    assert f.owner.owns(2)
+    if failure == "during":
+        assert not f.owner.owns(1)
+    f.owner.step = original_step
+    decoded = f.owner.step([(2, 5)], capture_logits=False)
+    assert decoded[2].token_id == 5 + FakeBatchRunner.token_bias * 2
+
+
+def test_switch_handoff_device_fault_stays_fatal():
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = HipError(700, "device fault")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None
+
+
+def test_switch_handoff_release_failure_refuses_containment():
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
+
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    f.batch.fail_next_release = RuntimeError("slot release failed")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    step_error = caught.value.cause
+    assert isinstance(step_error, Qwen4ExpARBatchStepError)
+    assert not step_error.contained and step_error.cleanup_error is not None
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None and "release of slot" in f.owner.failure
+    assert f.owner.owns(2)
+
+
+def test_switch_handoff_synchronization_failure_refuses_containment():
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    f.batch.runtime.device_synchronize = lambda: (_ for _ in ()).throw(
+        RuntimeError("handoff synchronization failed"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None and "synchronization failed" in f.owner.failure
+
+
+@pytest.mark.parametrize("cleanup", ["release", "synchronize"])
+def test_switch_handoff_hip_fault_during_cleanup_stays_fatal(cleanup):
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    if cleanup == "release":
+        f.batch.fail_next_release = HipError(700, "cleanup release fault")
+    else:
+        f.batch.runtime.device_synchronize = lambda: (_ for _ in ()).throw(
+            HipError(700, "cleanup synchronization fault"))
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    assert caught.value.mutation == "unknown"
+    assert f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    ) is None
+    assert f.owner.failure is not None
+
+
+def test_switch_handoff_retirement_allows_released_slot_reuse():
+    from hipengine.generation.qwen4_exp_ar_batch import Qwen4ExpARBatchStepError
+
+    f = _switch_fixture_with_owner()
+    f.batch.fail_next_step = RuntimeError("handoff step failed")
+    with pytest.raises(module.Qwen4ExpMixedCycleError) as caught:
+        f.native._execute_mixed_cycle(f.plan)
+    step_error = caught.value.cause
+    assert isinstance(step_error, Qwen4ExpARBatchStepError)
+    assert step_error.contained and step_error.cleanup_error is None
+    assert "unrelated batch slots remain available" in str(step_error)
+    contained = f.native.contain_execution_failure(
+        caught.value, phase="speculative_cycle", request_ids=(1,), work_kind="verify_chain",
+    )
+    assert contained is not None and contained.request_ids == (1,)
+    assert not f.owner.owns(1) and f.owner.owns(2)
+    assert f.owner.failure is None
+    assert f.owner.reserve(3, positions=8) == 0
+    f.owner.import_prefilled(3, SimpleNamespace(position=2))
+    decoded = f.owner.step([(3, 5)], capture_logits=False)
+    assert decoded[3].token_id == 5 + FakeBatchRunner.token_bias

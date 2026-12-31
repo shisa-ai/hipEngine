@@ -793,6 +793,50 @@ def test_native_sampler_row_is_invalidated_by_a_speculative_check(monkeypatch) -
     assert runner.sample_native_row(0, "params", "state").token_id == 5
 
 
+def test_native_sampler_row_reads_only_a_pending_explicit_verification_block(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+    runner.check([(0, owners[0], [7, 8])], require_logits=True)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+    assert runner.sample_native_row(1, "params", "state").token_id == 5
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(2, "params", "state")
+    runner.commit_check((1,))
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(1, "params", "state")
+    runner.check([(0, owners[0], [7, 8])], require_logits=True)
+    assert runner.sample_native_row(1, "params", "state").token_id == 5
+    runner.discard_check()
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+
+
+def test_native_sampler_row_is_cleared_by_commit_failure_and_reset(monkeypatch) -> None:
+    runner, _, owners = _checking_runner(monkeypatch)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args: SimpleNamespace(token_id=5),
+    )
+    runner.check([(0, owners[0], [7, 8])], require_logits=True)
+    runner._check.fail = True
+    with pytest.raises(RuntimeError, match="copy failed"):
+        runner.commit_check((1,))
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+    runner.release(0, owners[0])
+    owner = runner.admit(0)
+    runner.check([(0, owner, [7, 8])], require_logits=True)
+    with pytest.raises(RuntimeError, match="waits for its commit"):
+        runner.reset_slot(0, owner)
+    assert runner.sample_native_row(0, "params", "state").token_id == 5
+    runner.discard_check()
+    with pytest.raises(ValueError, match="outside the last step"):
+        runner.sample_native_row(0, "params", "state")
+
+
 def test_a_step_plans_and_keeps_one_recurrent_update_per_row(monkeypatch) -> None:
     _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=3)

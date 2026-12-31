@@ -170,10 +170,14 @@ def test_qwen4_exp_device_transaction_rolls_back_all_owned_cursors() -> None:
 
     runner.position = 11
     runner._ple_hash_states = {2: "after"}
+    runner._pending_verify_block = ((10, 11), 7, {1: "before"}, 2)
+    runner._pending_verify_replay = True
     runner.rollback_device_transaction(transaction)
 
     assert runner.position == 7
     assert runner._ple_hash_states == {1: "before"}
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
     assert runner.state.restored == [transaction.decode_state]
     assert [row.positions for row in runner.attention_states] == [[6], [6]]
     assert [row.counts for row in runner.index_states] == [[7], [7]]
@@ -615,3 +619,137 @@ def test_qwen4_exp_device_transaction_commit_keeps_current_state() -> None:
     assert transaction.closed
     with pytest.raises(RuntimeError, match="already finalized"):
         runner.commit_device_transaction(transaction)
+
+
+def test_failed_native_verify_sampling_rolls_back_and_allows_reuse(monkeypatch) -> None:
+    from contextlib import nullcontext
+    import ctypes
+
+    runner = _runner()
+    runner.closed = False
+    runner.config = SimpleNamespace(vocab_size=128)
+    runner._pending_verify_block = ((10, 11, 12), 7, {1: "before"}, 3)
+    runner._pending_verify_replay = True
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("sampler failed")),
+    )
+    runner.target_verify_output = lambda count: SimpleNamespace(
+        logits_rows=DeviceBuffer(0x1000, count * 128 * 4),
+    )
+    transaction = runner.begin_device_transaction()
+    runner.position = 10
+    with pytest.raises(RuntimeError, match="sampler failed"):
+        runner.sample_verify_row_native(0, "params", "state")
+    assert runner._pending_verify_block is not None
+    runner.rollback_device_transaction(transaction)
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    assert runner.position == 7
+    # The restored runner can establish and sample a subsequent verification
+    # through the normal verification path, without restoring pending state by
+    # hand.
+    plane = SimpleNamespace(ptr=0x3000, nbytes=32)
+    runner.state = SimpleNamespace(ple_conv=plane)
+    runner.config = SimpleNamespace(
+        residual_width=8, hidden_size=8, vocab_size=128,
+        residual_branch_count=1, residual_low_rank=1,
+    )
+    runner.mixed_taps = None
+    runner.gr_wave_scale = False
+    runner.gr_wide = False
+    runner.gr_dpp_reduction = False
+    runner.gr_iu8_policy = None
+    runner.runtime = SimpleNamespace(memcpy_async=lambda *args: None)
+    runner._ple_hash_states = {}
+    runner._shared_position_context = None
+    runner._shared_position_context_host = None
+    runner.gdn_bindings = {}
+    runner.backend = "hip_gfx1151"
+    runner.resident = SimpleNamespace(
+        weight=lambda name: SimpleNamespace(
+            allocation=lambda stage: SimpleNamespace(tensor=SimpleNamespace(ptr=0x4000)),
+        )
+    )
+    runner._verify_rows_workspace = lambda count, *, replay: {
+        "ple_conv": plane,
+        "argmax_ids": DeviceBuffer(0x5000, count * 4),
+        "argmax_values": DeviceBuffer(0x5100, count * 16),
+        "argmax_blocks": DeviceBuffer(0x5200, count * 4),
+    }
+    runner._state_row_strides = lambda: (1, 1)
+    runner._verify_replay_records_available = lambda: False
+    runner._verify_replay = None
+    runner.target_verify_output = lambda count: SimpleNamespace(
+        logits_rows=DeviceBuffer(0x6000, count * 128 * 4),
+        head_scratch=SimpleNamespace(ptr=0x6100),
+    )
+    runner._prefill_chunk = lambda tokens, **kwargs: (0x7000, None)
+    monkeypatch.setattr(runner_module, "_qwen4_exp_q8_tile_scope", lambda owner: nullcontext())
+    monkeypatch.setattr(runner_module, "small_block_kernels", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(
+        runner_module, "run_qwen4_exp_gr_read",
+        lambda *args, **kwargs: SimpleNamespace(mixed=SimpleNamespace(ptr=0x8000)),
+    )
+    monkeypatch.setattr(runner_module, "launch_qwen4_exp_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner_module, "argmax_f32_rows_i32", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runner_module, "copy_device_to_host",
+        lambda dst, src, nbytes, *, runtime=None: ctypes.memmove(
+            int(dst), np.array([5, 6, 7], dtype=np.int32).ctypes.data, int(nbytes)
+        ),
+    )
+    result = runner.verify_target_block_state_rows((20, 21, 22))
+    assert result.token_ids == (5, 6, 7)
+    assert runner._pending_verify_block == ((20, 21, 22), 7, {}, 3)
+    runner._native_sampler_workspace_obj = SimpleNamespace(
+        sample=lambda *args, **kwargs: SimpleNamespace(token_id=5),
+    )
+    assert runner.sample_verify_row_native(1, "params", "state").token_id == 5
+    runner.commit_target_block_rows(3)
+    assert runner._pending_verify_block is None
+
+
+def test_reset_clears_a_pending_verify_block() -> None:
+    runner = _runner()
+    runner.state = SimpleNamespace(zero=lambda: None)
+    runner.attention_states = ()
+    runner.index_states = ()
+    runner._pending_prefill_append = None
+    runner._pending_verify_block = ((10, 11), 7, {1: "before"}, 2)
+    runner._pending_verify_replay = True
+    runner.position = 9
+    runner._ple_hash_states = {1: "after"}
+
+    runner.reset()
+
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    assert runner.position == 0
+    assert runner._ple_hash_states == {}
+
+
+@pytest.mark.parametrize("way", ["rollback", "restore", "reset"])
+def test_a_check_that_failed_before_its_commit_does_not_block_the_next_request(uploads, way) -> None:
+    # Whoever draws the tokens can raise between a check and its commit.
+    runner = _cursor_runner(states=2)
+    runner.bounded_kv_reset = True
+    runner.state.zero = lambda: None
+    for attention in runner.attention_states:
+        attention.clear_written_cache = lambda: None
+    for index in runner.index_states:
+        index.reset = lambda index=index: index.restore_count(0)
+    transaction = runner.begin_device_transaction()
+    runner._pending_verify_block = ((10, 11), int(runner.position), {}, 2)
+    runner._pending_verify_replay = True
+    if way == "rollback":
+        runner.rollback_device_transaction(transaction)
+    elif way == "restore":
+        runner.adopt_prefix_cursor(3, {})  # What ``restore`` does with a snapshot's cursor.
+    else:
+        runner.reset()
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+    with pytest.raises(RuntimeError, match="no Qwen4Exp verify block is pending"):
+        runner.commit_target_block_rows(1)
+    with pytest.raises(ValueError, match="needs 2..8 rows"):  # Past the check for a pending block.
+        runner._verify_state_rows([1])

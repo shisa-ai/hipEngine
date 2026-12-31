@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.dtype import DType
+from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
 from hipengine.core.hipblaslt import (
     HIPBLASLT_MATRIX_LAYOUT_ORDER,
     HIPBLASLT_MATMUL_DESC_TRANSA,
@@ -18,6 +19,7 @@ from hipengine.core.hipblaslt import (
     HipblasLtHeuristicResult,
 )
 from hipengine.core.memory import DeviceBuffer, free, malloc
+from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.attention.laguna_kv import (
     laguna_dense_initial_attention_tile_merge_f32,
     laguna_dense_initial_cache_block_bf16_to_f32_spans,
@@ -41,6 +43,8 @@ _MAX_Q_HEADS = 72
 _KV_HEADS = 8
 _HEAD_DIM = 128
 _WIDE_QUERY_ROWS = (128, 256, 512, 1024, 2048)
+# The blocked route takes this many rows at once, tile by tile.
+_MAX_BLOCKED_ROWS = 2048
 
 # Best zero-workspace heuristic indices from the bounded gfx1151 F32
 # contraction screen. Keys are (query heads, context, QK/PV).
@@ -392,19 +396,23 @@ class LagunaAttentionHipblasLt:
             self.value_f32 = self._allocate(
                 scratch_context * _KV_HEADS * _HEAD_DIM * 4
             )
+            if self.block_context is not None:
+                # Padded keys keep an old value and get no weight. It must be finite.
+                self.runtime.memset(self.value_f32.ptr, 0, self.value_f32.nbytes)
             self.scores_f32 = self._allocate(
                 self.max_q_heads * self.query_rows * scratch_context * 4
             )
+            tile_rows = self.max_q_heads * self.query_rows
+            blocked_rows = self.max_q_heads * _MAX_BLOCKED_ROWS
             self.head_major_f32 = (
                 self._allocate(
-                    self.max_q_heads * self.query_rows * _HEAD_DIM * 4
+                    (tile_rows if self.block_context is None else blocked_rows) * _HEAD_DIM * 4
                 )
                 if self.packed_queries
                 else None
             )
-            blocked_rows = self.max_q_heads * self.query_rows
             self.tile_output_f32 = (
-                self._allocate(blocked_rows * _HEAD_DIM * 4)
+                self._allocate(tile_rows * _HEAD_DIM * 4)
                 if self.block_context is not None
                 else None
             )
@@ -424,7 +432,7 @@ class LagunaAttentionHipblasLt:
                 else None
             )
             self.merge_scales_f32 = (
-                self._allocate(blocked_rows * 2 * 4)
+                self._allocate(tile_rows * 2 * 4)
                 if self.block_context is not None
                 else None
             )
@@ -473,10 +481,14 @@ class LagunaAttentionHipblasLt:
                 head_dim=head_dim,
             )
         context = int(start_position) + int(rows)
+        fits = (
+            0 < int(rows) <= _MAX_BLOCKED_ROWS and int(start_position) >= 0
+            if self.block_context is not None  # It pads rows and keys to whole tiles.
+            else int(rows) == self.query_rows and context >= _ROWS and context % _ROWS == 0
+        )
         return (
-            int(rows) == self.query_rows
-            and _ROWS <= context <= self.max_context
-            and context % _ROWS == 0
+            fits
+            and context <= self.max_context
             and int(num_q_heads) in {48, 72}
             and int(num_q_heads) <= self.max_q_heads
             and int(num_kv_heads) == _KV_HEADS
@@ -790,110 +802,89 @@ class LagunaAttentionHipblasLt:
         assert self.row_max_f32 is not None
         assert self.row_sum_f32 is not None
         assert self.merge_scales_f32 is not None
+        assert spans.row_positions is not None
         q_heads = int(num_q_heads)
         context = int(start_position) + int(rows)
-        query_head_major_ptr = int(query_ptr)
-        if not query_is_packed:
-            query_head_major_ptr = self.head_major_f32.ptr
-            laguna_dense_initial_query_head_transpose_f32(
-                query_ptr,
-                query_head_major_ptr,
-                rows,
-                q_heads,
-                head_dim,
-                to_head_major=True,
-                stream=stream,
-                library=kv_library,
-                runtime=self.runtime,
+        width = self.query_rows
+        if int(rows) != width and (query_is_packed or not unpack_output):
+            raise ValueError("packed Laguna attention rows must fill one tile")
+        common = dict(stream=stream, library=kv_library, runtime=self.runtime)
+        row_bytes = q_heads * head_dim * 4
+        tiles = []
+        for first in range(0, int(rows), width):
+            offset = first * row_bytes
+            packed_query = int(query_ptr)
+            if not query_is_packed:
+                packed_query = self.head_major_f32.ptr + offset
+                rows_ptr = query_ptr + offset
+                if int(rows) - first < width:
+                    # A transpose takes a whole tile, and the caller has no rows beyond its own.
+                    rows_ptr = self.tile_output_f32.ptr
+                    self.runtime.memcpy_async(
+                        rows_ptr, query_ptr + offset, (int(rows) - first) * row_bytes,
+                        HipMemcpyKind.DEVICE_TO_DEVICE, stream,
+                    )
+                laguna_dense_initial_query_head_transpose_f32(
+                    rows_ptr, packed_query, width, q_heads, head_dim,
+                    to_head_major=True, **common,
+                )
+            positions = Tensor.from_handle(
+                spans.row_positions.ptr + first * 8, (1,), DType.INT64, spans.row_positions.device)
+            tiles.append((first, offset, packed_query, replace(spans, row_positions=positions)))
+        widen = (
+            laguna_dense_initial_contiguous_cache_block_bf16_to_f32_spans
+            if dense_contiguous_cache
+            else laguna_dense_initial_cache_block_bf16_to_f32_spans
+        )
+        for key_start in range(0, context, self.block_context):
+            count = min(self.block_context, context - key_start)
+            widen(
+                key_cache_ptr, value_cache_ptr, self.key_f32.ptr, self.value_f32.ptr,
+                spans, key_start, count, context, num_kv_heads, head_dim, **common,
             )
-        for tile_start in range(0, context, self.block_context):
-            tile_count = min(self.block_context, context - tile_start)
-            first_tile = tile_start == 0
-            final_tile = tile_start + tile_count == context
-            cache_widen = (
-                laguna_dense_initial_contiguous_cache_block_bf16_to_f32_spans
-                if dense_contiguous_cache
-                else laguna_dense_initial_cache_block_bf16_to_f32_spans
-            )
-            cache_widen(
-                key_cache_ptr,
-                value_cache_ptr,
-                self.key_f32.ptr,
-                self.value_f32.ptr,
-                spans,
-                tile_start,
-                tile_count,
-                context,
-                num_kv_heads,
-                head_dim,
-                stream=stream,
-                library=kv_library,
-                runtime=self.runtime,
-            )
-            problems = self._problem(q_heads, tile_count)
-            problems.qk.launch(
-                self.key_f32.ptr,
-                query_head_major_ptr,
-                self.scores_f32.ptr,
-                stream=stream,
-                algorithm_index=qk_algorithm_index,
-            )
-            laguna_dense_initial_causal_softmax_tile_wave_rows_f32_spans(
-                self.scores_f32.ptr,
-                self.row_max_f32.ptr,
-                self.row_sum_f32.ptr,
-                self.merge_scales_f32.ptr,
-                spans,
-                rows,
-                tile_start,
-                tile_count,
-                context,
-                q_heads,
-                start_position,
-                scale,
-                stream=stream,
-                library=kv_library,
-                runtime=self.runtime,
-            )
-            problems.pv.launch(
-                self.value_f32.ptr,
-                self.scores_f32.ptr,
-                self.tile_output_f32.ptr,
-                stream=stream,
-                algorithm_index=pv_algorithm_index,
-            )
-            final_output_ptr = (
-                self.accum_head_major_f32.ptr
-                if unpack_output
-                else int(out_ptr)
-            )
-            laguna_dense_initial_attention_tile_merge_f32(
-                self.accum_head_major_f32.ptr,
-                self.tile_output_f32.ptr,
-                final_output_ptr,
-                self.row_sum_f32.ptr,
-                self.merge_scales_f32.ptr,
-                rows,
-                q_heads,
-                head_dim,
-                first_tile=first_tile,
-                final_tile=final_tile,
-                stream=stream,
-                library=kv_library,
-                runtime=self.runtime,
-            )
+            for first, offset, packed_query, tile_spans in tiles:
+                end = min(int(start_position) + first + width, context)
+                if key_start >= end:
+                    continue  # No row of this tile sees these keys yet.
+                keys = -(-min(count, end - key_start) // _ROWS) * _ROWS
+                problems = self._problem(q_heads, keys)
+                problems.qk.launch(
+                    self.key_f32.ptr, packed_query, self.scores_f32.ptr,
+                    stream=stream, algorithm_index=qk_algorithm_index,
+                )
+                row_max = self.row_max_f32.ptr + first * q_heads * 4
+                row_sum = self.row_sum_f32.ptr + first * q_heads * 4
+                laguna_dense_initial_causal_softmax_tile_wave_rows_f32_spans(
+                    self.scores_f32.ptr, row_max, row_sum, self.merge_scales_f32.ptr,
+                    tile_spans, width, key_start, keys, end, q_heads,
+                    int(start_position) + first, scale, **common,
+                )
+                problems.pv.launch(
+                    self.value_f32.ptr, self.scores_f32.ptr, self.tile_output_f32.ptr,
+                    stream=stream, algorithm_index=pv_algorithm_index,
+                )
+                accumulated = self.accum_head_major_f32.ptr + offset
+                laguna_dense_initial_attention_tile_merge_f32(
+                    accumulated, self.tile_output_f32.ptr,
+                    accumulated if unpack_output else int(out_ptr),
+                    row_sum, self.merge_scales_f32.ptr, width, q_heads, head_dim,
+                    first_tile=key_start == 0,
+                    final_tile=key_start + self.block_context >= end,
+                    **common,
+                )
         if unpack_output:
-            laguna_dense_initial_query_head_transpose_f32(
-                self.accum_head_major_f32.ptr,
-                out_ptr,
-                rows,
-                q_heads,
-                head_dim,
-                to_head_major=False,
-                stream=stream,
-                library=kv_library,
-                runtime=self.runtime,
-            )
+            for first, offset, _, _ in tiles:
+                partial = int(rows) - first < width
+                laguna_dense_initial_query_head_transpose_f32(
+                    self.accum_head_major_f32.ptr + offset,
+                    self.tile_output_f32.ptr if partial else out_ptr + offset,
+                    width, q_heads, head_dim, to_head_major=False, **common,
+                )
+                if partial:
+                    self.runtime.memcpy_async(
+                        out_ptr + offset, self.tile_output_f32.ptr, (int(rows) - first) * row_bytes,
+                        HipMemcpyKind.DEVICE_TO_DEVICE, stream,
+                    )
 
     def algorithm_counts(
         self,

@@ -132,6 +132,7 @@ class FakeBatchRunner:
         self.step_calls = []
         self.fail_next_step = None
         self.fail_next_import = None
+        self.fail_next_release = None
         self.fail_next_close = None
         # Deliberate post-step corruption: "short_tokens", "nan_logits",
         # "no_logits" or "wrong_logits_rows". The step still advances state, the
@@ -319,6 +320,9 @@ class FakeBatchRunner:
             raise RuntimeError(
                 f"slot {parsed} is owned by request {self._owners[parsed]}, not {owner}"
             )
+        if self.fail_next_release is not None:
+            error, self.fail_next_release = self.fail_next_release, None
+            raise error
         self._owners[parsed] = 0
         self._positions[parsed] = 0
         self._held[parsed] = 0

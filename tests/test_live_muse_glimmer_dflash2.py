@@ -1,16 +1,18 @@
 """Live tier: Muse Glimmer 1.5 DFlash2 exactness, acceptance, and public surface.
 
-Requires ROCm + the local 1.5 target/draft artifacts. Greedy speculative output
-must equal true AR token-for-token; the selector must actually propose accepted
-tokens (not a silent AR fallback).
+Requires ROCm + the local 1.5 target/draft artifacts. Exact verification must
+match true AR token-for-token. Fast greedy tests check the INT8 path, repeated
+outputs, cache isolation and the return to exact target draws.
 """
 
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
+from dataclasses import replace
 
 import pytest
+
+from tests.support.muse_glimmer_artifacts import DRAFT_15 as DRAFT, TARGET_15 as TARGET
 
 try:
     ctypes.CDLL("libamdhip64.so")
@@ -20,12 +22,6 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-TARGET = Path(
-    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
-)
-DRAFT = Path(
-    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
-)
 PROMPT = "The capital of France is"
 MAX_TOKENS = 24
 
@@ -76,15 +72,17 @@ def _request(prompt: str | tuple[int, ...], max_tokens: int = MAX_TOKENS):
 def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
     gen, provider = generator
     ar = gen.generate_detailed(_request(PROMPT))[0]
+    before = replace(provider.counters)
     spec = gen.generate_speculative_detailed(_request(PROMPT))[0]
     assert spec.generated_token_ids == ar.generated_token_ids
     assert spec.text == ar.text
     assert spec.generated_token_ids[0] == 13796  # " Paris"
+    # The country names change before the phrase is long enough for lookup.
+    # The verbatim sequence test below checks accepted copies separately.
     counters = provider.counters
-    assert counters.proposed > 0
-    assert counters.accepted > 0
-    # This continuation repeats: lookup replaces neural drafts on copy hits.
-    assert counters.lookup_accepted > 0
+    assert counters.draft_forwards > before.draft_forwards
+    assert counters.proposed > before.proposed
+    assert counters.accepted - before.accepted > counters.lookup_accepted - before.lookup_accepted
     print(
         f"\nDFlash2 1.5 economics: accepted {counters.accepted}/{counters.proposed} "
         f"({counters.accepted / counters.proposed:.1%}), committed {counters.committed}, "
@@ -274,8 +272,6 @@ def test_tree_commit_skips_siblings_and_resumes(generator):
 
 
 def test_tree_stops_and_repeated_requests_match_ar(generator):
-    from dataclasses import replace
-
     gen, provider = generator
     req = _request('Explain why the sky is blue in simple terms.', 48)
     expected = gen.generate_detailed(req)[0].generated_token_ids
@@ -294,8 +290,6 @@ def test_tree_stops_and_repeated_requests_match_ar(generator):
 
 
 def test_seeded_target_draws_survive_rejections_stops_and_reuse(generator):
-    from dataclasses import replace
-
     gen, provider = generator
     req = replace(_request(PROMPT, 37), temperature=.75, top_p=.95, min_p=.03, top_k=32,
                   seed=42, repetition_penalty=1.1, presence_penalty=.3, frequency_penalty=.1)
@@ -313,7 +307,6 @@ def test_seeded_target_draws_survive_rejections_stops_and_reuse(generator):
 
 @pytest.mark.parametrize('drafting', [False, True])
 def test_prefill_cancellation_stops_between_chunks_and_recovers(generator, monkeypatch, drafting):
-    from dataclasses import replace
     from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
 
     gen, provider = generator
@@ -350,8 +343,6 @@ def test_copy_lookup_is_verified_and_request_local(generator):
     source = " ".join(f"item_{i:03d}" for i in range(40))
     request = _request(f"Repeat the following sequence verbatim:\n{source}\n\nSequence:\n", 96)
     ar = gen.generate_detailed(request)[0]
-    from dataclasses import replace
-
     before = replace(provider.counters)
     spec = gen.generate_speculative_detailed(request)[0]
     assert spec.generated_token_ids == ar.generated_token_ids
@@ -417,10 +408,12 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
     from contextlib import closing
     from hipengine import LLM, SamplingParams
 
-    if hip_test_target_arch != 'gfx1100' or not TARGET.exists() or not DRAFT.exists():
-        pytest.skip('requires gfx1100 and local Glimmer 1.5 target and draft')
+    if not TARGET.is_file() or not DRAFT.is_file():
+        pytest.skip('requires local Glimmer 1.5 target and draft')
+    if profile == 'production' and hip_test_target_arch != 'gfx1100':
+        pytest.skip('production verifies exactly on this GPU')
     monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
-    with closing(LLM(str(TARGET), backend='hip_gfx1100', execution_profile=profile,
+    with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile=profile,
                      speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
         assert llm.resolved_execution_profile == profile
         gen = llm._get_text_generator()
@@ -434,7 +427,11 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=35)
         ids = tuple(gen.tokenize(PROMPT))
         ordinary, = llm.generate_detailed([ids], params)
-        from dataclasses import replace
+        ar_graph = session._graph_exec
+        ar_context = session._graph_context
+        if hip_test_target_arch == 'gfx1151':
+            assert ar_graph.name == 'pm4' and ar_graph.context_owner is ar_context
+            assert ar_graph.launches == params.max_tokens - 1
         from hipengine.runtime.muse_glimmer import UniformVerifier
 
         drafter = gen._speculative_provider._ensure_drafter()
@@ -573,7 +570,7 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
         assert tuple(session.history) == ids and drafter.context_length == len(ids)
         key = (16, tuple(drafter.config.target_layers), 'uniform_int8', 'tree')
         cold = session._verify_graph_exec[key]
-        assert cold.name == 'hipgraph' and session._graph_context is None
+        assert cold.name == 'hipgraph' and session._graph_context is ar_context
         assert cold.launches == provider.counters.tree_forwards
         assert first.telemetry.diagnostics['verify_graph']['launches']['hipgraph'] >= cold.launches
         # Exercise the same promotion at the next request, without hundreds of warmup rounds.
@@ -595,7 +592,7 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
         assert native.name == 'pm4' and not stats['fallback']
         assert stats['launches']['pm4'] == native.launches == native.launch_attempts == cold.launches
         context = session._graph_context
-        assert context.children == 1 and native.context_owner is context
+        assert context.children == 1 + int(ar_context is not None) and native.context_owner is context
         provider.adaptive_depth = False
         provider.candidate_budget = 15
         trees = provider.counters.tree_forwards
@@ -606,6 +603,11 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
         provider.adaptive_depth = True
         resumed, = llm.generate_detailed([ids], params)
         assert resumed.generated_token_ids == ordinary.generated_token_ids
+        if hip_test_target_arch == 'gfx1151':
+            assert ar_graph.name == 'pm4' and ar_graph.context_owner is context
+            assert context.children == 2 and not resumed.telemetry.diagnostics['decode_graph']['fallback']
+            assert llm.generate([ids], params) == [resumed.text]
+            assert ar_graph.launches == 3 * (params.max_tokens - 1)
         injections.clear()
         features.clear()
         fused.clear()
@@ -665,9 +667,9 @@ def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch
     from contextlib import closing
     from hipengine import LLM, SamplingParams
 
-    if hip_test_target_arch != 'gfx1100' or not TARGET.exists() or not DRAFT.exists():
-        pytest.skip('requires gfx1100 and local Glimmer 1.5 target and draft')
-    with closing(LLM(str(TARGET), backend='hip_gfx1100', execution_profile=profile,
+    if not TARGET.is_file() or not DRAFT.is_file():
+        pytest.skip('requires local Glimmer 1.5 target and draft')
+    with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile=profile,
                      draft_model=str(DRAFT), speculative_candidate_budget=4, max_sequence_length=2048)) as llm:
         provider = llm._get_text_generator()._speculative_provider
         caps = llm.speculative_capabilities
@@ -676,7 +678,8 @@ def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch
         prompt = f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n'
         params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True)
         out, = llm.generate_speculative_detailed([prompt], params)
-        assert 'uniform_int8' in out.telemetry.decode_state.execution_path
+        integer = profile == 'fast' or hip_test_target_arch == 'gfx1100'
+        assert ('uniform_int8' in out.telemetry.decode_state.execution_path) == integer
         counts = out.telemetry.diagnostics['specdec2_mtp2']
         assert provider.counters.lookup_forwards and provider.counters.draft_forwards
         assert not provider.counters.tree_forwards

@@ -22,15 +22,28 @@ response metadata, and capability payload.
 The campaign record and open live-parity items are in
 [REASONING-CONTROLS.md](../campaigns/REASONING-CONTROLS.md#qwen38-27b).
 
+## MTP verification memory
+
+With one configured slot and the default MTP depth, repeated text can supply
+up to five drafts. The verifier uses the same six rows as an extended neural
+proposal, including the root token. With more slots, a lone request can still
+copy up to seven tokens because the verifier already holds a batch of rows.
+An explicit depth disables adaptive extension and copying.
+
 ## DFlash2 speculative decoding
 
 The `dflash2` provider runs the z-lab DFlash2 drafter against this target on
-gfx1151:
+gfx1151 and gfx1100:
 
 ```bash
 hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
   --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
 ```
+
+On a W7900 use `--backend hip_gfx1100`. A live greedy request on that backend
+served 32 tokens through `qwen35_gguf_dflash2_block`, accepting 26 of 30
+proposed drafts; the sampled-row live test also passed with exact own-row
+logits. The throughput comparison below remains the gfx1151 measurement.
 
 With DFlash2 configured, requests use it by default, up to four at a time.
 They share its weights and one target check per cycle. Each request needs

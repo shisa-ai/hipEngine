@@ -1189,6 +1189,10 @@ class Qwen4ExpGGUFBatchRunner:
         self._screen: Any = None
         self._screened = False
         self._last_step_rows = 0
+        # Native sampling from a check's retained logits is valid only while
+        # that explicitly requested check is pending.  ``_last_step_rows``
+        # stays reserved for ordinary step results.
+        self._check_logits_pending = False
         self._native_sampler_workspace_obj: Any = None
         self.argmax_ids: DeviceBuffer | None = None
         self.argmax_values: DeviceBuffer | None = None
@@ -1721,6 +1725,8 @@ class Qwen4ExpGGUFBatchRunner:
         self._require_open()
         parsed = self._require_slot(slot)
         self._require_owner(parsed, owner)
+        if self._checking is not None and parsed in self._checking.slots:
+            raise RuntimeError(f"slot {parsed} is part of a check that waits for its commit")
         self._zero_slot(parsed)
         self._poisoned.discard(parsed)
         self._admissions[parsed].position = 0
@@ -2216,6 +2222,7 @@ class Qwen4ExpGGUFBatchRunner:
         # Any step or check may overwrite the device logits; sampling from the
         # previous pass is only valid after the replacing pass succeeds.
         self._last_step_rows = 0
+        self._check_logits_pending = False
         if self._scores is not None:
             self._scores.before_overwriting()
 
@@ -2826,7 +2833,14 @@ class Qwen4ExpGGUFBatchRunner:
             self._native_sampler_workspace_obj = workspace
         return workspace
 
-    def sample_native_row(self, row: int, params: Any, state: Any) -> Any:
+    def sample_native_row(
+        self,
+        row: int,
+        params: Any,
+        state: Any,
+        *,
+        grammar_mask_words: Any | None = None,
+    ) -> Any:
         """Sample one row of the last step's device logits without host readback."""
 
         self._require_open()
@@ -2843,16 +2857,24 @@ class Qwen4ExpGGUFBatchRunner:
                 f"native sampler row must be an integer, got {type(row).__name__}"
             ) from None
         last_step_rows = int(getattr(self, "_last_step_rows", 0))
-        if not 0 <= index < last_step_rows:
+        ordinary = 0 <= index < last_step_rows
+        pending = bool(getattr(self, "_check_logits_pending", False))
+        checking = self._checking if pending else None
+        verification = (
+            checking is not None and 0 <= index < int(checking.rows)
+        )
+        if not (ordinary or verification):
             raise ValueError(
                 f"native sampler row {index} is outside the last step's "
                 f"{last_step_rows} row(s)"
             )
         offset = index * int(self.config.vocab_size) * DType.FP32.itemsize
-        return self._native_sampler_workspace().sample(
-            self.logits.ptr + offset,
-            params,
-            state,
+        workspace = self._native_sampler_workspace()
+        if grammar_mask_words is None:
+            return workspace.sample(self.logits.ptr + offset, params, state)
+        return workspace.sample(
+            self.logits.ptr + offset, params, state,
+            grammar_mask_words=grammar_mask_words,
         )
 
     def _read_logits(self, first: int, rows: int) -> np.ndarray:
@@ -2932,6 +2954,7 @@ class Qwen4ExpGGUFBatchRunner:
         taps: Sequence[Mapping[int, Callable[[int, int, int], None]] | None] = (),
         capture_logits: bool | Sequence[float] = False,
         capture_hidden: bool = False,
+        require_logits: bool = False,
     ) -> Qwen4ExpBatchCheckResult:
         """Run several successive tokens of each request, and keep none of the drafts yet.
 
@@ -2940,6 +2963,8 @@ class Qwen4ExpGGUFBatchRunner:
         :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
         ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
         ``(ptr, rows, stream)``. ``capture_logits`` may be the temperature of each request's draws, as in :meth:`step`.
+        ``require_logits=True`` keeps the full logits in the device buffer for
+        per-row native sampling without reading them back to the host.
         """
 
         self._require_open()
@@ -2975,7 +3000,7 @@ class Qwen4ExpGGUFBatchRunner:
                 callback(ptr + offset, count, stream)
 
         self._taps = {layer: partial(show, calls) for layer, calls in callbacks.items()}
-        self._screened = self._screens(plan.rows, capture_logits)
+        self._screened = self._screens(plan.rows, capture_logits or require_logits)
 
         def finish() -> Qwen4ExpBatchCheckResult:
             tokens_out, logits = self._read_rows(plan.rows, capture_logits)
@@ -2985,6 +3010,7 @@ class Qwen4ExpGGUFBatchRunner:
                 copy_device_to_host(host_array_ptr(bits), self._last_residual, bits.nbytes, runtime=self.runtime)
                 hidden = np.ascontiguousarray((bits.astype(np.uint32) << 16).view(np.float32))
             self._checking = plan
+            self._check_logits_pending = bool(require_logits)
             return Qwen4ExpBatchCheckResult(
                 tuple(request.first for request in checked), tokens_out, logits, hidden)
 
@@ -3002,6 +3028,7 @@ class Qwen4ExpGGUFBatchRunner:
             raise ValueError("a check keeps at least the first row of each request, and no more than all of them")
         counts = [int(count) for count in kept]
         self._checking = None
+        self._check_logits_pending = False
         try:
             self._check.commit(counts)
             self._rewind_index(plan, counts)
@@ -3027,6 +3054,7 @@ class Qwen4ExpGGUFBatchRunner:
         """
 
         plan, self._checking = self._checking, None
+        self._check_logits_pending = False
         if plan is not None:
             self._check.discard()
             self._rewind_index(plan, [0] * len(plan.requests))
@@ -3263,6 +3291,7 @@ class Qwen4ExpGGUFBatchRunner:
         self.residual = None
         self.logits = None
         self._last_step_rows = 0
+        self._check_logits_pending = False
         self._scores = None
         self.argmax_ids = None
         self.argmax_values = None

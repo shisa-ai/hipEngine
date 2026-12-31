@@ -34,7 +34,6 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.kernels.backends import resolve_backend
-from hipengine.kernels.hip_gfx1100.attention.laguna_kv import LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT
 from hipengine.kvcache.prefix_store import (
     PREFIX_CACHE_DEFAULT,
     prefix_cache_diagnostics,
@@ -46,6 +45,7 @@ from hipengine.loading.laguna_gguf_materialize import (
     LagunaGGUFResidentWeights,
     materialize_laguna_gguf_weights,
 )
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
 from hipengine.tokenization.gguf import LagunaGGUFTokenizer
 
@@ -117,14 +117,13 @@ class LagunaGGUFGenerator:
                 "Laguna public generation is currently registered only for hip_gfx1151"
             )
         config = laguna_gguf_config_from_metadata(self.weight_index)
-        # The global attention kernels hold at most this many positions.
-        longest = min(config.context_length, LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT)
-        self.context_length = longest if self.context_length is None else int(self.context_length)
+        longest = int(config.context_length)
+        self._context_requested = self.context_length is not None
+        self.context_length = int(self.context_length) if self._context_requested else longest
+        self._slots = max(1, int(self.server_plain_ar_max_active_requests))
+        self._fit_context()
         if not 0 < self.context_length <= longest:
-            raise ValueError(
-                f"Laguna context_length must be within [1, {longest}]: its global attention "
-                f"kernels support at most {LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT} positions"
-            )
+            raise ValueError(f"Laguna context_length must be within [1, {longest}], the model's own length")
         self.tokenizer = LagunaGGUFTokenizer.from_gguf_info(self.weight_index)
         self.chat_reasoning_parser = PoolsideV1ReasoningParser(self.tokenizer)
         self.chat_tool_parser = PoolsideV1ToolParser()
@@ -170,6 +169,7 @@ class LagunaGGUFGenerator:
             if self._speculative_provider is not None:
                 raise RuntimeError("a speculative provider is already attached")
             self._speculative_provider = provider
+            self._fit_context()
 
     def bind_repacked_cache_source_sha256(self, sha256: str) -> None:
         """Require a source-bound sibling cache before later target loading."""
@@ -247,6 +247,32 @@ class LagunaGGUFGenerator:
             tools=tools,
             enable_thinking=enable_thinking,
             add_generation_prompt=bool(add_generation_prompt),
+        )
+
+    def declare_serving_capacity(self, max_active_requests: int | None) -> None:
+        if max_active_requests is not None:
+            self._slots = max(1, int(max_active_requests))
+            self._fit_context()
+
+    def _fit_context(self) -> None:
+        """Without a requested length, take what fits. Runs again as slots and drafter get known."""
+
+        if self._context_requested:
+            return
+        config = laguna_gguf_config_from_metadata(self.weight_index)
+        # Every slot has a history of its own, and so does the request that drafts.
+        histories, weights = self._slots, weight_file_bytes(self.model_path)
+        if self._speculative_provider is not None:
+            histories += 1
+            weights += weight_file_bytes(self._speculative_provider.config.draft_model)
+        # Sliding layers keep only their window.
+        per_token = sum(
+            2 * config.head_count_kv * (config.key_length + config.value_length)
+            for layer in config.layer_types if layer == "full_attention"
+        )
+        self.context_length = default_context_length(
+            config.context_length, per_token * histories, weights,
+            at_least=min(4096, int(config.context_length)),
         )
 
     def prepare(

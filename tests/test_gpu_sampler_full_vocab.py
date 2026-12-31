@@ -420,6 +420,7 @@ def test_workspace_growth_shrink_commit_and_reuse(gpu):
                 # all bytes and prove the next smaller call reads no stale data.
                 scratch = workspace._named_buffers["sorted_sampler_scratch"]
                 case.runtime.memset(scratch.ptr, 0xff, scratch.nbytes)
+                case.runtime.device_synchronize()  # `stream` does not wait for the fill
             assert workspace.full_vocab_algorithm == "sorted"
         finally:
             workspace.close()

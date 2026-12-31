@@ -200,11 +200,11 @@ def test_resident_slot_reset_clears_only_reclaimed_state_and_kv(
 
     runtime = FakeRuntime()
     session.runtime = runtime
-    metadata_copies: list[int] = []
+    metadata_copies: list[tuple[int, list[int]]] = []
     monkeypatch.setattr(
         runner_module,
         "copy_host_array_to_device",
-        lambda buffer, array, nbytes=None, **kwargs: metadata_copies.append(int(buffer.ptr)),
+        lambda buffer, array, nbytes=None, **kwargs: metadata_copies.append((int(buffer.ptr), array.tolist())),
     )
 
     session.reset_slots((1,))
@@ -216,7 +216,11 @@ def test_resident_slot_reset_clears_only_reclaimed_state_and_kv(
     assert session._host_sampling_states_by_slot == {0: state0, 2: state2}
     assert session._native_sampling_states_by_slot == {0: state0, 2: state2}
     assert runtime.synchronizations == 2
-    assert metadata_copies == [0x1000, 0x1100, 0x1200, 0x1300, 0x1400, 0x1500]
+    # A recorded step moves slot 0 on the device only: its host copy must not be written back.
+    assert metadata_copies == [
+        (0x1008, [0]), (0x1108, [1]), (0x1408, [0]), (0x1501, [False]),
+        (0x1200, [11, 0, 33]), (0x1300, [12, 1, 34]),
+    ]
 
     reset_ranges = [range(ptr, ptr + nbytes) for ptr, value, nbytes in runtime.memsets if value == 0]
     reclaimed_addresses = {
@@ -4083,19 +4087,6 @@ def test_qwen35_resident_exact_hybrid_c2_selects_certified_decode_split() -> Non
     assert "exact c2 hybrid uses row-local full-attention pre-O work with batch O/post/MoE" in execution[
         "blockers"
     ]
-
-
-def test_qwen35_resident_greedy_graph_policy_is_arch_validation_scoped() -> None:
-    session = Qwen35ParoResidentSession.__new__(Qwen35ParoResidentSession)
-
-    session.target_arch = "gfx1100"
-    assert session.greedy_decode_graph_eligible() is True
-
-    session.target_arch = "gfx1100:sramecc+:xnack-"
-    assert session.greedy_decode_graph_eligible() is True
-
-    session.target_arch = "gfx1151"
-    assert session.greedy_decode_graph_eligible() is False
 
 
 def test_qwen35_resident_exact_hybrid_step_rejects_unvalidated_architecture() -> None:

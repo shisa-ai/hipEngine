@@ -1,15 +1,11 @@
 """Gfx1151: public AR replay, a short-to-long upgrade and attention recapture."""
 from contextlib import closing
-from pathlib import Path
 
 import pytest
 
 from hipengine import LLM, SamplingParams
 from hipengine.core.memory import memory_stats
-
-TARGET = Path(
-    '/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf'
-)
+from tests.support.muse_glimmer_artifacts import TARGET_15 as TARGET
 
 
 def test_muse_glimmer_replay(hip_test_target_arch, monkeypatch):

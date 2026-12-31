@@ -284,11 +284,14 @@ gapped allocation follows the same choice and only changes how its pages are
 gathered. Prefill kernels read the query and gate while they write the gated output,
 so the scratch liveness plan must keep all three live together.
 
-Every request can reuse a cached prefix, whatever its sampling settings. A miss prefills
-in scheduler chunks that stop at the prompt's last 256-token boundary, and a hit makes
-the same calls from its boundary on. The logits are then the same bits, so a seed picks
-the same tokens whether or not the prefix was cached. A one-token suffix is a decode
-step on both paths. `test_live_gguf_sampled_prefix_reuse.py` checks this.
+Every request can reuse a cached prefix, whatever its sampling settings. The dense
+page pool stores recurrent state at a 256-token boundary at least eight tokens
+before the end of the prompt. A 513-token prompt can therefore store 256 tokens,
+yet reuse 512 from a longer prompt. On a hit the target reads only the suffix.
+A plain request can take a decode step for a one-token suffix. A drafter needs
+the hidden row, so its request uses prefill even for one token. With the same
+prefill calls and state, a seed picks the same tokens on a hit and a miss.
+`test_live_gguf_sampled_prefix_reuse.py` checks this.
 
 It does not hold in two cases, for greedy and sampled requests alike. A prefix cached by
 a prompt shorter than the 512-token threshold above was prefilled by another executor
@@ -305,10 +308,20 @@ second case has not been scored.
 A direct INT8 prompt reads a transient BF16 copy that lasts one call, so a sampled one
 is prefilled at its last scheduler chunk, in one call up to the boundary and one after.
 
-With MTP, a prefix is reusable only if the draft provider also has a checkpoint at that
-boundary. The prompt sink cuts its own walk at the boundary, so every prefill chunk width
-saves one. The checkpoint is keyed by the pages the prefix cache holds for those tokens,
-which can belong to an earlier request.
+The target can reuse pages even when the NextN drafter has not read them. When
+MTP is available, plain prefill keeps the reusable BF16 rows on the host, without
+running the drafter. The first request that drafts resumes at the stored draft
+checkpoint, if any, and feeds the missing rows to NextN before the target reads
+the suffix. Replay uses the same projection settings and scratch space as
+packed prefill. Otherwise, even identical inputs can round differently and
+change the number of drafts. A draft checkpoint replaces the stored rows and
+includes the hidden row needed for the first suffix token. Existing readers
+can finish with the rows they borrowed.
+
+Both forms count against the host limit. If the cache cannot keep a complete
+sequence of rows, the target still reuses its pages. The drafter fills the gap
+with zeros as before and may propose fewer useful tokens. Turning off prefix
+reuse or MTP serving disables the extra copies.
 
 `qwen35_gguf_verify_layer_stack.py` owns the packed target layer walk. The session
 builds one frozen binding per ordinary linear, MoE-C2 linear or full-attention

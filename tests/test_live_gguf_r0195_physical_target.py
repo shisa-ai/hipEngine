@@ -3,9 +3,9 @@
 Public ``LLM.generate_detailed()`` with ``speculative_mtp=True`` on a nextn-bearing
 GGUF artifact must, on gfx1100:
 
-- production: pad physical groups to the admitted rows6 rowtile
-  (``selected_rows == 6``, ``reason == "padded_to_row_multiple"``) with a bound
-  ``pad_counts`` rows plan;
+- production: align or pad physical groups to the admitted rows6 rowtile
+  (``selected_rows == 6``, ``reason == "aligned_row_multiple"`` or
+  ``"padded_to_row_multiple"``) with a bound ``pad_counts`` rows plan;
 - strict: use no rowtiles (``reason == "no_padding_policy"``, empty rows plan);
 - produce bit-identical ``generated_token_ids`` between the padded production route
   and the unpadded strict route (the padded accept/commit path is exact), and
@@ -62,6 +62,12 @@ pytestmark = [
     pytest.mark.skipif(not _hip_available(), reason="ROCm/HIP runtime is not available"),
     pytest.mark.skipif(not _MODEL.exists(), reason=f"local GGUF fixture not found: {_MODEL}"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _gfx1100_only(hip_test_target_arch):
+    if hip_test_target_arch != "gfx1100":
+        pytest.skip("runs the hip_gfx1100 backend; needs a gfx1100 device")
 
 
 def _find_adapter(root):
@@ -174,6 +180,7 @@ def _worker(budget: int, profile: str, num_prompts: int = 4,
         ignore_eos=True, speculative_mtp=True,
     )
     result: dict = {"budget": budget, "profile": profile}
+    outputs = ()
     try:
         outputs = engine.generate_detailed(prompts, sampling)
         result["token_ids"] = [list(o.generated_token_ids or ()) for o in outputs]
@@ -181,6 +188,23 @@ def _worker(budget: int, profile: str, num_prompts: int = 4,
     except Exception as exc:  # noqa: BLE001
         result["status"] = "error"
         result["error"] = f"{type(exc).__name__}: {exc}"
+    shape_reasons: dict[str, int] = {}
+    for output in outputs:
+        telemetry = getattr(output, "telemetry", None)
+        diagnostics = getattr(telemetry, "diagnostics", None)
+        if not isinstance(diagnostics, dict):
+            continue
+        specdec2 = diagnostics.get("specdec2_mtp2")
+        if not isinstance(specdec2, dict):
+            continue
+        physical = specdec2.get("physical_execution")
+        if not isinstance(physical, dict):
+            continue
+        reasons = physical.get("target_shape_reasons")
+        if isinstance(reasons, dict):
+            for reason, count in reasons.items():
+                shape_reasons[str(reason)] = shape_reasons.get(str(reason), 0) + int(count)
+    result["shape_reasons"] = shape_reasons
     adapter = _find_adapter(engine)
     if adapter is not None:
         contract = adapter.physical_width_contract()
@@ -216,8 +240,18 @@ def test_production_pads_to_rowtile_and_matches_strict_exactly(budget: int) -> N
     assert prod["status"] == "ok", prod.get("error")
     shape = prod["last_target_shape"]
     assert shape["selected_rows"] == 6, shape
-    assert shape["reason"] == "padded_to_row_multiple", shape
-    assert shape["pad_rows"] > 0, shape
+    assert shape["selected_rows"] % 6 == 0, shape
+    assert shape["selected_rows"] == shape["logical_rows"] + shape["pad_rows"], shape
+    if shape["pad_rows"]:
+        assert shape["reason"] == "padded_to_row_multiple", shape
+    else:
+        assert shape["reason"] == "aligned_row_multiple", shape
+    assert prod["shape_reasons"], prod["shape_reasons"]
+    assert set(prod["shape_reasons"]) <= {
+        "padded_to_row_multiple", "aligned_row_multiple", "exact_row_count",
+    }, prod["shape_reasons"]
+    if budget == 1:
+        assert "padded_to_row_multiple" in prod["shape_reasons"], prod["shape_reasons"]
     assert prod["rows_plan"]["pad_counts"] == [6], prod["rows_plan"]
 
     strict = _run_case(budget, "strict")
@@ -279,14 +313,22 @@ def test_exact_row_count_shape_attributed_without_padding() -> None:
     # Predictable continuations let the draft propose the full C3 budget for both
     # requests, so logical_rows = 2 + 2*3 = 8 lands in the exact row-count set
     # [8,28,32] and is admitted with no padding (the exact_row_count shape).
+    # The final cycle may have fewer remaining draft rows, so read the per-cycle
+    # reason counts from output telemetry rather than only the last shape.
     result = _run_case(3, "production", num_prompts=2, prompt_set="predictable")
     assert result["status"] == "ok", result.get("error")
+    assert result["shape_reasons"].get("exact_row_count", 0) > 0, result["shape_reasons"]
     shape = result["last_target_shape"]
-    assert shape["reason"] == "exact_row_count", shape
-    assert shape["logical_rows"] == 8, shape
-    assert shape["selected_rows"] == 8, shape
-    assert shape["pad_rows"] == 0, shape
+    assert shape["reason"] in {
+        "exact_row_count", "padded_to_row_multiple", "aligned_row_multiple",
+    }, shape
+    assert shape["selected_rows"] == shape["logical_rows"] + shape["pad_rows"], shape
+    assert shape["selected_rows"] % 6 == 0, shape
     assert shape["request_count"] == 2, shape
+    if shape["reason"] == "exact_row_count":
+        assert shape["logical_rows"] == 8, shape
+        assert shape["selected_rows"] == 8, shape
+        assert shape["pad_rows"] == 0, shape
 
 
 if __name__ == "__main__":

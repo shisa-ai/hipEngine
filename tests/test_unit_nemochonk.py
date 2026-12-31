@@ -939,29 +939,34 @@ def test_mtp_serving_evidence_artifact_supports_the_automatic_decision():
 
 
 @pytest.mark.parametrize("automatic", [True, False])
-def test_only_three_requests_draft_without_asking(automatic):
-    """One that asks always drafts; a fourth that does not joins the plain batch."""
-
+@pytest.mark.parametrize("ternary,limit", [(False, 3), (True, 4)])
+def test_only_automatic_drafts_have_a_slot_limit(automatic, ternary, limit):
     from types import SimpleNamespace
 
-    from hipengine.generation.nemochonk import NemochonkResidentModelRunner, _NemochonkResidentRow
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator, NemochonkResidentModelRunner, NemochonkTernaryGenerator, _NemochonkResidentRow,
+    )
     from hipengine.generation.registry import GenerationRequest
 
     request = GenerationRequest(
         prompts=("x",), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=False, speculative_mtp_automatic=automatic)
     resident = object.__new__(NemochonkResidentModelRunner)
     resident._rows, resident.capacity, resident._mtp_runner = {}, 8, None
+    resident._free_slots = list(range(resident.capacity))
     resident.generator = SimpleNamespace(
         spec=SimpleNamespace(mtp=SimpleNamespace(depth=3)), _lock=contextlib.nullcontext(),
         _validate_request=lambda request, *, speculative: None, _ensure_mtp_runner=lambda *, state_slots: object(),
         speculative_candidate_budget=3,
+        _automatic_draft_slots=(NemochonkTernaryGenerator if ternary else NemochonkGenerator)._automatic_draft_slots,
     )
-    for request_id in range(4):
+    for request_id in range(resident.capacity):
         resident._rows[request_id] = _NemochonkResidentRow(
             request_id=request_id, request=request, prompt_ids=(1,), row_index=0, sampling=None, grammar=None)
+        resident._rows[request_id].slot = resident._free_slots.pop(0)
         resident.register_speculative_request(request_id, 3)
-    depths = [resident.speculative_live_candidate_count(request_id, 3) for request_id in range(4)]
-    assert depths == ([3, 3, 3, 0] if automatic else [3, 3, 3, 3])
+        expected = 0 if automatic and request_id >= limit else 3
+        assert resident.speculative_live_candidate_count(request_id, 3) == expected
+    assert all(row.candidate_budget == 3 for row in resident._rows.values())
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

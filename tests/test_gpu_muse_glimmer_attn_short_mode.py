@@ -12,10 +12,11 @@ verify-row == decode-step bit identity in both modes through the real model.
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 
 import numpy as np
 import pytest
+
+from tests.support.muse_glimmer_artifacts import TARGET as ORIGINAL_TARGET, TARGET_15
 
 try:
     ctypes.CDLL("libamdhip64.so")
@@ -25,9 +26,7 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP, reason="ROCm runtime not available")
 
-TARGET = Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
-if not TARGET.exists():
-    TARGET = Path('/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf')
+TARGET = ORIGINAL_TARGET if ORIGINAL_TARGET.is_file() else TARGET_15
 
 
 @pytest.fixture(scope="module")

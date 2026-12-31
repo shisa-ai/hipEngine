@@ -279,7 +279,8 @@ def test_copied_drafts_skip_the_draft_layer_until_the_target_has_checked_them(mo
             self.prompt, self.observed, self.seen = tuple(prompt), [], []
             policies.append(self)
 
-        def propose(self, generated, limit):
+        def propose(self, generated, limit, *, sure=False):
+            assert sure  # After a short match the head does better than the copied text.
             self.seen.append((tuple(generated), limit))
             return (11, 98) if len(self.seen) == 1 else (13, 14)
 
@@ -317,7 +318,7 @@ def test_draft_time_is_only_that_of_cycles_that_drafted(monkeypatch):
 
     offers = iter([(), (13, 14)])
     monkeypatch.setattr(qwen4_exp_mtp, 'CopyDrafts', lambda *_, **__: SimpleNamespace(
-        propose=lambda generated, limit: next(offers, ()), observe=lambda accepted: None, diagnostics=dict))
+        propose=lambda generated, limit, sure: next(offers, ()), observe=lambda accepted: None, diagnostics=dict))
     draft = _DraftRunner()
     draft.read_checked_tokens = lambda tokens, rows, before: draft.trim(draft.position + len(tokens))
     provider, _, _ = _provider(draft=draft, runner=_BatchedTargetRunner((10, 11, 12, 13, 14, 15, 16)))

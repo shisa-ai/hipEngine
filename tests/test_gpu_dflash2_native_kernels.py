@@ -263,11 +263,10 @@ def test_top16_preserves_thread_order_on_ties(_dflash2_lib, _runtime, vocab, top
 
 @pytest.mark.parametrize('vocab', [4096, 8191, 8192, 8193, 202048, 262144])
 def test_bf16_candidates_preserve_ties_across_chunks(hip_test_target_arch, _dflash2_lib, _runtime, vocab):
-    if hip_test_target_arch != 'gfx1100':
-        pytest.skip('requires the gfx1100 compact drafter')
     from hipengine.kernels.registry import resolve
 
-    candidates = resolve(backend='hip_gfx1100', layer='dflash2_selector', quant='bf16', variant='bf16_candidates')
+    candidates = resolve(backend=f'hip_{hip_test_target_arch}', layer='dflash2_selector', quant='bf16',
+                         variant='bf16_candidates')
     rng = np.random.default_rng(3427)
     rows, width, rank = 5, 256, 8
     x = rng.integers(-4, 5, (rows, vocab)).astype('f')

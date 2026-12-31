@@ -1,0 +1,277 @@
+{
+  "ar": {
+    "generated_token_ids": [
+      13125,
+      1046,
+      1879,
+      9056,
+      1398,
+      26048,
+      1460,
+      19639,
+      1046,
+      1879,
+      9056,
+      1398,
+      36096,
+      1460,
+      32709,
+      1046
+    ],
+    "median_seconds": 0.23390003701206297,
+    "median_tok_per_s": 68.405290586486,
+    "seconds": [
+      0.23390003701206297
+    ],
+    "text": " Paris. The capital of Germany is Berlin. The capital of Italy is Rome.",
+    "tokens": 16
+  },
+  "backend": "hip_gfx1100",
+  "context_length": 8192,
+  "decode_tokens": 16,
+  "generated_at": "2026-12-31T02:55:48.965748+00:00",
+  "load_seconds": 59.07622209197143,
+  "metadata_seconds": 57.844965740980115,
+  "model_path": "/models/hf/NemoChonk-Nano-95B-A7B-Preview",
+  "mtp": {
+    "1": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        1879,
+        9056,
+        1398,
+        26048,
+        1460,
+        19639,
+        1046,
+        1879,
+        9056,
+        1398,
+        36096,
+        1460,
+        32709,
+        1046
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.13257071195403114,
+      "median_tok_per_s": 120.69030756618398,
+      "seconds": [
+        0.13257071195403114
+      ],
+      "stats": {
+        "bonus_tokens": 6,
+        "correction_positions": [
+          0,
+          0,
+          0
+        ],
+        "corrections": 3,
+        "draft_acceptance_rate": 0.6666666666666666,
+        "drafts_accepted": 6,
+        "drafts_drafted": 9,
+        "emitted_tokens": 16,
+        "iterations": 9,
+        "mtp_forwards": 10,
+        "suffix_lookup_accepted": 0,
+        "suffix_lookup_hits": 1,
+        "suffix_lookup_tokens": 0,
+        "target_forwards": 9,
+        "verification_rows": 18
+      },
+      "tokens": 16
+    },
+    "adaptive": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        1879,
+        9056,
+        1398,
+        26048,
+        1460,
+        19639,
+        1046,
+        1879,
+        9056,
+        1398,
+        36096,
+        1460,
+        32709,
+        1046
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.1265565879875794,
+      "median_tok_per_s": 126.42565870668291,
+      "seconds": [
+        0.1265565879875794
+      ],
+      "stats": {
+        "bonus_tokens": 6,
+        "correction_positions": [
+          0,
+          0,
+          0
+        ],
+        "corrections": 3,
+        "draft_acceptance_rate": 0.6666666666666666,
+        "drafts_accepted": 6,
+        "drafts_drafted": 9,
+        "emitted_tokens": 16,
+        "iterations": 9,
+        "mtp_forwards": 10,
+        "suffix_lookup_accepted": 0,
+        "suffix_lookup_hits": 1,
+        "suffix_lookup_tokens": 0,
+        "target_forwards": 9,
+        "verification_rows": 18
+      },
+      "tokens": 16
+    }
+  },
+  "prefill": {
+    "512": {
+      "median_seconds": 0.6058301830198616,
+      "median_tok_per_s": 845.1213134476902,
+      "seconds": [
+        0.6058301830198616
+      ],
+      "tokens": 512
+    }
+  },
+  "profile_decode": {
+    "available": true,
+    "stages": [
+      {
+        "calls": 1,
+        "ms": 2.418916940689087,
+        "name": "gemm_f32_3072x262144"
+      },
+      {
+        "calls": 32,
+        "ms": 1.9736289903521538,
+        "name": "gemm_bf16_3072x18432"
+      },
+      {
+        "calls": 72,
+        "ms": 1.1179749965667725,
+        "name": "hipengine_nemochonk_wide_write_bf16"
+      },
+      {
+        "calls": 36,
+        "ms": 0.8758520036935806,
+        "name": "gemm_bf16_4096x3072"
+      },
+      {
+        "calls": 32,
+        "ms": 0.7636119965463877,
+        "name": "hipengine_nemochonk_gdp_recurrence_prefill_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.6562060005962849,
+        "name": "gemm_bf16_1536x3072"
+      },
+      {
+        "calls": 28,
+        "ms": 0.6390890050679445,
+        "name": "gemm_bf16_3072x4096"
+      },
+      {
+        "calls": 32,
+        "ms": 0.4414069950580597,
+        "name": "gemm_bf16_3072x96"
+      },
+      {
+        "calls": 32,
+        "ms": 0.4000469986349344,
+        "name": "hipengine_nemochonk_group_rms_norm_gated_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.3836059980094433,
+        "name": "hipengine_nemochonk_copy_rows_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.3681690013036132,
+        "name": "hipengine_nemochonk_gdp_conv_bf16"
+      },
+      {
+        "calls": 8,
+        "ms": 0.3092870004475117,
+        "name": "hipengine_nemochonk_mqa_dense_attention_fp8_paged"
+      },
+      {
+        "calls": 32,
+        "ms": 0.29824399668723345,
+        "name": "hipengine_nemochonk_clamped_relu2_bf16"
+      },
+      {
+        "calls": 8,
+        "ms": 0.24864299967885017,
+        "name": "gemm_bf16_3072x4608"
+      },
+      {
+        "calls": 4,
+        "ms": 0.2183619998395443,
+        "name": "gemm_bf16_12288x3072"
+      },
+      {
+        "calls": 4,
+        "ms": 0.2146419994533062,
+        "name": "gemm_bf16_3072x12288"
+      },
+      {
+        "calls": 8,
+        "ms": 0.20908199809491634,
+        "name": "hipengine_nemochonk_mqa_kv_append_fp8_paged"
+      },
+      {
+        "calls": 8,
+        "ms": 0.1138420021161437,
+        "name": "gemm_bf16_3072x132"
+      },
+      {
+        "calls": 8,
+        "ms": 0.11052000056952238,
+        "name": "hipengine_nemochonk_indexer_k_norm_append_fp8_paged"
+      },
+      {
+        "calls": 1,
+        "ms": 0.021479999646544456,
+        "name": "hipengine_nemochonk_embed_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.014680000022053719,
+        "name": "hipengine_nemochonk_repeat_streams_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.013240999542176723,
+        "name": "hipengine_nemochonk_wide_read_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.010720999911427498,
+        "name": "hipengine_nemochonk_set_live_i64"
+      }
+    ],
+    "token_id": 13125,
+    "total_event_ms": 11.821252922527492
+  },
+  "prompt": "The capital of France is",
+  "repeats": 1,
+  "route": {
+    "execution_path": "nemochonk_device_prefill_then_decode",
+    "fp8_indexer": true,
+    "fp8_kv_cache": true,
+    "mtp_fp8_indexer": true,
+    "mtp_fp8_kv_cache": false,
+    "supports_speculative_mtp": true
+  },
+  "schema": "hipengine.nemochonk.bench.v1",
+  "temperature": 0.0,
+  "top_p": 1.0
+}

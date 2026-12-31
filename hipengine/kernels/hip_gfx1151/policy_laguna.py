@@ -131,8 +131,7 @@ LAGUNA_Q4_EXPERT_T16_DUAL_INTERLEAVED = True
 # top-1 at 512/1K/4K, and has max relative KL 1.25e-5 versus M512.
 # Other backends retain the 128-row runtime fallback until measured independently.
 LAGUNA_PREFILL_MATRIX_ROWS = 2048
-# Capture one attention tile per service tick. Splitting short prompts across
-# two 64-row passes can change the target prediction before drafting starts.
+# Rows that the drafter projects at a time, one attention tile.
 LAGUNA_DFLASH_APPEND_ROWS = 128
 # The post-350 LAP-7 screen reuses each streamed BF16 K/V row across four
 # adjacent queries. It is byte-identical to the admitted online-qrow2 arithmetic
@@ -197,18 +196,16 @@ LAGUNA_PREFILL_ATTENTION_HIPBLASLT_PACKED_OUTPUT_GATE = True
 # preserve the 4K path and improve 16K/64K/128K by 7.93%/16.94%/22.09%;
 # SWA, decode, partial, wrapped, evicted, and verifier paths remain unchanged.
 LAGUNA_PREFILL_LONG_ATTENTION_HIPBLASLT = True
-# Exact 4K key blocks carry online row max/sum/output state across tensorized
-# QK/PV calls. This cuts 128K scratch 4.298 GB -> 143.753 MB and improves the
-# complete-model long route another 12.52% while preserving its >4K gate.
+# Global attention in tiles of 128 rows and 1,024 keys, whose scores fit the
+# GPU's 32 MB cache. The softmax state of a row carries over from tile to tile,
+# and all rows of a slice share each widened key block. It takes any rows behind
+# any history. Scratch stays at 131 MiB for every context length.
 LAGUNA_PREFILL_BLOCK_ATTENTION_HIPBLASLT = True
 # Dense-initial global cache blocks are allocated in identity physical order.
 # Direct addressing removes per-element span checks/remaps from the exact 4K
 # BF16 widen; the full KVLiveSpans route remains the rollback/fallback.
 LAGUNA_PREFILL_DENSE_CONTIGUOUS_CACHE = True
-# Reuse each exact 4K global K/V block across a complete M2048 matrix chunk.
-# SWA and partial matrix tails remain on the independently retained M128
-# routes. LC-3 complete-model gates improve 4K/16K/64K/128K by
-# 4.89%/20.48%/39.11%/44.59%.
+# Rows of a global tile when the blocked route above is off.
 LAGUNA_PREFILL_GLOBAL_ATTENTION_ROWS = 2_048
 # Rolling M128 SWA gathers the exact 511 historical BF16 ring rows plus 128
 # current BF16-rounded rows into one 639-key tensorized QK/PV union. The

@@ -323,17 +323,18 @@ def make_qwen35_dflash2_text_provider(*, target_generator: Any, config: Speculat
     return Qwen35DFlash2TextProvider(target_generator, config)
 
 
-register_speculative_provider(
-    SpeculativeProviderKey(
-        provider="dflash2",
-        target_model="qwen3_5_gguf",
-        backend="hip_gfx1151",
-        quant="gguf_q4_k_m",
-    ),
-    make_qwen35_dflash2_text_provider,
-    # Seven drafts plus the root fill the eight-row target verify bucket.
-    candidate_budget=7,
-)
+for _backend in ("hip_gfx1151", "hip_gfx1100"):
+    register_speculative_provider(
+        SpeculativeProviderKey(
+            provider="dflash2",
+            target_model="qwen3_5_gguf",
+            backend=_backend,
+            quant="gguf_q4_k_m",
+        ),
+        make_qwen35_dflash2_text_provider,
+        # Seven drafts plus the root fill the eight-row target verify bucket.
+        candidate_budget=7,
+    )
 
 
 __all__ = [

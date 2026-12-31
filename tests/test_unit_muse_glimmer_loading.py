@@ -194,11 +194,14 @@ def test_compact_layout_requires_attached_integer_draft(monkeypatch, draft, fast
     owner.model_path, owner.backend, owner.context_length = 'test.gguf', 'hip_gfx1100', 128
     owner._reuse = SimpleNamespace()
     load = Mock()
+    load.return_value.compact_uniform = compact
+    load.return_value.weights = {'projection': SimpleNamespace(spec=SimpleNamespace(uniform_t16=compact))}
     monkeypatch.setattr(module, 'GGUFReader', Mock())
     monkeypatch.setattr(module, 'materialize_muse_glimmer_weights', load)
     monkeypatch.setattr(module, 'MuseGlimmerResidentSession', Mock())
     assert owner._ensure_session() is owner._ensure_session()
     assert load.call_count == 1 and load.call_args.kwargs['compact_uniform'] is compact
+    assert bool(owner.uniform_verify_variant) == fast and not owner.verify_fallback
 
 
 @pytest.mark.parametrize('compact, mixed, wide', [

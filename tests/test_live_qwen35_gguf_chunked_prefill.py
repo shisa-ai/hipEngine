@@ -381,7 +381,7 @@ def test_bulk_prefill_writes_only_leased_pages(monkeypatch) -> None:
         _PRODUCTION_MODEL, max_sequence_length=768, defer_kv_allocation=True,
         use_wmma_prefill=True, use_gemv_decode=True,
     ) as session:
-        pool = session.create_global_device_kv_pool(page_capacity=5, generation=1)
+        pool = session.create_global_device_kv_pool(page_capacity=4, generation=1)
 
         def run(expected_pages):
             allocation = pool.allocate(9, 2)

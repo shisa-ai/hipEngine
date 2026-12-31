@@ -40,6 +40,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from hipengine.generation.row_scores import RowScores
+from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpTokenResult
 
 #: Rows the indexed GDN, conv, and PLE decode kernels accept in one step.
@@ -86,7 +87,9 @@ class Qwen4ExpARBatchStepError(RuntimeError):
     The rows cannot continue: the batch runner poisoned their state (or advanced
     it past a result we cannot attribute), and stepping the c1 runner from its
     prefill position instead would mix two arithmetic histories inside one
-    request. The serving runner fails the tick and refuses new batch work.
+    request. A contained single-row handoff failure retires only that row; any
+    other failure leaves the shared batch path refusing further work until the
+    serving runner is rebuilt.
     """
 
     def __init__(
@@ -94,15 +97,34 @@ class Qwen4ExpARBatchStepError(RuntimeError):
         request_ids: Sequence[int],
         slots: Sequence[int],
         cause: BaseException,
+        *,
+        contained: bool = False,
+        cleanup_error: BaseException | None = None,
     ) -> None:
         self.request_ids = tuple(int(value) for value in request_ids)
         self.slots = tuple(int(value) for value in slots)
         self.cause = cause
+        self.contained = bool(contained)
+        self.cleanup_error = cleanup_error
+        if cleanup_error is not None:
+            disposition = (
+                f" Slot cleanup also failed: {cleanup_error}. The batch decode "
+                "path refuses further work until the serving runner is rebuilt."
+            )
+        elif self.contained:
+            disposition = (
+                " The affected slot was released; unrelated batch slots remain "
+                "available."
+            )
+        else:
+            disposition = (
+                " Every participating slot was released and the batch decode "
+                "path refuses further work until the serving runner is rebuilt."
+            )
         super().__init__(
             "Qwen4Exp AR batch step failed for request(s) "
-            f"{list(self.request_ids)} on slot(s) {list(self.slots)}: {cause}. "
-            "Every participating slot was released and the batch decode path "
-            "refuses further work until the serving runner is rebuilt."
+            f"{list(self.request_ids)} on slot(s) {list(self.slots)}: {cause}."
+            + disposition
         )
 
 
@@ -377,6 +399,7 @@ class Qwen4ExpARBatchOwner:
         *,
         capture_logits: bool | Sequence[float],
         native_sampling: Sequence[tuple[Any, Any] | None] | None = None,
+        contained_failure: bool = False,
     ) -> Mapping[int, Qwen4ExpTokenResult]:
         """Advance every row by one token in a single N-row batch call.
 
@@ -393,6 +416,11 @@ class Qwen4ExpARBatchOwner:
         validated before any output is attributed: a step that advances state
         but returns an unusable row set fails its rows exactly like a failed
         call, because the state cannot be re-stepped or re-attributed.
+
+        ``contained_failure=True`` is the explicit single-row handoff contract:
+        an ordinary request-local failure retires only that row's slot and
+        leaves the owner healthy for unrelated slots. Device faults still fail
+        the whole owner closed.
         """
 
         if not rows:
@@ -403,6 +431,8 @@ class Qwen4ExpARBatchOwner:
         )
         if len(set(request_ids)) != len(request_ids):
             raise ValueError("a request appears twice in one AR batch step")
+        if contained_failure and len(request_ids) != 1:
+            raise ValueError("contained failure requires exactly one AR batch row")
         tokens = tuple(
             _require_integer(token, label=f"row {index} token id")
             for index, (_, token) in enumerate(rows)
@@ -452,8 +482,17 @@ class Qwen4ExpARBatchOwner:
                 **step_kwargs,
             )
         except BaseException as error:
-            self._fail_rows(request_ids, f"step failed: {error}")
-            raise Qwen4ExpARBatchStepError(request_ids, slots, error) from error
+            device_fault = has_device_fault(error)
+            cleanup_error = None
+            if contained_failure and not device_fault:
+                cleanup_error = self._fail_request(request_ids[0])
+            else:
+                self._fail_rows(request_ids, f"step failed: {error}")
+            contained = bool(contained_failure and not device_fault and cleanup_error is None)
+            raise Qwen4ExpARBatchStepError(
+                request_ids, slots, error,
+                contained=contained, cleanup_error=cleanup_error,
+            ) from (cleanup_error or error)
         try:
             decoded = self._decode_rows(request_ids, slots, result, capture=capture)
             if sampling is not None:
@@ -475,10 +514,19 @@ class Qwen4ExpARBatchOwner:
             # The step already advanced device state, so a malformed result is
             # as unrecoverable as a failed call: fail the rows instead of
             # attributing output from a row set we cannot trust.
-            self._fail_rows(
-                request_ids, f"step returned a malformed result: {error}"
-            )
-            raise Qwen4ExpARBatchStepError(request_ids, slots, error) from error
+            device_fault = has_device_fault(error)
+            cleanup_error = None
+            if contained_failure and not device_fault:
+                cleanup_error = self._fail_request(request_ids[0])
+            else:
+                self._fail_rows(
+                    request_ids, f"step returned a malformed result: {error}"
+                )
+            contained = bool(contained_failure and not device_fault and cleanup_error is None)
+            raise Qwen4ExpARBatchStepError(
+                request_ids, slots, error,
+                contained=contained, cleanup_error=cleanup_error,
+            ) from (cleanup_error or error)
         with self._state_lock:
             self._steps += 1
             width = len(request_ids)
@@ -677,6 +725,42 @@ class Qwen4ExpARBatchOwner:
         for request_id in request_ids:
             self._failed_requests.add(request_id)
             self.release(request_id)
+
+    def _fail_request(self, request_id: int) -> BaseException | None:
+        """Retire one row after a request-local handoff failure.
+
+        The batch runner poisoned only that row's slot. Releasing it leaves
+        unrelated slots canonical. A release failure is recorded on the owner
+        and returned to the caller instead of being swallowed, so containment
+        cannot be claimed while cleanup is incomplete.
+        """
+
+        rid = int(request_id)
+        self._failed_requests.add(rid)
+        with self._state_lock:
+            lease = self._leases.pop(rid, None)
+        if lease is None:
+            return None
+        batch = self._batch
+        if batch is None or self._closed or self._closing:
+            error = RuntimeError(
+                "AR batch owner cannot release a slot while closing or closed"
+            )
+            self._record_failure(str(error))
+            return error
+        try:
+            batch.release(lease.slot, lease.owner)
+        except BaseException as error:
+            self._record_failure(f"release of slot {lease.slot} failed: {error}")
+            return error
+        with self._state_lock:
+            self._releases += 1
+        return None
+
+    def fail_closed(self, message: str) -> None:
+        """Record an owner failure so later admissions and steps refuse work."""
+
+        self._record_failure(str(message))
 
     def _record_failure(self, message: str) -> None:
         with self._state_lock:

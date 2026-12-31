@@ -12,6 +12,7 @@ from hipengine.core.failure import is_out_of_memory
 from hipengine.generation.deadline import generation_deadline_expired
 from hipengine.generation.qwen4_exp_mtp import CHAIN_POLICY
 from hipengine.generation.qwen4_exp_request_drafts import LONGEST_COPY, RequestDrafts
+from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
 from hipengine.speculative import (
@@ -105,6 +106,33 @@ class Qwen4ExpServingMTP:
         if self.request_cancel_reason(row.request_id) is not None:
             raise _RequestRetired()
 
+    def _automatic_draft_worth(self, row) -> bool:
+        """Whether an unasked-for MTP draft can pay its prompt priming cost.
+
+        The backend owns the break-even costs: a backend without a published
+        table keeps drafting automatically. On W7900 (gfx1100), priming the
+        draft over a prompt adds about 23 us per prompt token while MTP decode
+        saves about 4.5 ms per output token, so a short horizon decodes plainly.
+        """
+
+        backend = getattr(self.generator, "backend", None)
+        try:
+            costs = backend_package_capability(
+                str(backend), "GGUF_AUTO_MTP_DRAFT_COSTS", None)
+        except ValueError:
+            costs = None
+        if not costs:
+            return True
+        prompt_tokens = len(row.prompt_ids)
+        output_tokens = int(row.request.max_tokens)
+        if prompt_tokens <= 0 or output_tokens <= 0:
+            return False
+        prefill_ms = prompt_tokens * float(
+            costs["prefill_us_per_prompt_token"]) / 1000.0
+        saving_ms = output_tokens * float(
+            costs["decode_saving_ms_per_output_token"])
+        return saving_ms >= prefill_ms
+
     def register_speculative_request(self, request_id, candidate_budget, *, static_eligibility=None):
         del static_eligibility
         row = self._row(request_id)
@@ -129,6 +157,9 @@ class Qwen4ExpServingMTP:
             # The server chose MTP on its own; a request the MTP route cannot
             # serve (for example a resident session) decodes plainly instead,
             # and the plain path applies its own validation.
+            row.mtp_budget = 0
+            return
+        if automatic and not self._automatic_draft_worth(row):
             row.mtp_budget = 0
             return
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)

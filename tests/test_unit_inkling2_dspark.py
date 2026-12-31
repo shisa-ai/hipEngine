@@ -202,6 +202,63 @@ def test_serial_verification_drops_failed_suffix_and_only_commits_target_tokens(
     assert baseline.generated_token_ids == output.generated_token_ids
 
 
+@pytest.mark.parametrize('depth', [1, 3])
+@pytest.mark.parametrize('temperature', [0.0, 0.8])
+@pytest.mark.parametrize('stop', [False, True])
+def test_serial_copy_only_replaces_draft_predictions(depth, temperature, stop):
+    text = tuple(range(1, 33))
+    prompt = (*text, 40, 41, 42, 43, 44, 45, 46, 0)
+    answer = (*text, 40, 41, 47, 48, 49)
+    expected = answer[:25] if stop else answer
+    seen, taps, calls = [], [], []
+
+    class Target:
+        def step(self, token, *, logits=True, capture=None):
+            seen.append(token)
+            if capture is not None:
+                capture(0, token)
+            if logits:
+                scores = np.full(64, -100.0, dtype=np.float32)
+                scores[answer[len(seen) - len(prompt)]] = 10.0
+                return scores
+
+    def propose(anchor, limit):
+        assert taps == seen
+        calls.append(anchor)
+        return (60,) * limit
+
+    gen = Inkling2GGUFGenerator.__new__(Inkling2GGUFGenerator)
+    gen.prefill_block_width = 1
+    gen.model = SimpleNamespace(session=lambda _: Target(), ffn_device_output=False,
+                                projection=SimpleNamespace(supports_device_activation=False))
+    gen.max_sequence_length, gen.eos_token_id, gen.detokenize = 128, 63, str
+    draft = SimpleNamespace(append=lambda f: taps.append(f[0]), propose=propose)
+    drafter = SimpleNamespace(taps=(0,), cfg={'block_size': depth + 1}, session=lambda _: draft)
+    request = GenerationRequest(prompts=(prompt,), max_tokens=len(answer), temperature=temperature,
+                                top_p=1, seed=17, ignore_eos=True, stop_token_ids=(25,) if stop else ())
+    baseline, = gen.generate_detailed(request)
+    assert baseline.generated_token_ids == expected
+    for _ in range(2):  # Each request owns its history.
+        seen.clear()
+        taps.clear()
+        calls.clear()
+        output, = gen._generate_batch(request, drafter=drafter)
+        assert output.generated_token_ids == expected
+        assert output.finish_details == baseline.finish_details
+        assert seen == taps == [*prompt, *expected[:-1]]
+        assert calls[0] == 1 and 24 not in calls
+        stats = output.telemetry.diagnostics['speculative_mtp']
+        lookup = stats['prompt_lookup']
+        assert lookup['sampled'] is bool(temperature)
+        assert stats['accepted_tokens'] == lookup['accepted_tokens'] > 0
+        assert lookup['proposed_tokens'] <= depth * lookup['hit_cycles']
+        if stop:
+            assert lookup['proposed_tokens'] == lookup['accepted_tokens']
+        else:
+            assert 47 in calls and calls[-1] == 48  # Resume at the correction, not the rejected suffix.
+            assert lookup['proposed_tokens'] == lookup['accepted_tokens'] + 1
+
+
 @pytest.mark.parametrize('packed', [False, True])
 def test_verification_mode_does_not_change_resident_prompt_or_first_token(packed):
     seen = []

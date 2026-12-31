@@ -235,6 +235,7 @@ def _row(*, max_tokens: int = 8, prompt_ids: tuple[int, ...] = (10, 11)) -> Simp
         prompt_ids=tuple(prompt_ids),
         request=SimpleNamespace(max_tokens=int(max_tokens)),
         generated_steps=[],
+        prompt_lookup=None,
         mtp2_cycles=0,
         mtp2_recoverable_failures=0,
         mtp2_failure_reasons=[],
@@ -686,6 +687,72 @@ def test_cycle_repairs_the_provider_to_the_accepted_prefix(depth, count, accepte
     assert result.accept_result.correction_or_bonus_tokens == (900,)
     assert result.accept_result.provider_cursor_deltas == (accepted,)
     assert result.accept_result.target_cursor_deltas == (accepted + 1,)
+
+
+@pytest.mark.parametrize('count', [1, 2, 3])
+@pytest.mark.parametrize('keep', [0, 1, 3])
+def test_paro_verifies_copies_at_planned_depth_and_replays_only_accepted_tokens(count, keep):
+    source = tuple(range(80, 104))
+    row = _row(prompt_ids=(*source, 1))
+    row.generated_steps = [SimpleNamespace(token_id=i) for i in range(80, 101)]
+    proposer = _ChainProposer(token=9, drafted=(8, 7))
+    owner = _owner(row=row)
+    adapter = _adapter(depth=3, owner=owner, proposer=proposer)
+    plan = _plan(adapter, desired=count)
+    copied = (101, 102, 103)[:count]
+    kept = copied[:keep]
+    owner._session._verify = _VerifyResult(accepted_tokens=kept, bonus=900)
+
+    for cancel in (True, False):
+        proposer.calls.clear()
+        graph = adapter.propose_batch(plan, (_semantics(),))
+        assert graph.candidate_tokens == copied and graph.token_ids is None
+        assert graph.provider_metadata == (("candidate_handoff", "prompt_lookup"),)
+        assert not any(c[0] in {"previous", "step", "device_candidates"} for c in proposer.calls)
+        reservation = adapter.reserve_claims(_complete_claims(count))
+        adapter.prepare_requests(plan, (_semantics(),))
+        checks = iter([(), (REQUEST_ID,) if cancel else ()])
+        result = adapter.execute_target_frontier(
+            plan, _frontier(adapter, graph), complete_claims=_complete_claims(count),
+            commit=True, cancelled_request_ids=lambda: next(checks),
+        )
+        adapter.release_claims(reservation)
+        batch, kwargs = owner._session.verify_calls[-1]
+        assert batch.tokens == (100, *copied)
+        assert kwargs['candidate_token_ids_i32'] is None
+        assert [c[1] for c in proposer.calls if c[0] == 'previous'] == list(kept)
+        assert [c[1] for c in proposer.calls if c[0] == 'target'] == [900]
+        if cancel:
+            assert result.cancelled_request_ids == (REQUEST_ID,)
+            assert proposer.position == 127 and row.mtp2_cycles == 0
+            assert row.prompt_lookup.diagnostics()["proposed_tokens"] == 0
+        else:
+            assert result.accept_result.accepted_tokens == (kept,)
+            assert proposer.position == 127 + len(kept) + 1
+            assert row.mtp2_candidate_counts == [count]
+    assert row.mtp2_candidate_device_handoffs == row.mtp2_candidate_d2h_after_target == 0
+    stats = row.prompt_lookup.diagnostics()
+    assert stats['proposed_tokens'] == count and stats['accepted_tokens'] == len(kept)
+
+
+def test_short_copy_keeps_the_planned_device_chain_and_rolls_back_lookup():
+    # The longest match ends two tokens before the committed root.
+    row = _row()
+    row.generated_steps = [SimpleNamespace(token_id=i) for i in [100, 101] * 10 + [100]]
+    proposer = _ChainProposer(token=9, drafted=(8, 7))
+    adapter = _adapter(depth=3, owner=_owner(row=row), proposer=proposer)
+    plan = _plan(adapter, desired=3)
+    graph = adapter.propose_batch(plan, (_semantics(),))
+    assert graph.token_ids is not None and graph.candidate_counts == (3,)
+    assert graph.provider_metadata == (("candidate_handoff", "device_i32"),)
+    assert row.prompt_lookup.diagnostics()["proposed_tokens"] == 0
+    adapter.rollback_cycle(plan, graph, RuntimeError("aborted"))
+    assert proposer.position == 127
+    shorter = _plan(adapter, desired=2)
+    replay = adapter.propose_batch(shorter, (_semantics(),))
+    assert replay.candidate_tokens == (101, 100) and replay.token_ids is None
+    adapter.rollback_cycle(shorter, replay, RuntimeError("aborted"))
+    assert row.prompt_lookup.diagnostics()["proposed_tokens"] == 0
 
 
 def test_cycle_publishes_the_accepted_prefix_then_the_bonus_token() -> None:

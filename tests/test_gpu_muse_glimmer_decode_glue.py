@@ -260,8 +260,8 @@ def test_draft_rope_appends_to_reserved_rows(hip_test_target_arch, queries, toke
             np.testing.assert_array_equal(read(dst), expected.ravel())
         if queries:
             np.testing.assert_array_equal(read(dst_q), read(ref_q))
-        elif hip_test_target_arch == 'gfx1100' and tokens <= 16:
-            batch = resolve(backend='hip_gfx1100', layer='dflash_head_rmsnorm_rotary',
+        elif tokens <= 16:
+            batch = resolve(backend=f'hip_{hip_test_target_arch}', layer='dflash_head_rmsnorm_rotary',
                             quant='bf16', variant='muse_glimmer_draft_keys')
             # Three consecutive input planes feed separate cache allocations.
             sources = _bf16(rng.standard_normal((3, tokens, kv_heads, D)))

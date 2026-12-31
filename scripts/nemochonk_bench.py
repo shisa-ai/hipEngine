@@ -150,9 +150,8 @@ def _aggregate_stats(stats_list: list[dict[str, Any]]) -> dict[str, Any]:
         "verification_rows",
         "mtp_forwards",
         "emitted_tokens",
-        "suffix_lookup_hits",
-        "suffix_lookup_tokens",
-        "suffix_lookup_accepted",
+        "copied_drafts",
+        "copied_accepted",
     ]
     result: dict[str, Any] = {}
     for key in numeric_keys:

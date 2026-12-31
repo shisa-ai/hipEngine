@@ -61,8 +61,9 @@ _DEFAULT_CANDIDATE_BUDGET = 4
 _K0_STEP_REASON = "scheduler_k0"
 
 
-# How deep a request drafts at the default depth.
-CHAIN_POLICY = ChainPolicy(draft_on=0.6, check=0.4)
+# How deep a request drafts at the default depth. The head is surer than it is right: of the chains that it gives
+# 0.85, about half are right, and one more draft with its row is worth its time from about there.
+CHAIN_POLICY = ChainPolicy(draft_on=0.8, check=0.6)
 
 
 @dataclass(frozen=True)
@@ -291,12 +292,58 @@ class Qwen4ExpMTPTextProvider:
             "sampled_speculative_mtp" if request.temperature > 0 else
             "processed_speculative_mtp" if controlled else "greedy_speculative_mtp"
         )
+        native_sampled = False
+        native_params = request
+        if controlled and request.temperature > 0:
+            from hipengine.generation.qwen4_exp_gguf import _native_sampler_params
+            native_params = _native_sampler_params(request, self.target_generator.tokenizer)
+            native_sampled = (
+                not sampling_state.has_token_text_constraint
+                and not sampling_state.has_forced_tokens
+                and not bool(getattr(request, "forced_tokens_pending", ()))
+                and not bool(getattr(request, "post_thinking_forced_tokens_pending", ()))
+                and not tuple(getattr(request, "force_sequence_completion_token_sequences", ()) or ())
+                and callable(getattr(target_runner, "sample_native", None))
+                and (
+                    grammar is None
+                    or callable(getattr(target_runner, "sample_native_with_grammar", None))
+                )
+                and (
+                    not hasattr(target_runner, "verify_target_block_state_rows")
+                    or callable(getattr(target_runner, "sample_verify_row_native", None))
+                )
+            )
+            if native_sampled:
+                from hipengine.generation.sampling import supports_native_gpu_sampling
+                native_sampled = bool(supports_native_gpu_sampling(native_params))
         token_logprobs: list[TokenLogprob] = []
-        capture_kwargs = {"capture_logits": True} if controlled else {}
+        capture_kwargs = {"capture_logits": not native_sampled} if controlled else {}
 
         def select(result):
             if not controlled:
                 return int(result.token_id)
+            if native_sampled:
+                if getattr(result, "native_sample", None) is None:
+                    mask = None if grammar is None else grammar.compute_mask_words()
+                    row_index = getattr(result, "row_index", None)
+                    if row_index is not None:
+                        sample = target_runner.sample_verify_row_native(
+                            int(row_index), native_params, sampling_state,
+                            grammar_mask_words=mask,
+                        )
+                    elif mask is not None:
+                        sample = target_runner.sample_native_with_grammar(
+                            native_params, sampling_state, mask,
+                        )
+                    else:
+                        sample = target_runner.sample_native(native_params, sampling_state)
+                    sample = getattr(sample, "native_sample", None) or sample
+                    result = SimpleNamespace(
+                        token_id=int(sample.token_id), logits=None, native_sample=sample,
+                    )
+                return self.target_generator._controlled_token(
+                    result, request, grammar, sampling_state, token_logprobs,
+                )
             if getattr(result, "logits", None) is None:
                 raise ValueError("processed Qwen4Exp MTP requires target logits")
             return self.target_generator._controlled_token(
@@ -348,7 +395,7 @@ class Qwen4ExpMTPTextProvider:
             result = prefill_result
         if result.hidden_seeds is None or result.hidden_seed is None:
             raise RuntimeError("Qwen4Exp target did not expose MTP hidden rows")
-        if controlled and getattr(result, "logits", None) is None:
+        if controlled and not native_sampled and getattr(result, "logits", None) is None:
             raise ValueError("processed Qwen4Exp MTP prefill requires target logits")
         if not draft_primed:
             draft_runner.prime_prompt(token_ids, result.hidden_seeds)
@@ -450,7 +497,9 @@ class Qwen4ExpMTPTextProvider:
             prepare_vocab = getattr(draft_runner, "prepare_draft_vocabulary", None)
             if callable(prepare_vocab):
                 prepare_vocab(committed_history, anchor=root_token)
-            copied = copies.propose(generated, min(most, remaining - 1)) if can_copy and bonus_row else ()
+            # After a short match the head is right more often than the copied text.
+            copied = copies.propose(
+                generated, min(most, remaining - 1), sure=True) if can_copy and bonus_row else ()
             if len(copied) < budget:
                 copied = ()
             if copied and int(draft_runner.position) != start_position:

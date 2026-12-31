@@ -71,8 +71,13 @@ def main():
                      **({} if assistant else dict(
                          speculative_mtp_serving='opt_in' if mtp or dspark else 'off')))) as llm:
         g = llm._get_text_generator()
-        if family in ('nemo', 'muse', 'maple'):
+        if family in ('nemo', 'maple'):
             assert llm.resolved_execution_profile is None and llm.execution_profile_manifest_sha256 is None
+        elif family == 'muse':
+            # Glimmer's integer DFlash verifier was promoted to production after
+            # this driver was first written; ordinary rows now record its plan.
+            assert llm.resolved_execution_profile in (None, 'production')
+            assert not llm.execution_profile_fell_back_to_strict
         else:
             assert llm.resolved_execution_profile == 'production' and not llm.execution_profile_fell_back_to_strict
         report['execution_profile'] = llm.resolved_execution_profile

@@ -879,7 +879,7 @@ def _speculative_mtp_route_for_request(
     budget_plan: Mapping[str, Any] | None = None,
 ) -> str:
     configured_mode = str(config.speculative_mtp_serving)
-    if intent.mtp is False:
+    if not intent.automatic and not intent.explicit_mtp:
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
     if intent.mtp is None and configured_mode not in {"auto", "enabled"}:
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
@@ -1157,8 +1157,7 @@ def _speculative_provider_route_for_request(
     """
 
     if (
-        intent.provider is None
-        and not intent.explicit_mtp
+        intent.automatic
         and _independent_provider(config, engine) is not None
         and _provider_is_automatic(engine)
     ):

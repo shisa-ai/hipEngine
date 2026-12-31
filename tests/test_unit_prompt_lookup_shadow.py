@@ -9,6 +9,7 @@ from hipengine.speculative.prompt_lookup import (
     PromptLookup,
     PromptLookupMatch,
     shadow_view_texts,
+    without_line_numbers,
 )
 
 
@@ -89,6 +90,50 @@ def test_prompt_lookup_diff_shadow_view_proposes_prefixed_continuation() -> None
     proposal = lookup.propose(prompt + tuple(generated), 8)
     assert proposal == tuple(view[12:20])
     assert lookup.diagnostics()["shadow_hits"] == 1
+
+
+_CODE = "def area(w, h):\n    if w < 0:\n        raise ValueError(w)\n\n    return w * h\n"
+
+
+@pytest.mark.parametrize("number", [
+    lambda n: f"{n:6d}\t", lambda n: f"{n}:", lambda n: f"{n}: ", lambda n: f"{n:4d} | ", lambda n: f"{n:3d}\u2192",
+    lambda n: f"{n}-> ",
+])
+def test_line_numbers_go_and_indentation_stays(number) -> None:
+    listing = "".join(number(n) + line for n, line in enumerate(_CODE.splitlines(keepends=True), 98))
+    assert without_line_numbers(f"Read a.py:\n{listing}Fix it.\n") == f"Read a.py:\n{_CODE}Fix it.\n"
+
+
+@pytest.mark.parametrize("text", [
+    "", "At 12:30 we met.\n", "1: one\n2: two\nand no more\n", "10: a\n20: b\n30: c\n", "1. one\n2. two\n3. three\n",
+    "3|a\n2|b\n1|c\n", ("9" * 5000 + ":\n") * 3,
+])
+def test_text_with_other_numbers_stays_as_it_is(text) -> None:
+    assert without_line_numbers(text) == text
+    assert shadow_view_texts(text) == ()
+
+
+def test_a_numbered_file_is_copied_across_its_lines_without_the_numbers() -> None:
+    listing = "".join(f"{n}\t{line}" for n, line in enumerate(_CODE.splitlines(keepends=True), 1))
+    prompt = tuple(f"Read a.py:\n{listing}".encode())
+    code = _CODE.encode()
+    at = code.index(b"raise")  # Behind a line break, so the numbered text matches less.
+    lookup = PromptLookup(shadow_tokenizer=_ByteTokenizer())
+    assert lookup.propose((*prompt, ord("`")), 16) == ()
+    assert lookup.propose((*prompt, ord("`"), *code[:at]), 16) == tuple(code[at:at + 16])
+    end = code.index(b"\n", at)
+    assert lookup.propose((*prompt, ord("`"), *code[:end]), 16) == tuple(code[end:end + 16])
+    assert lookup.diagnostics()["shadow_hits"] == 2
+
+
+def test_a_numbered_file_is_copied_into_a_tool_call() -> None:
+    """The arguments of the call are JSON, and the numbers are not in them."""
+
+    listing = "".join(f"{n}\t{line}" for n, line in enumerate(_CODE.splitlines(keepends=True), 1))
+    views = dict(shadow_view_texts(f"Use write_file.\n{listing}"))
+    assert set(views) == {"lines", "json", "plus", "space"}
+    assert views["json"] == json.dumps(f"Use write_file.\n{_CODE}")[1:-1]
+    assert "\n+    return w * h\n" in views["plus"]
 
 
 def test_prompt_lookup_shadow_requires_full_continuation_and_ignores_short_views() -> None:

@@ -130,14 +130,15 @@ def _mixed_output_accounting(row):
     the legacy counters it already carries.
     """
 
-    if not row.mtp_budget:
+    budget = int(row.mtp_budget) or int(getattr(row, "mtp_accounting_budget", 0) or 0)
+    if not budget:
         return None
     commits = _mixed_commits(row)
     if not commits and row.mixed_cycles:
         return None
     record = SimpleNamespace(
-        mtp2_requested_budget=int(row.mtp_budget),
-        mtp2_candidate_budget=int(row.mtp_budget),
+        mtp2_requested_budget=budget,
+        mtp2_candidate_budget=budget,
     )
     delivered = len(row.generated_ids)
     for commit in commits:
@@ -285,13 +286,55 @@ class Qwen4ExpServingMixed:
                 entry.candidates = tuple(entry.offer.tokens[:count])
         return entries, ar_tokens, ar_finishes
 
-    def _accept(self, entry, result, first):
+    def _mixed_native_sampling_eligible(self, row, batch) -> bool:
+        """Whether a mixed MTP row can draw target rows on the native sampler."""
+
+        if row.sampling_state is None or float(row.request.temperature) <= 0:
+            return False
+        if not callable(getattr(batch, "sample_native_row", None)):
+            return False
+        state = row.sampling_state
+        if state.has_token_text_constraint or state.has_forced_tokens:
+            return False
+        request = row.request
+        if (
+            bool(getattr(request, "forced_tokens_pending", ()))
+            or bool(getattr(request, "post_thinking_forced_tokens_pending", ()))
+            or tuple(getattr(request, "force_sequence_completion_token_sequences", ()) or ())
+        ):
+            return False
+        from hipengine.generation.qwen4_exp_gguf import _native_sampler_params
+        from hipengine.generation.sampling import supports_native_gpu_sampling
+        params = _native_sampler_params(request, self.generator.tokenizer)
+        return bool(supports_native_gpu_sampling(params))
+
+    def _accept(self, entry, result, first, batch=None, *, native=False):
         """Which of its checked rows a request keeps."""
 
-        from hipengine.generation.qwen4_exp_gguf import _token_finish
+        from hipengine.generation.qwen4_exp_gguf import _native_sampler_params, _token_finish
         row, rows = entry.row, slice(first, first + 1 + len(entry.candidates))
         width = rows.stop - rows.start
-        return consume_proposal_rows(
+        if native:
+            params = _native_sampler_params(row.request, self.generator.tokenizer)
+
+            def select(scores):
+                mask = None if row.grammar is None else row.grammar.compute_mask_words()
+                index = first + int(getattr(scores, "row_index", 0))
+                sample = batch.sample_native_row(
+                    index, params, row.sampling_state, grammar_mask_words=mask,
+                )
+                return self.generator._controlled_token(
+                    SimpleNamespace(
+                        token_id=int(sample.token_id), logits=None, native_sample=sample,
+                    ),
+                    row.request, row.grammar, row.sampling_state, row.token_logprobs,
+                )
+        else:
+            def select(scores):
+                return self.generator._controlled_token(
+                    scores, row.request, row.grammar, row.sampling_state, row.token_logprobs,
+                )
+        acceptance = consume_proposal_rows(
             Qwen4ExpMTPProposal(0, entry.root, entry.candidates),
             Qwen4ExpMTPTargetRows(
                 token_ids=tuple(int(token) for token in result.tokens[rows]),
@@ -299,13 +342,16 @@ class Qwen4ExpServingMixed:
                 hidden_seeds=(None,) * width if result.hidden is None else result.hidden[rows],
             ),
             prior_tokens=tuple(row.generated_ids),
-            select=lambda scores: self.generator._controlled_token(
-                scores, row.request, row.grammar, row.sampling_state, row.token_logprobs,
-            ),
+            select=select,
             finish_for=lambda ids: _token_finish(
                 row.request, ids, row.grammar, self.generator.tokenizer.eos_token_id,
             ),
         )
+        if native and result.logits is not None:
+            for scores in result.logits[rows]:
+                if isinstance(scores, RowScores):
+                    scores.settled = True
+        return acceptance
 
     def _execute_mixed_cycle(self, plan):
         """One pass of the target for all requests of ``plan``: some with drafts, some with a single token."""
@@ -332,16 +378,26 @@ class Qwen4ExpServingMixed:
         try:
             entries, ar_tokens, ar_finishes = self._offers(rows, plan, batch)
             finish_stage('proposal')
+            native_rows = tuple(
+                bool(entry.row.mixed_mtp and self._mixed_native_sampling_eligible(entry.row, batch))
+                for entry in entries
+            )
+            check_kwargs = {}
+            if any(native_rows):
+                check_kwargs["require_logits"] = True
             result = batch.check(
                 [(entry.lease.slot, entry.lease.owner, (entry.root, *entry.candidates)) for entry in entries],
                 taps=[entry.row.drafts.taps if entry.row.mixed_mtp else None for entry in entries],
                 capture_logits=draw_temperatures([entry.row for entry in entries]),
                 capture_hidden=any(entry.row.mixed_mtp and entry.row.drafts.taps is None for entry in entries),
+                **check_kwargs,
             )
             finish_stage('verify')
-            for entry, first in zip(entries, result.first, strict=True):
+            for entry, first, native in zip(entries, result.first, native_rows, strict=True):
                 if entry.row.mixed_mtp:
-                    acceptance = accepted[entry.row.request_id] = self._accept(entry, result, first)
+                    acceptance = accepted[entry.row.request_id] = self._accept(
+                        entry, result, first, batch, native=native,
+                    )
                     entry.kept = acceptance.consumed_rows
             # Whoever is cancelled from here on ends after the pass: the requests without drafts have advanced in it.
             for entry, first in zip(entries, result.first, strict=True):
@@ -379,7 +435,7 @@ class Qwen4ExpServingMixed:
                 mutation=_mixed_failure_mutation(commit_started=commit_started, error=error),
             ) from error
         committed_tokens, accept_counts, finish_reasons = [], [], []
-        corrections, target_deltas, provider_deltas = [], [], []
+        corrections, provider_deltas = [], []
         by_request = {entry.row.request_id: entry for entry in entries}
         width, target_rows = len(entries), sum(1 + len(entry.candidates) for entry in entries)
         # A real plan carries one reason per request. The scheduler's K0 pass is
@@ -439,8 +495,72 @@ class Qwen4ExpServingMixed:
             corrections.append(tokens[count] if len(tokens) > count else None)
             finish_reasons.append(None if finish is None else finish.reason)
             kept = 0 if entry is None else entry.kept
-            target_deltas.append(kept)
             provider_deltas.append(kept if row.mixed_mtp else 0)
+            if row.mixed_mtp and entry is not None:
+                resting = not entry.candidates and row.drafts is not None and row.drafts.resting
+                row.mtp_rest_streak = getattr(row, "mtp_rest_streak", 0) + 1 if resting else 0
+        # An automatic request that has rested for a while is better served by
+        # the plain AR path: it stops paying hidden capture, draft bookkeeping
+        # and verify rows. Consume its last committed token once so the plain
+        # path has a fresh next_result, then release the draft owner. Explicit
+        # MTP requests never take this fallback.
+        switched = []
+        for row in rows:
+            entry = by_request.get(row.request_id)
+            if (
+                len(rows) == 1
+                and width == 1
+                and row.mixed_mtp
+                and entry is not None
+                and getattr(row, "mtp_rest_streak", 0) >= 2
+                and bool(getattr(row.request, "speculative_mtp_automatic", False))
+                and row.generated_ids
+                and self._finish(row) is None
+            ):
+                switched.append(row)
+        try:
+            for row in switched:
+                last_token = int(row.generated_ids[-1])
+                results = self._ar_batch.step(
+                    [(row.request_id, last_token)],
+                    capture_logits=draw_temperatures([row]),
+                    contained_failure=True,
+                )
+                row.next_result = results[row.request_id]
+                row.mtp_accounting_budget = int(row.mtp_budget)
+                row.mixed_plain_switch_position = len(row.generated_ids)
+                row.mtp_budget = 0
+                row.mixed_mtp = False
+                row.mtp_rest_streak = 0
+                self._release_mtp(row)
+        except BaseException as error:
+            affected = tuple(row.request_id for row in switched)
+            try:
+                batch.runtime.device_synchronize()
+            except BaseException as sync_error:
+                fail_closed = getattr(self._ar_batch, "fail_closed", None)
+                if callable(fail_closed):
+                    fail_closed(f"handoff synchronization failed: {sync_error}")
+                raise Qwen4ExpMixedCycleError(
+                    affected, sync_error, mutation='unknown') from error
+            owner_failure = getattr(self._ar_batch, "failure", None)
+            if owner_failure is not None or has_device_fault(error):
+                if owner_failure is None:
+                    fail_closed = getattr(self._ar_batch, "fail_closed", None)
+                    if callable(fail_closed):
+                        fail_closed(f"handoff failure left shared state unproven: {error}")
+                raise Qwen4ExpMixedCycleError(
+                    affected, error, mutation='unknown') from error
+            # The mixed pass already committed and both quiescence and cleanup
+            # succeeded: the failed handoff step is row-local and the affected
+            # row is retired while its peers stay canonical.
+            raise Qwen4ExpMixedCycleError(
+                affected, error, mutation='committed') from error
+        target_deltas = tuple(
+            int(batch.position(self._ar_batch._leases[row.request_id].slot))
+            - int(transaction.pre_target_cursors[index])
+            for index, row in enumerate(rows)
+        )
         self._mixed_passes = getattr(self, '_mixed_passes', 0) + 1
         accepted_by_request = dict(zip(plan.request_ids, accept_counts, strict=True))
         self._last_mixed_pass = dict(
@@ -471,8 +591,10 @@ class Qwen4ExpServingMixed:
         """Retire a quiesced mixed pass without disabling unrelated batch slots."""
         if not isinstance(error, Qwen4ExpMixedCycleError):
             return None
+        ar_batch = getattr(self, '_ar_batch', None)
         if (
-            error.mutation == 'unknown'
+            getattr(ar_batch, 'failure', None) is not None
+            or error.mutation == 'unknown'
             or has_device_fault(error)
             or has_device_fault(error.cause)
         ):
@@ -526,12 +648,14 @@ class Qwen4ExpServingMixed:
                      for rid, token in zip(work.request_ids, result.accept_result.correction_or_bonus_tokens, strict=True))
 
     def _mixed_telemetry(self, row):
-        execution_path = ('qwen4exp_shared_mtp_ar_target' if row.mtp_budget
+        budget = int(row.mtp_budget) or int(getattr(row, 'mtp_accounting_budget', 0) or 0)
+        speculative_history = bool(budget or row.mixed_cycles)
+        execution_path = ('qwen4exp_shared_mtp_ar_target' if speculative_history
                           else 'qwen4exp_shared_target_ar_peer')
         provider = ({'speculative_provider': getattr(row, 'drafter', 'qwen4_exp_mtp'),
-                     'cycle_count': row.mixed_cycles} if row.mtp_budget else {})
+                     'cycle_count': row.mixed_cycles} if speculative_history else {})
         diagnostics = dict(execution_path=execution_path, **provider,
-                           candidate_budget=row.mtp_budget, proposed_draft_tokens=row.mixed_proposed,
+                           candidate_budget=budget, proposed_draft_tokens=row.mixed_proposed,
                            accepted_draft_tokens=row.mixed_accepted, cycles_count=row.mixed_cycles,
                            prompt_lookup=(row.drafts.diagnostics()
                                if getattr(row, 'drafts', None) is not None else {}),
@@ -542,6 +666,9 @@ class Qwen4ExpServingMixed:
         accounting = _mixed_output_accounting(row)
         if accounting is not None:
             diagnostics['specdec2_mtp2'] = accounting
+        switch_position = getattr(row, 'mixed_plain_switch_position', None)
+        if switch_position is not None:
+            diagnostics['plain_switch_position'] = int(switch_position)
         return GenerationTelemetry(
             decode_state=DecodeState(prompt_tokens=len(row.prompt_ids), generated_tokens=len(row.generated_ids),
                                      execution_path=execution_path),

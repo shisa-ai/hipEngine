@@ -597,6 +597,7 @@ _SYMBOL_SWA_UNION_SOFTMAX_WAVE_ROWS_F32 = (
 _LAGUNA_KV_HEADS = 8
 _LAGUNA_HEAD_DIM = 128
 _GLOBAL_BLOCK_SIZE = 256
+# For the kernels that keep a score per position in shared memory. The split and online ones have no such limit.
 LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT = 4096
 
 
@@ -9817,7 +9818,11 @@ def laguna_dense_initial_causal_softmax_tile_wave_rows_f32_spans(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Update online softmax state for one head-major score tile."""
+    """Update online softmax state for one head-major score tile.
+
+    The rows and the last tile may reach past the context. That part is
+    padding: its keys get no weight, and its rows mean nothing.
+    """
 
     if spans.spans_mode == "uniform":
         capacity = _check_global_spans(
@@ -9839,12 +9844,12 @@ def laguna_dense_initial_causal_softmax_tile_wave_rows_f32_spans(
     if (
         parsed_start < 0
         or parsed_count <= 0
-        or parsed_start + parsed_count > parsed_context
+        or parsed_start >= parsed_context
         or parsed_context > int(capacity)
     ):
         raise ValueError("dense-initial BLAS score tile is out of range")
-    if parsed_row_start < 0 or parsed_row_start + int(rows) != parsed_context:
-        raise ValueError("dense-initial BLAS rows must end at the context boundary")
+    if not 0 <= parsed_row_start < parsed_context <= parsed_row_start + int(rows):
+        raise ValueError("dense-initial BLAS rows must reach the context boundary")
     if int(num_q_heads) <= 0:
         raise ValueError("num_q_heads must be positive")
     library = library or build_laguna_kv_attention(load=True)

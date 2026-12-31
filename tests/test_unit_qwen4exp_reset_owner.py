@@ -22,12 +22,14 @@ def test_reset_uses_owner_choice_despite_opposing_process_input(monkeypatch, ena
         runtime=SimpleNamespace(memset=lambda *args: events.append(("full", args))),
         attention_states=[attention], index_states=[],
         _ple_hash_states={1: object()}, position=3, prompt_rope=None,
+        _forget_pending_verify=lambda: events.append("pending"),
     )
     monkeypatch.setenv("HIPENGINE_QWEN4_EXP_BOUNDED_KV_RESET", "0" if enabled else "1")
     Qwen4ExpGGUFResidentModelRunner.reset(owner)
     assert ("bounded" in events) is enabled
     assert sum(isinstance(event, tuple) and event[0] == "full" for event in events) == (0 if enabled else 2)
     assert owner.position == 0 and owner._ple_hash_states == {}
+    assert events[-1] == "pending"
 
 
 def test_reset_policy_is_constructor_input():

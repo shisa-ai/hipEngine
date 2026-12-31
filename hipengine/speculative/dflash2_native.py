@@ -142,6 +142,8 @@ class DFlash2NativeDrafter:
     # DFlash2 attends bidirectionally within the block; DSpine overrides to True
     # for its block-causal attention.
     _attention_is_causal = False
+    # Set where this class projects the target taps. DSpine and EAGLE-4 do that themselves.
+    config = None
     # Scratch for attention over many keys. A drafter without it keeps the kernel for few.
     attn_parts = None
     # Host-upload and context-append chunk. Sliding-window drafters compact

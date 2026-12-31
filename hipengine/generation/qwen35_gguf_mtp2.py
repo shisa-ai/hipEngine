@@ -19,6 +19,7 @@ from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
     copy_host_array_to_device,
+    enqueue_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -176,10 +177,16 @@ def _free_depth(generator: Any) -> bool:
                 and getattr(generator, "dms_metadata_path", None) is None)
 
 
-def copied_drafts(generator: Any) -> int:
-    """Most tokens that one cycle copies and checks without the draft layer."""
+def copied_drafts(generator: Any, *, capacity: int, budget: int) -> int:
+    """Bound singleton dense copies by the rows already used for confident drafts."""
 
-    return COPIED_DRAFTS if _free_depth(generator) else 0
+    if not _free_depth(generator):
+        return 0
+    plugin = getattr(generator, "model_plugin", None)
+    if capacity == 1 and getattr(plugin, "speculative_mtp2_adapter", None) == "dense_nextn":
+        # Wider owners already share packed rows. MoE has no confidence extension.
+        return min(COPIED_DRAFTS, budget + confident_extra_drafts(generator, budget))
+    return COPIED_DRAFTS
 
 
 def confident_extra_drafts(generator: Any, budget: int) -> int:
@@ -187,7 +194,13 @@ def confident_extra_drafts(generator: Any, budget: int) -> int:
 
     if not _free_depth(generator):
         return 0
-    return CONFIDENT_EXTRA_DRAFTS if budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH else 0
+    backend = str(getattr(generator, "backend", "") or "")
+    extra = int(backend_package_capability(
+        backend, "GGUF_MTP_CONFIDENT_EXTRA_DRAFTS", CONFIDENT_EXTRA_DRAFTS,
+    )) if backend else CONFIDENT_EXTRA_DRAFTS
+    if extra <= 0:
+        return 0
+    return extra if budget + extra <= MTP2_MAX_CANDIDATE_DEPTH else 0
 
 
 def sampled_route_qualified_for(generator: Any) -> bool:
@@ -861,7 +874,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         self.candidate_budget = int(candidate_budget)
         # An operator's depth is exact; only the default may grow.
         self.confident_extra_drafts = confident_extra_drafts(self.generator, self.candidate_budget)
-        self.copied_drafts = copied_drafts(self.generator)
+        self.copied_drafts = copied_drafts(
+            self.generator, capacity=int(getattr(owner, "capacity", 1)), budget=self.candidate_budget,
+        )
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"
@@ -1714,9 +1729,13 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                     )
                     return int(norm_buffer.ptr)
 
-                # After a stored beginning, the target reads only the rest. The drafter begins
-                # there too, with what is stored of it.
+                # A plain prefill may have left the target rows that the drafter
+                # needs. Resume at their base and replay only to the target's cursor.
                 drafter = row.drafter
+                inputs, drafter.inputs = drafter.inputs, None
+                if inputs is not None and target_hidden is not None:
+                    drafter.copy = inputs.base
+                    drafter.start = 0 if inputs.base is None else inputs.base.prefix_len
                 if drafter.start and not self._resume_drafter(row, request_id, group.provider.executor):
                     self._free_prompt_streaming_norm_buffer(request_id, target=target)
                     group.provider.release_request(request_id)
@@ -1742,6 +1761,13 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 )
                 drafter.copy = None  # The provider has it now.
                 self._prompt_streaming_sinks[request_id] = sink
+                if inputs is not None and target_hidden is not None:
+                    # A live sink inherits the packed owner's arithmetic. Replay
+                    # runs before prefill, so bind it here too, including the
+                    # checkpoint that flushes any queued NextN projections.
+                    owner = self.owner._packed_execution_owner(target)
+                    with owner._prefill_route_sessions(), owner._packed_prefill_projections():
+                        self._prime_stored_inputs(row, sink, inputs.chunks, target_hidden)
         except Exception:
             self._abort_prompt_streaming(tuple(created), stream=0)
             for request_id in pending:
@@ -6912,6 +6938,37 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         except Exception:
             free(hidden_buffer, runtime=target.runtime)
             raise
+
+    @staticmethod
+    def _prime_stored_inputs(row: Any, sink: _StreamingNextNPromptSink, chunks: Sequence[np.ndarray],
+                             upload: DeviceBuffer) -> None:
+        """Use the same shifted rows and transform as a cold prefill, without running the target."""
+
+        end = int(row.prefix_reused_tokens)
+        if (sum(len(chunk) for chunk in chunks) != end - sink.start_position
+                or any(chunk.shape != (len(chunk), sink.hidden_nbytes) for chunk in chunks)):
+            raise ValueError("stored NextN inputs do not cover the restored prefix")
+        # The target has not started the suffix yet. Use its input plane on
+        # the same stream, before prefill reuses it, not a new allocation.
+        capacity = sink.max_chunk_rows
+        for chunk in chunks:
+            for start in range(0, len(chunk), capacity):
+                rows = chunk[start:start + capacity]
+                enqueue_host_array_to_device(upload, rows, stream=0, runtime=sink.runtime)
+                sink.consume(request_id=row.request_id, chunk_start=sink.consumed_rows,
+                             hidden_ptr=upload.ptr, rows=len(rows), stream=0)
+        # A longer follow-up need not plan a stop at the old boundary.
+        # Make a checkpoint there anyway, so later hits need no replay.
+        if end not in row.drafter.copies:
+            try:
+                Qwen35GGUFMTP2Adapter._copy_drafter(
+                    sink.executor, row.request_id, row.drafter, end, sink.final_pending_hidden.ptr)
+            except Exception as error:
+                if is_device_fault(error):
+                    raise
+        if end in row.drafter.copies:
+            row.prompt_run.caught_up()
+            row.drafter.copies.pop(end, None)  # Another borrower won, or the entry was evicted.
 
     @staticmethod
     def _drafter_ends(drafter: DrafterPrompt) -> Sequence[int]:

@@ -14,17 +14,20 @@ import ctypes
 import logging
 import mmap
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
-    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, plan_runtime, pool_page_count,
+    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
+    plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -939,6 +942,8 @@ class NemochonkDeviceWeights:
         self._quant_workers = min(16, os.cpu_count() or 1)
         self._progress = progress
         self.load_seconds = 0.0
+        self._reclaim_lock = threading.Lock()
+        self._reclaimer = None
         try:
             self._load()
         except BaseException:
@@ -1291,7 +1296,53 @@ class NemochonkDeviceWeights:
             self._alloc("embed", embed_bytes)
         self._reader.copy_to_device(embed, self.ptrs["embed"], 0, self.runtime)
         self._reader.close()
+        self._register_reclaimer()
         self.load_seconds = time.perf_counter() - started
+
+    def _register_reclaimer(self) -> None:
+        """Let later allocations spill a hot expert bank when memory runs out."""
+        if self._reclaimer is not None or self.residency.next_hot_block() is None:
+            return
+        reclaimers = getattr(self.runtime, "reclaimers", None)
+        if reclaimers is None:
+            return
+        self._reclaimer = self._reclaim_expert_bank
+        reclaimers.append(self._reclaimer)
+
+    def _unregister_reclaimer(self) -> None:
+        if self._reclaimer is None:
+            return
+        reclaimers = getattr(self.runtime, "reclaimers", ())
+        try:
+            reclaimers.remove(self._reclaimer)
+        except ValueError:
+            pass
+        self._reclaimer = None
+
+    def _reclaim_expert_bank(self) -> bool:
+        """Move one device-resident expert bank to mapped host memory.
+
+        Called by the HIP allocator when an allocation runs out of device
+        memory, so vision and draft workspace can reclaim an expert bank on
+        demand instead of reserving that room for every model.
+        """
+        with self._reclaim_lock:
+            block = self.residency.next_hot_block()
+            if block is None:
+                return False
+            prefix = f"b{block}.expert_"
+            bank = sum(int(self.sizes.get(prefix + key, 0) or 0)
+                       for key in ("w1", "w1_scale", "w2", "w2_scale"))
+            if not host_spill_fits(bank):
+                return False
+            if not self.residency.demote(self, block):
+                return False
+            logging.getLogger("hipengine.residency").info(
+                "NemoChonk: moved expert bank %d to host memory on demand "
+                "(%.2f GiB, %d GPU banks remain)",
+                block, bank / 2**30, self.residency.hot_block_count,
+            )
+            return True
 
     def _upload_expert_banks(
         self,
@@ -1597,8 +1648,8 @@ class NemochonkDeviceWeights:
     # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
     packed_head = False
 
-    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
-        """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
+    def packed_product(self, x, weight, out, rows, in_features, out_features, *, exact_arithmetic=False) -> bool:
+        """Multiply by a packed matrix if present. Exact checks use the decode reduction order."""
         return False
 
     def packed_logits(self, x, weight, out, rows) -> bool:
@@ -1748,6 +1799,7 @@ class NemochonkDeviceWeights:
         return self._lowp_lm_head
 
     def free(self) -> None:
+        self._unregister_reclaimer()
         self._shutdown_quant_pool()
         self._reader.close()
         self.residency.close()
@@ -2810,7 +2862,8 @@ class NemochonkDeviceRunner:
         return True
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
-        if self.weights.packed_product(x, weight, out, rows, in_features, out_features):
+        if self.weights.packed_product(x, weight, out, rows, in_features, out_features,
+                                       exact_arithmetic=self._exact_arithmetic):
             return
         lowp = self.weights.lowp_for(weight)
         if (
@@ -3605,6 +3658,23 @@ class NemochonkDeviceRunner:
                 )
 
     # -- forward -----------------------------------------------------------
+    @contextmanager
+    def _arithmetic(self, exact: bool, *, decode: bool = False) -> Iterator[None]:
+        """The kernels of one pass. ``exact`` rows get the values that single steps give them.
+
+        W8 rowtile8/16 and F32 rowtile8 are decode routes. The rows of a prompt keep the
+        BF16-trunk / multirow route, so how it is cut into passes cannot change the arithmetic.
+        """
+
+        previous = self._exact_arithmetic, self._w8_max_rows, self._decode_batch_active
+        self._exact_arithmetic = bool(exact)
+        if exact or decode:
+            self._w8_max_rows, self._decode_batch_active = 16, True
+        try:
+            yield
+        finally:
+            self._exact_arithmetic, self._w8_max_rows, self._decode_batch_active = previous
+
     def forward(
         self,
         token_ids: Sequence[int],
@@ -3619,9 +3689,7 @@ class NemochonkDeviceRunner:
         images: ImageRows | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
         spec = self.spec
-        previous_exact = self._exact_arithmetic
-        self._exact_arithmetic = bool(exact_arithmetic)
-        try:
+        with self._arithmetic(exact_arithmetic):
             return self._forward_impl(
                 token_ids,
                 start_pos=start_pos,
@@ -3632,8 +3700,6 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 images=images,
             )
-        finally:
-            self._exact_arithmetic = previous_exact
 
     def forward_device(
         self,
@@ -3658,9 +3724,7 @@ class NemochonkDeviceRunner:
         either ``hidden_dst`` or the device final-hidden workspace.
         """
 
-        previous_exact = self._exact_arithmetic
-        self._exact_arithmetic = bool(exact_arithmetic)
-        try:
+        with self._arithmetic(exact_arithmetic):
             return self._forward_impl(
                 token_ids,
                 start_pos=start_pos,
@@ -3674,8 +3738,6 @@ class NemochonkDeviceRunner:
                 images=images,
                 argmax_only=bool(argmax_only),
             )
-        finally:
-            self._exact_arithmetic = previous_exact
 
     def _lm_head_screen_argmax(self, hidden_ptr: int, rows: int) -> None:
         self.glue.lm_head_screen_argmax(
@@ -4354,18 +4416,7 @@ class NemochonkDeviceRunner:
         GDP/MQA state isolated.
         """
 
-        previous_exact = self._exact_arithmetic
-        previous_w8_max_rows = self._w8_max_rows
-        previous_decode_batch = self._decode_batch_active
-        self._exact_arithmetic = bool(exact_arithmetic)
-        # W8 rowtile8/16 and F32 rowtile8 are decode-batch routes; multi-token
-        # prefill rows keep the original BF16-trunk / multirow route so prefill
-        # chunking cannot change the arithmetic path.
-        decode_like = all(len(segment.token_ids) == 1 for segment in segments)
-        if decode_like or self._exact_arithmetic:
-            self._w8_max_rows = 16
-            self._decode_batch_active = True
-        try:
+        with self._arithmetic(exact_arithmetic, decode=all(len(segment.token_ids) == 1 for segment in segments)):
             return self._forward_batch_impl(
                 segments,
                 all_logits=all_logits,
@@ -4378,10 +4429,6 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 argmax_only=bool(argmax_only),
             )
-        finally:
-            self._exact_arithmetic = previous_exact
-            self._w8_max_rows = previous_w8_max_rows
-            self._decode_batch_active = previous_decode_batch
 
     def _forward_batch_impl(
         self,

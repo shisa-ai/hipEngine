@@ -97,6 +97,34 @@ def test_flash_context_respects_pins_and_checkpoint_precision(tmp_path, monkeypa
         generator.close()
 
 
+def test_flash_dense_prompt_and_verification_take_different_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    from hipengine.runtime import nemochonk_ternary as t
+
+    calls = []
+    k = t.ternary_g128
+    for name in ("ternary_stage", "ternary_dense_rows", "ternary_dense_panel", "ternary_product"):
+        monkeypatch.setattr(k, name, lambda *args, op=name, **kw: calls.append((op, args)))
+    sizes = {}
+    weights = object.__new__(t.NemochonkTernaryDeviceWeights)
+    weights._reserved, weights.ptrs, weights._shapes = 0, {}, {1: (256, 4096)}
+    weights._alloc = lambda key, size: sizes.setdefault(key, size)
+    weights._matrices = {1: SimpleNamespace(kind=0, signs=0, block=512)}
+    weights.spec = SimpleNamespace(num_experts_per_tok=2, expert_latent_dim=512, expert_hidden_dim=512)
+    weights.library = weights.runtime = None
+    weights.reserve(15)
+    stride = k.staged_bytes(4096)
+    assert sizes["ternary.staged"] >= 16 * stride  # The last tile reads eight even when it writes seven.
+    assert weights.packed_product(2, 1, 3, 15, 4096, 256)
+    assert [op for op, _ in calls] == ["ternary_stage", "ternary_dense_panel"]
+    calls.clear()
+    assert weights.packed_product(2, 1, 3, 15, 4096, 256, exact_arithmetic=True)
+    assert [op for op, _ in calls] == ["ternary_stage", "ternary_dense_rows", "ternary_dense_rows"]
+    assert [args[1:5] for _, args in calls[1:]] == [
+        (weights._staged, 1, 3, 8), (weights._staged + 8 * stride, 1, 3 + 8 * 256 * 2, 7)]
+
+
 def test_automatic_flash_keeps_prefixes_within_the_reserved_margin(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from hipengine.generation import nemochonk

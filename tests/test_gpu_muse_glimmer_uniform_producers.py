@@ -18,8 +18,6 @@ _SHAPES = [(1, 256), (7, 512), (15, 6400), (16, 6656), (17, 6912), (16, 7936), (
     ('silu', 16, 19968),
 ])
 def test_uniform_activation_handoff(hip_test_target_arch, producer, rows, k):
-    if hip_test_target_arch != 'gfx1100':
-        pytest.skip('requires the gfx1100 uniform verifier')
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, malloc
     from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
@@ -31,7 +29,7 @@ def test_uniform_activation_handoff(hip_test_target_arch, producer, rows, k):
     from hipengine.loading.materialize import float_array_to_bf16_bits
     from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
-    fused = resolve(backend='hip_gfx1100', layer='quantize', quant=UNIFORM_WMMA,
+    fused = resolve(backend=f'hip_{hip_test_target_arch}', layer='quantize', quant=UNIFORM_WMMA,
                     variant=producer + '_group_int8')
     rng = np.random.default_rng(3467 * rows + k)
     a, b = [float_array_to_bf16_bits(rng.normal(0, 2, (rows, k)).astype('f')) for _ in range(2)]

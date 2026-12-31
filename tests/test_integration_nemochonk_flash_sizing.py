@@ -26,6 +26,7 @@ def test_flash_publishes_the_budgeted_width_to_the_resident_runner(tmp_path, mon
         service = llm._get_text_generator()
         generator = _candidate_budget_owner(service)
         assert service.resident_capacity == generator.resident_capacity == generator._resident_model_runner.capacity == 2
+        assert llm.server_mtp_batch_max_active_requests == 2
         assert 8192 <= generator.context_length < 131072
         assert generator._weights is None
     monkeypatch.setenv("HIPENGINE_MAX_ACTIVE_REQUESTS", "3")
@@ -35,3 +36,4 @@ def test_flash_publishes_the_budgeted_width_to_the_resident_runner(tmp_path, mon
         service = llm._get_text_generator()
         generator = _candidate_budget_owner(service)
         assert service.resident_capacity == generator.resident_capacity == generator._resident_model_runner.capacity == 1
+        assert llm.server_mtp_batch_max_active_requests == 1

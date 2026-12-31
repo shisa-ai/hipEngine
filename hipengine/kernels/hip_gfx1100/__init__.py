@@ -422,6 +422,83 @@ GGUF_Q4_T16_PHYSICAL_SINGLE_WAVE_MAX_ROWS_BY_SHAPE = {(5_120, 12_288): 112}
 # row 193 adds a fourth row group and falls to 0.90x, setting the boundary.
 GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_SHAPES = frozenset({(17_408, 5_120)})
 GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_ROWS = range(33, 193)
+# Measured BF16-activation small-block owners for target checks and short prompt
+# chunks on the W7900 (2026-12-31, Qwen3.8-27B UD-Q4_K_M real tensors, rows 2
+# to 64). Every owner is bit-identical to the ladder's owner and faster at each
+# measured row count of its band, by up to 4.6x. Row 6 keeps the existing
+# rowtile owner. Rows are (in_features, out_features, min_rows, max_rows, owner).
+GGUF_Q4_T16_BF16_MEASURED_OWNERS = frozenset(
+    {
+        # Row 6 keeps the existing rowtile owner, which is faster there.
+        (5_120, 1_024, 2, 5, "shared_b1r1"),
+        (5_120, 1_024, 7, 64, "shared_b1r1"),
+        (5_120, 10_240, 2, 5, "shared_b1r1"),
+        (5_120, 10_240, 7, 16, "shared_b1r1"),
+        (5_120, 10_240, 17, 32, "shared_b2r1"),
+        (5_120, 10_240, 33, 64, "shared_b_row64"),
+        (5_120, 12_288, 2, 5, "shared_b1r1"),
+        (5_120, 12_288, 7, 16, "shared_b1r1"),
+        (5_120, 12_288, 17, 32, "shared_b2r1"),
+        (5_120, 12_288, 33, 64, "shared_b_row64"),
+        (5_120, 17_408, 2, 2, "shared_b1r1"),
+        (5_120, 17_408, 3, 5, "shared_b2r1"),
+        (5_120, 17_408, 7, 11, "shared_b1r1"),
+        (5_120, 17_408, 12, 32, "shared_b2r1"),
+        (5_120, 17_408, 33, 64, "shared_b_row64"),
+        (5_120, 6_144, 2, 5, "shared_b2r1"),
+        (5_120, 6_144, 7, 32, "shared_b2r1"),
+        (5_120, 6_144, 33, 64, "shared_b_row64"),
+        (6_144, 5_120, 2, 5, "shared_b1r1"),
+        (6_144, 5_120, 7, 32, "shared_b2r1"),
+        (6_144, 5_120, 33, 64, "shared_b_row64"),
+        (17_408, 5_120, 2, 5, "shared_b1r1"),
+        (17_408, 5_120, 7, 16, "shared_b1r1"),
+        (17_408, 5_120, 17, 32, "shared_b2r1"),
+        (17_408, 5_120, 33, 64, "shared_b_row64"),
+    }
+)
+# Milliseconds of one shared target check by its total rows, and the drafting
+# and commit each request adds. Measured on the W7900 for Qwen3.8-27B Q4_K_M
+# with two requests at 69 and 75 tokens of context, bulk attention, WMMA
+# prefill and layer taps (2026-12-31); rows 11, 13 and 15 and 17 to 31
+# interpolate the measured anchors. Drafting one DFlash2 request measured
+# 11.3 ms per cycle and its commit 1.7 ms.
+GGUF_SHARED_TARGET_CHECK_COSTS = {
+    "rows": {
+        1: 140.8, 2: 140.8, 3: 144.4, 4: 105.9, 5: 107.7, 6: 147.9,
+        7: 106.4, 8: 107.6, 9: 110.4, 10: 110.6, 11: 113.0, 12: 115.3,
+        13: 116.3, 14: 117.3, 15: 118.5, 16: 119.7, 17: 121.0, 18: 122.5,
+        19: 124.0, 20: 125.6, 21: 126.4, 22: 127.2, 23: 128.0, 24: 128.8,
+        25: 129.8, 26: 130.8, 27: 131.8, 28: 132.8, 29: 133.8, 30: 134.8,
+        31: 135.8, 32: 136.9,
+    },
+    "request": 13.0,
+}
+# Automatic Qwen4 MTP break-even costs measured on the W7900 (gfx1100) with
+# Qwen4-35B-A3B UD-Q4_K_XL and the Q8 MTP head: priming the draft over a prompt
+# adds about 23 us per prompt token, while MTP decode saves about 4.5 ms per
+# output token. The generation policy reads this capability, not a backend name.
+GGUF_AUTO_MTP_DRAFT_COSTS = {
+    "prefill_us_per_prompt_token": 23.0,
+    "decode_saving_ms_per_output_token": 4.5,
+}
+GGUF_Q5_T16_BF16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 2, 64, "shared2r1n1"),
+        (5_120, 10_240, 2, 32, "shared2r1n1"),
+        (5_120, 10_240, 33, 64, "shared4r1"),
+        (5_120, 12_288, 2, 32, "shared2r1n1"),
+        (5_120, 12_288, 33, 64, "shared4r1"),
+        (5_120, 17_408, 2, 32, "shared2r1n1"),
+        (5_120, 17_408, 33, 64, "shared4r1"),
+        (5_120, 6_144, 2, 32, "shared2r1n1"),
+        (5_120, 6_144, 33, 64, "shared4r1"),
+        (6_144, 5_120, 2, 32, "shared2r1n1"),
+        (6_144, 5_120, 33, 64, "shared4r1"),
+        (17_408, 5_120, 2, 32, "shared2r1n1"),
+        (17_408, 5_120, 33, 64, "shared4r1"),
+    }
+)
 # Measured F16-staged Q4 T16 dense prefill owners for gfx1100. Rows cover
 # the staged prefill band 17..1024; each entry is
 # (in_features, out_features, min_rows, max_rows, owner). All owners are
@@ -854,6 +931,20 @@ GGUF_SPECDEC2_MTP2_PHYSICAL = True
 # singleton verifier. Public C1 evidence is withdrawn pending packed-target
 # qualification. gfx1151 has no flag; Qwen3.6 C1 evidence requires capacity 1.
 GGUF_SPECDEC2_MTP2_PHYSICAL_C1 = True
+# A confident lone Qwen3.8 chain checks six rows. On the W7900 that check costs
+# 17-25% more per cycle than four rows while saving about 10% of the cycles, so
+# UD-Q4_K_M MTP decode fell from 47.1 to 44.1 tok/s. Keep the fixed default
+# depth; copied drafts still use the free default depth.
+GGUF_MTP_CONFIDENT_EXTRA_DRAFTS = 0
+# Use the staged row verifier for MoE too: the bulk prefill GDN and batch
+# attention arithmetic differ from scalar AR enough to flip greedy tokens at
+# short contexts on the W7900, while staged rows match AR exactly.
+GGUF_MOE_STAGE_VERIFY_ROWS = True
+GGUF_MOE_VERIFY_BULK_ATTENTION = False
+GGUF_Q8_T16_VERIFY_ROWTILE8 = {
+    (2048, 8192, 4096): "t16_dual_gemv_decode_rowtile8_bf16_bf16_out",
+    (2048, 8192, 512, 512): "t16_triple_gemv_decode_rowtile8_bf16_bf16_out",
+}
 GGUF_SPECDEC2_MTP2_PHYSICAL_WIDTH_DEPTHS: dict[
     str, tuple[tuple[int, int], ...]
 ] = {
@@ -880,6 +971,8 @@ GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS = frozenset({"dense", "moe"})
 # frontier only. C2/C4 remains absent until physical multi-request kernels pass.
 PARO_SPECDEC2_MTP2_C1 = True
 PARO_SPECDEC2_MTP2_C4 = False
+# Amortize graph inspection and native submission setup over greedy steps.
+PARO_GREEDY_GRAPH_MIN_STEPS = 128
 # Clean W7900 GPF-3A full-model 512/4K evidence admits byte-exact shared-X
 # selected-dual Q4T16 prefill after the predeclared borderline-decode repeat.
 GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE = "shared_x"
@@ -1598,6 +1691,10 @@ __all__ = [
     "GGUF_Q4_T16_PHYSICAL_SINGLE_WAVE_MAX_ROWS_BY_SHAPE",
     "GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_SHAPES",
     "GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_ROWS",
+    "GGUF_SHARED_TARGET_CHECK_COSTS",
+    "GGUF_Q4_T16_BF16_MEASURED_OWNERS",
+    "GGUF_Q5_T16_BF16_MEASURED_OWNERS",
+    "GGUF_AUTO_MTP_DRAFT_COSTS",
     "GGUF_Q4_T16_F16_MEASURED_OWNERS",
     "MUSE_GLIMMER_DECODE_GEMV_WAVES",
     "GGUF_SPECDEC2_PRODUCTION_PHYSICAL_PROMPT_STREAMING",
@@ -1644,6 +1741,10 @@ __all__ = [
     "GGUF_SPECDEC2_MTP2_C1",
     "GGUF_SPECDEC2_MTP2_PHYSICAL",
     "GGUF_SPECDEC2_MTP2_PHYSICAL_C1",
+    "GGUF_MTP_CONFIDENT_EXTRA_DRAFTS",
+    "GGUF_MOE_STAGE_VERIFY_ROWS",
+    "GGUF_MOE_VERIFY_BULK_ATTENTION",
+    "GGUF_Q8_T16_VERIFY_ROWTILE8",
     "GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS",
     "GGUF_SPECDEC2_MTP2_PHYSICAL_WIDTH_DEPTHS",
     "GGUF_SPECDEC2_PHYSICAL_PROMPT_STREAMING_POLICIES",
@@ -1652,6 +1753,7 @@ __all__ = [
     "GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS",
     "PARO_SPECDEC2_MTP2_C1",
     "PARO_SPECDEC2_MTP2_C4",
+    "PARO_GREEDY_GRAPH_MIN_STEPS",
     "GGUF_Q8_T16_DECODE_PAIR_ROWTILE_MIN_ROWS",
     "GGUF_Q8_T16_DUAL_SPLIT_THREADS_BY_SHAPE",
     "GGUF_Q8_T16_DECODE_ROWTILE_ALL",

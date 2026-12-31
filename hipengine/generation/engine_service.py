@@ -1744,11 +1744,11 @@ class EngineService:
             detokenize = getattr(self._driver, "detokenize", None)
             if callable(detokenize):
                 text = str(detokenize(shown))
-        return GenerationOutput(
+        return replace(
+            output,
             text=text,
             token_logprobs=output.token_logprobs[: len(shown)],
             finish_details=details,
-            telemetry=output.telemetry,
             generated_token_ids=tail.token_ids,
         )
 

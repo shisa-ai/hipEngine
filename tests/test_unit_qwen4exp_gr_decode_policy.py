@@ -34,6 +34,18 @@ def test_gfx1100_registers_rank_256_gr_decode_grid():
                        variant=variant) is expected
 
 
+def test_gfx1100_registers_fixed_q8_decode():
+    from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as k
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+    from hipengine.kernels.registry import resolve
+
+    register_qwen4_exp_kernels()
+    assert resolve(
+        backend='hip_gfx1100', layer='linear', quant='gguf_q8_0',
+        variant=k.Q8_FIXED_DECODE_VARIANT,
+    ) is k.gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out
+
+
 @pytest.mark.parametrize('rows', [0, 65536])
 def test_gr_row_grid_rejects_invalid_height(rows):
     from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as k

@@ -21,24 +21,23 @@ def test_long_attention_lazy_owners_are_separate_and_reused(monkeypatch, bounded
     owner.runtime = object()
     owner.context_length = 8_231
     owner.long_attention_hipblaslt = owner.block_attention_hipblaslt = None
-    route = owner._ensure_block_attention_hipblaslt(256) if bounded else owner._ensure_long_attention_hipblaslt()
-    again = owner._ensure_block_attention_hipblaslt(256) if bounded else owner._ensure_long_attention_hipblaslt()
+    route = owner._ensure_block_attention_hipblaslt() if bounded else owner._ensure_long_attention_hipblaslt()
+    again = owner._ensure_block_attention_hipblaslt() if bounded else owner._ensure_long_attention_hipblaslt()
     assert route is again
     assert len(allocations) == 1
-    assert route.max_context == 8_192
+    # Only the blocked route reaches the last tokens of a context that is no multiple of 128.
+    assert route.max_context == (8_320 if bounded else 8_192)
     assert route.max_q_heads == 48
     assert route.packed_queries and route.wave_rows_softmax
     assert route.runtime is owner.runtime
     if bounded:
-        assert route.block_context == 4_096 and route.query_rows == 256
-        with pytest.raises(RuntimeError, match="query width changed"):
-            owner._ensure_block_attention_hipblaslt(128)
+        assert route.block_context == 1_024
         other = owner._ensure_long_attention_hipblaslt()
         assert not hasattr(other, "block_context")
     else:
         assert not hasattr(route, "block_context")
-        other = owner._ensure_block_attention_hipblaslt(128)
-        assert other.block_context == 4_096 and other.query_rows == 128
+        other = owner._ensure_block_attention_hipblaslt()
+        assert other.block_context == 1_024
     assert route is not other
     assert len(allocations) == 2
 
