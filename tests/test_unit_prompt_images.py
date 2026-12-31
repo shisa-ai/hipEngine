@@ -159,3 +159,36 @@ def test_an_encoder_that_works_in_steps_says_what_is_left_and_is_asked_once() ->
     assert offset == 1 and values.tolist() == [[6, 6]] * 2 and len(asked) == 2
     with pytest.raises(ValueError, match=r"\[frames, height, width, 3\]"):
         PromptVideo(np.zeros((4, 4, 3), np.uint8))
+
+
+@pytest.mark.parametrize("method,given", [
+    ("generate_detailed", "list"), ("generate_detailed", "alone"), ("stream_detailed", "alone"),
+    ("generate_speculative_mtp_detailed", "list"), ("generate_speculative_mtp_detailed", "alone"),
+    ("stream_speculative_mtp_detailed", "list"), ("stream_speculative_mtp_detailed", "alone"),
+])
+def test_every_way_to_generate_keeps_the_images_of_a_prompt(method, given) -> None:
+    """A prepared prompt is a sequence of its tokens too, and was read as those alone by a stream with drafts."""
+
+    from types import SimpleNamespace
+
+    from hipengine import LLM, SamplingParams
+    from hipengine.generation import GenerationOutput, GenerationStreamChunk, PreparedPromptInput
+
+    ids, placed = place_images([9, 1], [_image(5)], placeholder=1, row_token=1, tokens=lambda _: [1] * 3)
+    prompt, requests = PreparedPromptInput("x", ids, media=placed), []
+
+    def answer(request):
+        requests.append(request)
+        return [GenerationOutput(text="a")]
+
+    def stream(request):
+        requests.append(request)
+        yield GenerationStreamChunk(text="a")
+
+    llm = object.__new__(LLM)
+    llm._get_text_generator = lambda: SimpleNamespace(
+        generate_detailed=answer, stream_detailed=stream, generate_speculative_mtp_detailed=answer,
+        stream_speculative_mtp_detailed=stream)
+    llm._mtp_sampling_params = lambda params, **_: params
+    list(getattr(llm, method)([prompt] if given == "list" else prompt, SamplingParams(max_tokens=1)))
+    assert requests[0].prompts == (prompt,) and prompt_images(requests[0].prompts[0]) is placed

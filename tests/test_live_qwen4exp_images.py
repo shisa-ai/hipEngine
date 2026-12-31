@@ -120,4 +120,4 @@ def test_answers_and_reuse_with_pictures(llm) -> None:
     text, reused = ask(prompt(blue, "Which colour is the shape?"))
     assert "blue" in text and reused == 0
     output = llm.generate_multimodal_detailed("Is there a circle?", disc, SamplingParams(max_tokens=200, temperature=0))
-    assert "circle" in output.text.lower()
+    assert "circle" in output.text.lower() and output.prompt_tokens > 1024
