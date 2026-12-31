@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field, replace
 import contextvars
+import functools
 from functools import partial
 import math
 import os
@@ -321,6 +322,7 @@ from hipengine.loading.qwen4_exp_scratch import (
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.runtime.side_stream import SideStream
 from hipengine.runtime.qwen4_exp_kv import (
     holds_int8,
     int8_attention,
@@ -365,6 +367,7 @@ def launch_qwen4_exp_lm_head(
         )
 
 
+SHARED_EXPERT_BESIDE_ROWS = FEW_ROWS + 1
 _LOOM_PREFILL = contextvars.ContextVar('qwen4_loom_prefill', default=None)
 _LOOM_VERIFY = contextvars.ContextVar('qwen4_loom_verify', default=None)
 
@@ -2443,6 +2446,7 @@ class Qwen4ExpMoEScratch:
     group_risk_indices: DeviceBuffer | None = None
     risk_generation: int = 0
     risk_buffers_stay: bool = False
+    side: SideStream | None = None  # Of the shared expert, beside the routed ones.
 
     @classmethod
     def allocate(
@@ -2504,6 +2508,9 @@ class Qwen4ExpMoEScratch:
     def close(self) -> None:
         if self.closed:
             return
+        if self.side is not None:
+            self.side.close()
+            self.side = None
         if self.router_counters is not None:
             free(self.router_counters, runtime=self.runtime)
             self.router_counters = None
@@ -8492,6 +8499,21 @@ def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, strea
     return True
 
 
+def _waits_for_side_work_on_errors(run):
+    @functools.wraps(run)
+    def guarded(*args, scratch, **kwargs):
+        try:
+            return run(*args, scratch=scratch, **kwargs)
+        except BaseException:
+            side = getattr(scratch, "side", None)
+            if side is not None:
+                side.abandon()
+            raise
+
+    return guarded
+
+
+@_waits_for_side_work_on_errors
 def run_qwen4_exp_moe(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -8780,7 +8802,7 @@ def run_qwen4_exp_moe(
                 logits_ptr=scratch.shared_gate_logits.ptr + first * 4 if fuse_scalar else 0,
             )
 
-    def launch_shared_down() -> None:
+    def launch_shared_down(stream: int = stream) -> None:
         # Up to eight rows have the bits of the kernel that also combines. The gate and up products of a pair are not
         # stored, so their place is free.
         if rows > 8 and launch_few_rows(
@@ -8847,6 +8869,40 @@ def run_qwen4_exp_moe(
     if shared_down_early:
         launch_shared_down()
         overlap_next(active_runtime, stream)
+
+    def launch_shared_products(stream: int) -> None:
+        _launch_qwen4_exp_dense_pair(
+            weights["shared_gate"], weights["shared_up"], mixed_ptr, scratch.shared_gate.ptr, scratch.shared_up.ptr,
+            rows, hidden, ffn, ffn, stream=stream, runtime=active_runtime,
+        )
+        qwen4_exp_silu_mul_f32(
+            scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr,
+            rows * ffn, stream=stream, runtime=active_runtime,
+        )
+
+    def launch_shared_scalar(stream: int = stream) -> None:
+        launch_gguf_linear(
+            scalar, mixed_ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=active_runtime,
+        )
+
+    # In a long piece it runs beside the routed experts, on a stream of its own. After the router, because both take
+    # the staging area for F16 activations; the routed experts do not.
+    beside = (rows >= SHARED_EXPERT_BESIDE_ROWS and shared_gate_pair is None
+              and callable(getattr(active_runtime, "stream_create", None))
+              and not recording_overlaps() and not active_runtime.stream_is_capturing(stream))
+    if beside:
+        if scratch.side is None:
+            scratch.side = SideStream(active_runtime)
+
+        def launch_shared(stream: int) -> None:
+            launch_shared_products(stream)
+            launch_shared_scalar(stream)
+            launch_shared_down(stream)
+
+        scratch.side.fork(stream, launch_shared)
     compact = rows * top_k
 
     def selected_projection(
@@ -10209,20 +10265,15 @@ def run_qwen4_exp_moe(
                     stream=stream,
                     runtime=active_runtime,
                 )
-    gate, up = weights["shared_gate"], weights["shared_up"]
-    if shared_gate_early:
+    gate = weights["shared_gate"]
+    if beside:
+        scratch.side.join(stream)
+    elif shared_gate_early:
         pass
     elif shared_gate_pair is not None:
         launch_shared_gate()
     else:
-        _launch_qwen4_exp_dense_pair(
-            gate, up, mixed_ptr, scratch.shared_gate.ptr, scratch.shared_up.ptr,
-            rows, hidden, ffn, ffn, stream=stream, runtime=active_runtime,
-        )
-        qwen4_exp_silu_mul_f32(
-            scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr,
-            rows * ffn, stream=stream, runtime=active_runtime,
-        )
+        launch_shared_products(stream)
     shared_down = weights["shared_down"]
     fused_shared_combine = None
     if (verify_combine is not None and 2 <= rows <= 8
@@ -10240,13 +10291,8 @@ def run_qwen4_exp_moe(
                 backend=key.backend, layer=key.layer, quant=key.quant,
                 variant=key.variant,
             )
-    if not fuse_scalar:
-        launch_gguf_linear(
-            scalar, mixed_ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream, runtime=active_runtime,
-        )
+    if not fuse_scalar and not beside:
+        launch_shared_scalar()
     if fused_shared_combine is not None:
         fused_shared_combine(
             scratch.shared_intermediate.ptr,
@@ -10256,7 +10302,7 @@ def run_qwen4_exp_moe(
             scratch.output.ptr, rows, stream=stream, runtime=active_runtime,
         )
     else:
-        if not shared_down_early:
+        if not shared_down_early and not beside:
             launch_shared_down()
         # Both paths round the routed sum and shared output to BF16 before adding.
         if verify_combine is not None:
