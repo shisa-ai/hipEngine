@@ -362,10 +362,13 @@ def test_partial_free_failure_publishes_the_host_bank_before_retiring_storage():
 def test_demotion_does_not_revive_an_invalidated_promotion_pool():
     tier = ExpertResidency(Runtime())
     tier.runtime = Runtime()
+    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
+    # Restore a live-looking pool after plan(): the old reactivation condition
+    # ``self.pool and self.slots`` would now be true, so only _pool_valid can
+    # keep the failed promotion from being joined again.
     tier.slots = tier.limit = 2
     tier.keys, tier.vectors, tier.state, tier.pool = 16, 64, 9, (5, 6, 7, 8)
     tier._pool_valid = True
-    tier.plan([1, 2, 3], bank_bytes=400, budget=800)
     weights, _freed = _expert_weights(tier, [1, 2, 3])
     weights.ptr = weights.ptrs.__getitem__
     src = (1, 2, 3, 4)
