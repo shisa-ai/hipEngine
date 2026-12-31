@@ -2819,7 +2819,14 @@ class Qwen4ExpGGUFBatchRunner:
             self._native_sampler_workspace_obj = workspace
         return workspace
 
-    def sample_native_row(self, row: int, params: Any, state: Any) -> Any:
+    def sample_native_row(
+        self,
+        row: int,
+        params: Any,
+        state: Any,
+        *,
+        grammar_mask_words: Any | None = None,
+    ) -> Any:
         """Sample one row of the last step's device logits without host readback."""
 
         self._require_open()
@@ -2842,10 +2849,12 @@ class Qwen4ExpGGUFBatchRunner:
                 f"{last_step_rows} row(s)"
             )
         offset = index * int(self.config.vocab_size) * DType.FP32.itemsize
-        return self._native_sampler_workspace().sample(
-            self.logits.ptr + offset,
-            params,
-            state,
+        workspace = self._native_sampler_workspace()
+        if grammar_mask_words is None:
+            return workspace.sample(self.logits.ptr + offset, params, state)
+        return workspace.sample(
+            self.logits.ptr + offset, params, state,
+            grammar_mask_words=grammar_mask_words,
         )
 
     def _read_logits(self, first: int, rows: int) -> np.ndarray:
@@ -2925,6 +2934,7 @@ class Qwen4ExpGGUFBatchRunner:
         taps: Sequence[Mapping[int, Callable[[int, int, int], None]] | None] = (),
         capture_logits: bool | Sequence[float] = False,
         capture_hidden: bool = False,
+        require_logits: bool = False,
     ) -> Qwen4ExpBatchCheckResult:
         """Run several successive tokens of each request, and keep none of the drafts yet.
 
@@ -2933,6 +2943,8 @@ class Qwen4ExpGGUFBatchRunner:
         :meth:`commit_check` or :meth:`discard_check` has to follow before anything else runs.
         ``taps[i]`` maps layers to callbacks that get the mixer's input rows of request ``i``:
         ``(ptr, rows, stream)``. ``capture_logits`` may be the temperature of each request's draws, as in :meth:`step`.
+        ``require_logits=True`` keeps the full logits in the device buffer for
+        per-row native sampling without reading them back to the host.
         """
 
         self._require_open()
@@ -2968,7 +2980,7 @@ class Qwen4ExpGGUFBatchRunner:
                 callback(ptr + offset, count, stream)
 
         self._taps = {layer: partial(show, calls) for layer, calls in callbacks.items()}
-        self._screened = self._screens(plan.rows, capture_logits)
+        self._screened = self._screens(plan.rows, capture_logits or require_logits)
 
         def finish() -> Qwen4ExpBatchCheckResult:
             tokens_out, logits = self._read_rows(plan.rows, capture_logits)
@@ -2978,6 +2990,7 @@ class Qwen4ExpGGUFBatchRunner:
                 copy_device_to_host(host_array_ptr(bits), self._last_residual, bits.nbytes, runtime=self.runtime)
                 hidden = np.ascontiguousarray((bits.astype(np.uint32) << 16).view(np.float32))
             self._checking = plan
+            self._last_step_rows = plan.rows
             return Qwen4ExpBatchCheckResult(
                 tuple(request.first for request in checked), tokens_out, logits, hidden)
 

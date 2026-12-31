@@ -303,6 +303,7 @@ def consume_proposal_rows(
                 SimpleNamespace(
                     token_id=raw_truth,
                     logits=rows.logits[index] if rows.logits else None,
+                    row_index=index,
                 )
             )
         )

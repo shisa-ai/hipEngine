@@ -11,7 +11,7 @@ from hipengine.generation import qwen4_exp_serving_mixed as module
 from hipengine.generation.decode_groups import plan_decode_groups
 from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
 from hipengine.generation.qwen4_exp_serving_mtp import _RequestRetired
-from hipengine.generation.sampling import RowSamplingState
+from hipengine.generation.sampling import RowSamplingState, select_token
 from hipengine.speculative import SpecCycleStage, SpecTransactionMode
 from hipengine.speculative.draft_policy import ChainPolicy
 from hipengine.speculative.provider import SpeculativeRequestSemantics
@@ -153,7 +153,8 @@ def test_drafters_beyond_the_memory_are_left_out(monkeypatch, serving):
 
 # -- one cycle ------------------------------------------------------------
 
-def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2):
+def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room=8, slots=2,
+                   batch_cls=FakeBatchRunner):
     """Request 1 drafts 12, 13 after 11. Request 2 has no drafter and emits 17."""
 
     from hipengine.generation.qwen4_exp_gguf import _Qwen4ExpServingRow, _token_finish
@@ -170,8 +171,8 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     rows[0].mixed_mtp, rows[0].mtp_budget, rows[0].draft = True, 2, draft
     rows[0].drafts = RequestDrafts(draft, (1, 2), hidden=np.zeros(1), policy=policy)
     rows[1].request = replace(rows[1].request, max_tokens=ar_max_tokens)
-    batch = FakeBatchRunner(state_slots=slots, max_positions=64, check_rows=room,
-                            runtime=SimpleNamespace(device_synchronize=lambda: None))
+    batch = batch_cls(state_slots=slots, max_positions=64, check_rows=room,
+                      runtime=SimpleNamespace(device_synchronize=lambda: None))
     leases = {}
     for slot in range(slots):
         leases[slot + 1] = SimpleNamespace(slot=slot, owner=batch.admit(slot))
@@ -527,3 +528,37 @@ def test_containment_refuses_a_device_fault_even_in_a_partial_wrapper():
     contain = module.Qwen4ExpServingMixed().contain_execution_failure
     assert contain(error, phase='speculative_cycle', request_ids=(1,), work_kind='verify_chain') is None
     assert contain(RuntimeError('unknown'), phase='decode', request_ids=(1,), work_kind='decode') is None
+
+class NativeFakeBatchRunner(FakeBatchRunner):
+    """Fake batch that exposes the native row sampler over the check's logits."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.native_rows = []
+        self._last_logits = None
+
+    def check(self, requests, *, taps=(), capture_logits=False, capture_hidden=False,
+              require_logits=False):
+        result = super().check(
+            requests, taps=taps, capture_logits=capture_logits,
+            capture_hidden=capture_hidden,
+        )
+        self._last_logits = result.logits
+        return result
+
+    def sample_native_row(self, row, params, state, *, grammar_mask_words=None):
+        self.native_rows.append(int(row))
+        return select_token(self._last_logits[int(row)], params, state)
+
+
+def test_mixed_cycle_draws_sampled_mtp_rows_on_native_sampler():
+    f = _cycle_fixture(batch_cls=NativeFakeBatchRunner)
+    f.rows[0].request = replace(f.rows[0].request, temperature=0.001)
+    f.rows[0].sampling_state = RowSamplingState(
+        prompt_tokens=(1, 2), seed=7, generated_tokens=[11],
+    )
+    result = f.native._execute_mixed_cycle(f.plan)
+    assert result.committed_output_ids == ((12, 29), (17,))
+    assert f.batch.native_rows == [0, 1]
+    assert [row.generated_ids for row in f.rows] == [[11, 12, 29], [11, 17]]
+

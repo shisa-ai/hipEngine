@@ -285,13 +285,55 @@ class Qwen4ExpServingMixed:
                 entry.candidates = tuple(entry.offer.tokens[:count])
         return entries, ar_tokens, ar_finishes
 
-    def _accept(self, entry, result, first):
+    def _mixed_native_sampling_eligible(self, row, batch) -> bool:
+        """Whether a mixed MTP row can draw target rows on the native sampler."""
+
+        if row.sampling_state is None or float(row.request.temperature) <= 0:
+            return False
+        if not callable(getattr(batch, "sample_native_row", None)):
+            return False
+        state = row.sampling_state
+        if state.has_token_text_constraint or state.has_forced_tokens:
+            return False
+        request = row.request
+        if (
+            bool(getattr(request, "forced_tokens_pending", ()))
+            or bool(getattr(request, "post_thinking_forced_tokens_pending", ()))
+            or tuple(getattr(request, "force_sequence_completion_token_sequences", ()) or ())
+        ):
+            return False
+        from hipengine.generation.qwen4_exp_gguf import _native_sampler_params
+        from hipengine.generation.sampling import supports_native_gpu_sampling
+        params = _native_sampler_params(request, self.generator.tokenizer)
+        return bool(supports_native_gpu_sampling(params))
+
+    def _accept(self, entry, result, first, batch=None, *, native=False):
         """Which of its checked rows a request keeps."""
 
-        from hipengine.generation.qwen4_exp_gguf import _token_finish
+        from hipengine.generation.qwen4_exp_gguf import _native_sampler_params, _token_finish
         row, rows = entry.row, slice(first, first + 1 + len(entry.candidates))
         width = rows.stop - rows.start
-        return consume_proposal_rows(
+        if native:
+            params = _native_sampler_params(row.request, self.generator.tokenizer)
+
+            def select(scores):
+                mask = None if row.grammar is None else row.grammar.compute_mask_words()
+                index = first + int(getattr(scores, "row_index", 0))
+                sample = batch.sample_native_row(
+                    index, params, row.sampling_state, grammar_mask_words=mask,
+                )
+                return self.generator._controlled_token(
+                    SimpleNamespace(
+                        token_id=int(sample.token_id), logits=None, native_sample=sample,
+                    ),
+                    row.request, row.grammar, row.sampling_state, row.token_logprobs,
+                )
+        else:
+            def select(scores):
+                return self.generator._controlled_token(
+                    scores, row.request, row.grammar, row.sampling_state, row.token_logprobs,
+                )
+        acceptance = consume_proposal_rows(
             Qwen4ExpMTPProposal(0, entry.root, entry.candidates),
             Qwen4ExpMTPTargetRows(
                 token_ids=tuple(int(token) for token in result.tokens[rows]),
@@ -299,13 +341,16 @@ class Qwen4ExpServingMixed:
                 hidden_seeds=(None,) * width if result.hidden is None else result.hidden[rows],
             ),
             prior_tokens=tuple(row.generated_ids),
-            select=lambda scores: self.generator._controlled_token(
-                scores, row.request, row.grammar, row.sampling_state, row.token_logprobs,
-            ),
+            select=select,
             finish_for=lambda ids: _token_finish(
                 row.request, ids, row.grammar, self.generator.tokenizer.eos_token_id,
             ),
         )
+        if native and result.logits is not None:
+            for scores in result.logits[rows]:
+                if isinstance(scores, RowScores):
+                    scores.settled = True
+        return acceptance
 
     def _execute_mixed_cycle(self, plan):
         """One pass of the target for all requests of ``plan``: some with drafts, some with a single token."""
@@ -332,16 +377,26 @@ class Qwen4ExpServingMixed:
         try:
             entries, ar_tokens, ar_finishes = self._offers(rows, plan, batch)
             finish_stage('proposal')
+            native_rows = tuple(
+                bool(entry.row.mixed_mtp and self._mixed_native_sampling_eligible(entry.row, batch))
+                for entry in entries
+            )
+            check_kwargs = {}
+            if any(native_rows):
+                check_kwargs["require_logits"] = True
             result = batch.check(
                 [(entry.lease.slot, entry.lease.owner, (entry.root, *entry.candidates)) for entry in entries],
                 taps=[entry.row.drafts.taps if entry.row.mixed_mtp else None for entry in entries],
                 capture_logits=draw_temperatures([entry.row for entry in entries]),
                 capture_hidden=any(entry.row.mixed_mtp and entry.row.drafts.taps is None for entry in entries),
+                **check_kwargs,
             )
             finish_stage('verify')
-            for entry, first in zip(entries, result.first, strict=True):
+            for entry, first, native in zip(entries, result.first, native_rows, strict=True):
                 if entry.row.mixed_mtp:
-                    acceptance = accepted[entry.row.request_id] = self._accept(entry, result, first)
+                    acceptance = accepted[entry.row.request_id] = self._accept(
+                        entry, result, first, batch, native=native,
+                    )
                     entry.kept = acceptance.consumed_rows
             # Whoever is cancelled from here on ends after the pass: the requests without drafts have advanced in it.
             for entry, first in zip(entries, result.first, strict=True):
