@@ -118,6 +118,16 @@ jobs:
             # Child pytest processes use their own import paths.
             pytest_args=(-p timesfm_fixture)
           fi
+          # The cancellation test of v0.14.0 looks for the free slot too early with
+          # anyio 4.17. Run its corrected version from this workflow's branch instead.
+          if [ "$RELEASE_TAG" = v0.14.0 ]; then
+            name=test_generation_batcher_drains_pending_controlled_cancellation_on_exit
+            corrected=tests/test_integration_server_batcher_corrected.py
+            git show "${GITHUB_SHA}:tests/test_integration_server_batcher.py" > "$corrected"
+            uv run --no-sync pytest "$corrected" -k "$name" -q
+            rm "$corrected"
+            pytest_args=(--deselect "tests/test_integration_server_batcher.py::$name")
+          fi
           uv run --no-sync pytest "${pytest_args[@]}" --suite all -q
           git diff --exit-code HEAD -- hipengine pyproject.toml tests
 
