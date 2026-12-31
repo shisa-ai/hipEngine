@@ -60,6 +60,30 @@ python3 scripts/drafting_gain.py benchmarks/results/2026-12-31-qwen4-35b-gufo-ma
   --engine hipEngine=default/plain --engine Gufo=gufo-dflash2/gufo-off
 ```
 
+Where a round goes with four code requests, at `ef13c811f` with the same text model and each engine's own head:
+
+| Mean per round | hipEngine | Gufo |
+| --- | ---: | ---: |
+| Neural draft: forward pass and choice of tokens, ms | 7.0 | 2.4 |
+| Draft-state catch-up, ms | 1.6 to 1.9 | 0.4 |
+| Physical draft rows | 32 | not visible in the trace |
+| Candidates offered, all requests | 27.6 | not reported |
+| Candidates checked per request | 3.7 to 3.8 | 3.2 |
+| Accepted per request | 2.4 to 2.5 | 2.5 |
+| Useful tokens per request | 3.4 to 3.5 | 3.5 |
+| Target check, ms | 56 at 19 rows | 43 to 47 at about 17 rows |
+| Host and synchronization, ms | 1 to 2 | 2 to 2.5 |
+| Whole round, ms | 66 | 46 to 54 |
+| Useful tokens per ms, all requests | 0.20 to 0.21 | 0.26 to 0.30 |
+
+- The drafts are equally good in both engines. hipEngine loses time, 6 ms in the drafter and about 10 in the check.
+- Drafting for each request alone instead of together accepts the same (2.54 and 2.52 per request). The chance that our
+  drafter gives its drafts is too high, 0.87 against 0.80 for the first and 0.60 against 0.43 for the seventh. Correcting
+  it would check three rows less and gain at most 1%, by a replay of the logged rounds.
+- Ours are 300 steady rounds of the load benchmark, timed on the host, with stages that end in a readback. Gufo's times are
+  read from three rounds of a kernel trace, which slows it, and its counts from its usage report: a request takes
+  `191 - accepted` rounds for 192 tokens, as `draft_rounds` leaves out rounds without drafts.
+
 One cell again:
 
 ```bash
