@@ -625,9 +625,11 @@ elementwise/normalization glue.
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for
-  text-only loads. On a W7900 one bank was reclaimed for an 896x896 image with
-  MTP: image encode took 0.20 s warm, 1540x1540 took 0.15 s warm, and 32-token
-  plain/MTP text after the image took 0.32/0.29 s.
+  text-only loads. On a W7900 with MTP, one bank was reclaimed on demand: the
+  first 896x896 image request took 1.76 s and the first 1540x1540 request took
+  5.19 s. Repeating the identical images took 0.19 s and 0.15 s; those repeats
+  can be served by the RecentImages cache and bypass encoding, so they are not
+  encoder timings. 32-token plain/MTP text after an image took 0.32/0.29 s.
   Offload caps each prefill call at 2048 tokens, not the context length.
   With a packed router, the scheduler groups short prompts by projection
   width and verifies up to eight token rows at once. Wider groups changed
