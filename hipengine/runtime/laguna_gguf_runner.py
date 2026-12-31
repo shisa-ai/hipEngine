@@ -5247,7 +5247,7 @@ class LagunaGGUFResidentSession:
             full_attention=True, rows=rows, start=history[2],
             context_length=self.context_length, q_heads=heads,
             kv_heads=config.head_count_kv, head_dim=config.key_length,
-        ) is not None and -(-rows // 128) * 128 <= scratch.max_rows
+        ) is not None
         attention_ranges = ((0, rows),) if block_attention else tuple(
             (start, min(attention_limit, rows - start))
             for start in range(0, rows, attention_limit)

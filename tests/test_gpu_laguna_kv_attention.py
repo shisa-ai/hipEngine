@@ -6992,16 +6992,22 @@ def test_only_a_cache_of_rings_skips_rows() -> None:
 
 
 @pytest.mark.skipif(not _gfx1151_available(), reason="requires gfx1151")
-def test_blocked_attention_takes_any_rows_behind_any_history() -> None:
+def test_blocked_attention_takes_any_rows_behind_any_history(monkeypatch) -> None:
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import (
         copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc)
     from hipengine.kernels.hip_gfx1100.attention.laguna_kv import build_laguna_kv_attention
     from hipengine.loading.materialize import float_array_to_bf16_bits
     from hipengine.quant.gguf import bf16_to_float32
+    from hipengine.runtime import laguna_attention_hipblaslt as route_module
     from hipengine.runtime.laguna_attention_hipblaslt import LagunaAttentionHipblasLt
     from hipengine.runtime.laguna_kv import allocate_laguna_kv_cache
 
+    transpose, transposed = route_module.laguna_dense_initial_query_head_transpose_f32, []
+    monkeypatch.setattr(
+        route_module, "laguna_dense_initial_query_head_transpose_f32",
+        lambda source, target, *args, **kwargs: (
+            transposed.extend((source, target)), transpose(source, target, *args, **kwargs)))
     runtime = get_hip_runtime()
     library = build_laguna_kv_attention(load=True, require_cached=_require_cached_build())
     config = SimpleNamespace(
@@ -7051,6 +7057,8 @@ def test_blocked_attention_takes_any_rows_behind_any_history() -> None:
             asked[rows:] = np.nan  # Rows that only pad a tile must not reach the others.
             copy_host_to_device(query_device, host_array_ptr(asked), asked.nbytes, runtime=runtime)
             for contiguous in (False, True):
+                runtime.memset(out.ptr, 0x5A, out.nbytes)
+                transposed.clear()
                 route.launch(
                     query_device.ptr, state.key_cache.ptr, state.value_cache.ptr, out.ptr, spans,
                     rows=rows, start_position=start, num_q_heads=48, num_kv_heads=8, head_dim=128,
@@ -7058,6 +7066,15 @@ def test_blocked_attention_takes_any_rows_behind_any_history() -> None:
                 runtime.device_synchronize()
                 actual = np.empty((rows, 48, 128), dtype=np.float32)
                 copy_device_to_host(host_array_ptr(actual), DeviceBuffer(out.ptr, actual.nbytes), runtime=runtime)
+                # The buffers end after the rows: a partly filled last tile stays within them.
+                rest = np.empty(out.nbytes - actual.nbytes, dtype=np.uint8)
+                if rest.nbytes:
+                    copy_device_to_host(
+                        host_array_ptr(rest), DeviceBuffer(out.ptr + actual.nbytes, rest.nbytes), runtime=runtime)
+                assert (rest == 0x5A).all(), (start, rows)
+                assert all(
+                    at + 128 * queries[0].nbytes <= base + actual.nbytes
+                    for at in transposed for base in (query_device.ptr, out.ptr) if base <= at < base + out.nbytes)
                 end = start + rows
                 hidden = np.arange(end)[None, :] > np.arange(start, end)[:, None]
                 for head in range(0, 48, 11):

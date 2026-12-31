@@ -6,7 +6,7 @@ import ctypes
 from dataclasses import dataclass, replace
 
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
 from hipengine.core.hipblaslt import (
     HIPBLASLT_MATRIX_LAYOUT_ORDER,
     HIPBLASLT_MATMUL_DESC_TRANSA,
@@ -816,8 +816,16 @@ class LagunaAttentionHipblasLt:
             packed_query = int(query_ptr)
             if not query_is_packed:
                 packed_query = self.head_major_f32.ptr + offset
+                rows_ptr = query_ptr + offset
+                if int(rows) - first < width:
+                    # A transpose takes a whole tile, and the caller has no rows beyond its own.
+                    rows_ptr = self.tile_output_f32.ptr
+                    self.runtime.memcpy_async(
+                        rows_ptr, query_ptr + offset, (int(rows) - first) * row_bytes,
+                        HipMemcpyKind.DEVICE_TO_DEVICE, stream,
+                    )
                 laguna_dense_initial_query_head_transpose_f32(
-                    query_ptr + offset, packed_query, width, q_heads, head_dim,
+                    rows_ptr, packed_query, width, q_heads, head_dim,
                     to_head_major=True, **common,
                 )
             positions = Tensor.from_handle(
@@ -865,11 +873,18 @@ class LagunaAttentionHipblasLt:
                     **common,
                 )
         if unpack_output:
-            for _, offset, _, _ in tiles:
+            for first, offset, _, _ in tiles:
+                partial = int(rows) - first < width
                 laguna_dense_initial_query_head_transpose_f32(
-                    self.accum_head_major_f32.ptr + offset, out_ptr + offset,
+                    self.accum_head_major_f32.ptr + offset,
+                    self.tile_output_f32.ptr if partial else out_ptr + offset,
                     width, q_heads, head_dim, to_head_major=False, **common,
                 )
+                if partial:
+                    self.runtime.memcpy_async(
+                        out_ptr + offset, self.tile_output_f32.ptr, (int(rows) - first) * row_bytes,
+                        HipMemcpyKind.DEVICE_TO_DEVICE, stream,
+                    )
 
     def algorithm_counts(
         self,
