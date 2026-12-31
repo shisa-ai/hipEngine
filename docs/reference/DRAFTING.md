@@ -103,6 +103,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` greedy use 15 when the block allows it. An explicit budget fixes the depth on both. |
+| Muse Glimmer SoloSpec | up to 11 in a wider check; up to 6 after a short match, and only if it starts with the drafts' first token | six tokens as a tree, by the adapted model's probabilities. An explicit budget changes the six and keeps copies within it. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
 | PARO MTP | only when the copy fills the planned depth; the target still checks at most four rows including the root | fixed, up to 3 |

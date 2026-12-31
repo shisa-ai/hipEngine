@@ -498,7 +498,7 @@ extern "C" int hipengine_muse_glimmer_decode_attn_shared(
 __global__ void glimmer_compact_path_kernel(
     uint16_t* const* cache, uint16_t* taps, const int32_t* path,
     int64_t prefix, int kv_width, int tap_width) {
-  const bool features = blockIdx.y == gridDim.y - 1;
+  const bool features = taps && blockIdx.y == gridDim.y - 1;
   const int width = features ? tap_width : kv_width;
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= width) return;
@@ -512,9 +512,10 @@ __global__ void glimmer_compact_path_kernel(
 extern "C" int hipengine_glimmer_compact_path(
     uint16_t* const* cache, uint16_t* taps, const int32_t* path, int64_t prefix,
     int buffers, int kv_width, int tap_width, hipStream_t stream) {
-  if (!cache || !taps || !path || prefix < 0 || buffers <= 0 || kv_width <= 0 || tap_width <= 0)
+  // A target that drafts for itself has no feature taps to move.
+  if (!cache || !path || prefix < 0 || buffers <= 0 || kv_width <= 0 || (taps ? tap_width <= 0 : tap_width != 0))
     return hipErrorInvalidValue;
-  dim3 grid((max(kv_width, tap_width) + 255) / 256, buffers + 1);
+  dim3 grid((max(kv_width, tap_width) + 255) / 256, buffers + (taps ? 1 : 0));
   glimmer_compact_path_kernel<<<grid, 256, 0, stream>>>(cache, taps, path, prefix, kv_width, tap_width);
   return static_cast<int>(hipGetLastError());
 }

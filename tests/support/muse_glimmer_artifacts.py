@@ -19,6 +19,7 @@ def _glimmer15_pair() -> tuple[Path, Path]:
 
 
 TARGET_15, DRAFT_15 = _glimmer15_pair()
+SOLOSPEC_15 = Path('/models/solospec/Muse-Glimmer-1.5-30B-SoloSpec-GGUF/Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf')
 
 
 def prefix_pair() -> tuple[Path, Path]:
