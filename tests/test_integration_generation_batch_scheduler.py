@@ -15826,6 +15826,8 @@ def test_hidden_artifact_compare_records_agree_rejects_nonfinite() -> None:
 
 
 def test_gguf_cN_diagnostic_template_records_blocked_c2_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in [name for name in os.environ if name.startswith("HIPENGINE_")]:
+        monkeypatch.delenv(name)  # The command repeats those that are set.
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
     output = tmp_path / "gguf-c2.json"
     args = build_gguf_diagnostic_parser().parse_args(

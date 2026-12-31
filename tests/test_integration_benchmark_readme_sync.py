@@ -78,12 +78,13 @@ def _assert_local_markdown_links_exist(text: str, base_dir: Path) -> None:
         assert path.exists(), f"broken README link: {target}"
         if not anchor or not path.is_file():
             continue
-        heading_slugs = {
-            _heading_slug(match.group(1))
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if (match := re.match(r"^#{1,6}\s+(.+?)\s*$", line))
+        lines = path.read_text(encoding="utf-8").splitlines()
+        anchors = {
+            _heading_slug(match.group(1)) for line in lines if (match := re.match(r"^#{1,6}\s+(.+?)\s*$", line))
+        } | {  # An earlier name of a section.
+            match.group(1) for line in lines if (match := re.fullmatch(r'<a id="([^"]+)"></a>', line))
         }
-        assert anchor in heading_slugs, f"broken README anchor: {target}"
+        assert anchor in anchors, f"broken README anchor: {target}"
 
 
 def _run_sync_check(
