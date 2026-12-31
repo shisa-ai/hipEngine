@@ -1324,11 +1324,7 @@ def test_native_sampler_named_upload_uses_owning_contiguous_array(monkeypatch):
 
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     mallocs = _fake_malloc(monkeypatch, mod)
-    workspace = object.__new__(mod.NativeSamplerWorkspace)
-    workspace.runtime = object()
-    workspace._buffers = []
-    workspace._named_buffers = {}
-    workspace._cached_uploads = {}
+    workspace = mod.NativeSamplerWorkspace(runtime=object(), vocab_size=8, sampler_library=None)
     source = np.arange(8, dtype=np.int32)[::2]
 
     buffer = workspace._upload("min_tokens", source)
@@ -1348,11 +1344,7 @@ def test_native_sampler_cached_upload_uses_owning_contiguous_array(monkeypatch):
 
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     mallocs = _fake_malloc(monkeypatch, mod)
-    workspace = object.__new__(mod.NativeSamplerWorkspace)
-    workspace.runtime = object()
-    workspace._buffers = []
-    workspace._named_buffers = {}
-    workspace._cached_uploads = {}
+    workspace = mod.NativeSamplerWorkspace(runtime=object(), vocab_size=8, sampler_library=None)
     source = np.arange(8, dtype=np.int32)[::2]
 
     first = workspace._cached_upload(("bias",), source)

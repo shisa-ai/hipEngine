@@ -58,4 +58,3 @@ def test_the_attention_matches_float64_at_every_size(grid, spread):
     assert (got[tokens:] == 7).all() and (behind[-guard:] == 77).all(), "wrote past its rows"
     expected = _reference(qkv, bias, rows, columns)
     assert np.linalg.norm(got[:tokens] - expected) <= 2e-3 * np.linalg.norm(expected)
-
