@@ -940,11 +940,10 @@ GGUF_SPECDEC2_MTP2_PHYSICAL_C1 = True
 # UD-Q4_K_M MTP decode fell from 47.1 to 44.1 tok/s. Keep the fixed default
 # depth; copied drafts still use the free default depth.
 GGUF_MTP_CONFIDENT_EXTRA_DRAFTS = 0
-# Use the staged row verifier for MoE too: the bulk prefill GDN and batch
-# attention arithmetic differ from scalar AR enough to flip greedy tokens at
-# short contexts on the W7900, while staged rows match AR exactly.
+# Keep staged MoE rows. Short BF16 checks use bulk attention independently;
+# native_target_attention_mode retains native attention for long and INT8 KV.
 GGUF_MOE_STAGE_VERIFY_ROWS = True
-GGUF_MOE_VERIFY_BULK_ATTENTION = False
+GGUF_MOE_VERIFY_BULK_ATTENTION = True
 GGUF_Q8_T16_VERIFY_ROWTILE8 = {
     (2048, 8192, 4096): "t16_dual_gemv_decode_rowtile8_bf16_bf16_out",
     (2048, 8192, 512, 512): "t16_triple_gemv_decode_rowtile8_bf16_bf16_out",
