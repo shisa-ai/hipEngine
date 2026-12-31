@@ -28,9 +28,8 @@ chat-template leakage, no degenerate repetition, and the requested language in
 every case. That resolves the 13/18 strict-exact count as diagnostic: the
 binding gates on the same packet are mean/p95/p99/max KL
 6.364e-4/3.637e-3/8.069e-3/9.880e-3 with top-1 446/450 and bit-identical
-repeats. Multimodal serving is qualified for one bounded route (base64 PNG data
-URL, blocking, no tools) with the BF16 mmproj sidecar, and
-`features.multimodal` publishes that scope
+repeats. Multimodal serving was then qualified for one bounded route; since 2026-12-31
+[images are part of ordinary chat requests](API.md#images-and-videos-with-qwen4-35b-and-flash-next)
 ([isolation](../benchmarks/results/2026-10-18-zbook-qwen4exp-http-isolation.json),
 [task quality](../benchmarks/results/2026-10-18-zbook-qwen4exp-http-task-quality.json),
 [multimodal](../benchmarks/results/2026-10-18-zbook-qwen4exp-http-multimodal.json)).

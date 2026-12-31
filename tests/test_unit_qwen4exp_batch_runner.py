@@ -271,6 +271,13 @@ class _FakeIndex(_ResetOwner):
         self.resets: list[int] = []
         self.rewound: list[tuple[int, int]] = []
         self.active = None
+        self.complete_blocks, self.compression_ratio = 3, 4
+        self._placed_slots: set[int] = set()
+        self.places: dict[int, list[int] | None] = {}
+
+    def place_blocks(self, slot, starts):
+        self.places[slot] = starts
+        (self._placed_slots.discard if starts is None else self._placed_slots.add)(slot)
 
     def reset_slot(self, slot, *, blocks=()):
         Qwen4ExpBatchQsaIndexState.reset_slot(self, slot, blocks=blocks)
@@ -1173,7 +1180,12 @@ def test_import_copies_each_block_prefix_from_its_own_physical_block(
         assert runner.position(0) == 0
         source_attention.block_host[0, 1] = 9
         attention.block_host[0, 1] = 3
+    else:  # It has read an image: its later tokens stand for the rotation before their positions, and so do its blocks.
+        source.prompt_rope, source.rope_shift = np.zeros((3, 300), np.int64), -7
+        source.block_places = lambda blocks, ratio: [ratio * block - 7 for block in range(blocks)]
     assert runner.import_prefilled(0, owner, source=source) == 300
+    assert runner._admissions[0].rope_shift == (0 if invalid_mapping else -7)
+    assert runner.index_states[0].places == ({} if invalid_mapping else {0: [-7, -3, 1]})
 
     row_bytes = attention.kv_heads * attention.head_dim * 2
     block_bytes = attention.block_size * row_bytes
@@ -1543,6 +1555,22 @@ def test_step_uploads_packed_metadata_once_for_every_qsa_layer(monkeypatch) -> N
         assert index_state.active.positions_device.ptr == (
             metadata.views(layer).index_position.ptr
         )
+
+
+def test_a_request_with_images_steps_at_its_place_beside_one_without(monkeypatch) -> None:
+    _install_step_fakes(monkeypatch)
+    runner = _fake_runner(slots=2)
+    owners = [runner.admit(0), runner.admit(1)]
+    runner._admissions[0].position, runner._admissions[0].rope_shift = 5, -3
+    runner._admissions[1].position = 9
+    for _ in range(2):
+        first = runner.position(0)
+        runner.step([3, 7], slots=[1, 0], owners=owners[::-1], capture_logits=False)
+        assert runner.step_metadata.rope_rows_host[:2].tolist() == [first + 4, first - 3]
+    runner.index_states[0].place_blocks(0, [0, 1, 2])
+    runner.release(0, owners[0])
+    runner.admit(0)
+    assert runner._admissions[0].rope_shift == 0 and runner.index_states[0].places == {0: None}
 
 
 def test_step_packs_permuted_rows_in_the_callers_row_order(monkeypatch) -> None:

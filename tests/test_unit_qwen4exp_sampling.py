@@ -245,20 +245,6 @@ def test_cancelled_work_does_not_publish_sampled_token_metadata():
         api.close()
 
 
-@pytest.mark.parametrize('controls', [dict(temperature=1), dict(temperature=0, logprobs=True),
-                                      dict(temperature=0, frequency_penalty=1)])
-def test_unimplemented_multimodal_controls_reject_before_vision_work(controls):
-    model = generator()
-    model._vision_runner = SimpleNamespace(close=lambda: None)
-    model._encode_multimodal_input = lambda _: pytest.fail('vision work before admission')
-    params = request(**(dict(logprobs=False, top_logprobs=0) | controls))
-    try:
-        with pytest.raises(NotImplementedError, match='multimodal sampling and logprobs'):
-            model.generate_multimodal_detailed('prompt', None, params)
-    finally:
-        model.close()
-
-
 def test_ordinary_stochastic_row_uses_native_gpu_sampler(owner):
     """A supported stochastic row skips host logits and selects on device."""
 

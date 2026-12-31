@@ -464,13 +464,15 @@ def _multimodal_capability(config: "ServerConfig", *, engine: Any | None = None)
         config.vision_model is not None
         or (engine is not None and getattr(engine, "supports_vision", False))
     )
-    if reads_chat_images(_model_chat_protocol_target(engine)):
+    target = _model_chat_protocol_target(engine)
+    if reads_chat_images(target):
         max_pixels, max_bytes = chat_image_limits(config)
+        videos, drafts = (bool(getattr(target, name, False)) for name in ("reads_video_frames", "drafts_image_prompts"))
         return {
             "available": True,
             "transport": "data_url",
             "endpoint": "chat_completions",
-            "content_parts": ["text", "image_url"],
+            "content_parts": ["text", "image_url", *(["video_frames"] if videos else [])],
             "image_formats": [f"image/{name.lower()}" for name in CHAT_IMAGE_FORMATS],
             "bounds": {
                 "max_bytes": max_bytes,
@@ -478,7 +480,8 @@ def _multimodal_capability(config: "ServerConfig", *, engine: Any | None = None)
                 "require_base64_data_url": True,
                 "single_user_message": False,
             },
-            "unsupported": ["continuation", "speculative_decoding", "remote_url", "video_frames"],
+            "unsupported": ["continuation", *([] if drafts else ["speculative_decoding"]), "remote_url",
+                            *([] if videos else ["video_frames"])],
             "reports": {"finish_details": True, "reasoning_content": True},
         }
     return {

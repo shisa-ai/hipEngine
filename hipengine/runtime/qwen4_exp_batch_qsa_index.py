@@ -273,6 +273,7 @@ class Qwen4ExpBatchQsaIndexState:
     identity: int
     active: Qwen4ExpBatchQsaIndexActiveRows | None = None
     capture_step: bool = False
+    _placed_slots: set[int] = field(default_factory=set)  # Those with other places than ``block_starts`` began with.
     pending_rollback: Qwen4ExpBatchQsaIndexRollback | None = None
     #: Non-owning device view the published query positions are read from when
     #: the batch runner supplies a packed step-metadata slice. ``positions``
@@ -959,6 +960,26 @@ class Qwen4ExpBatchQsaIndexState:
         )
         self.pooled_count_host[slot] = wanted
 
+    def place_blocks(self, slot: int, starts: np.ndarray | None) -> None:
+        """Where the blocks of ``slot`` begin for the rotation of their keys, or None for their positions.
+
+        After an image the places of a request are less than its positions, for its queries as for its keys.
+        """
+
+        self._require_open()
+        parsed = self._require_slot(slot)
+        row = self.block_starts_host[parsed * self.complete_blocks:(parsed + 1) * self.complete_blocks]
+        if starts is None:
+            row[:] = np.arange(self.complete_blocks, dtype=np.int64) * self.compression_ratio
+        else:
+            count = min(len(starts), self.complete_blocks)
+            row[:count] = starts[:count]
+        stride = self.complete_blocks * DType.INT64.itemsize
+        copy_host_array_to_device(
+            DeviceBuffer(self.block_starts.ptr + parsed * stride, stride), np.ascontiguousarray(row), stride,
+            runtime=self.runtime)
+        (self._placed_slots.discard if starts is None else self._placed_slots.add)(parsed)
+
     def pool_backlog(self, slots: Iterable[int], *, key_norm_weight_ptr: int, rotary_dim: int, theta: float,
                      eps: float = 1e-6, stream: int = 0) -> None:
         """Pool what is complete in these slots before a step. Requests in the range of dense attention do without."""
@@ -1166,6 +1187,8 @@ class Qwen4ExpBatchQsaIndexState:
 
         self._require_open()
         parsed = self._require_slot(slot)
+        if parsed in self._placed_slots:
+            self.place_blocks(parsed, None)
         from hipengine.runtime.batch_slot_reset import zero_block_runs
 
         zero_block_runs(

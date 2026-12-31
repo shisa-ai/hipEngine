@@ -24,7 +24,7 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
   embedding, Q6_K output head
 - shard 2: the n-gram table only (`per_layer_token_embd.weight`, IQ4_NL)
 - optional: a Q8 MTP head or a matching DFlash2 GGUF
-- optional: a BF16 vision encoder (untested for this model)
+- optional: `mmproj-BF16.gguf`, the vision encoder, for [images](#images)
 
 A drafter in the repository's `MTP` folder, beside the target, or in a nearby folder
 named after `MTP` or `DFlash` is loaded without options. To choose one, pass its file as
@@ -101,6 +101,28 @@ memory.
   template, with `reasoning_effort` low, high, and off. Startup took 8.4 s
   (7.1 s of it resident preparation) and the server held 27.4 GiB at a
   4,096-token context.
+
+## Images
+
+With `--vision-model mmproj-BF16.gguf`, images can be part of
+[any message](../API.md#images-and-videos-with-qwen4-35b-and-flash-next), also in tool
+results. Time from the request to the first token on the Radeon 8060S, 2026-12-31, one
+request, a new picture each time, median of five:
+
+| Picture | Prompt tokens | hipEngine | llama.cpp 533fce6, HIP |
+| --- | --- | --- | --- |
+| 256x256 | 64 + text | 0.19 s | 0.27 s |
+| 512x512 | 256 + text | 0.29 s | 0.42 s |
+| 1024x1024 | 1,024 + text | 0.82 s | 1.23 s |
+| 1920x1080 | 2,040 + text | 1.68 s | 2.62 s |
+
+Both engines read the same file and answered five questions about shapes and text alike,
+except for the case of two letters. The encoder's rows are within 0.4% of an FP32
+calculation. It takes 0.04, 0.09, 0.39 and 0.89 s of these times. Text that other requests are streaming meanwhile pauses for up to 0.35 s.
+
+Drafts work as for text. With DFlash2 and one request, tokens per second with and without
+drafts were 235 and 65 for a page written from its screenshot, 159 and 65 for a table as
+JSON, and 96 and 64 for a description.
 
 ## Reasoning controls
 
@@ -209,6 +231,7 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
 - The [current production prefill check](../../worklog/entries/20261217T192415.715028Z-lhl-qwen4-prefill-d72f8d.md)
   passed on the 8060S. The W7900 runs above used an earlier build; the new
   wide projections have registry tests there, not a new model-quality run.
-- The vision projector was not exercised for this geometry.
+- Images were checked with drawings, rendered text and a drawn web page, not with a visual
+  benchmark, and on the 8060S only.
 - The [8060S concurrency test](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-concurrency-wave.json)
   covered two, four and eight requests, not sixteen.

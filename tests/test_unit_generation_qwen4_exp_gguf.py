@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
@@ -69,43 +70,41 @@ def test_qwen4_exp_generator_rejects_cancelled_request_before_runner_mutation() 
         generator.close()
 
 
-def test_qwen4_exp_generator_runs_bounded_multimodal_override() -> None:
+def test_an_image_prompt_reaches_the_runner_with_its_rows_and_places() -> None:
     class VisionTokenizer(_Tokenizer):
+        token_to_id = {"<|image_pad|>": 6, "<|video_pad|>": 7}
+        chat_template = "{% for part in messages[0].content %}{{ part.text or '<|image_pad|>' }}{% endfor %}"
+
         def encode(self, text):
-            if '<|image_pad|>' in text:
-                return [1, 248056, 2]
-            return super().encode(text)
+            assert text == "<|image_pad|>describe"
+            return [6, 2]
 
     class Vision:
-        def encode(self, image):
-            assert image == 'image'
-            return __import__('numpy').ones((1, 2560), dtype='float32')
+        def begin(self, pixels, *, video, key):
+            assert not video
+            rows = np.ones((pixels.shape[0] * pixels.shape[1] // 1024, 4), np.float32)
+            return SimpleNamespace(step=lambda: 0, features=SimpleNamespace(embeddings=rows))
 
     runner = _Runner()
+    runner.config, runner.max_sequence_length = SimpleNamespace(hidden_size=4), 80
     generator = Qwen4ExpGGUFTextGenerator(
-        model_path="unused.gguf",
-        weight_index=SimpleNamespace(),
-        model_plugin=SimpleNamespace(),
-        tokenizer=VisionTokenizer(),
-        runner=runner,
+        model_path="unused.gguf", weight_index=SimpleNamespace(),
+        model_plugin=SimpleNamespace(), tokenizer=VisionTokenizer(), runner=runner,
     )
+    picture = np.zeros((256, 256, 3), np.uint8)
+    with pytest.raises(NotImplementedError, match="not attached"):
+        generator.image_prompt("describe", picture)
     generator._vision_runner = Vision()
     try:
-        output = generator.generate_multimodal_detailed(
-            'describe', 'image', _request(prompts=('describe',), max_tokens=2)
-        )
+        prompt = generator.image_prompt("describe", picture)
+        assert prompt.token_ids == (*[6] * 64, 2) and generator.count_multimodal_tokens("describe", picture) == 65
+        output, = generator.generate_detailed(_request(prompts=(prompt,), max_tokens=2))
         assert output.generated_token_ids == (4, 5)
-        # The rendered multimodal prompt is 3 tokens; the output field owns that
-        # count and the telemetry entry mirrors it for diagnostics.
-        assert output.prompt_tokens == 3
-        assert output.telemetry.usage == {"prompt_tokens": 3}
-        assert runner.steps[0][0:2] == ('prefill', (1, 248056, 2))
-        overrides = runner.steps[0][2]['embedding_overrides']
-        assert tuple(overrides) == (1,)
-        assert overrides[1].shape == (2560,)
-        assert runner.steps[0][2]['mrope_positions'].shape == (3, 3)
-        assert runner.steps[1][0:2] == ('step', 4)
-        assert len(runner.steps[1][2]['rope_positions']) == 3
+        kind, tokens, given = runner.steps[0]
+        assert (kind, tokens) == ("prefill", prompt.token_ids)
+        assert given["rope"][:, 62:].tolist() == [[0, 0, 8], [7, 7, 8], [6, 7, 8]]
+        (offset, rows), = given["images"].runs(60, 5)
+        assert offset == 0 and rows.shape == (4, 4)
     finally:
         generator._vision_runner = None
         generator.close()

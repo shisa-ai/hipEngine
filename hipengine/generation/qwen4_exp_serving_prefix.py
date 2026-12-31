@@ -127,7 +127,7 @@ class FlashNextPrompt:
                 self.draft.adopt_prefix_position(at)
         elif self._begun:  # A restore failed. A reset clears K/V below the cursor only, so put it behind all it wrote.
             self.runner.adopt_prefix_cursor(self.prompt_tokens, {})
-            self.runner.reset()
+            self.row.begin()
             if self.draft is not None:
                 self.draft.reset()
                 self.row.previous_hidden = None
@@ -185,7 +185,7 @@ class Qwen4ExpServingPrefix:
         length, started = len(row.prompt_ids), time.perf_counter()
         exact = row.draft is None and not getattr(row, "mtp_budget", 0)
         run = row.prompt_run = self._prompts.begin(
-            FlashNextPrompt(row.runner, length, row), row.prompt_ids, shared=int(getattr(row, "cohort_prefix_target", 0)),
+            FlashNextPrompt(row.runner, length, row), row.prompt_ids, row.tags, shared=int(getattr(row, "cohort_prefix_target", 0)),
             repeat=(lambda answer: answer.logits is not None or not row.controlled) if exact else None)
         now = time.perf_counter()
         row.prefix_reused_tokens = row.prefill_tokens_seen = run.start
@@ -213,7 +213,7 @@ class Qwen4ExpServingPrefix:
         """Whether ``row``, which does not draft, could go on from a stored beginning of at least ``tokens``."""
 
         return tokens >= MIN_COHORT_PREFIX_TOKENS and self._prompts.holds(
-            FlashNextPrompt(self.generator.runner, len(row.prompt_ids)), row.prompt_ids, tokens)
+            FlashNextPrompt(self.generator.runner, len(row.prompt_ids)), row.prompt_ids, tokens, row.tags)
 
     # -- prefill ----------------------------------------------------------
 

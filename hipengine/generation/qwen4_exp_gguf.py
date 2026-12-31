@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 import threading
 import time
@@ -39,9 +39,8 @@ from hipengine.generation.qwen4_exp_ar_batch import (
     make_qwen4_exp_ar_batch_runner,
 )
 from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
-from hipengine.generation.qwen4_exp_multimodal import (
-    qwen4_exp_multimodal_token_control,
-    render_qwen4_exp_multimodal_prompt,
+from hipengine.generation.prompt_images import (
+    ImageRows, PromptImage, PromptImages, PromptVideo, RecentImages, prompt_images,
 )
 from hipengine.generation.logprobs import token_bytes_for_id
 from hipengine.generation.row_scores import RowScores, draw_temperatures
@@ -52,6 +51,7 @@ from hipengine.generation.registry import (
     GenerationRequest,
     GenerationStreamChunk,
     GenerationTelemetry,
+    PreparedPromptInput,
     TokenLogprob,
     register_text_generator,
 )
@@ -247,6 +247,7 @@ class Qwen4ExpGGUFTextGenerator:
         self._vision_runner = None
         self._vision_readers = ()
         self._vision_plan = None
+        self._recent_images = RecentImages()
         self._speculative_provider = None
         self._resident_model_runner = None
         # The execution-profile binder republishes these after construction; an
@@ -385,6 +386,10 @@ class Qwen4ExpGGUFTextGenerator:
             model_map = build_qwen4_exp_gguf_tensor_map(
                 tuple(reader.info for reader in readers)
             )
+            if vision_plan is not None and vision_plan.config.output_size != model_map.config.hidden_size:
+                raise ValueError(
+                    f"the vision model writes rows of {vision_plan.config.output_size} values and this text model reads "
+                    f"rows of {model_map.config.hidden_size}: {vision_model_path} belongs to another model")
             # A `None` chunk means the capacity guard below chooses it, so the
             # plan is built there for the rung that wins.
             plan = (
@@ -546,6 +551,8 @@ class Qwen4ExpGGUFTextGenerator:
             kv_storage=self.kv_storage,
         )
 
+    reads_video_frames = True
+    drafts_image_prompts = True  # Checks read a request's places from its runner or its slot, as its steps do.
     server_plain_ar_max_active_requests = QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
     server_plain_ar_max_active_requests_by_max_sequence_length = {
         1024: QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
@@ -805,6 +812,56 @@ class Qwen4ExpGGUFTextGenerator:
     def supports_vision(self) -> bool:
         return self._vision_plan is not None or self._vision_runner is not None
 
+    def expand_prompt_images(
+        self, ids: Sequence[int], images: Sequence[PromptImage],
+    ) -> tuple[tuple[int, ...], PromptImages]:
+        """The IDs with the pad of each image or video repeated for all its tokens, and where they sit."""
+
+        from hipengine.generation.qwen4_exp_multimodal import IMAGE_PAD, VIDEO_PAD, expand_qwen4_exp_images
+
+        if not self.supports_vision:
+            raise NotImplementedError("Qwen4Exp vision model is not attached")
+        vocab = self.tokenizer.token_to_id
+        return expand_qwen4_exp_images(ids, images, image_token=vocab[IMAGE_PAD], video_token=vocab[VIDEO_PAD])
+
+    def image_prompt(self, prompt: Any, media: Any) -> PreparedPromptInput:
+        """A prompt and its images. Text that is not a rendered chat becomes one user turn."""
+
+        from hipengine.generation.qwen4_exp_multimodal import qwen4_exp_media, qwen4_exp_user_turn
+
+        images = qwen4_exp_media(media)
+        ids = getattr(prompt, "token_ids", None)
+        if ids is None:
+            if "<|im_start|>" not in str(prompt):
+                prompt = self.render_chat_prompt(qwen4_exp_user_turn(str(prompt), images))
+            ids = self.tokenize(prompt)
+        ids, placed = self.expand_prompt_images(ids, images)
+        return PreparedPromptInput(str(prompt), ids, media=placed)
+
+    def count_multimodal_tokens(self, prompt: Any, image: Any) -> int:
+        """Tokens of a prompt with its images and videos, from their sizes alone."""
+
+        self._require_open()
+        return len(self.image_prompt(prompt, image).token_ids)
+
+    def _prompt_images(self, prompt: Any) -> tuple[ImageRows, np.ndarray] | tuple[None, None]:
+        """What the runner's ``read_images`` takes: the prompt's image rows, and the places of its tokens."""
+
+        placed = prompt_images(prompt)
+        if placed is None:
+            return None, None
+        from hipengine.generation.qwen4_exp_multimodal import qwen4_exp_image_places
+
+        def encode(image: PromptImage):
+            encoding = self._ensure_vision_runner().begin(
+                image.pixels, video=isinstance(image, PromptVideo), key=(image.tag, image.size))
+            while left := encoding.step():
+                yield left
+            return encoding.features.embeddings
+
+        rows = ImageRows(placed, encode, self.runner.config.hidden_size, self._recent_images)
+        return rows, qwen4_exp_image_places(placed)
+
     def create_resident_model_runner(
         self, *, capacity: int | None, config: Any | None = None
     ) -> "Qwen4ExpResidentServingRunner":
@@ -974,6 +1031,9 @@ class Qwen4ExpGGUFTextGenerator:
             elif native_grammar or native_sampler:
                 prefill_kwargs["capture_logits"] = False
                 step_kwargs.update(capture_logits=False, token_id_resident=False)
+            images, places = self._prompt_images(prompt)
+            if images is not None:
+                prefill_kwargs.update(images=images, rope=places)
             result = None if request.max_tokens == 0 else self.runner.prefill(
                 token_ids,
                 **prefill_kwargs,
@@ -1085,126 +1145,6 @@ class Qwen4ExpGGUFTextGenerator:
             return {}
         return dict(self._speculative_provider.capabilities())
 
-    def _encode_multimodal_input(self, media: Any):
-        from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionFeatures
-
-        vision_runner = self._ensure_vision_runner()
-        if isinstance(media, dict):
-            if "items" in media:
-                raw_items = tuple(media["items"])
-            else:
-                raw_items = tuple(
-                    ({"type": "image", "data": value} for value in media.get("images", ()))
-                ) + tuple(
-                    ({"type": "video", "data": value} for value in media.get("videos", ()))
-                )
-        elif isinstance(media, (list, tuple)):
-            raw_items = tuple({"type": "image", "data": value} for value in media)
-        else:
-            ndim = getattr(media, "ndim", None)
-            kind = "video" if ndim == 4 else "image"
-            raw_items = ({"type": kind, "data": media},)
-        if not raw_items:
-            raise ValueError("Qwen4Exp multimodal input is empty")
-        encoded = []
-        for item in raw_items:
-            if not isinstance(item, dict) or item.get("type") not in {"image", "video"}:
-                raise ValueError("Qwen4Exp media items require type=image|video and data")
-            kind = str(item["type"])
-            data = item.get("data")
-            if kind == "video":
-                method = getattr(vision_runner, "encode_video", None)
-                if not callable(method):
-                    raise NotImplementedError("attached Qwen4Exp vision runner lacks video support")
-                feature = method(data)
-            else:
-                method = getattr(vision_runner, "encode_image", None)
-                if callable(method):
-                    feature = method(data)
-                else:
-                    values = vision_runner.encode(data)
-                    feature = Qwen4ExpVisionFeatures(
-                        values, (1, 2, int(values.shape[0]) * 2), "image"
-                    )
-            if not isinstance(feature, Qwen4ExpVisionFeatures):
-                raise TypeError("Qwen4Exp vision runner returned an invalid feature object")
-            encoded.append(feature)
-        return tuple(encoded)
-
-    def generate_multimodal_detailed(
-        self,
-        prompt: str,
-        image: Any,
-        request: GenerationRequest,
-    ) -> GenerationOutput:
-        self._require_open()
-        if request.grammar is not None:
-            raise NotImplementedError("multimodal grammar decoding is not supported")
-        raise_if_generation_deadline_expired(request)
-        if self._vision_plan is None and self._vision_runner is None:
-            raise NotImplementedError("Qwen4Exp vision model is not attached")
-        if len(request.prompts) != 1:
-            raise ValueError("Qwen4Exp multimodal generation supports one request")
-        if plan_sampler(request).uses_host_logits:
-            raise NotImplementedError("Qwen4Exp multimodal sampling and logprobs are not supported")
-        features = self._encode_multimodal_input(image)
-        multimodal = render_qwen4_exp_multimodal_prompt(prompt, features)
-        token_ids = [int(token) for token in self.tokenizer.encode(multimodal.rendered)]
-        overrides, mrope_positions, next_rope_position = (
-            qwen4_exp_multimodal_token_control(token_ids, multimodal.features)
-        )
-        if len(token_ids) + request.max_tokens > min(
-            1024, self.runner.max_sequence_length
-        ):
-            raise ValueError("Qwen4Exp multimodal request exceeds 1K scope")
-        raise_if_generation_deadline_expired(request)
-        result = self.runner.prefill(
-            token_ids,
-            embedding_overrides=overrides,
-            **_qwen4_exp_compact_prefill_kwargs(),
-            mrope_positions=mrope_positions,
-        )
-        generated: list[int] = []
-        reason = "length"
-        for index in range(request.max_tokens):
-            raise_if_generation_deadline_expired(request)
-            token = int(result.token_id)
-            generated.append(token)
-            if not request.ignore_eos and token == self.tokenizer.eos_token_id:
-                reason = "eos"
-                break
-            if index + 1 < request.max_tokens:
-                position = next_rope_position + index
-                result = self.runner.step(
-                    token,
-                    rope_positions=(position, position, position),
-                    **_qwen4_exp_compact_step_kwargs(),
-                )
-        return GenerationOutput(
-            text=decode_generated_text(self.tokenizer, generated),
-            generated_token_ids=tuple(generated),
-            finish_details=FinishDetails(
-                reason=reason,
-                eos_token_id=(
-                    self.tokenizer.eos_token_id if reason == "eos" else None
-                ),
-                length_limit=(request.max_tokens if reason == "length" else None),
-                sampler_mode="greedy_multimodal_mrope",
-            ),
-            # The rendered prompt carries the chat template and one vision pad
-            # per encoded patch, so counting the caller's raw text would
-            # understate what the model actually read. The output field owns that
-            # count; the telemetry entry below mirrors it for diagnostics.
-            prompt_tokens=len(token_ids),
-            telemetry=GenerationTelemetry(
-                decode_state=DecodeState(
-                    prompt_tokens=len(token_ids),
-                    generated_tokens=len(generated),
-                ),
-                usage={"prompt_tokens": len(token_ids)},
-            ),
-        )
-
     def close(self) -> None:
         if self._closed:
             return
@@ -1278,6 +1218,29 @@ class _Qwen4ExpServingRow:
     prefix_reused_tokens: int = 0
     prefix_restore_ms: float = 0.0
     cohort_prefix_target: int = 0
+    images: ImageRows | None = None
+    places: np.ndarray | None = None  # Of the prompt's tokens for the rotation, if it has images.
+
+    @property
+    def tags(self):
+        """Names the images that the prompt's tokens belong to, 0 for text. None for a prompt without any."""
+
+        return None if self.images is None else self.images.tags
+
+    @cached_property
+    def content(self) -> tuple[int, ...]:
+        """The prompt's tokens as two prompts are compared: those of different images differ."""
+
+        if self.images is None:
+            return self.prompt_ids
+        return tuple(token + (int(tag) << 32) for token, tag in zip(self.prompt_ids, self.tags, strict=True))
+
+    def begin(self) -> None:
+        """Clear the runner for this prompt, and say what the prompt has besides text."""
+
+        self.runner.reset()
+        if self.images is not None:
+            self.runner.read_images(self.images, self.places)
 
     @property
     def controlled(self):
@@ -1600,8 +1563,9 @@ class Qwen4ExpResidentServingRunner(
             required = len(prompt_ids) + max(0, int(request.max_tokens) - 1)
             if required > self.generator.runner.max_sequence_length:
                 raise ValueError("Qwen4Exp native request exceeds sequence capacity")
+            images, places = self.generator._prompt_images(request.prompts[row_index])
             self._rows[request_id] = _Qwen4ExpServingRow(
-                request_id, row_index, request, prompt_ids, now,
+                request_id, row_index, request, prompt_ids, now, images=images, places=places,
                 grammar=self.generator._grammar_session(request),
                 sampling_state=_sampling_state(request, prompt_ids, row_index),
             )
@@ -1615,7 +1579,7 @@ class Qwen4ExpResidentServingRunner(
             raise RuntimeError("Qwen4Exp scheduler has no free request runner")
         row.runner = self._available.pop()
         try:
-            row.runner.reset()
+            row.begin()
             self._reserve_mtp(row)
             self._reserve_ar_batch(row)
             return self._restore_prefix(row, request)
@@ -1664,16 +1628,16 @@ class Qwen4ExpResidentServingRunner(
         )
 
     def _cohort_source_pending_for(self, row) -> bool:
-        prompt = row.prompt_ids
+        prompt = row.content
         for source in tuple(self._rows.values()):
             if source.request_id == row.request_id:
                 continue
             target = int(getattr(source, "cohort_prefix_target", 0))
             if target < MIN_COHORT_PREFIX_TOKENS or target >= len(prompt):
                 continue
-            if len(source.prompt_ids) <= target:
+            if len(source.content) <= target:
                 continue
-            if tuple(prompt[:target]) != tuple(source.prompt_ids[:target]):
+            if prompt[:target] != source.content[:target]:
                 continue
             if self._holds_prefix(row, target):
                 continue
@@ -1682,7 +1646,7 @@ class Qwen4ExpResidentServingRunner(
         return False
 
     def _cohort_peer_targets(self, row, pending, held: set[int]):
-        prompt = row.prompt_ids
+        prompt = row.content
         if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
             return None
         best_target = 0
@@ -1695,7 +1659,7 @@ class Qwen4ExpResidentServingRunner(
             if not self._cohort_eligible_row(other):
                 continue
             candidates.append(other)
-            shared = longest_common_prefix(prompt, other.prompt_ids)
+            shared = longest_common_prefix(prompt, other.content)
             target = cohort_prefix_target(
                 shared,
                 min_prompt_length=min(len(prompt), len(other.prompt_ids)),
@@ -1713,8 +1677,8 @@ class Qwen4ExpResidentServingRunner(
         peers = {
             int(other.request_id)
             for other in candidates
-            if len(other.prompt_ids) > best_target
-            and tuple(other.prompt_ids[:best_target]) == tuple(prompt[:best_target])
+            if len(other.content) > best_target
+            and other.content[:best_target] == prompt[:best_target]
         }
         if not peers:
             return None
@@ -1913,6 +1877,8 @@ class Qwen4ExpResidentServingRunner(
         if rest:
             return self._prefill_row(row, rest)
         if row.prefill_tokens_seen == len(row.prompt_ids):
+            if row.images is not None:
+                row.images.release()
             if native_grammar and row.runner is not None:
                 result = row.runner.sample_native_with_grammar(
                     row.request, row.sampling_state, row.grammar.compute_mask_words()

@@ -139,3 +139,23 @@ def test_a_prepared_prompt_keeps_its_images() -> None:
     # Equal tokens over different images are different prompts.
     assert prompt != PreparedPromptInput("text", ids, media=_place((5,), (_image(2),))[1])
     assert prompt_images("text") is None is prompt_images((1, 2))
+
+
+def test_an_encoder_that_works_in_steps_says_what_is_left_and_is_asked_once() -> None:
+    from hipengine.generation.prompt_images import ImageRows, PromptVideo, RecentImages, place_images
+
+    asked = []
+
+    def encode(image):
+        asked.append(image)
+        yield 2
+        yield 1
+        return np.full((3, 2), image.pixels[0, 0, 0])
+
+    ids, placed = place_images([9, 1, 9, 1], [_image(5), _image(6)], placeholder=1, row_token=1, tokens=lambda _: [1] * 3)
+    rows = ImageRows(placed, encode, 2, RecentImages())
+    assert list(rows.loading(0, 2)) == [2, 1] and list(rows.loading(2, 2)) == [] and len(asked) == 1
+    (offset, values), = rows.runs(4, 3)  # ``runs`` goes through the steps itself.
+    assert offset == 1 and values.tolist() == [[6, 6]] * 2 and len(asked) == 2
+    with pytest.raises(ValueError, match=r"\[frames, height, width, 3\]"):
+        PromptVideo(np.zeros((4, 4, 3), np.uint8))

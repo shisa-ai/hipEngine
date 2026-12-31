@@ -332,7 +332,7 @@ def run_qwen4_exp_batch_dense_qsa_token_mixer(
     active = attention_state.active
     assert active is not None  # _validate admits only a prepared state
     positions_ptr = (
-        active.position.ptr if rope_positions_ptr is None else int(rope_positions_ptr)
+        (active.rope_ptr or active.position.ptr) if rope_positions_ptr is None else int(rope_positions_ptr)
     )
 
     for slot, output, out_features in (
@@ -645,7 +645,7 @@ def validate_qwen4_exp_batch_qsa_mixed_mixer(
     active = attention_state.active
     assert active is not None  # _validate admits only a prepared state
     positions_ptr = (
-        active.position.ptr if rope_positions_ptr is None else int(rope_positions_ptr)
+        (active.rope_ptr or active.position.ptr) if rope_positions_ptr is None else int(rope_positions_ptr)
     )
 
     return Qwen4ExpBatchQsaMixerPlan(

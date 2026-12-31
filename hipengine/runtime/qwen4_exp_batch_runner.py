@@ -202,6 +202,7 @@ class _SlotAdmission:
     owner: int
     position: int = 0
     requested_end: int | None = None
+    rope_shift: int = 0  # From a position to its place for the rotation. Less than 0 after an image.
 
 
 @dataclass(frozen=True)
@@ -1944,6 +1945,10 @@ class Qwen4ExpGGUFBatchRunner:
             self._poisoned.add(parsed)
             raise
         self._admissions[parsed].position = position
+        if getattr(source, "prompt_rope", None) is not None:  # It has read images.
+            self._admissions[parsed].rope_shift = source.rope_shift
+            for index in self.index_states:
+                index.place_blocks(parsed, source.block_places(index.complete_blocks, index.compression_ratio))
         return position
 
     def _prefilled_copy_plans(
@@ -2400,6 +2405,8 @@ class Qwen4ExpGGUFBatchRunner:
                 [(request.slot, len(request.tokens)) for request in plan.requests] or [(slot, 1) for slot in plan.slots])
             step_metadata.update_words_host[:rows] = [words[slot] for slot in plan.slots]
         step_metadata.row_slots_host[:rows] = plan.slots
+        step_metadata.rope_rows_host[:rows] = position_host + np.fromiter(
+            (self._admissions[int(slot)].rope_shift for slot in plan.slots), dtype=np.int64, count=rows)
         # Publish token IDs, PLE and QSA metadata together before any launch.
         step_metadata.upload(tokens, ple_upload)
         if self._ple_layers and not plan.requests:

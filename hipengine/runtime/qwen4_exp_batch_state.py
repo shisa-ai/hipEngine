@@ -112,6 +112,7 @@ class Qwen4ExpBatchActiveRows:
     append_spans: KVLiveSpans
     decode_spans: KVLiveSpans
     max_context_len: int
+    rope_ptr: int = 0  # The rows' places for the rotation, or 0 where ``position`` has them.
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ class Qwen4ExpBatchPackedMetadataViews:
     position: DeviceBuffer
     context: DeviceBuffer
     index_position: DeviceBuffer
+    rope: DeviceBuffer | None = None  # The same rows for every layer.
 
 
 @dataclass
@@ -197,6 +199,9 @@ class Qwen4ExpBatchStepMetadata:
     update_words_host: np.ndarray | None = None
     row_slots: DeviceBuffer | None = None  # The slot of each row.
     row_slots_host: np.ndarray | None = None
+    #: The place of each row for the rotation. After an image it is less than the row's position.
+    rope_rows: DeviceBuffer | None = None
+    rope_rows_host: np.ndarray | None = None
     _token_host: np.ndarray | None = None
     _ple_host: np.ndarray | None = None
 
@@ -231,7 +236,8 @@ class Qwen4ExpBatchStepMetadata:
         # int64 views even when the PLE geometry is odd.
         words_offset = (ple_bytes + 15) & ~15
         slots_offset = words_offset + slots * DType.INT64.itemsize
-        ids_offset = slots_offset + slots * DType.INT64.itemsize
+        rope_offset = slots_offset + slots * DType.INT64.itemsize
+        ids_offset = rope_offset + slots * DType.INT64.itemsize
         meta_offset = ids_offset + slots * DType.INT64.itemsize if ple_width is not None else 0
         shape = (parsed_layers, STEP_METADATA_COLUMNS, slots)
         meta_bytes = parsed_layers * STEP_METADATA_COLUMNS * slots * DType.INT64.itemsize
@@ -267,7 +273,9 @@ class Qwen4ExpBatchStepMetadata:
             update_words=DeviceBuffer(owner.ptr + words_offset, slots * 8) if meta_offset else None,
             update_words_host=upload_host[words_offset:slots_offset].view(np.int64) if meta_offset else None,
             row_slots=DeviceBuffer(owner.ptr + slots_offset, slots * 8) if meta_offset else None,
-            row_slots_host=upload_host[slots_offset:ids_offset].view(np.int64) if meta_offset else None,
+            row_slots_host=upload_host[slots_offset:rope_offset].view(np.int64) if meta_offset else None,
+            rope_rows=DeviceBuffer(owner.ptr + rope_offset, slots * 8) if meta_offset else None,
+            rope_rows_host=upload_host[rope_offset:ids_offset].view(np.int64) if meta_offset else None,
             _token_host=token_host,
             _ple_host=ple_host,
         )
@@ -300,6 +308,7 @@ class Qwen4ExpBatchStepMetadata:
                 index_position=DeviceBuffer(
                     base + STEP_INDEX_POSITION_COLUMN * stride, stride
                 ),
+                rope=self.rope_rows,
             )
             self._views[parsed] = cached
         return cached
@@ -861,6 +870,7 @@ class Qwen4ExpBatchAttentionState:
             append_spans=append_spans,
             decode_spans=decode_spans,
             max_context_len=plan.max_context_len,
+            rope_ptr=0 if packed is None or packed.rope is None else packed.rope.ptr,
         )
         self.active = active
         return active

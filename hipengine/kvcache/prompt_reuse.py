@@ -606,12 +606,12 @@ class PromptReuse:
                 most = max(most, _common(stored[:entry.tokens], stored_tags, ids, tags))
         return most
 
-    def holds(self, session: Any, ids: Sequence[int], tokens: int) -> bool:
+    def holds(self, session: Any, ids: Sequence[int], tokens: int, tags: Any = None) -> bool:
         """Whether a prompt could go on from a stored beginning of ``tokens`` or more."""
 
         state = SessionState(session)
         with self._lock:
-            for end, name in self._store.names(ids, None, state.scope).items():
+            for end, name in self._store.names(ids, tags, state.scope).items():
                 entry = self._store.peek(name)
                 if tokens <= end < len(ids) and entry is not None and not entry.bare and state.fits(entry.state):
                     return self.mode != "off"
