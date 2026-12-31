@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import ClassVar, TYPE_CHECKING
 
 from tokenizers import Tokenizer
 
@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MapleTokenizer:
+    #: Using it changes nothing in it, so a server may while the engine is busy.
+    thread_safe: ClassVar[bool] = True
+
     encoder: Tokenizer
     vocab_size: int
     eos_token_id: int
