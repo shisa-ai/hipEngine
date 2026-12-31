@@ -44,7 +44,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | Text generation and MTP | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855) (the upload of July 2026; the current file does not load yet); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
-| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
+| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat and images | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
 | Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks<br>[NemoChonk Flash 422B ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | — | Text/chat, tools and structured output; Nano adds Pixtral images and explicit MTP | — | [Nano](model-cards/MODEL-NEMOCHONK.md), [Flash](model-cards/MODEL-NEMOCHONK-FLASH.md) |
 
@@ -103,7 +103,7 @@ size of the FP8 files. This is a safetensors path, not arbitrary Llama GGUF.
 - **Images:** [NemoChonk](API.md#nemochonk-on-strix-halo) and [Hy4.1 Flash](model-cards/MODEL-HY4.1-FLASH.md) load their
   vision weights from the model directory. For GGUF models, provide the matching projector
   with `vision_model` or `--vision-model`. [Gemma 4](reference/GEMMA4-VISION.md) image tests ran on
-  W7900. Qwen4-35B-A3B and Flash-Next each need
+  W7900 and, since 2026-12-31, on the 8060S. Qwen4-35B-A3B and Flash-Next each need
   [their own](API.md#images-and-videos-with-qwen4-35b-and-flash-next); that of the other is refused.
 - **Drafting:** a model can generate without its optional draft file. See
   [MTP and draft providers](MTP-SERVING.md) for the distinction between a

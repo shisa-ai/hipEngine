@@ -14,6 +14,9 @@ except OSError:
     pytest.skip('HIP runtime is unavailable', allow_module_level=True)
 
 
+BACKEND = 'hip_gfx1151' if os.environ.get('HIPENGINE_HIP_ARCH') == 'gfx1151' else 'hip_gfx1100'
+
+
 @pytest.fixture(scope='module')
 def artifacts():
     paths = tuple(Path(os.environ.get(name,'')) for name in (
@@ -24,7 +27,10 @@ def artifacts():
     return paths
 
 
-def test_real_sidecar_matches_cpu(artifacts):
+@pytest.mark.parametrize('packed',[True,False])
+def test_real_sidecar_matches_cpu(artifacts,packed,monkeypatch):
+    """In FP32 to rounding. The products of FP16 operands are held to 1% of an image's rows, and each row's direction."""
+
     from hipengine.loading.gguf import GGUFReader
     from hipengine.loading.gemma4_vision_gguf import build_gemma4_vision_gguf_map, read_gemma4_vision_weights
     from hipengine.loading.gemma4_image import preprocess_gemma4_image
@@ -39,7 +45,10 @@ def test_real_sidecar_matches_cpu(artifacts):
     c = model_map.config
     geometry = gemma4_vision_geometry_from_config(c)
     weights = gemma4_vision_weights_from_slots(read_gemma4_vision_weights(reader.info,model_map),geometry)
-    runner = Gemma4VisionRunner(reader,c,backend='hip_gfx1100')
+    if not packed:
+        monkeypatch.setattr('hipengine.runtime.gemma4_vision.attention_supports',lambda dim: False)
+    runner = Gemma4VisionRunner(reader,c,backend=BACKEND)
+    assert (runner.products is not None) is packed
     try:
         for shape,budget in (((48,48),1),((137,211),5),((96,144),70),((144,96),280)):
             pixels = np.random.default_rng(40).integers(0,256,(*shape,3),dtype=np.uint8)
@@ -47,7 +56,12 @@ def test_real_sidecar_matches_cpu(artifacts):
             pos = np.stack((image.pos_x,image.pos_y),axis=-1)
             cpu = gemma4_vision_forward_positions(weights,image.patches_chw,pos,geometry,grid_size=image.grid_size).embeddings
             gpu = runner.forward(image.patches_chw,pos,image.grid_size)
-            np.testing.assert_allclose(gpu,cpu,atol=0.002,rtol=0.002)
+            if not packed:
+                np.testing.assert_allclose(gpu,cpu,atol=0.002,rtol=0.002)
+                continue
+            assert np.linalg.norm(gpu-cpu) < 0.01*np.linalg.norm(cpu)
+            cosine = np.sum(gpu*cpu,axis=1)/np.linalg.norm(gpu,axis=1)/np.linalg.norm(cpu,axis=1)
+            assert cosine.min() > 0.999
     finally:
         runner.close()
 
@@ -55,7 +69,7 @@ def test_real_sidecar_matches_cpu(artifacts):
 def test_public_images_recognize_color_and_restore_text_path(artifacts):
     from hipengine import LLM, SamplingParams
 
-    llm = LLM(model=str(artifacts[0]),vision_model=str(artifacts[1]),backend='hip_gfx1100',
+    llm = LLM(model=str(artifacts[0]),vision_model=str(artifacts[1]),backend=BACKEND,
               max_sequence_length=1024,speculative_mtp_serving='off')
     params = SamplingParams(max_tokens=16,temperature=0)
     try:

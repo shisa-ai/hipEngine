@@ -20,7 +20,7 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 - [ ] **Sampled requests side by side** — choose between sampling per row on the GPU and the shared shortlist.
 - [ ] **One drafting rule for all models** — one adaptive rule and a choice of drafter per request, instead of defaults per model. See [DRAFTING.md](docs/reference/DRAFTING.md).
 - [ ] **Comparison matrix** — add Loom, llama.cpp, 16 requests and sampling to the [Qwen4-35B matrix](benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/README.md), and coding-agent sessions beside Gufo.
-- [ ] **Images** — a visual benchmark for all models that read them, where only drawings and rendered text were checked so far. Then the encoders left: Muse Glimmer's takes about 10 s for a screenshot, Inkling 2 Mini's runs in NumPy on the CPU, and Gemma 4's was not measured on gfx1151.
+- [ ] **Images** — a visual benchmark for all models that read them, where only drawings and rendered text were checked so far. Then the encoders left: Muse Glimmer's takes about 10 s for a screenshot, and Inkling 2 Mini's GGUF takes no images while its original checkpoint has an encoder in NumPy.
 - [ ] **GPU idle gaps** — how often a pass finds its recording, and the idle time between launches where it does not.
 - [ ] **Review backlog of 2026-12-30** — long concurrent 27B prompts; PARO checks deeper than four rows.
 

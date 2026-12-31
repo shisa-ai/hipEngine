@@ -10,15 +10,14 @@ from PIL import Image
 
 from hipengine.generation import FinishDetails, GenerationOutput
 from hipengine.generation.registry import TokenLogprob
-from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 from tests.test_integration_surya_server_multimodal import _engine, _client
 
 
 class ImageGenerator:
     supports_vision = True
-    vision_prompt_marker = Gemma4GGUFGenerator.vision_prompt_marker
-    vision_media_input = Gemma4GGUFGenerator.vision_media_input
-    vision_uses_chat_template = Gemma4GGUFGenerator.vision_uses_chat_template
+    vision_prompt_marker = '<|image|>'
+    vision_media_input = 'items'
+    vision_uses_chat_template = True
     chat_template_family = 'gemma'
     max_sequence_length = 1024
 

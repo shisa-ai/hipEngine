@@ -672,7 +672,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 | --- | --- | --- |
 | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. For [images](#images-and-videos-with-qwen4-35b-and-flash-next), its own `mmproj` with `--vision-model`. |
 | [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` | The drafter serves one request at a time; others join the ordinary batch. |
-| [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
+| [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | [Images in any message](#images-in-a-conversation), not audio. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |
 
@@ -774,7 +774,7 @@ while decoding by an output grammar.
 | `POST /v1/hipengine/fit_context` | Built in | Reports prompt tokens, effective max tokens, max allowed/recommended `max_tokens`, required/overflow context, and clear/truncation policy using the same admission arithmetic as generation, including optional app-local `session.id` transcript prefixes plus `session.context_overflow_policy` for chat. Chat diagnostics include the same thinking-budget close-token metadata as `count_tokens`. |
 | `POST /v1/audio/songs` | Built in for a song model | Lyrics plus a style prompt to one song, on the model's own pipeline (`LLM.generate_song()`). Returns `audio/wav` (48 kHz stereo PCM), or a JSON provenance document with `response_format: "json"`. One request runs at a time; a second concurrent request is refused with a retryable 429. Only a model whose plugin declares the `song` surface serves it; a text model answers 501. |
 | `POST /v1/completions` | Built in | Text prompt(s), one token-ID row, or token-ID rows to `LLM.generate()`. Exact-token prompts support live SSE for one row and buffered SSE for multiple rows; they do not support `echo`, continuations, or sessions. For a single prompt with `n=1` and `echo=false`, `stream=true` uses token/chunk SSE from `LLM.stream()` when available; multi-prompt, `n>1`, and echo streaming fall back to buffered SSE. |
-| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. Hy4.1 Flash, Muse Glimmer, NemoChonk, Qwen4-35B and Flash-Next also read [images in any message](#images-in-a-conversation), with streaming and tools. Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
+| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. Hy4.1 Flash, Muse Glimmer, NemoChonk, Gemma 4, Qwen4-35B and Flash-Next also read [images in any message](#images-in-a-conversation), with streaming and tools. Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
 
 ### Decode telemetry
 
@@ -1057,9 +1057,9 @@ ignore comments. A buffered response cannot do this; stream long requests.
 
 ### Images in a conversation
 
-Hy4.1 Flash, NemoChonk Nano and Flash, and with `--vision-model` Qwen4-35B, Flash-Next and
-Muse Glimmer read images in any message, as many as fit the context. Such requests are ordinary chat
-requests: streaming, tools, structured output, `n`, logprobs and sessions work as
+Hy4.1 Flash, NemoChonk Nano and Flash, and with `--vision-model` Qwen4-35B, Flash-Next,
+Muse Glimmer and Gemma 4 read images in any message, as many as fit the context. Such
+requests are ordinary chat requests: streaming, tools, structured output, `n`, logprobs and sessions work as
 they do for text. An agent can return a screenshot after a tool call and send the
 whole conversation again on each turn.
 
@@ -1080,11 +1080,12 @@ whole conversation again on each turn.
   reused prefix is not encoded again. The rows of recent images, up to 512 MiB in
   host memory, serve an image that the end of a stored prefix cuts.
 - **Time:** a new image is encoded once. On `gfx1151` that takes 0.4 s at 1024x1024 on
-  Qwen4-35B, 0.3 s at 1280x800 on Hy4.1 Flash and 0.7 s at 896x896 on NemoChonk. The
+  Qwen4-35B, 0.3 s at 1280x800 on Hy4.1 Flash, 0.7 s at 896x896 on NemoChonk and 0.2 s
+  on Gemma 4, which reads every image at about 280 tokens. The
   encoder of Muse Glimmer does not use matrix instructions yet and takes about 10 s at
   1280x800.
-- **Drafting:** Qwen4-35B, Flash-Next, NemoChonk and Hy4.1 draft for prompts with images
-  as for others. On Muse Glimmer such a prompt uses ordinary decoding, and a request that
+- **Drafting:** Qwen4-35B, Flash-Next, NemoChonk, Hy4.1 and Gemma 4 draft for prompts with
+  images as for others. On Muse Glimmer such a prompt uses ordinary decoding, and a request that
   asks for drafts is refused.
 - **Continuation handles** are not offered for a prompt with images.
 

@@ -52,31 +52,36 @@ class ImageTokenizer:
         ) if piece]
 
 
-def test_prompt_expands_ordered_images_and_preserves_preformatted_thinking():
-    from hipengine.generation.gemma4_multimodal import gemma4_image_prompt, gemma4_embedding_overrides
-    tokenizer = ImageTokenizer()
-    prompt = '<|turn>user\nfirst <|image|> then <|image|><turn|>\n<|turn>model\n'
-    ids, spans = gemma4_image_prompt(prompt,(2,3),tokenizer,lambda _: pytest.fail('rendered twice'))
-    assert spans == ((2,4),(7,10))
-    assert len(ids) == 12
-    features = (np.ones((2,5)), np.full((3,5), 7.0))
-    overrides = gemma4_embedding_overrides(features,spans)
-    assert tuple(overrides) == (2,3,7,8,9)
-    np.testing.assert_array_equal(overrides[7], features[1][0])
-    assert overrides[2].dtype == np.float32
+def _config(**changes):
+    return SimpleNamespace(**(dict(patch_size=2, pooling_kernel_size=2, max_soft_tokens=4, output_size=4,
+                                   check_grid=lambda *grid: None) | changes))
+
+
+def test_each_marker_becomes_its_images_tokens_between_begin_and_end():
+    from hipengine.generation.gemma4_multimodal import expand_gemma4_images
+    from hipengine.generation.prompt_images import PromptImage
+    square, wide = (PromptImage(np.zeros(shape, np.uint8)) for shape in ((8, 8, 3), (4, 16, 3)))
+    ids, placed = expand_gemma4_images((20, 11, 20, 11, 20), (square, wide), _config(), ImageTokenizer.token_to_id)
+    assert ids == (20, 10, 11, 11, 11, 11, 12, 20, 10, 11, 11, 11, 11, 12, 20)
+    assert [(span.rows[0], span.rows[-1] + 1) for span in placed.spans] == [(2, 6), (9, 13)]
+    with pytest.raises(ValueError, match='2 image placeholders for 1'):
+        expand_gemma4_images((11, 11), (square,), _config(), ImageTokenizer.token_to_id)
+    with pytest.raises(ValueError, match='lacks the image'):
+        expand_gemma4_images((11,), (square,), _config(), {})
 
 
 def test_plain_image_prompt_uses_chat_template_and_missing_marker_is_inserted():
-    from hipengine.generation.gemma4_multimodal import gemma4_image_prompt
+    from hipengine.generation.gemma4_multimodal import gemma4_marked_prompt
     calls = []
     def render(messages):
         calls.append(messages)
         return '<|turn>user\n'+messages[0]['content']+'<turn|>\n<|turn>model\n'
-    _,spans = gemma4_image_prompt('Describe this.',(4,),ImageTokenizer(),render)
-    assert spans == ((2,6),)
+    assert gemma4_marked_prompt('Describe this.',1,render).count('<|image|>') == 1
     assert calls == [[{'role':'user','content':'<|image|>\nDescribe this.'}]]
+    chat = '<|turn>user\nfirst <|image|> then <|image|><turn|>\n<|turn>model\n'
+    assert gemma4_marked_prompt(chat,2,lambda _: pytest.fail('rendered twice')) == chat
     with pytest.raises(ValueError,match='markers'):
-        gemma4_image_prompt('<|image|>',(2,3),ImageTokenizer(),render)
+        gemma4_marked_prompt('<|image|>',2,render)
 
 
 def test_media_preserves_order_and_refuses_unsupported_modalities():
@@ -107,37 +112,80 @@ def test_image_scope_clears_on_exception_and_does_not_scale_projected_rows():
     assert runner._image_embeddings is None and runner._image_spans == ()
 
 
-def test_generator_routes_projected_rows_and_reports_expanded_usage(monkeypatch):
+def _image_generator(monkeypatch, *, encoded):
     from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
-    from hipengine.generation.registry import GenerationRequest, GenerationOutput
     from hipengine.runtime.gemma4 import Gemma4Runner
     generator = Gemma4GGUFGenerator('/unused.gguf',None,None,context_length=64)
     generator._tokenizer = ImageTokenizer()
-    generator._vision_config = SimpleNamespace(
-        patch_size=2,pooling_kernel_size=2,max_soft_tokens=4,check_grid=lambda *grid: None,
-    )
-    generator._vision_runner = SimpleNamespace(forward=lambda patches,positions,grid,request:
-                                               np.ones((4,4),np.float32))
+    generator._vision_config = _config()
+
+    def encode(patches,positions,grid,request):
+        encoded.append(grid)
+        return np.full((4,4),len(encoded),np.float32)
+
+    generator._vision_runner = SimpleNamespace(forward=encode, close=lambda: None)
     runner = object.__new__(Gemma4Runner)
     runner.weights = SimpleNamespace(config=SimpleNamespace(hidden_size=4))
     runner.capacity,runner.max_block = 64,16
-    monkeypatch.setattr(generator,'_ensure_runner',lambda **kwargs: runner)
     monkeypatch.setattr(generator,'render_chat_prompt',lambda messages: '<|turn>'+messages[0]['content'])
-    def decode(request):
-        assert len(request.prompts) == 1 and not isinstance(request.prompts[0],str)
-        assert runner._image_spans == ((2,6),)
-        assert set(runner._image_embeddings) == {2,3,4,5}
-        return (GenerationOutput(text='green',generated_token_ids=(20,)),)
-    monkeypatch.setattr(generator,'generate_detailed',decode)
-    assert generator.count_multimodal_tokens('color?',np.zeros((8,8,3),np.uint8)) == 8
-    out = generator.generate_multimodal_detailed('color?',np.zeros((8,8,3),np.uint8),
-                                                GenerationRequest(prompts=('color?',),max_tokens=3,temperature=0,top_p=1,ignore_eos=False))
-    assert out.text == 'green' and out.prompt_tokens == 8
+    return generator, runner
+
+
+def test_a_prompt_pass_reads_whole_images_and_only_those_among_its_tokens(monkeypatch):
+    from hipengine.generation.gemma4_multimodal import gemma4_image_input
+    encoded = []
+    generator, runner = _image_generator(monkeypatch, encoded=encoded)
+    picture = np.zeros((8,8,3),np.uint8)
+    prompt = generator.image_prompt('a <|image|> b <|image|>',{'items':[
+        {'type':'image','data':picture},{'type':'image','data':picture+1}]})
+    assert generator.count_multimodal_tokens('color?',picture) == 8
+    first, second = [(int(span.rows[0]), int(span.rows[-1])+1) for span in prompt.media.spans]
+    images = generator._image_rows(prompt, None)
+    with gemma4_image_input(runner, images, 0, first[0]):
+        assert getattr(runner,'_image_spans',()) == () and not encoded
+    with gemma4_image_input(runner, images, 0, second[0]-1):
+        assert runner._image_spans == (first,) and set(runner._image_embeddings) == set(range(*first)) and len(encoded) == 1
+    with gemma4_image_input(runner, images, second[0]-1, 5):
+        assert runner._image_spans == (second,) and len(encoded) == 2
     assert runner._image_embeddings is None
-    with pytest.raises(NotImplementedError,match='INT8 attention has no bidirectional'):
-        generator.generate_multimodal_detailed('color?',None,
-            GenerationRequest(prompts=('color?',),max_tokens=1,temperature=0,top_p=1,ignore_eos=False,
-                              kv_storage='int8_per_token_head'))
+    with gemma4_image_input(runner, None, 0, 9):
+        assert not runner._image_spans
+
+
+def test_images_need_bf16_kv_and_a_vision_file(monkeypatch):
+    from hipengine.generation.registry import GenerationRequest
+    generator, _ = _image_generator(monkeypatch, encoded=[])
+    prompt = generator.image_prompt('color?',np.zeros((8,8,3),np.uint8))
+    with pytest.raises(NotImplementedError,match='no bidirectional'):
+        generator.validate_request(GenerationRequest(prompts=(prompt,),max_tokens=1,temperature=0,top_p=1,ignore_eos=False,
+                                                     kv_storage='int8_per_token_head'))
+    generator._vision_config = None
+    with pytest.raises(NotImplementedError,match='mmproj'):
+        generator.image_prompt('color?',np.zeros((8,8,3),np.uint8))
+
+
+@pytest.mark.parametrize('chunk',[3,5,64])
+def test_the_shared_loop_keeps_an_image_together_whatever_its_pieces_are(monkeypatch, chunk):
+    from hipengine.generation.gemma4_resident import Gemma4ResidentModelRunner, _Row
+    generator, runner = _image_generator(monkeypatch, encoded=[])
+    prompt = generator.image_prompt('a <|image|> b',np.zeros((8,8,3),np.uint8))
+    (begin, end), = [(int(span.rows[0]), int(span.rows[-1])+1) for span in prompt.media.spans]
+    pieces = []
+
+    def forward(tokens):
+        start = sum(len(piece) for piece in pieces)
+        pieces.append(tokens)
+        assert runner._image_spans == (((begin,end),) if start < end and start + len(tokens) > begin else ())
+        return 'logits'
+
+    runner.forward, runner._image_spans = forward, ()
+    owner = object.__new__(Gemma4ResidentModelRunner)
+    row = _Row(SimpleNamespace(max_tokens=4), prompt.token_ids, runner=runner, images=generator._image_rows(prompt, None))
+    owner.generator, owner._rows = generator, {7: row}
+    owner._advance = lambda row, logits: setattr(row,'operation',SimpleNamespace(kind='commit',output=logits))
+    for start in range(0,len(prompt),chunk):
+        owner.prefill_batch(SimpleNamespace(request_ids=(7,),token_rows=(prompt.token_ids[start:start+chunk],)),commit=True)
+    assert sum(pieces,()) == prompt.token_ids and row.latest == 'logits'
 
 
 def test_image_attention_call_disables_causal_walk_trimming(monkeypatch):

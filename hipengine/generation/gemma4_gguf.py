@@ -27,15 +27,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+import numpy as np
+
 from hipengine.chat.gemma4 import GEMMA4_TOOL_CALL_OPEN, Gemma4ToolParser
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state, held_tokens
 from hipengine.generation.gemma4_sampling import Gemma4Sampler
+from hipengine.generation.prompt_images import ImageRows, PromptImage, RecentImages, prompt_images
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
     GenerationRequest,
     GenerationStreamChunk,
+    PreparedPromptInput,
     TokenLogprob,
     register_text_generator,
 )
@@ -164,6 +168,7 @@ class Gemma4GGUFGenerator:
     _vision_reader: GGUFReader | None = field(default=None, init=False, repr=False)
     _vision_config: Any | None = field(default=None, init=False, repr=False)
     _vision_runner: Any | None = field(default=None, init=False, repr=False)
+    _recent_images: RecentImages = field(default_factory=RecentImages, init=False, repr=False)
     # The prefill-attention variants this run requests, or ``None`` for the
     # strict kernel. The execution profile supplies them before the runner is
     # built; the layer still matches each against its own layer's head geometry
@@ -226,9 +231,7 @@ class Gemma4GGUFGenerator:
     # for the visible tokens. The terminal chunk owns the complete ID list.
     supports_stream_logprobs = True
     chat_template_family = "gemma"
-    vision_prompt_marker = "<|image|>"
-    vision_media_input = "items"
-    vision_uses_chat_template = True
+    drafts_image_prompts = True
     reasoning_parser_name = "gemma_tags"
     tool_parser_name = "unsupported"
 
@@ -281,71 +284,57 @@ class Gemma4GGUFGenerator:
     def supports_vision(self) -> bool:
         return self._vision_config is not None
 
-    def _prepare_image_input(self, prompt, image):
-        from hipengine.generation.gemma4_multimodal import gemma4_media_images, gemma4_image_prompt
-        from hipengine.loading.gemma4_image import preprocess_gemma4_image
+    def expand_prompt_images(self, ids, images):
+        """The IDs with each image marker expanded to its image's tokens, and where the images sit."""
+
+        from hipengine.generation.gemma4_multimodal import expand_gemma4_images
 
         if not self.supports_vision:
-            raise ValueError('Gemma 4 image tokens require an attached vision_model_path')
-        c = self._vision_config
-        images = tuple(preprocess_gemma4_image(
-            value, patch_size=c.patch_size, pooling_kernel_size=c.pooling_kernel_size,
-            max_soft_tokens=c.max_soft_tokens,
-        ) for value in gemma4_media_images(image))
-        for value in images:
-            c.check_grid(*value.grid_size)
-        ids, spans = gemma4_image_prompt(
-            prompt, [value.num_soft_tokens for value in images], self.tokenizer, self.render_chat_prompt,
-        )
-        return images, ids, spans
+            raise NotImplementedError('Gemma 4 images require a Gemma 4 mmproj GGUF via vision_model_path')
+        return expand_gemma4_images(ids, images, self._vision_config, self.tokenizer.token_to_id)
+
+    def image_prompt(self, prompt, media):
+        """A prompt and its images. Text that is not a rendered chat becomes one user turn."""
+
+        from hipengine.generation.gemma4_multimodal import gemma4_marked_prompt, gemma4_media_images
+        from hipengine.loading.gemma4_image import gemma4_vision_image_array
+
+        images = [PromptImage(gemma4_vision_image_array(value)) for value in gemma4_media_images(media)]
+        ids = getattr(prompt, 'token_ids', None)
+        if ids is None:
+            prompt = gemma4_marked_prompt(prompt, len(images), self.render_chat_prompt)
+            ids = self.tokenize(prompt)
+        ids, placed = self.expand_prompt_images(ids, images)
+        return PreparedPromptInput(str(prompt), ids, media=placed)
 
     def count_multimodal_tokens(self, prompt, image):
-        """Count expanded image placeholders without loading or running the tower."""
+        """Count a prompt with its images without loading or running the tower."""
 
         with self._lock:
             self._require_open()
-            return len(self._prepare_image_input(prompt, image)[1])
+            return len(self.image_prompt(prompt, image))
 
-    def generate_multimodal_detailed(self, prompt, image, request):
-        """Encode ordered images and run the normal sampler over image-aware KV."""
+    def _image_rows(self, prompt, request) -> ImageRows | None:
+        """The embedding rows of the prompt's images. The deadline of ``request`` stops an encode."""
 
-        from hipengine.generation.gemma4_multimodal import gemma4_embedding_overrides
+        placed = prompt_images(prompt)
+        if placed is None:
+            return None
+        from hipengine.loading.gemma4_image import preprocess_gemma4_image
         from hipengine.runtime.gemma4_vision import Gemma4VisionRunner
 
-        self._validate_request(request)
-        if len(request.prompts) != 1:
-            raise ValueError('Gemma 4 image generation requires one prompt per request')
-        if request.kv_storage == 'int8_per_token_head':
-            raise NotImplementedError('Gemma 4 image prefill requires BF16 KV; INT8 attention has no bidirectional image mask')
-        with self._lock:
-            self._require_open()
-            if not self.supports_vision:
-                raise NotImplementedError('Gemma 4 images require a Gemma 4 mmproj GGUF via vision_model_path')
-            raise_if_generation_deadline_expired(request)
-            c = self._vision_config
-            images, ids, spans = self._prepare_image_input(prompt, image)
-            if len(ids) + request.max_tokens > self.context_length:
-                raise ValueError('Gemma 4 image prompt plus max_tokens exceeds context_length')
-            prepared = replace(request, prompts=(ids,))
-            if request.max_tokens == 0:
-                result = self.generate_detailed(prepared)[0]
-            else:
-                if self._vision_runner is None:
-                    self._vision_runner = Gemma4VisionRunner(self._vision_reader, c, backend=self.backend)
-                features = []
-                for value in images:
-                    import numpy as np
-                    positions = np.stack((value.pos_x, value.pos_y), axis=-1)
-                    features.append(self._vision_runner.forward(
-                        value.patches_chw, positions, value.grid_size, request=request,
-                    ))
-                storage, scale_dtype, granularity = _resolve_kv_storage(request)
-                runner = self._ensure_runner(storage=storage, scale_dtype=scale_dtype, granularity=granularity)
-                with runner.image_input(gemma4_embedding_overrides(features, spans), spans):
-                    result = self.generate_detailed(prepared)[0]
-            result = replace(result, prompt_tokens=len(ids))
-            self.last_generation_outputs = (result,)
-            return result
+        c = self._vision_config
+
+        def encode(image: PromptImage) -> np.ndarray:
+            if self._vision_runner is None:
+                self._vision_runner = Gemma4VisionRunner(self._vision_reader, c, backend=self.backend)
+            value = preprocess_gemma4_image(
+                image.pixels, patch_size=c.patch_size, pooling_kernel_size=c.pooling_kernel_size,
+                max_soft_tokens=c.max_soft_tokens)
+            return self._vision_runner.forward(
+                value.patches_chw, np.stack((value.pos_x, value.pos_y), axis=-1), value.grid_size, request=request)
+
+        return ImageRows(placed, encode, c.output_size, self._recent_images)
 
     # --- tokenizer ------------------------------------------------------
 
@@ -489,6 +478,8 @@ class Gemma4GGUFGenerator:
         self, request: GenerationRequest, *, streaming: bool,
     ) -> Iterator[GenerationOutput | GenerationStreamChunk]:
         """Run the same selection loop for plain blocking and streaming callers."""
+        from hipengine.generation.gemma4_multimodal import gemma4_image_input
+
         self._validate_request(request)
         storage, scale_dtype, granularity = _resolve_kv_storage(request)
         if request.max_tokens == 0:
@@ -531,8 +522,11 @@ class Gemma4GGUFGenerator:
                 sampler = self._row_sampler(request, prompt_ids, row_index)
                 host_sampler = sampler.processes_logits
                 wants_logprobs = sampler.wants_logprobs
+                image_input = gemma4_image_input(
+                    runner, self._image_rows(request.prompts[row_index], request), 0, len(prompt_ids))
                 if host_sampler:
-                    selection = sampler.select_row(runner.forward(list(prompt_ids)))
+                    with image_input:
+                        selection = sampler.select_row(runner.forward(list(prompt_ids)))
                     token_id = selection.token_id
                 else:
                     # The device argmax route (D10) brings home the token
@@ -542,7 +536,8 @@ class Gemma4GGUFGenerator:
                     # observed: the stop matcher and the row's history advance
                     # on either route.
                     selection = None
-                    token_id = runner.forward_argmax(list(prompt_ids))
+                    with image_input:
+                        token_id = runner.forward_argmax(list(prompt_ids))
                     sampler.observe(token_id)
                 generated: list[int] = []
                 token_logprobs: list[TokenLogprob] = []
@@ -1115,6 +1110,8 @@ class Gemma4GGUFGenerator:
                 blockers.append(
                     "INT8 KV storage implements per_token_head scale granularity only"
                 )
+            if any(prompt_images(prompt) is not None for prompt in request.prompts):
+                blockers.append("INT8 KV attention has no bidirectional image mask, so images need BF16 KV")
             if request.kv_scale_dtype not in {"fp16", "fp32"}:
                 blockers.append("INT8 KV storage implements fp16 or fp32 scales only")
         if blockers:

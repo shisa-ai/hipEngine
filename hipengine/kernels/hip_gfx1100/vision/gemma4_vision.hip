@@ -40,7 +40,8 @@ __global__ void gemma4_vision_elementwise_kernel(const float* x, const float* b,
     y[i] = v;
 }
 
-// Token-major heads -> head-major heads, with optional independent X/Y NEOX RoPE.
+// Token-major heads -> head-major heads, with optional independent X/Y NEOX RoPE (mode 1). Mode 3 rotates and keeps
+// the order, mode 2 goes back.
 __global__ void gemma4_vision_heads_kernel(const float* x, const int32_t* pos,
                                          float* y, int tokens, int heads, int dim,
                                          float theta, int mode) {
@@ -52,7 +53,7 @@ __global__ void gemma4_vision_heads_kernel(const float* x, const int32_t* pos,
         return;
     }
     float v = x[i];
-    if (mode == 1) {
+    if (mode & 1) {
         int spatial = dim / 2, quarter = dim / 4;
         int axis = c / spatial, local = c % spatial, pair = local % quarter;
         int other = axis * spatial + (local < quarter ? local + quarter : local - quarter);
@@ -60,7 +61,7 @@ __global__ void gemma4_vision_heads_kernel(const float* x, const int32_t* pos,
         v = v * cosf(angle) + (local < quarter ? -1.0f : 1.0f) *
             x[(t * heads + h) * dim + other] * sinf(angle);
     }
-    y[(h * tokens + t) * dim + c] = v;
+    y[mode == 3 ? i : (h * tokens + t) * dim + c] = v;
 }
 
 __global__ void gemma4_vision_softmax_kernel(float* x, int cols) {
@@ -121,8 +122,8 @@ extern "C" int hipengine_gemma4_vision_elementwise(const float* x,const float* b
 }
 extern "C" int hipengine_gemma4_vision_heads(const float* x,const int32_t* p,float* y,
     int tokens,int heads,int dim,float theta,int mode,hipStream_t stream) {
-    if (!x || !y || tokens<=0 || heads<=0 || dim<=0 || mode<0 || mode>2 ||
-        (mode==1 && (!p || dim%4 || theta<=0))) return hipErrorInvalidValue;
+    if (!x || !y || tokens<=0 || heads<=0 || dim<=0 || mode<0 || mode>3 ||
+        ((mode & 1) && (!p || dim%4 || theta<=0))) return hipErrorInvalidValue;
     int n=tokens*heads*dim;
     gemma4_vision_heads_kernel<<<(n+255)/256,256,0,stream>>>(x,p,y,tokens,heads,dim,theta,mode);
     return hipGetLastError();
