@@ -122,8 +122,8 @@ Except for Laguna, these runs use 512 input tokens and 128 decode steps.
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2455.5** | **106.2** | 120.5 |
 | Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **774.1** | **29.5** | 53.7 |
 | Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **706.3** | **27.7** | 46.0 |
-| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3426.8** | **123.3** | 132.1 |
-| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **4118.0** | **113.4** | 138.2 |
+| Qwen4-35B-A3B | GGUF [`UD-IQ3_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-IQ3_XXS%2FQwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) | **3431.5** | **123.3** | 140.9 |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **4129.8** | **113.4** | 143.2 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
