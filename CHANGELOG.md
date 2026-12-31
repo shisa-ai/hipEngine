@@ -6,6 +6,72 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## Unreleased
+
+This release speeds up Qwen4 for several requests at once, drafts by default on more
+models, and lets Qwen4 and Gemma 4 read images in any chat message.
+
+Tested on Radeon 8060S (`gfx1151`) and Radeon Pro W7900 (`gfx1100`). Images on Qwen4 and
+Gemma 4 were tested on the 8060S only.
+
+### Faster: Qwen4-35B-A3B on 8060S
+
+`hipengine serve` with default settings and the DFlash2 drafter, tok/s of all requests together, v0.13.1 → now ([data](benchmarks/results/2026-12-31-gfx1151-qwen4-load/README.md)):
+
+| Requests | Prose | Code | Edits | Mixed |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 56 → 82 | 74 → 115 | 90 → 192 | 45 → 93 |
+| 4 | 68 → 134 | 70 → 193 | 60 → 245 | 36 → 112 |
+| 8 | 72 → 176 | 73 → 231 | 63 → 252 | 36 → 136 |
+
+- **First token with 8 requests:** 11 to 22 s → 0.2 to 0.7 s (median)
+
+### Faster: one request
+
+Tok/s, v0.13.0 → now, for models that changed by 5% or more:
+
+| Model | GPU | Prompt, 512 tokens | Generation | With drafting |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B `UD-Q4_K_XL` | 8060S | 2,141 → 2,407 | 57.6 → 65.0 | 72.5 → 78.9 |
+| Qwen3.8 Flash-Next `UD-Q4_K_XL` | 8060S | 1,044 → 1,102 | 19.0 → 21.9 | 42.9 → 43.9 |
+| Gemma 4 26B-A4B `UD-Q4_K_XL` | 8060S | 1,896 → 1,898 | 43.0 → 42.9 | 78.6 → 89.5 |
+| Qwen3.8-27B `Q4_K_M`, DFlash2 | 8060S | — | — | 32.0 → 36.2 |
+| Inkling 2 Mini `UD-Q4_K_M` | 8060S | 808 → 810 | 41.1 → 41.1 | 34.7 → 39.6 |
+| Ornith 1.5 35B-A3B `Q4_K_M` | 8060S | 2,075 → 2,063 | 68.3 → 68.4 | 60.2 → 64.6 |
+| Qwen3.6-35B-A3B `UD-Q4_K_M` | 8060S | 1,890 → 1,902 | 60.8 → 60.9 | 66.8 → 70.7 |
+| Qwen4-35B-A3B `UD-Q4_K_XL` | W7900 | 4,147 → 4,092 | 103.0 → 113.5 | 143.4 → 136.3 |
+| Qwen4-35B-A3B `UD-IQ3_XXS` | W7900 | 3,427 → 3,433 | 110.8 → 123.5 | 143.5 → 143.4 |
+
+Slower with drafting on W7900: Ornith 1.5 103.7 → 72.9, Qwen3.8-27B `Q4_K_M` 55.0 → 52.1, and Qwen4's prompts 3,762 → 3,169. [All 8060S results](benchmarks/results/2026-12-31-gfx1151-release/README.md) · [W7900 results](benchmarks/results/2026-12-31-gfx1100-release/README.md)
+
+### New
+
+- **[Images](docs/API.md#images-in-a-conversation):** Qwen4-35B, Flash-Next and Gemma 4 read them in any message, with tools, streaming, sampling and drafts
+- **Image formats:** Qwen4 and Gemma 4 take JPEG, WebP and GIF as well as PNG, in any size
+- **[NemoChonk Flash 422B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md#drafting-and-images):** images and drafting from separate files
+- **NemoChonk images:** encoded 4 times as fast on 8060S
+- **Laguna S 2.1:** full 262,144-token context, up from 4,096
+
+### Drafting by default
+
+- **Qwen4-35B-A3B on 8060S:** DFlash2 for any number of requests, also with sampling (v0.13.1: MTP head, one request)
+- **Qwen4-35B-A3B on W7900:** the MTP head, where the answer is long enough
+- **Qwen3.8-27B:** DFlash2 for up to 4 requests (v0.13.1: one)
+- **Muse Glimmer:** DFlash for one greedy request
+- **NemoChonk on 8060S:** the MTP head for greedy requests, while up to 3 run on Nano or 4 on Flash
+- **Repeated text:** most drafters copy it from the prompt, which speeds up edits
+
+### Fixed
+
+- **Server:** at most 8 answers streamed at once, whatever `--max-active-requests` said
+- **Qwen4 with tools:** text was held back until the whole answer was done
+- **Gemma 4:** text was held back until the whole answer was done
+- **Python:** a script that failed during streaming did not exit
+
+### Changed
+
+- **Turn drafting off:** `"speculative": false` in a request
+
 ## v0.13.1 - 2026-12-29
 
 Tested on Radeon 8060S (`gfx1151`). The NemoChonk fix was tested on Radeon Pro W7900 (`gfx1100`).
