@@ -350,6 +350,33 @@ def test_a_cycle_without_a_draft_worth_a_check_is_a_plain_step():
     assert draft.position == target.runner.position
 
 
+@pytest.mark.parametrize('discrete, scheduled', [(False, 3), (True, 2), (True, 3)])
+def test_single_request_profile_owns_neural_depth_without_limiting_copies(discrete, scheduled):
+    draft = _DraftRunner()
+    draft.gives_probabilities = True
+    observed = []
+    propose = draft.propose_chain
+
+    def capture(*, policy=None, **kwargs):
+        observed.append((kwargs['draft_n_max'], policy))
+        return propose(**kwargs)
+
+    draft.propose_chain = capture
+    provider, target, _ = _provider(draft=draft, runner=_BatchedTargetRunner(), candidate_budget=3)
+    target.speculative_candidate_budget_is_default = True
+    target.mtp_adaptive_depth = discrete
+    steps = provider.iter_generate((1, 2), _request(max_tokens=9))
+    next(steps)
+    steps.send((scheduled, provider.max_drafts))
+    steps.close()
+    assert provider.max_drafts == 7
+    [(depth, policy)] = observed
+    if discrete:
+        assert depth == scheduled and policy is None
+    else:
+        assert (depth, policy.draft_on, policy.check) == (5, 0.8, 0.6)
+
+
 def test_an_explicit_depth_is_not_left_to_the_drafter():
     provider, _, _ = _provider(runner=_BatchedTargetRunner())
     assert provider.max_drafts == provider.candidate_budget
