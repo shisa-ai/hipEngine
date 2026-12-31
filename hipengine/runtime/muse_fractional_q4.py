@@ -89,12 +89,16 @@ class FractionalDrafter(MuseGlimmerDFlashDrafter):
 
     _embedding = FractionalTextSession._embedding
 
-    def _linear(self, x, name, out, rows, inf, outf):
+    def _linear(self, x, name, out, rows, inf, outf,
+                f32_out=False, f32_in=False, *, verifier=None, prepared=False):
+        del f32_out, f32_in, verifier, prepared
         self._product(x, self._ptr(name), out, rows, inf, outf, runtime=self.runtime)
+        return False
 
     _inject_linear = _linear
 
-    def _project_head(self, tokens):
+    def _project_head(self, tokens, *, verifier=None):
+        del verifier
         self._product(self.normed.ptr, self.target_weights.ptr('output.weight'), self.logits_bf16.ptr,
                       tokens, self.config.n_embd, self.vocab_size, runtime=self.runtime)
 

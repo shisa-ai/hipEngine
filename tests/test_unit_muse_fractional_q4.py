@@ -105,3 +105,56 @@ def test_reject_bad_weight_groups(cols):
     with pytest.raises(ValueError, match='group'):
         FractionalQ4(np.zeros((1, cols), np.uint8), np.ones((1, 1), np.float16),
                      np.zeros((1, 1), np.float16))
+
+
+def test_fractional_provider_attaches_drafter_rows_for_prefix_reuse(monkeypatch):
+    from types import SimpleNamespace
+    from hipengine.generation import muse_fractional_q4 as fractional
+    from hipengine.generation.muse_glimmer_dflash import DrafterRows
+    from hipengine.speculative.registry import SpeculativeProviderConfig
+
+    session = SimpleNamespace(
+        prefill_chunk=16,
+        config=SimpleNamespace(),
+        loaded=object(),
+        max_context=64,
+        runtime=object(),
+        align_resume=lambda tokens: int(tokens),
+        held_tokens=(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.uint64)),
+    )
+    target = SimpleNamespace(
+        backend='hip_gfx1100',
+        config=SimpleNamespace(),
+        _ensure_session=lambda: session,
+        prefix_reuse_start=lambda current, prompt: 0,
+    )
+    class FakeDrafter:
+        def __init__(self, *args, **kwargs):
+            self.runtime = object()
+            self.config = SimpleNamespace(sliding_window=8)
+            self.kv_start = 0
+            self.context_length = 64
+            self.truncated = None
+        def kv_rows(self):
+            return []
+        def truncate(self, end):
+            self.truncated = int(end)
+
+    monkeypatch.setattr(
+        'hipengine.loading.muse_fractional_q4._packed_index',
+        lambda path, *, backend: (object(),),
+    )
+    monkeypatch.setattr(
+        'hipengine.loading.muse_fractional_q4.assistant_config',
+        lambda reader, config: SimpleNamespace(block_size=16),
+    )
+    monkeypatch.setattr(
+        'hipengine.runtime.muse_fractional_q4.FractionalDrafter', FakeDrafter)
+    provider = fractional.FractionalProvider(
+        target, SpeculativeProviderConfig(
+            provider='dflash', draft_model='/tmp/draft', candidate_budget=7))
+    drafter = provider._ensure_drafter()
+    assert isinstance(session.drafter_rows, DrafterRows)
+    assert provider._resume(session, drafter, (1, 2, 3)) == 0
+    assert session.drafter_rows.prompt is None
+    assert drafter.truncated == 0

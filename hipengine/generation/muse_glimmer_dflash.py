@@ -238,9 +238,14 @@ class MuseGlimmerDFlashTextProvider:
             reader, dcfg, target_weights=session.loaded,
             backend=self.target.backend, max_context=session.max_context,
         ))
-        session.drafter_rows = DrafterRows(self, self._drafter, session)
+        self._attach_drafter(self._drafter, session)
         self.last_load_seconds = time.perf_counter() - started
         return self._drafter
+
+    def _attach_drafter(self, drafter: Any, session: Any) -> None:
+        """Bind the drafter's KV rows to the target session's prefix reuse."""
+
+        session.drafter_rows = DrafterRows(self, drafter, session)
 
     def _resume(self, session: Any, drafter: Any, prompt_ids: tuple[int, ...]) -> int:
         """Leave the drafter ready for ``prompt_ids`` and return where the prefill starts."""

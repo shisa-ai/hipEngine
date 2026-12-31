@@ -54,6 +54,7 @@ class FractionalGenerator(MuseGlimmerGGUFGenerator):
         self.max_prompt_tokens = self.context_length
         self.tokenizer = _PackedTokenizer(self.model_path, text)
         self.chat_reasoning_parser = MuseGlimmerReasoningParser(self.tokenizer)
+        self._reuse.context = self.context_length
 
     def validate_request(self, request):
         # A bad user-supplied ID is an admission error, not a failed GPU step.
@@ -103,6 +104,7 @@ class FractionalProvider(MuseGlimmerDFlashTextProvider):
                 reader, cfg, target_weights=session.loaded, backend=self.target.backend,
                 max_context=session.max_context, runtime=session.runtime,
             )
+            self._attach_drafter(self._drafter, session)
             self.last_load_seconds = time.perf_counter() - started
         return self._drafter
 
