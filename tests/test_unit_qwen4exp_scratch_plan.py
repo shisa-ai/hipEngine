@@ -36,7 +36,7 @@ def test_context_admission_counts_the_scratch_of_the_chunk():
     from hipengine.loading.qwen4_exp_scratch import qwen4_exp_scratch_breakdown
 
     cfg = config()
-    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, staging_bytes=0)
+    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, alternate_layout_bytes=0, staging_bytes=0)
     kwargs = dict(available_device_bytes=128 << 30, requested_context=4352, resident_capacity=2)
     before = resolve_qwen4_exp_context(residency, **kwargs)
     small = resolve_qwen4_exp_context(residency, prefill_chunk_size=2048, **kwargs)
@@ -73,7 +73,7 @@ def test_auto_context_search_includes_context_scaled_scratch():
     from types import SimpleNamespace
     from hipengine.loading.qwen4_exp_context import resolve_qwen4_exp_context
 
-    residency = SimpleNamespace(config=config(), device_weight_bytes=64 << 30, staging_bytes=0)
+    residency = SimpleNamespace(config=config(), device_weight_bytes=64 << 30, alternate_layout_bytes=0, staging_bytes=0)
     native = resolve_qwen4_exp_context(
         residency, available_device_bytes=128 << 30, resident_capacity=2, prefill_chunk_size=4096)
     available = native.required_bytes - (1 << 30)

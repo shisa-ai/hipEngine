@@ -18,7 +18,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
 from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
     dflash2_grouped_conv, dflash2_selector, dflash2_sliding_attention_f32_bf16, dflash2_window_attention)
 from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
-    dflash_add_bf16, dflash_dense_bf16_to_bf16, dflash_dense_bf16_to_bf16_wmma, dflash_dense_bf16_to_f32_wmma,
+    dflash_add_bf16,
     dflash_head_rmsnorm_rotary_f32, dflash_rmsnorm_bf16, dflash_silu_mul_bf16)
 from hipengine.kernels.registry import resolve
 from hipengine.speculative.dflash2_native import WINDOW_ATTENTION_ROWS, DFlash2NativeDrafter
@@ -148,12 +148,9 @@ class DFlash2BlockBatch:
         o, bs, n = self.owner, self.rows, len(drafters)
         weight = lambda name: o._w(f"layers.{layer}.self_attn.{name}.weight")  # noqa: E731
         common = dict(library=o._lib1, runtime=self.runtime)
-        dflash_dense_bf16_to_f32_wmma(
-            self.conv.ptr, weight("q_proj"), self.q.ptr, n * bs, o.hidden_size, o.q_features, **common)
-        dflash_dense_bf16_to_f32_wmma(
-            self.conv.ptr, weight("k_proj"), self.k.ptr, n * bs, o.hidden_size, o.kv_features, **common)
-        dflash_dense_bf16_to_bf16_wmma(
-            self.conv.ptr, weight("v_proj"), self.v.ptr, n * bs, o.hidden_size, o.kv_features, **common)
+        for part, out, features in (("q", self.q, o.q_features), ("k", self.k, o.kv_features), ("v", self.v, o.kv_features)):
+            o.product(self.conv.ptr, f"layers.{layer}.self_attn.{part}_proj.weight", out.ptr, n * bs, o.hidden_size,
+                      features, f32=part != "v")
         for b, (drafter, (first, context)) in enumerate(zip(drafters, windows, strict=True)):
             keys = drafter.ctx_k[layer].ptr + first * o.kv_features * 4
             values = drafter.ctx_v[layer].ptr + first * o.kv_features * 2
@@ -188,8 +185,8 @@ class DFlash2BlockBatch:
 
             base = o._w(f"{name}{part}_conv.base_kernel")
             dflash_rmsnorm_bf16(source.ptr, o._w(f"{name}{norm}.weight"), self.norm.ptr, rows, hidden, eps=o.eps, **common)
-            dflash_dense_bf16_to_bf16(self.norm.ptr, o._w(f"{name}{part}_conv.kernel_projection.weight"),
-                                      self.conv_proj.ptr, rows, hidden, o.conv_proj_features, **common)
+            o._dense_bf16(self.norm.ptr, f"{name}{part}_conv.kernel_projection.weight", self.conv_proj.ptr, rows,
+                          o.conv_proj_features)
             self._convolve(n, self.norm.ptr, base, self.conv.ptr, finish=False)
             inner()
             self._convolve(n, result.ptr, base, self.finish.ptr, finish=True)

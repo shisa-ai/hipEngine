@@ -82,6 +82,7 @@ from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.qwen4_exp_runner import (
     _SMALL_BLOCK, Qwen4ExpGDNScratch, _gdn_verify_inputs_kernel, try_qwen4_exp_gdn_coeff_pair,
 )
+from hipengine.runtime.gguf_few_rows import launch_few_rows
 from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE, overlap_next
 
 # The indexed recurrence owner is compiled for this head geometry only; the
@@ -447,6 +448,13 @@ def run_qwen4_exp_batch_gdn_input_projections(
 ) -> None:
     """Project ``qkv``/``gate``/``alpha``/``beta`` for every row (stateless)."""
 
+    if launch_few_rows(
+        ((weights["attn_qkv"], scratch.qkv.ptr, plan.qkv_width), (weights["attn_gate"], scratch.gate.ptr, plan.core_width),
+         (weights["ssm_alpha"], scratch.alpha.ptr, state.num_v_heads),
+         (weights["ssm_beta"], scratch.beta.ptr, state.num_v_heads)),
+        mixed_ptr, rows=plan.rows, width=hidden, stream=stream, runtime=plan.runtime,
+    ):
+        return
     single = plan.rows == 1
     if AR_CAPTURE.get() if single else _SMALL_BLOCK.get():
         fused = _gdn_verify_inputs_kernel(
@@ -565,6 +573,10 @@ def run_qwen4_exp_batch_gdn_output_projection(
 ) -> DeviceBuffer:
     """Project the gated recurrence output back to ``hidden`` (stateless)."""
 
+    # The recurrence has read ``qkv``, so its place is free.
+    if launch_few_rows(((weights["ssm_out"], scratch.output.ptr, hidden),), scratch.core.ptr, rows=plan.rows,
+                       width=plan.core_width, spare_ptr=scratch.qkv.ptr, stream=stream, runtime=plan.runtime):
+        return scratch.output
     launch_gguf_linear(
         weights["ssm_out"],
         scratch.core.ptr,

@@ -53,7 +53,7 @@ def attention_supports(dim):
 
 
 def attention_scratch_bytes(tokens, heads, dim):
-    return 2 * heads * ((dim + 15) // 16 * 16) * (2 * tokens + (tokens + 15) // 16 * 16)
+    return 2 * heads * ((dim + 15) // 16 * 16) * (tokens + (tokens + 15) // 16 * 16)
 
 
 def vision_attention(q, k, v, out, scratch, tokens, heads, dim, *, runtime=None, stream=0, arch="gfx1151"):

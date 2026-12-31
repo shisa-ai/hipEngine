@@ -62,7 +62,7 @@ def test_the_first_fit_wins_and_then_the_longest_context() -> None:
 
 def test_int8_and_the_drafter_change_what_is_admitted() -> None:
     cfg = config()
-    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, staging_bytes=0)
+    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, alternate_layout_bytes=0, staging_bytes=0)
     kwargs = dict(available_device_bytes=1 << 40, requested_context=65536, prefill_chunk_size=512)
     bf16 = resolve_qwen4_exp_context(residency, **kwargs)
     int8 = resolve_qwen4_exp_context(residency, kv_storage=INT8, **kwargs)

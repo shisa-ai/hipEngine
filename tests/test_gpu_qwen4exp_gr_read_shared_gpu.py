@@ -93,16 +93,23 @@ def occupied(runtime, folder, ordinary):
         runtime.host_free(host)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4])
-def test_the_read_finishes_beside_other_work(rows, tmp_path, monkeypatch):
+@pytest.mark.parametrize("one_launch,rows", [(False, 1), (False, 2), (False, 4), (True, 1), (True, 4), (True, 8)])
+def test_the_read_finishes_beside_other_work(one_launch, rows, tmp_path, monkeypatch):
     from contextvars import ContextVar
 
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_host_to_device, free, host_array_ptr, malloc
     from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+    from hipengine.kernels.registry import resolve
     from hipengine.runtime import qwen4_exp_runner as runner
+    from hipengine.runtime.gguf_few_rows import few_rows
 
     register_qwen4_exp_kernels()
+    backend, launches = "hip_gfx1151" if one_launch else "hip_gfx1100", []
+    mixer = runner.resolve(backend="hip_gfx1151", layer="gr_mixer", quant="gguf_q8_0",
+                           variant=runner.qwen4_exp_mixer.MIXER_VARIANT)
+    monkeypatch.setattr(runner, "resolve", lambda **key: (
+        (lambda *a, **k: (launches.append(key), mixer(*a, **k))) if key["layer"] == "gr_mixer" else resolve(**key)))
     monkeypatch.setattr(runner, "_VERIFY_GR_DECODE_ROWS", ContextVar("verify", default=rows > 1))  # As when drafts are checked.
     runtime, rng, width = get_hip_runtime(), np.random.default_rng(rows), BRANCHES * HIDDEN
     buffers, scratch = [], None
@@ -115,7 +122,7 @@ def test_the_read_finishes_beside_other_work(rows, tmp_path, monkeypatch):
 
     def weight(kind, array):
         raw = SimpleNamespace(tensor=put(array))
-        return SimpleNamespace(backend="hip_gfx1100", spec=SimpleNamespace(quant_key=kind), allocations={"raw": raw},
+        return SimpleNamespace(backend=backend, spec=SimpleNamespace(quant_key=kind), allocations={"raw": raw},
                                allocation=lambda name=None: raw)
 
     try:
@@ -131,10 +138,15 @@ def test_the_read_finishes_beside_other_work(rows, tmp_path, monkeypatch):
                 following.ptr, norm.ptr, down, up, inject, scratch, rows=rows, branches=BRANCHES, hidden=HIDDEN, low_rank=RANK,
                 pending_write=(source.ptr, block.ptr, logits.ptr, False), stream=stream, runtime=runtime)
 
-        read(0)  # Builds the kernels.
+        def everything(stream):
+            with few_rows(one_launch):
+                read(stream)
+
+        everything(0)  # Builds the kernels.
+        assert bool(launches) is one_launch
         runtime.device_synchronize()
         with occupied(runtime, tmp_path, lambda to: runtime.memset_async(logits.ptr, 0, logits.nbytes, to)) as (stream, finished, holds):
-            read(stream)
+            everything(stream)
             finishes = done(finished)  # It takes less than a millisecond.
             assert holds(), "the other work ended, so this shows nothing"
         assert finishes, "the read waits for work that has nothing to do with it"

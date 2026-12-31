@@ -110,22 +110,31 @@ def main() -> None:
             pixels = np.random.default_rng(0).integers(0, 256, (1540, 1540, 3), dtype=np.uint8)
             tower, spent = generator._ensure_vision_runner(), []
             encode = tower.encode
+            reuse = getattr(generator, "_reuse", None)
 
             def timed(*image, **options):
                 started = time.perf_counter()
-                rows = encode(*image, **options)
-                spent.append(time.perf_counter() - started)
-                return rows
+                try:
+                    return encode(*image, **options)
+                finally:
+                    spent.append(time.perf_counter() - started)
+
+            def evictions() -> int:
+                counts = getattr(reuse, "counts", None)
+                return int(counts.get("evictions", 0)) if isinstance(counts, dict) else 0
 
             tower.encode = timed
             for height, width in ((448, 560), (448, 560), (896, 896), (896, 896), (1540, 1540), (1540, 1540)):
                 spent.clear()
+                evicted = evictions()
                 started = time.perf_counter()  # The first one of a size also allocates.
                 output = llm.generate_multimodal_detailed(
                     "?", pixels[:height, :width], SamplingParams(temperature=0, max_tokens=1))
                 first = time.perf_counter() - started
+                evicted = evictions() - evicted
                 pixels = np.roll(pixels, 1, 0)
                 print(f"image {height}x{width}, first token: {first:.2f} s, encoder {sum(spent):.2f} s, "
+                      f"retries {max(0, len(spent) - 1)}, evictions {evicted}, "
                       f"the rest for {output.prompt_tokens} prompt tokens {first - sum(spent):.2f} s {sensors()}", flush=True)
     finally:
         llm.close()

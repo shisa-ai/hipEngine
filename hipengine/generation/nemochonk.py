@@ -370,7 +370,8 @@ class NemochonkGenerator:
 
         def encode(image: PromptImage) -> np.ndarray:
             vision = self._ensure_vision_runner()
-            return vision.encode(preprocess_nemochonk_image(image.pixels, self.spec.vision), request=request())
+            prepared = preprocess_nemochonk_image(image.pixels, self.spec.vision)
+            return self._reuse.with_room(lambda: vision.encode(prepared, request=request()))
 
         return ImageRows(images, encode, self.spec.hidden_size, self._recent_images)
 

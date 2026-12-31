@@ -90,6 +90,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     split_qsa_fits,
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.runtime.gguf_few_rows import launch_few_rows
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_F32,
@@ -667,11 +668,19 @@ def run_qwen4_exp_batch_qsa_input_projections(
 
     active_runtime, count = plan.runtime, plan.rows
     q_width, kv_width = plan.q_width, plan.kv_width
-    for slot, output, out_features in (
+    products = (
         ("attn_q", scratch.q_projected, q_width * 2),
         ("attn_k", scratch.key_projected, kv_width),
         ("attn_v", scratch.value_projected, kv_width),
-    ):
+    )
+    # All three in one launch, or the two small ones. The gated context is not there yet, so its place is free.
+    for some in (products, products[1:]):
+        if launch_few_rows([(weights.projections[slot], output.ptr, features) for slot, output, features in some],
+                           mixed_ptr, rows=count, width=hidden, spare_ptr=scratch.gated.ptr, stream=stream,
+                           runtime=active_runtime):
+            products = products[:-len(some)]
+            break
+    for slot, output, out_features in products:
         launch_gguf_linear(
             weights.projections[slot],
             mixed_ptr,
@@ -964,6 +973,10 @@ def run_qwen4_exp_batch_qsa_output_projection(
     """Project the gated attention context back to ``hidden`` (stateless)."""
 
     active_runtime, count, q_width = plan.runtime, plan.rows, plan.q_width
+    # The gate has read ``q_projected``, so its place is free.
+    if launch_few_rows(((weights.projections["attn_output"], scratch.output.ptr, hidden),), scratch.gated.ptr, rows=count,
+                       width=q_width, spare_ptr=scratch.q_projected.ptr, stream=stream, runtime=active_runtime):
+        return scratch.output
     launch_gguf_linear(
         weights.projections["attn_output"],
         scratch.gated.ptr,

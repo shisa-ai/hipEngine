@@ -103,6 +103,19 @@ class CycleCosts:
         return self.fixed + self.request * requests + min(rows, self.even) + self.further * max(0.0, rows - self.even)
 
 
+@dataclass(frozen=True)
+class MeasuredCosts:
+    """The same from measured passes: ``rows`` has pairs of a number of rows and its cost, straight lines between them."""
+
+    request: float
+    rows: tuple[tuple[float, float], ...]
+
+    def check(self, requests: int, rows: float) -> float:
+        after = next((i for i, (count, _) in enumerate(self.rows) if rows <= count), len(self.rows) - 1)
+        (low, below), (high, above) = self.rows[max(1, after) - 1:max(1, after) + 1]
+        return self.request * requests + below + (above - below) * (rows - low) / (high - low)
+
+
 class DraftPace:
     """What the drafts of one request yield and cost.
 
@@ -164,20 +177,20 @@ MARGIN = 0.1
 
 def worth_drafting(
     expected: Sequence[tuple[float, float, float]], *, requests: int, check: Callable[[float], float],
-    most: float = math.inf,
+    most: float = math.inf, price: Callable[[int], float] | None = None,
 ) -> list[bool]:
     """Which requests should draft, so that the product of the speeds of all ``requests`` is the highest.
 
     ``expected`` holds for each request that could draft how many tokens are accepted, how many rows are checked
     for them, and what the draft costs. ``check`` is the cost of a pass by the rows it has for drafts, ``most`` at
-    most. The cost falls on everybody. For one request this is the most tokens per time. Of several, those with easy text have to gain
+    most. With ``price`` a draft costs what that says for the number of requests that draft. The cost falls on everybody. For one request this is the most tokens per time. Of several, those with easy text have to gain
     more than they take from the others.
     """
 
     order = sorted(range(len(expected)), key=lambda i: -math.log1p(expected[i][0]) / (expected[i][1] + expected[i][2]))
     best, best_gain, rows, cost, plain = 0, 0.0, 0.0, 0.0, check(0.0)
     for count, i in enumerate(order, 1):
-        rows, cost = rows + expected[i][1], cost + expected[i][2]
+        rows, cost = rows + expected[i][1], cost + expected[i][2] if price is None else count * price(count)
         room = min(1.0, most / rows) if rows else 1.0  # They share the rows that there are.
         own = sum(math.log1p(room * expected[j][0]) for j in order[:count])
         gain = own - requests * (math.log((check(min(rows, most)) + cost) / plain) + MARGIN)

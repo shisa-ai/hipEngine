@@ -33,7 +33,9 @@ def test_qwen4_exp_residency_defers_only_ple_and_keeps_one_device_layout() -> No
     assert plan.raw_payload_bytes == sum(ref.tensor.nbytes for ref in model_map.tensor_refs)
     assert plan.device_weight_bytes == plan.raw_payload_bytes - plan.ple_mmap_bytes
     assert plan.replacement_payload_bytes == 0
-    assert plan.alternate_layout_bytes == 0
+    routers = [spec for spec in plan.device_specs if spec.slot_path.endswith(".router")]
+    assert len(routers) == model_map.config.block_count
+    assert plan.alternate_layout_bytes == sum(spec.source.nbytes for spec in routers) // 2  # Their BF16 copies.
     assert plan.staging_buffer_count == 2
     assert plan.staging_row_capacity == 64
     assert plan.staging_bytes == 2 * 64 * 160 * 4

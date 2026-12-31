@@ -146,6 +146,14 @@ class HipRuntime:
         ptr = ctypes.c_void_p()
         while True:
             result = self.library.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes))
+            if int(result) == HIP_SUCCESS:
+                return 0 if ptr.value is None else int(ptr.value)
+            # A failed hipMalloc leaves HIP's sticky last error set; compiled
+            # launchers return hipGetLastError(), so a handled shortage would
+            # otherwise fail the next kernel launch on another allocation.
+            clear = getattr(self.library, "hipGetLastError", None)
+            if callable(clear):
+                clear()
             if int(result) != HIP_ERROR_OUT_OF_MEMORY or not any(
                     reclaim() for reclaim in tuple(self.reclaimers)):
                 break
