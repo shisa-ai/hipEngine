@@ -116,7 +116,7 @@ Except for Laguna, these runs use 512 input tokens and 128 decode steps.
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **1158.7** | **35.5** | — |
 | Muse Glimmer 1.5 30B | [Native INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | **971.3** | **31.2** | — |
 | NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1234.3** | **96.5** | 140.6 |
-| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2058.5** | **91.0** | 72.9 |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2093.3** | **91.5** | 115.3 |
 | Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2076.0** | **91.1** | — |
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2679.7** | **93.3** | — |
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2455.5** | **106.2** | 120.5 |

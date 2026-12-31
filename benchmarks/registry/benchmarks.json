@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "superseded": {
+    "2026-12-31-gfx1100-release-ornith": "2026-12-31-gfx1100-bulk-ornith",
+    "2026-12-31-gfx1100-release-ornith-mtp": "2026-12-31-gfx1100-bulk-ornith-mtp",
     "2026-12-20-gfx1151-release-dense": "2026-12-22-gfx1151-release-dense",
     "2026-12-20-gfx1151-release-flash": "2026-12-22-gfx1151-release-flash",
     "2026-12-20-gfx1151-release-gemma": "2026-12-22-gfx1151-release-gemma",

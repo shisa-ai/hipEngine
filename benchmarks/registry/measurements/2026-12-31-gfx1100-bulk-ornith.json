@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1100-bulk/rates.json",
+  "artifact_key": "ornith",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "ornith",
+    "/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf",
+    "ornith.json"
+  ],
+  "commit": "3fc7f23e79c42d2105f0ba03e670b29687f2f6d6",
+  "family": "ornith",
+  "host": "gfx1100",
+  "id": "2026-12-31-gfx1100-bulk-ornith",
+  "measured_at": "2026-12-31",
+  "model": "Ornith 1.5 35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/ornith*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/kernels/**/*ornith*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 91.86850403683468,
+      "median": 91.45862907208829,
+      "min": 91.22770087165416,
+      "relative_stdev": 0.002106626820313625
+    },
+    "prefill_tok_s": {
+      "max": 2123.588927401016,
+      "median": 2093.3348045751695,
+      "min": 2075.773307281348,
+      "relative_stdev": 0.007188571364150386
+    },
+    "wall_s": {
+      "max": 1.64939332799986,
+      "median": 1.6435687050106935,
+      "min": 1.6354679570067674,
+      "relative_stdev": 0.0026039641496235786
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
