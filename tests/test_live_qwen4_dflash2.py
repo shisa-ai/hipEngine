@@ -16,7 +16,7 @@ def test_dflash2_owner_reuse(hip_test_target_arch, monkeypatch):
                      max_active_requests=1, prefix_cache='off', draft_model=sidecar,
                      speculative_provider='qwen4_exp_dflash2')) as llm:
         prompt = 'Continue the list of numbers: 1, 2, 3, 4, 5, 6,'
-        params = SamplingParams(max_tokens=33, temperature=0, ignore_eos=True, speculative_mtp=True)
+        params = SamplingParams(max_tokens=97, temperature=0, ignore_eos=True, speculative_mtp=True)
 
         def run():
             chunks = list(llm.stream_speculative_mtp_detailed(prompt, params))

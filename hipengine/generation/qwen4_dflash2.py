@@ -15,7 +15,7 @@ from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import WINDOW_DENSE_VARIANT
 from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_wave_rows
 from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
-from hipengine.kernels.registry import resolve
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.runtime.qwen4_exp_batch_check import CHAIN_ROWS
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
@@ -69,10 +69,13 @@ class MixedTaps(dict):
 def narrow_products(backend):
     """The products of up to eight rows for ``DFlash2NativeDrafter``, or None where the backend has none."""
 
-    products = {form: resolve(backend=backend, layer='linear', quant='gguf_q8_0',
-                              variant=gguf_q8_0_wave_rows.variant(form), missing='none')
-                for form in ('bf16_f32', 'bf16_bf16')}
-    return products if all(products.values()) else None
+    products = {}
+    for form in ('bf16_f32', 'bf16_bf16'):
+        key = KernelKey(backend, 'linear', 'gguf_q8_0', gguf_q8_0_wave_rows.variant(form))
+        if not is_registered(key):
+            return None
+        products[form] = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+    return products
 
 
 class Qwen4DFlash2Draft:
