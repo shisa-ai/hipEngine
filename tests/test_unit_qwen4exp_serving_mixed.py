@@ -161,6 +161,7 @@ def _cycle_fixture(*, truth=(12, 29, 31, 18), ar_max_tokens=8, policy=None, room
     from hipengine.generation.registry import GenerationRequest
 
     generator = make_generator()
+    generator.backend = 'hip_gfx1100'  # Where a request that rests gives up its drafter.
     rows = [_Qwen4ExpServingRow(i, i - 1, GenerationRequest(prompts=((1, 2),), max_tokens=8,
                                 temperature=0.0, top_p=1.0, ignore_eos=True), (1, 2), 0.0) for i in (1, 2)]
     for row in rows:
@@ -235,6 +236,20 @@ def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
     assert row.draft is None and row.drafts is None
     assert f.draft in f.native._available_drafts
     assert row.next_result.token_id == 99 and row.mtp_rest_streak == 0
+
+
+def test_a_backend_that_does_not_say_so_lets_a_resting_request_keep_its_drafter():
+    """Prose may turn into code, and without the target's rows of the time between a drafter cannot go on."""
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.native.generator.backend = 'hip_gfx1151'
+    f.draft.likely = 0.1
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.rows[0].drafts.pace._seen, f.rows[0].drafts.pace._rows, f.rows[0].drafts.pace._cost = 100, 300, 300
+    f.rows[0].mtp_rest_streak = 50
+    f.native._execute_mixed_cycle(f.plan)
+    assert f.rows[0].mixed_mtp and f.rows[0].draft is f.draft and f.rows[0].mtp_rest_streak == 51
 
 
 def test_switching_to_plain_keeps_detailed_speculative_accounting():

@@ -1001,6 +1001,7 @@ condition. Reachability is stated against the two in-scope artifacts: Qwen3.8-27
 | `GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE` | `{}` | existing selected T16 decode owner | declined; requires gfx1151 selected-shape gate |
 | `GGUF_Q8_T16_DUAL_SPLIT_THREADS_BY_SHAPE` | `{}` | reference 128-thread split owner | declined; the gfx1100 SSM rows1-4 gate does not qualify gfx1151 |
 | `GGUF_AUTO_MTP_DRAFT_COSTS` | absent → `None` | no break-even filter; gfx1151 keeps automatic drafting | N/A |
+| `GGUF_AUTO_MTP_RESTS_BEFORE_PLAIN` | absent → `None` | a request that rests keeps its drafter: answers that go from prose to code ran at 64 instead of 98 to 129 tok/s with the switch | rejected |
 
 The September 13 UD integration adds seven names above, bringing the
 gfx1100-only live-read inventory to 25. **Update, 2026-09-24 (campaign

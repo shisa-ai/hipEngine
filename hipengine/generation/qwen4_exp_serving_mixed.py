@@ -17,6 +17,7 @@ from hipengine.generation.qwen4_exp_request_drafts import (
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.generation.row_scores import RowScores, draw_temperatures
 from hipengine.generation.speculative_failure import has_device_fault
+from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.speculative import (
     AcceptResult, ProviderAttachment, ProviderCatchupMode, SpecCycleResult,
@@ -286,6 +287,16 @@ class Qwen4ExpServingMixed:
                 entry.candidates = tuple(entry.offer.tokens[:count])
         return entries, ar_tokens, ar_finishes
 
+    def _gives_up_drafts(self, row) -> bool:
+        """Whether a request that rests goes on without a drafter for good. It cannot come back: the drafter misses the rows."""
+
+        try:
+            rests = backend_package_capability(
+                str(getattr(self.generator, "backend", None)), "GGUF_AUTO_MTP_RESTS_BEFORE_PLAIN", None)
+        except ValueError:
+            return False
+        return rests is not None and getattr(row, "mtp_rest_streak", 0) >= rests
+
     def _mixed_native_sampling_eligible(self, row, batch) -> bool:
         """Whether a mixed MTP row can draw target rows on the native sampler."""
 
@@ -499,9 +510,9 @@ class Qwen4ExpServingMixed:
             if row.mixed_mtp and entry is not None:
                 resting = not entry.candidates and row.drafts is not None and row.drafts.resting
                 row.mtp_rest_streak = getattr(row, "mtp_rest_streak", 0) + 1 if resting else 0
-        # An automatic request that has rested for a while is better served by
-        # the plain AR path: it stops paying hidden capture, draft bookkeeping
-        # and verify rows. Consume its last committed token once so the plain
+        # Where the backend says so, an automatic request that has rested for a
+        # while goes over to the plain AR path: it stops paying hidden capture,
+        # draft bookkeeping and verify rows. Consume its last committed token once so the plain
         # path has a fresh next_result, then release the draft owner. Explicit
         # MTP requests never take this fallback.
         switched = []
@@ -512,8 +523,8 @@ class Qwen4ExpServingMixed:
                 and width == 1
                 and row.mixed_mtp
                 and entry is not None
-                and getattr(row, "mtp_rest_streak", 0) >= 2
                 and bool(getattr(row.request, "speculative_mtp_automatic", False))
+                and self._gives_up_drafts(row)
                 and row.generated_ids
                 and self._finish(row) is None
             ):
