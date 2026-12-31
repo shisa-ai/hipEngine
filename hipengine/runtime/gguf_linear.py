@@ -4105,14 +4105,11 @@ def _rowtile_dispatch(
     if dispatch.abi != "raw" or block is None:
         return dispatch
     variant = dispatch.key.variant
-    if variant in _ROWTILE_SUPPORTED_PREFILL_VARIANTS:
-        rowtile_variant = "rowtile_" + variant[len("prefill_") :]
-    elif variant == "pack8_gemv_f32_f32_out":
-        rowtile_variant = "rowtile_f32_f32_out"
-    else:
+    if variant not in _ROWTILE_SUPPORTED_PREFILL_VARIANTS:
         return dispatch
     if in_features % block != 0:
         return dispatch
+    rowtile_variant = "rowtile_" + variant[len("prefill_") :]
     return GGUFLinearDispatch(
         KernelKey(
             dispatch.key.backend,
