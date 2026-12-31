@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 from collections import Counter, deque
 from collections.abc import Mapping
@@ -682,6 +683,8 @@ class EngineService:
         return tuple(EngineServiceHandle(self, state) for state in states)
 
     def cancel(self, service_request_id: int, *, reason: str = "cancel") -> bool:
+        if sys.is_finalizing():
+            return False  # A stream that is dropped as Python exits: the driver, a daemon thread, runs no more.
         # Publish intent immediately; only the driver may reclaim or complete a
         # row. Runtime checkpoints can observe intent while poll is still busy.
         state = self._states_by_service_id.get(int(service_request_id))
