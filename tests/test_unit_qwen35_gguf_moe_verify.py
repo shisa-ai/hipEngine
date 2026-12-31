@@ -50,8 +50,9 @@ def _schedule(monkeypatch, layer, start, rows, *, backend="hip_gfx1151", storage
 
 @pytest.mark.parametrize("layer", [LINEAR_ATTENTION, FULL_ATTENTION])
 @pytest.mark.parametrize("start,rows", [(1016, 8), (1024, 8), (1541, 3), (4100, 2)])
-def test_native_moe_verify_stages_projections_but_keeps_each_rows_state(monkeypatch, layer, start, rows):
-    calls, views, journal, snapshot = _schedule(monkeypatch, layer, start, rows)
+@pytest.mark.parametrize("backend", ["hip_gfx1151", "hip_gfx1100"])
+def test_native_moe_verify_stages_projections_but_keeps_each_rows_state(monkeypatch, layer, start, rows, backend):
+    calls, views, journal, snapshot = _schedule(monkeypatch, layer, start, rows, backend=backend)
     assert [name for name, _ in calls] == ["linear" if layer == LINEAR_ATTENTION else "full", "ffn"]
     assert [args["rows"] for _, args in calls] == [rows, rows]
     staged = calls[0][1]
@@ -78,7 +79,7 @@ def test_strict_moe_verify_keeps_the_serial_reference(monkeypatch, layer):
 @pytest.mark.parametrize("layer", [LINEAR_ATTENTION, FULL_ATTENTION])
 @pytest.mark.parametrize("start,rows,options", [
     (1015, 8, {}), (300, 3, {}), (1024, 1, {}), (1541, 9, {}),
-    (1024, 8, {"backend": "hip_gfx1100"}), (1024, 8, {"fp16": True}),
+    (1024, 8, {"backend": "cuda_sm120a"}), (1024, 8, {"fp16": True}),
     (1024, 8, {"storage": DType.INT8}), (1024, 8, {"storage": None}),
 ])
 def test_other_moe_verifiers_keep_scalar_attention_and_bulk_ffn(monkeypatch, layer, start, rows, options):

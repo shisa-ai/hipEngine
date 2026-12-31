@@ -12,7 +12,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-MODEL = Path("/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+_NAME = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+MODEL = next((path for folder in ("", "Qwen3.6-35B-A3B-MTP-GGUF")
+              if (path := Path("/models/gguf", folder, _NAME)).exists()), Path("/models/gguf", _NAME))
 pytestmark = pytest.mark.skipif(not MODEL.exists(), reason=f"local GGUF fixture not found: {MODEL}")
 
 SEED = [1, 2, 13, 14, 198, 264, 374, 11, 323, 279, 304, 369, 429, 1, 13, 198]
@@ -113,6 +115,7 @@ def test_block_verify_goes_on_past_1024_tokens(hip_test_target_arch: str) -> Non
                 assert got_token == int(logits[row].argmax())
                 if got_token == want_token:
                     continue
+                assert hip_test_target_arch == "gfx1100", (start, row, got_token, want_token)
                 # Bulk prefill on gfx1100 uses F16 WMMA flash attention while
                 # serial-exact uses BF16 decode. A near-tie logit can flip; a
                 # wrong route shows up as a large margin, not a sub-0.5 gap.
