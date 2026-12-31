@@ -184,6 +184,12 @@ Deeper references, read when the stage calls for it:
     --output-format csv -d /tmp/trace -- python3 <workload>
   ```
   Add `--hip-runtime-trace` to see graph launches, copies and host gaps.
+- **gfx1151 shares a power and thermal budget between CPU and GPU.** Two
+  kernels can tie in isolation but differ under sustained load if one path
+  needs more CPU work (for example, busy-waiting or submitting launches).
+  Compare warmed runs in alternating order with the same background load.
+  Check CPU use alongside GPU clocks, power and temperature where available.
+  Confirm the ranking end to end without the profiler, which adds CPU work.
 - **Host wrappers:** use the committed gfx1151 and W7900 wrappers for anything
   that ends up in `benchmarks/README.md`. Host, queue-policy and harness
   details are in
