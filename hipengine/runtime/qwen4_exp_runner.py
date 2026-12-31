@@ -55,6 +55,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_batch_spans,
     qwen35_write_paged_kv_f32_spans,
 )
+from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn_heads import GDN_HEADS_VARIANT
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
     qsa_kernel_supports_gate_fusion,
@@ -11769,7 +11770,14 @@ def run_qwen4_exp_gdn_token_mixer(
                         state_rows_kwargs["prefixes_only"] = True
                         captured.add("recurrence")
                 owner = _LOOM_PREFILL.get()
-                if (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
+                per_head = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate', 'f32_state',
+                                     GDN_HEADS_VARIANT)
+                if (tile16_variant == 'qwen4exp_gdn_rowsplit_prefill' and not state_rows_capture
+                        and gate_type == 'sigmoid' and head_dim == 128 and is_registered(per_head)):
+                    # The arithmetic of the row-split owner, with the output stage in the same launch.
+                    tile16 = resolve(backend=per_head.backend, layer=per_head.layer, quant=per_head.quant,
+                                     variant=per_head.variant)
+                elif (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
                         and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
                         and loom_gdn.supports(rows, num_k_heads, num_v_heads, head_dim)):
                     key = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate',
