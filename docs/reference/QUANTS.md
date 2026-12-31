@@ -80,16 +80,19 @@ measured per file in [`UD-QUANTS.md`](../campaigns/UD-QUANTS.md).
 | `F32`, `BF16` | Native | Norm/router/dense weights and unquantized fallback |
 | `Q8_0` | Native | Dense, shared-expert, embedding/head, and selected-MoE routes |
 | `Q4_K`, `Q5_K`, `Q6_K` | Native | Dense and selected-MoE routes; raw and replacement layouts |
-| `IQ3_XXS`, `IQ4_XS` | Native, selected-MoE focused | Routed expert gate/up/down; Laguna uses these only in rank-3 expert tensors |
-| `Q3_K` | Native selected-MoE | Implemented for Qwen NextN, but absent from the Laguna S 2.1 files |
-| `IQ4_NL`, `MXFP4` | CPU dequant only | No retained native compressed execution kernel |
-| `IQ1_S`, `IQ1_M` | Layout only | CPU dequant and native execution missing |
-| `IQ2_XS` | Native selected decode/prefill + CPU dequant | Laguna K=3072,N=1024 gate/up primitives are exact; full model validation remains open |
-| `IQ2_XXS`, `IQ2_S` | Layout only | CPU dequant and native execution missing |
-| `IQ3_S` | Layout only | CPU dequant and native execution missing |
+| `IQ3_XXS`, `IQ4_XS` | Native | Dense raw IQ linear/embedding routes and selected-MoE routes |
+| `Q3_K` | Native | Dense raw IQ linear/embedding routes and Qwen NextN |
+| `IQ4_NL` | Native | Dense raw IQ linear route; CPU dequant |
+| `MXFP4` | CPU dequant only | No retained native compressed execution kernel |
+| `IQ1_S` | Layout only | CPU dequant and native execution missing |
+| `IQ1_M` | Native | Dense raw IQ linear/embedding routes on gfx1100/gfx1151; CPU dequant |
+| `IQ2_XS` | Native | Dense raw IQ linear routes, Laguna selected decode/prefill, CPU dequant |
+| `IQ2_XXS` | Native | Dense raw IQ linear/embedding routes on gfx1100/gfx1151; CPU dequant |
+| `IQ2_S` | Native | Dense raw IQ linear route; CPU dequant |
+| `IQ3_S` | Native | Dense raw IQ linear route; CPU dequant |
 
 The `IQ4_NL` values embedded in the `IQ4_XS` implementation are its codebook;
-they are not a standalone `IQ4_NL` kernel.
+the standalone `IQ4_NL` dense kernel uses the same values.
 
 ## Qwen3.5 quality reference
 

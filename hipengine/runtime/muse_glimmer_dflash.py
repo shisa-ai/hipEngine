@@ -57,7 +57,12 @@ from hipengine.loading.muse_glimmer_gguf import (
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_exact_rows
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.runtime.muse_glimmer import UniformVerifier, _rope_tables_neox
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import iq_dense_mmq_session
+from hipengine.runtime.muse_glimmer import (
+    UniformVerifier,
+    _dense_iq_policy_present,
+    _rope_tables_neox,
+)
 
 _RAW_QUANT_KEYS = RAW_QUANT_KEYS
 
@@ -711,11 +716,15 @@ class MuseGlimmerDFlashDrafter:
                 self.logits_bf16.ptr, tokens, h, self.vocab_size, runtime=rt,
             )
         else:
-            launch_gguf_linear_exact_rows(
-                head_weight, self.normed.ptr,
-                self.logits_bf16.ptr, tokens, h, self.vocab_size,
-                output_dtype="bf16", backend=self.backend, runtime=rt,
-            )
+            # Bind the dense-IQ execution owner so an IQ target head takes the
+            # local32 decode owner and its bit-identical rows sibling instead
+            # of one strict GEMV per draft row.
+            with iq_dense_mmq_session(_dense_iq_policy_present(self.backend)):
+                launch_gguf_linear_exact_rows(
+                    head_weight, self.normed.ptr,
+                    self.logits_bf16.ptr, tokens, h, self.vocab_size,
+                    output_dtype="bf16", backend=self.backend, runtime=rt,
+                )
 
     def _copy_logits(self, tokens: int) -> np.ndarray:
         copy_device_to_host(

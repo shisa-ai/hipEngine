@@ -26,6 +26,8 @@ namespace {
 #include "gguf_iq_dense_tables.h"
 #include "gguf_iq2_xs_dense_table.h"
 #include "gguf_iq3_s_grid.h"
+#include "gguf_iq2_xxs_table.h"
+#include "gguf_iq1_m_table.h"
 
 using half_t = _Float16;
 typedef half_t __attribute__((ext_vector_type(16))) half16_t;
@@ -91,11 +93,51 @@ __device__ inline int iq_sign_bits(int i) { return i | ((__popc(i) & 1) << 7); }
 __device__ inline float iq2_xs_magnitude(int code) {
   return float((0x2B2B1908u >> (8 * code)) & 0xffu);
 }
+__device__ inline uint16_t iq1_m_sc(const uint8_t* b, int idx) {
+  const int o = 48 + 2 * idx;
+  return uint16_t(b[o]) | (uint16_t(b[o + 1]) << 8);
+}
+__device__ inline float iq1_m_d(const uint8_t* b) {
+  const uint16_t sc0 = iq1_m_sc(b, 0);
+  const uint16_t sc1 = iq1_m_sc(b, 1);
+  const uint16_t sc2 = iq1_m_sc(b, 2);
+  const uint16_t sc3 = iq1_m_sc(b, 3);
+  const uint16_t bits = uint16_t((sc0 >> 12) | ((sc1 >> 8) & 0x00f0)
+      | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+  union { uint16_t u; _Float16 h; } v;
+  v.u = bits;
+  return float(v.h);
+}
+__device__ inline float iq2_xxs_weight(const uint8_t* b, int k) {
+  const int g = k >> 5, j = k & 31, l = j >> 3;
+  const int index = b[2 + 8 * g + l];
+  const uint8_t* p = b + 2 + 8 * g + 4;
+  const uint32_t aux = uint32_t(p[0]) | (uint32_t(p[1]) << 8)
+                     | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+  const float db = (fp16_bytes_to_float(b) * (0.5f + float(aux >> 28))) * 0.25f;
+  const int code = (iq2xxs_grid_packed[index] >> (2 * (j & 7))) & 3;
+  const float mag = db * iq2_xs_magnitude(code);
+  const int signs = iq_sign_bits(int((aux >> (7 * l)) & 127));
+  return mag * ((signs & (1 << (j & 7))) ? -1.0f : 1.0f);
+}
+__device__ inline float iq1_m_weight(const uint8_t* b, int k) {
+  const int g = k >> 5, pos = k & 31;
+  const int l = pos >> 3, j = pos & 7;
+  const int p = 4 * g + l;
+  const int qh = int(b[32 + (p >> 1)]);
+  const int idx = int(b[p]) | (((qh >> (4 * (p & 1))) & 7) << 8);
+  const int code = (iq1s_grid_packed[idx] >> (2 * j)) & 3;
+  const uint16_t sc = iq1_m_sc(b, g >> 1);
+  const int scale = (sc >> (6 * (g & 1) + 3 * (l >> 1))) & 7;
+  const float dl = iq1_m_d(b) * float(2 * scale + 1);
+  const float delta = (qh & (8 << (4 * (p & 1)))) ? -0.125f : 0.125f;
+  return dl * (float(code - 1) + delta);
+}
 
 // Per-element decode, expression-for-expression the strict dense kernel's
 // weight<Q>() so the two routes agree on the codec. QTYPE numbering matches
 // gguf_iq_dense.hip: 0 IQ4_XS, 1 IQ4_NL, 2 IQ3_S, 3 Q3_K, 4 IQ3_XXS,
-// 5 IQ2_S, 6 IQ2_XS.
+// 5 IQ2_S, 6 IQ2_XS, 7 IQ2_XXS, 8 IQ1_M.
 template <int Q>
 __device__ inline float iq_weight(const uint8_t* b, int k) {
   if constexpr (Q == 1) {
@@ -140,6 +182,10 @@ __device__ inline float iq_weight(const uint8_t* b, int k) {
     int q = (b[32 + (k >> 7) * 32 + (k & 31)] >> (2 * ((k & 127) >> 5))) & 3;
     q -= (b[k & 31] & (1 << (k >> 5))) ? 0 : 4;
     return (fp16_bytes_to_float(b + 108) * float(scale - 32)) * float(q);
+  } else if constexpr (Q == 7) {
+    return iq2_xxs_weight(b, k);
+  } else if constexpr (Q == 8) {
+    return iq1_m_weight(b, k);
   } else {
     int g = k >> 5, j = k & 31, grid_slot = j >> 2;
     int index = b[2 + g * 8 + grid_slot] | (((b[66 + g] >> grid_slot) & 1) << 8);
@@ -152,7 +198,7 @@ __device__ inline float iq_weight(const uint8_t* b, int k) {
 template <int Q>
 constexpr int iq_block_bytes() {
   return Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 2 ? 110 : (Q == 3 ? 110 :
-         (Q == 4 ? 98 : (Q == 5 ? 82 : 74)))));
+         (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : (Q == 7 ? 66 : 56)))))));
 }
 // IQ4_NL stores 32 elements per block; every other supported quant stores 256.
 template <int Q>
@@ -215,7 +261,7 @@ __global__ void gguf_iq_prefill_wmma_kernel(
   // absolute-ceiling row; the accumulation order contributes nothing). The
   // originally routed four quants keep the single-pass path: they pass the
   // gate as shipped and the split would double their WMMA cost.
-  constexpr bool SPLIT_LO = (Q == 3 || Q == 5 || Q == 6);
+  constexpr bool SPLIT_LO = (Q == 3 || Q == 5 || Q == 6 || Q == 7 || Q == 8);
   for (int k_base = 0; k_base < in_features; k_base += K_TILE) {
     half16_t b_reg[TN];
 #pragma unroll
@@ -375,7 +421,7 @@ __global__ void gguf_iq_prefill_wmma_coop_kernel(
   const int wave = tid >> 5;
   const int lane16 = tid & 15;
   const int half_id = (tid & 31) >> 4;
-  constexpr bool SPLIT_LO = (Q == 3 || Q == 5 || Q == 6);
+  constexpr bool SPLIT_LO = (Q == 3 || Q == 5 || Q == 6 || Q == 7 || Q == 8);
   const int64_t blocks_per_row = in_features / BLOCK_ELEMS;
   const int64_t row_bytes = int64_t(blocks_per_row) * BLOCK_BYTES;
 
@@ -668,6 +714,8 @@ extern "C" int hipengine_gguf_iq_wmma_prefill_bf16_bf16_out(
     case 4: return launch_iq_wmma_prefill<4>(x, w, out, r, k, n, (hipStream_t)stream);
     case 5: return launch_iq_wmma_prefill<5>(x, w, out, r, k, n, (hipStream_t)stream);
     case 6: return launch_iq_wmma_prefill<6>(x, w, out, r, k, n, (hipStream_t)stream);
+    case 7: return launch_iq_wmma_prefill<7>(x, w, out, r, k, n, (hipStream_t)stream);
+    case 8: return launch_iq_wmma_prefill<8>(x, w, out, r, k, n, (hipStream_t)stream);
     default: return int(hipErrorInvalidValue);
   }
 }
@@ -685,6 +733,8 @@ extern "C" int hipengine_gguf_iq_wmma_prefill_coop_bf16_bf16_out(
     case 4: return launch_iq_wmma_prefill_coop<4, 2, 8>(x, w, out, r, k, n, (hipStream_t)stream);
     case 5: return launch_iq_wmma_prefill_coop<5, 2, 8>(x, w, out, r, k, n, (hipStream_t)stream);
     case 6: return launch_iq_wmma_prefill_coop<6, 2, 8>(x, w, out, r, k, n, (hipStream_t)stream);
+    case 7: return launch_iq_wmma_prefill_coop<7, 2, 8>(x, w, out, r, k, n, (hipStream_t)stream);
+    case 8: return launch_iq_wmma_prefill_coop<8, 2, 8>(x, w, out, r, k, n, (hipStream_t)stream);
     default: return int(hipErrorInvalidValue);
   }
 }

@@ -1395,7 +1395,8 @@ GGUF_IQ_DENSE_PREFILL_POLICY = {
         "variant": _IQ_DENSE_W4A16_VARIANT,
     }
     for quant in ("gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs")
+                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs",
+                 "gguf_iq2_xxs", "gguf_iq1_m")
 }
 GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"]["variant"] = _IQ_DENSE_W4A16_COOP64_VARIANT
 # IQ4_NL joins the 64-column cooperative owner (2026-09-10): an explicit
@@ -1491,6 +1492,8 @@ GGUF_IQ_DENSE_DECODE_POLICY = {
     "gguf_iq3_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
     "gguf_iq2_s": {"variant": "local32_gemv_bf16_bf16_out"},
     "gguf_iq2_xs": {"variant": "local32_gemv_bf16_bf16_out"},
+    "gguf_iq2_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
+    "gguf_iq1_m": {"variant": "local32_gemv_bf16_bf16_out"},
 }
 # Verifier sibling of the decode owner (2026-09-12). The multi-row target
 # verifier reaches rows 2-6 for the same raw-IQ tensors; this routes them to
@@ -1507,7 +1510,7 @@ GGUF_IQ_DENSE_VERIFY_POLICY = {
         "variant": "local32_rows_gemv_bf16_bf16_out",
     }
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-                  "gguf_iq2_s", "gguf_iq2_xs")
+                  "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m")
 }
 # Q3_K is W4A16-serviceable but deliberately NOT routed:
 # adding all three measured 176.5 tok/s on gfx1151 but moved the mean

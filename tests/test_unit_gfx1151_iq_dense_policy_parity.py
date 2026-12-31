@@ -43,7 +43,7 @@ UD_Q4_K_M = pathlib.Path("/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf")
 
 _DENSE_IQ_QUANTS = (
     "gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-    "gguf_iq2_s", "gguf_iq2_xs",
+    "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m",
 )
 
 

@@ -39,6 +39,100 @@ def _f16_bytes(value: float) -> np.ndarray:
     return np.asarray([value], dtype=np.float16).view(np.uint8)
 
 
+def test_iq2_xxs_and_iq1_m_layouts_match_ggml_block_contract() -> None:
+    for qtype, size in (
+        (GGMLQuantizationType.IQ2_XXS, 66),
+        (GGMLQuantizationType.IQ1_M, 56),
+    ):
+        layout = quant_layout(qtype)
+        assert layout.block_size == 256
+        assert layout.type_size == size
+        assert nbytes_for_shape((3, 512), qtype) == 3 * 2 * size
+        assert dequantization_supported(qtype)
+
+
+def test_iq2_xxs_and_iq1_m_tables_match_llamacpp_1ebf790cd() -> None:
+    from hipengine.quant.gguf_iq_xxs_tables import IQ1_S_GRID_GPU, IQ2_XXS_GRID
+
+    assert hashlib.sha256(np.asarray(IQ2_XXS_GRID, dtype=np.uint8).tobytes()).hexdigest() == (
+        "05826b5d3e472a3a78f196be62ac78acf81df0f909626e12ab9fa2a5d490dd54"
+    )
+    assert hashlib.sha256(np.asarray(IQ1_S_GRID_GPU, dtype="<u4").tobytes()).hexdigest() == (
+        "29bb0f4450fab4aa61d9fa9bc62a06b4a129acf31ebf38266adb6a62ef424117"
+    )
+
+
+def _iq2_xxs_block(d: float, grid_idx: np.ndarray, aux32: np.ndarray) -> np.ndarray:
+    grid_idx = np.asarray(grid_idx, dtype=np.uint8).reshape(8, 4)
+    aux = np.asarray(aux32, dtype="<u4").reshape(8, 1).view(np.uint8).reshape(8, 4)
+    qs = np.concatenate([grid_idx, aux], axis=1).reshape(64)
+    return np.concatenate([_f16_bytes(d), qs]).reshape(1, 66)
+
+
+def test_iq2_xxs_dequantizes_base_grid() -> None:
+    block = _iq2_xxs_block(2.0, np.zeros((8, 4), np.uint8), np.zeros(8, np.uint32))
+    out = dequantize_gguf_data(block, GGMLQuantizationType.IQ2_XXS)
+    assert out.shape == (1, 256)
+    # grid[0] is eight 8s; db = 2 * (0.5 + 0) * 0.25 = 0.25.
+    np.testing.assert_array_equal(out[0], np.full(256, 2.0, dtype=np.float32))
+
+
+def test_iq2_xxs_grid_sign_and_subscale_fields() -> None:
+    grid_idx = np.zeros((8, 4), np.uint8)
+    grid_idx[0, 0] = 1  # grid[1] byte 0 is 0x2b (43), rest 8.
+    aux = np.zeros(8, np.uint32)
+    aux[0] = 0x3000007F  # sub-scale 3, l=0 sign selector 127 -> all negative.
+    block = _iq2_xxs_block(2.0, grid_idx, aux)
+    out = dequantize_gguf_data(block, GGMLQuantizationType.IQ2_XXS)
+    db = (2.0 * (0.5 + 3.0)) * 0.25
+    expected = np.full(256, 2.0, dtype=np.float32)
+    expected[0:32] = db * 8.0
+    expected[0] = -db * 43.0
+    expected[1:8] = -db * 8.0
+    np.testing.assert_array_equal(out[0], expected)
+
+
+def _iq1_m_block(d_bits: int, qs: np.ndarray, qh: np.ndarray, sc: np.ndarray) -> np.ndarray:
+    return np.concatenate([
+        np.asarray(qs, np.uint8).reshape(32),
+        np.asarray(qh, np.uint8).reshape(16),
+        np.asarray(sc, "<u2").reshape(4).view(np.uint8).reshape(8),
+    ]).reshape(1, 56)
+
+
+def test_iq1_m_dequantizes_base_grid_and_delta_sign() -> None:
+    # d = 1.0: nibble 0 of sc[0] is 0x3 -> wait, build from 0x3c00 directly.
+    d_bits = 0x3C00
+    sc = np.array([
+        ((d_bits >> (4 * q)) & 0xF) << 12 for q in range(4)
+    ], dtype=np.uint16)
+    qh = np.zeros(16, np.uint8)
+    qh[0] = 0x88  # l=0 delta negative (bit 3), l=1 delta negative (bit 7).
+    block = _iq1_m_block(d_bits, np.zeros(32, np.uint8), qh, sc)
+    out = dequantize_gguf_data(block, GGMLQuantizationType.IQ1_M)
+    assert out.shape == (1, 256)
+    # grid[0] is all -1; positive delta -> -1 + 0.125, negative -> -1 - 0.125.
+    expected = np.full(256, -0.875, dtype=np.float32)
+    expected[0:16] = -1.125
+    np.testing.assert_array_equal(out[0], expected)
+
+
+def test_iq1_m_scale_field_and_grid_index() -> None:
+    d_bits = 0x3C00
+    sc = np.zeros(4, np.uint16)
+    for q in range(4):
+        sc[q] = np.uint16(((d_bits >> (4 * q)) & 0xF) << 12)
+    sc[0] |= np.uint16(3 << 0)  # group 0 sub-scale 0 = 3 -> dl = 7.
+    qs = np.zeros(32, np.uint8)
+    qs[0] = 1  # grid index 1: [1, -1, -1, -1, -1, -1, -1, -1].
+    block = _iq1_m_block(d_bits, qs, np.zeros(16, np.uint8), sc)
+    out = dequantize_gguf_data(block, GGMLQuantizationType.IQ1_M)
+    expected = np.full(256, -0.875, dtype=np.float32)
+    expected[0] = 7.0 * 1.125
+    expected[1:16] = 7.0 * -0.875
+    np.testing.assert_array_equal(out[0], expected)
+
+
 def test_iq2_xs_layout_matches_ggml_block_contract() -> None:
     layout = quant_layout(GGMLQuantizationType.IQ2_XS)
     assert layout.block_size == 256

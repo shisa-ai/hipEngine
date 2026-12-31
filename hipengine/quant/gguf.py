@@ -17,6 +17,7 @@ import numpy as np
 
 from hipengine.quant import gguf_ternary
 from hipengine.quant.gguf_iq_s_tables import IQ2_S_GRID, IQ3_S_GRID
+from hipengine.quant.gguf_iq_xxs_tables import IQ1_S_GRID_GPU, IQ2_XXS_GRID
 
 QK_K = 256
 
@@ -217,7 +218,8 @@ GGUF_QUANT_LAYOUTS: dict[GGMLQuantizationType, GGUFQuantLayout] = {
         GGMLQuantizationType.Q8_K, 256, 4 + QK_K + QK_K // 8, "uint8_blocks"
     ),
     GGMLQuantizationType.IQ2_XXS: _layout(
-        GGMLQuantizationType.IQ2_XXS, 256, 2 + QK_K // 4, "uint8_blocks"
+        GGMLQuantizationType.IQ2_XXS, 256, 2 + QK_K // 4, "uint8_blocks",
+        dequant_supported=True,
     ),
     GGMLQuantizationType.IQ2_XS: _layout(
         GGMLQuantizationType.IQ2_XS,
@@ -247,12 +249,14 @@ GGUF_QUANT_LAYOUTS: dict[GGMLQuantizationType, GGUFQuantLayout] = {
         256,
         2 + QK_K // 4 + QK_K // 8 + QK_K // 32 + 4,
         "uint8_blocks",
+        dequant_supported=True,
     ),
     GGMLQuantizationType.IQ2_S: _layout(
         GGMLQuantizationType.IQ2_S,
         256,
         2 + QK_K // 4 + QK_K // 16,
         "uint8_blocks",
+        dequant_supported=True,
     ),
     GGMLQuantizationType.IQ4_XS: _layout(
         GGMLQuantizationType.IQ4_XS,
@@ -281,6 +285,7 @@ GGUF_QUANT_LAYOUTS: dict[GGMLQuantizationType, GGUFQuantLayout] = {
         256,
         QK_K // 8 + QK_K // 16 + QK_K // 32,
         "uint8_blocks",
+        dequant_supported=True,
     ),
     GGMLQuantizationType.BF16: _layout(
         GGMLQuantizationType.BF16, 1, 2, "bf16", dequant_supported=True
@@ -766,6 +771,33 @@ def _dequant_iq2_xs_blocks(blocks: np.ndarray) -> np.ndarray:
     return (db * grid * signs).reshape(n_blocks, QK_K)
 
 
+def _dequant_iq2_xxs_blocks(blocks: np.ndarray) -> np.ndarray:
+    """Dequantize IQ2_XXS blocks (66 bytes per 256 values).
+
+    Mirrors llama.cpp ``dequantize_row_iq2_xxs``: one fp16 super-scale and, per
+    32-value group, four grid-index bytes plus a little-endian u32 carrying
+    four 7-bit sign selectors (low 28 bits) and a 4-bit sub-scale (top nibble).
+    """
+
+    n_blocks = blocks.shape[0]
+    d, qs = _split(blocks, [2])
+    d = d.view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+    words = np.ascontiguousarray(qs).view(np.uint32).reshape(n_blocks, 8, 2)
+    grid_index = words[:, :, 0].copy().view(np.uint8).reshape(n_blocks, 8, 4)
+    aux = words[:, :, 1]
+    db = (
+        d * (np.float32(0.5) + (aux >> np.uint32(28)).astype(np.float32))
+    ) * np.float32(0.25)
+    grid = IQ2_XXS_GRID[grid_index].astype(np.float32)
+    sel = (aux[:, :, None] >> (7 * np.arange(4, dtype=np.uint32))) & np.uint32(127)
+    sign_bytes = _KSIGNS_IQ2XS[sel]
+    bits = (
+        (sign_bytes[:, :, :, None] >> np.arange(8, dtype=np.uint8)) & np.uint8(1)
+    ).astype(np.float32)
+    signs = np.float32(1.0) - np.float32(2.0) * bits
+    return ((db[:, :, None, None] * grid) * signs).reshape(n_blocks, QK_K)
+
+
 def _dequant_iq2_s_blocks(blocks: np.ndarray) -> np.ndarray:
     """Decode 82-byte IQ2_S blocks, matching the pinned C operation order."""
     n = blocks.shape[0]
@@ -817,6 +849,56 @@ def _dequant_iq3_xxs_blocks(blocks: np.ndarray) -> np.ndarray:
     sgn = 1.0 - 2.0 * bits
     grid_vals = _IQ3_XXS_GRID_BYTES[grid_idx].reshape(n_blocks, QK_K // 32, 4, 8).astype(np.float32)
     return (db * grid_vals * sgn).reshape(n_blocks, QK_K)
+
+
+def _dequant_iq1_m_blocks(blocks: np.ndarray) -> np.ndarray:
+    """Dequantize IQ1_M blocks (56 bytes per 256 values).
+
+    Mirrors llama.cpp ``dequantize_row_iq1_m``. The fp16 super-scale is split
+    across the top nibble of four u16 scale words; each 32-value group has two
+    3-bit sub-scales, four 9-bit grid indices and four delta signs.
+    """
+
+    n_blocks = blocks.shape[0]
+    qs = blocks[:, :32]
+    qh = blocks[:, 32:48]
+    sc = np.ascontiguousarray(blocks[:, 48:56]).view("<u2").reshape(n_blocks, 4)
+    d_bits = (
+        (sc[:, 0] >> np.uint16(12))
+        | ((sc[:, 1] >> np.uint16(8)) & np.uint16(0x00F0))
+        | ((sc[:, 2] >> np.uint16(4)) & np.uint16(0x0F00))
+        | (sc[:, 3] & np.uint16(0xF000))
+    )
+    d = d_bits.view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+    scale_fields = (
+        sc.reshape(n_blocks, 4, 1)
+        >> np.array([0, 3, 6, 9], dtype=np.uint16).reshape(1, 1, 4)
+    ) & np.uint16(7)
+    scale_fields = scale_fields.reshape(n_blocks, 8, 2)
+    dl = (
+        d[:, :, None]
+        * (np.float32(2.0) * scale_fields.astype(np.float32) + np.float32(1.0))
+    ).reshape(n_blocks, 8, 2, 1, 1)
+    qh_shifted = qh.reshape(n_blocks, 16, 1) >> np.array(
+        [0, 4], dtype=np.uint8
+    ).reshape(1, 1, 2)
+    index = qs.astype(np.uint16) | (
+        ((qh_shifted & np.uint8(7)).astype(np.uint16) << np.uint16(8)).reshape(
+            n_blocks, 32
+        )
+    )
+    index = index.reshape(n_blocks, 8, 4)
+    negative = ((qh_shifted & np.uint8(8)) != 0).reshape(n_blocks, 8, 4)
+    delta = np.where(
+        negative, np.float32(-0.125), np.float32(0.125)
+    ).reshape(n_blocks, 8, 2, 2, 1)
+    gpu = IQ1_S_GRID_GPU[index]
+    grid = np.empty((n_blocks, 8, 4, 8), dtype=np.float32)
+    for j in range(8):
+        nib = (gpu >> np.uint32(8 * (j & 3) + 4 * (j >> 2))) & np.uint32(15)
+        grid[:, :, :, j] = nib.astype(np.float32) - np.float32(1.0)
+    grid = grid.reshape(n_blocks, 8, 2, 2, 8)
+    return (dl * (grid + delta)).reshape(n_blocks, QK_K)
 
 
 def _dequant_q3_k_blocks(blocks: np.ndarray) -> np.ndarray:
@@ -930,7 +1012,9 @@ _DEQUANT_BLOCKS: dict[GGMLQuantizationType, Callable[[np.ndarray], np.ndarray]] 
     GGMLQuantizationType.Q4_K: _dequant_q4_k_blocks,
     GGMLQuantizationType.Q5_K: _dequant_q5_k_blocks,
     GGMLQuantizationType.Q6_K: _dequant_q6_k_blocks,
+    GGMLQuantizationType.IQ2_XXS: _dequant_iq2_xxs_blocks,
     GGMLQuantizationType.IQ2_XS: _dequant_iq2_xs_blocks,
+    GGMLQuantizationType.IQ1_M: _dequant_iq1_m_blocks,
     GGMLQuantizationType.IQ2_S: _dequant_iq2_s_blocks,
     GGMLQuantizationType.IQ3_S: _dequant_iq3_s_blocks,
     GGMLQuantizationType.IQ3_XXS: _dequant_iq3_xxs_blocks,

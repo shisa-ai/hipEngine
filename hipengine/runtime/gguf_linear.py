@@ -5541,6 +5541,9 @@ def launch_gguf_linear_decode_rows(
 # rows=1 registry variant, never by model identity.
 _EXACT_VERIFY_ROWTILE_SIBLING = {
     "dense_single_local32_bf16_bf16_out": ("dense_rowtile_gemv_bf16_bf16_out", 8),
+    # Raw dense IQ local32 decode parent -> its rows 2-6 sibling, which keeps
+    # each row's accumulation bit-identical to the rows=1 owner.
+    "local32_gemv_bf16_bf16_out": ("local32_rows_gemv_bf16_bf16_out", 6),
     # Q5_K / Q6_K T16 decode parent -> parent-parity rowtile (bit-identical,
     # weight-amortized). The parent re-reads the weight per row at rows>1
     # (Q5 head 37ms -> 10ms at rows=8 on gfx1151); the rowtile reads once.

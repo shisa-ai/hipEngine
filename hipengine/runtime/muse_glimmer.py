@@ -38,6 +38,7 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_f16_rocblas_prefill import Q6FullGemmWorkspace
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import iq_dense_mmq_session
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_gate_mul_bf16
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import (
@@ -70,6 +71,18 @@ if TYPE_CHECKING:
 #: gfx1151 (1K prefill 327->339, 4K 293->305 tok/s with the WMMA attention);
 #: 2048 adds only ~2% at 4K for double the logits scratch.
 DEFAULT_PREFILL_CHUNK = 1024
+
+
+def _dense_iq_policy_present(backend: str | None) -> bool:
+    """True when the backend declares any dense raw-IQ row policy."""
+    return bool(backend) and any(
+        bool(backend_package_capability(backend, name, {}))
+        for name in (
+            "GGUF_IQ_DENSE_PREFILL_POLICY",
+            "GGUF_IQ_DENSE_DECODE_POLICY",
+            "GGUF_IQ_DENSE_VERIFY_POLICY",
+        )
+    )
 
 
 def _rope_tables_neox(
@@ -234,9 +247,22 @@ class MuseGlimmerResidentSession:
         self._images: Any = None  # ``ImageRows`` during the prefill of a prompt with images
         self._scratch: _SessionScratch | None = None
         self._prefill_fullgemm_workspace = Q6FullGemmWorkspace()
+        # Bind the dense raw-IQ execution-owner session when the backend
+        # declares any dense-IQ row policy (decode/verify/prefill). The
+        # policies themselves decide which quants and row counts take the
+        # local32 or W4A16 owners; without this binding every raw-IQ
+        # projection keeps the strict per-row GEMV.
+        self._use_iq_dense = _dense_iq_policy_present(self.backend)
         self._kv: list[tuple[DeviceBuffer, DeviceBuffer]] = []
         self._buffers: list[DeviceBuffer] = []
         self._allocate()
+
+    def _dense_iq_context(self):
+        """Bind the dense raw-IQ execution-owner session for this backend."""
+        enabled = getattr(self, "_use_iq_dense", None)
+        if enabled is None:
+            enabled = _dense_iq_policy_present(getattr(self, "backend", None))
+        return iq_dense_mmq_session(enabled)
 
     # -- allocation --------------------------------------------------------
     _int8_verify: UniformVerifier | None = None
@@ -523,7 +549,7 @@ class MuseGlimmerResidentSession:
             )
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
-        with prefill_f16_staging_session(
+        with self._dense_iq_context(), prefill_f16_staging_session(
             True,
             workspace_ptr=int(self._f16_staging.ptr),
             workspace_nbytes=int(self._f16_staging.nbytes),
@@ -541,17 +567,18 @@ class MuseGlimmerResidentSession:
         if self._length >= self.max_context:
             raise ValueError("the KV cache is full; reset or raise max_context")
         self._cross_attn_split_threshold()
-        if self._images is None:
-            graph = self._ensure_decode_graph(remaining_steps)
-            if graph is not None:
-                return self._decode_step_graph(graph, int(token_id))
-        self.decode_launches['eager'] += 1
-        # Use the graph's fused residual and attention schedule even when
-        # capture is unavailable. The unfused prefill path can change KV.
-        return self._forward_block(
-            np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length,
-            exact_multirow=True, all_logits=True,
-        )[0]
+        with self._dense_iq_context():
+            if self._images is None:
+                graph = self._ensure_decode_graph(remaining_steps)
+                if graph is not None:
+                    return self._decode_step_graph(graph, int(token_id))
+            self.decode_launches['eager'] += 1
+            # Use the graph's fused residual and attention schedule even when
+            # capture is unavailable. The unfused prefill path can change KV.
+            return self._forward_block(
+                np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length,
+                exact_multirow=True, all_logits=True,
+            )[0]
 
     # -- HIP graph decode --------------------------------------------------
     def _attn_split_config(self):
@@ -1202,7 +1229,7 @@ class MuseGlimmerResidentSession:
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
         tap_chunks: list[np.ndarray] = []
-        with prefill_f16_staging_session(
+        with self._dense_iq_context(), prefill_f16_staging_session(
             True,
             workspace_ptr=int(self._f16_staging.ptr),
             workspace_nbytes=int(self._f16_staging.nbytes),
@@ -1281,18 +1308,19 @@ class MuseGlimmerResidentSession:
         self._vg_paths_host[:paths.size] = paths.ravel()
         if tap_destination.nbytes < n * len(tap_layers) * self.config.n_embd * 2:
             raise ValueError('draft tap destination is too small')
-        graph = self._ensure_verify_graph(n, tuple(tap_layers), tree=True)
-        if graph is None:
-            raise RuntimeError('Glimmer tree verification requires a compatible verify graph')
-        ids = np.asarray(batch.tokens, dtype=np.int64)
-        try:
-            picks, _ = self._verify_with_taps_graph(
-                graph, ids, tap_layers, greedy=True, tap_destination=tap_destination,
-                positions=batch.positions,
-            )
-        except BaseException:
-            self._decode_poisoned = True
-            raise
+        with self._dense_iq_context():
+            graph = self._ensure_verify_graph(n, tuple(tap_layers), tree=True)
+            if graph is None:
+                raise RuntimeError('Glimmer tree verification requires a compatible verify graph')
+            ids = np.asarray(batch.tokens, dtype=np.int64)
+            try:
+                picks, _ = self._verify_with_taps_graph(
+                    graph, ids, tap_layers, greedy=True, tap_destination=tap_destination,
+                    positions=batch.positions,
+                )
+            except BaseException:
+                self._decode_poisoned = True
+                raise
         result = batch.accept_from_top1(picks)
         leaf = result.selected_candidate_rows[0]
         path = paths[leaf, 1:1 + paths[leaf, 0]]
@@ -1350,17 +1378,18 @@ class MuseGlimmerResidentSession:
             raise ValueError("verify block overruns the KV cache")
         if self._int8_verify is not None and ids.size > min(self._MAX_VERIFY_ROWS, self.prefill_chunk):
             raise ValueError('block exceeds INT8 verification workspace')
-        if self._images is None:
-            graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
-            if graph is not None:
-                return self._verify_with_taps_graph(
-                    graph, ids, tap_layers, greedy=greedy,
-                    tap_destination=tap_destination if 1 <= len(tap_layers) <= 5 else None,
-                )
-        logits, taps = self._forward_block(
-            ids, position_offset=self._length, tap_layers=tap_layers,
-            all_logits=True, exact_multirow=True,
-        )
+        with self._dense_iq_context():
+            if self._images is None:
+                graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
+                if graph is not None:
+                    return self._verify_with_taps_graph(
+                        graph, ids, tap_layers, greedy=greedy,
+                        tap_destination=tap_destination if 1 <= len(tap_layers) <= 5 else None,
+                    )
+            logits, taps = self._forward_block(
+                ids, position_offset=self._length, tap_layers=tap_layers,
+                all_logits=True, exact_multirow=True,
+            )
         if greedy:
             logits = np.argmax(logits, axis=1).astype(np.int32)
         return np.asarray(logits), np.asarray(taps)
