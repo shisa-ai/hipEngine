@@ -246,3 +246,53 @@ def test_a_full_queue_still_takes_a_cancellation_and_a_shutdown(waiting):
             service.close()
     assert driver.closed and not service._thread.is_alive()
     assert driver.submitted_prompt_groups == [('running:4',)]
+
+
+def test_text_stays_right_while_requests_start_are_cancelled_and_the_service_closes():
+    class Tokenizer:
+        thread_safe = True
+
+    class Driver(_FakeSoleDriver):
+        tokenizer = Tokenizer()
+
+        def tokenize(self, text):
+            return tuple(map(int, text.split()))
+
+        def count_tokens(self, text):
+            return len(text.split())
+
+        def detokenize(self, tokens, **_kwargs):
+            return ' '.join(map(str, tokens))
+
+    driver = Driver()
+    service = EngineService(driver, command_timeout_seconds=5)
+    stop, calls, wrong = threading.Event(), [0] * 6, []
+
+    def read(lane):
+        ids = tuple(range(lane, lane + 20))
+        text = ' '.join(map(str, ids))
+        while not stop.is_set():
+            try:
+                right = (service.tokenize(text) == ids and service.count_tokens(text) == 20
+                         and service.detokenize(ids) == text)
+            except EngineServiceClosed:
+                return 'closed'
+            if not right:
+                wrong.append(lane)
+            calls[lane] += 1
+        return 'stopped'
+
+    with ThreadPoolExecutor(6) as pool:
+        readers = [pool.submit(read, lane) for lane in range(6)]
+        try:
+            for _ in range(40):
+                handles = [service.submit_child(_request(f'prompt:{length}')) for length in (3, 500, 7)]
+                handles[1].cancel(reason='disconnect')
+            _wait_for(lambda: min(calls) > 20)
+            service.close()  # With requests in flight and all readers at work.
+            assert driver.closed
+            answers = [reader.result(10) for reader in readers]
+        finally:
+            stop.set()
+            service.close()
+    assert not wrong and answers == ['closed'] * 6
