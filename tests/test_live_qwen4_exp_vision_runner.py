@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
 
 
 @pytest.fixture(params=FILES, ids=lambda path: path.parent.name)
-def tower(request):
+def tower(request, loom_backend):
     if not request.param.exists():
         pytest.skip("local mmproj unavailable")
     from hipengine.core.hip import get_hip_runtime
@@ -43,7 +43,7 @@ def tower(request):
     opened = []
 
     def make(materialize=materialize_qwen4_exp_vision_weights):
-        weights = materialize((reader,), plan=plan, backend="hip_gfx1151", runtime=get_hip_runtime())
+        weights = materialize((reader,), plan=plan, backend=loom_backend, runtime=get_hip_runtime())
         opened.insert(0, weights)
         opened.insert(0, runner := Qwen4ExpVisionRunner(
             weights, patch_weight0=reader.tensor_data("v.patch_embd.weight"),

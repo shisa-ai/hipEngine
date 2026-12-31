@@ -48,7 +48,7 @@ def hip_test_target_arch() -> str:
     pytest.skip(f"no supported HIP target detected (expected one of: {supported})")
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def loom_backend(hip_test_target_arch) -> str:
     """The detected device's backend, with its kernels registered; skips without a Loom compiler."""
 
