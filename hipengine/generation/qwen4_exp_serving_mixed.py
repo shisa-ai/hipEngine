@@ -130,14 +130,15 @@ def _mixed_output_accounting(row):
     the legacy counters it already carries.
     """
 
-    if not row.mtp_budget:
+    budget = int(row.mtp_budget) or int(getattr(row, "mtp_accounting_budget", 0) or 0)
+    if not budget:
         return None
     commits = _mixed_commits(row)
     if not commits and row.mixed_cycles:
         return None
     record = SimpleNamespace(
-        mtp2_requested_budget=int(row.mtp_budget),
-        mtp2_candidate_budget=int(row.mtp_budget),
+        mtp2_requested_budget=budget,
+        mtp2_candidate_budget=budget,
     )
     delivered = len(row.generated_ids)
     for commit in commits:
@@ -524,6 +525,7 @@ class Qwen4ExpServingMixed:
                 capture_logits=draw_temperatures([row]),
             )
             row.next_result = results[row.request_id]
+            row.mtp_accounting_budget = int(row.mtp_budget)
             row.mtp_budget = 0
             row.mixed_mtp = False
             row.mtp_rest_streak = 0

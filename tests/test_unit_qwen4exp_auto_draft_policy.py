@@ -73,6 +73,21 @@ def test_automatic_draft_worth_uses_measured_gfx1100_costs(backend, prompt, outp
     assert Qwen4ExpServingMTP._automatic_draft_worth(owner, row) is worth
 
 
+def test_automatic_draft_worth_reads_the_backend_capability(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "hipengine.kernels.hip_gfx1151.GGUF_AUTO_MTP_DRAFT_COSTS",
+        {"prefill_us_per_prompt_token": 1000.0, "decode_saving_ms_per_output_token": 0.1},
+        raising=False,
+    )
+    owner = Qwen4ExpServingMTP()
+    owner.generator = SimpleNamespace(backend="hip_gfx1151")
+    row = SimpleNamespace(
+        prompt_ids=(1,) * 4096,
+        request=SimpleNamespace(max_tokens=16),
+    )
+    assert Qwen4ExpServingMTP._automatic_draft_worth(owner, row) is False
+
+
 @pytest.fixture
 def gfx1100_serving(monkeypatch):
     monkeypatch.setattr("hipengine.runtime.qwen4_exp_batch_runner.Qwen4ExpGGUFBatchRunner", FakeBatchRunner)
@@ -108,3 +123,20 @@ def test_automatic_short_horizon_skips_drafting_but_explicit_keeps_it(gfx1100_se
     _register(native, 3, prompt, max_tokens=16, speculative_mtp_automatic=False)
     native.register_speculative_request(3, 2)
     assert native._row(3).mtp_budget == 2
+
+
+def test_automatic_short_horizon_fallback_keeps_shared_prefix_eligibility(gfx1100_serving) -> None:
+    native = gfx1100_serving
+    native._prompts.mode = "radix"
+    prompt_a = (1,) * 4096 + (2,)
+    prompt_b = (1,) * 4096 + (3,)
+    _register(native, 1, prompt_a, max_tokens=16, speculative_mtp_automatic=True)
+    _register(native, 2, prompt_b, max_tokens=16, speculative_mtp_automatic=True)
+    for request_id in (1, 2):
+        native.register_speculative_request(request_id, 2)
+    rows = [native._row(request_id) for request_id in (1, 2)]
+    assert all(row.mtp_budget == 0 and row.draft is None for row in rows)
+    assert all(native._cohort_eligible_row(row) for row in rows)
+    pending = [SimpleNamespace(request_id=1), SimpleNamespace(request_id=2)]
+    target, peers = native._cohort_peer_targets(rows[0], pending, set())
+    assert target == 4096 and peers == {2}

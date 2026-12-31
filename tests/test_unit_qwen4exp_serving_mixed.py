@@ -237,6 +237,41 @@ def test_an_automatic_request_that_rests_switches_to_the_plain_ar_path():
     assert row.next_result.token_id == 99 and row.mtp_rest_streak == 0
 
 
+def test_switching_to_plain_keeps_detailed_speculative_accounting():
+    from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
+
+    f = _cycle_fixture(policy=ChainPolicy())
+    f.rows[0].request = replace(f.rows[0].request, speculative_mtp_automatic=True)
+    f.plan.request_ids, f.plan.candidate_counts = (1,), (2,)
+    f.native._available_drafts = []
+    f.native._release_mtp = lambda row: Qwen4ExpServingMTP._release_mtp(f.native, row)
+    f.native._ar_batch.step = lambda rows, **kwargs: {
+        rid: SimpleNamespace(token_id=99, logits=None) for rid, _ in rows
+    }
+    # A committed speculative cycle delivers tokens before the row rests.
+    f.native._execute_mixed_cycle(f.plan)
+    row = f.rows[0]
+    assert row.mtp_budget == 2 and row.mixed_commits
+    delivered = len(row.generated_ids)
+
+    # The resting cycles then switch it to the plain AR path.
+    f.draft.likely = 0.1
+    row.drafts.pace._seen = 100
+    row.drafts.pace._accepted = 0
+    row.drafts.pace._rows = 300
+    row.drafts.pace._cost = 300
+    row.mtp_rest_streak = 1
+    f.plan.cycle_id = 2
+    f.native._execute_mixed_cycle(f.plan)
+    assert not row.mixed_mtp and row.mtp_budget == 0
+    assert row.mtp_accounting_budget == 2
+    block = f.native._mixed_telemetry(row).diagnostics["specdec2_mtp2"]
+    assert block["requested_budget"] == 2
+    assert block["mtp_output_tokens"] > 0
+    assert block["cycles"] >= 2
+    assert block["first_fallback_position"] == delivered
+
+
 def test_an_explicit_mtp_request_never_switches_to_plain_when_resting():
     f = _cycle_fixture(policy=ChainPolicy())
     f.draft.likely = 0.1
