@@ -185,6 +185,16 @@ def test_gfx1100_routes_physical_r6_q4_shapes_to_c1_rowtile(
     )
     monkeypatch.setattr(
         t16_prefill,
+        "gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("shared_b1r1"),
+    )
+    monkeypatch.setattr(
+        t16_prefill,
+        "gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("shared_b2r1"),
+    )
+    monkeypatch.setattr(
+        t16_prefill,
         "gguf_q4_k_t16_wmma_prefill_shared_b_row64_bf16_bf16_out",
         lambda *args, **kwargs: calls.append("shared_b_row64"),
     )
@@ -219,9 +229,9 @@ def test_gfx1100_routes_physical_r6_q4_shapes_to_c1_rowtile(
         "single_wave",
         "rowtile",
         "rowtile",
-        "single_wave",
+        "shared_b2r1",
         "shared_b",
-        "single_wave",
+        "shared_b_row64",
         "single_wave",
         # 129 rows on a single-wave shape takes the 64-column shared-B
         # owner (as does 193 on the row64 shape); 113 on the 12288-out
@@ -229,9 +239,9 @@ def test_gfx1100_routes_physical_r6_q4_shapes_to_c1_rowtile(
         "shared_b_w64",
         "shared_b_row64",
         "rowtile",
-        "single_wave",
-        "single_wave",
-        "shared_b",
+        "shared_b_row64",
+        "shared_b_row64",
+        "shared_b_row64",
         "single_wave",
         "shared_b",
         "single_wave",
@@ -533,6 +543,16 @@ def test_gfx1100_unpadded_r8_q4_rowtile_is_candidate_scoped(
         "gguf_q4_k_t16_wmma_prefill_shared_b_bf16_bf16_out",
         lambda *args, **kwargs: calls.append("shared_b"),
     )
+    monkeypatch.setattr(
+        t16_prefill,
+        "gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("shared_b1r1"),
+    )
+    monkeypatch.setattr(
+        t16_prefill,
+        "gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("shared_b2r1"),
+    )
 
     with q4_t16_physical_extra_rowtiles_session(True):
         selector(1, 2, 3, 8, 5_120, 6_144)
@@ -541,7 +561,54 @@ def test_gfx1100_unpadded_r8_q4_rowtile_is_candidate_scoped(
             selector(1, 2, 3, 8, 5_120, 6_144)
             selector(1, 2, 3, 8, 5_120, 17_408)
 
-    assert calls == ["shared_b", "single_wave", "rowtile", "rowtile"]
+    assert calls == ["shared_b2r1", "shared_b1r1", "rowtile", "rowtile"]
+
+
+def test_gfx1100_measured_small_blocks_keep_physical_verification_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selector = t16_prefill.gguf_q4_k_t16_physical_c1_rowtile_gfx1100_bf16_bf16_out
+    calls: list[str] = []
+    owners = {
+        "gguf_q4_k_t16_dense_rowtile_bf16_bf16_out": "rowtile",
+        "gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out": "rowtile",
+        "gguf_q4_k_t16_dense_rowtile16_w2_grouped_rows6_bf16_bf16_out": "rows6",
+        "gguf_q4_k_t16_dense_rowtile16_w2_grouped_rows8_bf16_bf16_out": "rows8",
+        "gguf_q4_k_t16_wmma_prefill_bf16_bf16_out": "single_wave",
+        "gguf_q4_k_t16_wmma_prefill_shared_b_bf16_bf16_out": "shared_b",
+        "gguf_q4_k_t16_wmma_prefill_shared_b1r1_bf16_bf16_out": "shared_b1r1",
+        "gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out": "shared_b2r1",
+        "gguf_q4_k_t16_wmma_prefill_shared_b_row64_bf16_bf16_out": "shared_b_row64",
+    }
+    for name, label in owners.items():
+        monkeypatch.setattr(
+            t16_prefill, name, lambda *a, _label=label, **k: calls.append(_label))
+    with (
+        q4_t16_physical_extra_rowtiles_session(True),
+        target_verifier_active_slots_session(5),
+    ):
+        selector(1, 2, 3, 24, 5_120, 17_408)
+    with (
+        q4_t16_physical_extra_rowtiles_session(True),
+        target_verifier_active_slots_session(7),
+    ):
+        selector(1, 2, 3, 24, 5_120, 17_408)
+    with (
+        q4_t16_physical_extra_rowtiles_session(True),
+        physical_exact_rowtiles_session(True),
+    ):
+        selector(1, 2, 3, 8, 5_120, 17_408)
+    selector(1, 2, 3, 6, 5_120, 10_240)
+    selector(1, 2, 3, 7, 5_120, 10_240)
+    selector(1, 2, 3, 35, 5_120, 17_408)
+    selector(1, 2, 3, 128, 5_120, 17_408)
+    monkeypatch.setenv(t16_prefill._ENV_SINGLE_WAVE_MAX_ROWS, "0")
+    monkeypatch.setattr(t16_prefill, "_SINGLE_WAVE_MAX_ROWS_RESOLVED", None)
+    selector(1, 2, 3, 5, 5_120, 17_408)
+    assert calls == [
+        "rows8", "rows6", "rowtile", "rowtile",
+        "shared_b1r1", "shared_b_row64", "single_wave", "shared_b",
+    ]
 
 
 def test_q4_t16_unequal_dual_prefill_leaf_contract() -> None:
