@@ -6,13 +6,12 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
-## Unreleased
+## v0.14.0 - 2026-12-31
 
 This release speeds up Qwen4 for several requests at once, drafts by default on more
 models, and lets Qwen4 and Gemma 4 read images in any chat message.
 
-Tested on Radeon 8060S (`gfx1151`) and Radeon Pro W7900 (`gfx1100`). Images on Qwen4 and
-Gemma 4 were tested on the 8060S only.
+Tested on Radeon 8060S (`gfx1151`) and Radeon Pro W7900 (`gfx1100`).
 
 ### Faster: Qwen4-35B-A3B on 8060S
 
@@ -39,10 +38,14 @@ Tok/s, v0.13.0 → now, for models that changed by 5% or more:
 | Inkling 2 Mini `UD-Q4_K_M` | 8060S | 808 → 810 | 41.1 → 41.1 | 34.7 → 39.6 |
 | Ornith 1.5 35B-A3B `Q4_K_M` | 8060S | 2,075 → 2,063 | 68.3 → 68.4 | 60.2 → 64.6 |
 | Qwen3.6-35B-A3B `UD-Q4_K_M` | 8060S | 1,890 → 1,902 | 60.8 → 60.9 | 66.8 → 70.7 |
-| Qwen4-35B-A3B `UD-Q4_K_XL` | W7900 | 4,147 → 4,092 | 103.0 → 113.5 | 143.4 → 136.3 |
-| Qwen4-35B-A3B `UD-IQ3_XXS` | W7900 | 3,427 → 3,433 | 110.8 → 123.5 | 143.5 → 143.4 |
+| Qwen4-35B-A3B `UD-Q4_K_XL` | W7900 | 4,147 → 4,118 | 103.0 → 113.4 | 143.4 → 138.2 |
+| Qwen4-35B-A3B `UD-IQ3_XXS` | W7900 | 3,427 → 3,427 | 110.8 → 123.3 | 143.5 → 132.1 |
+| Gemma 4 26B-A4B `UD-Q4_K_XL` | W7900 | 3,849 → 3,831 | 71.1 → 71.4 | 135.3 → 158.6 |
+| Ornith 1.5 35B-A3B `Q4_K_M` | W7900 | 2,092 → 2,093 | 91.7 → 91.5 | 103.7 → 115.3 |
+| Inkling 2 Mini `UD-Q4_K_M` | W7900 | 1,507 → 1,507 | 53.6 → 53.6 | 46.7 → 50.8 |
+| Qwen3.6-35B-A3B ParoQuant W4 | W7900 | 2,481 → 2,456 | 101.0 → 106.2 | 119.4 → 120.5 |
 
-Slower with drafting on W7900: Ornith 1.5 103.7 → 72.9, Qwen3.8-27B `Q4_K_M` 55.0 → 52.1, and Qwen4's prompts 3,762 → 3,169. [All 8060S results](benchmarks/results/2026-12-31-gfx1151-release/README.md) · [W7900 results](benchmarks/results/2026-12-31-gfx1100-release/README.md)
+Slower with drafting on W7900: Qwen4's prompts, 3,762 → 3,208 with `UD-Q4_K_XL` and 3,184 → 2,752 with `UD-IQ3_XXS`. [All 8060S results](benchmarks/results/2026-12-31-gfx1151-release/README.md) · [W7900 results](benchmarks/results/2026-12-31-gfx1100-release/README.md) · [Ornith on W7900](benchmarks/results/2026-12-31-gfx1100-bulk/README.md)
 
 ### New
 
@@ -71,6 +74,12 @@ Slower with drafting on W7900: Ornith 1.5 103.7 → 72.9, Qwen3.8-27B `Q4_K_M` 5
 ### Changed
 
 - **Turn drafting off:** `"speculative": false` in a request
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.14.0
+```
 
 ## v0.13.1 - 2026-12-29
 

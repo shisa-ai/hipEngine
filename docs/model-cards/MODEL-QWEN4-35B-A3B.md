@@ -248,6 +248,7 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
   passed on the 8060S. The W7900 runs above used an earlier build; the new
   wide projections have registry tests there, not a new model-quality run.
 - Images were checked with drawings, rendered text and a drawn web page, not with a visual
-  benchmark, and on the 8060S only.
+  benchmark. Most of these checks ran on the 8060S; on the W7900 the seven tests of the
+  encoder and of image prompts passed.
 - The [8060S concurrency test](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-concurrency-wave.json)
   covered two, four and eight requests, not sixteen.
