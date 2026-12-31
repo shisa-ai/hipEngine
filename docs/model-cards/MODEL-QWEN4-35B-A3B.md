@@ -29,12 +29,16 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
 A drafter in the repository's `MTP` folder, beside the target, or in a nearby folder
 named after `MTP` or `DFlash` is loaded without options. To choose one, pass its file as
 `draft_model` to `LLM` or `--draft-model` to `hipengine serve`. A request uses the drafter with
-`SamplingParams(speculative_mtp=True)` or `"speculative": true`. The server on
-`gfx1151` also drafts requests that do not ask for it: greedy ones, and any with tools or a
-JSON schema. Several draft side by side, and each pass leaves out those whose drafts do not
-pay for all. On `gfx1100` greedy and processed-argmax requests also draft automatically when
-the output horizon can repay the measured draft prefill cost; sampled requests draft only
-when they ask. Muse Glimmer uses a different provider (`dflash`).
+`SamplingParams(speculative_mtp=True)` or `"speculative": true`.
+
+On `gfx1151`, the server can draft automatically for greedy and sampled requests,
+including tool calls and JSON schemas. When requests run together, the scheduler
+chooses which ones to draft on each pass. Send `"speculative": false` to opt out.
+On `gfx1100`, greedy and processed-argmax requests also draft automatically when
+the output horizon can repay the measured draft prefill cost; sampled requests
+draft only when they ask. Direct Python calls on either backend require
+`SamplingParams(speculative_mtp=True)` to draft. Muse Glimmer uses a different
+provider (`dflash`).
 
 Measured on the W7900 (UD-Q4_K_XL, Q8 MTP head, prefix cache off) priming the draft adds
 about 23 us per prompt token, while MTP decode saves about 4.5 ms per output token. The

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.memory import free, host_array_ptr, malloc
+from hipengine.generation.qwen4_dflash2 import narrow_products
 from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
 from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import dflash_dense_bf16_to_f32
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
@@ -15,17 +16,19 @@ from tests import test_gpu_dflash2_native_forward as native
 pytestmark = native.pytestmark
 
 
-@pytest.fixture(scope="module", params=(True, False), ids=("quantized", "bf16"))
+@pytest.fixture(scope="module", params=("quantized", "narrow", "bf16"))
 def drafters(request):
     """Five requests with contexts of different lengths, one longer than the window."""
 
     from hipengine.core.hip import get_hip_runtime
 
-    rng, runtime = np.random.default_rng(5), get_hip_runtime()
+    rng, runtime, quantized = np.random.default_rng(5), get_hip_runtime(), request.param != "bf16"
+    narrow = narrow_products("hip_gfx1151") if request.param == "narrow" else None
     config = replace(native._make_small_config(), block_size=8, selector_top_k=16, sliding_windows=(32, 32))
     first = DFlash2NativeDrafter(config, native._make_small_weights(rng), runtime=runtime, max_context_len=256,
-                                 quantize_weights=request.param, several_blocks=True)
-    assert DFlash2BlockBatch.supports(first) and bool(first._q4_mlp) is request.param
+                                 quantize_weights=quantized, several_blocks=True, narrow=narrow)
+    assert DFlash2BlockBatch.supports(first) and bool(first._q4_mlp) is quantized
+    assert bool(first._narrow) is (narrow is not None)
     several = [first, *(first.for_another_request() for _ in range(4))]
     try:
         for drafter, rows in zip(several, (0, 3, 40, 90, 17)):

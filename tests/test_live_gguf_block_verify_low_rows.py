@@ -66,3 +66,32 @@ def test_block_verify_matches_serial_exact_below_conv_kernel(
             session._free_linear_state_snapshot(snap)
 
     assert not failures, "; ".join(failures)
+
+
+def test_block_verify_goes_on_past_1024_tokens(hip_test_target_arch: str) -> None:
+    """A block that ends beyond 1,023 tokens takes another attention route."""
+    try:
+        ctypes.CDLL("libamdhip64.so")
+    except OSError:
+        pytest.skip("HIP runtime is not available")
+
+    from hipengine.loading.gguf import GGUFReader
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+    from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+
+    text = (Path(__file__).parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(GGUFReader(MODEL).info).encode(text)[:1506]
+    with Qwen35GGUFResidentSession(MODEL, use_wmma_prefill=True, use_gemv_decode=True,
+                                   max_sequence_length=2048) as session:
+        for start in (1016, 1020, 1500):
+            session.reset()
+            session.prefill(tokens[:start], return_logits=False)
+            block = tokens[start:start + 6]
+            snapshot = session._linear_state_snapshot()
+            try:
+                want = session.verify_target_block_serial_exact(block).token_ids
+                session._restore_linear_state_snapshot(snapshot, position=start)
+                got = session.verify_target_block(block, bulk_attention_mode="bulk").token_ids
+            finally:
+                session._free_linear_state_snapshot(snapshot)
+            assert [int(t) for t in got] == [int(t) for t in want], start

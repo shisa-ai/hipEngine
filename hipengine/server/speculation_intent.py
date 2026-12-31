@@ -42,6 +42,12 @@ class SpeculationIntent:
     thinking_limits: RequestedThinkingLimits = RequestedThinkingLimits()
 
     @property
+    def automatic(self) -> bool:
+        """Neither route was requested or disabled by the client."""
+
+        return self.mtp is None and self.provider is None
+
+    @property
     def explicit_mtp(self) -> bool:
         """The request asked for MTP, so it runs or is refused by name."""
 

@@ -6,7 +6,8 @@ import pytest
 
 from hipengine.generation.qwen4_exp_request_drafts import (
     RequestDrafts, choose_drafters, offer_together, rows_to_check)
-from hipengine.speculative.draft_policy import ChainPolicy, CycleCosts, DraftPace, Drafts, rows_worth_checking, worth_drafting
+from hipengine.speculative.draft_policy import (
+    ChainPolicy, CycleCosts, DraftPace, Drafts, MeasuredCosts, rows_worth_checking, worth_drafting)
 from tests._qwen4exp_ar_batch_fixtures import FakeDraft
 
 PROMPT = tuple(range(1, 31))
@@ -341,3 +342,20 @@ def test_the_price_of_a_block_falls_with_the_number_of_requests_that_draft():
     drafts = _request(draft=_BlockDraft())
     assert drafts.draft_cost(3) == 2.0 and drafts.draft_cost(3, beside=4) == 0.5
     assert _request().draft_cost(3, beside=4) == 3.0
+
+
+def test_measured_costs_lie_on_straight_lines_between_the_measured_passes():
+    costs = MeasuredCosts(request=0.5, rows=((1, 7.0), (2, 8.0), (8, 14.0)))
+    assert [costs.check(0, rows) for rows in (1, 2, 5, 8)] == [7.0, 8.0, 11.0, 14.0]
+    assert costs.check(4, 5) == 13.0
+    assert costs.check(0, 14) == 20.0  # The last line goes on.
+
+
+def test_drafts_are_priced_by_the_number_that_draft():
+    """Two that draft side by side can be worth it at a price for two, though each expects the price of one alone."""
+
+    expected = [(1.0, 4.0, 9.0), (1.0, 4.0, 9.0), (0.0, 4.0, 9.0)]
+    settings = dict(requests=3, check=lambda rows: 10.0 + 0.25 * rows)
+    assert worth_drafting(expected, **settings) == [False] * 3
+    assert worth_drafting(expected, **settings, price=lambda count: 1.0) == [True, True, False]
+    assert worth_drafting(expected, **settings, price=lambda count: 1.0 if count == 3 else 9.0) == [False] * 3

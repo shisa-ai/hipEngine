@@ -31,6 +31,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
 )
 from hipengine.quant.gguf import GGMLQuantizationType, bf16_to_float32
 from hipengine.runtime.qwen4_exp_runner import (
+    WIDE_MIXER_ROWS,
     Qwen4ExpGRScratch,
     _qwen4_exp_gr_sigmoid_mean_fused,
     run_qwen4_exp_gr_read,
@@ -47,8 +48,8 @@ def _hip_available() -> bool:
 
 def test_qwen4_exp_gr_sigmoid_mean_fusion_is_bounded() -> None:
     assert _qwen4_exp_gr_sigmoid_mean_fused(1) is True
-    assert _qwen4_exp_gr_sigmoid_mean_fused(256) is True
-    assert _qwen4_exp_gr_sigmoid_mean_fused(257) is False
+    assert _qwen4_exp_gr_sigmoid_mean_fused(WIDE_MIXER_ROWS - 1) is True
+    assert _qwen4_exp_gr_sigmoid_mean_fused(WIDE_MIXER_ROWS) is False
     assert _qwen4_exp_gr_sigmoid_mean_fused(508) is False
 
 

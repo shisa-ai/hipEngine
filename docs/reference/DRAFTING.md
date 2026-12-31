@@ -10,13 +10,21 @@ make this faster for any model. Use them in a new drafter's cycle. Do not write
 another lookup or another depth rule.
 
 - **`CopyDrafts`** proposes tokens from the prompt or the answer when the last
-  tokens stood there before. The drafter does not run for them. After a match of
+  tokens stood there before. The drafter does not run for them. It also finds a
+  prompt that the answer repeats in another form: a file listing without its line
+  numbers, text escaped for JSON, or the lines of a diff. After a match of
   24 tokens or more it copies up to the limit. For shorter matches the default
-  is four tokens. Glimmer instead copies up to the depth it would check that
-  cycle, so a match can replace the neural draft without widening the check.
+  is four tokens, and `sure=True` leaves them to the drafter. That is right for a
+  good one: with such copies Qwen4 needed 37 checks instead of 29 for JSON with
+  changed prices, and Gemma 4 38. Glimmer instead copies up to the depth it
+  would check that cycle, so a match can replace the neural draft without
+  widening the check.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
-  one that takes the product below `check` is not checked.
+  one that takes the product below `check` is not checked. The thresholds belong
+  to a drafter: drafters are surer than they are right. Of the chains that the
+  Qwen4 head gave 0.85, about half were right. Choose them by paired runs, not as
+  if they were the odds.
 
 The target's own law selects every token, so neither changes what is sampled.
 
@@ -45,7 +53,9 @@ that do not. The same file has what that takes:
 - **`CycleCosts`** says what a pass costs by requests and rows. Take fixed
   proportions from a measurement, not live times, or answers differ from run to run.
   Beyond some number of rows most weights are read anyway, and a row more costs less
-  (`even`, `further`). `fits` keeps the passes to a few sizes, so that they run from
+  (`even`, `further`). **`MeasuredCosts`** takes the measured widths themselves, which
+  Qwen4 uses: its passes switch kernels at some widths, and no single line fits that.
+  Measure the widths again when the kernels of a pass change. `fits` keeps the passes to a few sizes, so that they run from
   recordings.
 - **`DraftPace`** remembers what the drafts of a request yield and cost. A request
   starts with what the last ones of the server saw (`common`), and the first one with
@@ -54,7 +64,8 @@ that do not. The same file has what that takes:
 - **`worth_drafting`** decides in each pass, for all requests together, who runs its
   drafter: those with which the product of all speeds is the highest. Total tokens
   are not enough, as easy text then slows down the others. Requests that wait for
-  their prompt to be read count as well.
+  their prompt to be read count as well. Where a drafter works for several requests in
+  one pass, `price` gives the cost of a draft by the number that would draft.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
 puts them together for one request. What it needs from a drafter beyond the table
@@ -84,17 +95,17 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 
 | Route | Copies | Depth |
 | --- | --- | --- |
-| NemoChonk MTP | up to 7 | probability, up to 5; several requests share a pass of 8 rows |
-| Qwen3.8-27B MTP | up to 7 | 3, extended to 5 by probability |
+| NemoChonk MTP | up to 7 | probability, up to 5; several requests share [one check](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
+| Qwen3.8-27B MTP | up to 5 with one configured slot, 7 with more | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7 | probability (0.6, 0.4), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.8, 0.6), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
-| Gemma 4 MTP | up to 7, also in packed requests | probability (0.7, 0.5), up to 5 |
+| Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` greedy use 15 when the block allows it. An explicit budget fixes the depth on both. |
 | Laguna DFlash | up to 7 | 4 |
-| Inkling DSpark | none: the target checks one row at a time, so a copy saves only the draft | fixed |
-| PARO MTP | none: its session holds four checked rows, and its checks can already choose other tokens than single steps do, so deeper ones need a quality check first | fixed, up to 3 |
+| Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
+| PARO MTP | only when the copy fills the planned depth; the target still checks at most four rows including the root | fixed, up to 3 |
 
 The measurements are in `benchmarks/experiments/2026-12-29-*`.
 
@@ -112,10 +123,17 @@ The measurements are in `benchmarks/experiments/2026-12-29-*`.
 - **Each request for itself.** Four requests that draft side by side can gain where
   one alone does not. When each took its own pauses, they never drafted together again.
 - **More drafts are not free.** From four requests on, NemoChonk Nano is as fast or
-  faster without drafts, so a request that did not ask for them stops drafting there.
-- **A second pass.** A pass can hold few rows. Three NemoChonk requests with three
+  faster without drafts. Automatic drafts pause at the fourth occupied
+  slot on Nano and the fifth on ternary Flash. Queued requests do not count.
+  To resume, the head reads each token
+  chosen in the meantime with the preceding target row. It keeps at most one
+  batch of these pairs, reading a full batch without predicting a token when
+  it needs the space. The target and sampler never repeat a step.
+- **A second pass.** A pass can hold few rows. Three NemoChonk Nano requests with three
   drafts each needed two, and lost 28 %. With one pass for the likeliest drafts
   they gain 8 %.
-- **Prompts read without the drafter.** If a plain request reads a prompt first,
-  a later drafting request reuses it, but its drafter has not read it and is
-  accepted less. Do not start a benchmark with the plain arm.
+- **Prompts read without the drafter.** A target cache hit alone used to leave
+  the Qwen GGUF NextN head without the prompt, reducing acceptance. Plain prefill
+  now [saves the missing rows](QWEN-GGUF-RUNTIME.md) when the host budget allows.
+  The first drafting request replays them and saves a checkpoint. Measure that
+  first hit separately from later hits, and clear the cache between comparisons.

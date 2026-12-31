@@ -4875,6 +4875,11 @@ class LagunaGGUFResidentSession:
                         runtime=self.runtime,
                         stream=stream,
                     )
+                    if rows >= 128 or end_position >= 32_768:
+                        # Many rows, or few behind a long history, are seconds of GPU work.
+                        # One wait for all of it looks like a stalled queue to ``gpu_stall``,
+                        # which remaps the queue after two seconds.
+                        self.runtime.stream_synchronize(stream)
             if stage_verifier_kv:
                 self._staged_verifier_tokens = tokens
             else:
@@ -4966,28 +4971,18 @@ class LagunaGGUFResidentSession:
             self.long_attention_hipblaslt = route
         return route
 
-    def _ensure_block_attention_hipblaslt(
-        self,
-        query_rows: int = 128,
-    ) -> LagunaAttentionHipblasLt:
-        parsed_rows = int(query_rows)
+    def _ensure_block_attention_hipblaslt(self) -> LagunaAttentionHipblasLt:
         route = self.block_attention_hipblaslt
         if route is None:
-            maximum_context = self.context_length // 128 * 128
             route = LagunaAttentionHipblasLt(
                 runtime=self.runtime,
                 packed_queries=True,
                 wave_rows_softmax=True,
-                max_context=maximum_context,
+                max_context=max(1024, -(-self.context_length // 128) * 128),
                 max_q_heads=48,
-                block_context=4096,
-                query_rows=parsed_rows,
+                block_context=1024,
             )
             self.block_attention_hipblaslt = route
-        elif route.query_rows != parsed_rows:
-            raise RuntimeError(
-                "Laguna block-attention query width changed within one session"
-            )
         return route
 
     def _ensure_swa_attention_hipblaslt(self) -> LagunaSwaAttentionHipblasLt:
@@ -5242,7 +5237,18 @@ class LagunaGGUFResidentSession:
             )
             else min(self.prefill_chunk_policy.attention_rows, 128)
         )
-        attention_ranges = tuple(
+        history = (
+            self.kv_cache.dense_history_view(layer_id, rows, row_positions_ptr=scratch.positions.ptr)
+            if self.prefill_block_attention_hipblaslt and not stage_verifier_kv
+            else None
+        )
+        block_attention = history is not None and select_laguna_long_attention_route(
+            enabled=self.prefill_long_attention_hipblaslt, bounded=True, short_route=False,
+            full_attention=True, rows=rows, start=history[2],
+            context_length=self.context_length, q_heads=heads,
+            kv_heads=config.head_count_kv, head_dim=config.key_length,
+        ) is not None
+        attention_ranges = ((0, rows),) if block_attention else tuple(
             (start, min(attention_limit, rows - start))
             for start in range(0, rows, attention_limit)
         )
@@ -5253,6 +5259,7 @@ class LagunaGGUFResidentSession:
             and self.prefill_attention_hipblaslt_packed_queries
             and self.prefill_kv_preappend
             and not stage_verifier_kv
+            and not block_attention  # It reads queries as the projection writes them.
         ):
             for row_offset, attention_rows in attention_ranges:
                 if not self.kv_cache.can_dense_initial_prefill(
@@ -5338,6 +5345,22 @@ class LagunaGGUFResidentSession:
                     row_offset=row_offset,
                 )
             )
+            if block_attention:
+                state, spans, start = history
+                self.kv_cache.append_rows(
+                    layer_id, scratch.key_rotated.ptr, scratch.value.ptr, rows,
+                    stream=stream, library=self.libraries.kv_attention,
+                )
+                self._ensure_block_attention_hipblaslt().launch(
+                    scratch.query_rotated.ptr, state.key_cache.ptr, state.value_cache.ptr,
+                    scratch.context.ptr, spans,
+                    rows=rows, start_position=start, num_q_heads=heads,
+                    num_kv_heads=config.head_count_kv, head_dim=config.key_length,
+                    scale=config.key_length**-0.5, stream=stream,
+                    kv_library=self.libraries.kv_attention,
+                    dense_contiguous_cache=self.prefill_dense_contiguous_cache,
+                )
+                continue
             query_is_packed = row_offset in packed_query_offsets
             if (
                 self.prefill_attention_hipblaslt_packed_query_producer
@@ -5386,8 +5409,11 @@ class LagunaGGUFResidentSession:
                         )
                     )
                     long_attention_route = select_laguna_long_attention_route(
-                        enabled=self.prefill_long_attention_hipblaslt,
-                        bounded=self.prefill_block_attention_hipblaslt,
+                        enabled=(
+                            self.prefill_long_attention_hipblaslt
+                            and not self.prefill_block_attention_hipblaslt
+                        ),
+                        bounded=False,
                         short_route=use_attention_hipblaslt,
                         full_attention=layer.attention_type == FULL_ATTENTION,
                         rows=attention_rows, start=blas_start,
@@ -5412,9 +5438,7 @@ class LagunaGGUFResidentSession:
                         and query_is_packed
                     )
                     attention_route = (
-                        self._ensure_block_attention_hipblaslt(attention_rows)
-                        if long_attention_route == "bounded"
-                        else self._ensure_long_attention_hipblaslt()
+                        self._ensure_long_attention_hipblaslt()
                         if use_long_attention_hipblaslt
                         else self._ensure_attention_hipblaslt()
                     )

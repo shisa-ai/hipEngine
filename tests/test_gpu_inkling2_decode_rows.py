@@ -39,7 +39,7 @@ def _skip_unless_runnable() -> str:
 
 @pytest.mark.parametrize('profile', ['fast', 'production'])
 def test_experts_match_independent_rows_at_each_overlap(monkeypatch, profile):
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile=profile,
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile=profile,
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         owner = text.projection
@@ -67,7 +67,7 @@ def test_experts_match_independent_rows_at_each_overlap(monkeypatch, profile):
 
 def test_provisional_target_continues_from_only_the_accepted_prefix():
     """Changing the rejected suffix must not change the next logits at the same projection width."""
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=4096, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         width = text.config['sliding_window_size']
@@ -111,7 +111,7 @@ def test_provisional_target_continues_from_only_the_accepted_prefix():
 
 
 def test_resident_verification_keeps_only_the_selected_target_rows(monkeypatch):
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=4096, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         if not text.resident_decode:
@@ -151,12 +151,18 @@ def test_resident_verification_keeps_only_the_selected_target_rows(monkeypatch):
                 np.testing.assert_allclose(live.step(prompt[0]), control.step(prompt[0]), atol=1e-4, rtol=1e-5)
 
 
-def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+@pytest.mark.parametrize('fuse_sink', [False, True])
+def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch, fuse_sink):
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=2048, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         owner = text.projection
-        launch = owner._prepare_decode_kv
+        if fuse_sink and llm.resolved_backend == 'hip_gfx1100':
+            pytest.skip('the fused sink projection is registered only on gfx1151')
+        if not fuse_sink:
+            monkeypatch.setattr(owner, '_prepare_sink', None)
+        route = '_prepare_sink' if fuse_sink else '_prepare_decode_kv'
+        launch = getattr(owner, route)
         post = owner._q8_post
         assert launch is not None and post is not None
         histories = set()
@@ -176,10 +182,12 @@ def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
             for session in (live, control):
                 session.prefill_block((prompt * start)[:start], logits=False)
             for token in prompt[:5]:
-                monkeypatch.setattr(owner, '_prepare_decode_kv', None)
-                monkeypatch.setattr(owner, '_q8_post', None)
-                expected = control.step(token)
-                monkeypatch.setattr(owner, '_prepare_decode_kv', observed)
+                with monkeypatch.context() as separate:
+                    separate.setattr(owner, '_prepare_sink', None)
+                    separate.setattr(owner, '_prepare_decode_kv', None)
+                    separate.setattr(owner, '_q8_post', None)
+                    expected = control.step(token)
+                monkeypatch.setattr(owner, route, observed)
                 monkeypatch.setattr(owner, '_q8_post', projected)
                 np.testing.assert_array_equal(live.step(token).view('u4'), expected.view('u4'))
             assert calls == {False, True}
@@ -189,7 +197,7 @@ def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
 
 
 def test_graph_replay_matches_eager_across_log_scale_floor(monkeypatch):
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         prompt = llm.tokenize(PROMPTS[3])
@@ -209,7 +217,7 @@ def test_graph_replay_matches_eager_across_log_scale_floor(monkeypatch):
 
 
 def test_eager_block_after_graph_replay_uses_current_position():
-    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         if not text.decode_graph or not text.resident_decode:
@@ -229,7 +237,7 @@ def test_eager_block_after_graph_replay_uses_current_position():
 
 def test_neighbor_prefill_grows_scratch_between_graph_steps():
     model = _skip_unless_runnable()
-    with closing(LLM(model=model, backend='hip_gfx1100', execution_profile='production', max_sequence_length=256,
+    with closing(LLM(model=model, execution_profile='production', max_sequence_length=256,
                      prefix_cache='off', speculative_mtp_serving='off')) as llm:
         text = llm._get_text_generator().model
         if not text.decode_graph or not text.resident_decode:
@@ -259,7 +267,7 @@ def test_neighbor_prefill_grows_scratch_between_graph_steps():
 def test_batched_prompts_match_single_prompts_and_decode_together(profile):
     model = _skip_unless_runnable()
     params = SamplingParams(**PARAMS)
-    with closing(LLM(model=model, backend="hip_gfx1100", execution_profile=profile, max_sequence_length=256,
+    with closing(LLM(model=model, execution_profile=profile, max_sequence_length=256,
                      prefix_cache="off", speculative_mtp_serving="off")) as llm:
         text = llm._get_text_generator().model
         alone = [llm.generate_detailed([prompt], params)[0] for prompt in PROMPTS]

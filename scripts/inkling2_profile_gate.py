@@ -877,7 +877,7 @@ def _route_metadata(llm: Any, model: Any, arm: Candidate) -> dict[str, Any]:
     return {
         "profile": profile,
         "manifest_sha256": getattr(llm, "execution_profile_manifest_sha256", None),
-        "backend": getattr(llm, "backend", None),
+        "backend": llm.resolved_backend,
         "target_arch": getattr(projection, "_target_arch", None),
         "routes": flags,
     }

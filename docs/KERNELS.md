@@ -286,9 +286,10 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_window.h` | The decoder that `gguf_iq_expert_decode` and `gguf_iq_routed_gemm` share. It unpacks eight values of an IQ4_XS, IQ3_S, IQ3_XXS, Q4_K, Q5_K or Q6_K block from whole words. |
 | `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
 | `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
-| `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 16 rows, each expert in use read once. |
+| `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 56 rows, each expert in use read once. |
 | `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K output head, 16 rows at a time, with exact products of the few tokens that can win. |
-| `quant/gguf_k_wave.h` | The decoder and the reduction that `qwen4_exp_shared_experts` and `gguf_screened_head` share: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
+| `quant/gguf_k_wave.h` | Block layouts and small helpers that `qwen4_exp_shared_experts` and `gguf_screened_head` share, and the head's decoder: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
+| `quant/gguf_q8_0_wave_rows.hip` | Decode. Raw Q8_0 matrices times one to eight rows, one output per wave: one matrix (drafters), or up to four that read the same rows in one launch (Qwen4Exp). |
 | `quant/gguf_dense_unpack.hip` | Prefill. Unpacks one Q4_K, Q5_K, Q6_K or Q8_0 matrix to FP16 in storage the runner lends, then multiplies with `linear/dense_f16_gemm`. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
 | `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill. On gfx1151, bulk IQ3_S, IQ4_NL, and Q3_K shapes can share weight expansion across waves. Qualified IQ4_XS projections use the same cooperative kernel with activations cast once into resident FP16 scratch; inline conversion and per-slot strict routes remain available. On gfx1151, IQ4_XS projections of 8 to 64 rows run the one-row-tile variant of that kernel (`coop64_r1`), which does not change the per-output arithmetic. |
@@ -316,6 +317,8 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | Source | Purpose |
 | --- | --- |
 | `fused/qwen4_exp_gr.hip` | Gated branch reads, writes, and mixing. |
+| `fused/qwen4_exp_mixer.hip` | Decode. The residual write, norm, projections and gated mean of one mixer for one to eight rows in one launch. |
+| `moe/qwen4_exp_router.hip` | Decode. The router of one to eight rows in one launch: products, choice of experts and BF16 rows. |
 | `fused/qwen4_exp_ple.hip` | Positional-embedding gating, convolution, and addition. |
 | `linear_attn/qwen4_exp_gdn.hip` | Gated delta recurrence with sigmoid output gating; on gfx1151 the D128, 16-key/32-value-head prefill variant reuses normalized queries and keys, with the ordered narrow kernel as fallback. |
 | `attention/qwen4_exp_qsa.hip` | Sparse-attention rotary transforms, block pooling/scoring/selection, and attention. |
@@ -514,6 +517,7 @@ hipengine/kernels/hip_gfx1100/
 │   ├── paro_combine.hip
 │   ├── paro_silu.hip
 │   ├── qwen4_exp_gr.hip
+│   ├── qwen4_exp_mixer.hip
 │   └── qwen4_exp_ple.hip
 ├── linear/
 │   ├── dense_f16_gemm.hip
@@ -532,6 +536,7 @@ hipengine/kernels/hip_gfx1100/
 │   ├── group_scatter.hip
 │   ├── laguna_router.hip
 │   ├── maple_moe.hip
+│   ├── qwen4_exp_router.hip
 │   └── router.hip
 ├── norm/
 │   ├── inkling2_attention_prepare.hip
@@ -703,22 +708,46 @@ refines the tile4 route for K2048, 256 experts, and 33–4096 rows. It uses
 aligned vector operand loads and preserves the same FP32 reduction tree.
 Unaligned inputs use the dense tile4 parent.
 
-## Qwen4Exp experts of 2 to 16 rows
+## Qwen4Exp experts of 2 to 56 rows
 
 `quant/qwen4_exp_shared_experts.{hip,py}` serves steps of several requests and
 checks of drafts at K2048, N512, 256 experts and top 8, from the raw GGUF
 tensors. All keys have the variant `shared_experts_k2048_n512_e256_top8`:
 
-- `moe_group_compact/generic`: sorts up to 128 routed lanes by expert, with the
+- `moe_group_compact/generic`: sorts up to 448 routed lanes by expert, with the
   bounds of each expert's lanes and the list of experts in use, in one launch.
 - `moe_linear_pair/{gguf_q4_k,gguf_q5_k}`: gate, up and SwiGLU in one launch.
 - `moe_linear/{gguf_q5_k,gguf_q6_k}`: the projection back.
 
-A wave decodes one weight row and multiplies it with every row that chose the
-expert, so memory is read once per expert in use. Decoding, the four partial
-sums and the reduction are those of the one-row kernels, and a row has the same
-bits alone and in company, in every execution profile. Other shapes and formats
-take the routes below.
+A wave decodes one weight row and multiplies it with up to four rows that chose the
+expert, so memory is read once per expert in use. Each lane takes a 4-byte word of a
+block, so that one load of a wave brings all codes of 256 weights, and the loads of
+four blocks go out together. That reads 200 to 220 GB/s on a Radeon 8060S. A row has
+the same bits in any company, but not those of the exact one-row kernels, so these
+kernels belong to the production plan (`few_rows`). Strict, and other shapes and
+formats, take the routes below.
+
+## Qwen4Exp passes of one to eight rows
+
+With so few rows a pass takes as long as reading its weights, so these kernels keep
+memory busy. `small_block_kernels` publishes them for the production plan through
+`hipengine/runtime/gguf_few_rows.py`. All are registered for `hip_gfx1151`.
+
+- `gr_mixer/gguf_q8_0/one_launch_f16` (`fused/qwen4_exp_mixer.{hip,py}`): a whole
+  residual mixer, K2048 with rank 256 or K2560 with rank 320. Its groups take the
+  items of each phase from counters and load the weights of the next phase while they
+  wait. A group only waits for items that running groups hold. The state of a mixer
+  (`STATE_BYTES`) has to be zero before its first launch, and every launch leaves it so.
+  The mixed rows come out in FP32 and in half precision.
+- `router/f32/one_launch` (`moe/qwen4_exp_router.{hip,py}`): the products with all experts'
+  rows, the choice of the likeliest ones with their weights, and the rows in BF16, for 256
+  experts of K2048 or 512 of K2560. The loader keeps the FP32 router once more in BF16 where
+  that loses nothing, as in files made from BF16 models, and the kernel reads that copy.
+- `linear_set/gguf_q8_0/wave_set_f32_out` (`quant/gguf_q8_0_wave_rows.{hip,py}`): up to
+  four matrices times the same rows, for the recurrent layer's and the attention's
+  inputs. Up to four rows may be FP32. More are read in half precision. Matrices of up
+  to 3 MB also take 9 to 56 rows, eight per launch, as they stay in a cache meanwhile.
+- `linear/gguf_q8_0/wave_rows_*`: one matrix, with BF16 forms for the DFlash2 drafter.
 
 ## Screened output head
 

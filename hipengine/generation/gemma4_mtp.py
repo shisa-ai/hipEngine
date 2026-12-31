@@ -106,8 +106,9 @@ _MAX_CANDIDATES = 8
 # The depth an omitted caller gets. The adapter accepts 1.._MAX_CANDIDATES; the
 # registration carries this default so server capability reads need no load.
 _DEFAULT_CANDIDATE_BUDGET = 4
-# How deep a request drafts at the default depth, from the probabilities of the head.
-_CHAIN = ChainPolicy(draft_on=0.7, check=0.5)
+# How deep a request drafts at the default depth, from the probabilities of the head,
+# which is surer than it is right.
+_CHAIN = ChainPolicy(draft_on=0.85, check=0.7)
 
 
 @dataclass(frozen=True)
@@ -476,7 +477,9 @@ class Gemma4MTPTextProvider:
             # construction, and `remaining == 1` falls through to a zero-draft
             # cycle, which is a plain single-token verify.
             budget = min(candidate_budget, remaining - 1)
-            copied = () if copies is None else copies.propose(generated, min(self.max_drafts, remaining - 1))
+            # After a short match the head is right more often than the copied text.
+            copied = () if copies is None else copies.propose(
+                generated, min(self.max_drafts, remaining - 1), sure=True)
             if len(copied) < budget:
                 copied = ()
             if not copied and policy is not None:

@@ -1239,64 +1239,96 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
-def test_generator_mtp_suffix_lookup_preserves_ar(
-    tmp_path: Path, monkeypatch
-):
+@pytest.mark.parametrize("batch", [False, True])
+def test_exact_checks_give_the_scores_of_single_steps(tmp_path: Path, batch: bool):
+    """Of every row, also in the step after a rejection at any place."""
+
     from hipengine.generation.nemochonk import NemochonkGenerator
-    from hipengine.generation.nemochonk_suffix import SuffixDraftMatch, SuffixDrafter
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkBatchSegment
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    generator = NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+        backend="hip_gfx1151", context_length=128)
+    prompt, text = [5, 6, 7, 8], [130, 253, 24, 9, 77, 41, 12, 60, 18]
+    try:
+        runner = generator._ensure_runner()
+        runner.forward(prompt)
+        single = [np.array(runner.forward([token])[-1]) for token in text]
+        for rows in range(2, runner.max_snapshot_tokens + 1):
+            for kept in range(1, rows + 1):
+                runner.reset()
+                runner.forward(prompt)
+                options = dict(all_logits=True, return_hidden=True, save_snapshots=True, exact_arithmetic=True)
+                if batch:
+                    segment = NemochonkBatchSegment(slot=0, token_ids=tuple(text[:rows]), start_pos=len(prompt))
+                    scores, _ = runner.forward_batch([segment], **options)
+                else:
+                    scores, _ = runner.forward_device(
+                        text[:rows], start_pos=len(prompt), update_position=False, **options)
+                for row in range(rows):
+                    np.testing.assert_array_equal(runner.copy_logits_row(scores, row, rows), single[row])
+                if kept < rows:
+                    runner.restore_gdp_snapshot(kept)
+                runner.position = len(prompt) + kept
+                np.testing.assert_array_equal(runner.forward([text[kept]])[-1], single[kept])
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_direct_drafting_copies_repeated_text(tmp_path: Path, monkeypatch, temperature: float, explicit: bool):
+    """Right copies, and wrong ones at every place, give the text of plain decoding."""
+
+    from hipengine.generation import nemochonk
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
-    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
     from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
-    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
     path, _params, _weights = write_tiny_nemochonk_checkpoint(
-        tmp_path / "model", params=params
-    )
-    index = load_weight_index(path)
-    generator = NemochonkGenerator(
-        model_path=path,
-        weight_index=index,
-        model_plugin=NEMOCHONK,
-        backend="hip_gfx1151",
-        context_length=128,
-    )
-    orig_argmax = NemochonkMTPDeviceRunner.argmax_logits
-
-    def fixed_argmax(self, logits_ptr, rows):
-        if int(rows) == 1:
-            return [5]
-        return orig_argmax(self, logits_ptr, rows)
-
-    monkeypatch.setattr(NemochonkMTPDeviceRunner, "argmax_logits", fixed_argmax)
-    monkeypatch.setattr(
-        SuffixDrafter,
-        "propose",
-        lambda self: SuffixDraftMatch(
-            tokens=(5, 6, 7, 8, 5, 6, 7, 8),
-            match_length=8,
-        ),
-    )
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    generator = nemochonk.NemochonkGenerator(
+        model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+        backend="hip_gfx1151", context_length=128)
+    generator.speculative_candidate_budget, generator.speculative_candidate_budget_is_default = 3, not explicit
+    request = GenerationRequest(
+        prompts=[(5, 6, 7, 8)], max_tokens=64, temperature=temperature, top_p=1.0, ignore_eos=True, seed=7)
+    observed = []
     try:
-        request = GenerationRequest(
-            prompts=[(5, 6, 7, 8)],
-            max_tokens=24,
-            temperature=0.0,
-            top_p=1.0,
-            ignore_eos=True,
-        )
-        ar = generator.generate_detailed(request)[0]
-        mtp = generator.generate_speculative_mtp_detailed(request)[0]
-        assert mtp.generated_token_ids == ar.generated_token_ids
+        ordinary = generator.generate_detailed(request)[0].generated_token_ids
+
+        def propose(self, generated, limit, *, first=None):
+            assert tuple(generated) == ordinary[:len(generated)]
+            if len(observed) % 4 == 3:  # The head drafts again after a copy.
+                observed.append(None)
+                return ()
+            text = list(ordinary[len(generated):][:limit])
+            wrong = len(observed) % 9
+            if wrong < len(text):
+                text[wrong] = (text[wrong] + 1) % 50
+            return tuple(text)
+
+        monkeypatch.setattr(nemochonk.CopyDrafts, "propose", propose)
+        monkeypatch.setattr(nemochonk.CopyDrafts, "observe",
+                            lambda self, accepted, checked: observed.append((accepted, checked)))
+        output = generator.generate_speculative_mtp_detailed(request)[0]
         stats = generator.last_mtp_stats
-        assert stats is not None
-        assert stats["suffix_lookup_hits"] > 0
-        assert stats["suffix_lookup_tokens"] > 0
-        assert stats["suffix_lookup_accepted"] <= stats["suffix_lookup_tokens"]
-        assert stats["verification_rows"] > stats["target_forwards"]
     finally:
         generator.close()
+    assert output.generated_token_ids == ordinary
+    copied = [pair for pair in observed if pair]
+    deepest = 3 if explicit else 7
+    assert max(checked for _, checked in copied) == deepest
+    assert {accepted for accepted, _ in copied} >= set(range(deepest))
+    # The last one may have ended the answer, which is not reported.
+    assert stats["copied_drafts"] >= sum(checked for _, checked in copied) > 0
+    assert stats["drafts_drafted"] > stats["copied_drafts"]
 
 
 def _keep_slot(runner, slot: int, tokens):
@@ -3703,7 +3735,8 @@ def test_device_mtp_paged_state_slots_match_single_slot(tmp_path: Path):
         weights.free()
 
 
-def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize('default', [False, True])
+def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch, default):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,
         SubmitPollTextGenerator,
@@ -3728,6 +3761,7 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
         context_length=128,
     )
     gen.speculative_candidate_budget = 3
+    gen.speculative_candidate_budget_is_default = default
     original_forward_batch = NemochonkDeviceRunner.forward_batch
     verification_widths: list[int] = []
 
@@ -3772,6 +3806,7 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
                 tuple(range(60, 72)),
             )
             for temperature, seed in ((0.0, None), (0.8, 123)):
+                verification_widths.clear()
                 requests = [
                     GenerationRequest(
                         prompts=(prompt,),
@@ -3809,7 +3844,8 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
                     assert spec["mtp_output_tokens"] == len(
                         actual.generated_token_ids
                     ) - 1
-                assert max(verification_widths) == 16
+                # Four roots plus one draft apiece, or the three drafts the user pinned.
+                assert max(verification_widths) == (8 if default else 16)
             # Mixed AR and MTP rows share one resident batch without crossing
             # state or sampler streams.
             requests = [
@@ -5259,7 +5295,8 @@ def test_generator_resident_mtp_variable_budgets_match_ar(tmp_path: Path):
             gen.close()
 
 
-def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("long_sampled_row", [False, True])
+def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypatch, long_sampled_row):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,
         SubmitPollTextGenerator,
@@ -5309,12 +5346,13 @@ def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypat
         requests = [
             GenerationRequest(
                 prompts=(prompt,),
-                max_tokens=10,
-                temperature=0.0,
+                max_tokens=30 if long_sampled_row and i == 3 else 10,
+                temperature=0.8 if long_sampled_row and i == 3 else 0.0,
+                seed=123,
                 top_p=1.0,
                 ignore_eos=True,
             )
-            for prompt in prompts
+            for i, prompt in enumerate(prompts)
         ]
         expected = [
             adapter.generate_detailed(request)[0] for request in requests
@@ -5340,7 +5378,11 @@ def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypat
             assert spec["selected_depth_histogram"].get("0") == 1
             assert spec["ar_output_tokens_in_cycles"] == 1
             assert spec["first_fallback_position"] is not None
-            assert spec["mtp_output_tokens"] == spec["first_fallback_position"] - 1
+            before = spec["first_fallback_position"] - 1
+            if long_sampled_row and got is actual[-1]:
+                assert before < spec["mtp_output_tokens"] < len(got.generated_token_ids) - 1
+            else:
+                assert spec["mtp_output_tokens"] == before
             assert spec["ar_step_reason_counts"] == {
                 "adaptive_mtp_ar_fallback": 1
             }
@@ -6190,7 +6232,72 @@ def test_requests_share_a_kv_pool_smaller_than_their_contexts(tmp_path: Path, mo
     assert 2 <= most < 6
 
 
-def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_path: Path):
+@pytest.mark.parametrize("capacity", [3, 4])
+@pytest.mark.parametrize("survivor", [0, 3])
+def test_nemochonk_automatic_drafts_follow_occupied_slots(tmp_path: Path, capacity, survivor, hip_test_target_arch):
+    """The oldest and newest row can both resume. A queued fourth row does not count."""
+    from dataclasses import replace
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _, _ = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8))
+    gen = NemochonkGenerator(model_path=path, weight_index=load_weight_index(path),
+                             model_plugin=NEMOCHONK, backend=f"hip_{hip_test_target_arch}", context_length=128)
+    adapter = SubmitPollTextGenerator(gen, capacity=capacity, config=EngineLoopConfig(
+        max_active_requests=capacity, max_prefill_chunk_tokens=5, prefill_decode_policy="protect_ttft"))
+    requests = [GenerationRequest(prompts=(tuple(range(i, i + 12)),), max_tokens=41 if j == survivor else 14,
+                                  temperature=0.0, top_p=1.0, ignore_eos=True) for j, i in enumerate((5, 20, 40, 60))]
+    try:
+        expected = [adapter.generate_detailed(request)[0] for request in requests]
+        for cancel in (False, True):  # Reuse the slots and cancel a peer while paused.
+            submissions = [adapter.submit_speculative_detailed(replace(request, speculative_mtp_automatic=True))
+                           for request in requests]
+            runner = adapter._runner
+            row = runner._rows[submissions[survivor].request_ids[0]]
+            paused = resumed = cancelled = False
+            for _ in range(500):
+                adapter.poll(max_ticks=1)
+                width = sum(other.slot is not None for other in runner._rows.values())
+                if width == 4 and row.generated_ids and not row.speculative:
+                    paused = True
+                    before = row.mtp_stats.get("drafts_drafted", 0)
+                    if cancel and not cancelled and len(row.generated_ids) >= 4:
+                        assert adapter.cancel_submission(submissions[1]) == (True,)
+                        cancelled = True
+                if paused and width <= 3 and row.speculative and row.mtp_stats["drafts_drafted"] > before:
+                    resumed = True
+                if all(adapter.generation_complete(s) for s in submissions):
+                    break
+            actual = [adapter.take_result(s)[0] for s in submissions]
+            for j, output in enumerate(actual):
+                if cancelled and j == 1:
+                    assert output.finish_details.reason == "cancelled"
+                else:
+                    assert output.generated_token_ids == expected[j].generated_token_ids
+            stats = actual[survivor].telemetry.diagnostics["specdec2_mtp2"]
+            if capacity == 4:
+                assert paused and resumed and cancelled == cancel
+                assert 0 < stats["mtp_output_tokens"] < 40
+            else:
+                assert not paused and stats["mtp_output_tokens"] == 40
+                assert all(o.telemetry.diagnostics["specdec2_mtp2"]["cycles"] for o in actual)
+            assert stats["mtp_output_tokens"] <= (
+                stats["accepted_draft_tokens"] + stats["cycles"] - stats["selected_depth_histogram"].get("0", 0))
+            assert not runner._rows and sorted(runner._free_slots) == list(range(capacity))
+            assert runner._mtp_runner.kv_store.used_pages == 0
+    finally:
+        adapter.close()
+        gen.close()
+
+
+@pytest.mark.parametrize("policy", ["protect_decode", "protect_ttft"])
+def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_path: Path, policy):
     from dataclasses import replace
 
     from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
@@ -6213,7 +6320,8 @@ def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_
     adapter = None
     try:
         adapter = SubmitPollTextGenerator(
-            generator, capacity=4, config=EngineLoopConfig(max_active_requests=4, max_prefill_chunk_tokens=16))
+            generator, capacity=4, config=EngineLoopConfig(
+                max_active_requests=4, max_prefill_chunk_tokens=16, prefill_decode_policy=policy))
 
         def finish(submission):
             for _ in range(400):
@@ -6231,12 +6339,29 @@ def test_a_request_that_did_not_ask_for_drafts_gets_them_only_while_few_run(tmp_
             for _ in range(5):
                 adapter.poll(max_ticks=1)
             group.append(adapter.submit_speculative_detailed(last if asks else unasked(last)))
+            rows = adapter._runner._rows
+            late = rows[group[-1].request_ids[0]]
+            for _ in range(40):
+                adapter.poll(max_ticks=1)
+                if len(late.generated_ids) >= 3:
+                    break
+            assert len(late.generated_ids) >= 3
+            if policy == "protect_ttft":
+                assert len(rows) == 4
+                assert bool(late.mtp_stats["drafts_drafted"]) == asks
+            else:  # Prefill waited for the earlier requests to end.
+                assert len(rows) == 1 and late.mtp_stats["drafts_drafted"] > 0
             outputs = [finish(submission) for submission in group]
             assert [output.generated_token_ids for output in outputs] == plain
             for output in outputs[:3]:  # They drafted until the last came.
                 assert (drafts(output)["first_fallback_position"] or 0) > 1
-            assert bool(drafts(outputs[3])) == asks
-            assert not asks or drafts(outputs[3])["first_fallback_position"] is None
+            # A late automatic request can draft only its tail after a peer finishes.
+            assert drafts(outputs[3])["first_fallback_position"] is None
+            delivered = drafts(outputs[3])["mtp_output_tokens"]
+            if asks or policy == "protect_decode":
+                assert delivered == len(plain[3]) - 1
+            else:
+                assert 0 < delivered <= len(plain[3]) - 3
         # Drafting cannot serve this one, and nobody asked for it.
         scored = finish(adapter.submit_speculative_detailed(unasked(first, logprobs=True)))
         assert scored.generated_token_ids == plain[0] and scored.token_logprobs and not drafts(scored)

@@ -334,25 +334,6 @@ cuda_sm120a --out /tmp/maple-cuda-public-batch.json`. Extend those gates to cove
 rather than counting serialized c1 calls as batching. This is implementation work, not a
 missing-evidence gate; working c1 execution and its oracle remain unchanged.
 
-### R0281-PARO-ARGRAPH — gfx1151 greedy graph mismatch
-
-Owner: `hipengine/runtime/qwen35_paro_runner.py`.
-
-Scope: `capture_decode_graph()`.
-
-Done when: Remaining work: trace and repair the first graph/eager state or arithmetic difference before
-removing the gfx1151 eager policy. Keep the working eager route, gfx1100 graph route and explicit
-diagnostic capture; absence of a measurement on another architecture is not itself a capability
-failure. **Clearing action:** run an eager/graph/eager control with identical inputs, then compare hidden,
-Conv/GDN and live KV at each transition with identical inputs. Extend the repair gate to long
-replay, reset/reuse, cancellation and shutdown. The fixture CLI in
-`scripts/qwen35_decode_graph_fixture_gate.py` compares generated IDs and final logits, not all
-persistent state; it also labels its backend statically, so verify the runner's resolved backend
-rather than trusting that field. Run the graph-policy nodes in
-`tests/test_unit_generation_qwen35_paro.py` and `tests/test_unit_qwen35_resident_batch_layout.py`,
-then exercise public `LLM.generate()` with the repaired route confirmed and allocations drained.
-Evaluate capture-inclusive wall separately before an automatic performance choice.
-
 ### R0459 — Decide the row-split GDN routes
 
 Owner: `hipengine/generation/qwen4_exp_profiles.py`.
@@ -763,15 +744,3 @@ Done when: the two scripts and the test choose their arm by an explicit argument
 same routes as `production` or is removed, and the three environment reads are gone. Run
 `scripts/inkling2_gguf_task_check.py <model> --backend <backend> --reverse` on both backends; its
 twelve requests in a row also guard against state left over from an earlier request.
-
-### R0538 — One lookup for repeated text in NemoChonk
-
-Owner: `hipengine/generation/nemochonk.py`.
-
-Scope: `hipengine/generation/nemochonk_suffix.py` (`SuffixDrafter`) is a second lookup for text that
-repeats. Only the two direct loops of `NemochonkGenerator` use it, which `LLM.generate()` and
-`hipengine serve` do not reach. The served loop uses `CopyDrafts` from
-`hipengine/speculative/draft_policy.py` ([Drafting](reference/DRAFTING.md)).
-
-Done when: the direct loops use `CopyDrafts` or are removed, `nemochonk_suffix.py` and
-`tests/test_unit_nemochonk_suffix.py` are gone, and `tests/test_gpu_nemochonk.py` passes.

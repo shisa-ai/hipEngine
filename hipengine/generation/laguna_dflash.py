@@ -605,7 +605,7 @@ class _LagunaDFlashChild:
             if self.prefilled < len(self.prompt_ids):
                 started = time.perf_counter()
                 chunk = self.prompt_ids[self.prefilled : self.prefilled + self.cycle.prefill_chunk_size]
-                result = self.cycle.prefill(chunk)
+                result = self.cycle.prefill(chunk, more=len(self.prompt_ids) - self.prefilled - len(chunk))
                 self.cycle.target.runtime.device_synchronize()
                 self.prefill_seconds += time.perf_counter() - started
                 self.prefilled += len(chunk)

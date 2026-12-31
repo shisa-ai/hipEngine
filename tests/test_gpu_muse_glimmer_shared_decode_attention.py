@@ -357,15 +357,13 @@ def test_tree_rotary_replays_physical_slots_and_repeated_positions(dim):
     (32, 4128, 257, 64, True),
 ])
 def test_gated_attention_prepares_exact_int8_groups(hip_test_target_arch, tokens, prefix, window, blocks, tree):
-    if hip_test_target_arch != 'gfx1100':
-        pytest.skip('requires the gfx1100 uniform verifier')
     from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
         muse_glimmer_decode_attention_shared,
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_uniform import prepare, workspace_bytes
     from hipengine.kernels.registry import resolve
 
-    fused = resolve(backend='hip_gfx1100', layer='attention_decode', quant='bf16',
+    fused = resolve(backend=f'hip_{hip_test_target_arch}', layer='attention_decode', quant='bf16',
                     variant='muse_glimmer_gated_int8')
     rng = np.random.default_rng(prefix + tokens)
     bufs = _Bufs()

@@ -9,30 +9,37 @@ its GGUF artifact with the embedded chat template rendered directly. See the
 [server setup](../API.md#muse-glimmer-15) for launch and vision commands. With
 the projector loaded, [any message can hold images](../API.md#images-in-a-conversation).
 
-## Greedy DFlash on gfx1100
+## Greedy DFlash on gfx1100 and gfx1151
 
-The default `production` profile selects the validated INT8 verifier for greedy
-DFlash on gfx1100 when `speculative_provider="dflash"` and a matching
-`draft_model` are attached and the caller uses
-`LLM.generate_speculative_detailed`. Look for
-`muse_glimmer_dflash_uniform_int8` in
-`telemetry.decode_state.execution_path`. `execution_profile="fast"` selects the
-same route; `execution_profile="strict"` keeps the exact ordinary-decode
-arithmetic.
+Greedy DFlash can check its drafts with INT8 activations. `production`, the
+default, does so on gfx1100. On gfx1151 it checks them with the arithmetic of
+ordinary decode, and `execution_profile="fast"` selects the INT8 verifier.
+`strict` always keeps the exact arithmetic. Attach a matching `draft_model` with
+`speculative_provider="dflash"` and call `LLM.generate_speculative_detailed`.
+Look for `muse_glimmer_dflash_uniform_int8` in
+`telemetry.decode_state.execution_path`. For a plain decoding control,
+set `speculative_mtp_serving="off"` and omit both draft arguments when
+constructing `LLM`. Otherwise the loader can find a drafter beside the target.
 
-The verifier quantizes activations to INT8 for projections whose Q4_K scales
-and minimums are uniform within each block. It reads the same weights as
-prefill and decode. **Greedy output can differ from strict and ordinary decode.**
-Only the prompt remains reusable after generation. Ordinary generation and
-requests that require target sampling or logit processing keep their usual
-arithmetic. See the
+**INT8 verification can change greedy output** from that of strict and ordinary
+decode. It quantizes activations for projections whose Q4_K scales and minimums
+are uniform within each block. The verifier, prefill and ordinary decode share
+one copy of each weight. Only the prompt remains reusable after INT8
+verification. Ordinary generation, sampling and logit processing keep their
+usual target arithmetic. If no target projection qualifies, DFlash uses exact
+verification and reports the reason in `telemetry.diagnostics['verify_fallback']`.
+
+With a matching DFlash2 selector and automatic depth, the INT8 verifier can
+check a 16-row tree. Setting `speculative_candidate_budget` instead fixes the
+depth and disables branching. See the
 [W7900 comparison](../campaigns/GFX1100-GLIMMER-CITRI.md) and the promotion
 gate record below it.
 
-The 16-row INT8 tree starts on a HIP graph. After 256 launches of that graph,
+The INT8 tree starts on a HIP graph. After 256 launches of that graph,
 hipEngine tries to replay it as a retained GPU command buffer (`pm4`). This
 keeps the setup cost off short sessions. A successful switch keeps one queue
-across attention mode changes. Chains still use HIP. Check per-request
+across attention mode changes. On gfx1151, ordinary decode can share that
+queue without skipping the tree warmup. Chains still use HIP. Check per-request
 launch counts and any fallback in `telemetry.diagnostics['verify_graph']`.
 Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph` to keep HIP replay.
 

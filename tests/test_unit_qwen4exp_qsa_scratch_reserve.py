@@ -26,7 +26,7 @@ def test_admission_counts_shared_qsa_buffers_once_per_runner():
 
     cfg = config()
     context, chunk = 513, 257
-    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, staging_bytes=0)
+    residency = SimpleNamespace(config=cfg, device_weight_bytes=1 << 30, alternate_layout_bytes=0, staging_bytes=0)
     kwargs = dict(requested_context=context, prefill_chunk_size=chunk,
                   resident_capacity=2, scratch_bytes_per_runner=0, reserve_bytes=0)
     base = sum(qwen4_exp_scratch_breakdown(

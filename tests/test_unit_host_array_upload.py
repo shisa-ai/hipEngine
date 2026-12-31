@@ -1353,6 +1353,7 @@ def test_native_sampler_cached_upload_uses_owning_contiguous_array(monkeypatch):
     workspace._buffers = []
     workspace._named_buffers = {}
     workspace._cached_uploads = {}
+    workspace._cached_upload_bytes = 0
     source = np.arange(8, dtype=np.int32)[::2]
 
     first = workspace._cached_upload(("bias",), source)

@@ -56,7 +56,10 @@ capability report marks off as `template_and_token_suppression`. See
 The GGUF provider is `dspark`. Supply its matching draft GGUF separately
 with `draft_model` and select `speculative_provider="dspark"`. Use a
 non-streaming speculative request. The target verifies candidates serially;
-verified tokens cannot be streamed incrementally. A candidate budget above
+verified tokens cannot be streamed incrementally. When the answer repeats
+text from the prompt or an earlier part of the answer, a copy can replace a
+DSpark prediction. The target still selects every token and supplies DSpark
+with the hidden state of each committed step. A candidate budget above
 the sidecar's block limit raises an error. Omit the drafter for ordinary
 streaming or to establish an autoregressive baseline.
 

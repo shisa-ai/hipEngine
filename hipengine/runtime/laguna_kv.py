@@ -16,6 +16,7 @@ from hipengine.kernels.backends import (
     backend_package_capability,
     load_backend_kernel_package,
 )
+from hipengine.kernels.hip_gfx1100.attention.laguna_kv import LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.runtime.laguna_prefill_policy import (
     LagunaCachedPrefillPolicy, resolve_laguna_cached_prefill_policy,
@@ -781,6 +782,23 @@ class LagunaKVCache:
             raise ValueError("Laguna KV bulk positions exceed the admitted context")
         _copy_i64(self._row_position, parsed[0], self.runtime)
         self._pending_positions = parsed
+
+    def skip_rows(self, rows: int) -> None:
+        """Leave out rows that no later query will see.
+
+        A ring slot depends only on the position written to it. Once a whole
+        window of rows follows, the rings hold what they would hold without the
+        skip. The caller must append that window before it attends.
+        """
+
+        self._check_open()
+        if self._pending_positions:
+            raise RuntimeError("cannot skip rows while bulk positions are pending")
+        if any(state.attention_type != SLIDING_ATTENTION for state in self.layers):
+            raise ValueError("only a cache of sliding windows can skip rows")
+        if rows < 0 or self.position + rows >= self.context_length:
+            raise ValueError("skipped rows must be within the admitted context")
+        self.position += int(rows)
 
     def commit_rows(self) -> None:
         """Commit the currently prepared chunk after every layer has appended it."""
@@ -1921,6 +1939,29 @@ class LagunaKVCache:
         )
         return state, spans, int(self._pending_positions[int(row_offset)])
 
+    def dense_history_view(
+        self,
+        layer_id: int,
+        rows: int,
+        *,
+        row_offset: int = 0,
+        row_positions_ptr: int | None = None,
+    ) -> tuple[LagunaKVLayerState, KVLiveSpans, int] | None:
+        """State, spans and start of rows that a global layer appends to an intact history."""
+
+        state = self.layer(layer_id)
+        offset, count = int(row_offset), int(rows)
+        if (
+            state.attention_type != FULL_ATTENTION
+            or not self._dense_initial_metadata_valid
+            or offset < 0
+            or not 0 < count <= len(self._pending_positions) - offset
+        ):
+            return None
+        spans = self._bulk_slice_spans(
+            state.spans, row_offset=offset, rows=count, row_positions_ptr=row_positions_ptr)
+        return state, spans, int(self._pending_positions[offset])
+
     def can_rolling_swa_prefill(
         self,
         layer_id: int,
@@ -2544,6 +2585,9 @@ def resolve_laguna_split_thresholds(
     )
     parsed_global = None if global_default is None else int(global_default)
     parsed_swa = None if swa_default is None else int(swa_default)
+    if parsed_global is not None and context > LAGUNA_GLOBAL_ATTENTION_MAX_CONTEXT:
+        # The kernels for few live tokens keep a score for the whole context in shared memory.
+        parsed_global = 1
     return (
         parsed_global if parsed_global is not None and parsed_global <= context else None,
         parsed_swa if parsed_swa is not None and parsed_swa <= window else None,

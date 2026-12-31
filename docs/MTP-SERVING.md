@@ -36,10 +36,11 @@ native admission rules below are not a list of generic providers.
 
 Three inputs decide, in order:
 
-1. **Request mode.** `"speculative_mtp": false` always forces AR. `true` is an
-   *explicit* request: it must be admitted by capability or fail with a named
-   reason — it is never silently downgraded. Omitted leaves the *automatic*
-   policy to decide.
+1. **Request mode.** Set `"speculative_mtp": false` or `"speculative": false`
+   to turn off automatic drafting. Only omitting both fields leaves the choice
+   to the server. An explicit `true` must run or fail with a named reason.
+   If the server has a separate provider, disabling one route while explicitly
+   requesting the other selects the requested route.
 2. **Model-plugin scope.** `speculative_mtp_serving_implementations` declares
    what the kernels implement (backend, KV storage, sampling modes, max depth
    per width). Explicit requests may admit on a declaration alone — an
@@ -63,7 +64,7 @@ fails with `speculation_unavailable` and the same reason.
 
 | Request | Behavior |
 | --- | --- |
-| `speculative_mtp: false` | AR, always, every model |
+| `speculative_mtp: false` | AR unless the client explicitly requests a separate provider |
 | `speculative_mtp: true` | Explicit: admitted by declaration or evidence for the loaded artifact's cell, or HTTP 501 naming the missing capability; never a silent downgrade |
 | omitted | Automatic policy: only `automatic_eligible` scopes matching the cell; otherwise AR |
 | depth (`speculative_mtp_num_tokens`) | Explicit requests may ask up to the declared/evidenced maximum; deeper is refused by name, not clamped silently |
@@ -136,7 +137,13 @@ gate for promoting it beyond explicit-only.
 | gfx1100 | C1, K≤3 | greedy only | declaration-scoped (no evidence rows yet) | **resolvable through the OpenAI route** via the `paro_w4_gfx1100_c1_native_chain` declaration; sampled is refused by name (`mtp_sampling_unsupported`) until the decider lands |
 | gfx1151 | C1, K≤3 | greedy only | declaration-scoped | yes, via `paro_w4_gfx1151_c1_native_chain`; sampled is refused by name (`mtp_sampling_unsupported`) |
 
-Both backends use the shared staged adapter. The gfx1151 public-generation
+Both backends use the shared staged adapter. When repeated text supplies
+all candidates for a cycle, the adapter checks the copy instead of asking
+MTP to predict the chain. It replays only the accepted prefix into MTP,
+then feeds it the target's next token. A shorter match leaves the device
+chain unchanged. The copy never increases the number of verification rows.
+
+The gfx1151 public-generation
 checks confirm real speculative cycles, repeatable outputs, and cleanup.
 The existing bulk verifier can produce different greedy trajectories from
 ordinary decoding; cross-route token identity is not promised. See the
@@ -159,22 +166,30 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 drafts per request, 8 rows for all together | greedy_fast, processed_argmax, sampled | Greedy requests on gfx1151, while at most three run: with more, plain decoding is as fast or faster | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
+| gfx1151, gfx1100 | bf16 | 1–8 active requests, up to 5 neural drafts per request, one check for all together | greedy_fast, processed_argmax, sampled | Greedy on gfx1151 with up to three occupied slots on Nano or four on ternary Flash | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP, up to the resident slot count |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
-MTP/target hidden rows and verification logits on the device, perform row
-argmax in a split GPU kernel. A lone request drafts up to five tokens, as long
+MTP and target hidden rows and verification logits on the device and select
+each row's highest score on the GPU. A lone request drafts up to five tokens, as long
 as the head is sure of them, and copies up to seven where text repeats
-([Drafting](reference/DRAFTING.md)). Several requests share one pass of eight
-rows, which go to the likeliest drafts of all. Sampled and
-processed-argmax requests keep host logits for their sampler. Short
-real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
-and sampled 16-token requests.
-With a fixed depth, a row at widths 4–7 reverts to AR if acceptance stays below
-90% for two cycles at depth one. Use AR for logprobs,
-grammar constraints and JSON close forcing. The `bf16` serving setting does
-not disable the checkpoint's internal FP8 cache. See [the model card](model-cards/MODEL-NEMOCHONK.md).
+([Drafting](reference/DRAFTING.md)). Sampled and processed-argmax requests
+keep host logits for their sampler.
+
+Two counts matter:
+
+- **Occupied slots** decide whether automatic requests draft. Above the
+  model's limit they decode plainly until enough slots free up. A request
+  waiting for a slot does not count. An explicit request can still draft.
+- **Requests drafting together** share one check, whose free rows go to the
+  likeliest drafts of all: eight rows on Nano, up to 32 on ternary Flash.
+  `--speculative-candidate-budget` instead pins the depth of every request,
+  even for a wide check that needs several passes.
+
+Use AR for logprobs, grammar constraints and JSON close forcing. The `bf16`
+serving setting does not disable the checkpoint's internal FP8 cache. See
+[the Nano card](model-cards/MODEL-NEMOCHONK.md) and
+[the Flash card](model-cards/MODEL-NEMOCHONK-FLASH.md).
 
 ### Compact DMS
 

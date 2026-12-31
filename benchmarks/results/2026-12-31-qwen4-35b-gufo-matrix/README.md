@@ -1,0 +1,40 @@
+# Qwen4-35B-A3B on hipEngine and Gufo, 2026-12-31
+
+Radeon 8060S (gfx1151), Qwen4-35B-A3B UD-Q4_K_XL, the same prompts for both engines over HTTP, greedy, thinking off,
+answers of up to 192 tokens, 12 s per cell, eight slots of 16,384 tokens. The engines ran in turns, one at a time.
+hipEngine at `5f3ac01ce` and at `0e8957d6c`, Gufo's released container (its sources: `7906f0e`). Medians of two rounds
+for `5f3ac01ce` and the Gufo columns beside it, of three for `0e8957d6c`. `default` drafts when its rule says so, with
+the DFlash2 head in Q8_0. Gufo's DFlash2 head is Q4_K_M. No answer was empty. Every cell is in `cells.json`.
+
+| Text, requests at once | tok/s: default at 0e8957d6c | default | no drafts | Gufo DFlash2 | Gufo no drafts | first token, s: default at 0e8957d6c | default | no drafts | Gufo DFlash2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| prose, 1 | 73 | 83 | 62 | 102 | 68 | 0.11 | 0.11 | 0.12 | 0.09 |
+| prose, 4 | 123 | 132 | 135 | 167 | 144 | 0.31 | 0.33 | 0.23 | 0.12 |
+| prose, 8 | 166 | 175 | 180 | 213 | 196 | 0.31 | 0.39 | 0.30 | 0.14 |
+| code, 1 | 103 | 120 | 62 | 136 | 67 | 0.11 | 0.11 | 0.13 | 0.09 |
+| code, 4 | 155 | 177 | 132 | 233 | 145 | 0.46 | 0.39 | 0.23 | 0.12 |
+| code, 8 | 198 | 224 | 180 | 279 | 197 | 0.75 | 0.79 | 0.30 | 0.15 |
+| edit, 1 | 155 | 176 | 57 | 221 | 62 | 0.42 | 0.40 | 0.40 | 0.26 |
+| edit, 4 | 178 | 214 | 111 | 250 | 127 | 1.51 | 1.42 | 0.45 | 0.44 |
+| edit, 8 | 217 | 230 | 145 | 271 | 166 | 2.87 | 2.40 | 0.57 | 0.58 |
+| mixed, 1 | 80 | 96 | 53 | 113 | 61 | 0.26 | 0.40 | 0.27 | 0.18 |
+| mixed, 4 | 117 | 126 | 80 | 152 | 109 | 0.66 | 0.68 | 0.57 | 0.26 |
+| mixed, 8 | 116 | 115 | 105 | 170 | 131 | 0.80 | 1.59 | 0.81 | 0.51 |
+
+What it says:
+
+- With drafts hipEngine reaches 68 to 88% of Gufo's speed. In the same comparison `0e8957d6c` reached 66 to 80%.
+- Prose at 4 and 8 requests is 2 to 3% slower with `default` than without drafts.
+- Drafts delay the first token when several requests run: 2.4 s against 0.57 for eight edits, 1.6 against 0.8 for
+  eight mixed requests. Mixed text at eight requests gained nothing in speed, and its first token came later than at
+  `0e8957d6c` (1.6 s against 0.8).
+- The cells of mixed text vary most: 101 and 130 tok/s for `default` at eight requests, 68 and 92 without drafts at four.
+
+One cell again:
+
+```bash
+python3 scripts/load_bench.py --kinds edit --requests 8 --seconds 12 --output edit8.json --url http://127.0.0.1:18301 \
+  --start "python3 -m hipengine.cli serve --model MODEL_DIR --port 18301 --max-active-requests 8 --max-context-tokens 16384" \
+  --arm 'default={"chat_template_kwargs":{"enable_thinking":false}}' \
+  --arm 'plain={"speculative_mtp":false,"chat_template_kwargs":{"enable_thinking":false}}'
+```

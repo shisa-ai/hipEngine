@@ -46,7 +46,7 @@ def test_a_cached_prefix_keeps_the_drafts(model, monkeypatch):
     def observed_release(self, row, **kwargs):
         loops[:] = [self]
         rows.append((tuple(row.slot.generated_ids), tuple(row.mtp2_accepted_counts),
-                     row.mtp2_prompt_fallback_reason))
+                     row.mtp2_prompt_fallback_reason, tuple(row.prompt_ids)))
         return release(self, row, **kwargs)
 
     monkeypatch.setattr(Loop, "_release_row_resources", observed_release)
@@ -89,9 +89,24 @@ def test_a_cached_prefix_keeps_the_drafts(model, monkeypatch):
                 # Measuring its length cached it, so run a twin with another first digit.
                 text = "2" + prompt(f"{name} {length}", length)[1:]
                 miss, hit = run(text, options), run(text, options)
-                assert (miss[:2], hit[:2]) == ((length, 0), (length, 512)), (name, length)
+                # Recurrent snapshots skip the final eight header tokens. A
+                # 513-token prompt stores 256, but can *read* a longer match.
+                stored = 256 if length == 513 else 512
+                assert (miss[:2], hit[:2]) == ((length, 0), (length, stored)), (name, length)
                 assert hit[2] == miss[2], (name, length)
                 assert sum(hit[2][1]) > 0 and hit[2][2] is None, (name, length)
+                if length == 513:
+                    # Extend the exact rendered IDs, not the user text: the
+                    # chat template rewrites the tail when the text changes.
+                    rows.clear()
+                    response = client.post("/v1/completions", json={
+                        "model": "m", "prompt": list(miss[2][3]) + [9707] * 16,
+                        "max_tokens": 8, "ignore_eos": True, "speculative_mtp": True, **options})
+                    assert response.status_code == 200, response.text
+                    assert settled(1)[0][3][:512] == miss[2][3][:512]
+                    one_left = run(text, options)
+                    assert one_left[:2] == (513, 512), name
+                    assert one_left[2] == miss[2], name
 
         rows.clear()
         with ThreadPoolExecutor(2) as pool:
@@ -99,4 +114,4 @@ def test_a_cached_prefix_keeps_the_drafts(model, monkeypatch):
                 lambda tail: post(text + tail, {"temperature": 0, "speculative_mtp": True}, 24),
                 (" Be brief.", " Use a list. Give five items.")))
         assert [cached for _length, cached in together] == [512, 512]
-        assert all(sum(accepted) > 0 and reason is None for _ids, accepted, reason in settled(2))
+        assert all(sum(accepted) > 0 and reason is None for _ids, accepted, reason, _prompt in settled(2))

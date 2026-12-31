@@ -42,6 +42,12 @@ _SOURCE = (
 )
 
 
+def _assert_same_f16(actual: np.ndarray, expected: np.ndarray) -> None:
+    """Bit for bit, but 0 and -0 are the same: a zero code times a negative scale is -0."""
+
+    np.testing.assert_array_equal((actual + 0).view(np.uint16), (expected + 0).view(np.uint16))
+
+
 def _hip_available() -> bool:
     try:
         ctypes.CDLL("libamdhip64.so")
@@ -1010,7 +1016,7 @@ def test_q6_t16_planar_direct_tile_dequant_matches_independent_source_f16_bytes(
         for buffer in reversed(buffers):
             free(buffer, runtime=runtime)
     after = memory_stats()
-    np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
+    _assert_same_f16(actual, expected)
     assert after["current_allocated_bytes"] == before["current_allocated_bytes"]
     assert after["active_allocations"] == before["active_allocations"]
 
@@ -1051,7 +1057,7 @@ def test_q6_t16_planar_dequant_matches_independent_source_f16_bytes() -> None:
         for buffer in reversed(buffers):
             free(buffer, runtime=runtime)
     after = memory_stats()
-    np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
+    _assert_same_f16(actual, expected)
     assert after["current_allocated_bytes"] == before["current_allocated_bytes"]
     assert after["active_allocations"] == before["active_allocations"]
 
@@ -1213,10 +1219,8 @@ def test_q6_source_dequant_matches_independent_f16_bytes() -> None:
         for buffer in reversed(buffers):
             free(buffer, runtime=runtime)
     after = memory_stats()
-    np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
-    np.testing.assert_array_equal(
-        fused_actual.view(np.uint16), expected.view(np.uint16)
-    )
+    _assert_same_f16(actual, expected)
+    _assert_same_f16(fused_actual, expected)
     np.testing.assert_array_equal(
         fused_x_f16.view(np.uint16), expected_x_f16.view(np.uint16)
     )

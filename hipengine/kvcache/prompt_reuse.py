@@ -163,8 +163,10 @@ class PromptRun:
         Where a copy is costly there is one near the end, and it is not in the header: the next turn could not use it.
         """
 
+        if not self._names:
+            return 0
         most = self.prompt_tokens - HEADER_TOKENS * self._state.costly
-        return max(0, most) // self._state.step * self._state.step if self._names else 0
+        return max(0, most) // self._state.step * self._state.step
 
     def take(self, at: int, most: int) -> int:
         """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.
@@ -215,6 +217,14 @@ class PromptRun:
         """Where to store the prompt, for a prefill that will stop at ``ends`` and can only copy its state on the way."""
 
         return [] if self._sparse is None else self._sparse.plan(ends, self._state.size, self._reuse.budget)
+
+    def caught_up(self) -> None:
+        """A late part reached the restored boundary. The session won't cross it again."""
+
+        with self._reuse._lock:
+            entry = self._reuse._store.peek(self._names.get(self.start))
+            if entry is not None:
+                self._reuse._add_late(self._state, entry, self.start - self._state.step, self.start)
 
     def done(self, end: int, answer: Answer | None = None) -> None:
         """The prefill has reached ``end``. ``answer`` is what the model answered to the whole prompt."""

@@ -43,6 +43,22 @@ def test_small_n_eligibility_boundaries() -> None:
     )
 
 
+def test_more_rows_go_in_eights_and_none_alone(monkeypatch) -> None:
+    from hipengine.kernels.hip_gfx1100.linear import dense_small_n as dense
+
+    assert dense.small_n_parts(8) == [(0, 8)]
+    assert dense.small_n_parts(24) == [(0, 8), (8, 8), (16, 8)]
+    assert dense.small_n_parts(17) == [(0, 8), (8, 7), (15, 2)]
+    for rows in range(2, 64):
+        parts = dense.small_n_parts(rows)
+        assert [row for first, count in parts for row in range(first, first + count)] == list(range(rows))
+        assert all(2 <= count <= 8 for _, count in parts)
+    launches = []
+    monkeypatch.setattr(dense, "_launch", lambda symbol, *args, **kwargs: launches.append(args))
+    dense.dense_small_n_f32_bf16w_f32_out(1000, 7, 5000, 10, 64, 16)
+    assert launches == [(1000, 7, 5000, 8, 64, 16), (1000 + 8 * 256, 7, 5000 + 8 * 64, 2, 64, 16)]
+
+
 def test_full_tile_selects_paired_compute_units_only_for_16_rows(monkeypatch) -> None:
     from unittest.mock import Mock
 
@@ -69,6 +85,8 @@ def test_small_n_dispatch_maps_variants_and_shape_gates() -> None:
         ("f32_hidden_f32_out", 8, 2560, 128, SMALL_N_VARIANT_F32_BF16W_F32),
         ("out", 2, 2048, 256, SMALL_N_VARIANT_BF16_BF16),
         ("out", 2, 2560, 512, SMALL_N_VARIANT_BF16_BF16),
+        ("f32_hidden_f32_out", 9, 2048, 8192, SMALL_N_VARIANT_F32_BF16W_F32),
+        ("f32_hidden_f32_out", 63, 2048, 512, SMALL_N_VARIANT_F32_BF16W_F32),
     )
     for variant, rows, k, n, expected in cases:
         out = _dense_small_n_dispatch(
@@ -82,6 +100,9 @@ def test_small_n_dispatch_maps_variants_and_shape_gates() -> None:
         ("out", 2, 5120, 256),
         ("f32_hidden_f32_out", 2, 2560, 128),
         ("f32_hidden_f32_out", 4, 2048, 32),
+        ("f32_hidden_f32_out", 64, 2048, 8192),
+        ("f32_hidden_f32_out", 24, 2048, 128),
+        ("out", 9, 2048, 8192),
     )
     for variant, rows, k, n in unchanged:
         out = _dense_small_n_dispatch(

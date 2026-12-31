@@ -285,6 +285,7 @@ def test_off_stores_nothing_and_says_so(setup):
     reuse.configure(NS(prefix_cache="off"))
     assert not memory.live
     run = check(reuse, Model(memory), A, 0)
+    assert run.last == 0 and run.ends() == []
     assert run.diagnostics()["mode"] == "off" and not run.diagnostics()["lookup"] and not memory.live
     reuse.configure(NS(prefix_cache="radix"))
     check(reuse, Model(memory), A, 0)
@@ -297,7 +298,7 @@ def test_a_layout_that_cannot_be_stored_runs_cold(setup):
     assert not block_bytes([KVRows(0, 8, 48, tokens=3)], STEP)  # A pooled row across two steps.
     assert block_bytes([KVRows(0, 8, 48), KVRows(0, 2, 12, tokens=4)], STEP) == 34
     with reuse.prompt(object(), A) as run:
-        assert run.start == 0 and not run.diagnostics()["lookup"]
+        assert run.start == run.last == 0 and not run.diagnostics()["lookup"]
 
 
 def test_without_memory_a_prompt_runs_and_stores_what_fits():

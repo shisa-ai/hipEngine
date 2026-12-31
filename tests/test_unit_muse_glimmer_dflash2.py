@@ -522,6 +522,30 @@ def test_fast_tree_reports_only_visible_drafts_and_request_launches(monkeypatch,
         }
 
 
+def test_nonuniform_target_reports_exact_verification_on_a_fast_load(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from tests.support.speculative_contract import muse, request_for
+    from hipengine.generation import muse_glimmer_gguf as module
+
+    case = muse(monkeypatch, tmp_path)
+    gen = case.generator
+    session = gen._ensure_session()
+    del gen._ensure_session  # Exercise the real lazy loader on the first request.
+    gen.model_path = 'test.gguf'
+    gen.uniform_verify_variant = 'uniform_int8_bf16'
+    weight = SimpleNamespace(spec=SimpleNamespace(uniform_t16=False))
+    loaded = SimpleNamespace(compact_uniform=True, weights={'projection': weight})
+    monkeypatch.setattr(module, 'GGUFReader', lambda _: None)
+    monkeypatch.setattr(module, 'materialize_muse_glimmer_weights', lambda *a, **kw: loaded)
+    monkeypatch.setattr(module, 'MuseGlimmerResidentSession', lambda *a, **kw: session)
+    output = case.generate(request_for(max_tokens=9))
+    assert 'uniform_int8' not in output.telemetry.decode_state.execution_path
+    assert 'no uniform Q4_K' in output.telemetry.diagnostics['verify_fallback']
+    assert case.provider.capabilities()['exactness_mode'] == 'target_corrected'
+    assert case.provider.counters.draft_forwards > 0
+    assert gen.uniform_verify_variant is None
+
+
 @pytest.mark.parametrize('integer', [False, True])
 @pytest.mark.parametrize('depth', [1, 4, 7, 15])
 def test_configured_depth_bounds_muse_drafts_and_copies(monkeypatch, tmp_path, integer, depth):

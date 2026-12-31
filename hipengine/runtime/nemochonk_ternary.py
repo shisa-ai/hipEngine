@@ -167,8 +167,10 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                     self.allocator.free(self.ptrs.pop(key))
             inputs = max((shape[1] for shape in self._shapes.values()), default=512)
             pairs = tokens * spec.num_experts_per_tok
+            # A final tile of seven reads eight staged rows, even after earlier full tiles.
+            staged_rows = -(-tokens // _DENSE_ROWS) * _DENSE_ROWS
             self._staged = self._alloc("ternary.staged", max(
-                max(tokens, _DENSE_ROWS) * ternary_g128.staged_bytes(max(inputs, spec.expert_latent_dim)),
+                staged_rows * ternary_g128.staged_bytes(max(inputs, spec.expert_latent_dim)),
                 pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
             self._hidden = self._alloc(
                 "ternary.hidden", _ROUTED_TOKENS * spec.num_experts_per_tok * spec.expert_hidden_dim * 4)
@@ -399,29 +401,36 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         return _Experts(*self._rotation(names, self.host.expert_shape(projection)[1]), tuple(tiers))
 
     # -- products ----------------------------------------------------------
-    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
+    def packed_product(self, x, weight, out, rows, in_features, out_features, *, exact_arithmetic=False) -> bool:
         matrix = self._matrices.get(weight)
         if matrix is None:
             return False
         options = dict(library=self.library, runtime=self.runtime)
         if rows > self._reserved:
             raise NemochonkDeviceError(f"{rows} rows exceed the reserved {self._reserved}")
-        if rows >= _BF16_ROWS and out_features % 128 == 0:
+        if not exact_arithmetic and rows >= _BF16_ROWS and out_features % 128 == 0:
             ternary_g128.ternary_rotate_panel(x, matrix.signs, self._inputs, rows, in_features, matrix.block, **options)
             ternary_g128.ternary_expand_panel(matrix.kind, weight, self._weights, out_features, in_features, **options)
             nemochonk_bf16_tile_product_packed(self._inputs, self._weights, out, rows, in_features, out_features,
                                                rows_tile=128, runtime=self.runtime)
             return True
         ternary_g128.ternary_stage(x, matrix.signs, self._staged, rows, in_features, matrix.block, bf16=True, **options)
-        if rows == 1:
-            ternary_g128.ternary_product(matrix.kind, self._staged, weight, out, out_features, in_features,
-                                         bf16_out=True, **options)
-        elif rows <= _DENSE_ROWS:
-            ternary_g128.ternary_dense_rows(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
-                                            bf16_out=True, **options)
-        else:
+        if rows > _DENSE_ROWS and not exact_arithmetic:
             ternary_g128.ternary_dense_panel(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
                                              bf16_out=True, **options)
+            return True
+        # The panel sums in a different order. Keep each verification row on the same
+        # reduction as decode without splitting the attention or expert batches.
+        stride = ternary_g128.staged_bytes(in_features)
+        for start in range(0, rows, _DENSE_ROWS):
+            count = min(_DENSE_ROWS, rows - start)
+            src, dst = self._staged + start * stride, out + start * out_features * 2
+            if count == 1:
+                ternary_g128.ternary_product(matrix.kind, src, weight, dst, out_features, in_features,
+                                             bf16_out=True, **options)
+            else:
+                ternary_g128.ternary_dense_rows(matrix.kind, src, weight, dst, count, out_features, in_features,
+                                                bf16_out=True, **options)
         return True
 
     def packed_logits(self, x, weight, out, rows) -> bool:

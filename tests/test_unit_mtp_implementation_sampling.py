@@ -6,6 +6,7 @@ import pytest
 
 from hipengine.llm import LLM
 from hipengine.models.qwen35 import Qwen35GGUFModel
+from hipengine.models.qwen4_exp import Qwen4ExpGGUFModel
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 from hipengine.speculative.serving import SpeculativeMTPServingKey
 
@@ -26,6 +27,16 @@ def test_unmeasured_dense_bf16_processed_mtp_is_implemented(width):
     decision = plugin.resolve_speculative_mtp_serving_plan(key=key(realized_group_rows=width))
     assert decision.admitted
     assert decision.as_dict()["admission_basis"] == "implementation"
+
+
+@pytest.mark.parametrize("slots", [1, 4])
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1100"])
+def test_qwen4_sampled_drafting_follows_backend_not_slot_count(slots, arch):
+    resolve = Qwen4ExpGGUFModel().resolve_speculative_mtp_serving_plan
+    request = key(backend=f"hip_{arch}", target_arch=arch, resident_capacity=slots)
+    assert resolve(key=request, request_mode="explicit").admitted
+    assert resolve(key=request).automatic_eligible == (arch == "gfx1151")
+    assert not resolve(key=replace(request, memory_fit=False)).automatic_eligible
 
 
 def test_implementation_keeps_resource_and_shape_refusals():

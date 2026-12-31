@@ -283,7 +283,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "blocked_reason": None if passed else "decode graph replay fixture gate failed",
         "model": str(Path(args.model)),
         "quant": "w4_paro",
-        "backend": "hip_gfx1100",
+        "backend": str(runner.backend),
         "mode": "qwen35_paro_decode_graph_fixture_gate",
         "command": _command(args),
         "performance_claim": False,

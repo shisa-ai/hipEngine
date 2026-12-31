@@ -62,7 +62,7 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
         # Two 64-row passes used to change the first prediction on this prompt.
         boundary = (prompts[0] * 2)[:128]
         prompts.append(boundary)
-        # Exercise a partial final chunk after crossing the sliding window.
+        # Cross the drafter's window, and end on a partial chunk.
         prompts.append((prompts[0] * (1025 // len(prompts[0]) + 1))[:1025])
         params = SamplingParams(max_tokens=32, temperature=0, kv_storage="bf16")
         provider = llm._get_text_generator()._speculative_provider
@@ -74,15 +74,14 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
             if owner is None:
                 owner = provider._idle
             assert owner is not None and provider._idle is owner
-            size = owner.prefill_chunk_size
-            assert size == owner.target.prefill_attention_chunk_size == 128
+            assert owner.prefill_chunk_size == 1024 and owner.drafter.max_append_rows == 128
             if ids == boundary:
                 plain, = llm.generate_detailed([ids], SamplingParams(max_tokens=1, temperature=0, kv_storage="bf16"))
                 assert first.generated_token_ids[:1] == plain.generated_token_ids
-            assert [p for p in appends if p[0] < len(ids)] == [
-                tuple(range(start, min(len(ids), start + size)))
-                for start in range(0, len(ids), size)
-            ]
+            # The drafter gets every row that it can still see, once and in order.
+            prompt_rows = [p for p in appends if p[0] < len(ids)]
+            assert [row for p in prompt_rows for row in p] == list(range(max(0, len(ids) - 512), len(ids)))
+            assert max(map(len, prompt_rows)) <= 128
             chunks = list(llm.stream_speculative_detailed(ids, params))
             assert chunks[-1].generated_token_ids == first.generated_token_ids
             assert "".join(chunk.text for chunk in chunks) == first.text
@@ -90,7 +89,7 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
             assert provider._idle is owner
             assert owner.target.position == -1 and owner.drafter.committed_context_tokens == 0
 
-        # Cancel during the first real append. No second chunk may run, and
+        # Cancel during the first chunk. No second chunk may run, and
         # the next call must not inherit a partially primed session.
         token = GenerationCancellationToken()
 
@@ -106,7 +105,7 @@ def test_repeated_code_and_long_prompts_reuse_only_clean_laguna_sessions(monkeyp
             handle = llm._get_text_generator().submit_speculative_child(request, streaming=True)
             with pytest.raises(GenerationCancelled):
                 handle.result()
-        assert appends == [tuple(range(size))]
+        assert [row for p in appends for row in p] == list(range(1025 - 512, 1024))
         assert provider._idle is None and owner.closed and owner.target.closed and owner.drafter._closed
         retry, = llm.generate_speculative_detailed([prompts[-1]], params)
         assert retry.generated_token_ids == first.generated_token_ids

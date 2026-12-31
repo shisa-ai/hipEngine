@@ -107,54 +107,47 @@ def test_reject_bad_weight_groups(cols):
                      np.zeros((1, 1), np.float16))
 
 
-def test_fractional_provider_attaches_drafter_rows_for_prefix_reuse(monkeypatch):
+def test_the_packed_drafter_is_attached_like_the_gguf_one(monkeypatch):
     from types import SimpleNamespace
-    from hipengine.generation import muse_fractional_q4 as fractional
-    from hipengine.generation.muse_glimmer_dflash import DrafterRows
+    import hipengine.loading.muse_fractional_q4 as loading
+    import hipengine.runtime.muse_fractional_q4 as runtime
+    from hipengine.generation.muse_fractional_q4 import FractionalProvider
     from hipengine.speculative.registry import SpeculativeProviderConfig
 
-    session = SimpleNamespace(
-        prefill_chunk=16,
-        config=SimpleNamespace(),
-        loaded=object(),
-        max_context=64,
-        runtime=object(),
-        align_resume=lambda tokens: int(tokens),
-        held_tokens=(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.uint64)),
-    )
+    config = SimpleNamespace(block_size=16, sliding_window=32)
+    drafter = SimpleNamespace(config=config, runtime=None, kv_rows=lambda: [], context_length=0,
+                              can_resume=lambda rows: True, truncate=lambda rows: None)
+    monkeypatch.setattr(loading, '_packed_index', lambda path, backend: (None,))
+    monkeypatch.setattr(loading, 'assistant_config', lambda index, target: config)
+    monkeypatch.setattr(runtime, 'FractionalDrafter', lambda *args, **kwargs: drafter)
+    session = SimpleNamespace(loaded=None, max_context=64, runtime=None, prefill_chunk=32, drafter_rows=None)
+    made, seen = [], []
     target = SimpleNamespace(
-        backend='hip_gfx1100',
-        config=SimpleNamespace(),
-        _ensure_session=lambda: session,
-        prefix_reuse_start=lambda current, prompt: 0,
+        backend='hip_gfx1151', config=None, _ensure_session=lambda: session,
+        with_room=lambda make: made.append(make) or make(),
+        prefix_reuse_start=lambda session, ids: seen.append(session.drafter_rows.prompt.tolist()) or 0,
     )
-    class FakeDrafter:
-        def __init__(self, *args, **kwargs):
-            self.runtime = object()
-            self.config = SimpleNamespace(sliding_window=8)
-            self.kv_start = 0
-            self.context_length = 64
-            self.truncated = None
-        def kv_rows(self):
-            return []
-        def truncate(self, end):
-            self.truncated = int(end)
+    provider = FractionalProvider(target, SpeculativeProviderConfig(
+        provider='dflash', draft_model='assistant', candidate_budget=7))
+    assert provider._ensure_drafter() is drafter is provider._ensure_drafter()
+    assert len(made) == 1  # Stored prompts give way to it when memory is short.
+    assert provider._resume(session, drafter, (5, 6, 7)) == 0
+    assert seen == [[5, 6, 7]] and session.drafter_rows.prompt is None
 
-    monkeypatch.setattr(
-        'hipengine.loading.muse_fractional_q4._packed_index',
-        lambda path, *, backend: (object(),),
-    )
-    monkeypatch.setattr(
-        'hipengine.loading.muse_fractional_q4.assistant_config',
-        lambda reader, config: SimpleNamespace(block_size=16),
-    )
-    monkeypatch.setattr(
-        'hipengine.runtime.muse_fractional_q4.FractionalDrafter', FakeDrafter)
-    provider = fractional.FractionalProvider(
-        target, SpeculativeProviderConfig(
-            provider='dflash', draft_model='/tmp/draft', candidate_budget=7))
-    drafter = provider._ensure_drafter()
-    assert isinstance(session.drafter_rows, DrafterRows)
-    assert provider._resume(session, drafter, (1, 2, 3)) == 0
-    assert session.drafter_rows.prompt is None
-    assert drafter.truncated == 0
+
+def test_the_packed_session_may_store_prompts_up_to_its_context(monkeypatch):
+    from types import SimpleNamespace
+    import hipengine.core.hip as hip
+    import hipengine.loading.muse_fractional_q4 as loading
+    import hipengine.runtime.muse_fractional_q4 as runtime
+    from hipengine.generation.muse_fractional_q4 import FractionalGenerator
+    from hipengine.kvcache.prompt_reuse import PromptReuse
+
+    monkeypatch.setattr(hip, 'get_hip_runtime', lambda: None)
+    monkeypatch.setattr(loading, 'materialize_text', lambda path, **kwargs: 'weights')
+    monkeypatch.setattr(runtime, 'FractionalTextSession', lambda loaded, **kwargs: SimpleNamespace(loaded=loaded))
+    gen = object.__new__(FractionalGenerator)
+    gen.model_path, gen.backend, gen.context_length = 'model', 'hip_gfx1151', 640
+    gen._session, gen._reuse = None, PromptReuse(0)
+    assert gen._ensure_session() is gen._session and gen._loaded == 'weights'
+    assert gen._reuse.context == 640

@@ -15,6 +15,8 @@ driver.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 
 import numpy as np
 
@@ -134,6 +136,8 @@ class DFlash2NativeDrafter:
     # DFlash2 attends bidirectionally within the block; DSpine overrides to True
     # for its block-causal attention.
     _attention_is_causal = False
+    # Set where this class projects the target taps. DSpine and EAGLE-4 do that themselves.
+    config = None
     # Scratch for attention over many keys. A drafter without it keeps the kernel for few.
     attn_parts = None
     # Host-upload and context-append chunk. Sliding-window drafters compact
@@ -147,6 +151,8 @@ class DFlash2NativeDrafter:
     _tap_fc = None
     # The drafter that holds the weights, unless this one does. That one counts the others.
     _lender = None
+    _narrow: Mapping[str, int] = MappingProxyType({})  # Q8_0 copies for products of few rows,
+    _narrow_products: Mapping[str, Callable[..., None]] = MappingProxyType({})  # and these products.
     _lent = 0
     _retired = False
 
@@ -183,17 +189,21 @@ class DFlash2NativeDrafter:
         quantize_weights: bool = True,
         own_context: bool = True,
         several_blocks: bool = False,
+        narrow: Mapping[str, Callable[..., None]] | None = None,
     ) -> None:
         """Without ``own_context`` it cannot draft itself, only lend its weights.
 
         With ``several_blocks`` the weights take forms whose kernels run any number of rows, which
         ``DFlash2BlockBatch`` needs. Loom's kernels have a fixed block.
+        ``narrow`` has products of one to eight BF16 rows with a raw Q8_0 matrix, ``bf16_f32`` and ``bf16_bf16``.
+        With them the attention, the convolutions and the context have Q8_0 copies for a single block.
         """
 
         if not config.is_dflash2:
             raise ValueError(f"config is not a DFlash2 drafter: {config.architecture!r}")
         self.config = config
         self.runtime = runtime or get_hip_runtime()
+        self._narrow_products = narrow or {}
         self.threads = threads
         self.hidden_size = int(config.hidden_size)
         self.num_layers = int(config.num_hidden_layers)
@@ -299,6 +309,13 @@ class DFlash2NativeDrafter:
                     storage = self._raw_q8 if raw else self._q8_tiles
                     storage[name] = _upload(name, quantize(weights[name])).ptr
                     quantized.add(name)
+        self._narrow = {}
+        if self._narrow_products and quantize_weights and not self._loom_draft:
+            parts = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                     "attention_conv.kernel_projection", "mlp_conv.kernel_projection")
+            for name in ("fc.weight", *(f"layers.{layer}.{part}.weight" for layer in range(self.num_layers) for part in parts)):
+                if name in weights and weights[name].shape[1] % 256 == 0 and weights[name].shape[0] % 16 == 0:
+                    self._narrow[name] = _upload(f"{name}.q8_0", _quantize_q8_0_raw(weights[name])).ptr
         # Everything else runs as BF16.
         self.wdev: dict[str, int] = {
             name: _upload(name, _to_bf16_bits(arr)).ptr
@@ -465,6 +482,22 @@ class DFlash2NativeDrafter:
         except KeyError as exc:
             raise KeyError(f"missing DFlash2 drafter device weight {name!r}") from exc
 
+    def product(self, x_ptr: int, name: str, out_ptr: int, rows: int, in_features: int, out_features: int, *,
+                f32: bool = False) -> None:
+        """``rows`` BF16 rows times the matrix ``name``, to BF16 or FP32. Few rows take its Q8_0 copy, if it has one.
+
+        The time of few rows is that of reading the weights, and many rows share one reading.
+        """
+
+        owner = self._lender or self
+        narrow = owner._narrow.get(name) if rows <= 8 else None
+        if narrow is not None:
+            owner._narrow_products["bf16_f32" if f32 else "bf16_bf16"](
+                x_ptr, narrow, out_ptr, rows, in_features, out_features, runtime=self.runtime)
+            return
+        dense = dflash_dense_bf16_to_f32_wmma if f32 else dflash_dense_bf16_to_bf16_wmma
+        dense(x_ptr, self._w(name), out_ptr, rows, in_features, out_features, library=self._lib1, runtime=self.runtime)
+
     def _dense_proj(self, x_ptr: int, name: str, out_ptr: int, rows: int,
                     in_features: int, out_features: int) -> None:
         """BF16 dense projection, Q8_0-accelerated when ``name`` is quantized.
@@ -476,6 +509,9 @@ class DFlash2NativeDrafter:
         WMMA dense kernel. The draft only proposes; the exact target verify keeps
         committed IDs == true AR regardless of drafter precision.
         """
+        if rows <= 8 and name in getattr(self, "_narrow", ()):
+            self.product(x_ptr, name, out_ptr, rows, in_features, out_features)
+            return
         if name in getattr(self, '_raw_q8', ()):
             if rows != self.block_size:
                 raise ValueError('raw Q8 draft requires the complete block')
@@ -572,9 +608,12 @@ class DFlash2NativeDrafter:
     def _d2d(self, dst, src, nbytes: int) -> None:
         self.runtime.memcpy_async(dst, src, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, 0)
 
-    def _dense_bf16(self, x_ptr: int, w_ptr: int, out_ptr: int, rows: int, out_features: int) -> None:
+    def _dense_bf16(self, x_ptr: int, name: str, out_ptr: int, rows: int, out_features: int) -> None:
+        if rows <= 8 and name in getattr(self._lender or self, "_narrow", ()):
+            self.product(x_ptr, name, out_ptr, rows, self.hidden_size, out_features)
+            return
         dflash_dense_bf16_to_bf16(
-            x_ptr, w_ptr, out_ptr, rows, self.hidden_size, out_features,
+            x_ptr, self._w(name), out_ptr, rows, self.hidden_size, out_features,
             library=self._lib1, runtime=self.runtime,
         )
 
@@ -676,17 +715,11 @@ class DFlash2NativeDrafter:
         self._ensure_append_scratch()
         for layer in range(self.num_layers):
             prefix = f"layers.{layer}.self_attn"
-            dflash_dense_bf16_to_f32_wmma(
-                proj_src_ptr, self._w(f"{prefix}.k_proj.weight"), self._ctx_k_proj.ptr,
-                rows, self.hidden_size, self.kv_features,
-                library=self._lib1, runtime=self.runtime,
-            )
-            dflash_dense_bf16_to_bf16_wmma(
-                proj_src_ptr, self._w(f"{prefix}.v_proj.weight"),
-                self.ctx_v[layer].ptr + physical_base * self.kv_features * 2,
-                rows, self.hidden_size, self.kv_features,
-                library=self._lib1, runtime=self.runtime,
-            )
+            self.product(proj_src_ptr, f"{prefix}.k_proj.weight", self._ctx_k_proj.ptr,
+                         rows, self.hidden_size, self.kv_features, f32=True)
+            self.product(proj_src_ptr, f"{prefix}.v_proj.weight",
+                         self.ctx_v[layer].ptr + physical_base * self.kv_features * 2,
+                         rows, self.hidden_size, self.kv_features)
             dflash_key_rmsnorm_rotary_f32(
                 self._ctx_k_proj.ptr, self._w(f"{prefix}.k_norm.weight"),
                 self.cos_table, self.sin_table, kpos_ptr,
@@ -803,9 +836,7 @@ class DFlash2NativeDrafter:
                 for index, source in enumerate(sources):
                     bf16_copy_strided_rows(source, self._tap_concat.ptr, take, hidden,
                                            width, index * hidden, runtime=self.runtime)
-            dflash_dense_bf16_to_bf16_wmma(
-                self._tap_concat.ptr, self._w("fc.weight"), self._tap_fc.ptr,
-                take, width, hidden, library=self._lib1, runtime=self.runtime)
+            self.product(self._tap_concat.ptr, "fc.weight", self._tap_fc.ptr, take, width, hidden)
             dflash_rmsnorm_bf16(
                 self._tap_fc.ptr, self._w("hidden_norm.weight"), self.projected_ctx.ptr,
                 take, hidden, eps=self.eps, library=self._lib1, runtime=self.runtime)
@@ -826,9 +857,7 @@ class DFlash2NativeDrafter:
         into ``self.attn_out`` at the drafter's trained block geometry."""
         bs = self.block_size
         ctx = self.ctx_len
-        q_proj = self._w(f"layers.{layer}.self_attn.q_proj.weight")
-        k_proj = self._w(f"layers.{layer}.self_attn.k_proj.weight")
-        v_proj = self._w(f"layers.{layer}.self_attn.v_proj.weight")
+        q_proj, k_proj, v_proj = (f"layers.{layer}.self_attn.{part}_proj.weight" for part in "qkv")
         q_norm = self._w(f"layers.{layer}.self_attn.q_norm.weight")
         k_norm = self._w(f"layers.{layer}.self_attn.k_norm.weight")
         window = self.sliding_window
@@ -844,21 +873,9 @@ class DFlash2NativeDrafter:
         # GEMV, which re-read each weight row per draft row (~18x the bandwidth
         # floor at 5.4 ms/call). The draft only proposes; the exact target verify
         # keeps DFlash2 IDs == true AR. Q/K stay F32, V stays BF16 as before.
-        dflash_dense_bf16_to_f32_wmma(
-            hidden_ptr, q_proj, self.q_out.ptr,
-            bs, self.hidden_size, self.q_features,
-            library=self._lib1, runtime=self.runtime,
-        )
-        dflash_dense_bf16_to_f32_wmma(
-            hidden_ptr, k_proj, self.k_out.ptr,
-            bs, self.hidden_size, self.kv_features,
-            library=self._lib1, runtime=self.runtime,
-        )
-        dflash_dense_bf16_to_bf16_wmma(
-            hidden_ptr, v_proj, values + ctx_rows * self.kv_features * 2,
-            bs, self.hidden_size, self.kv_features,
-            library=self._lib1, runtime=self.runtime,
-        )
+        self.product(hidden_ptr, q_proj, self.q_out.ptr, bs, self.hidden_size, self.q_features, f32=True)
+        self.product(hidden_ptr, k_proj, self.k_out.ptr, bs, self.hidden_size, self.kv_features, f32=True)
+        self.product(hidden_ptr, v_proj, values + ctx_rows * self.kv_features * 2, bs, self.hidden_size, self.kv_features)
         # Rotate q (block rows) and k (block rows) in one call.  query_out must
         # NOT alias query (the rotary reads paired dims in-place -> race).
         dflash_head_rmsnorm_rotary_f32(
@@ -900,9 +917,9 @@ class DFlash2NativeDrafter:
         in_layernorm = self._w(f"layers.{layer}.input_layernorm.weight")
         post_attn = self._w(f"layers.{layer}.post_attention_layernorm.weight")
         conv_base = self._w(f"layers.{layer}.attention_conv.base_kernel")
-        conv_kp = self._w(f"layers.{layer}.attention_conv.kernel_projection.weight")
+        conv_kp = f"layers.{layer}.attention_conv.kernel_projection.weight"
         mlp_base = self._w(f"layers.{layer}.mlp_conv.base_kernel")
-        mlp_kp = self._w(f"layers.{layer}.mlp_conv.kernel_projection.weight")
+        mlp_kp = f"layers.{layer}.mlp_conv.kernel_projection.weight"
         gate_proj = f"layers.{layer}.mlp.gate_proj.weight"
         up_proj = f"layers.{layer}.mlp.up_proj.weight"
         down_proj = f"layers.{layer}.mlp.down_proj.weight"

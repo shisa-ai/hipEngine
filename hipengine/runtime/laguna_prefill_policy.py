@@ -38,6 +38,12 @@ def resolve_laguna_cached_prefill_policy(
     })
 
 
+# The bounded route costs a tile of 128 rows even for fewer. Behind no history the
+# routes for the first 512 tokens are as fast.
+BOUNDED_MIN_ROWS = 4
+BOUNDED_MIN_CONTEXT = 512
+
+
 @dataclass(frozen=True)
 class LagunaLongAttentionPolicy:
     enabled: bool
@@ -67,14 +73,18 @@ def select_laguna_long_attention_route(
     rows: int, start: int, context_length: int, q_heads: int, kv_heads: int,
     head_dim: int,
 ) -> str | None:
-    """Select bounded or full-score execution without conflating their owners."""
+    """Select bounded or full-score execution without conflating their owners.
+
+    The bounded route takes any rows behind any history. The full-score route
+    takes one tile of 128 that ends on a multiple of 128.
+    """
     if (
         not enabled or short_route or not full_attention
-        or rows not in {128, 256, 512, 1_024, 2_048}
-        or (rows != 128 and not bounded)
-        or (rows == 128 and start < 4_096)
-        or start + rows > context_length
+        or start < 0 or start + rows > context_length
         or (q_heads, kv_heads, head_dim) != (48, 8, 128)
     ):
         return None
-    return "bounded" if bounded else "full_score"
+    if bounded:
+        fits = BOUNDED_MIN_ROWS <= rows <= 2_048 and start + rows > BOUNDED_MIN_CONTEXT
+        return "bounded" if fits else None
+    return "full_score" if rows == 128 and start >= 4_096 and start % 128 == 0 else None

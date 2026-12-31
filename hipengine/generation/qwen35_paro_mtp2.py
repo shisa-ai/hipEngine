@@ -36,6 +36,7 @@ from hipengine.speculative.mtp_native import (
     NativeMtpStateSnapshot,
     NativeMtpW8A16Head,
 )
+from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
 from hipengine.speculative.prompt_prime import (
     PROMPT_PRIME_REFUSAL_FINISHED,
     PROMPT_PRIME_REFUSAL_NOT_CONTIGUOUS,
@@ -104,6 +105,8 @@ class _ParoMTP2RequestState:
     # ``draft_snapshots[k]`` is the state after consuming a prefix of ``k``
     # candidates, so accepting ``k`` restores ``draft_snapshots[k]``.
     draft_snapshots: tuple[NativeMtpStateSnapshot, ...] = ()
+    # A lookup chain leaves the provider at the root until the target accepts.
+    pending_lookup: PromptLookup | None = None
     last_proposal_seconds: float = 0.0
     prompt_prime_seconds: float = 0.0
 
@@ -891,6 +894,25 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
         ):
             raise RuntimeError("PARO MTP2 plan is not prepared/claim-fit")
 
+    @staticmethod
+    def _lookup_candidates(row: Any, journal: SpeculativeStateJournal, count: int) -> tuple[int, ...]:
+        """Use only committed IDs, and never change the reserved verify width."""
+        steps = row.generated_steps
+        if len(steps) < MIN_MATCH:
+            return ()
+        lookup = row.prompt_lookup
+        if lookup is None:
+            lookup = PromptLookup()
+            lookup.propose((*row.prompt_ids, steps[0].token_id), count)
+            row.prompt_lookup = lookup
+        # The index contains only committed tokens and survives cancellation;
+        # roll back the choice, acceptance counters and resume point together.
+        journal.capture("lookup", lookup.snapshot, lookup.restore)
+        start = lookup.committed_tokens - len(row.prompt_ids)
+        return lookup.propose_extension(
+            [step.token_id for step in steps[start:]], count, require_full=True,
+        )
+
     def propose_batch(
         self,
         plan: SpecRequestPlan,
@@ -921,12 +943,16 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
         )
         snapshots: list[NativeMtpStateSnapshot] = []
         candidate_token_ids: Tensor | None = None
-        if count == 1:
+        copied = self._lookup_candidates(row, state.journal, count)
+        if copied:
+            state.pending_lookup = row.prompt_lookup
+            candidate_tokens = copied
+        elif count == 1:
             # A one-candidate cycle hands the target the provider's own packed
             # top-1 scalar and keeps the candidate token off the host. A short
             # cycle at a deeper budget has the same shape, so it takes the same
             # path.
-            candidate_tokens: tuple[int, ...] = (0,)
+            candidate_tokens = (0,)
             candidate_token_ids = state.proposer.device_candidate_token_ids()
             row.mtp2_candidate_device_handoffs += 1
         else:
@@ -968,7 +994,7 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
             candidate_tokens=candidate_tokens,
             token_ids=candidate_token_ids,
             mode="verify_chain",
-            provider_metadata=(("candidate_handoff", "device_i32"),),
+            provider_metadata=(("candidate_handoff", "prompt_lookup" if copied else "device_i32"),),
         )
 
     def kv_live_spans_owner(self, plan: SpecRequestPlan) -> str:
@@ -1119,6 +1145,8 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
                 bonus=bonus,
                 target_hidden_ptr=int(verify.selected_target_hidden_ptr),
             )
+            if state.pending_lookup is not None:
+                state.pending_lookup.observe(accepted)
         except Exception:
             self._restore_target_and_provider(state, session)
             raise
@@ -1130,6 +1158,7 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
             state.journal.commit()
             state.journal = None
         state.checkpoint = None
+        state.pending_lookup = None
         # From here the row is ahead of the scheduler until the engine has the
         # result. A failure in between must not send it back to plain decoding.
         self.owner.note_execution_commit(rid)
@@ -1284,7 +1313,9 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
     ) -> None:
         """Move the provider onto the accepted prefix, then take the bonus row.
 
-        The proposal left one snapshot per candidate it drafted past the
+        A copy did not advance the provider. Replay only the tokens the
+        target accepted, without scoring them. A device proposal instead
+        left one snapshot per candidate it drafted past the
         accepted prefix. Accepting ``count - 1`` needs no restore because the
         live draft state already sits after that candidate; full acceptance
         consumes the last candidate from the live state; a shorter prefix
@@ -1297,21 +1328,27 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
         """
 
         proposer = state.proposer
-        if accepted >= count:
+        if state.pending_lookup is not None:
+            replay = accepted_tokens
+        elif accepted == count:
+            replay = accepted_tokens[-1:]
+        else:
+            replay = ()
+            if accepted < count - 1:
+                snapshots = state.draft_snapshots
+                if accepted >= len(snapshots):
+                    raise RuntimeError(
+                        "PARO MTP2 accepted prefix has no provider snapshot"
+                    )
+                proposer.restore_state(snapshots[accepted])
+        for token in replay:
             proposer.advance_with_previous_hidden(
-                input_token=int(accepted_tokens[-1]),
+                input_token=int(token),
                 position=proposer.position + 1,
                 need_result=False,
                 read_expert_topk=False,
                 read_lm_head_value=False,
             )
-        elif accepted < count - 1:
-            snapshots = state.draft_snapshots
-            if accepted >= len(snapshots):
-                raise RuntimeError(
-                    "PARO MTP2 accepted prefix has no provider snapshot"
-                )
-            proposer.restore_state(snapshots[accepted])
         proposer.advance_with_target_hidden(
             input_token=bonus,
             target_hidden_ptr=int(target_hidden_ptr),
@@ -1367,6 +1404,7 @@ class Qwen35ParoMTP2Adapter(CycleRecovery):
             raise rollback_error
         state.checkpoint = None
         state.journal = None
+        state.pending_lookup = None
         state.draft_snapshots = ()
 
     def _cancelled_result(

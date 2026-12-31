@@ -186,7 +186,8 @@ def generator(monkeypatch, tmp_path):
         laguna_gguf,
         "laguna_gguf_config_from_metadata",
         lambda info: SimpleNamespace(
-            context_length=262_144,
+            context_length=262_144, head_count_kv=8, key_length=128, value_length=128,
+            layer_types=("full_attention", "sliding_attention", "sliding_attention", "sliding_attention") * 12,
         ),
     )
     monkeypatch.setattr(
@@ -204,6 +205,7 @@ def generator(monkeypatch, tmp_path):
         weight_index=SimpleNamespace(metadata={}),
         model_plugin=LAGUNA_GGUF,
         backend="hip_gfx1151",
+        context_length=4_096,
     )
     yield SimpleNamespace(
         instance=instance,
@@ -1145,18 +1147,47 @@ def test_laguna_public_llm_resolves_generator_and_close_releases_weights(
     assert generator.weights.freed is True
 
 
-def test_context_is_limited_to_what_the_global_attention_kernels_hold(generator) -> None:
+def test_context_goes_up_to_the_length_of_the_model_and_defaults_to_what_fits(generator, monkeypatch) -> None:
     from hipengine.generation import laguna_gguf
+    from hipengine.runtime import context_length as sizing
 
     def build(context_length):
         return laguna_gguf.LagunaGGUFGenerator(
             model_path=generator.model, weight_index=SimpleNamespace(metadata={}),
             model_plugin=LAGUNA_GGUF, backend="hip_gfx1151", context_length=context_length)
 
-    assert build(None).context_length == build(4_096).context_length == 4_096
-    assert build(1_000).context_length == 1_000
-    with pytest.raises(ValueError, match="kernels support at most 4096 positions"):
-        build(4_097)
+    for length in (1_000, 4_096, 4_097, 262_144):
+        assert build(length).context_length == length
+    for length in (0, 262_145):
+        with pytest.raises(ValueError, match=r"within \[1, 262144\]"):
+            build(length)
+
+    def default(free_gib, slots=None, draft=False):
+        monkeypatch.setattr(sizing, "get_hip_runtime", lambda: SimpleNamespace(
+            mem_get_info=lambda: (free_gib << 30, 128 << 30)))
+        built = build(None)
+        built.declare_serving_capacity(slots)
+        if draft:
+            built.attach_speculative_provider(SimpleNamespace(
+                config=SimpleNamespace(draft_model="draft"), generate_detailed=print,
+                stream_detailed=print, capabilities=print, close=print))
+        return built.context_length
+
+    # A token takes 4 KiB in each of 12 layers, for each of two slots, and half the memory beside
+    # the weights and 4 GiB is for them. The rest of the memory may be short of 4,096.
+    monkeypatch.setattr(laguna_gguf, "weight_file_bytes", lambda path: (2 if path == "draft" else 70) << 30)
+    assert default(98) == (12 << 30) // (2 * 12 * 4096)
+    assert default(98, slots=4) == default(98) // 2
+    assert default(90, slots=1) == (8 << 30) // (12 * 4096)
+    # A request that drafts keeps a history beside those of the slots.
+    assert default(98, draft=True) == (11 << 30) // (3 * 12 * 4096)
+    assert default(128) == 262_144
+    assert default(70) == 4_096
+
+    # A requested length stays.
+    built = build(100_000)
+    built.declare_serving_capacity(64)
+    assert built.context_length == 100_000
 
 
 def test_int8_scale_settings_do_not_refuse_a_bf16_request(generator) -> None:

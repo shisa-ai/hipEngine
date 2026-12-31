@@ -22,6 +22,14 @@ response metadata, and capability payload.
 The campaign record and open live-parity items are in
 [REASONING-CONTROLS.md](../campaigns/REASONING-CONTROLS.md#qwen38-27b).
 
+## MTP verification memory
+
+With one configured slot and the default MTP depth, repeated text can supply
+up to five drafts. The verifier uses the same six rows as an extended neural
+proposal, including the root token. With more slots, a lone request can still
+copy up to seven tokens because the verifier already holds a batch of rows.
+An explicit depth disables adaptive extension and copying.
+
 ## DFlash2 speculative decoding
 
 The `dflash2` provider runs the z-lab DFlash2 drafter against this target on

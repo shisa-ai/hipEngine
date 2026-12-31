@@ -8777,13 +8777,16 @@ laguna_dense_initial_causal_softmax_tile_wave_rows_f32_kernel(
   const int64_t group = static_cast<int64_t>(blockIdx.x);
   const int64_t row = group % rows;
   const int64_t q_head = group / rows;
+  // Rows and keys past the context are padding. No row sees them.
+  const int64_t last = (tile_start + tile_count < context
+      ? tile_start + tile_count
+      : context) - 1;
   if (q_head >= num_q_heads || live_counts[0] < context ||
       row_positions[0] != start_position ||
       token_positions[tile_start] != tile_start ||
-      token_positions[tile_start + tile_count - 1] !=
-          tile_start + tile_count - 1 ||
+      token_positions[last] != last ||
       evict_mask[tile_start] != 0 ||
-      evict_mask[tile_start + tile_count - 1] != 0) {
+      evict_mask[last] != 0) {
     return;
   }
   const int64_t visible_end = start_position + row + 1 < context
@@ -9337,9 +9340,9 @@ hipengine_laguna_dense_initial_causal_softmax_tile_wave_rows_f32_spans(
       token_positions == nullptr || evict_mask == nullptr ||
       row_positions == nullptr || rows <= 0 || rows > 2048 ||
       tile_start < 0 || tile_count <= 0 ||
-      tile_start + tile_count > context || context <= 0 ||
-      num_q_heads <= 0 || start_position < 0 ||
-      start_position + rows != context) {
+      tile_start >= context || context <= 0 ||
+      num_q_heads <= 0 || start_position < 0 || start_position >= context ||
+      start_position + rows < context) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(

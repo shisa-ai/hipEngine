@@ -63,12 +63,15 @@ def test_long_policy_preserves_independent_backend_defaults(monkeypatch, enabled
     assert resolved.bounded is (True if bounded is None else bounded)
 
 
-@pytest.mark.parametrize("rows", [17, 127, 128, 129, 256, 512, 1024, 2048])
-@pytest.mark.parametrize("start", [0, 4095, 4096, 4231])
+@pytest.mark.parametrize("rows", [1, 3, 4, 127, 128, 129, 256, 512, 513, 1024, 2048, 2049])
+@pytest.mark.parametrize("start", [0, 384, 385, 4095, 4096, 4231])
 @pytest.mark.parametrize("enabled,bounded,short_route,full_attention", tuple(product([False, True], repeat=4)))
-def test_long_attention_route_preserves_existing_selection(rows, start, enabled, bounded, short_route, full_attention):
-    expected = enabled and not short_route and full_attention and rows in {128, 256, 512, 1024, 2048}
-    expected = expected and (rows == 128 or bounded) and (rows > 128 or start >= 4096)
+def test_long_attention_route_takes_what_its_kernels_can(rows, start, enabled, bounded, short_route, full_attention):
+    expected = enabled and not short_route and full_attention
+    if bounded:  # Any rows behind any history, unless few or among the first 512 tokens.
+        expected = expected and 4 <= rows <= 2048 and start + rows > 512
+    else:  # One whole tile that ends on a multiple of 128.
+        expected = expected and rows == 128 and start == 4096
     result = policy.select_laguna_long_attention_route(
         enabled=enabled, bounded=bounded, short_route=short_route,
         full_attention=full_attention, rows=rows, start=start, context_length=8192,

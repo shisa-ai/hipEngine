@@ -5,6 +5,8 @@ prefill repair queues. CPU census tests check them against the actual allocators
 Optional MMQ, graph, verification and transaction resources are not included.
 """
 
+from hipengine.kernels.hip_gfx1100.fused import qwen4_exp_mixer
+from hipengine.kernels.hip_gfx1100.moe import qwen4_exp_router
 
 GR_SMALL_M_MAX_ROWS = 16  # One WMMA tile.
 GR_SMALL_M_SPLIT_K = 8
@@ -102,7 +104,8 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
     def gr(n):
         # The FP32 split-K partials have fixed capacity.
         partial = GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low * 4
-        return 4 * n * (2 * branches * h + low + branches + h) + partial
+        state = qwen4_exp_mixer.STATE_BYTES if qwen4_exp_mixer.supports(1, branches, h, low) else 0
+        return 4 * n * (2 * branches * h + low + branches + h) + partial + state
 
     def moe(n):
         compact = n * top_k
@@ -110,7 +113,7 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
         return (
             n * (4 * experts + 10 * h + 12 * ffn + 4)
             + compact * (40 + 2 * h + 10 * ffn)
-            + 12 * experts + 16 * (experts + 1) + 8 * tiles + 8
+            + 12 * experts + 16 * (experts + 1) + 8 * tiles + 8 + qwen4_exp_router.COUNTER_BYTES
         )
 
     def gdn_layer(n):

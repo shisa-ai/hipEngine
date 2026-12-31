@@ -207,12 +207,10 @@ def test_small_n_rejects_unsupported_geometry(library) -> None:
     (960, 32), (1024, 48), (1088, 64), (6656, 1664),
 ])
 def test_dense_16_split_k_matches_fp64_and_repeats(hip_test_target_arch, library, k, n):
-    if hip_test_target_arch != 'gfx1100':
-        pytest.skip('gfx1100 full-tile projection')
     from contextlib import ExitStack
     from hipengine.kernels.registry import resolve
 
-    project = resolve(backend='hip_gfx1100', layer='dense_gemv', quant='bf16',
+    project = resolve(backend=f'hip_{hip_test_target_arch}', layer='dense_gemv', quant='bf16',
                       variant='wmma16_split_k_bf16_out')
     rng = np.random.default_rng(47 + n)
     x = _f32_to_bf16_u16(rng.standard_normal((16, k)))

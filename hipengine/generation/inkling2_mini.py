@@ -24,6 +24,7 @@ from hipengine.models.inkling2_mini import INKLING2_MINI
 from hipengine.runtime.inkling2_mini_dspark import Inkling2DSpark
 from hipengine.runtime.inkling2_mini_reference import Inkling2TextReference
 from hipengine.runtime.inkling2_mini_vision import Inkling2VisionReference
+from hipengine.speculative.draft_policy import CopyDrafts
 
 
 class Inkling2ReferenceGenerator:
@@ -314,6 +315,10 @@ class Inkling2ReferenceGenerator:
         proposed = accepted = blocks = 0
         packed = draft is not None and self.packed_verification
         candidates = deque()
+        copies = None
+        if draft is not None and not packed and features is None:
+            copies = CopyDrafts(ids, sampled=request.temperature > 0)
+        copy_start = None
 
         def emit(sampled):
             nonlocal ended
@@ -397,6 +402,10 @@ class Inkling2ReferenceGenerator:
                     else:
                         candidates.clear()
                 finished = emit(sampled)
+                if copy_start is not None and (not candidates or finished):
+                    start, previous = copy_start
+                    copies.observe(accepted - previous, checked=len(generated) - start)
+                    copy_start = None
                 if not finished:
                     yield token
                     raise_if_generation_deadline_expired(request)
@@ -408,14 +417,23 @@ class Inkling2ReferenceGenerator:
                         self.prepare_decode(session, request.kv_storage)
                     if draft is not None and not candidates:
                         depth = min(remaining, drafter.cfg["block_size"] - 1)
-                        candidates.extend(draft.propose(token, depth))
+                        # Only replace the prediction. advance() still feeds each
+                        # committed target row to DSpark, including corrections.
+                        if copies is not None:
+                            candidates.extend(copies.propose(generated, depth))
+                        if candidates:
+                            copy_start = len(generated), accepted
+                        else:
+                            candidates.extend(draft.propose(token, depth))
                         proposed += len(candidates)
                     logits = advance(token)
+        lookup = copies.diagnostics() if copies is not None else None
         telemetry = None if drafter is None else GenerationTelemetry(
             decode_state=DecodeState(prompt_tokens=len(ids), generated_tokens=len(generated)),
             diagnostics={"speculative_mtp": {"provider": "dspark",
                                              "verification": "packed_target" if packed else "serial_target",
                                              "proposed_tokens": proposed, "accepted_tokens": accepted,
+                                             **({"prompt_lookup": lookup} if lookup and lookup['calls'] else {}),
                                              **({"target_blocks": blocks} if packed else {})}},
         )
         return GenerationOutput(
