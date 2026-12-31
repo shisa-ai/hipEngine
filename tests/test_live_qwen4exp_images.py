@@ -16,7 +16,8 @@ pytestmark = pytest.mark.skipif(
     not (_hip_available() and MODEL.is_dir() and VISION.exists()), reason="requires ROCm, Qwen4-35B and its mmproj")
 
 
-@pytest.fixture(scope="module")
+# Test teardown restores kernel registrations and profile bindings after each case.
+@pytest.fixture
 def llm(loom_backend):
     from hipengine import LLM
 
