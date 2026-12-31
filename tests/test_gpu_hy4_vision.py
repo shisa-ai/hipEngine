@@ -121,6 +121,30 @@ def test_gated_hidden_rows_are_the_next_operand(rows, width, out, gain):
     assert rel_l2(got, inner @ down.astype("f8").T) < 2e-3
 
 
+@pytest.mark.parametrize("rows,width,out", [(1, 16, 16), (130, 1152, 4304)])
+def test_gated_gelu_hidden_rows_are_the_next_operand(rows, width, out):
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
+
+    _, arch = _native()
+    rng = np.random.default_rng(rows + 1)
+    x = rng.standard_normal((rows, width), "f4")
+    gate, up = (rng.standard_normal((out, width), "f4") / np.float32(width ** .5) for _ in range(2))
+    down = rng.standard_normal((48, out), "f4") / np.float32(out ** .5)
+    with Device() as d:
+        px, pg, pu, pd, hidden = (d.alloc(count, np.float16) for count in (
+            rows * width, out * width, out * width, 48 * out, rows * out))
+        for a, packed, count in ((x, px, rows), (gate, pg, out), (up, pu, out)):
+            k.vision_pack(d.up(a), packed, count, width, runtime=d.rt, arch=arch)
+        k.vision_pack(d.up(down), pd, 48, out, runtime=d.rt, arch=arch)
+        k.vision_gated(px, pg, pu, hidden, rows, width, out, gelu=True, runtime=d.rt, arch=arch)
+        y = d.guarded(rows, 48)
+        k.vision_product(hidden, pd, y, rows, out, 48, runtime=d.rt, arch=arch)
+        got = d.read(y, rows, 48)
+    g, u = (x.astype("f8") @ w.astype("f8").T for w in (gate, up))
+    inner = .5 * g * (1 + np.tanh(np.sqrt(2 / np.pi) * (g + .044715 * g ** 3))) * u
+    assert rel_l2(got, inner @ down.astype("f8").T) < 2e-3
+
+
 @pytest.mark.parametrize("dim", [72, 128])
 @pytest.mark.parametrize("tokens,gain", [(1, 1), (7, 1), (15, 1), (33, 4), (127, 1), (128, 1), (129, 4), (4096, 1), (1100, 2), (1100, 8)])
 def test_attention(tokens, gain, dim):

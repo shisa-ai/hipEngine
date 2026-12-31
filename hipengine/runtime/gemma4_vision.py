@@ -47,7 +47,7 @@ class Gemma4VisionRunner:
         self.ops = {name: resolve(backend=backend, layer='vision_' + name, quant='fp32', variant='gemma4')
                     for name in ('rmsnorm', 'elementwise', 'heads', 'softmax', 'pool')}
         kernels = {name: resolve(backend=backend, layer='vision_' + name, quant='fp16', variant=PACKED_VARIANT,
-                                 missing='none') for name in ('pack', 'product', 'attention')}
+                                 missing='none') for name in ('pack', 'product', 'gated', 'attention')}
         self.products = kernels if all(kernels.values()) and attention_supports(config.head_dim) else None
         self.positions = np.asarray(reader.dequantize_tensor('v.position_embd.weight'), dtype=np.float32)
         try:
@@ -208,11 +208,16 @@ class Gemma4VisionRunner:
                 norm(projected,prefix+'attn_post_norm.weight',projected)
                 element(x,projected,x,n*h,0)
                 norm(x,prefix+'ln2.weight',normalized)
-                linear(normalized,prefix+'ffn_gate.weight',gate,out=inter)
-                linear(normalized,prefix+'ffn_up.weight',up,out=inter)
-                element(gate,0,gate,n*inter,1)
-                element(gate,up,gate,n*inter,2)
-                linear(gate,prefix+'ffn_down.weight',projected,width=inter)
+                if self.products is not None:
+                    self.products['pack'](normalized,operand,n,h)
+                    self.products['gated'](operand,weight(prefix+'ffn_gate.weight'),weight(prefix+'ffn_up.weight'),
+                                           gate,n,h,inter,gelu=True)
+                    self.products['product'](gate,weight(prefix+'ffn_down.weight'),projected,n,inter,h)
+                else:
+                    linear(normalized,prefix+'ffn_gate.weight',gate,out=inter)
+                    linear(normalized,prefix+'ffn_up.weight',up,out=inter)
+                    element(gate,up,gate,n*inter,5)
+                    linear(gate,prefix+'ffn_down.weight',projected,width=inter)
                 norm(projected,prefix+'ffn_post_norm.weight',projected)
                 element(x,projected,x,n*h,0)
                 out_scale = self._out_scales.get(prefix+'out_scale.weight')

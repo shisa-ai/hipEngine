@@ -221,6 +221,6 @@ def test_tight_memory_selects_streaming_and_reports_capability_error(monkeypatch
 
 def test_scratch_sizes_are_positive_and_peak_matches_runner_contract() -> None:
     scratch = qwen4_exp_vision_scratch_bytes(256, output_size=2560)
-    assert scratch == 155_723_776
+    assert scratch == 86_718_976
     with pytest.raises(ValueError):
         qwen4_exp_vision_scratch_bytes(255, output_size=2560)

@@ -1,4 +1,4 @@
-"""Hy4.1 Flash image encoder on gfx1151."""
+"""Hy4.1 Flash image encoder on gfx1151 and gfx1100."""
 from __future__ import annotations
 
 import numpy as np

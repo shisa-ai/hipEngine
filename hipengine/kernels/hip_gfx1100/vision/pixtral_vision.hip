@@ -137,10 +137,78 @@ __global__ void pixtral_vision_merge_kernel(const float* x, float* y,
     y[i] = x[(size_t)src * hidden + c];
 }
 
+__device__ __forceinline__ float pixtral_warp_sum(float v) {
+    for (int off = 16; off; off >>= 1) v += __shfl_down(v, off, 32);
+    return __shfl(v, 0, 32);
+}
+
+__global__ void pixtral_vision_norm_warp_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                                float* __restrict__ y, int rows, int width, float eps) {
+    const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const float* xr = x + (size_t)warp * width;
+    float* yr = y + (size_t)warp * width;
+    const bool vec = (width & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) |
+          reinterpret_cast<uintptr_t>(w)) & 15) == 0;
+    if (vec) {
+        const int n4 = width >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        float sum = 0.f;
+        for (int i = lane; i < n4; i += 32) {
+            float4 v = x4[i];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        sum = pixtral_warp_sum(sum);
+        const float inv = rsqrtf(sum / (float)width + eps);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (int i = lane; i < n4; i += 32) {
+            float4 v = x4[i], ww = w4[i];
+            float4 o = {v.x * inv * ww.x, v.y * inv * ww.y, v.z * inv * ww.z, v.w * inv * ww.w};
+            y4[i] = o;
+        }
+    } else {
+        float sum = 0.f;
+        for (int c = lane; c < width; c += 32) {
+            float v = xr[c];
+            sum += v * v;
+        }
+        sum = pixtral_warp_sum(sum);
+        const float inv = rsqrtf(sum / (float)width + eps);
+        for (int c = lane; c < width; c += 32) yr[c] = xr[c] * inv * w[c];
+    }
+}
+
+// One thread rotates a pair across all heads: the angle is shared by every head.
+__global__ void pixtral_vision_rope2d_pair_kernel(const float* __restrict__ x, const int32_t* __restrict__ pos_h,
+                                                  const int32_t* __restrict__ pos_w, float* __restrict__ y,
+                                                  int tokens, int heads, int dim, float theta) {
+    const int pair_count = dim / 2, quarter = dim / 4;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)tokens * pair_count) return;
+    const int t = (int)(idx / pair_count), pair = (int)(idx % pair_count);
+    const int axis = pair / quarter, local = pair % quarter;
+    const float pos = axis == 0 ? (float)pos_h[t] : (float)pos_w[t];
+    const float exponent = axis == 0 ? (4.0f * (float)local) / (float)dim
+                                     : (4.0f * (float)local + 2.0f) / (float)dim;
+    const float angle = pos * powf(theta, -exponent);
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+    const size_t base = ((size_t)t * heads) * dim + (size_t)pair * 2;
+    for (int h = 0; h < heads; ++h) {
+        const size_t at = base + (size_t)h * dim;
+        const float a = x[at], b = x[at + 1];
+        y[at] = a * cs - b * sn;
+        y[at + 1] = a * sn + b * cs;
+    }
+}
+
 extern "C" int hipengine_pixtral_vision_norm(const float* x, const float* w,
     float* y, int rows, int width, float eps, hipStream_t stream) {
     if (!x || !w || !y || rows <= 0 || width <= 0 || eps <= 0) return hipErrorInvalidValue;
-    pixtral_vision_norm_kernel<<<rows, 256, 0, stream>>>(x, w, y, rows, width, eps);
+    pixtral_vision_norm_warp_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(x, w, y, rows, width, eps);
     return hipGetLastError();
 }
 
@@ -158,8 +226,8 @@ extern "C" int hipengine_pixtral_vision_rope2d(const float* x, const int32_t* po
     hipStream_t stream) {
     if (!x || !pos_h || !pos_w || !y || tokens <= 0 || heads <= 0 || dim <= 0 ||
         dim % 4 || theta <= 0) return hipErrorInvalidValue;
-    int n = tokens * heads * (dim / 2);
-    pixtral_vision_rope2d_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+    int n = tokens * (dim / 2);
+    pixtral_vision_rope2d_pair_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
         x, pos_h, pos_w, y, tokens, heads, dim, theta);
     return hipGetLastError();
 }

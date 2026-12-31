@@ -47,7 +47,9 @@ def test_the_attention_matches_float64_at_every_size(grid, spread):
             copy_host_to_device(buffer, host_array_ptr(array), runtime=runtime)
         parts = [buffers[4].ptr + part * turned[0].nbytes for part in range(3)]
         qwen4_exp_vision_rotate_f32(*(buffer.ptr for buffer in buffers[:4]), *parts, tokens, HEADS, runtime=runtime)
-        vision_attention(*parts, buffers[5].ptr, buffers[6].ptr, tokens, HEADS, DIM, runtime=runtime)
+        from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+        arch = hip_target_arch_for_backend(resolve_backend("auto"))
+        vision_attention(*parts, buffers[5].ptr, buffers[6].ptr, tokens, HEADS, DIM, runtime=runtime, arch=arch)
         runtime.device_synchronize()
         got, behind = np.empty_like(out), np.empty_like(packed)
         for array, buffer in ((got, buffers[5]), (behind, buffers[6])):

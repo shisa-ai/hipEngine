@@ -9,7 +9,7 @@ encoder and its projection into the text model. Pass it as `vision_model` to
 `hipengine.LLM`, or as `--vision-model` to `hipengine serve`. The vision kernels
 are registered for `hip_gfx1100` and `hip_gfx1151`. The first version was
 validated on gfx1100. Since 2026-12-31 the encoder uses packed FP16 operands and
-images are part of ordinary chat requests; that was validated on gfx1151 only.
+images are part of ordinary chat requests; that was validated on gfx1151 and gfx1100.
 
 ## Python
 
@@ -68,7 +68,7 @@ kept as requested and checked against the model's context capacity.
 - Products and attention of the tower run on operands packed as FP16, with the
   kernels that Hy4.1, NemoChonk and Qwen4 share. Its rows are within 0.7% of the
   FP32 path, which uses rocBLAS and remains for backends without those kernels. A
-  picture takes 0.22 to 0.24 s on the Radeon 8060S instead of 1.4 s.
+  768x768 picture (2,304 patches) takes 85 ms on the Radeon PRO W7900 (`gfx1100`) and 221 ms on the Radeon 8060S (`gfx1151`).
 - The tower uses learned X/Y positions,
   per-head Q/K norms, scale-free V normalization, two-axis rotary embeddings,
   unscaled attention scores, gated GELU blocks, spatial pooling and projection.

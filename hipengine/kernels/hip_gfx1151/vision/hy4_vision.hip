@@ -112,6 +112,7 @@ __global__ void product_wmma(const h16* __restrict__ x, const h16* __restrict__ 
 
 // packed[col / 16][row][col % 16] = silu(x . gate[col]) * (x . up[col]) * scale: a gated feed-forward's hidden
 // rows, as the operand of the product that follows. The scale keeps them in the range of FP16.
+template<bool Gelu>
 __global__ void gated_wmma(const h16* __restrict__ x, const h16* __restrict__ gate, const h16* __restrict__ up,
                            _Float16* __restrict__ packed, int rows, int cols, int tiles, float scale) {
   __shared__ h16 panel[384];
@@ -150,8 +151,9 @@ __global__ void gated_wmma(const h16* __restrict__ x, const h16* __restrict__ ga
         const int r = row + m + i * 16 + 2 * l + ((tid >> 4) & 1);
         if (r >= rows) continue;
         const float g = acc[0][i][j][l];
-        packed[((int64_t)(c / 16) * rows + r) * 16 + lane] =
-            (_Float16)(g / (1.f + expf(-g)) * acc[1][i][j][l] * scale);
+        const float act = Gelu ? .5f * g * (1.f + tanhf(.7978845608028654f * (g + .044715f * g * g * g)))
+                               : g / (1.f + expf(-g));
+        packed[((int64_t)(c / 16) * rows + r) * 16 + lane] = (_Float16)(act * acc[1][i][j][l] * scale);
       }
     }
   }
@@ -364,11 +366,14 @@ extern "C" int hipengine_hy4_vision_product(const h16* x, const h16* w, float* y
 }
 
 extern "C" int hipengine_hy4_vision_gated(const h16* x, const h16* gate, const h16* up, h16* packed, int rows, int in,
-                                          int out, float scale, hipStream_t stream) {
+                                          int out, float scale, int gelu, hipStream_t stream) {
   if (!x || !gate || !up || !packed || rows <= 0 || in <= 0 || in % 16 || out <= 0 || out % 16)
     return hipErrorInvalidValue;
-  gated_wmma<<<dim3((out + 127) / 128, (rows + 127) / 128), 256, 0, stream>>>(
-      x, gate, up, reinterpret_cast<_Float16*>(packed), rows, out, in / 16, scale);
+  const dim3 grid((out + 127) / 128, (rows + 127) / 128);
+  if (gelu)
+    gated_wmma<true><<<grid, 256, 0, stream>>>(x, gate, up, reinterpret_cast<_Float16*>(packed), rows, out, in / 16, scale);
+  else
+    gated_wmma<false><<<grid, 256, 0, stream>>>(x, gate, up, reinterpret_cast<_Float16*>(packed), rows, out, in / 16, scale);
   return hipGetLastError();
 }
 

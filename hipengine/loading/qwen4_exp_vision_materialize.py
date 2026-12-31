@@ -98,10 +98,15 @@ def qwen4_exp_vision_scratch_sizes(
         # Rotated queries, keys and values, and what the attention packs of them.
         "turned": rows * 3 * hidden * f32,
         "packed_heads": attention_scratch_bytes(rows, 16, 72),
-        # The operands of a product in half precision: rows, and the largest matrix, which comes by way of FP32.
+        # The operands of a product in half precision: rows, and the largest matrix, packed from BF16.
         "operand": max(rows * intermediate, merged * 4 * hidden) * 2,
         "matrix": 4 * hidden * max(4 * hidden, int(output_size)) * 2,
-        "matrix_f32": 4 * hidden * max(4 * hidden, int(output_size)) * f32,
+        # Patch embedding weights (sum, and each temporal frame's weight), position table and bias.
+        "patch_weight_sum": hidden * (3 * 16 * 16) * 2,
+        "patch_weight0": hidden * (3 * 16 * 16) * 2,
+        "patch_weight1": hidden * (3 * 16 * 16) * 2,
+        "position": 2304 * hidden * f32,
+        "patch_bias": hidden * f32,
     }
 
 

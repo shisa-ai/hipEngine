@@ -62,6 +62,20 @@ def test_norm_softmax_and_gelu(device):
     expected = .5*x*(1+np.tanh(np.sqrt(2/np.pi)*(x+.044715*x**3)))
     np.testing.assert_allclose(download(yp, x.shape), expected, atol=3e-7, rtol=2e-6)
 
+    xv = rng.normal(size=(5, 72)).astype(np.float32)
+    wv = rng.normal(size=72).astype(np.float32)
+    xvp, wvp, yvp = upload(xv), upload(wv), upload(np.zeros_like(xv))
+    gemma4_vision_norm(xvp, wvp, yvp, 5, 72, 1e-6)
+    expected_v = xv / np.sqrt(np.mean(xv*xv, axis=-1, keepdims=True)+1e-6) * wv
+    np.testing.assert_allclose(download(yvp, xv.shape), expected_v, atol=3e-6, rtol=3e-6)
+
+    gate = rng.normal(size=(16,)).astype(np.float32)
+    up = rng.normal(size=(16,)).astype(np.float32)
+    gatep, upp = upload(gate), upload(up)
+    gemma4_vision_elementwise(gatep, upp, gatep, gate.size, 5)
+    expected_gate = .5*gate*(1+np.tanh(np.sqrt(2/np.pi)*(gate+.044715*gate**3)))*up
+    np.testing.assert_allclose(download(gatep, gate.shape), expected_gate, atol=4e-7, rtol=2e-6)
+
 
 def test_xy_neox_rope_and_head_transpose(device):
     upload, download = device
@@ -81,6 +95,8 @@ def test_xy_neox_rope_and_head_transpose(device):
     gemma4_vision_heads(xp, 0, yp, 5, 3, 12, 10000., 0)
     gemma4_vision_heads(yp, 0, xp, 5, 3, 12, 10000., 2)
     np.testing.assert_array_equal(download(xp, x.shape), x)
+    gemma4_vision_heads(xp, pp, yp, 5, 3, 12, 10000., 3)
+    np.testing.assert_allclose(download(yp, x.shape), expected, atol=1e-6, rtol=2e-6)
 
 
 def test_rectangular_pool_and_standardize(device):
