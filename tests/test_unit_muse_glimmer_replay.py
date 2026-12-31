@@ -13,11 +13,11 @@ from hipengine.generation import register_builtin_generators
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
 
 
-@pytest.mark.parametrize('backend,policies,integer', [
-    ('hip_gfx1100', ('hipgraph', 'pm4_tree16', 'pm4_tree16'), ('production', 'fast')),
-    ('hip_gfx1151', ('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), ('fast',)),
+@pytest.mark.parametrize('backend,policies,integer,sampled', [
+    ('hip_gfx1100', ('hipgraph', 'pm4_tree16', 'pm4_tree16'), ('production', 'fast'), ('fast',)),
+    ('hip_gfx1151', ('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), ('fast',), ('fast',)),
 ])
-def test_muse_plans_scope_integer_verification(backend, policies, integer):
+def test_muse_plans_scope_integer_verification(backend, policies, integer, sampled):
     register_builtin_generators()
     identity = dict(model='muse_glimmer_gguf', backend=backend, quant='gguf_q4_k_m')
     assert resolve_default_execution_profile(**identity).value == 'production'
@@ -27,12 +27,15 @@ def test_muse_plans_scope_integer_verification(backend, policies, integer):
         assert not plan.fell_back_to_strict
         assert plan.strict_manifest_sha256 == strict.manifest_sha256
         assert plan.manifest['graph_policy'] == policy
-        owner = SimpleNamespace(uniform_verify_variant=None)
+        owner = SimpleNamespace(uniform_verify_variant=None, sampled_verify_variant=None)
         plan._bind_generator(owner)
         assert owner.uniform_verify_variant == ('uniform_int8_bf16' if profile in integer else None)
+        assert owner.sampled_verify_variant == ('uniform_int8_bf16' if profile in sampled else None)
         choices = {item['scope']: item for item in plan.manifest['selections']}
         if backend == 'hip_gfx1151':
             assert choices.pop('resident_ar')['selected_variant'] == 'muse_glimmer_shared'
+        draws = choices.pop('dflash_sampled_verify')
+        assert (draws['selected_variant'] == 'uniform_int8_bf16') == (profile in sampled)
         assert set(choices) == {'dflash_uniform_verify', 'dflash_uniform_t16_verify', 'dflash_t16_verify'}
         selection, standard = choices['dflash_uniform_verify'], choices['dflash_t16_verify']
         assert selection['registry_quant'] == 'gguf_q4_k_uniform_20_v1'

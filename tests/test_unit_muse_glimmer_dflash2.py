@@ -522,6 +522,32 @@ def test_fast_tree_reports_only_visible_drafts_and_request_launches(monkeypatch,
         }
 
 
+@pytest.mark.parametrize('limit', [2, 3, 9])
+def test_int8_requests_draw_every_token_including_a_lone_last_one(monkeypatch, tmp_path, limit):
+    """The last token has no draft to check, and a sampled request must still draw it."""
+    from contextlib import nullcontext
+    from tests.support.speculative_contract import muse, request_for
+
+    case = muse(monkeypatch, tmp_path)
+    session, drafter = case.generator._ensure_session(), case.provider._drafter
+    case.provider._dcfg.block_size, case.provider._dcfg.selector_top_k = 16, 2
+    session.can_verify_tree = lambda *args: True
+    session.verify_launches, session.verify_graph_stats = {}, lambda start: {}
+    session.uniform_verification = lambda variant: nullcontext()
+    draft = drafter.draft_block_ids
+    drafter.draft_block_ids = lambda block, **kwargs: draft(block)
+    drafter.draft_block_edges = lambda *args, **kwargs: pytest.fail('draws are checked as a chain')
+    drafter.reset = lambda: None
+    request = request_for(max_tokens=limit, temperature=1.5, seed=11, ignore_eos=True)
+    exact = case.generate(request)
+    case.generator.uniform_verify_variant = case.generator.sampled_verify_variant = 'int8'
+    session._int8_verify = object()
+    output = case.generate(request)
+    assert output.generated_token_ids == exact.generated_token_ids
+    assert output.finish_details == exact.finish_details
+    assert 'uniform_int8' in output.telemetry.decode_state.execution_path
+
+
 def test_nonuniform_target_reports_exact_verification_on_a_fast_load(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from tests.support.speculative_contract import muse, request_for
@@ -532,7 +558,7 @@ def test_nonuniform_target_reports_exact_verification_on_a_fast_load(monkeypatch
     session = gen._ensure_session()
     del gen._ensure_session  # Exercise the real lazy loader on the first request.
     gen.model_path = 'test.gguf'
-    gen.uniform_verify_variant = 'uniform_int8_bf16'
+    gen.uniform_verify_variant = gen.sampled_verify_variant = 'uniform_int8_bf16'
     weight = SimpleNamespace(spec=SimpleNamespace(uniform_t16=False))
     loaded = SimpleNamespace(compact_uniform=True, weights={'projection': weight})
     monkeypatch.setattr(module, 'GGUFReader', lambda _: None)
@@ -543,7 +569,7 @@ def test_nonuniform_target_reports_exact_verification_on_a_fast_load(monkeypatch
     assert 'no uniform Q4_K' in output.telemetry.diagnostics['verify_fallback']
     assert case.provider.capabilities()['exactness_mode'] == 'target_corrected'
     assert case.provider.counters.draft_forwards > 0
-    assert gen.uniform_verify_variant is None
+    assert gen.uniform_verify_variant is None and gen.sampled_verify_variant is None
 
 
 @pytest.mark.parametrize('integer', [False, True])

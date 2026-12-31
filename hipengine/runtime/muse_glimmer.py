@@ -1319,11 +1319,11 @@ class MuseGlimmerResidentSession:
         return self._verify(token_ids, tap_layers, greedy=True, tap_destination=tap_destination)
 
     def verify_with_taps(
-        self, token_ids: Sequence[int], tap_layers: Sequence[int]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        logits, taps = self._verify(token_ids, tap_layers, greedy=False)
-        assert taps is not None
-        return logits, taps
+        self, token_ids: Sequence[int], tap_layers: Sequence[int], *,
+        tap_destination: DeviceBuffer | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Return logits and host taps, or None for taps staged directly on device."""
+        return self._verify(token_ids, tap_layers, greedy=False, tap_destination=tap_destination)
 
     def _verify(
         self, token_ids: Sequence[int], tap_layers: Sequence[int], *, greedy: bool,

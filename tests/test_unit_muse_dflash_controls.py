@@ -46,6 +46,21 @@ def test_fast_tree_needs_a_full_tile_and_automatic_budget(block, supported):
     assert not provider.capabilities()['tree_supported']
 
 
+@pytest.mark.parametrize('fields, sampled', [
+    ({}, False), (dict(ignore_eos=True, stop_token_ids=(7,)), False),
+    # A filter alone cannot change a greedy choice.
+    (dict(top_p=.9, top_k=4), False),
+    (dict(temperature=.7, seed=4), True), (dict(repetition_penalty=1.3), True),
+])
+@pytest.mark.parametrize('uniform, draws', [(None, None), ('int8', None), ('int8', 'int8')])
+def test_draws_and_greedy_requests_select_their_verifier_separately(fields, sampled, uniform, draws):
+    provider = object.__new__(MuseGlimmerDFlashTextProvider)
+    provider.target = NS(uniform_verify_variant=uniform, sampled_verify_variant=draws)
+    base = dict(prompts=("p",), max_tokens=8, temperature=0.0, top_p=1.0, ignore_eos=False)
+    request = GenerationRequest(**{**base, **fields})
+    assert provider._integer_variant(request) == (draws if sampled else uniform)
+
+
 def _prepare(**fields):
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
     provider.target = NS(tokenize=lambda text: (1, 2, 3))

@@ -5,9 +5,10 @@ architecture with a hidden size matching the target and readable
 ``target_layers``/``block_size`` metadata — no model-name, path, or hash
 allowlists. The cycle is target-corrected: draft a masked block, verify
 it with one target forward, accept the matching prefix plus the corrected
-token, and roll both KV caches back to the committed length. Production and
-fast greedy verification use INT8 activations for uniform Q4_K projections and
-discard the changed KV; strict keeps ordinary decode arithmetic.
+token, and roll both KV caches back to the committed length. The execution
+profile may verify with INT8 activations for uniform Q4_K projections, for
+greedy requests and separately for those that sample or process logits. Such a
+request discards the changed KV; strict keeps ordinary decode arithmetic.
 
 One request. Adaptive greedy selectors can verify branches; fixed budgets,
 lookup hits, processed target draws and short tails use chain verification.
@@ -317,7 +318,9 @@ class MuseGlimmerDFlashTextProvider:
             "streaming_compatible": True,
             "candidate_budget": self._budget(integer),
             "adaptive_depth": self.chooses_depth and not integer,
-            "exactness_mode": "uniform_int8_greedy" if integer else "target_corrected",
+            "exactness_mode": ("target_corrected" if not integer else
+                               "uniform_int8" if getattr(self.target, 'sampled_verify_variant', None) else
+                               "uniform_int8_greedy"),
             "execution_path": _INT8_PATH if integer else MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
             "sampling": "target_draws",
             **self.controls.as_capabilities(),
@@ -342,6 +345,15 @@ class MuseGlimmerDFlashTextProvider:
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")
         return tuple(int(t) for t in prompt_ids)
+
+    def _processed(self, request: GenerationRequest) -> bool:
+        """Whether this request samples or changes the target's logits."""
+        return any(c not in self._finish_controls for c in requested_controls(request))
+
+    def _integer_variant(self, request: GenerationRequest) -> str | None:
+        """The INT8 verifier the profile selected for this kind of request."""
+        name = 'sampled_verify_variant' if self._processed(request) else 'uniform_verify_variant'
+        return getattr(self.target, name, None)
 
     # -- cycle -------------------------------------------------------------
     def _generate_row(
@@ -388,12 +400,15 @@ class MuseGlimmerDFlashTextProvider:
         self.counters.target_forwards += 1
         length = len(prompt_ids)
         last_committed = prompt_ids[-1]
-        processed = any(c not in self._finish_controls for c in requested_controls(request))
+        processed = self._processed(request)
         state = row_sampling_state(request, prompt_ids) if processed else None
         sampler_mode = "greedy"
+        verify = session.verify_with_taps if processed else session.verify_greedy_with_taps
 
         def draw(row):
             nonlocal sampler_mode
+            if not processed:
+                return int(row)  # The target already picked on the GPU.
             selection = select_token(row, request, state)
             if request.temperature > 0:
                 sampler_mode = selection.mode.value
@@ -441,21 +456,18 @@ class MuseGlimmerDFlashTextProvider:
                     and self._supports_tree(16) and session.can_verify_tree(tap_layers, 16)):
                 # Only the root's causal prediction is visible. Reuse the full
                 # chain graph; the fast cleanup below discards all padded KV.
-                picks, _ = session.verify_greedy_with_taps(
-                    [pending_root] * 16, tap_layers, tap_destination=drafter.tap_destination,
-                )
+                picks, _ = verify([pending_root] * 16, tap_layers, tap_destination=drafter.tap_destination)
                 self.counters.target_forwards += 1
                 self.counters.committed += 1
-                generated.append(int(picks[0]))
+                generated.append(draw(picks[0]))
                 _stop_check(generated[-1])
                 break
             if room == 1:
                 if pending_root is not None:
-                    verify = session.verify_with_taps if processed else session.verify_greedy_with_taps
                     picks, taps = verify([pending_root], tap_layers)
                     self.counters.target_forwards += 1
                     drafter.inject(taps, length)
-                    first = draw(picks[0]) if processed else int(picks[0])
+                    first = draw(picks[0])
                 generated.append(first)
                 self.counters.committed += 1
                 _stop_check(first)
@@ -510,15 +522,9 @@ class MuseGlimmerDFlashTextProvider:
                 vtaps = None
             else:
                 verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
-                if processed:
-                    rows, vtaps = session.verify_with_taps(verify_ids, tap_layers)
-                    # Never advance penalties or RNG for a rejected suffix.
-                    predictions = (draw(row) for row in rows)
-                else:
-                    picks, vtaps = session.verify_greedy_with_taps(
-                        verify_ids, tap_layers, tap_destination=drafter.tap_destination,
-                    )
-                    predictions = map(int, picks)
+                rows, vtaps = verify(verify_ids, tap_layers, tap_destination=drafter.tap_destination)
+                # Lazy: never advance penalties or RNG for a rejected suffix.
+                predictions = map(draw, rows)
                 corrected = next(predictions) if root_rows else first
                 accepted_ids = []
                 for token in draft_ids:
@@ -630,8 +636,8 @@ class MuseGlimmerDFlashTextProvider:
             raise_if_generation_stop_requested(request)
             # Loading can resolve an exact fallback for a nonuniform target.
             session = self.target._ensure_session()
-            variant = getattr(self.target, 'uniform_verify_variant', None)
-            if variant and not any(c not in self._finish_controls for c in requested_controls(request)):
+            variant = self._integer_variant(request)
+            if variant:
                 with session.uniform_verification(variant):
                     try:
                         return [self._generate_row(request, prompt_ids)]

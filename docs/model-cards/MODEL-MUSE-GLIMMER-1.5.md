@@ -25,9 +25,15 @@ constructing `LLM`. Otherwise the loader can find a drafter beside the target.
 decode. It quantizes activations for projections whose Q4_K scales and minimums
 are uniform within each block. The verifier, prefill and ordinary decode share
 one copy of each weight. Only the prompt remains reusable after INT8
-verification. Ordinary generation, sampling and logit processing keep their
-usual target arithmetic. If no target projection qualifies, DFlash uses exact
-verification and reports the reason in `telemetry.diagnostics['verify_fallback']`.
+verification. Ordinary generation keeps its usual target arithmetic. If no
+target projection qualifies, DFlash uses exact verification and reports the
+reason in `telemetry.diagnostics['verify_fallback']`.
+
+**Drafted requests that sample or use penalties** choose their verifier on their
+own. `fast` checks them with INT8 as well: every token is drawn from the target's
+INT8 logits with the request's own seed, so a seed can give other text than
+without drafts. `production` and `strict` draw from the exact logits. These
+requests check chains, not trees.
 
 With a matching DFlash2 selector and automatic depth, the INT8 verifier can
 check a 16-row tree. Setting `speculative_candidate_budget` instead fixes the
