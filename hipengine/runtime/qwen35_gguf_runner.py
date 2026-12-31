@@ -22277,7 +22277,12 @@ class Qwen35GGUFResidentSession:
                     ),
                     self.runner._run_linear_attention_prefill_layer_rows,
                     self.runner._run_full_attention_decode_batch_layer_rows,
-                    self.runner._run_full_attention_prefill_layer_aotriton,
+                    partial(
+                        self.runner._run_full_attention_prefill_layer_aotriton,
+                        cos_table_ptr=int(self.scratch.cos_table.ptr),
+                        sin_table_ptr=int(self.scratch.sin_table.ptr),
+                        max_positions=int(self.scratch.max_positions),
+                    ),
                     resolve_next_norm_weight=lambda layer_id: (
                         self.runner.weights.layer(layer_id)
                         .weight("attn_norm")
