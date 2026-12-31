@@ -10,7 +10,7 @@
     "--dspark",
     "/models/gguf/dspark-Inkling-2-Mini-Q8_0.gguf"
   ],
-  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "commit": "1cd290564e2a35491c5214677988a18d18d59515",
   "family": "inkling",
   "host": "gfx1100",
   "id": "2026-12-31-gfx1100-release-packed-dspark",
@@ -34,22 +34,22 @@
   "release": "unreleased",
   "results": {
     "decode_tok_s": {
-      "max": 46.58745735656548,
-      "median": 46.47519023043465,
-      "min": 46.42839768213379,
-      "relative_stdev": 0.0008784611568122719
+      "max": 51.113739655704315,
+      "median": 50.77612841801324,
+      "min": 50.7108470835054,
+      "relative_stdev": 0.0025186243446278325
     },
     "prefill_tok_s": {
-      "max": 1399.2797595419097,
-      "median": 1390.9956554109674,
-      "min": 1375.1721176687229,
-      "relative_stdev": 0.0048220544177295785
+      "max": 1413.4258723345176,
+      "median": 1395.5689467457405,
+      "min": 1384.8602394655006,
+      "relative_stdev": 0.005349600362860301
     },
     "wall_s": {
-      "max": 3.1267841270309873,
-      "median": 3.12131515800138,
-      "min": 3.1151525320019573,
-      "relative_stdev": 0.0010790809176254958
+      "max": 2.8938272049999796,
+      "median": 2.8878843645215966,
+      "min": 2.8702436729799956,
+      "relative_stdev": 0.002687298567757176
     }
   },
   "review_paths": [

@@ -8,7 +8,7 @@
     "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
     "muse.json"
   ],
-  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "commit": "1cd290564e2a35491c5214677988a18d18d59515",
   "family": "muse",
   "host": "gfx1100",
   "id": "2026-12-31-gfx1100-release-muse",
@@ -27,22 +27,22 @@
   "release": "unreleased",
   "results": {
     "decode_tok_s": {
-      "max": 35.69044205950104,
-      "median": 35.554356931426405,
-      "min": 35.51810101728829,
-      "relative_stdev": 0.0015434441168845077
+      "max": 35.61223874487911,
+      "median": 35.45537777271601,
+      "min": 35.4223909410192,
+      "relative_stdev": 0.0017362446142917842
     },
     "prefill_tok_s": {
-      "max": 1194.6111871934306,
-      "median": 1168.2490875455746,
-      "min": 1155.4964766379221,
-      "relative_stdev": 0.010072462411001536
+      "max": 1193.21803116065,
+      "median": 1158.7348681838125,
+      "min": 1152.5248920755055,
+      "relative_stdev": 0.010644447354623072
     },
     "wall_s": {
-      "max": 4.048358229978476,
-      "median": 4.03979235800216,
-      "min": 4.016461681050714,
-      "relative_stdev": 0.002434695934844343
+      "max": 4.058337140013464,
+      "median": 4.053409730986459,
+      "min": 4.024757919018157,
+      "relative_stdev": 0.002652096101755966
     }
   },
   "review_paths": [
