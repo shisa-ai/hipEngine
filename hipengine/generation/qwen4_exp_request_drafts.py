@@ -17,10 +17,10 @@ from hipengine.speculative.draft_policy import (
 )
 
 # Recorded passes with a different text per request, in units of 2.1 ms: Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S.
-# 28 passes of 1 to 8 requests lie within 5% of this. Those of Qwen3.8-Flash-Next take 3.2 times as long at any width
-# from 4 to 64 rows.
+# The medians of 45 passes of 1 to 8 requests under load lie within 6% of this. A ninth row leaves the kernels for eight.
+# Passes of Qwen3.8-Flash-Next take 3.2 times as long at any width from 4 to 64 rows.
 COSTS = MeasuredCosts(request=0.7, rows=(
-    (1, 7.0), (2, 8.2), (4, 10.2), (8, 13.8), (16, 20.2), (24, 26.1), (32, 30.2), (48, 38.8), (64, 46.3)))
+    (1, 7.0), (2, 8.0), (4, 10.4), (8, 13.6), (9, 16.0), (16, 21.4), (24, 26.5), (32, 31.4), (48, 40.3), (64, 48.5)))
 
 SMALL_BLOCK = 16  # Rows of a pass that runs in the kernels for a few rows.
 

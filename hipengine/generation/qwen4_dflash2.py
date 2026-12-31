@@ -94,10 +94,11 @@ class Qwen4DFlash2Draft:
     def cost_beside(self, blocks):
         """The time of each of so many blocks that draft together, in rows of the target.
 
-        Radeon 8060S, UD-Q4_K_XL, where a row takes 2.1 ms: 2.3, 5.0, 7.3 and 12.8 ms for 1, 2, 4 and 8 blocks,
-        and 5.5 ms for each where they run one after another.
+        Radeon 8060S, UD-Q4_K_XL, where a row takes 2.1 ms: by so much is a cycle with 2, 4 and 8 blocks longer than
+        its check, 5.2, 8.6 and 16.2 ms. Of that the blocks' own pass takes 3.8, 5.9 and 10.7, and the rest goes to
+        reading the tokens that were accepted. Where blocks run one after another, each takes 5.5 ms.
         """
-        return 2.6 if self._first.batch is None else 0.7 + 0.5 / min(max(1, blocks), self.BLOCKS)
+        return 2.6 if self._first.batch is None else 0.85 + 0.8 / min(max(1, blocks), self.BLOCKS)
 
     def __init__(self, target, path, *, adaptive=False, lender=None):
         self.scored_tokens = None  # All of them.
