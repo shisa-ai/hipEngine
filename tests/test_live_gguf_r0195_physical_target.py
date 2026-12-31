@@ -64,6 +64,12 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _gfx1100_only(hip_test_target_arch):
+    if hip_test_target_arch != "gfx1100":
+        pytest.skip("runs the hip_gfx1100 backend; needs a gfx1100 device")
+
+
 def _find_adapter(root):
     from collections import deque
 
