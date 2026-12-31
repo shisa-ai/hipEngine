@@ -57,15 +57,23 @@ def qwen4_exp_vision_attention_f32(qkv_ptr, qkv_bias_ptr, pos_h_ptr, pos_w_ptr, 
     _launch('hipengine_qwen4_exp_vision_attention_f32', (ctypes.c_void_p,)*5 + (ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_void_p), (qkv_ptr, qkv_bias_ptr, pos_h_ptr, pos_w_ptr, output_ptr, tokens, heads, head_dim, value, stream), library=library, runtime=runtime)
 
 
+def qwen4_exp_vision_rotate_f32(qkv_ptr, qkv_bias_ptr, pos_h_ptr, pos_w_ptr, query_ptr, key_ptr, value_ptr, tokens, heads=16, *, stream=0, library=None, runtime=None):
+    """Queries, keys and values ``[tokens, heads * 72]`` with their bias, the first two rotated by the patch's place."""
+    if tokens <= 0 or heads <= 0:
+        raise ValueError('invalid Qwen4Exp vision attention shape')
+    _launch('hipengine_qwen4_exp_vision_rotate_f32', (ctypes.c_void_p,)*7 + (ctypes.c_int64,)*2 + (ctypes.c_void_p,), (qkv_ptr, qkv_bias_ptr, pos_h_ptr, pos_w_ptr, query_ptr, key_ptr, value_ptr, tokens, heads, stream), library=library, runtime=runtime)
+
+
 def register_qwen4_exp_vision_kernels(*, replace=True):
     rows = {
         KernelKey('hip_gfx1100','vision_layernorm','f32','qwen3vl'): qwen4_exp_vision_layernorm_f32,
         KernelKey('hip_gfx1100','vision_add_bias_residual','f32','qwen3vl'): qwen4_exp_vision_add_bias_residual_f32,
         KernelKey('hip_gfx1100','vision_gelu','f32','qwen3vl_tanh'): qwen4_exp_vision_bias_gelu_tanh_f32,
         KernelKey('hip_gfx1100','vision_attention','f32','qwen3vl_rope'): qwen4_exp_vision_attention_f32,
+        KernelKey('hip_gfx1100','vision_rotate','f32','qwen3vl_rope'): qwen4_exp_vision_rotate_f32,
     }
     for key, fn in rows.items(): register(key, fn, replace=replace)
 
 register_qwen4_exp_vision_kernels()
 
-__all__=['build_qwen4_exp_vision','plan_qwen4_exp_vision_build','qwen4_exp_vision_layernorm_f32','qwen4_exp_vision_add_bias_residual_f32','qwen4_exp_vision_bias_gelu_tanh_f32','qwen4_exp_vision_attention_f32','register_qwen4_exp_vision_kernels']
+__all__=['build_qwen4_exp_vision','plan_qwen4_exp_vision_build','qwen4_exp_vision_layernorm_f32','qwen4_exp_vision_add_bias_residual_f32','qwen4_exp_vision_bias_gelu_tanh_f32','qwen4_exp_vision_attention_f32','qwen4_exp_vision_rotate_f32','register_qwen4_exp_vision_kernels']

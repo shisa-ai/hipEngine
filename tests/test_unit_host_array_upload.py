@@ -1826,10 +1826,9 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     for name in (
         "qwen4_exp_vision_layernorm_f32",
-        "qwen4_exp_vision_attention_f32",
+        "qwen4_exp_vision_rotate_f32",
         "qwen4_exp_vision_add_bias_residual_f32",
         "qwen4_exp_vision_bias_gelu_tanh_f32",
-        "launch_gguf_linear",
     ):
         monkeypatch.setattr(mod, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(mod, "copy_device_to_host", lambda *args, **kwargs: None)
@@ -1845,8 +1844,12 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
     runner.resident = SimpleNamespace()
     runner.closed = False
     runner.runtime = runtime
-    runner.config = SimpleNamespace(norm_epsilon=1e-6)
+    runner.config = SimpleNamespace(norm_epsilon=1e-6, heads=16, head_dim=72, output_size=2560)
+    runner._attention = runner._multiply = lambda *args, **kwargs: None
+    runner.fitted = lambda frame: frame
     runner._buffers = {
+        "turned": buffer(0x1D00, 8 * 3 * 1152 * 4),
+        "packed_heads": buffer(0x1E00, 8),
         "initial": buffer(0x1000, 8 * 1152 * 4),
         "norm": buffer(0x1100, 8 * 1152 * 4),
         "qkv": buffer(0x1200, 8 * 3 * 1152 * 4),
@@ -1873,7 +1876,8 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
         (2, 4),
     )
 
-    features = runner._encode_pair(object(), None, modality="image")
+    runner._under_way = None
+    features = runner.encode_image(object())
 
     assert legacy == []
     assert [(call[0].ptr, call[2], call[3]) for call in uploads] == [

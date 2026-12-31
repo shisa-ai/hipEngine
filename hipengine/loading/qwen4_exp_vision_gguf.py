@@ -109,7 +109,7 @@ def required_qwen4_exp_vision_tensor_names() -> tuple[str, ...]:
     return tuple(_SLOTS.values())
 
 
-def _shapes() -> dict[str, tuple[int, ...]]:
+def _shapes(output: int) -> dict[str, tuple[int, ...]]:
     hidden, inter = 1_152, 4_304
     shapes = {
         "v.patch_embd.weight": (hidden, 3, 16, 16),
@@ -120,8 +120,8 @@ def _shapes() -> dict[str, tuple[int, ...]]:
         "v.post_ln.bias": (hidden,),
         "mm.0.weight": (4 * hidden, 4 * hidden),
         "mm.0.bias": (4 * hidden,),
-        "mm.2.weight": (2_560, 4 * hidden),
-        "mm.2.bias": (2_560,),
+        "mm.2.weight": (output, 4 * hidden),
+        "mm.2.bias": (output,),
     }
     for layer in range(27):
         prefix = f"v.blk.{layer}."
@@ -178,7 +178,6 @@ def _config(info: GGUFModelInfo) -> tuple[Qwen4ExpVisionConfig, tuple[str, ...]]
         "block_count": 27,
         "hidden_size": 1_152,
         "intermediate_size": 4_304,
-        "output_size": 2_560,
         "heads": 16,
         "patch_size": 16,
         "spatial_merge_size": 2,
@@ -191,6 +190,9 @@ def _config(info: GGUFModelInfo) -> tuple[Qwen4ExpVisionConfig, tuple[str, ...]]
     )
     if not isclose(cfg.norm_epsilon, 1e-6, rel_tol=0, abs_tol=1e-12):
         errors += (f"norm_epsilon={cfg.norm_epsilon!r}, expected 1e-6",)
+    # The width of the text model: 2,560 for Flash-Next, 2,048 for the 35B.
+    if cfg.output_size <= 0:
+        errors += (f"output_size={cfg.output_size!r}, expected the width of a text model",)
     if cfg.head_dim != 72:
         errors += (f"head_dim={cfg.head_dim}, expected 72",)
     return cfg, errors
@@ -209,7 +211,7 @@ def validate_qwen4_exp_vision_gguf(
     unique = {
         t.name: t for info in parts for t in info.tensors if counts[t.name] == 1
     }
-    shapes = _shapes()
+    shapes = _shapes(cfg.output_size)
     qtypes = _qtypes()
     return Qwen4ExpVisionValidation(
         config=cfg,

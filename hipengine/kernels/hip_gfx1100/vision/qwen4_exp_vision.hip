@@ -160,7 +160,39 @@ __global__ void vision_attention_f32_kernel(
   }
 }
 
+// The bias and the rotation of the attention's projections, once per token, to three arrays [token][head][72]. Pair i of a
+// head is values i and i + 36; the first 18 turn with the row of the patch, the others with its column.
+__global__ void vision_rotate_f32_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ qkv_bias, const int32_t* __restrict__ pos_h,
+    const int32_t* __restrict__ pos_w, float* __restrict__ query, float* __restrict__ key, float* __restrict__ value,
+    int64_t tokens, int64_t heads) {
+  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t hidden = heads * 72;
+  if (index >= tokens * hidden) return;
+  const int64_t token = index / hidden, channel = index % hidden;
+  const float* row = qkv + token * 3 * hidden + channel;
+  const float* bias = qkv_bias + channel;
+  value[index] = row[2 * hidden] + bias[2 * hidden];
+  const int pair = static_cast<int>(channel % 72);
+  if (pair >= 36) return;
+  rotate_pair(row[0] + bias[0], row[36] + bias[36], pair, pos_h[token], pos_w[token], &query[index], &query[index + 36]);
+  rotate_pair(row[hidden] + bias[hidden], row[hidden + 36] + bias[hidden + 36], pair, pos_h[token], pos_w[token],
+              &key[index], &key[index + 36]);
+}
+
 }  // namespace
+
+extern "C" int hipengine_qwen4_exp_vision_rotate_f32(
+    const void* qkv, const void* qkv_bias, const void* pos_h, const void* pos_w, void* query, void* key, void* value,
+    int64_t tokens, int64_t heads, hipStream_t stream) {
+  if (!qkv || !qkv_bias || !pos_h || !pos_w || !query || !key || !value || tokens <= 0 || heads <= 0)
+    return static_cast<int>(hipErrorInvalidValue);
+  vision_rotate_f32_kernel<<<dim3(static_cast<uint32_t>((tokens * heads * 72 + 255) / 256)), dim3(256), 0, stream>>>(
+      static_cast<const float*>(qkv), static_cast<const float*>(qkv_bias), static_cast<const int32_t*>(pos_h),
+      static_cast<const int32_t*>(pos_w), static_cast<float*>(query), static_cast<float*>(key),
+      static_cast<float*>(value), tokens, heads);
+  return static_cast<int>(hipGetLastError());
+}
 
 extern "C" int hipengine_qwen4_exp_vision_layernorm_f32(
     const void* input, const void* weight, const void* bias, void* output,
