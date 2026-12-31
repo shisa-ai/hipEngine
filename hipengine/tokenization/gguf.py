@@ -87,6 +87,9 @@ class Qwen35GGUFTokenizer:
     """HF byte-BPE tokenizer reconstructed entirely from Qwen GGUF metadata."""
 
     encoder_backend: ClassVar[str] = "huggingface_tokenizers"
+    #: Encoding and decoding only read what construction made, or a cache with a
+    #: lock of its own, so a server may do both while the engine is busy.
+    thread_safe: ClassVar[bool] = True
     _encoder_recipe: ClassVar[str] = "qwen35"
 
     tokens: Sequence[str]

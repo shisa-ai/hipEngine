@@ -253,6 +253,26 @@ def test_chunked_prefill_imports_once_at_the_final_position(batch_env, monkeypat
         native.close()
 
 
+def test_prepared_context_answers_only_for_a_prepared_open_runner(batch_env, monkeypatch) -> None:
+    """A server asks before every request, from its own thread, instead of queueing behind a pass."""
+
+    generator = make_generator()
+    assert generator.prepared_context(max_sequence_length=8) is None
+    generator, native = _native(monkeypatch)
+    try:
+        assert generator.prepared_context(max_sequence_length=8) is None
+        native.prepare()
+        assert generator.prepared_context(max_sequence_length=8) == generator.prepare(max_sequence_length=8) == 8
+        assert generator.prepared_context() == generator.runner.max_sequence_length
+        with pytest.raises(ValueError, match="admitted sequence capacity"):
+            generator.prepared_context(max_sequence_length=generator.runner.max_sequence_length + 1)
+        with pytest.raises(NotImplementedError, match="kv_storage"):
+            generator.prepared_context(sampling_params=SimpleNamespace(kv_storage="int8"))
+    finally:
+        native.close()
+    assert generator.prepared_context(max_sequence_length=8) is None
+
+
 def test_physical_slots_follow_the_request_not_the_scheduler_order(batch_env, monkeypatch) -> None:
     """Descending free slots and shuffled scheduler slots keep row identity."""
 

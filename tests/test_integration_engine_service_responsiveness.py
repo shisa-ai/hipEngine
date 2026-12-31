@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +44,59 @@ def test_frontend_tokenization_remains_available_during_a_device_tick(method, ar
     finally:
         driver.tick_release.set()
         service.close()
+
+
+def _waits_for_the_tick(service, driver, call):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(call)
+        assert not wait((running,), timeout=.2).done
+        driver.tick_release.set()
+        return running.result(2)
+
+
+@pytest.mark.parametrize('declared,safe,expected', [(None, True, True), (None, False, False), (False, True, False)])
+def test_a_thread_safe_tokenizer_is_enough_unless_the_model_says_otherwise(declared, safe, expected):
+    driver = _FrontendDriver()
+    driver.supports_thread_safe_tokenization = declared
+    driver.tokenizer = SimpleNamespace(thread_safe=safe)
+    service = EngineService(driver, command_timeout_seconds=3)
+    try:
+        service.submit_child(_request('prompt:4'))
+        assert driver.tick_entered.wait(2)
+        if expected:
+            assert service.tokenize('hello') == (5,)
+            assert not driver.tick_release.is_set()
+        else:
+            assert _waits_for_the_tick(service, driver, lambda: service.tokenize('hello')) == (5,)
+    finally:
+        driver.tick_release.set()
+        service.close()
+
+
+def test_a_prepared_model_answers_prepare_during_a_device_tick():
+    """Every request asks for it, twice, and waiting for a pass each time delays its first token."""
+
+    class Driver(_FrontendDriver):
+        def prepare(self, **kwargs):
+            return ('prepared', kwargs['max_sequence_length'])
+
+        def prepared_context(self, *, max_sequence_length):
+            return ('ready', max_sequence_length) if max_sequence_length <= 100 else None
+
+    driver = Driver()
+    service = EngineService(driver, command_timeout_seconds=3)
+    try:
+        service.submit_child(_request('prompt:4'))
+        assert driver.tick_entered.wait(2)
+        assert service.prepare(max_sequence_length=100) == ('ready', 100)
+        assert not driver.tick_release.is_set()
+        assert _waits_for_the_tick(
+            service, driver, lambda: service.prepare(max_sequence_length=101)) == ('prepared', 101)
+    finally:
+        driver.tick_release.set()
+        service.close()
+    with pytest.raises(EngineServiceClosed):
+        service.prepare(max_sequence_length=100)
 
 
 def test_handle_cancel_signals_intent_during_tick_before_driver_reclamation():

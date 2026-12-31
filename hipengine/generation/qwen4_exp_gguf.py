@@ -847,6 +847,15 @@ class Qwen4ExpGGUFTextGenerator:
                 raise ValueError("Qwen4Exp prepare exceeds admitted sequence capacity")
             return requested
 
+    def prepared_context(
+        self, *, max_sequence_length: int | None = None, sampling_params: Any | None = None,
+    ) -> int | None:
+        """What ``prepare`` answers if everything is there already, else None. For any thread."""
+        resident = self._resident_model_runner
+        if resident is None or not resident.prepared:
+            return None
+        return self.prepare(max_sequence_length=max_sequence_length, sampling_params=sampling_params)
+
     def prepare_request_scratch(
         self,
         *,
@@ -1440,7 +1449,7 @@ class Qwen4ExpResidentServingRunner(
         self._ar_batch_mode: str | None = None
         self._prefill_slices = deque(maxlen=64)
         self._mixed_pass_samples = deque(maxlen=64)
-        self._closed = False
+        self._closed = self._prepared = False
         self._init_mtp()
         self._init_prefix()
 
@@ -1473,7 +1482,14 @@ class Qwen4ExpResidentServingRunner(
         # MTP owners first: the batch pool is sized from what they leave.
         self._prepare_mtp()
         self._prepare_ar_batch()
+        self._prepared = True
         return required
+
+    @property
+    def prepared(self) -> bool:
+        """Whether ``prepare`` has run. An admission runs it again, and with it whatever failed for lack of memory."""
+
+        return self._prepared and not self._closed
 
     def _prepare_ar_batch(self) -> None:
         """Select and build the AR decode path exactly once.

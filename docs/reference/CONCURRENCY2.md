@@ -1554,6 +1554,18 @@ The `EngineService` may run in a dedicated thread initially and a process later.
 The ownership contract is the same. Frontend event-loop tasks enqueue commands;
 they never call model `poll()` themselves and never hold the scheduler lock.
 
+A command is handled between two passes, so each one costs a new request up to a
+whole pass before its first token, and requests that arrive together wait for
+each other's. Two things therefore run in the caller's thread:
+
+- `tokenize`, `count_tokens` and `detokenize`, if the tokenizer's class declares
+  `thread_safe` (all GGUF tokenizers do). A generator overrides that either way
+  with `supports_thread_safe_tokenization`.
+- `prepare`, if the generator has `prepared_context(...)` and it returns
+  something. It answers what `prepare` would once everything is there, and None
+  before that. The server does not ask a generator that publishes a context length
+  of at least the configured one.
+
 ## Request and output lifecycle
 
 ### Child request is the scheduling unit
