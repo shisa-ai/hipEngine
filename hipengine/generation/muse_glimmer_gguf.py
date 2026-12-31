@@ -819,8 +819,8 @@ def register_muse_glimmer_profiles() -> None:
     register_plans('hip_gfx1100', make_muse_glimmer_gguf_generator_gfx1100,
                    graphs=('hipgraph', 'pm4_tree16', 'pm4_tree16'), integer=('production', 'fast'), sampled=('fast',))
     register_plans('hip_gfx1151', make_muse_glimmer_gguf_generator_gfx1151,
-                   graphs=('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), integer=('fast',), sampled=('fast',),
-                   resident_ar=True)
+                   graphs=('hipgraph', 'pm4_min32_tree16', 'pm4_min32_tree16'),
+                   integer=('production', 'fast'), sampled=('production', 'fast'), resident_ar=True)
 
 
 register_text_generator(

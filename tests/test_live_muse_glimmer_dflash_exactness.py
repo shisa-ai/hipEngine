@@ -109,13 +109,12 @@ def test_public_llm_speculative_surface(generator, profile) -> None:
         output, = llm.generate_speculative_detailed(prompts, params)
         assert output.generated_token_ids[0] == 13796  # oracle argmax " Paris"
         assert "Paris" in output.text
-        if profile == 'fast':
-            # This nonuniform Q4_K_M target cannot use the integer verifier.
-            assert llm.resolved_execution_profile == 'fast'
-            assert llm.speculative_capabilities['exactness_mode'] == 'target_corrected'
-            assert 'no uniform Q4_K' in output.telemetry.diagnostics['verify_fallback']
-            assert output.telemetry.diagnostics['specdec2_mtp2']['cycles'] > 0
-            ordinary, = llm.generate_detailed(prompts, params)
-            assert output.generated_token_ids == ordinary.generated_token_ids
+        # This nonuniform Q4_K_M target cannot use the integer verifier.
+        assert llm.resolved_execution_profile == profile
+        assert llm.speculative_capabilities['exactness_mode'] == 'target_corrected'
+        assert 'no uniform Q4_K' in output.telemetry.diagnostics['verify_fallback']
+        assert output.telemetry.diagnostics['specdec2_mtp2']['cycles'] > 0
+        ordinary, = llm.generate_detailed(prompts, params)
+        assert output.generated_token_ids == ordinary.generated_token_ids
     finally:
         llm.close()

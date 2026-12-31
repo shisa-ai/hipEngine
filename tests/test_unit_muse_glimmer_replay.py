@@ -15,7 +15,7 @@ from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
 
 @pytest.mark.parametrize('backend,policies,integer,sampled', [
     ('hip_gfx1100', ('hipgraph', 'pm4_tree16', 'pm4_tree16'), ('production', 'fast'), ('fast',)),
-    ('hip_gfx1151', ('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), ('fast',), ('fast',)),
+    ('hip_gfx1151', ('hipgraph', 'pm4_min32_tree16', 'pm4_min32_tree16'), ('production', 'fast'), ('production', 'fast')),
 ])
 def test_muse_plans_scope_integer_verification(backend, policies, integer, sampled):
     register_builtin_generators()
