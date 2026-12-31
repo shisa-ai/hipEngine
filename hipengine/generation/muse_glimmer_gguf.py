@@ -430,11 +430,13 @@ class MuseGlimmerGGUFGenerator:
         if loaded.compact_uniform and not any(w.spec.uniform_t16 for w in loaded.weights.values()):
             self.uniform_verify_variant = None
             self.verify_fallback = 'no uniform Q4_K target projections; using exact verification'
-        self._loaded = loaded
-        self._session = session
+        self._adopt_session(loaded, session, started)
+        return session
+
+    def _adopt_session(self, loaded: Any, session: Any, started: float) -> None:
+        self._loaded, self._session = loaded, session
         self._reuse.context = self.context_length
         self._load_seconds = time.perf_counter() - started
-        return session
 
     def close(self) -> None:
         with self._lock:

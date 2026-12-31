@@ -77,12 +77,11 @@ class FractionalGenerator(MuseGlimmerGGUFGenerator):
             rt = get_hip_runtime()
             loaded = materialize_text(self.model_path, backend=self.backend, runtime=rt)
             try:
-                self._session = FractionalTextSession(loaded, max_context=self.context_length, runtime=rt)
+                session = FractionalTextSession(loaded, max_context=self.context_length, runtime=rt)
             except BaseException:
                 loaded.free(runtime=rt)
                 raise
-            self._loaded = loaded
-            self._load_seconds = time.perf_counter() - started
+            self._adopt_session(loaded, session, started)
         return self._session
 
 
@@ -98,12 +97,10 @@ class FractionalProvider(MuseGlimmerDFlashTextProvider):
             if not 1 <= self.candidate_budget < cfg.block_size:
                 raise ValueError(f'candidate budget outside the draft capacity {cfg.block_size - 1}')
             session = self.target._ensure_session()
-            self._dcfg = cfg
-            self._drafter = FractionalDrafter(
+            self._attach(session, cfg, lambda: FractionalDrafter(
                 reader, cfg, target_weights=session.loaded, backend=self.target.backend,
                 max_context=session.max_context, runtime=session.runtime,
-            )
-            self.last_load_seconds = time.perf_counter() - started
+            ), started)
         return self._drafter
 
 

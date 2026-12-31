@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 
@@ -233,14 +233,20 @@ class MuseGlimmerDFlashTextProvider:
                     "DFlash2 draft artifact is missing required tensors: "
                     + ", ".join(missing)
                 )
-        self._dcfg = dcfg
-        self._drafter = self.target.with_room(lambda: MuseGlimmerDFlashDrafter(
+        return self._attach(session, dcfg, lambda: MuseGlimmerDFlashDrafter(
             reader, dcfg, target_weights=session.loaded,
             backend=self.target.backend, max_context=session.max_context,
-        ))
-        session.drafter_rows = DrafterRows(self, self._drafter, session)
+        ), started)
+
+    def _attach(self, session: Any, config: Any, make: Callable[[], Any], started: float) -> Any:
+        """Load the drafter with ``make``, and have its rows stored with the target's."""
+
+        self._dcfg = config
+        drafter = self.target.with_room(make)
+        session.drafter_rows = DrafterRows(self, drafter, session)
+        self._drafter = drafter
         self.last_load_seconds = time.perf_counter() - started
-        return self._drafter
+        return drafter
 
     def _resume(self, session: Any, drafter: Any, prompt_ids: tuple[int, ...]) -> int:
         """Leave the drafter ready for ``prompt_ids`` and return where the prefill starts."""
