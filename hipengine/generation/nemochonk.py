@@ -92,9 +92,9 @@ _KV_PREFIX_CONTEXTS = 4
 _KV_DRAFT_TOKENS = 16
 # Prompt tokens per device call while other requests generate, and between two positions where a prompt can be stored.
 _PREFILL_STEP = 512
-# The same while none does. The 422B model gains nothing from larger calls, and only between calls can a request
-# be cancelled.
-_WIDE_PREFILL_TOKENS = 4096
+# The same while none does. Larger calls amortize host-mapped expert reads across a long prompt; a request can
+# only be cancelled between calls.
+_WIDE_PREFILL_TOKENS = 8192
 
 
 # How deep a request drafts, from the probabilities of the draft head.
@@ -190,11 +190,10 @@ class _AdaptiveMTPDepth:
 def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
     explicit = getattr(generator, "speculative_candidate_budget", None)
     # LLM publishes a checkpoint default before device placement is known.
-    # With mapped banks, rejected suffixes also cost PCIe transfers.
-    if explicit is None or getattr(generator, "speculative_candidate_budget_is_default", False):
-        weights = getattr(generator, "_weights", None)
-        if weights is not None and weights.residency.cold:
-            return _AdaptiveMTPDepth(1, adaptive=False)
+    # Offload keeps the normal default policy: verification reads the target
+    # weights once per row group and only rejected rows add work, so the
+    # default confidence depth pays on W7900 offload; an explicit adaptive
+    # controller still drops to depth 1 when acceptance falls.
     if explicit is None:
         return _AdaptiveMTPDepth(int(mtp.depth), adaptive=True)
     controller = _AdaptiveMTPDepth(

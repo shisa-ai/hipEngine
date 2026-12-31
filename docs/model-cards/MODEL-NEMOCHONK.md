@@ -56,7 +56,7 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Context | checkpoint declares 1,048,576; the default is that or [what memory holds](../API.md#context-length), and at least 32768; set `max_sequence_length` or `--max-context-tokens` to choose |
 | KV pool | requests and stored prefixes share pages: 4 GiB, or one full context if that is larger, or every slot (at least four with the prefix cache on) at full context if that is smaller. A request reserves its prompt and output limit and queues until they fit |
 | Stored prefixes | recurrent state at the last 512-token position of a prompt, and at the one before if the prompt ends within 32 tokens behind it; 28 MB each, within a quarter of the free memory and at most 32 GiB; their KV pages are shared with the pool. Earlier turns of a conversation are dropped first. A beginning that several prompts share counts as much as a latest turn |
-| Prompt calls | 4096 tokens until a request generates, then 512; stops where the prefix cache stores a state |
+| Prompt calls | 8192 tokens until a request generates, then 512; stops where the prefix cache stores a state |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
 | Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
 
@@ -432,6 +432,20 @@ On a W7900 with 14 of 28 expert banks spilled, `dd642f974d` decodes at 100
 tok/s plain and 123 tok/s with MTP depth 1, over the
 [18 prompts and settings of the Radeon campaign](../campaigns/RADEON-ENGINE-OPTIMIZATION.md#original-nemochonk-nano-95b-a7b-preview).
 
+On W7900 48 GB on 2027-01-01, the current release workload (512 input / 129
+output, one resident slot, 4K context, prefix cache off, three visits per
+category) measured a median decode of 96.5 tok/s plain and 237.2 tok/s with
+MTP default policy, with 106-110 of 112 drafts accepted per category and
+greedy token IDs identical to the AR release rows. Offload no longer pins the
+default MTP policy to depth 1: it keeps the default confidence depth (up to 7
+copied drafts), and an adaptive controller drops to 1 if acceptance falls. At 32,768
+prompt tokens with MTP, 8192-token device prefill calls measured 1843.7 tok/s
+versus 1193.2 at 2048-token calls, with 0.57 GiB free after the MTP workspace
+and a 33,024-token context; AR at 8192-token calls measured 2027.6 tok/s. With
+the expert budget capped to 12 GiB (the 24 GB card shape), code/general_en
+measured 34.1 tok/s AR and 40.5 tok/s MTP adaptive, still AR-identical; host
+expert reads bound that shape.
+
 On Radeon 8060S on 2026-12-31 (release workload at `499e72122`, the rest at `1cd290564`):
 
 | Workload | Rate |
@@ -632,7 +646,7 @@ elementwise/normalization glue.
   5.19 s. Repeating the identical images took 0.19 s and 0.15 s; those repeats
   can be served by the RecentImages cache and bypass encoding, so they are not
   encoder timings. 32-token plain/MTP text after an image took 0.32/0.29 s.
-  Offload caps each prefill call at 2048 tokens, not the context length.
+  Offload caps each prefill call at 8192 tokens, not the context length.
   With a packed router, the scheduler groups short prompts by projection
   width and verifies up to eight token rows at once. Wider groups changed
   sampled output in `scripts/nemochonk_mtp_edge_smoke.py` on the W7900.

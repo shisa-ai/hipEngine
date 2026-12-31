@@ -1665,7 +1665,9 @@ class NemochonkDeviceWeights:
 
     def reserve(self, max_tokens: int) -> int:
         """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
-        return min(max_tokens, 2048) if self.residency.cold else max_tokens
+        # Offload keeps 8K-token prompt calls inside the 5.5 GiB runtime reserve:
+        # scratch is ~3.6 GiB at 8192 rows, leaving room for the KV pool and MTP.
+        return min(max_tokens, 8192) if self.residency.cold else max_tokens
 
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
