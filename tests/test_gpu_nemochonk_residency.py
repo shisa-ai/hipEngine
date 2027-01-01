@@ -166,6 +166,131 @@ def test_pool_keeps_ids_weights_and_lookup_consistent(slots):
         alloc.free_all()
 
 
+@pytest.fixture
+def device():
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    from types import SimpleNamespace
+
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    arch = hip_target_arch_for_backend(resolve_backend('auto'))
+    if arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a supported Radeon')
+    runtime = get_hip_runtime()
+    alloc = DeviceAllocator(runtime)
+
+    def put(a, ptr=None):
+        ptr = ptr or alloc.alloc(a.nbytes)
+        runtime.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    def get(ptr, shape, dtype):
+        runtime.stream_synchronize(0)
+        out = np.empty(shape, dtype)
+        runtime.memcpy(out.ctypes.data, ptr, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        return out
+
+    yield SimpleNamespace(runtime=runtime, glue=NemochonkGlue(arch), alloc=alloc.alloc, put=put, get=get)
+    alloc.free_all()
+
+
+@pytest.mark.parametrize('experts, top_k', [(5, 5), (32, 32), (300, 1), (512, 10), (512, 13), (1000, 12), (1024, 32)])
+@pytest.mark.parametrize('softmax, bias_on_logits', [(False, True), (False, False), (True, True)])
+def test_router_takes_the_best_experts(device, experts, top_k, softmax, bias_on_logits):
+    rng, tokens = np.random.default_rng(experts + top_k), 6
+    # Coarse steps give equal keys, of which the lowest index goes first.
+    logits = (rng.integers(-24, 24, (tokens, experts)) / 8).astype(np.float32)
+    bias = (rng.integers(-4, 5, experts) / 8).astype(np.float32)
+    ids, weights = device.alloc(tokens * top_k * 4), device.alloc(tokens * top_k * 4)
+    device.glue.router_topk(device.put(logits), device.put(bias), ids, weights, tokens, experts, top_k,
+                            int(softmax), 1, int(bias_on_logits), 2.5)
+    got = device.get(ids, (tokens, top_k), np.int32)
+    wide = logits.astype(np.float64)
+    score = np.exp(wide) / np.exp(wide).sum(1, keepdims=True) if softmax else 1 / (1 + np.exp(-wide))
+    if bias_on_logits:
+        np.testing.assert_array_equal(got, np.argsort(-(logits + bias), axis=1, kind='stable')[:, :top_k])
+    else:  # rounding may order keys that are equal here
+        key = score + bias
+        best = -np.sort(-key, axis=1)[:, :top_k]
+        np.testing.assert_allclose(np.take_along_axis(key, got, 1), best, atol=1e-6)
+        assert all(len(set(row)) == top_k for row in got)
+    chosen = np.take_along_axis(score, got, 1)
+    np.testing.assert_allclose(device.get(weights, (tokens, top_k), np.float32),
+                               chosen / chosen.sum(1, keepdims=True) * 2.5, rtol=2e-6)
+
+
+@pytest.mark.parametrize('slots, most', [(3, 2), (200, 2), (446, 1), (5000, 16), (300, 0)])
+def test_routes_match_a_scalar_model(device, slots, most):
+    """Slots, mail, heat and promotions of every step against the same rules in Python."""
+    from hipengine.runtime.nemochonk_residency import MAX_POOL_PAIRS, mail_bytes
+
+    rng, layers, experts, width, top_k = np.random.default_rng(slots), 6, 300, 64, 10
+    keys, cooling, margin, floor = layers * experts, 0.01, 1.1, 1.5
+    words = 1 + 3 * keys + 2 * slots + MAX_POOL_PAIRS
+    state_ptr, ids_ptr, copies_ptr = device.alloc(4 * words, zero=True), device.alloc(4 * 80), device.alloc(4 * 32)
+    size = mail_bytes(width, top_k)
+    mail = device.runtime.host_malloc(size, coherent=True)
+    try:
+        ctypes.memset(mail, 0, size)
+        lookup, owner, waiting = np.zeros(keys, int), np.zeros(slots, int), np.zeros(keys, bool)
+        heat, heated, promoted = np.zeros(keys), np.zeros(keys, int), 0
+        for step in range(1, 150):
+            base, tokens = int(rng.integers(layers)) * experts, int(rng.choice([1, 2, 8]))
+            pairs = tokens * top_k
+            ids = np.concatenate([rng.permutation(40 if step % 3 else experts)[:top_k] for _ in range(tokens)]).astype(np.int32)
+            share, latent = rng.random(pairs).astype(np.float32), rng.integers(0, 65536, (tokens, width)).astype(np.uint16)
+            device.glue.split_routes(
+                device.put(ids, ids_ptr), device.put(share), device.put(latent), state_ptr,
+                device.runtime.host_get_device_pointer(mail), copies_ptr, keys=keys, slots=slots, pairs=pairs,
+                tokens=tokens, width=width, experts=experts, base=base, most=most, sequence=step, cooling=cooling,
+                margin=margin, floor=floor)
+            slot = device.get(ids_ptr, pairs, np.int32)
+
+            waiting[base:base + experts] = False
+            expected = np.where(waiting[base + ids], 0, lookup[base + ids]) - 1
+            np.testing.assert_array_equal(slot, expected)
+            assert ctypes.c_uint32.from_address(mail).value == step
+            np.testing.assert_array_equal((ctypes.c_int32 * pairs).from_address(mail + 64), np.where(slot < 0, ids, -1))
+            np.testing.assert_array_equal((ctypes.c_float * pairs).from_address(mail + 64 + 4 * 128), share)
+            sent = np.ctypeslib.as_array((ctypes.c_uint16 * latent.size).from_address(mail + 64 + 8 * 128))
+            np.testing.assert_array_equal(sent, latent.ravel())
+
+            now = heat * np.exp(-cooling * (step - heated))
+            now[base + np.unique(ids)] += 1
+            heat[base + ids], heated[base + ids] = now[base + ids], step
+            if most:
+                _, first = np.unique(ids, return_index=True)
+                hot = sorted((-now[base + ids[i]], i) for i in first if slot[i] < 0)[:most]
+                offers = []
+                for thread in range(min(256, slots)):
+                    cold = [(-1. if not owner[i] else now[owner[i] - 1], thread, i) for i in range(thread, slots, 256)
+                            if i not in slot and not (owner[i] and waiting[owner[i] - 1])]
+                    offers += [min(cold)] if cold else []
+                to, moved = np.full(most, -1), np.full(most, -1)
+                for n, ((warm, i), (cold, _, victim)) in enumerate(zip(hot, sorted(offers))):
+                    if cold < 0 or -warm > margin * cold + floor:
+                        to[n], moved[n] = victim, ids[i]
+                        if owner[victim]:
+                            lookup[owner[victim] - 1] = 0
+                        owner[victim] = base + ids[i] + 1
+                        lookup[base + ids[i]], waiting[base + ids[i]] = victim + 1, True
+                        promoted += 1
+                np.testing.assert_array_equal(device.get(copies_ptr, (2, most), np.int32), [to, moved])
+            state = device.get(state_ptr, words, np.int32)
+            assert state[0] == step
+            np.testing.assert_array_equal(state[1:1 + keys], np.where(waiting, -lookup, lookup))
+            np.testing.assert_array_equal(state[1 + keys:1 + keys + slots], owner)
+        assert promoted > slots // 10 or not most
+    finally:
+        device.runtime.host_free(mail)
+
+
 # Only a model wide enough for packed projections runs its routed branch beside
 # the mixer; the narrow one covers the path in line.
 @pytest.mark.parametrize('params, branched', [

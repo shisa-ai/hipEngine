@@ -4250,88 +4250,100 @@ __device__ inline void block_argmax(float& value, int& index, float* sval, int* 
   __syncthreads();
 }
 
-__global__ void nemochonk_router_topk_kernel(const float* logits, const float* bias, int32_t* ids,
-                                             float* weights, int tokens, int n_experts, int top_k,
-                                             int scoring, int use_bias, int bias_space,
-                                             float routed_scale) {
-  const int t = blockIdx.x;
-  const int tid = threadIdx.x;
+// First each wave finds the best of its experts, then one wave the best of
+// those. Nothing waits for memory but the first loads. PerLane: candidates a
+// lane of that wave holds, for top_k up to 4 PerLane.
+template <int PerLane>
+__global__ void __launch_bounds__(NEMO_BLOCK) nemochonk_router_topk_kernel(
+    const float* logits, const float* bias, int32_t* ids, float* weights, int tokens, int n_experts, int top_k,
+    int scoring, int use_bias, int bias_space, float routed_scale) {
+  constexpr int each = NEMO_ROUTER_MAX_EXPERTS / NEMO_BLOCK, waves = NEMO_BLOCK / 32;
   __shared__ float scores[NEMO_ROUTER_MAX_EXPERTS];
-  __shared__ float keys[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float partial[33];
+  __shared__ float best_key[PerLane * 32];
+  __shared__ int best_id[PerLane * 32];
+  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const float* lrow = logits + static_cast<int64_t>(t) * n_experts;
+  float logit[each], score[each], key[each];
+#pragma unroll
+  for (int j = 0; j < each; ++j) {
+    const int i = tid + j * NEMO_BLOCK;
+    logit[j] = i < n_experts ? lrow[i] : -INFINITY;
+    key[j] = use_bias && i < n_experts ? bias[i] : 0.0f;
+  }
   if (scoring == 1) {
     float local_max = -INFINITY;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float v = lrow[i];
-      if (v > local_max) local_max = v;
-    }
+#pragma unroll
+    for (int j = 0; j < each; ++j) local_max = logit[j] > local_max ? logit[j] : local_max;
     const float max_value = block_max(local_max, partial);
     float local_sum = 0.0f;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float e = expf(lrow[i] - max_value);
-      scores[i] = e;
-      local_sum += e;
+#pragma unroll
+    for (int j = 0; j < each; ++j) {
+      score[j] = expf(logit[j] - max_value);
+      local_sum += score[j];
     }
     const float sum_value = block_sum(local_sum, partial);
-    for (int i = tid; i < n_experts; i += blockDim.x) scores[i] /= sum_value;
+#pragma unroll
+    for (int j = 0; j < each; ++j) score[j] /= sum_value;
   } else {
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      scores[i] = 1.0f / (1.0f + expf(-lrow[i]));
-    }
+#pragma unroll
+    for (int j = 0; j < each; ++j) score[j] = 1.0f / (1.0f + expf(-logit[j]));
   }
-  if (use_bias) {
-    if (bias_space == 1) {
-      for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = lrow[i] + bias[i];
-    } else {
-      for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i] + bias[i];
+#pragma unroll
+  for (int j = 0; j < each; ++j) {
+    const int i = tid + j * NEMO_BLOCK;
+    if (i < n_experts) scores[i] = score[j];
+    key[j] = i >= n_experts ? -INFINITY : !use_bias ? score[j] : (bias_space == 1 ? logit[j] : score[j]) + key[j];
+  }
+#pragma clang loop unroll(disable)
+  for (int k = 0; k < top_k; ++k) {
+    float value = -INFINITY;
+    int index = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < each; ++j) {
+      const int i = tid + j * NEMO_BLOCK;
+      if (key[j] > value || (key[j] == value && i < index)) { value = key[j]; index = i; }
     }
-  } else {
-    for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i];
+    warp_argmax(value, index);
+    if (lane == 0) {
+      best_key[k * waves + wave] = value;
+      best_id[k * waves + wave] = index;
+    }
+#pragma unroll
+    for (int j = 0; j < each; ++j)
+      if (tid + j * NEMO_BLOCK == index) key[j] = -INFINITY;
   }
   __syncthreads();
-  if (tid < 32) {
-    constexpr int kMaxPerLane = (NEMO_ROUTER_MAX_EXPERTS + 31) / 32;
-    float local_keys[kMaxPerLane];
+  if (wave) return;
+  float held[PerLane];
+  int held_id[PerLane];
 #pragma unroll
-    for (int j = 0; j < kMaxPerLane; ++j) {
-      const int i = tid + j * 32;
-      local_keys[j] = i < n_experts ? keys[i] : -INFINITY;
-    }
-    int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
-    float* weight_row = weights + static_cast<int64_t>(t) * top_k;
-    float sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      float best_key = -INFINITY;
-      int best = 0x7fffffff;
+  for (int j = 0; j < PerLane; ++j) {
+    const int i = lane + j * 32;
+    held[j] = i < top_k * waves ? best_key[i] : -INFINITY;
+    held_id[j] = i < top_k * waves ? best_id[i] : 0x7fffffff;
+  }
+  float sum = 0.0f, mine = 0.0f;
+  int chosen = 0;
+#pragma clang loop unroll(disable)
+  for (int k = 0; k < top_k; ++k) {
+    float value = -INFINITY;
+    int index = 0x7fffffff;
 #pragma unroll
-      for (int j = 0; j < kMaxPerLane; ++j) {
-        const int i = tid + j * 32;
-        const float key = local_keys[j];
-        if (i < n_experts && (key > best_key || (key == best_key && i < best))) {
-          best_key = key;
-          best = i;
-        }
-      }
-      warp_argmax(best_key, best);
-      int selected = best;
-      if (selected >= n_experts) selected = 0;
-      if (tid == 0) {
-        id_row[k] = selected;
-        const float score = scores[selected];
-        weight_row[k] = score;
-        sum += score;
-      }
+    for (int j = 0; j < PerLane; ++j)
+      if (held[j] > value || (held[j] == value && held_id[j] < index)) { value = held[j]; index = held_id[j]; }
+    warp_argmax(value, index);
+    const int selected = index < n_experts ? index : 0;
+    const float picked = scores[selected];
+    sum += picked;
+    if (lane == k) { mine = picked; chosen = selected; }
 #pragma unroll
-      for (int j = 0; j < kMaxPerLane; ++j) {
-        if (tid + j * 32 == selected) local_keys[j] = -INFINITY;
-      }
-    }
-    if (tid == 0) {
-      for (int k = 0; k < top_k; ++k) {
-        weight_row[k] = (weight_row[k] / sum) * routed_scale;
-      }
-    }
+    for (int j = 0; j < PerLane; ++j)
+      if (held_id[j] == index) held[j] = -INFINITY;
+  }
+  if (lane < top_k) {
+    ids[static_cast<int64_t>(t) * top_k + lane] = chosen;
+    weights[static_cast<int64_t>(t) * top_k + lane] = (mine / sum) * routed_scale;
   }
 }
 
@@ -5823,112 +5835,152 @@ struct NemoMail {
   float weight[kNemoMailPairs];
 };
 
+// The `most` largest values of 256 threads. The waves choose first, so that
+// few values are left to compare. Equal values count in the order of the threads.
+struct NemoTop {
+  float value[8 * 16];
+  int item[2][8 * 16], place[16];
+  __device__ __forceinline__ void offer(float mine, int first, int second, int most) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (int r = 0; r < most; ++r) {
+      float best = mine;
+#pragma unroll
+      for (int step = 16; step; step >>= 1) best = fmaxf(best, __shfl_xor(best, step, 32));
+      const uint32_t equal = static_cast<uint32_t>(__ballot(mine == best));
+      if (lane == __ffs(equal) - 1) {
+        value[wave * most + r] = mine;
+        item[0][wave * most + r] = first;
+        item[1][wave * most + r] = second;
+        mine = -INFINITY;
+      }
+    }
+  }
+  // After a barrier. `place` is complete after another one.
+  __device__ __forceinline__ void rank(int most) {
+    const int t = threadIdx.x, count = 8 * most;
+    if (t >= count) return;
+    const float mine = value[t];
+    int before = 0;
+#pragma unroll 8
+    for (int j = 0; j < count; ++j) before += value[j] > mine || (value[j] == mine && j < t);
+    if (before < most) place[before] = t;
+  }
+};
+
 // Send a small batch's experts to where their weights are. Those with a slot
 // get it in `ids`, the others -1 and a place in the mail. Up to `most` of the
 // hottest missing ones are given the slots of colder experts: `copies` lists
 // slots, then experts, for a copy beside the next blocks. Until this block
-// runs again they count as missing.
+// runs again they count as missing. The CPU gets the mail before the search
+// for colder experts.
 __global__ void __launch_bounds__(256) nemo_split_routes(
     int* ids, const float* route_weight, const uint16_t* latent, int* state, NemoMail* mail, int* copies,
     int keys, int slots, int pairs, int tokens, int width, int experts, int base, int most,
     uint32_t sequence, float cooling, float margin, float floor) {
-  __shared__ int id[256], slot[256], miss[256], victim[256];
-  __shared__ float warm[256], cold[256];
+  __shared__ int id[256];
+  __shared__ NemoTop warmest, coldest;
   extern __shared__ uint32_t used[];
+  constexpr int kAtOnce = 16;
   const int t = threadIdx.x;
-  const uint32_t clock = static_cast<uint32_t>(state[0]) + 1;
   int* lookup = state + 1;
   int* owner = lookup + keys;
   uint32_t* stamp = reinterpret_cast<uint32_t*>(owner + slots);
   float* heat = reinterpret_cast<float*>(owner + 2 * slots + NEMO_POOL_PAIRS);
   uint32_t* heated = reinterpret_cast<uint32_t*>(heat + keys);
-  auto warmth = [&](int key) {
-    return heat[key] * __expf(-cooling * static_cast<float>(clock - heated[key]));
-  };
+  // Loads that depend on each other take most of the time here, so those that
+  // do not are made together.
+  const uint32_t clock = static_cast<uint32_t>(state[0]) + 1;
+  const int mine = t < pairs ? ids[t] : -1;
+  const float share = t < pairs ? route_weight[t] : 0.0f;
+  const uint4* rows = reinterpret_cast<const uint4*>(latent);
+  uint4* to = reinterpret_cast<uint4*>(mail + 1);
+  for (int i = t; i < tokens * width / 8; i += 256) to[i] = rows[i];
   // The copies of this block's last turn have landed.
   for (int i = t; i < experts; i += 256) {
     const int l = lookup[base + i];
     if (l < 0) lookup[base + i] = -l;
   }
   for (int i = t; i < (slots + 31) / 32; i += 256) used[i] = 0;
-  id[t] = t < pairs ? ids[t] : -1;
-  __atomic_thread_fence(__ATOMIC_RELEASE);
+  id[t] = mine;
   __syncthreads();
-  int first = t;
-  for (int j = 0; j < t && t < pairs; ++j) {
-    if (id[j] == id[t]) { first = j; break; }
-  }
-  const bool leads = t < pairs && first == t;
-  const int found = leads ? lookup[base + id[t]] : 0;
-  float mine = -1.0f;
-  if (leads) {
-    const int key = base + id[t];
-    mine = warmth(key) + 1.0f;
-    heat[key] = mine;
-    heated[key] = clock;
-  }
-  if (found > 0) {
-    stamp[found - 1] = clock;
-    atomicOr(&used[(found - 1) >> 5], 1u << ((found - 1) & 31));
-  }
-  slot[t] = found;
-  miss[t] = leads && found <= 0;
-  warm[t] = miss[t] ? mine : -1.0f;
-  __syncthreads();
-  if (most > 0) {
-    // Each thread offers its coldest slot, and the coldest offers are taken.
-    float least = INFINITY;
-    int candidate = -1;
-    for (int i = t; i < slots; i += 256) {
-      if ((used[i >> 5] >> (i & 31)) & 1u) continue;
-      const int key = owner[i] - 1;
-      if (key >= 0 && lookup[key] < 0) continue;  // still being filled
-      const float h = key < 0 ? -1.0f : warmth(key);
-      if (h < least) { least = h; candidate = i; }
-    }
-    cold[t] = least;
-    victim[t] = candidate;
-    __syncthreads();
-    int wanted = 0, offered = 0;
-    for (int j = 0; j < 256; ++j) {
-      wanted += warm[j] > warm[t] || (warm[j] == warm[t] && j < t);
-      offered += cold[j] < cold[t] || (cold[j] == cold[t] && j < t);
-    }
-    __shared__ int by_cold[16], by_warm[16];
-    if (wanted < most) by_warm[wanted] = miss[t] ? t : -1;
-    if (offered < most) by_cold[offered] = candidate < 0 ? -1 : t;
-    __syncthreads();
-    if (t < most) {
-      const int w = by_warm[t], c = by_cold[t];
-      int to = -1, from = -1;
-      if (w >= 0 && c >= 0 && (cold[c] < 0.0f || warm[w] > margin * cold[c] + floor)) {
-        const int key = base + id[w];
-        to = victim[c];
-        from = id[w];
-        if (owner[to]) lookup[owner[to] - 1] = 0;
-        owner[to] = key + 1;
-        stamp[to] = clock;
-        lookup[key] = -(to + 1);
-      }
-      copies[t] = to;
-      copies[most + t] = from;
-    }
-  }
+  bool leads = t < pairs;
+#pragma unroll 8
+  for (int j = 0; j < pairs; ++j) leads &= j >= t || id[j] != mine;
+  int found = 0;
+  float warm = -1.0f;
   if (t < pairs) {
-    const int at = slot[first] > 0 ? slot[first] - 1 : -1;
-    ids[t] = at;
-    mail->expert[t] = at < 0 ? id[t] : -1;
-    mail->weight[t] = route_weight[t];
+    const int key = base + mine;
+    const int l = lookup[key];  // turned already, or not yet
+    const float before = heat[key];
+    const uint32_t since = heated[key];
+    found = l < 0 ? -l : l;
+    if (leads) {
+      warm = before * __expf(-cooling * static_cast<float>(clock - since)) + 1.0f;
+      heat[key] = warm;
+      heated[key] = clock;
+      if (found) {
+        stamp[found - 1] = clock;
+        atomicOr(&used[(found - 1) >> 5], 1u << ((found - 1) & 31));
+      }
+    }
+    ids[t] = found - 1;
+    mail->expert[t] = found ? -1 : mine;
+    mail->weight[t] = share;
   }
-  const uint4* rows = reinterpret_cast<const uint4*>(latent);
-  uint4* to = reinterpret_cast<uint4*>(mail + 1);
-  for (int i = t; i < tokens * width / 8; i += 256) to[i] = rows[i];
   // Every wave's own writes have to arrive before the number that announces them.
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   __syncthreads();
   if (t == 0) {
     state[0] = static_cast<int>(clock);
     __atomic_store_n(&mail->ready, sequence, __ATOMIC_RELEASE);
+  }
+  if (most < 1) return;
+  // Each thread offers its coldest slot, and the coldest offers are taken.
+  float least = INFINITY;
+  int candidate = -1, held = -1;
+  for (int from = t; from < slots; from += 256 * kAtOnce) {
+    int key[kAtOnce], place[kAtOnce];
+    float h[kAtOnce];
+    uint32_t since[kAtOnce];
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      const int i = from + j * 256;
+      key[j] = i < slots && !(used[i >> 5] >> (i & 31) & 1u) ? owner[i] - 1 : -2;
+    }
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      place[j] = key[j] >= 0 ? lookup[key[j]] : 0;
+      h[j] = key[j] >= 0 ? heat[key[j]] : 0.0f;
+      since[j] = key[j] >= 0 ? heated[key[j]] : 0u;
+    }
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      if (key[j] == -2 || place[j] < 0) continue;  // in use, or still being filled
+      const float now = key[j] < 0 ? -1.0f : h[j] * __expf(-cooling * static_cast<float>(clock - since[j]));
+      if (now < least) { least = now; candidate = from + j * 256; held = key[j]; }
+    }
+  }
+  warmest.offer(leads && !found ? warm : -INFINITY, mine, 0, most);
+  coldest.offer(-least, candidate, held, most);
+  __syncthreads();
+  warmest.rank(most);
+  coldest.rank(most);
+  __syncthreads();
+  if (t < most) {
+    const int w = warmest.place[t], c = coldest.place[t];
+    const float hot = warmest.value[w], cold = -coldest.value[c];
+    int slot = -1, expert = -1;
+    if (hot > 0.0f && cold < INFINITY && (cold < 0.0f || hot > margin * cold + floor)) {
+      slot = coldest.item[0][c];
+      expert = warmest.item[0][w];
+      const int evicted = coldest.item[1][c], key = base + expert;
+      if (evicted >= 0) lookup[evicted] = 0;
+      owner[slot] = key + 1;
+      stamp[slot] = clock;
+      lookup[key] = -(slot + 1);
+    }
+    copies[t] = slot;
+    copies[most + t] = expert;
   }
 }
 
@@ -7084,12 +7136,16 @@ extern "C" int hipengine_nemochonk_router_topk(const float* logits, const float*
                                                  int scoring, int use_bias, int bias_space,
                                                  float routed_scale, hipStream_t stream) {
   if (tokens <= 0 || n_experts <= 0 || n_experts > NEMO_ROUTER_MAX_EXPERTS || top_k <= 0 ||
-      top_k > n_experts || (scoring != 0 && scoring != 1) || (use_bias && bias == nullptr) ||
+      top_k > n_experts || top_k > 32 || (scoring != 0 && scoring != 1) || (use_bias && bias == nullptr) ||
       (bias_space != 0 && bias_space != 1) || logits == nullptr || ids == nullptr ||
       weights == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_1D(nemochonk_router_topk_kernel, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
+  if (top_k <= 12) {
+    NEMO_LAUNCH_1D(nemochonk_router_topk_kernel<3>, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
+                   n_experts, top_k, scoring, use_bias, bias_space, routed_scale);
+  }
+  NEMO_LAUNCH_1D(nemochonk_router_topk_kernel<8>, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
                  n_experts, top_k, scoring, use_bias, bias_space, routed_scale);
 }
 
