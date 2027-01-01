@@ -5501,19 +5501,27 @@ def launch_gguf_linear_decode_rows(
     independent = {"pack8_gemv_bf16_bf16_out", "pack8_gemv_f32_f32_out",
                    "gemv_bf16_bf16_out", "gemv_f32_f32_out", "f32_hidden_f32_out"}
     record = records[0] if len(records) == 1 else None
+    key = record["key"] if record is not None else None
+    # The fixed DPP specialization only accepts a single row. Its pack8
+    # parent has the same reduction at the specialization's thread count.
+    # Keep the first launch (and its trace) intact, batch only the tail.
+    if key is not None and key["variant"] == Q8_FIXED_DECODE_VARIANT:
+        key = {**key, "variant": "pack8_gemv_f32_f32_out"}
     if (record is None or record["abi"] not in {"raw", "pack8", "dense_bf16"}
-            or record["key"]["variant"] not in independent):
+            or key["variant"] not in independent):
         for offset in range(reference_rows, rows, reference_rows):
             launch_gguf_linear(weight, x_ptr + offset * input_stride, out_ptr + offset * output_stride,
                 reference_rows, in_features, out_features, activation_dtype=activation_dtype,
                 output_dtype=output_dtype, stream=stream, runtime=runtime,
                 q8_t16_rowtile_all=q8_t16_rowtile_all)
         return
-    key = record["key"]
     fn = resolve(**key)
     kwargs = {"stream": stream, "runtime": runtime}
-    threads = _pack8_gemv_decode_threads(rows=reference_rows, out_features=out_features,
-        variant=key["variant"], threads=0)
+    if record["key"]["variant"] == Q8_FIXED_DECODE_VARIANT:
+        threads = Q8_FIXED_DECODE_THREADS[in_features, out_features]
+    else:
+        threads = _pack8_gemv_decode_threads(rows=reference_rows, out_features=out_features,
+            variant=key["variant"], threads=0)
     if threads:
         kwargs["threads"] = threads
     _record_gguf_linear_dispatch(**key, abi=record["abi"], rows=remaining,

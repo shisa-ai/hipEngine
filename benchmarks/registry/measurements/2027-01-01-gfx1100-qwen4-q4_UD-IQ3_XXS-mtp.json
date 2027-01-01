@@ -1,0 +1,80 @@
+{
+  "artifact": "benchmarks/results/2027-01-01-gfx1100-qwen4/rates.json",
+  "artifact_key": "q4_UD-IQ3_XXS-mtp",
+  "benchmark": "mtp-rates",
+  "command": [
+    "extra.py",
+    "q4-mtp",
+    "/models/gguf/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS",
+    "q4_UD-IQ3_XXS-mtp.json",
+    "/models/gguf/Qwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+  ],
+  "commit": "af102907f6ff3fe0fef307ff6a371a603dcf70df",
+  "family": "qwen4",
+  "host": "gfx1100",
+  "id": "2027-01-01-gfx1100-qwen4-q4_UD-IQ3_XXS-mtp",
+  "measured_at": "2027-01-01",
+  "model": "Qwen4-35B-A3B",
+  "notes": "",
+  "quant": "GGUF UD-IQ3_XXS",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/qwen4*",
+    "hipengine/chat/qwen4*",
+    "hipengine/runtime/qwen4*",
+    "hipengine/loading/qwen4*",
+    "hipengine/kernels/**/*qwen4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 159.86216025929934,
+      "median": 140.87207331022555,
+      "min": 118.72002454613936,
+      "relative_stdev": 0.07518650386508463
+    },
+    "prefill_tok_s": {
+      "max": 3201.784895032676,
+      "median": 3164.752773779829,
+      "min": 1880.1421772948556,
+      "relative_stdev": 0.11735454342037671
+    },
+    "wall_s": {
+      "max": 1.3504867239971645,
+      "median": 1.07176371497917,
+      "min": 0.961772424983792,
+      "relative_stdev": 0.09134723831488496
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

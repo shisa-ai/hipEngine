@@ -117,6 +117,37 @@ def test_bulk_linear_preserves_parent_policy_and_trace(monkeypatch, abi, variant
     assert all(record["key"] == key for record in records)
 
 
+@pytest.mark.parametrize('rows', [1, 2, 17, 64])
+@pytest.mark.parametrize('k,n,threads', [(2048, 512, 256), (4096, 2048, 128)])
+def test_fixed_q8_first_row_reuses_pack8_for_remaining_rows(monkeypatch, rows, k, n, threads):
+    from hipengine.runtime import gguf_linear as linear
+
+    fixed = linear.Q8_FIXED_DECODE_VARIANT
+    parent = 'pack8_gemv_f32_f32_out'
+    calls = []
+
+    def launch(weight, x, y, count, inputs, outputs, **kwargs):
+        calls.append((fixed, x, y, count, threads))
+        linear._record_gguf_linear_dispatch(
+            backend='hip_gfx1100', layer='linear', quant='gguf_q8_0', variant=fixed,
+            abi='raw', rows=count, in_features=inputs, out_features=outputs,
+            activation_dtype='f32', output_dtype='f32')
+
+    def batch(kernel, weight, x, y, count, inputs, outputs, kwargs):
+        calls.append((kernel, x, y, count, kwargs['threads']))
+
+    monkeypatch.setattr(linear, 'launch_gguf_linear', launch)
+    monkeypatch.setattr(linear, 'resolve', lambda **key: key['variant'])
+    monkeypatch.setitem(linear._LAUNCH_ABI, 'raw', batch)
+    with linear.record_gguf_linear_dispatch() as records:
+        linear.launch_gguf_linear_decode_rows(object(), 100, 200, rows, k, n)
+    expected = [(fixed, 100, 200, 1, threads)]
+    if rows > 1:
+        expected.append((parent, 100 + 4 * k, 200 + 4 * n, rows - 1, threads))
+    assert calls == expected
+    assert [(r['key']['variant'], r['rows']) for r in records] == [(c[0], c[3]) for c in expected]
+
+
 @pytest.mark.parametrize('matrix', [False, True])
 def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch, matrix):
     from types import SimpleNamespace as NS

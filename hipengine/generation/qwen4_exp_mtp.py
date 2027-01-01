@@ -504,9 +504,13 @@ class Qwen4ExpMTPTextProvider:
                 copied = ()
             if copied and int(draft_runner.position) != start_position:
                 raise RuntimeError("Qwen4Exp target/draft cursors diverged before a copy")
-            # At the default depth the drafter stops where its own probabilities say so.
+            # The discrete production plan already paces a lone request by
+            # committed acceptance. Its wider ceiling is for copies, not a
+            # second controller overriding the scheduler's neural depth.
             policy = CHAIN_POLICY if (
-                most > self.candidate_budget and bonus_row and getattr(draft_runner, "gives_probabilities", False)
+                not getattr(self.target_generator, "mtp_adaptive_depth", False)
+                and most > self.candidate_budget and bonus_row
+                and getattr(draft_runner, "gives_probabilities", False)
             ) else None
             if policy is not None:
                 budget = min(policy.max_drafts, most, remaining - 1)
