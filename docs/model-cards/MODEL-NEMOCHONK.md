@@ -129,6 +129,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   The MTP head drafts from the same sketch. That is no faster, but needs 432 MiB less than its
   4-bit copy of the head
   ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-drafts-hCUJ304Mr6aY.md)).
+- Shared rollback states (2027-01-01, `gfx1100`): all slots share the recurrent states of the last
+  verification pass. With eight slots this frees 1.5 GiB for experts. On 23.6 GiB of a W7900, four
+  chat prompts went from 93.5 to 96.9 tok/s and with MTP from 116.2 to 124.2
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-shared-snapshots-9KtRcKVKTRwp.md)).
 - Exact LM-head screening (`acc186435`, replaced on 2027-01-01): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16

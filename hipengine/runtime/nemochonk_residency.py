@@ -76,20 +76,24 @@ def pool_page_count(pages: int, wanted: int, pool_bytes: int, page_bytes: int) -
     return min(wanted, max(pages, pool_bytes // page_bytes))
 
 
+RUNTIME_FLOOR = 5 << 30
+
+
 def plan_runtime(*, context: int, slots: int, target_page: int, draft_page: int,
                  state_bytes: int, pool_bytes: int, prefix_contexts: int,
                  bank_bytes: int, spare: int) -> RuntimePlan:
     """Reserve live pages before placing experts. Only spare space buys extra prefixes.
 
-    ``spare`` is free VRAM after budgeting all banks and the embedding. Keep
-    the old 5.5 GiB short-context floor, of which 1 GiB can hold state and KV.
-    The rest covers bounded prefill, draft workspace, head and repacking.
+    ``spare`` is free VRAM after budgeting all banks and the embedding. Small
+    setups get at least 5 GiB, of which 0.5 GiB can hold state and KV. The rest
+    covers bounded prefill, drafts and repacking, and what others may take: eight
+    long prompts at once leave 0.4 GiB of it on a card with 23.6 GiB.
     """
     pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
     wanted = pool_page_count(pages, max(slots, prefix_contexts) * pages, pool_bytes, target_page)
     live = min(slots * pages, wanted)
     workspace = 9 << 29
-    floor = max(2 * bank_bytes, 11 << 29)
+    floor = max(2 * bank_bytes, RUNTIME_FLOOR)
     page_cost = target_page + draft_page
     available = max(floor, spare) - workspace - state_bytes
     # Admission uses the target pool, so the draft must cover every live page too.

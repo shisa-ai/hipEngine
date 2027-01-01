@@ -57,12 +57,13 @@ def test_automatic_flash_sizes_the_shared_pool_and_rollback(monkeypatch, host, d
     slots, context = ternary_serving_limits(
         spec, weight_bytes=108 * gib, device_bytes=device * gib, host_bytes=host * gib,
         capacity=None, pool_bytes=4 * gib, prefix_contexts=4)
-    # Independent sum for this GGUF: 12 FP8 layers, one draft layer and 40 recurrent layers per slot.
+    # Independent sum for this GGUF: 12 FP8 layers, one draft layer and 40 recurrent layers per slot,
+    # whose states are also kept for each of the up to 32 rows of a verification.
     pages = (context + 15) // 16
     pool = min(max(slots, 4) * pages, max(pages, 4 * gib // (7920 * 16)))
     kv = pool * 16 * (7920 + 1156)
-    recurrent = 40 * (9 * (3 * 28160 * 2 + 40 * 64 * 128 * 4) + 32)
-    state = slots * (recurrent + 2 * (4 * pages + 8))
+    recurrent = 40 * (3 * 28160 * 2 + 40 * 64 * 128 * 4)
+    state = slots * (recurrent + 40 * 32 + 2 * (4 * pages + 8)) + min(slots * 8, 32) * recurrent
     assert kv + state + 108 * gib + (9 << 29) <= (min(host, device) - 6) * gib
     if min(host, device) == 120:
         assert 1 <= slots < 8 and 8192 <= context < 259000

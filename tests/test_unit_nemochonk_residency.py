@@ -82,7 +82,7 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
 @pytest.mark.parametrize('context', [4096, 250000, 250001, 1048576])
 @pytest.mark.parametrize('slots', [1, 4])
 def test_runtime_budget_protects_live_pages_before_stored_prefixes(context, slots):
-    from hipengine.runtime.nemochonk_residency import plan_runtime
+    from hipengine.runtime.nemochonk_residency import RUNTIME_FLOOR, plan_runtime
 
     # Nano target FP8 pages plus the draft's BF16 K/V and FP8 indexer.
     pages = (context + 15) // 16
@@ -103,46 +103,94 @@ def test_runtime_budget_protects_live_pages_before_stored_prefixes(context, slot
         assert tight.target_pages == roomy.target_pages
     if context == 250000 and slots == 1:
         assert tight.target_pages == tight.draft_pages == pages
-        assert tight.reserve > 11 << 29
+        assert tight.reserve > RUNTIME_FLOOR
 
 
 def test_no_prefix_or_draft_reservation_without_those_features():
-    from hipengine.runtime.nemochonk_residency import plan_runtime
+    from hipengine.runtime.nemochonk_residency import RUNTIME_FLOOR, plan_runtime
 
     plan = plan_runtime(context=4097, slots=1, target_page=8192, draft_page=0,
                         state_bytes=0, pool_bytes=4 << 30, prefix_contexts=0,
                         bank_bytes=1024, spare=64 << 30)
-    assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, 11 << 29)
+    assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, RUNTIME_FLOOR)
 
 
-def test_snapshot_upload_failure_leaves_slot_retryable():
+def _snapshot_runner(slots, *, packed=True):
+    """A runner with two recurrent layers and the allocator's sizes, without a device."""
     from hipengine.runtime.nemochonk_device import DeviceAllocator, NemochonkDeviceRunner
 
     runner = object.__new__(NemochonkDeviceRunner)
     runner.spec = SimpleNamespace(gdp_conv_kernel=4, gdp_conv_dim=32, gdp_v_heads=2,
                                   gdp_v_head_dim=8, gdp_qk_head_dim=16)
     runner.max_snapshot_tokens = 8
-    freed = []
-    runner.allocator = DeviceAllocator(SimpleNamespace(malloc=lambda n: 4096, free=freed.append,
+    runner._packed_router = packed
+    runner._snapshot_tables = runner._snapshot_rows = 0
+    runner._saved = {}
+    runner._state_slots = [{'gdp': {1: (1000 * i + 100, 1000 * i + 200), 3: (1000 * i + 300, 1000 * i + 400)}}
+                           for i in range(slots)]
+    runner.state = runner._state_slots[0]
+    runner.freed = []
+    runner.allocator = DeviceAllocator(SimpleNamespace(malloc=lambda n: 1 << 20, free=runner.freed.append,
                                                         memset=lambda *args: None))
-    state = {'gdp': {1: (100, 200, 0, 0), 3: (300, 400, 0, 0)}}
+    return runner
+
+
+def test_a_failed_snapshot_upload_can_be_retried():
+    runner = _snapshot_runner(2)
 
     def fail(ptr, rows):
         raise RuntimeError('table copy failed')
 
     runner._memcpy_h2d = fail
     with pytest.raises(RuntimeError, match='table copy failed'):
-        runner._ensure_snapshots(state)
-    assert freed == [4096] and not runner.allocator.total_bytes
-    assert 'gdp_table' not in state and state['gdp'][1] == (100, 200, 0, 0)
+        runner._make_room_for_snapshots(3)
+    assert runner.freed == [1 << 20] and not runner.allocator.total_bytes and not runner._snapshot_rows
     tables = []
     runner._memcpy_h2d = lambda ptr, rows: tables.append(rows.tolist())
-    runner._ensure_snapshots(state)
-    runner._ensure_snapshots(state)
-    assert tables == [[list(row) for row in state['gdp'].values()]]
-    assert state['gdp_table'] == 4096
-    assert state['gdp'][1][3] + 8 * 2 * 8 * 16 * 4 == state['gdp'][3][2]
-    assert state['gdp'][3][3] + 8 * 2 * 8 * 16 * 4 == 4096 + runner.allocator.total_bytes
+    runner._make_room_for_snapshots(3)
+    runner._make_room_for_snapshots(8)
+    assert len(tables) == 1 and runner._snapshot_rows == 8
+
+
+@pytest.mark.parametrize("slots, packed, rows", [(1, True, 8), (8, True, 8), (1, False, 8), (3, False, 24), (8, False, 32)])
+def test_slots_share_the_snapshots_of_one_pass(slots, packed, rows):
+    """Each layer's rows follow each other, and the whole is one allocation that grows when a pass needs more."""
+    runner = _snapshot_runner(slots, packed=packed)
+    tables = []
+    runner._memcpy_h2d = lambda ptr, table: tables.append((ptr, table.tolist()))
+    conv, state = 3 * 32 * 2, 2 * 8 * 16 * 4
+    for wanted, held in ((2, rows), (rows, rows), (rows + 1, rows + 1)):
+        runner._make_room_for_snapshots(wanted)
+        base, table = tables[-1]
+        assert runner._snapshot_rows == held
+        assert [[row[:2] for row in slot] for slot in table] == [
+            [list(own) for own in slot['gdp'].values()] for slot in runner._state_slots]
+        first = base + slots * 2 * 4 * 8
+        for i, block in enumerate((1, 3)):
+            start = first + i * held * (conv + state)
+            assert all(slot[i][2:] == [start, start + held * conv] for slot in table)
+            assert runner._snapshots_from(block, held - 1) == (
+                start + (held - 1) * conv, start + held * conv + (held - 1) * state)
+        assert runner.allocator.total_bytes == slots * 2 * 4 * 8 + 2 * held * (conv + state)
+    assert len(tables) == 2 and runner.freed == [1 << 20]
+
+
+def test_only_the_states_of_the_last_pass_can_be_restored():
+    runner = _snapshot_runner(3)
+    runner._memcpy_h2d = lambda ptr, table: None
+    restored = []
+    runner.glue = SimpleNamespace(gdp_restore=lambda *args: restored.append(args))
+    with pytest.raises(ValueError, match="saved 0 GDP snapshots of slot 0, not 1"):
+        runner.restore_gdp_snapshot(1)
+    runner._make_room_for_snapshots(5)
+    runner._saved = {0: (0, 2), 2: (2, 3)}
+    runner.restore_gdp_snapshot(2, slot=0)
+    runner.restore_gdp_snapshot(3, slot=2)
+    assert [(table - (1 << 20), index) for table, _layers, index, *_ in restored] == [(0, 1), (2 * 2 * 4 * 8, 4)]
+    for slot, accepted in ((0, 3), (1, 1), (2, 4)):
+        with pytest.raises(ValueError, match=f"of slot {slot}, not {accepted}"):
+            runner.restore_gdp_snapshot(accepted, slot=slot)
+    assert len(restored) == 2
 
 
 class Runtime:

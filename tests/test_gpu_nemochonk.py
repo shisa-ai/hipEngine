@@ -2672,7 +2672,7 @@ def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
 
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", with_mtp=True)
     try:
-        assert all(not conv and not state for _, _, conv, state in runner.state['gdp'].values())
+        assert not runner._snapshot_rows
         ref = NemochonkReference(spec, host)
         prompt = [1, 2, 3, 4]
         batch = [10, 11, 12]

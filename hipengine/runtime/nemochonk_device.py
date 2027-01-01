@@ -27,7 +27,7 @@ import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
     KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
-    plan_runtime, pool_page_count,
+    RUNTIME_FLOOR, plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
@@ -1355,10 +1355,11 @@ class NemochonkDeviceWeights:
             # Two 4-bit projections with one byte of scale per 32 elements.
             bank = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim * 17 // 16
             free, _ = self.runtime.mem_get_info()
-            reserve = max(2 * bank, 11 << 29)
+            reserve = max(2 * bank, RUNTIME_FLOOR)
             if self._context_length is not None:
                 self.runtime_plan = _plan_resident_state(
                     spec, context=self._context_length, slots=self._state_slots,
+                    pass_rows=NEMO_DEDUP_MOE_MAX_TOKENS if self.use_lowp_trunk else NemochonkDeviceRunner.MAX_LOGIT_ROWS,
                     pool_bytes=self._kv_pool_bytes, prefix_contexts=self._prefix_contexts,
                     bank_bytes=bank, spare=free - len(blocks) * bank - embed_bytes,
                 )
@@ -1780,7 +1781,7 @@ class NemochonkDeviceWeights:
 
     def reserve(self, max_tokens: int) -> int:
         """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
-        # Offload keeps prompt calls inside the 5.5 GiB runtime reserve: scratch is
+        # Offload keeps prompt calls inside the 5 GiB runtime reserve: scratch is
         # 3.4 GiB at 8192 rows, of which the expert pool holds 2.7 GiB if it can.
         return min(max_tokens, _OFFLOAD_PROMPT_TOKENS) if self.residency.cold else max_tokens
 
@@ -1950,8 +1951,13 @@ def _gdp_sizes(spec: NemochonkSpec) -> tuple[int, int]:
             spec.gdp_v_heads * spec.gdp_v_head_dim * spec.gdp_qk_head_dim * 4)
 
 
-def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int]:
-    """Target and draft bytes per page, and recurrent bytes per slot including rollback."""
+def _snapshot_rows(slots: int, pass_rows: int) -> int:
+    """Rows whose recurrent states are kept: those of one verification pass, which has up to ``pass_rows``."""
+    return min(slots * _SNAPSHOT_TOKENS, pass_rows)
+
+
+def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int, int]:
+    """Target and draft bytes per page, recurrent bytes per slot, and of each row that can be rolled back."""
     flags = _resolve_fp8_flags(spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, None, None)
     target = _kv_bytes(spec, *flags)
     draft = 0
@@ -1960,19 +1966,18 @@ def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int]:
         flags = _resolve_fp8_flags(mtp.dsa_fp8_indexer, mtp.dsa_fp8_kv_cache, None, None)
         draft = _kv_bytes(spec, *flags, draft=True)
     layers = sum(block.is_gdp for block in spec.blocks)
-    per_layer = sum(_gdp_sizes(spec))
-    if draft:
-        per_layer = per_layer * (1 + _SNAPSHOT_TOKENS) + 4 * 8
-    return target * KV_PAGE_SIZE, draft * KV_PAGE_SIZE, layers * per_layer
+    state = layers * sum(_gdp_sizes(spec))
+    table = layers * 4 * 8 if draft else 0
+    return target * KV_PAGE_SIZE, draft * KV_PAGE_SIZE, state + table, state if draft else 0
 
 
-def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, bank_bytes, spare):
-    target, draft, recurrent = _resident_state_bytes(spec)
+def _plan_resident_state(spec, *, context, slots, pass_rows, pool_bytes, prefix_contexts, bank_bytes, spare):
+    target, draft, recurrent, snapshot = _resident_state_bytes(spec)
     pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
     tables = (4 * pages + 8) * (2 if draft else 1)
     return plan_runtime(
         context=context, slots=slots, target_page=target,
-        draft_page=draft, state_bytes=slots * (recurrent + tables),
+        draft_page=draft, state_bytes=slots * (recurrent + tables) + _snapshot_rows(slots, pass_rows) * snapshot,
         pool_bytes=pool_bytes, prefix_contexts=prefix_contexts, bank_bytes=bank_bytes, spare=spare,
     )
 
@@ -2578,29 +2583,41 @@ class NemochonkDeviceRunner:
             conv_bytes, state_bytes = _gdp_sizes(spec)
             conv_history = self.allocator.alloc(conv_bytes, zero=True)
             gdp_state = self.allocator.alloc(state_bytes, zero=True)
-            state["gdp"][block.index] = (conv_history, gdp_state, 0, 0)
+            state["gdp"][block.index] = (conv_history, gdp_state)
         return state
 
-    def _ensure_snapshots(self, state: dict[str, Any]) -> None:
-        """Allocate rollback storage on the first speculative write to this slot."""
-        layers = state['gdp']
-        if not layers or 'gdp_table' in state:
+    def _make_room_for_snapshots(self, rows: int) -> None:
+        """Storage for the recurrent states after each of ``rows`` rows, from the first pass that drafts.
+
+        All slots share it. A rollback follows its pass at once, so the states of one pass are enough.
+        """
+        slots = [list(state["gdp"].values()) for state in self._state_slots]
+        layers = len(slots[0])
+        if not layers or rows <= self._snapshot_rows:
             return
         conv, recurrent = _gdp_sizes(self.spec)
-        stride = self.max_snapshot_tokens * (conv + recurrent)
-        table_bytes = len(layers) * 4 * 8
-        # The kernels overwrite each saved row before it can be restored.
-        base = self.allocator.alloc(table_bytes + len(layers) * stride)
+        if self._snapshot_rows:
+            self.allocator.free(self._snapshot_tables)
+            self._snapshot_rows = 0
+        rows = max(rows, _snapshot_rows(len(slots), self.verification_rows))
+        table_bytes = len(slots) * layers * 4 * 8
+        base = self.allocator.alloc(table_bytes + layers * rows * (conv + recurrent))
         try:
-            entries = {}
-            for i, (block, (history, current, _, _)) in enumerate(layers.items()):
-                start = base + table_bytes + i * stride
-                entries[block] = (history, current, start, start + self.max_snapshot_tokens * conv)
-            self._memcpy_h2d(base, np.array(list(entries.values()), dtype=np.uint64))
+            places = [(start, start + rows * conv) for start in
+                      (base + table_bytes + i * rows * (conv + recurrent) for i in range(layers))]
+            self._memcpy_h2d(base, np.array(
+                [[own + place for own, place in zip(state, places, strict=True)] for state in slots], dtype=np.uint64))
         except BaseException:
             self.allocator.free(base)
             raise
-        state.update(gdp=entries, gdp_table=base)
+        self._snapshot_tables, self._snapshot_rows = base, rows
+        self._snapshots = dict(zip(self.state["gdp"], places, strict=True))
+
+    def _snapshots_from(self, block: int, row: int) -> tuple[int, int]:
+        """Where the states after a pass's ``row`` and later ones go."""
+        conv, recurrent = _gdp_sizes(self.spec)
+        history, state = self._snapshots[block]
+        return history + row * conv, state + row * recurrent
 
     def _kv_bytes_per_token(self) -> int:
         """Bytes of one position over all layers, as laid out by ``_NemochonkPagedKVStore.add_layer``."""
@@ -2609,6 +2626,11 @@ class NemochonkDeviceRunner:
     def _allocate_state(self) -> None:
         # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
         self.max_snapshot_tokens = _SNAPSHOT_TOKENS if self.spec.mtp is not None else 0
+        # Per slot and layer: the addresses of its state, then those of the snapshots, which all slots share.
+        self._snapshot_tables = self._snapshot_rows = 0
+        self._snapshots: dict[int, tuple[int, int]] = {}
+        # Slot -> its first row and how many it has in the last pass, if that saved them.
+        self._saved: dict[int, tuple[int, int]] = {}
         max_pages = (
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
@@ -2652,7 +2674,7 @@ class NemochonkDeviceRunner:
         state = self._state_slots[int(slot)]
         entries: list[tuple[int, int]] = []
         conv_bytes, state_bytes = _gdp_sizes(spec)
-        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
+        for conv_history, gdp_state in state["gdp"].values():
             entries.append((conv_history, conv_bytes))
             entries.append((gdp_state, state_bytes))
         return entries
@@ -2660,7 +2682,7 @@ class NemochonkDeviceRunner:
     # -- lifecycle ---------------------------------------------------------
     def reset_slot(self, slot: int = 0) -> None:
         state = self._state_slots[int(slot)]
-        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
+        for conv_history, gdp_state in state["gdp"].values():
             self.runtime.memset(
                 conv_history, 0, (self.spec.gdp_conv_kernel - 1) * self.spec.gdp_conv_dim * 2
             )
@@ -2673,6 +2695,7 @@ class NemochonkDeviceRunner:
                 * 4,
             )
         self.kv_store.reset_slot(int(slot))
+        self._saved.pop(int(slot), None)
 
     def set_position(self, position: int, *, slot: int = 0) -> None:
         """Continue after ``position`` tokens, whose state is in the slot."""
@@ -2706,33 +2729,26 @@ class NemochonkDeviceRunner:
                 f"accepted_tokens {accepted} exceeds snapshot capacity "
                 f"{self.max_snapshot_tokens}"
             )
-        layers = state["gdp"].values()
-        if accepted > 0 and layers and 'gdp_table' not in state:
-            raise ValueError('no GDP snapshots saved for this slot')
-        if accepted > 0 and layers and not (conv_bytes % 16 or state_bytes % 16):
-            # One launch for all layers instead of two copies for each.
-            self.glue.gdp_restore(state["gdp_table"], len(layers), accepted - 1, conv_bytes, state_bytes)
-            return
-        for conv_history, gdp_state, conv_snap, state_snap in layers:
-            if accepted <= 0:
+        layers = state["gdp"]
+        if accepted <= 0:
+            for conv_history, gdp_state in layers.values():
                 self.runtime.memset(conv_history, 0, conv_bytes)
                 self.runtime.memset(gdp_state, 0, state_bytes)
-                continue
-            index = accepted - 1
-            _memcpy_async_or_sync(
-                self.runtime,
-                conv_history,
-                conv_snap + index * conv_bytes,
-                conv_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-            _memcpy_async_or_sync(
-                self.runtime,
-                gdp_state,
-                state_snap + index * state_bytes,
-                state_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
+            return
+        if not layers:
+            return
+        first, rows = self._saved.get(int(slot), (0, 0))
+        if accepted > rows:
+            raise ValueError(f"the last pass saved {rows} GDP snapshots of slot {slot}, not {accepted}")
+        index = first + accepted - 1
+        if not (conv_bytes % 16 or state_bytes % 16):
+            # One launch for all layers instead of two copies for each.
+            table = self._snapshot_tables + int(slot) * len(layers) * 4 * 8
+            self.glue.gdp_restore(table, len(layers), index, conv_bytes, state_bytes)
+            return
+        for block, own in layers.items():
+            for target, source, size in zip(own, self._snapshots_from(block, index), (conv_bytes, state_bytes), strict=True):
+                _memcpy_async_or_sync(self.runtime, target, source, size, HipMemcpyKind.DEVICE_TO_DEVICE)
 
     def close(self) -> None:
         if self._branch is not None:
@@ -3845,8 +3861,9 @@ class NemochonkDeviceRunner:
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
+        self._saved = {}
         if save_snapshots:
-            self._ensure_snapshots(self.state)
+            self._make_room_for_snapshots(tokens)
         if self.kv_store.layers:
             self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
@@ -3993,7 +4010,8 @@ class NemochonkDeviceRunner:
                     self.ws["normed"], w.ptr(f"b{b}.gdp_in_proj"), self.ws["gdp_in"],
                     tokens, hidden, in_rows,
                 )
-                conv_history, gdp_state, conv_snap, state_snap = self.state["gdp"][b]
+                conv_history, gdp_state = self.state["gdp"][b]
+                conv_snap, state_snap = self._snapshots_from(b, 0) if save_snapshots else (0, 0)
                 conv_snap_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
                 state_snap_bytes = (
                     spec.gdp_v_heads
@@ -4010,7 +4028,7 @@ class NemochonkDeviceRunner:
                     spec.gdp_conv_dim,
                     spec.gdp_conv_kernel,
                     in_rows,
-                    conv_snap if save_snapshots else 0,
+                    conv_snap,
                     tokens if save_snapshots else 0,
                 )
                 decay_beta_rows = (
@@ -4035,7 +4053,7 @@ class NemochonkDeviceRunner:
                     spec.gdp_num_householder,
                     decay_beta_rows,
                     decay_beta_rows,
-                    state_snap if save_snapshots else 0,
+                    state_snap,
                     tokens if save_snapshots else 0,
                     self._decay_min,
                 )
@@ -4277,6 +4295,8 @@ class NemochonkDeviceRunner:
                     ffn_next,
                 )
             streams, next_streams = next_streams, streams
+        if save_snapshots:
+            self._saved = {0: (0, tokens)}
         if update_position:
             self.position = start_pos + tokens
         hidden_ptr = 0
@@ -4507,9 +4527,9 @@ class NemochonkDeviceRunner:
                     "logit_segment_indices supports at most "
                     f"{self.MAX_LOGIT_ROWS} rows"
                 )
+        self._saved = {}
         if save_snapshots:
-            for slot, *_ in parsed:
-                self._ensure_snapshots(self._state_slots[slot])
+            self._make_room_for_snapshots(total_tokens)
         if self.kv_store.layers:
             for slot, _ids, start_pos, rows, _row_offset in parsed:
                 self.kv_store.prepare_write(slot, start_pos, rows)
@@ -4674,7 +4694,8 @@ class NemochonkDeviceRunner:
                 )
                 for slot, _ids, start_pos, rows, row_offset in parsed:
                     state = self._state_slots[slot]
-                    conv_history, gdp_state, conv_snap, state_snap = state["gdp"][b]
+                    conv_history, gdp_state = state["gdp"][b]
+                    conv_snap, state_snap = self._snapshots_from(b, row_offset) if save_snapshots else (0, 0)
                     self.glue.gdp_conv(
                         self.ws["gdp_in"] + row_offset * in_rows * 2,
                         w.ptr(f"b{b}.gdp_conv_w"),
@@ -4684,7 +4705,7 @@ class NemochonkDeviceRunner:
                         spec.gdp_conv_dim,
                         spec.gdp_conv_kernel,
                         in_rows,
-                        conv_snap if save_snapshots else 0,
+                        conv_snap,
                         rows if save_snapshots else 0,
                     )
                     decay_ptr = self.ws["decay_beta"] + row_offset * decay_beta_rows * 2
@@ -4703,7 +4724,7 @@ class NemochonkDeviceRunner:
                         spec.gdp_num_householder,
                         decay_beta_rows,
                         decay_beta_rows,
-                        state_snap if save_snapshots else 0,
+                        state_snap,
                         rows if save_snapshots else 0,
                         self._decay_min,
                     )
@@ -4955,6 +4976,8 @@ class NemochonkDeviceRunner:
                     ffn_next,
                 )
             streams, next_streams = next_streams, streams
+        if save_snapshots:
+            self._saved = {slot: (row_offset, rows) for slot, _ids, _start_pos, rows, row_offset in parsed}
         hidden_ptr = 0
         if resolved_segment_hidden is not None:
             for (_slot, _ids, _start_pos, rows, row_offset), dst in zip(
