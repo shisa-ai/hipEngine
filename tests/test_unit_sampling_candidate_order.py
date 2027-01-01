@@ -61,3 +61,30 @@ def test_candidate_order_preserves_seeded_tokens_and_logprobs(monkeypatch, top_k
         state = sampling.RowSamplingState(seed=31)
         results.append([sampling.select_token(logits, params, state) for _ in range(12)])
     assert results[0] == results[1]
+
+
+def test_top_logprobs_are_those_of_a_full_sort() -> None:
+    rng = np.random.default_rng(11)
+    for size in (1, 5, 3000):
+        for levels in (1, 7, 100_000):  # Few levels give many equal scores.
+            logits = rng.integers(0, levels, size) * 20.0 / levels
+            logits[rng.random(size) < 0.2] = -np.inf
+            logits[size // 2] = 1.0
+            ids = np.flatnonzero(np.isfinite(logits))
+            logprobs = logits - logits.max() - np.log(np.exp(logits - logits.max()).sum())
+            order = ids[np.lexsort((ids, -logits[ids]))]
+            for limit in (0, 1, 3, 20, size, size + 5):
+                expected = [(int(token), float(logprobs[token])) for token in order[:limit]]
+                own, pairs = sampling._logprob_summary(logits, size // 2, limit)
+                assert own == logprobs[size // 2]
+                assert list(pairs) == expected
+                probs = np.exp(logprobs[ids])
+                named = sampling._top_logprob_pairs(ids, probs, limit)
+                assert [token for token, _ in named] == [token for token, _ in expected]
+
+
+def test_a_flat_row_comes_in_the_order_of_a_full_sort() -> None:
+    values = np.random.default_rng(5).integers(0, 4000, 60_000) / 200.0
+    groups = list(sampling._likeliest_first(values, float(values.max())))
+    np.testing.assert_array_equal(np.concatenate(groups), np.lexsort((np.arange(values.size), -values)))
+    assert len(groups) < 20

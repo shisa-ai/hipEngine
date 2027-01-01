@@ -1983,15 +1983,16 @@ def _likeliest_first(values: np.ndarray, best: float) -> Iterable[np.ndarray]:
         least = best - margin
         group = np.flatnonzero((values >= least) & (values < above) if least > -math.inf else
                                (values < above) & (values > -math.inf))
+        count = 1024
         while group.size:
             here = values[group]
             first = np.ones(group.size, bool)
-            if group.size > 4096:  # Sort about a thousand of them first. A sample says where they end.
+            if group.size > 4 * count:  # Sort about ``count`` of them first, later more. A sample says where they end.
                 sample = here[::group.size // 4096]
-                rank = sample.size - max(4, sample.size * 1024 // group.size)
+                rank = sample.size - max(4, sample.size * count // group.size)
                 first = here >= np.partition(sample, rank)[rank]
             yield group[first][np.lexsort((group[first], -here[first]))]
-            group = group[~first]
+            group, count = group[~first], count * 2
         above = least
 
 
@@ -2201,6 +2202,16 @@ def _top_k_candidate_ids(values: np.ndarray, top_k: int) -> np.ndarray:
     return sorted_ids
 
 
+def _best_positions(ids: np.ndarray, scores: np.ndarray, limit: int) -> np.ndarray:
+    """Where the ``limit`` highest scores are, in order. The lower ID goes first among equal scores."""
+
+    limit = max(0, min(int(limit), scores.size))
+    places = np.arange(scores.size)
+    if 0 < limit < scores.size:
+        places = np.flatnonzero(scores >= np.partition(scores, -limit)[-limit])
+    return places[np.lexsort((ids[places], -scores[places]))[:limit]] if limit else places[:0]
+
+
 def _logprob_summary(
     logits: np.ndarray,
     token_id: int,
@@ -2217,7 +2228,7 @@ def _logprob_summary(
     token_positions = np.flatnonzero(finite_ids == int(token_id))
     if token_positions.size == 0:
         raise ValueError("selected token has no finite logit")
-    order = np.lexsort((finite_ids, -values))[:max(0, int(top_logprobs))]
+    order = _best_positions(finite_ids, values, top_logprobs)
     pairs = tuple((int(finite_ids[i]), float(logprobs[i])) for i in order)
     return float(logprobs[int(token_positions[0])]), pairs
 
@@ -2227,11 +2238,8 @@ def _top_logprob_pairs(
     probs: np.ndarray,
     limit: int,
 ) -> tuple[tuple[int, float], ...]:
-    if limit <= 0 or token_ids.size == 0:
-        return ()
-    order = np.lexsort((token_ids, -probs))
     pairs: list[tuple[int, float]] = []
-    for index in order[: min(int(limit), int(token_ids.size))]:
+    for index in _best_positions(token_ids, probs, limit):
         probability = float(probs[int(index)])
         if probability <= 0.0 or not math.isfinite(probability):
             continue
