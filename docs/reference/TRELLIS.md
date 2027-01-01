@@ -19,7 +19,14 @@ is a campaign plan, not a supported-format list or a production policy.
 
 ## What would change the decision?
 
-- **Start small.** Pick one supported dense model and one mixture-of-experts
+- **Bring up MoE without converting first.** On gfx1151 use an existing
+  [Qwen3.8-Flash-Next EXL3 pack](https://github.com/jaedync/crucible-strix-halo/blob/main/docs/models/flash-next.md)
+  (4.05 bpw on a 128 GB host or 3.05 bpw on a 96 GB host). Pin the pack,
+  verify its layout and compare with Crucible on the same host without drafting.
+  This tests loading and execution, not conversion cost or matched FITQ quality.
+  Keep [Agnes pack extraction and rotated INT4 comparisons](../AGNES-3.1-PRO-CAMPAIGN.md)
+  separate from this first test.
+- **Compare conversions.** Pick one supported dense model and one mixture-of-experts
   (MoE) model from our own releases. Pin a BF16 source, tokenizer, template,
   calibration sample and disjoint evaluation set. First target 3.5 bits per
   weight (bpw); expand to 2.5, 3.0 and 4.0 where the memory budget warrants it.
@@ -105,12 +112,17 @@ Derive ordering, normalization, padding and rounding from each format.
 | --- | --- | --- |
 | Storage | HF safetensors groups: `trellis`, `suh`, `svh` and codebook markers. For integer rate b, int16 `[K/16,N/16,16*b]` for K inputs and N outputs. | [Specification](https://github.com/Morrowmake/fitq/blob/main/FORMAT.md): sharded safetensors, `fitq_manifest.json`, config pointer. Parse `packed`, `packedrow`, 8-bit and exact tensors separately. Legacy 1.0 `.fitq` is incompatible. |
 | Decoder | 16×16 tiles, circular 16-bit windows ending at each symbol, MSB-first in little-endian words, fragment permutation. Cover `mul1`, `mcg`, `3inst`; test fractional schedules separately from integer 1–8 bpw. | 15 trellis codes from 0.5–6 bpw plus a separate 8-bit option. Validate U32 streams, signs, row scales and layout against the [reader](https://github.com/Morrowmake/fitq/tree/main/reader2) and [vectors](https://github.com/Morrowmake/fitq/tree/main/vectors_v2). |
-| Candidate AMD arithmetic | Reconstruct packed FP16 for `v_dot2_f32_f16` with FP32 accumulation and FP16 wave matrix multiply-accumulate (WMMA) for prefill. | Decode directly to INT8. Compare high-precision activations with packed INT8 dot4 and INT8 WMMA including activation scaling, rounding and clipping. |
+| Candidate AMD arithmetic | Reconstruct packed FP16 for `v_dot2_f32_f16` with FP32 accumulation and FP16 wave matrix multiply-accumulate (WMMA) for prefill. Also test INT8 on eligible `mul1` layers. | Decode directly to INT8. Compare high-precision activations with packed INT8 dot4 and INT8 WMMA including activation scaling, rounding and clipping. |
 
-The shared tile dimensions do not imply compatible streams. INT8 can process
-more elements per dot instruction, but decoding, register pressure, activation
-conversion and memory traffic can erase the advantage. Compare both against
-their own decoded-weight reference to separate quantizer loss from runtime error.
+INT8 is not unique to FITQ. ExLlamaV3 has [INT8 activation GEMV](https://github.com/turboderp-org/exllamav3/blob/master/exllamav3/exllamav3_ext/quant/exl3_gemv_int8_kernel.cuh)
+and [ROCm INT8 prefill](https://github.com/turboderp-org/exllamav3/blob/master/doc/env_vars.md).
+Its [fused MoE implementation](https://github.com/turboderp-org/exllamav3/blob/master/exllamav3/exllamav3_ext/quant/exl3_moe.cu)
+reports equal INT8 and FP16 WMMA throughput on gfx11 and defaults to FP16
+there. That says nothing about the relative speed of dot4 and dot2 decode.
+Compare FITQ against the fastest quality-qualified EXL3 path for each shape,
+including unpacking, activation conversion and memory traffic. Check which
+kernel ran. Use each format's own decoded-weight reference to separate
+quantizer loss from runtime error; tile dimensions alone do not imply compatible streams.
 
 ## Implementation sequence
 
@@ -159,7 +171,7 @@ porting. The [engine survey](EXTERNAL-ENGINES.md) covers broader serving tradeof
 | [ranma.cpp](https://github.com/saturnsky/ranma.cpp/blob/ranma/docs/ranma/exl3.md) · [converter](https://github.com/saturnsky/ranma.cpp/blob/ranma/conversion/exl3.py) · [C decoder](https://github.com/saturnsky/ranma.cpp/blob/ranma/ggml/src/ggml-exl3.c) | Custom GGUF types and metadata, unchanged tile bytes in a new order, `rot_in`/`rot_out` and `MUL_MAT_HAD`. Not stock GGUF compatibility. |
 | [Rulith](https://github.com/rulith-dev/rulith-inference/tree/main/patches/files/ggml/src) | Integration, not independent corroboration: [Crucible GEMV](https://github.com/rulith-dev/rulith-inference/blob/main/patches/files/ggml/src/ggml-cuda/vendors/crucible/exl3_gemv.h), [Kyojin dequant](https://github.com/rulith-dev/rulith-inference/blob/main/patches/files/ggml/src/ggml-cuda/vendors/kyojin/quant/exl3_dq.cuh), [ranma CPU](https://github.com/rulith-dev/rulith-inference/blob/main/patches/files/ggml/src/ggml-exl3.c). |
 | [exl3xpu reference](https://github.com/sybil-solutions/exl3xpu/blob/main/exl3xpu/ref.py) | Readable offline PyTorch oracle and independent Intel implementation. |
-| [REXL3](https://github.com/REXL3/REXL3) · [vllm-exl3](https://github.com/vcruz305/vllm-exl3) | Rust/CUDA model packing on GB10 and mixed-rate routed-expert integration into compatible vLLM forks respectively. |
+| [REXL3](https://github.com/REXL3/REXL3) ([AGPL-3.0](https://github.com/REXL3/REXL3/blob/main/LICENSE)) · [vllm-exl3](https://github.com/vcruz305/vllm-exl3) | Rust/CUDA model packing on GB10 and mixed-rate routed-expert integration into compatible vLLM forks respectively. |
 
 ## Other quantization work
 
@@ -179,6 +191,11 @@ metadata. Verify this by loading its output in the original engine.
   supertiles. Compare access patterns; research repository is GPL-3.0.
 - [S4X-RPQ](https://github.com/palmfuture/s4x): early 2.5–4 bpw vector trellis
   and INT8 kernels for CUDA and gfx1200, not evidence for our RDNA3 targets.
-- [GLQ](https://github.com/cnygaard/glq): 2–8 bpw mixed trellis and E8 lattice
+- [Knapsack Trellis Quant (KTQ)](https://git.stilldeadco.de/ktquant/ktq-research):
+  study how sensitivity estimates and a knapsack solver allocate fine-grained
+  per-tensor rates under a byte budget. The [Radiance plugins](https://git.stilldeadco.de/ktquant/radiance-ktq)
+  ([Apache-2.0](https://git.stilldeadco.de/ktquant/radiance-ktq/src/branch/main/LICENSE))
+  target gfx12, not our gfx11 GPUs.
+- [GLQ](https://github.com/cnygaard/glq) ([GPL-3.0](https://github.com/cnygaard/glq/blob/main/LICENSE)): 2–8 bpw mixed trellis and E8 lattice
   options. Useful for comparing tensor-specific codebooks. Lattice vector
   quantization alone, like learned rotations alone, does not imply a trellis.
