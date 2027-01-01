@@ -141,6 +141,7 @@ def _compare(args: argparse.Namespace) -> int:
     for name, run in result["runs"].items():
         print(f"{name}: {_describe(run)}")
     if screen:
+        result.update(decision='screen', passed=False)
         print("limited run: a smoke test, not a gate result")
     for name, task in result["tasks"].items():
         print(f"{name:13} {task['decision']} net loss {task['net_loss']} of {task['items']}, "
@@ -156,7 +157,7 @@ def _compare(args: argparse.Namespace) -> int:
         print("different --concurrency: the speeds cannot be compared")
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return {'pass': 0, 'fail': 1, 'unclear': 3}[result['decision']]
+    return {'pass': 0, 'fail': 1, 'unclear': 3, 'screen': 3}[result['decision']]
 
 
 def _show(args: argparse.Namespace) -> int:

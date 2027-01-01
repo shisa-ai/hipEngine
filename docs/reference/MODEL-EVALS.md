@@ -124,7 +124,8 @@ must have new IDs and requests. The comparison counts both samples. A loss
 above the allowance on both sets fails (exit 1); a pooled loss within the
 allowance passes (exit 0). A pooled miss without replication stays unclear.
 Use the per-task results when retesting several tasks separately. An invalid
-comparison exits 2. Limited runs are screens and cannot adjudicate a retest.
+comparison exits 2. Comparing limited runs gives `screen` (exit 3, `passed: false`)
+even with no losses. Limited runs cannot adjudicate a retest.
 
 `run`, `score` and `compare` also print what the run cost: time, input and
 output tokens, the share of them that came from the prefix cache and from

@@ -91,7 +91,11 @@ def test_run_then_compare(service, tmp_path, capsys):
     result = json.loads((tmp_path / "result.json").read_text())
     assert result["tasks"]["math"]["net_loss"] == 4 and result["screen_only"]
     assert model_evals.main(["compare", *arms, "--retest-candidate", str(tmp_path / "broken")]) == 2
-    assert model_evals.main(["compare", *arms[2:], "--candidate", str(tmp_path / "strict")]) == 0
+    assert model_evals.main(['compare', *arms[2:], '--candidate', str(tmp_path / 'strict'),
+                             '--output', str(tmp_path / 'same.json')]) == 3
+    same = json.loads((tmp_path / 'same.json').read_text())
+    assert same['decision'] == 'screen' and not same['passed'] and same['screen_only']
+    assert same['tasks']['math']['net_loss'] == 0
     out = capsys.readouterr().out
     assert "4 of 4" in out and "candidate: fake, production\n" in out and "not a gate result" in out
 
