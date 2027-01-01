@@ -8,7 +8,8 @@ from hipengine.generation.batch_scheduler import GeneratedToken
 from hipengine.generation.finish import answer_end, visible_tokens
 from hipengine.generation.deadline import generation_deadline_expired
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
-from hipengine.generation.sampling import RowSamplingState, SamplingMode, plan_sampler, row_seed_for_index, select_token
+from hipengine.generation.sampling import (
+    RowSamplingState, SamplingMode, greedy_without, plan_sampler, row_seed_for_index, select_token)
 
 
 @dataclass(slots=True)
@@ -138,10 +139,11 @@ class Inkling2ResidentRunner:
             if len(row.generated) == 1:
                 self.generator.prepare_decode(row.session, row.request.kv_storage)
         greedy = getattr(self.generator.model, 'decode_greedy', None)
-        if (len(stepped) == 1 and greedy is not None
-                and plan_sampler(stepped[0].request).mode is SamplingMode.GREEDY_FAST
-                and stepped[0].sampling.peek_forced_token() is None and stepped[0].grammar is None):
+        forbidden = greedy_without(stepped[0].request) if len(stepped) == 1 and greedy is not None else None
+        if forbidden is not None and stepped[0].sampling.peek_forced_token() is None and stepped[0].grammar is None:
             logits = self.generator.model.decode_rows([(stepped[0].session, stepped[0].generated[-1])], greedy=True)
+            if isinstance(logits[0], int) and logits[0] in forbidden:
+                logits = (self.generator.model.greedy_scores(),)
         else:
             logits = self.generator.model.decode_rows([(row.session, row.generated[-1]) for row in stepped])
         for row, scores in zip(stepped, logits, strict=True):
@@ -152,7 +154,7 @@ class Inkling2ResidentRunner:
         if isinstance(row.logits, int):
             if row.grammar is not None:
                 raise RuntimeError("Inkling 2 grammar rows must not take the device greedy route")
-            token, mode = row.logits, SamplingMode.GREEDY_FAST
+            token, mode = row.logits, plan_sampler(row.request).mode
             row.sampling.observe(token)
         elif row.grammar is not None:
             sampled = self.generator._select_with_grammar(row.logits, row.request, row.sampling, row.grammar)

@@ -862,6 +862,10 @@ class Inkling2GGUFText(Inkling2TextReference):
         result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
         return result if isinstance(result, int) else self.cap_logits(result)
 
+    def greedy_scores(self):
+        """The capped scores of the row that ``decode_greedy`` has just found a token for."""
+        return self.cap_logits(self.projection.greedy_head_scores())
+
     def decode_rows(self, rows, *, greedy=False):
         """Advance independent sessions, staging visits together on the non-graph path."""
         if greedy and len(rows) == 1 and self.projection is not None:

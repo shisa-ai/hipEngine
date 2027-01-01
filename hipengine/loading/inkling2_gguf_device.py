@@ -150,6 +150,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._head = weights.mapping.root["output.weight"]
         self.screened_head = False  # Whether greedy tokens may come from the sketch of the head. The profile decides.
         self.head_sketch = self._screen = None
+        self._greedy_input = 0
         self._vocab = weights.mapping.vocab_size
         padded = (self._vocab + 7) // 8 * 8
         self._tiled_head_rows = (padded if self._head.ggml_type == Q.Q8_0 and self._q8_prefill is not None
@@ -786,7 +787,19 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         tokens = self._screen.tokens(1)
         return None if tokens is None or tokens[0] >= self._vocab else int(tokens[0])
 
+    def greedy_head_scores(self):
+        """All raw scores of the row whose token was asked for last. The caller has launched nothing since."""
+        with self._lock:
+            if self._closed or not self._greedy_input:
+                raise ValueError('Inkling greedy head scores require an open owner and a token before')
+            raw = self._scratch('_output', self._vocab * 4).ptr
+            self._launch_projection(self._greedy_input, raw, 1, 1, self._matrix(self._head.name, self._vocab), None)
+            logits = np.empty(self._vocab, np.float32)
+            self.download(raw, logits)
+            return logits
+
     def _greedy_head(self, inp, cap, host=None):
+        self._greedy_input = inp
         found = self._screened_token(inp, host)
         if found is not None:
             return found

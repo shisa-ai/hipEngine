@@ -361,5 +361,29 @@ def test_greedy_tokens_from_the_sketch_are_those_of_the_whole_head(route_environ
         screen, launched = projection._screen, []
         assert screen is not None and projection.head_sketch is screen.sketch
         # Where the sketch cannot tell, the whole head decides.
-        monkeypatch.setattr(screen, "tokens", lambda rows: launched.append(rows))
-        assert answer() == whole and launched
+        with monkeypatch.context() as patch:
+            patch.setattr(screen, "tokens", lambda rows: launched.append(rows))
+            assert answer() == whole and launched
+
+
+def test_a_forbidden_token_costs_all_scores_only_where_it_is_the_likeliest(route_environment, monkeypatch):
+    model = _skip_unless_runnable()
+    with closing(_open(model)) as llm:
+        projection, looked = llm._get_text_generator().model.projection, []
+        scores = projection.greedy_head_scores
+        monkeypatch.setattr(projection, "greedy_head_scores", lambda: looked.append(1) or scores())
+
+        def answer(**how):
+            looked.clear()
+            params = SamplingParams(max_tokens=24, temperature=0, ignore_eos=True, **how)
+            return llm.generate_detailed([PROMPT], params)[0].generated_token_ids
+
+        plain = answer()
+        unused = next(token for token in range(1000, 2000) if token not in plain)
+        assert answer(suppress_token_ids=(unused,)) == plain and not looked
+        forbidden = (plain[3], plain[8])
+        found = answer(suppress_token_ids=forbidden)
+        assert looked and not set(forbidden) & set(found) and found[:3] == plain[:3]
+        # A bias on a token that never wins needs all scores at every step.
+        with_bias = answer(suppress_token_ids=forbidden, logit_bias=((unused, -1.0),))
+        assert with_bias == found and not looked

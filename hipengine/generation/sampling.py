@@ -873,6 +873,21 @@ def plan_sampler(
     )
 
 
+def greedy_without(params: Any) -> frozenset[int] | None:
+    """The tokens that a request forbids, if it otherwise takes the likeliest one by the model's own scores. Else None.
+
+    Such a request needs the scores of all tokens only where the likeliest of them is forbidden.
+    """
+
+    plan = plan_sampler(params)
+    if plan.mode is SamplingMode.GREEDY_FAST:
+        return frozenset()
+    if plan.mode is SamplingMode.PROCESSED_ARGMAX and plan.active_processors == ("suppress_token_ids",) and (
+            not logprobs_requested(params)):
+        return frozenset(_suppress_token_ids(params))
+    return None
+
+
 def speculative_mtp_sampling_blockers(params: Any) -> tuple[str, ...]:
     """Return request fields that make raw-argmax MTP verification inexact.
 
