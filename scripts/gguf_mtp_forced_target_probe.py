@@ -286,10 +286,10 @@ def _copy_verify_logits(session: Any, rows: int) -> np.ndarray:
 
     if session.runner is None:
         raise ProbeError("session runner is closed")
-    logits_buf = getattr(session, "_verify_logits_buf", None)
+    logits_buf = session.block_logits()
     if logits_buf is None:
         raise ProbeError(
-            "target block did not populate _verify_logits_buf; "
+            "the target block left no logits; "
             "disable HIPENGINE_GGUF_VERIFY_LM_HEAD_Q6_TOP1_DP4A for this probe"
         )
     vocab_size = int(session.runner.vocab_size)

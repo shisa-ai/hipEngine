@@ -133,8 +133,8 @@ def _capture_decode_regime_group(
 def _read_packed_logits(owner: Any, rows: int) -> np.ndarray:
     from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
 
-    logits_buffer = owner._verify_logits_buf
-    if logits_buffer is None or owner.runner is None:
+    logits_buffer = None if owner.runner is None else owner.block_logits()
+    if logits_buffer is None:
         raise GateError("packed verifier did not materialize full logits")
     result = np.empty((int(rows), int(owner.runner.vocab_size)), dtype=np.float32)
     copy_device_to_host(

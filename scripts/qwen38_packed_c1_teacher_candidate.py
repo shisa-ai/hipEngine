@@ -15,7 +15,7 @@ from scripts.qwen38_packed_c1_teacher import teacher_windows, _owned_logits
 
 def _read_logits(owner, rows):
     from scripts.qwen38_packed_c1_logits import _read_device
-    return _read_device(owner._verify_logits_buf.ptr,
+    return _read_device(owner.block_logits().ptr,
                         (rows, owner.runner.vocab_size), np.float32, owner.runtime)
 
 
@@ -35,7 +35,8 @@ def capture_teacher_candidate(owner, session, teacher, *, budget, use_wmma_prefi
     fresh = []
 
     def head(*args, **kwargs):
-        result = original(*args, **kwargs)
+        # Production may look up the tokens alone. This script compares whole rows of logits.
+        result = original(*args, **{**kwargs, 'require_logits': True})
         path = owner._last_packed_lm_head_decode_path
         if path not in {'q6_rowtile_f32_logits', 'row_linear_f32_logits'}:
             raise ValueError(f'packed head did not produce fresh full logits: {path}')
@@ -67,7 +68,7 @@ def capture_teacher_candidate(owner, session, teacher, *, budget, use_wmma_prefi
                     or result.transaction_id != transaction or result.start_position != position
                     or result.row_start != 0 or result.row_end != len(tokens)):
                 raise ValueError('packed target changed teacher window ownership')
-            if len(fresh) != 1 or owner._verify_logits_buf is None:
+            if len(fresh) != 1:
                 raise ValueError('packed target did not execute exactly one fresh full-logit head')
             logits = _read_logits(owner, len(tokens))
             if (logits.dtype != np.float32 or logits.shape != window['logits'].shape

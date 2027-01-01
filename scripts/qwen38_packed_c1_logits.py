@@ -180,8 +180,10 @@ class PackedC1Capture:
                 self.current.reset(token)
 
         def head(owner, hidden_ptr, rows, **kwargs):
-            result = enqueue(owner, hidden_ptr, rows, **kwargs)
             context = self.current.get()
+            if context is not None:  # Production may look up the tokens alone. The capture needs whole rows.
+                kwargs["require_logits"] = True
+            result = enqueue(owner, hidden_ptr, rows, **kwargs)
             if context is not None:
                 # Allocation alone is not evidence: direct-top1 can leave it stale.
                 path = owner._last_packed_lm_head_decode_path
@@ -225,9 +227,9 @@ class PackedC1Capture:
                     "checked_bytes": sum(b["checked_nbytes"] for b in before_state["buffers"].values()),
                     "position": before_state["position"],
                 }
-            if not context["fresh_logits"] or owner._verify_logits_buf is None:
+            if not context["fresh_logits"]:
                 raise ValueError("packed target did not write fresh full logits")
-            all_logits = _read_device(owner._verify_logits_buf.ptr,
+            all_logits = _read_device(owner.block_logits().ptr,
                                       (len(tokens), owner.runner.vocab_size), np.float32, owner.runtime)
             logits = validate_capture(prefix=context["prefix"], tokens=tokens, position=position,
                                       logical_rows=context["logical_rows"], logits=all_logits)

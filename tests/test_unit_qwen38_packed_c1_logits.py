@@ -47,7 +47,7 @@ def test_actual_route_capture_requires_fresh_head_and_exact_context(monkeypatch,
     prompt = dict(id="test", category="code", rendered_prompt="test prompt")
     monkeypatch.setattr(bench, "load_prompt_suite", lambda path: [prompt])
     target = NS(position=2, runtime=None, runner=NS(vocab_size=16),
-                _verify_logits_buf=NS(ptr=1))
+                block_logits=lambda: NS(ptr=1))
     job = dict(session=target, input_token_ids=(0 if failure == "root" else 12, 13),
                capture_linear_state_rows=True, defer_linear_state_commit=True,
                defer_state_scatter=True)

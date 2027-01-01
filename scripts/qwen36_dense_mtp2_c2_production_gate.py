@@ -510,7 +510,7 @@ def _teacher_metrics(
         runtime.device_synchronize()
         rows = sum(len(values) for values in inputs_by_slot)
         vocab = int(sessions[0].runner.vocab_size)
-        logits_owner = sessions[0]._verify_logits_buf
+        logits_owner = sessions[0].block_logits()
         if logits_owner is None:
             raise GateError("strict physical C2 target omitted full logits")
         logits = np.empty((rows, vocab), dtype=np.float32)

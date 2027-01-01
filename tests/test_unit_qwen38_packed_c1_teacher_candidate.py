@@ -23,11 +23,11 @@ class Owner:
     def __init__(self):
         self.jobs = []
         self.commits = []
-        self._verify_logits_buf = object()
         self.skip_head = False
         self.head_path = 'row_linear_f32_logits'
 
-    def _enqueue_target_block_rows_from_hidden(self, ptr, rows):
+    def _enqueue_target_block_rows_from_hidden(self, ptr, rows, *, require_logits):
+        assert require_logits
         self._last_packed_lm_head_decode_path = self.head_path
 
     def verify_target_blocks_batch(self, jobs, *, device_result):
