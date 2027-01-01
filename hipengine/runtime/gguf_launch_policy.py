@@ -15,32 +15,45 @@ _Decision = TypeVar('_Decision')
 class ActivationRows:
     """Room for the FP16 copy of a product's activation rows and a scale for each, one per stream.
 
-    It grows to the largest product. A launch fills it and reads it, and the next one on the stream overwrites it.
+    It grows to the largest product and then holds only that. A launch fills it and reads it, and the next one on the
+    stream overwrites it.
     """
 
     def __init__(self) -> None:
         self._rooms: dict[int, tuple[object, int]] = {}
         self._buffers: list[tuple[object, object]] = []
+        self._recorded: set[int] = set()  # Streams whose room a recording names.
 
     def room(self, rows: int, stride: int, *, stream: int, runtime) -> tuple[int, int]:
         """Where ``rows`` FP16 rows go that start ``stride`` values apart, and where their FP32 scales go."""
 
-        from hipengine.core.memory import malloc
+        from hipengine.core.memory import free, malloc
 
+        stream = int(stream)
+        recording = bool(stream) and runtime.stream_is_capturing(stream)
         head = (4 * int(rows) + 255) // 256 * 256
         needed = head + 2 * int(rows) * int(stride)
-        buffer, size = self._rooms.get(int(stream), (None, 0))
+        buffer, size = self._rooms.get(stream, (None, 0))
         if needed > size:
-            # The old one stays until the end, as launches that read it may still be waiting.
+            if buffer is not None and not recording and stream not in self._recorded:
+                # Launches that read the old one may still be waiting.
+                runtime.stream_synchronize(stream) if stream else runtime.device_synchronize()
+                self._buffers = [entry for entry in self._buffers if entry[0] is not buffer]
+                del self._rooms[stream]
+                free(buffer, runtime=runtime)
             buffer = malloc(needed, runtime=runtime)
             self._buffers.append((buffer, runtime))
-            self._rooms[int(stream)] = buffer, needed
+            self._rooms[stream] = buffer, needed
+            self._recorded.discard(stream)
+        if recording:
+            self._recorded.add(stream)
         return buffer.ptr + head, buffer.ptr
 
     def close(self) -> None:
         from hipengine.core.memory import free
 
         self._rooms.clear()
+        self._recorded.clear()
         while self._buffers:
             buffer, runtime = self._buffers.pop()
             free(buffer, runtime=runtime)

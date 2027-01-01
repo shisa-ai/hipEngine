@@ -47,7 +47,8 @@ def launch_raw_q8_0(
 ) -> bool:
     """Multiply the same rows with each ``(weight, out, out_features)``. False, and nothing done, where it is not for these.
 
-    ``activation`` and ``output`` are ``"bf16"`` or ``"f32"``. ``record`` hears of every launch.
+    ``activation`` and ``output`` are ``"bf16"`` or ``"f32"``. ``record`` hears of every launch by the key of its kernel,
+    once for a set of matrices, with the outputs of all of them.
     """
 
     owner = launch_decision_owner()
@@ -60,11 +61,13 @@ def launch_raw_q8_0(
     raw = [(int(weight.allocation("raw").tensor.ptr), int(out), int(features)) for weight, out, features in products]
     runtime, how = runtime or get_hip_runtime(), {"stream": stream}
 
-    def note(variant: str) -> None:
+    def note(layer: str, variant: str, outputs: Sequence[int]) -> None:
         if record is not None:
-            for _, _, features in raw:
-                record(backend=target, layer="linear", quant=QUANT, variant=variant, abi="raw", rows=rows, in_features=width,
+            for features in outputs:  # Of one launch each.
+                record(backend=target, layer=layer, quant=QUANT, variant=variant, abi="raw", rows=rows, in_features=width,
                        out_features=features, activation_dtype=activation, output_dtype=output)
+
+    apart = [features for _, _, features in raw]
 
     form = f"{activation}_{output}"
     if wave.supports(rows, width):
@@ -73,14 +76,14 @@ def launch_raw_q8_0(
             if kernel is None:
                 return False
             kernel(x_ptr, [(*part, False) for part in raw], rows=rows, in_features=width, runtime=runtime, **how)
-            note(wave.BF16_SET_VARIANT)
+            note("linear_set", wave.BF16_SET_VARIANT, [sum(apart)])
             return True
         kernel = _kernel(target, "linear", wave.variant(form)) if form in wave.FORMS else None
         if kernel is None:
             return False
         for pointer, out, features in raw:
             kernel(x_ptr, pointer, out, rows, width, features, runtime=runtime, **how)
-        note(wave.variant(form))
+        note("linear", wave.variant(form), apart)
         return True
     if form != "bf16_bf16" or not all(tiles.supports(rows, width, features) for _, _, features in raw):
         return False
@@ -94,7 +97,7 @@ def launch_raw_q8_0(
     for pointer, out, features in raw:
         product(image, pointer, out, rows, width, features, x_stride=stride, bf16_out=True, scales_ptr=scales,
                 runtime=runtime, **how)
-    note(tiles.REGISTER_TILES_VARIANT)
+    note("linear", tiles.REGISTER_TILES_VARIANT, apart)
     return True
 
 

@@ -34,8 +34,10 @@ def _launch(products, rows, *, production=True, **how):
 
 
 def test_a_few_rows_of_several_matrices_are_one_launch(launched):
+    heard = []
     products = [(_weight(1, 4096), 0x100, 4096), (_weight(2, 512), 0x200, 512)]
-    assert _launch(products, 3, stream=7)
+    assert _launch(products, 3, stream=7, record=lambda **key: heard.append((key["layer"], key["variant"], key["out_features"])))
+    assert heard == [("linear_set", "wave_set_bf16_bf16_out", 4608)]
     assert launched == [("wave_set_bf16_bf16_out", (0x10, [(1, 0x100, 4096, False), (2, 0x200, 512, False)]),
                          {"rows": 3, "in_features": 2048, "stream": 7})]
     launched.clear()
@@ -46,13 +48,13 @@ def test_a_few_rows_of_several_matrices_are_one_launch(launched):
 def test_many_rows_are_copied_once_and_padded(launched):
     heard = []
     products = [(_weight(1, 4096), 0x100, 4096), (_weight(2, 512), 0x200, 512)]
-    assert _launch(products, 700, record=lambda **key: heard.append((key["variant"], key["rows"], key["out_features"])))
+    assert _launch(products, 700, record=lambda **key: heard.append((key["layer"], key["variant"], key["rows"], key["out_features"])))
     how = {"x_stride": 2112, "bf16_out": True, "scales_ptr": 0x800, "stream": 0}
     assert launched == [
         ("padded_f16_rows", (0x10, 0x900, 0x800, 700, 2048, 2112), {"stream": 0}),
         ("f16_register_tiles_f32_out", (0x900, 1, 0x100, 700, 2048, 4096), how),
         ("f16_register_tiles_f32_out", (0x900, 2, 0x200, 700, 2048, 512), how)]
-    assert heard == [("f16_register_tiles_f32_out", 700, 4096), ("f16_register_tiles_f32_out", 700, 512)]
+    assert heard == [("linear", "f16_register_tiles_f32_out", 700, 4096), ("linear", "f16_register_tiles_f32_out", 700, 512)]
 
 
 @pytest.mark.parametrize("change,rows,how", [
@@ -97,14 +99,28 @@ def test_the_room_for_rows_grows_and_every_stream_has_its_own(monkeypatch):
     monkeypatch.setattr(memory, "malloc", lambda nbytes, runtime: made.append(nbytes) or NS(ptr=len(made) << 20, nbytes=nbytes))
     monkeypatch.setattr(memory, "free", lambda buffer, runtime: freed.append(buffer.ptr))
     owner = LaunchDecisionOwner(production=True)
-    room = lambda rows, stream: owner.activation_rows.room(rows, 2112, stream=stream, runtime=ANY)
+    capturing, waited = set(), []
+    runtime = NS(stream_is_capturing=capturing.__contains__, stream_synchronize=waited.append,
+                 device_synchronize=lambda: waited.append(0))
+    room = lambda rows, stream: owner.activation_rows.room(rows, 2112, stream=stream, runtime=runtime)
     rows, scales = room(100, 0)
     assert scales == 1 << 20 and rows == scales + 512 and made == [512 + 100 * 2112 * 2]
     assert room(64, 0) == (scales + 256, scales) and len(made) == 1, "a smaller one fits"
     assert room(100, 1)[1] == 2 << 20 and room(200, 0)[1] == 3 << 20
-    assert not freed, "launches may still read the old one"
+    assert waited == [0] and freed == [1 << 20], "the launches that read the old one have ended"
+    for rows in range(201, 400, 20):
+        room(rows, 0)
+    assert len(made) - len(freed) == 2, "one for each stream, however it grew"
+    # A recording names its room, which stays as long as the owner.
+    capturing.add(1)
+    recorded = room(100, 1)[1]
+    capturing.clear()
+    larger = room(500, 1)[1]
+    assert recorded == 2 << 20 and recorded not in freed
+    room(600, 1)
+    assert larger in freed and recorded not in freed
     owner.close()
-    assert sorted(freed) == [1 << 20, 2 << 20, 3 << 20] and room(10, 0)[1] == 4 << 20
+    assert sorted(freed) == [(n + 1) << 20 for n in range(len(made))] and room(10, 0)[1] == (len(made)) << 20
 
 
 def test_only_a_plan_on_a_gpu_with_the_kernels_loads_raw_weights():
