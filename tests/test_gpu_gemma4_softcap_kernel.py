@@ -159,3 +159,28 @@ def test_device_softcap_runs_in_place_on_single_element() -> None:
     actual = _device_softcap(values, CAP)
     assert actual.size == 1
     assert abs(float(actual[0]) - float(expected[0])) <= _ULP_TOLERANCE
+
+@pytest.mark.parametrize("low", (0.5, 7.9, 24.0, 29.5, 60.0, 150.0, 260.0))
+def test_the_cap_keeps_the_order_up_to_rounding(low):
+    """A greedy token may be chosen before the cap. Where two capped scores are equal, either is the best one.
+
+    Neighbors in FP32 may change places by the rounding of tanhf, but never two scores that are further apart.
+    """
+
+    bits = np.float32(low).view(np.uint32) + np.arange(1 << 20, dtype=np.uint32)
+    for raw in (bits.view(np.float32), -bits.view(np.float32)[::-1]):
+        capped = _device_softcap(raw, CAP)
+        highest = np.maximum.accumulate(capped)
+        behind = np.flatnonzero(capped < highest)
+        if behind.size:
+            first = np.searchsorted(highest, highest[behind], side="left")  # Where that height was reached.
+            assert (behind - first).max() <= 4, "steps of FP32 between two scores that changed places"
+        assert (np.diff(highest) >= 0).all()
+
+
+def test_ties_after_the_cap_are_ties_for_the_model():
+    """Far above the cap many raw scores are stored as one. The raw winner is one of the capped winners."""
+
+    raw = np.concatenate([np.linspace(-400, 400, 4001, dtype=np.float32), np.float32([399.99, 400.0, 400.0])])
+    capped = _device_softcap(raw, CAP)
+    assert capped[raw.argmax()] == capped.max() and (capped == capped.max()).sum() > 100

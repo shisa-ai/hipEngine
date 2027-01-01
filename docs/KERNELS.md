@@ -768,7 +768,8 @@ The GGUF launchers of Qwen3.5 and Qwen3.6 use the same kernels with BF16 rows an
 at a time, without reading the whole output head. It takes Q6_K and Q8_0 heads of 2,048,
 2,304, 2,560, 2,816 or 5,120 features (key `head_sketch / gguf_q6_k / two_signs_k2048` and so on),
 and BF16 heads of up to 4,096 features (`head_sketch / bf16 / two_signs_bf16`), with FP32 or BF16
-inputs. Each format, width and input is a build of its own. The keys resolve to the class `HeadSketch`, which
+inputs. Q6_K rows may also lie in the T16 tiles of the Qwen3.5 loader. Each format, width and input is a build of its
+own. The keys resolve to the class `HeadSketch`, which
 belongs to the weights and is made on the device: 130 MB for Qwen4's 248,320 tokens
 (`hipengine/runtime/qwen4_exp_head.py`), 277 MB for NemoChonk's 262,144 tokens of 3,072
 features. Each user has a `ScreenedHead` with scratch of its own.
@@ -780,10 +781,18 @@ are computed exactly, and the tokens whose bounds reach the best of them are loo
 again with a second sign per weight. The few that are still left are computed
 exactly, with the bits of the one-row head. A bound lies 6.5 standard deviations
 above its estimate, so in theory the result is that of the whole head but for about
-one token in 10^10. Observed: no difference in 90,720 positions of real text
-of Qwen4 (on gfx1151) and in 27,008 of NemoChonk (on gfx1100), both with
-`scripts/qualify_screened_head.py`. If a pass leaves more candidates
-than the list holds, the caller runs the whole head. That happens with random tokens
+one token in 10^10. Observed with `scripts/qualify_screened_head.py`: no difference in 90,720
+positions of real text of Qwen4 (on gfx1151) and in 27,008 of NemoChonk (on gfx1100). On
+2027-01-02 it counted apart what the screen decides itself, by rows per pass, on gfx1151:
+
+| Model, real text | Positions | Left to the whole head, passes of 1 / 4 / 16 rows | Wrong among the others |
+| --- | ---: | ---: | ---: |
+| Qwen3.6-35B-A3B | 26,672 | 0 / 0 / 0 | 0 |
+| Inkling 2 Mini | 27,520 | 0 / 0 / 0 | 0 |
+| Qwen3.8-Flash-Next | 27,040 | 8 / 32 / 128 | 0 |
+| Gemma 4 26B-A4B | 27,072 | 316 / 1,168 / 6,624 | 0 |
+
+If a pass leaves more candidates than the list holds, all its rows go to the whole head. That happens with random tokens
 and at uncertain positions in some languages, such as Thai and Korean.
 
 `launch_draws` prepares sampling. A row with temperature `T` gets a `Shortlist`: the exact
@@ -802,7 +811,12 @@ The Qwen4 batch runner uses the sketch in `production` and `fast` for steps and 
 which nobody asks for logits. Sampled requests need them, and so do all others in
 the same pass. NemoChonk's runner uses it for greedy and for sampled requests, but not if one in
 the pass asks for logprobs. Gemma 4 uses it for checks and steps in which all requests are
-greedy and need no other score, and Inkling 2 for a greedy request alone. `strict` always reads the whole head.
+greedy and need no other score, and Inkling 2 for a greedy request alone. Qwen3.5 and 3.6
+(`hipengine/runtime/gguf_greedy_head.py`) use it in every pass of a production plan whose
+caller wants tokens alone, recorded ones included: there `launch_tokens` leaves the tokens on
+the device, and its kernels compute the whole head themselves if the lists overflow. Logits
+that somebody asks for afterwards are computed from the hidden rows. Their MTP drafts take
+the 16 likeliest tokens from it. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it, and NemoChonk's MTP head its drafts. That head also

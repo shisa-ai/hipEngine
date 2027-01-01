@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Does the screened output head of Qwen4, Gemma 4 or NemoChonk find the tokens of the whole head on real model states?
+"""Does the screened output head of Qwen3.5 to 4, Gemma 4, Inkling 2 or NemoChonk find the whole head's tokens on real states?
 
 Every text is read by the model, and its rows are judged 16 at a time. For each row the whole head and the
 screen get the same input. Reported for each text:
 
-- ``different``: rows whose tokens differ. ``lost`` are those where the screen dropped the better token, and
+- ``by_rows``: for passes of 1, 2, 4, 8 and 16 rows, how many rows the screen decided itself (``screen``), how many it
+  left to the whole head (``whole_head``, all rows of a pass in which one has too many candidates), and how many of its
+  own decisions name another token (``wrong``). A row that went to the whole head says nothing about the screen.
+- ``different``: rows whose tokens differ, among those that the screen decided in passes of 16. ``lost`` are those where the screen dropped the better token, and
   not one whose logit is the same up to the rounding of two kernels.
 - ``deviations``: how far the winner's logit lies above the estimate from one sign per weight, and from two, in
   standard deviations of that estimate. The screen loses a winner beyond ``ScreenedHead.DEVIATIONS``. If the
@@ -33,12 +36,14 @@ from functools import partial
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 ROWS = 16
+WIDTHS = (1, 2, 4, 8, 16)  # Rows of a pass: what serving runs.
 TEMPERATURES = (0.3, 0.6, 0.8, 1.0, 1.3)
 LIMITS = ({}, {"top_p": 0.95}, {"top_k": 40}, {"min_p": 0.05})
 
@@ -126,8 +131,9 @@ class Judge:
     def __call__(self, whole: np.ndarray, inputs: int, whole_logits: int) -> dict[str, np.ndarray]:
         from hipengine.core.memory import DeviceBuffer
 
-        apart = np.concatenate([self._result(inputs, 0, 1), self._result(inputs, 1, 6), self._result(inputs, 7, 9)])
-        best = self._result(inputs, 0, ROWS)
+        by_rows = {width: np.concatenate([self._result(inputs, first, width) for first in range(0, ROWS, width)])
+                   for width in WIDTHS}  # The last one leaves the upper bounds of all rows behind.
+        best = by_rows[ROWS]
         found = np.where(best == 0, whole, (~best & 0xFFFFFFFF).astype(np.int64))  # After a fallback, the whole head's.
         count = self.signs // 32
         words = self._read(self.screen._queries, (ROWS, 8 + count * 6), np.uint32)
@@ -154,7 +160,11 @@ class Judge:
         values = self._read(self.lists[1], (ROWS, 16), np.float32)
         return {
             "whole": whole, "found": found, "fallback": best == 0, "gap": values[:, 0] - values[:, 1],
-            "behind": logits[:, 0] - logits[:, 1], "repeats": (apart == best) | (apart == 0) | (best == 0),
+            "behind": logits[:, 0] - logits[:, 1], "repeats": np.all(
+                [(other == best) | (other == 0) | (best == 0) for other in by_rows.values()], axis=0),
+            **{f"fallback_{width}": other == 0 for width, other in by_rows.items()},
+            **{f"wrong_{width}": (other != 0) & ((~other & 0xFFFFFFFF).astype(np.int64) != whole)
+               for width, other in by_rows.items()},
             "one": (logits[:, 0] - first_estimate) / (about[:, 2] * length),
             "two": (logits[:, 0] - second_estimate) / (closer[:, 2] * length),
             **self._draw(inputs, whole_logits),
@@ -201,6 +211,9 @@ def read(batch, judge: Judge, tokens: list[int], positions: int, *, requests: in
 def figures(rows: dict[str, np.ndarray]) -> dict[str, object]:
     different = (rows["whole"] != rows["found"]) & ~rows["fallback"]
     return {
+        "by_rows": {str(width): {
+            "screen": int((~rows[f"fallback_{width}"]).sum()), "whole_head": int(rows[f"fallback_{width}"].sum()),
+            "wrong": int(rows[f"wrong_{width}"].sum())} for width in WIDTHS},
         "positions": len(different), "tokens": len(np.unique(rows["whole"])), "different": int(different.sum()),
         "lost": int((different & (rows["behind"] > 1e-3)).sum()), "fallbacks": int(rows["fallback"].sum()),
         "close": int((rows["gap"] < 0.1).sum()), "not_repeated": int((~rows["repeats"]).sum()),
@@ -224,16 +237,75 @@ def read_gemma4(runner, judge: Judge, tokens: list[int], positions: int, *, requ
     return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
 
 
+def read_inkling2(model, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
+    """Read ``positions`` tokens as so many prompts, and judge every row against the head of a single decode step."""
+
+    from hipengine.core.memory import DeviceBuffer, copy_host_to_device, free, host_array_ptr, malloc
+
+    projection, runtime, parts = model.projection, judge.runtime, []
+    each, size = positions // requests // ROWS * ROWS, judge.vocabulary * 4
+    inputs, logits = malloc(ROWS * judge.screen._stride, runtime=runtime), malloc(ROWS * size, runtime=runtime)
+    matrix = projection._matrix(projection._head.name, judge.vocabulary)
+    try:
+        for request in range(requests):
+            with closing(model.session(each)) as session:
+                for at in range(0, each, 512):
+                    part, captured = tokens[request * each + at:request * each + min(at + 512, each)], {}
+                    model.prefill_with_taps(session, part, (), captured, logits=False)
+                    hidden = np.ascontiguousarray(captured[len(model.plan.visits)], dtype=np.float32)
+                    for first in range(0, len(part), ROWS):
+                        rows = np.ascontiguousarray(hidden[first:first + ROWS])
+                        copy_host_to_device(inputs, host_array_ptr(rows), rows.nbytes, runtime=runtime)
+                        for n in range(ROWS):
+                            projection._launch_projection(
+                                inputs.ptr + n * judge.screen._stride, logits.ptr + n * size, 1, 1, matrix, None)
+                        whole = judge._read(DeviceBuffer(logits.ptr, ROWS * size), (ROWS, judge.vocabulary), np.float32)
+                        parts.append(judge(whole.argmax(axis=1), inputs.ptr, logits.ptr))
+    finally:
+        free(logits, runtime=runtime)
+        free(inputs, runtime=runtime)
+    return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+
+
+def read_qwen35(session, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
+    """Read ``positions`` tokens as so many prompts one after the other, 16 at a time, and judge every row."""
+
+    parts, each = [], positions // requests // ROWS * ROWS
+    for request in range(requests):
+        session.reset()
+        session.prefill(tokens[request * each:request * each + ROWS], return_logits=False)
+        for at in range(request * each + ROWS, (request + 1) * each, ROWS):
+            session.verify_target_block(tokens[at:at + ROWS])
+            (inputs, rows), logits = session._state_storage().head.source, session.block_logits()
+            assert rows == ROWS
+            whole = judge._read(logits, (ROWS, judge.vocabulary), np.float32) if logits.nbytes == ROWS * judge.vocabulary * 4 else (
+                judge._read(type(logits)(logits.ptr, ROWS * judge.vocabulary * 4), (ROWS, judge.vocabulary), np.float32))
+            parts.append(judge(whole.argmax(axis=1), inputs, logits.ptr))
+    return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+
+
 @contextmanager
 def opened(model: str, positions: int):
     """The model's tokenizer, its screen, and a function that reads a text and judges its rows."""
 
     from hipengine import LLM, SamplingParams
     from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
     from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner
 
+    if Path(model).name.startswith(("Qwen3.5", "Qwen3.6", "Qwen3.8-27B")):
+        from hipengine.runtime.gguf_launch_policy import LaunchDecisionOwner
+        from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+        from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+        from hipengine.loading.gguf import GGUFReader
+
+        with closing(Qwen35GGUFResidentSession(
+                model, max_sequence_length=positions + 32, launch_decision_owner=LaunchDecisionOwner(production=True))) as session:
+            yield (Qwen35GGUFTokenizer.from_gguf_info(GGUFReader(model).info),
+                   session.runner.weights.root("lm_head").greedy_head.screen, partial(read_qwen35, session))
+        return
     nemochonk = (Path(model) / "params.json").exists()  # Its checkpoints have no config.json.
-    options = {"max_sequence_length": positions + 16} if nemochonk else {
+    options = {"max_sequence_length": positions + 16} if nemochonk or "inkling" in Path(model).name.lower() else {
         "kv_storage": "bf16", "max_sequence_length": 1024, "prefix_cache": "off"}
     with closing(LLM(model, max_active_requests=1, speculative_mtp_serving="off", **options)) as llm:
         llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
@@ -243,6 +315,10 @@ def opened(model: str, positions: int):
                 generator = generator.inner
             runner = generator._ensure_runner()
             yield generator.tokenizer, runner._screen, partial(read_nemochonk, runner)
+            return
+        if hasattr(getattr(getattr(generator, "model", None), "projection", None), "greedy_head_scores"):  # Inkling 2.
+            with closing(ScreenedHead(generator.model.projection.head_sketch, ROWS)) as screen:
+                yield SimpleNamespace(encode=generator.tokenize), screen, partial(read_inkling2, generator.model)
             return
         if hasattr(generator, "verify_dense_exact"):  # Gemma 4.
             from hipengine.runtime.gemma4 import Gemma4Runner
@@ -272,7 +348,7 @@ def main() -> int:
             raise SystemExit("this model's output head has no screen")
         ids = {name: list(tokenizer.encode(text[:args.positions * 12])) for name, text in texts.items()}
         rng = np.random.default_rng(0)
-        ids["random tokens"] = rng.integers(0, 240000, args.positions).tolist()
+        ids["random tokens"] = rng.integers(0, min(240000, screen.sketch.vocabulary), args.positions).tolist()
         with closing(Judge(screen)) as judge:
             jobs = [(name, tokens, min(len(tokens), args.positions), 4) for name, tokens in ids.items()]
             long = [token for name in ("python", "documents", "kernels") for token in ids[name]][:args.long]
@@ -285,19 +361,24 @@ def main() -> int:
                 everything.append(rows)
                 report["texts"][name] = figures(rows)
                 f = report["texts"][name]
-                print(f"{name:18} {f['positions']:6} positions, {f['tokens']:5} tokens, different {f['different']},"
-                      f" lost {f['lost']}, fallbacks {f['fallbacks']}, close {f['close']},"
+                split = ", ".join(f"{width}: {n['screen']}/{n['whole_head']}/{n['wrong']}" for width, n in f["by_rows"].items())
+                print(f"{name:18} {f['positions']:6} positions, {f['tokens']:5} tokens; rows by the screen/by the whole"
+                      f" head/wrong by the screen in passes of {split}; lost {f['lost']}, close {f['close']},"
                       f" largest {f['deviations']['one']['largest']} / {f['deviations']['two']['largest']} deviations;"
                       f" draws {f['draws']}", flush=True)
     rows = {name: np.concatenate([part[name] for part in everything]) for name in everything[0]}
     report["all"], report["seconds"] = figures(rows), round(time.monotonic() - started)
+    real = [part for name, part in zip(report["texts"], everything, strict=True) if name != "random tokens"]
+    report["real_text"] = figures({name: np.concatenate([part[name] for part in real]) for name in real[0]})["by_rows"]
     normal = [0.0227501, 0.00134990, 3.16712e-5]
     report["all"]["share_beyond_2_3_4_deviations"] = {
         "one": [float((rows["one"] > k).mean()) for k in (2, 3, 4)],
         "two": [float((rows["two"] > k).mean()) for k in (2, 3, 4)], "normal": normal}
+    print("real text", json.dumps(report["real_text"]))
     print("all", json.dumps(report["all"]))
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
-    return 1 if report["all"]["lost"] or report["all"]["not_repeated"] or report["all"]["draws"]["different"] else 0
+    wrong = sum(passes["wrong"] for passes in report["all"]["by_rows"].values())
+    return 1 if wrong or report["all"]["lost"] or report["all"]["not_repeated"] or report["all"]["draws"]["different"] else 0
 
 
 if __name__ == "__main__":
