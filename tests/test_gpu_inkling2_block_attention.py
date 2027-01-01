@@ -48,10 +48,8 @@ def test_noncausal_attention_matches_cpu(queries, keys, heads, kv_heads, dim):
             assert draft.positions == [end, end]
         finally:
             draft.close()
-    np.testing.assert_array_equal(out.argmax(axis=-1), ref.argmax(axis=-1))
-    rp = np.exp(ref - ref.max(axis=-1, keepdims=True)); rp /= rp.sum(axis=-1, keepdims=True)
-    gp = np.exp(out.astype(np.float64) - out.max(axis=-1, keepdims=True)); gp /= gp.sum(axis=-1, keepdims=True)
-    assert np.max(np.sum(rp * (np.log(rp) - np.log(gp)), axis=-1)) <= 0.05
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(out, ref, bound=1e-5)
 
 
 @pytest.mark.parametrize('length,end,rows', [(13, 0, 2), (19, 19, 5), (63, 104, 2), (1024, 1094, 8)])

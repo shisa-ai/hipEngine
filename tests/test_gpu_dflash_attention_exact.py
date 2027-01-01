@@ -233,13 +233,8 @@ def _attention_case(
         reference = np.stack([gqa_attention(query[b], key[b], value[b], scale=scale) for b in range(batch_size)])
         got = (staged_bits[:out_elems].astype(np.uint32) << 16).view(np.float32).reshape(reference.shape)
         np.testing.assert_allclose(got, reference, atol=0.008, rtol=0.008)
-        def probs(x):
-            x = x.reshape(-1, head_dim).astype(np.float64)
-            x = np.exp(x - x.max(axis=-1, keepdims=True))
-            return x / x.sum(axis=-1, keepdims=True)
-        teacher, candidate = probs(reference), probs(got)
-        assert float(np.max(np.sum(teacher * np.log(teacher / candidate), axis=-1))) <= 0.05
-        assert float(np.mean(reference.argmax(axis=-1) == got.argmax(axis=-1))) >= 0.90
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(got, reference, bound=8e-3, bf16=True)
     return (
         parent_bits[:out_elems],
         staged_bits[:out_elems],

@@ -368,15 +368,8 @@ def test_gfx1151_local32_rows_col2_matches_col4(k, n):
     ref = gguf_quant_gemv(bf16_f32(x), raw[:64], GGMLQuantizationType.IQ4_XS)
     got = bf16_f32(actual[:, :64])
     assert np.isfinite(got).all()
-    assert np.mean(ref.argmax(axis=-1) == got.argmax(axis=-1)) >= 0.9
-
-    def log_softmax(values):
-        values = values.astype(np.float64)
-        values -= values.max(axis=-1, keepdims=True)
-        return values - np.log(np.exp(values).sum(axis=-1, keepdims=True))
-
-    ref_log, got_log = log_softmax(ref), log_softmax(got)
-    assert np.max(np.sum(np.exp(ref_log) * (ref_log - got_log), axis=-1)) <= 0.05
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(got, ref, bound=8e-3, bf16=True)
 
 
 @pytest.mark.parametrize("n", (64, 17408))

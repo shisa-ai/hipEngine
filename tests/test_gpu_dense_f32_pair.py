@@ -248,7 +248,7 @@ def test_dense_f32_pair_wrapper_rejects_unscreened_shapes_before_loading() -> No
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("in_features,out_features", ((2048, 32), (5120, 48)))
 @pytest.mark.parametrize("rows", (1, 2, 3, 4))
-def test_dense_f32_pair_is_scalar_bit_exact_and_passes_cpu_kl_top1(
+def test_dense_f32_pair_is_scalar_bit_exact_and_matches_cpu_product(
     rows: int, in_features: int, out_features: int
 ) -> None:
     from hipengine.core.hip import get_hip_runtime
@@ -328,16 +328,11 @@ def test_dense_f32_pair_is_scalar_bit_exact_and_passes_cpu_kl_top1(
     np.testing.assert_array_equal(pair_b, scalar_b)
     expected = np.concatenate(
         (
-            bf16_to_float32(x_bits) @ weight_a.T,
-            bf16_to_float32(x_bits) @ weight_b.T,
+            bf16_to_float32(x_bits).astype(np.float64) @ weight_a.T,
+            bf16_to_float32(x_bits).astype(np.float64) @ weight_b.T,
         ),
         axis=1,
     )
     actual = np.concatenate((bf16_to_float32(pair_a), bf16_to_float32(pair_b)), axis=1)
-    p = np.exp(expected - np.max(expected, axis=-1, keepdims=True), dtype=np.float64)
-    p /= np.sum(p, axis=-1, keepdims=True)
-    q = np.exp(actual - np.max(actual, axis=-1, keepdims=True), dtype=np.float64)
-    q /= np.sum(q, axis=-1, keepdims=True)
-    kl = np.sum(p * (np.log(p + 1.0e-30) - np.log(q + 1.0e-30)), axis=-1)
-    assert float(np.max(kl)) <= 0.05
-    assert float(np.mean(np.argmax(expected, axis=-1) == np.argmax(actual, axis=-1))) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(actual, expected, bound=8e-3, bf16=True)

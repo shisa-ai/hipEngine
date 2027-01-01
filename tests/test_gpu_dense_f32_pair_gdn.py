@@ -153,18 +153,6 @@ def test_dependent_pair_gdn_stays_primitive_only_after_runtime_rejection() -> No
     )
 
 
-def _softmax_kl_top1(expected: np.ndarray, actual: np.ndarray) -> tuple[float, float]:
-    expected64 = np.asarray(expected, dtype=np.float64)
-    actual64 = np.asarray(actual, dtype=np.float64)
-    p = np.exp(expected64 - np.max(expected64, axis=-1, keepdims=True))
-    p /= np.sum(p, axis=-1, keepdims=True)
-    q = np.exp(actual64 - np.max(actual64, axis=-1, keepdims=True))
-    q /= np.sum(q, axis=-1, keepdims=True)
-    kl = np.sum(p * (np.log(p + 1.0e-30) - np.log(q + 1.0e-30)), axis=-1)
-    top1 = np.mean(np.argmax(expected64, axis=-1) == np.argmax(actual64, axis=-1))
-    return float(np.max(kl)), float(top1)
-
-
 def _cpu_gdn(
     conv_out: np.ndarray,
     gate_bits: np.ndarray,
@@ -398,7 +386,8 @@ def test_dependent_pair_gdn_is_scalar_bit_exact_and_passes_cpu_gate(rows: int) -
     )
     np.testing.assert_array_equal(host["candidate_bf16"], host["control_bf16"])
 
-    norm = bf16_to_float32(norm_bits)
+    from tests._quantized_operator import assert_operator_error
+    norm = bf16_to_float32(norm_bits).astype(np.float64)
     expected_pair = np.concatenate(
         (norm @ alpha_weight.T, norm @ beta_weight.T),
         axis=-1,
@@ -410,9 +399,7 @@ def test_dependent_pair_gdn_is_scalar_bit_exact_and_passes_cpu_gate(rows: int) -
         ),
         axis=-1,
     )
-    pair_kl, pair_top1 = _softmax_kl_top1(expected_pair, actual_pair)
-    assert pair_kl <= 0.05
-    assert pair_top1 >= 0.90
+    assert_operator_error(actual_pair, expected_pair, bound=8e-3, bf16=True)
 
     expected_gdn = _cpu_gdn(
         conv_out,
@@ -424,6 +411,4 @@ def test_dependent_pair_gdn_is_scalar_bit_exact_and_passes_cpu_gate(rows: int) -
         norm_weight,
         base_state,
     )
-    gdn_kl, gdn_top1 = _softmax_kl_top1(expected_gdn, host["candidate_out"])
-    assert gdn_kl <= 0.05
-    assert gdn_top1 >= 0.90
+    assert_operator_error(host["candidate_out"], expected_gdn, bound=1e-5)

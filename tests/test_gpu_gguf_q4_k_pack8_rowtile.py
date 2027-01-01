@@ -53,12 +53,6 @@ def _bf16_f32(values: np.ndarray) -> np.ndarray:
     return (np.asarray(values, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def _softmax(values: np.ndarray) -> np.ndarray:
-    shifted = values - np.max(values, axis=-1, keepdims=True)
-    probs = np.exp(shifted, dtype=np.float64)
-    return probs / np.sum(probs, axis=-1, keepdims=True)
-
-
 def test_pack8_rowtile_registry_and_dispatch_contract() -> None:
     key = KernelKey(
         "hip_gfx1100",
@@ -740,9 +734,5 @@ def test_pack8_rowtile_is_bit_exact_and_passes_cpu_gate(
     np.testing.assert_array_equal(candidate, control)
 
     gpu = _bf16_f32(candidate)
-    p = _softmax(cpu)
-    q = _softmax(gpu)
-    kl = np.sum(p * (np.log(p + 1.0e-30) - np.log(q + 1.0e-30)), axis=-1)
-    top1 = np.mean(np.argmax(cpu, axis=-1) == np.argmax(gpu, axis=-1))
-    assert float(np.max(kl)) <= 0.05
-    assert float(top1) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(gpu, cpu, bound=8e-3, bf16=True)

@@ -105,12 +105,8 @@ def test_int8_pack_append_attention_and_restore(tokens, dim, heads, q_heads):
             reference[g] = probs @ vals
         np.testing.assert_allclose(out, reference, rtol=3e-5, atol=3e-5)
         assert np.isfinite(out).all()
-        def softmax(x):
-            e = np.exp(x.astype(np.float64) - np.max(x, axis=-1, keepdims=True))
-            return e / e.sum(axis=-1, keepdims=True)
-        p, qprob = softmax(reference), softmax(out)
-        assert np.max(np.sum(p * np.log(p / qprob), axis=-1)) <= .05
-        assert np.mean(np.argmax(out, axis=-1) == np.argmax(reference, axis=-1)) >= .9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(out, reference, bound=1e-5)
         repeat = np.empty_like(out)
         for _ in range(16):
             store.attention_layer(0, q=q, out=repeat, base=base, live=new_live)

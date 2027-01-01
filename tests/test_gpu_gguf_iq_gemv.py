@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -602,8 +602,7 @@ def test_selected_iq_gpu_matches_cpu_dequant_oracle(
         np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0))
     )
     assert max_rel <= 0.02
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    assert_operator_error(actual_f32, expected_f32, bound=8e-3)
 
 
 @pytest.mark.parametrize(

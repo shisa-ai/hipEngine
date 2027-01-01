@@ -53,10 +53,7 @@ def test_iq4_row_tiles_match_scalar_rows_and_cpu(rows, waves, k, n):
             np.testing.assert_array_equal(got,expected)
         cpu=bf16_f32(x).astype(np.float64)@reference_weights.astype(np.float64).T
         actual=bf16_f32(got).astype(np.float64)
-        def softmax(a):
-            e=np.exp(a-a.max(axis=1,keepdims=True));return e/e.sum(axis=1,keepdims=True)
-        p,q=softmax(cpu),softmax(actual)
-        assert np.max(np.sum(p*(np.log(p)-np.log(q)),axis=1))<=0.05
-        assert np.mean(cpu.argmax(axis=1)==actual.argmax(axis=1))>=0.9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(actual, cpu, bound=8e-3, bf16=True)
     finally:
         for b in reversed(bufs):free(b)

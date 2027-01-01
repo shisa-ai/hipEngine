@@ -197,9 +197,9 @@ def test_dense_prefill_wmma_matches_reference(n: int, k: int, rows: int) -> None
     scale = max(float(np.abs(expected).max()), 1e-6)
     candidate_error = np.abs(got.astype(np.float64) - expected)
     assert candidate_error.max() <= 0.035 * scale
-    assert float(np.mean(np.argmax(expected, 1) == np.argmax(got, 1))) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(got, expected, bound=2e-3, bf16=True)
     assert np.abs(got.astype(np.float64) - ref.astype(np.float64)).max() <= 0.035 * scale
-    assert float(np.mean(np.argmax(ref, 1) == np.argmax(got, 1))) >= 0.99
 
 
 @pytest.mark.parametrize(

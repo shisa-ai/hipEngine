@@ -69,15 +69,8 @@ def _check_cpu_floor(arrays, actual, *, reverse, k, n):
     candidate = _bf16_float(actual)
     assert np.isfinite(candidate).all()
 
-    def log_softmax(value):
-        value = value.astype(np.float64)
-        value -= value.max(axis=-1, keepdims=True)
-        return value - np.log(np.exp(value).sum(axis=-1, keepdims=True))
-
-    ref_log = log_softmax(expected)
-    got_log = log_softmax(candidate)
-    assert np.max(np.sum(np.exp(ref_log) * (ref_log - got_log), axis=-1)) <= 0.05
-    assert np.mean(expected.argmax(axis=-1) == candidate.argmax(axis=-1)) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(candidate, expected, bound=8e-3)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

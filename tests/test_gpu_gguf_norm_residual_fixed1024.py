@@ -5,7 +5,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -130,9 +130,7 @@ def test_fixed1024_wave256_matches_current_and_cpu_oracles() -> None:
             control_rms = download(control_norm_d)
             candidate_rms = download(candidate_norm_d)
             cpu_rms = rmsnorm(bf16_to_float32(x), weight, _EPS)
-            quality = evaluate_logits(cpu_rms, bf16_to_float32(candidate_rms))
-            assert quality.kl_max <= 0.05
-            assert quality.top1_agreement >= 0.90
+            assert_operator_error(bf16_to_float32(candidate_rms), cpu_rms, bound=8e-3, bf16=True)
             assert np.isfinite(bf16_to_float32(candidate_rms)).all()
             if case_index == 0:
                 assert np.array_equal(control_rms, candidate_rms)
@@ -156,9 +154,7 @@ def test_fixed1024_wave256_matches_current_and_cpu_oracles() -> None:
             candidate_residual = download(candidate_residual_d)
             unrounded = bf16_to_float32(x) + bf16_to_float32(add)
             cpu_norm = rmsnorm(unrounded, weight, _EPS)
-            quality = evaluate_logits(cpu_norm, bf16_to_float32(candidate_norm))
-            assert quality.kl_max <= 0.05
-            assert quality.top1_agreement >= 0.90
+            assert_operator_error(bf16_to_float32(candidate_norm), cpu_norm, bound=8e-3, bf16=True)
             assert np.isfinite(bf16_to_float32(candidate_norm)).all()
             if case_index == 0:
                 assert np.array_equal(control_norm, candidate_norm)
