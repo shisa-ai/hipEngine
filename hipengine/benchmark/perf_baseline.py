@@ -1,6 +1,6 @@
 """Per-GPU performance regression baselines and two-strike comparison.
 
-A compact regression check stores one JSON baseline per GPU model and compares
+A compact regression check stores a JSON baseline per host and GPU model and compares
 fresh best-of-two measurements against it.  Kernel/operator groups use a wider
 8% tolerance than end-to-end serving groups (6%) because shared-host noise is
 larger on short kernel timings.  A metric that looks worse on the first
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,11 +65,27 @@ def gpu_identity(arch: str, device_name: str | None = None) -> dict[str, Any]:
     return {"arch": arch_text, "device_name": name_text, "slug": gpu_slug(arch_text, name_text)}
 
 
-def default_baseline_path(gpu: Mapping[str, Any], *, directory: Path | None = None) -> Path:
-    """Path of the per-GPU baseline JSON file."""
+def _host_name(host: str | None) -> str:
+    name = (platform.node() if host is None else host).strip()
+    if not name or slugify(name) == 'unknown':
+        raise PerfBaselineError('missing baseline host identity')
+    return name
 
-    slug = str(gpu.get("slug") or gpu_slug(str(gpu["arch"]), gpu.get("device_name")))
-    return (DEFAULT_BASELINE_DIR if directory is None else Path(directory)) / f"{slug}.json"
+
+def default_baseline_path(gpu: Mapping[str, Any], *, directory: Path | None = None,
+                          host: str | None = None) -> Path:
+    """Keep independent physical hosts separate even for identical GPU models."""
+    root = DEFAULT_BASELINE_DIR if directory is None else Path(directory)
+    return root / slugify(_host_name(host)) / f"{_validate_gpu(gpu)['slug']}.json"
+
+
+def check_baseline_identity(baseline: Mapping[str, Any], gpu: Mapping[str, Any], *,
+                            host: str | None = None) -> None:
+    if baseline.get('host') != _host_name(host):
+        raise PerfBaselineError('missing or different baseline host; measure a fresh host baseline')
+    recorded = _validate_gpu(baseline.get('gpu'))
+    if recorded != _validate_gpu(gpu):
+        raise PerfBaselineError(f'baseline belongs to {recorded!r}; use a different --baseline path')
 
 
 def _now() -> str:
@@ -188,16 +205,21 @@ def _validate_toolchain(toolchain: Any) -> dict[str, str] | None:
     return normalized or None
 
 
+def validate_toolchain(toolchain: Mapping[str, Any] | None) -> dict[str, str]:
+    identity = _validate_toolchain(toolchain)
+    if not identity or not {'hipcc_version', 'compiler_version'} <= identity.keys():
+        raise PerfBaselineError('missing or incomplete toolchain; need hipcc and compiler versions')
+    return identity
+
+
 def toolchain_mismatch(
     baseline_toolchain: Mapping[str, Any] | None,
     current_toolchain: Mapping[str, Any] | None,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Return toolchain fields whose baseline and current values differ."""
 
-    baseline = _validate_toolchain(baseline_toolchain)
-    current = _validate_toolchain(current_toolchain)
-    if baseline is None or current is None:
-        return {}
+    baseline = validate_toolchain(baseline_toolchain)
+    current = validate_toolchain(current_toolchain)
     return {
         key: (baseline.get(key), current.get(key))
         for key in sorted(set(baseline) | set(current))
@@ -467,14 +489,9 @@ def save_baseline(
     commit: str | None = None,
     toolchain: Mapping[str, Any] | None = None,
     existing: Mapping[str, Any] | None = None,
+    host: str | None = None,
 ) -> dict[str, Any]:
-    """Merge samples into a per-GPU baseline JSON file.
-
-    Existing metrics not present in ``samples`` are preserved so a host with
-    only a subset of model files can refresh its own rows without dropping
-    another host's serving rows.  ``toolchain`` records the compiler that
-    produced the timings; an omitted value preserves a previous recording.
-    """
+    """Merge only comparable rows. Never relabel previous measurements."""
 
     baseline_path = Path(path)
     identity = _validate_gpu(gpu)
@@ -484,22 +501,18 @@ def save_baseline(
         previous = dict(existing)
     elif baseline_path.exists():
         previous = load_baseline(baseline_path)
+    host = _host_name(host)
+    recorded_toolchain = validate_toolchain(toolchain)
     if previous is not None:
-        previous_gpu = _validate_gpu(previous.get("gpu"))
-        if previous_gpu["arch"] != identity["arch"]:
-            raise PerfBaselineError(
-                f"baseline {baseline_path} belongs to {previous_gpu['arch']!r}, "
-                f"not {identity['arch']!r}; use a different --baseline path"
-            )
+        check_baseline_identity(previous, identity, host=host)
+        if toolchain_mismatch(previous.get('toolchain'), recorded_toolchain):
+            raise PerfBaselineError('different baseline toolchain; use a fresh --baseline path')
     now = _now()
     created = (
         str(previous.get("created_at"))
         if previous is not None and previous.get("created_at")
         else now
     )
-    recorded_toolchain = _validate_toolchain(toolchain)
-    if recorded_toolchain is None and previous is not None:
-        recorded_toolchain = _validate_toolchain(previous.get("toolchain"))
     metrics: dict[str, dict[str, Any]] = {}
     if previous is not None:
         for key, entry in _sample_mapping(
@@ -511,6 +524,7 @@ def save_baseline(
     payload: dict[str, Any] = {
         "schema": SCHEMA,
         "gpu": identity,
+        "host": host,
         "created_at": created,
         "updated_at": now,
         "commit": commit or (previous.get("commit") if previous is not None else None),
@@ -520,8 +534,7 @@ def save_baseline(
         },
         "metrics": {key: metrics[key] for key in sorted(metrics)},
     }
-    if recorded_toolchain is not None:
-        payload["toolchain"] = recorded_toolchain
+    payload['toolchain'] = recorded_toolchain
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
     baseline_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"

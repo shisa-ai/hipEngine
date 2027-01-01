@@ -165,6 +165,17 @@ def test_confirmation_gate_threshold_and_agreement():
         aa.confirmation_gate([1.01, 1.02], floor=floor)
 
 
+def test_measured_noise_and_stacking_do_not_impose_a_universal_minimum():
+    gains = [1.00296] * 6
+    quiet = aa.aa_floor([1.0005, 0.9995])['floor']
+    assert quiet == pytest.approx(0.001)
+    assert aa.calibrated_keep_rule(gains, floor=quiet, confirmation_gains=gains)['decision'] == 'keep'
+    noisy = aa.aa_floor([1.002, 0.998])['floor']
+    assert aa.calibrated_keep_rule(gains, floor=noisy)['decision'] == 'stack'
+    assert aa.calibrated_keep_rule([1., 1., 1.], floor=noisy)['decision'] == 'reject'
+    assert aa.calibrated_keep_rule([1.01] * 3, floor=noisy, confirmation_gains=[.99] * 3)['decision'] == 'reject'
+
+
 def test_calibrated_keep_rule_stages():
     floor = 0.003
     needs_extra = aa.calibrated_keep_rule([1.01, 0.99, 1.02], floor=floor)
@@ -178,7 +189,7 @@ def test_calibrated_keep_rule_stages():
     rejected = aa.calibrated_keep_rule(
         [1.01, 1.02, 1.03], floor=floor, confirmation_gains=[1.001, 1.001, 1.001]
     )
-    assert rejected["decision"] == "reject"
+    assert rejected["decision"] == "stack"
     rejected_speed = aa.calibrated_keep_rule(
         [0.99, 1.0, 1.01], floor=floor, confirmation_gains=[1.01, 1.01, 1.01]
     )

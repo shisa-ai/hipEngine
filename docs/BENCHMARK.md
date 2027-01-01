@@ -40,9 +40,12 @@ rates as before → after unless one same-host protocol measured both.
 - A/B: alternate arms on one host in one measurement session. Use separate
   model-owning processes for different profiles or process-wide settings.
 - Sub-percent microbenchmark keeps: derive a noise floor from A/A runs across
-  random placement pads, `max(0.3%, 2 * worst A/A median deviation)`, then
-  require the candidate median gain above that floor, run agreement, and a
-  fresh confirmation set (`hipengine.benchmark.aa_calibration`).
+  random placement pads, twice the worst measured A/A median deviation. Require
+  the candidate median gain above that floor, run agreement and fresh
+  confirmation (`hipengine.benchmark.aa_calibration`). No universal minimum.
+  `stack` means consistent positive readings inside noise: retain the patch
+  locally for a bounded combined test against the original incumbent. Do not
+  claim or ship an individual speedup on that evidence.
 - If a result beats the roofline or a comparator by more than 2× in either
   direction, suspect the measurement before publishing.
 
@@ -61,6 +64,13 @@ and never a win.
 - An MTP or speculative speedup needs a true no-MTP AR baseline from the same
   script, prompts, sampling and timing window. A verifier-derived `off` row is
   not one.
+- Judge speculative gains on delivered speed and the matched true-AR ratio.
+  In `scripts/gguf_mtp_category_bench.py`, predeclare measured absolute noise
+  with `--compare-tok-s-tolerance` and `--compare-ratio-tolerance` (default
+  zero). Protect full, held-out and category speed across all listed budgets.
+  Draft acceptance is diagnostic unless the objective explicitly includes it
+  (`--compare-guard-acceptance`, `--compare-acceptance-tolerance` in fraction
+  units). Check applicable latency and quality constraints separately.
 - Greedy selection stays greedy. Do not weaken
   `tests/test_unit_gguf_mtp_bench_metrics.py::test_select_topk_tokens_is_pure_argmax_no_prompt_specific_rerank`.
 - When gaming is found, strip the code and mark every row that cited the
