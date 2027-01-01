@@ -589,7 +589,7 @@ def test_the_page_pool_has_room_for_stored_prefixes(monkeypatch, cache, slots, c
     monkeypatch.setattr(nemochonk, "NemochonkDeviceRunner", device)
     runner = object.__new__(NemochonkResidentModelRunner)
     runner.generator = SimpleNamespace(_lock=threading.RLock(), _closed=False, _ensure_weights=lambda: None, spec=None,
-                                       context_length=32, prefix_cache_mode=cache)
+                                       context_length=32, prefix_cache_mode=cache, execution_profile=None)
     runner.capacity, runner._prepared, runner._closed = slots, False, False
     runner.prepare()
     assert max(built["state_slots"], built["kv_pool_contexts"] or 0) == contexts

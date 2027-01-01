@@ -37,6 +37,7 @@ class Shortlist:
     temperature: float
     margin: float
     vocabulary: int
+    error: float  # How far the weight may be off.
 
 
 class ShortlistKernel:
@@ -96,7 +97,7 @@ class ShortlistKernel:
             return None
         order = np.lexsort((tokens["id"][:listed], -tokens["score"][:listed]))
         return Shortlist(tokens["id"][order].astype(np.int64), tokens["score"][order].astype(np.float64), weight,
-                         temperature, self.MARGIN, self.vocabulary)
+                         temperature, self.MARGIN, self.vocabulary, 1e-5 * weight)  # The device adds in FP32.
 
     def close(self) -> None:
         while self._buffers:

@@ -82,7 +82,7 @@ def test_only_allocate_reachable_weight_formats(monkeypatch, key, rows, packed, 
 @pytest.mark.parametrize('context', [4096, 250000, 250001, 1048576])
 @pytest.mark.parametrize('slots', [1, 4])
 def test_runtime_budget_protects_live_pages_before_stored_prefixes(context, slots):
-    from hipengine.runtime.nemochonk_residency import plan_runtime
+    from hipengine.runtime.nemochonk_residency import RUNTIME_FLOOR, plan_runtime
 
     # Nano target FP8 pages plus the draft's BF16 K/V and FP8 indexer.
     pages = (context + 15) // 16
@@ -103,46 +103,109 @@ def test_runtime_budget_protects_live_pages_before_stored_prefixes(context, slot
         assert tight.target_pages == roomy.target_pages
     if context == 250000 and slots == 1:
         assert tight.target_pages == tight.draft_pages == pages
-        assert tight.reserve > 11 << 29
+        assert tight.reserve > RUNTIME_FLOOR
 
 
 def test_no_prefix_or_draft_reservation_without_those_features():
-    from hipengine.runtime.nemochonk_residency import plan_runtime
+    from hipengine.runtime.nemochonk_residency import RUNTIME_FLOOR, plan_runtime
 
     plan = plan_runtime(context=4097, slots=1, target_page=8192, draft_page=0,
                         state_bytes=0, pool_bytes=4 << 30, prefix_contexts=0,
                         bank_bytes=1024, spare=64 << 30)
-    assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, 11 << 29)
+    assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, RUNTIME_FLOOR)
 
 
-def test_snapshot_upload_failure_leaves_slot_retryable():
+@pytest.mark.parametrize("expert, row, link, steps", [
+    (49.0, 12.5, 234.0, (4 / 27, 1 / 27)),  # a Ryzen 9 5950X beside PCIe 4.0 x8
+    (49.0, 12.5, 117.0, (8 / 27, 2 / 27)),  # with twice the lanes
+    (41.4, 42.5, 234.0, (2 ** 1.75 / 27, 2 ** 1.75 / 27)),  # with four cores
+])
+def test_measured_costs_split_a_prompt_in_steps(expert, row, link, steps):
+    from hipengine.runtime.nemochonk_residency import split_costs
+
+    for noise in (0.95, 1.0, 1.05):
+        times = [(n, (expert + row * n) * noise) for n in (1, 4, 16)]
+        assert split_costs(link, times) == pytest.approx(steps)
+    # Times that grow faster than the rows leave nothing for the expert, which still costs something.
+    assert 0 < split_costs(link, [(1, 10.0), (4, 60.0), (16, 400.0)])[0] < 1e-3
+
+
+def _snapshot_runner(slots, *, packed=True):
+    """A runner with two recurrent layers and the allocator's sizes, without a device."""
     from hipengine.runtime.nemochonk_device import DeviceAllocator, NemochonkDeviceRunner
 
     runner = object.__new__(NemochonkDeviceRunner)
     runner.spec = SimpleNamespace(gdp_conv_kernel=4, gdp_conv_dim=32, gdp_v_heads=2,
                                   gdp_v_head_dim=8, gdp_qk_head_dim=16)
     runner.max_snapshot_tokens = 8
-    freed = []
-    runner.allocator = DeviceAllocator(SimpleNamespace(malloc=lambda n: 4096, free=freed.append,
+    runner._packed_router = packed
+    runner._snapshot_tables = runner._snapshot_rows = 0
+    runner._saved = {}
+    runner._state_slots = [{'gdp': {1: (1000 * i + 100, 1000 * i + 200), 3: (1000 * i + 300, 1000 * i + 400)}}
+                           for i in range(slots)]
+    runner.state = runner._state_slots[0]
+    runner.freed = []
+    runner.allocator = DeviceAllocator(SimpleNamespace(malloc=lambda n: 1 << 20, free=runner.freed.append,
                                                         memset=lambda *args: None))
-    state = {'gdp': {1: (100, 200, 0, 0), 3: (300, 400, 0, 0)}}
+    return runner
+
+
+def test_a_failed_snapshot_upload_can_be_retried():
+    runner = _snapshot_runner(2)
 
     def fail(ptr, rows):
         raise RuntimeError('table copy failed')
 
     runner._memcpy_h2d = fail
     with pytest.raises(RuntimeError, match='table copy failed'):
-        runner._ensure_snapshots(state)
-    assert freed == [4096] and not runner.allocator.total_bytes
-    assert 'gdp_table' not in state and state['gdp'][1] == (100, 200, 0, 0)
+        runner._make_room_for_snapshots(3)
+    assert runner.freed == [1 << 20] and not runner.allocator.total_bytes and not runner._snapshot_rows
     tables = []
     runner._memcpy_h2d = lambda ptr, rows: tables.append(rows.tolist())
-    runner._ensure_snapshots(state)
-    runner._ensure_snapshots(state)
-    assert tables == [[list(row) for row in state['gdp'].values()]]
-    assert state['gdp_table'] == 4096
-    assert state['gdp'][1][3] + 8 * 2 * 8 * 16 * 4 == state['gdp'][3][2]
-    assert state['gdp'][3][3] + 8 * 2 * 8 * 16 * 4 == 4096 + runner.allocator.total_bytes
+    runner._make_room_for_snapshots(3)
+    runner._make_room_for_snapshots(8)
+    assert len(tables) == 1 and runner._snapshot_rows == 8
+
+
+@pytest.mark.parametrize("slots, packed, rows", [(1, True, 8), (8, True, 8), (1, False, 8), (3, False, 24), (8, False, 32)])
+def test_slots_share_the_snapshots_of_one_pass(slots, packed, rows):
+    """Each layer's rows follow each other, and the whole is one allocation that grows when a pass needs more."""
+    runner = _snapshot_runner(slots, packed=packed)
+    tables = []
+    runner._memcpy_h2d = lambda ptr, table: tables.append((ptr, table.tolist()))
+    conv, state = 3 * 32 * 2, 2 * 8 * 16 * 4
+    for wanted, held in ((2, rows), (rows, rows), (rows + 1, rows + 1)):
+        runner._make_room_for_snapshots(wanted)
+        base, table = tables[-1]
+        assert runner._snapshot_rows == held
+        assert [[row[:2] for row in slot] for slot in table] == [
+            [list(own) for own in slot['gdp'].values()] for slot in runner._state_slots]
+        first = base + slots * 2 * 4 * 8
+        for i, block in enumerate((1, 3)):
+            start = first + i * held * (conv + state)
+            assert all(slot[i][2:] == [start, start + held * conv] for slot in table)
+            assert runner._snapshots_from(block, held - 1) == (
+                start + (held - 1) * conv, start + held * conv + (held - 1) * state)
+        assert runner.allocator.total_bytes == slots * 2 * 4 * 8 + 2 * held * (conv + state)
+    assert len(tables) == 2 and runner.freed == [1 << 20]
+
+
+def test_only_the_states_of_the_last_pass_can_be_restored():
+    runner = _snapshot_runner(3)
+    runner._memcpy_h2d = lambda ptr, table: None
+    restored = []
+    runner.glue = SimpleNamespace(gdp_restore=lambda *args: restored.append(args))
+    with pytest.raises(ValueError, match="saved 0 GDP snapshots of slot 0, not 1"):
+        runner.restore_gdp_snapshot(1)
+    runner._make_room_for_snapshots(5)
+    runner._saved = {0: (0, 2), 2: (2, 3)}
+    runner.restore_gdp_snapshot(2, slot=0)
+    runner.restore_gdp_snapshot(3, slot=2)
+    assert [(table - (1 << 20), index) for table, _layers, index, *_ in restored] == [(0, 1), (2 * 2 * 4 * 8, 4)]
+    for slot, accepted in ((0, 3), (1, 1), (2, 4)):
+        with pytest.raises(ValueError, match=f"of slot {slot}, not {accepted}"):
+            runner.restore_gdp_snapshot(accepted, slot=slot)
+    assert len(restored) == 2
 
 
 class Runtime:
@@ -199,6 +262,41 @@ def test_host_memory_bounds_the_spill_but_not_below_the_shortfall(host, cold):
     assert tier.slots >= 10
 
 
+@pytest.mark.parametrize('budget', [0, 40, 130, 270, 279])
+def test_pool_grows_by_the_prompt_arrays_it_holds(budget):
+    from hipengine.runtime.nemochonk_residency import LEAST_SLOTS, _place, _tails
+
+    bank, experts, blocks = 17 << 19, 256, list(range(28))
+    batches = [{'a': 5 << 20, 'b': 3 << 20, 'c': 4097, 'd': 1}, {'a': 1 << 20, 'e': 9000}]
+    room, saved = budget * bank // 10, 8 << 20
+    plain, tier = ExpertResidency(Runtime()), ExpertResidency(Runtime())
+    plain.plan(blocks, bank_bytes=bank, budget=room, experts=experts, top_k=10)
+    tier.plan(blocks, bank_bytes=bank, budget=room, experts=experts, top_k=10, batches=batches, saved=saved)
+    if not tier.lent:
+        assert (tier.slots, tier.cold) == (plain.slots, plain.cold)
+        assert budget == 0  # the pool would have no slots of its own
+        return
+    assert tier.slots >= tier.lent + LEAST_SLOTS
+    device = lambda t: (len(blocks) - len(t.cold)) * experts + t.slots
+    assert device(plain) < device(tier) <= len(blocks) * experts
+    used = (len(blocks) - len(tier.cold)) * bank + tier.slots * (bank // experts + 8)
+    assert used + tier._state_bytes(len(blocks) * experts, 0) <= room + saved
+    width = bank // experts * 8 // 17
+    tails = _tails(4096, width, tier.slots, tier.lent)
+    for arrays in batches:
+        places = _place(arrays, tails)
+        taken = sorted((at, at + arrays[name]) for name, at in places.items())
+        assert all(a[1] <= b[0] for a, b in zip(taken, taken[1:]))
+        for start, end in taken:
+            assert start % 4096 == 0 and any(at <= start and end <= at + size for at, size in tails)
+
+
+def test_no_lending_while_every_expert_has_a_place():
+    tier = ExpertResidency(Runtime())
+    tier.plan([1, 2], bank_bytes=1 << 20, budget=2 << 20, experts=256, batches=[{'a': 1 << 18}], saved=1 << 18)
+    assert not tier.cold and not tier.slots and not tier.lent
+
+
 def test_no_pool_when_one_token_does_not_fit():
     tier = ExpertResidency(Runtime())
     for budget in (-1, 0, 2000):
@@ -218,11 +316,12 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     ws = dict(router_ids=100, router_weights=200, grouped_hidden=300,
               grouped_accum=400, routed_in=500)
     calls = []
-    glue = SimpleNamespace(stream=0, promote_experts=lambda *a: calls.append(('copy', a[0], a[6], a[8])),
+    glue = SimpleNamespace(stream=0, promote_experts=lambda *a, **_: calls.append(('copy', a[0], a[6], a[8])),
                            mxfp4_grouped_relu2=lambda *a: calls.append(('up', *a)),
                            mxfp4_grouped_accum=lambda *a: calls.append(('down', *a)))
-    weights = SimpleNamespace(residency=tier)
-    assert _stage_grouped_experts(weights, 3, ws, glue, rows, 2, 32, 64, 7.) == (rows > 10)
+    spec = SimpleNamespace(expert_latent_dim=32, expert_hidden_dim=64, num_experts_per_tok=2, activation_clamp_scale=7.)
+    weights = SimpleNamespace(residency=tier, spec=spec)
+    assert _stage_grouped_experts(weights, 3, ws, glue, rows) == (rows > 10)
     expected = []
     if rows > 10:
         for start in range(0, rows, 10):
@@ -234,7 +333,7 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
                               count, 2, 64, 32)])
     assert calls == expected
     glue.stream = 1
-    assert not _stage_grouped_experts(weights, 3, ws, glue, rows, 2, 32, 64, 7.)
+    assert not _stage_grouped_experts(weights, 3, ws, glue, rows)
     assert calls == expected
 
 
@@ -247,7 +346,7 @@ def test_failed_promotion_disables_the_shared_pool():
     tier.caches = {3: (0, src), 4: (8, src)}
     weights = SimpleNamespace(ptr=lambda key: 42)
 
-    def fail(*args):
+    def fail(*args, **_):
         raise RuntimeError('copy launch failed')
 
     glue = SimpleNamespace(stream=0, promote_experts=fail)
@@ -264,10 +363,10 @@ def test_sorted_batches_cover_pooled_and_host_experts():
     weights = SimpleNamespace(ptr=lambda key: 42)
     calls = []
     glue = SimpleNamespace(stream=0, split_chunks=lambda *a: calls.append(a))
-    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((42,) * 4, 10),)
+    assert list(tier.sorted_banks(weights, 4, ws, 7, glue)) == [((42,) * 4, 10)]
     tier.caches, tier.state, tier.pool = {4: (8, (1, 2, 3, 4))}, 100, (5, 6, 7, 8)
     tier._pool_valid = True
-    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((5, 6, 7, 8), 12), ((42,) * 4, 13))
+    assert list(tier.sorted_banks(weights, 4, ws, 7, glue)) == [((5, 6, 7, 8), 12), ((42,) * 4, 13)]
     assert calls == [(10, 11, 100 + 4 * 9, 12, 13, 7)]
 
 
@@ -376,7 +475,7 @@ def test_demotion_does_not_revive_an_invalidated_promotion_pool():
     tier.experts = 2
     tier._next_cache_base = 2
 
-    def fail(*args):
+    def fail(*args, **_):
         raise RuntimeError('copy launch failed')
 
     glue = SimpleNamespace(stream=0, promote_experts=fail)

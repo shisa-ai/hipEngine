@@ -142,7 +142,7 @@ def test_packed_head_matches_the_unpacked_product(case, rows):
 
     runner, _, _ = case
     weights, runtime, spec = runner.weights, runner.runtime, runner.spec
-    assert weights.packed_head and not runner._lm_head_screen_enabled
+    assert weights.packed_head and runner._screen is None
     x = np.random.default_rng(rows).standard_normal((rows, spec.hidden_size)).astype("<f4")
     x = (x.view("<u4") >> 16).astype("<u2")
     y = np.empty((rows, spec.vocab_size), "<f4")

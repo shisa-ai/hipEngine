@@ -21,23 +21,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
-    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
-    plan_runtime, pool_page_count,
+    CPU_PATIENCE, KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
+    RUNTIME_FLOOR, plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
-from hipengine.kernels.hip_gfx1100.linear.lm_head import (
-    lm_head_argmax_stage1_blocks,
-    w8a16_lm_head_argmax_rows_bf16,
-)
+from hipengine.generation.row_scores import RowScores
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
     w8a16_prefill_wmma128_out_bf16,
@@ -62,6 +60,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_prefill_bf16_wmma_out_bf16,
     dense_prefill_bf16_wmma_out_bf16_m64,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, HeadSketch, ScreenedHead
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
 from hipengine.kernels.hip_gfx1151.nemochonk_lowp import (
     build_nemochonk_lowp,
@@ -118,11 +117,17 @@ NEMO_SORTED_MOE_EXACT_CHUNK_ROWS = 16
 NEMO_SORTED_MOE_WMMA_CHUNK_ROWS = 64
 NEMO_SORTED_MOE_PANEL_CHUNK_ROWS = 128
 NEMO_DEDUP_MOE_MAX_TOKENS = 8
+# Largest prompt batch while experts are in host memory.
+_OFFLOAD_PROMPT_TOKENS = 8192
 
 
-def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidden, clamp):
-    """Run oversized grouped routes in cache-sized slices on the owning stream."""
-    tier = weights.residency
+def _stage_grouped_experts(weights, block, ws, glue, tokens):
+    """Run grouped routes beside the CPU, or oversized ones in cache-sized slices on the owning stream."""
+    tier, spec = weights.residency, weights.spec
+    latent, hidden, top_k = spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
+    if tier.split_batch(block, ws, glue):
+        tier.add_sums(_run_grouped_experts(glue, ws, tier.pool, tokens, spec), glue)
+        return True
     if block not in tier.caches or glue.stream or tokens * top_k <= tier.limit:
         return False
     step = tier.limit // top_k
@@ -137,52 +142,22 @@ def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidd
         # before the next promotion can evict any of their weights.
         w1, s1, w2, s2 = tier.banks(weights, block, ids, count * top_k, glue)
         glue.mxfp4_grouped_relu2(ws['routed_in'] + start * latent * 2, w1, s1, ids,
-                                mid, count, top_k, latent, hidden, clamp)
+                                mid, count, top_k, latent, hidden, spec.activation_clamp_scale)
         glue.mxfp4_grouped_accum(mid, w2, s2, ids, ws['router_weights'] + pair * 4,
                                 ws['grouped_accum'] + pair * latent * 4,
                                 count, top_k, hidden, latent)
     return True
 
 
-def _run_mxfp4_dedup_small(
-    glue: Any,
-    ws: dict[str, int],
-    bank_w1: int,
-    bank_s1: int,
-    bank_w2: int,
-    bank_s2: int,
-    tokens: int,
-    top_k: int,
-    latent: int,
-    expert_hidden: int,
-    clamp_scale: float,
-) -> None:
-    """Group small verification batches by expert and reuse decoded weights."""
-
-    pairs = tokens * top_k
-    glue.mxfp4_dedup_relu2(
-        ws["routed_in"],
-        bank_w1,
-        bank_s1,
-        ws["router_ids"],
-        ws["pair_hidden"],
-        pairs,
-        top_k,
-        latent,
-        expert_hidden,
-        clamp_scale,
-    )
-    glue.mxfp4_dedup_accum(
-        ws["pair_hidden"],
-        bank_w2,
-        bank_s2,
-        ws["router_ids"],
-        ws["router_weights"],
-        ws["pair_accum"],
-        pairs,
-        expert_hidden,
-        latent,
-    )
+def _run_grouped_experts(glue, ws, bank, tokens: int, spec) -> int:
+    """Run a small batch's experts in routing order. Returns where their weighted outputs are."""
+    w1, s1, w2, s2 = bank
+    latent, hidden, top_k = spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
+    glue.mxfp4_grouped_relu2(ws["routed_in"], w1, s1, ws["router_ids"], ws["grouped_hidden"],
+                             tokens, top_k, latent, hidden, spec.activation_clamp_scale)
+    glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
+                             ws["grouped_accum"], tokens, top_k, hidden, latent)
+    return ws["grouped_accum"]
 
 
 def _run_sorted_experts(runner, block, tokens, top_k, latent, expert_hidden) -> None:
@@ -198,31 +173,122 @@ def _run_sorted_experts(runner, block, tokens, top_k, latent, expert_hidden) -> 
     max_chunks = max(
         1, spec.num_experts + (pairs + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS - 1) // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
     )
-    parts = weights.residency.sorted_banks(weights, block, ws, pairs, glue)
-    for (w1, s1, _, _), experts in parts:
+    for (w1, s1, w2, s2), experts in weights.residency.sorted_banks(
+            weights, block, ws, pairs, glue, exact=exact):
         chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
         if exact:
             glue.sorted_mxfp4_relu2(
                 ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks,
                 ws["pair_hidden"], latent, expert_hidden, spec.activation_clamp_scale,
             )
-        else:
-            glue.sorted_mxfp4_panel_relu2(
-                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks, ws["moe_activation"],
-                ws["pair_hidden"], latent, expert_hidden, pairs, max_chunks,
-            )
-    for (_, _, w2, s2), experts in parts:
-        chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
-        if exact:
             glue.sorted_mxfp4_accum(
                 ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
                 ws["pair_accum"], expert_hidden, latent,
             )
         else:
+            glue.sorted_mxfp4_panel_relu2(
+                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks, ws["moe_activation"],
+                ws["pair_hidden"], latent, expert_hidden, pairs, max_chunks,
+            )
             glue.sorted_mxfp4_panel_accum(
                 ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
                 ws["pair_accum"], expert_hidden, latent, pairs, max_chunks,
             )
+    weights.residency.add_sums(ws["pair_accum"], glue)
+
+
+def _target_batch_arrays(spec: NemochonkSpec, tokens: int) -> dict[str, int]:
+    """Bytes of the arrays that the target needs for one batch and nothing reads after it."""
+    hidden, latent, pairs = spec.hidden_size, spec.expert_latent_dim, tokens * spec.num_experts_per_tok
+    gdp_out, gdp_conv = spec.gdp_output_dim, spec.gdp_conv_dim
+    halves = {
+        **dict.fromkeys(("embed", "normed", "shortcut_normed", "ffn_input", "update", "ffn_update",
+                         "routed_update", "idx_q_input"), hidden),
+        **dict.fromkeys(("streams_a", "streams_b"), hidden * spec.num_residual_streams),
+        "gdp_in": gdp_conv + gdp_out,
+        "gdp_conv": gdp_conv,
+        **dict.fromkeys(("gdp_gate", "gdp_core", "gdp_gated"), gdp_out),
+        "decay_beta": spec.gdp_v_heads + spec.gdp_v_heads * spec.gdp_num_householder,
+        "qkv": spec.q_width + 2 * spec.kv_width,
+        **dict.fromkeys(("q", "attn_out"), spec.q_width),
+        **dict.fromkeys(("k", "v"), spec.kv_width),
+        "ffn_hidden": max(spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts),
+        **dict.fromkeys(("routed_in", "routed_latent", "routed_latent_norm"), latent),
+        "idx_q": spec.index_n_heads * spec.index_head_dim,
+        "idx_wk_weights": spec.index_head_dim + spec.index_n_heads,
+        **dict.fromkeys(("idx_k_raw", "idx_k"), spec.index_head_dim),
+        "idx_weights": spec.index_n_heads,
+    }
+    return {
+        **{name: tokens * width * 2 for name, width in halves.items()},
+        "router_logits": tokens * spec.num_experts * 4,
+        "indices": tokens * spec.index_topk * 4,
+        "pair_hidden": pairs * spec.expert_hidden_dim * 2,
+        "pair_accum": pairs * latent * 4,
+        # Chunks: one for each expert, and more for those with many rows.
+        **dict.fromkeys(_PAIR_ARRAYS, (pairs + spec.num_experts) * 4),
+    }
+
+
+def _draft_batch_arrays(spec: NemochonkSpec, tokens: int) -> dict[str, int]:
+    """The same for the draft head."""
+    mtp, hidden, latent = spec.mtp, spec.hidden_size, spec.expert_latent_dim
+    pairs = tokens * spec.num_experts_per_tok
+    halves = {
+        **dict.fromkeys(("embed", "norm_e", "norm_h", "target_hidden", "x", "normed", "attn_update", "residual",
+                         "normed_ffn", "shortcut_normed", "routed_update", "shared_update", "ffn_out",
+                         "idx_q_input"), hidden),
+        "concat": 2 * hidden,
+        "qkv": spec.q_width + 2 * spec.kv_width,
+        **dict.fromkeys(("q", "attn_out"), spec.q_width),
+        **dict.fromkeys(("k", "v"), spec.kv_width),
+        "ffn_hidden": max(spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts),
+        **dict.fromkeys(("routed_in", "routed_latent", "routed_latent_norm"), latent),
+        "idx_q": mtp.dsa_n_heads * mtp.dsa_head_dim,
+        "idx_wk_weights": mtp.dsa_head_dim + mtp.dsa_n_heads,
+        **dict.fromkeys(("idx_k_raw", "idx_k"), mtp.dsa_head_dim),
+        "idx_weights": mtp.dsa_n_heads,
+    }
+    return {
+        **{name: tokens * width * 2 for name, width in halves.items()},
+        "router_logits": tokens * spec.num_experts * 4,
+        "indices": tokens * mtp.dsa_topk * 4,
+        "pair_hidden": pairs * spec.expert_hidden_dim * 2,
+        "pair_accum": pairs * latent * 4,
+        # Chunks: one for each expert, and more for those with many rows.
+        **dict.fromkeys(_PAIR_ARRAYS, (pairs + spec.num_experts) * 4),
+    }
+
+
+_PAIR_ARRAYS = (
+    "router_ids", "router_weights", "sorted_tokens", "sorted_weights", "sorted_orig",
+    "chunk_expert", "chunk_start", "chunk_rows", "chunk_pooled", "chunk_host",
+)
+
+
+def _allocate_batch_arrays(runner: Any, arrays: Callable[[NemochonkSpec, int], dict[str, int]]) -> None:
+    """Add the arrays that a batch needs only while it runs to ``runner.ws``.
+
+    If the expert pool lends memory, those of large batches lie in slots that
+    hold experts at other times, and small batches have arrays of their own.
+    """
+    size, lent = runner.GROUPED_MAX_TOKENS, {}
+    while size < runner.max_tokens:
+        size = min(2 * size, runner.max_tokens)
+        lent[size] = runner.weights.residency.lend(arrays(runner.spec, size))
+    small = runner.max_tokens if None in lent.values() else min(runner.GROUPED_MAX_TOKENS, runner.max_tokens)
+    own = {name: runner.allocator.alloc(max(1, size)) for name, size in arrays(runner.spec, small).items()}
+    runner.ws.update(own)
+    # Largest batch -> its arrays, and the slots of the pool that they take.
+    runner._batch_arrays = {small: (own, 0)} if small == runner.max_tokens else {small: (own, 0), **lent}
+
+
+def _select_batch_arrays(runner: Any, tokens: int) -> None:
+    """Point ``runner.ws`` at the arrays for a batch of ``tokens``."""
+    if len(runner._batch_arrays) > 1:
+        arrays, slots = next(found for size, found in runner._batch_arrays.items() if tokens <= size)
+        runner.weights.residency.reclaim(slots, runner.glue)
+        runner.ws.update(arrays)
 
 
 def _reduce_moe_output(
@@ -928,13 +994,11 @@ class NemochonkDeviceWeights:
         self.host_f32: dict[str, np.ndarray] = {}
         self._reader = _ShardReader()
         self._lm_head_info: TensorInfo | None = None
-        self._w8_lm_head: tuple[int, int] | None = None
         self._lowp_lm_head: tuple[int, int, int] | None = None
         self.use_w8_trunk = bool(use_w8_trunk)
         self.use_lowp_trunk = bool(use_lowp_trunk)
         self._w8_by_bf16_ptr: dict[int, tuple[int, int]] = {}
         self._lowp_by_bf16_ptr: dict[int, tuple[int, int, int]] = {}
-        self.w8_lm_head_seconds = 0.0
         self.lowp_lm_head_seconds = 0.0
         self.w8_trunk_seconds = 0.0
         self.lowp_trunk_seconds = 0.0
@@ -1259,10 +1323,11 @@ class NemochonkDeviceWeights:
             # Two 4-bit projections with one byte of scale per 32 elements.
             bank = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim * 17 // 16
             free, _ = self.runtime.mem_get_info()
-            reserve = max(2 * bank, 11 << 29)
+            reserve = max(2 * bank, RUNTIME_FLOOR)
             if self._context_length is not None:
                 self.runtime_plan = _plan_resident_state(
                     spec, context=self._context_length, slots=self._state_slots,
+                    pass_rows=NEMO_DEDUP_MOE_MAX_TOKENS if self.use_lowp_trunk else NemochonkDeviceRunner.MAX_LOGIT_ROWS,
                     pool_bytes=self._kv_pool_bytes, prefix_contexts=self._prefix_contexts,
                     bank_bytes=bank, spare=free - len(blocks) * bank - embed_bytes,
                 )
@@ -1270,11 +1335,23 @@ class NemochonkDeviceWeights:
             # A prompt token reads one embedding row, so when the experts and the
             # table do not both fit, the table is the cheaper one to keep in RAM.
             embed_mapped = free - reserve < len(blocks) * bank + embed_bytes
+            context = self._context_length or _OFFLOAD_PROMPT_TOKENS
+            rows = min(context, _OFFLOAD_PROMPT_TOKENS)
+            grouped = NemochonkDeviceRunner.GROUPED_MAX_TOKENS
+            batches = []
+            if rows > grouped:
+                batches.append(_target_batch_arrays(spec, rows))
+                if spec.mtp is not None:
+                    batches.append(_draft_batch_arrays(spec, min(context, NemochonkMTPDeviceRunner.MAX_PREFILL_TOKENS)))
             self.residency.plan(
-                blocks, bank_bytes=bank, budget=free - reserve,
+                blocks, bank_bytes=bank, budget=free - reserve, batches=batches,
+                saved=sum(batches[0].values()) - sum(_target_batch_arrays(spec, grouped).values()) if batches else 0,
                 experts=spec.num_experts, top_k=spec.num_experts_per_tok,
                 host_budget=None if (host := host_expert_budget()) is None else host - embed_bytes,
             )
+            plane = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim // 2
+            self.residency.allocate_ahead(
+                [plane, plane // 16] * 2 * len(self.residency.cold) + [embed_bytes] * embed_mapped)
             for b in blocks:
                 self._upload_expert_banks(
                     f"b{b}", expert_entries.get(b, {}), f"block {b}", mapped=b in self.residency.cold
@@ -1282,10 +1359,10 @@ class NemochonkDeviceWeights:
             self.residency.enable(self)
             logging.getLogger('hipengine.residency').info(
                 'NemoChonk: %d/%d expert banks on host (%.2f GiB), embedding=%s, '
-                '%d GPU expert slots (%.2f GiB), runtime reserve=%.2f GiB',
+                '%d GPU expert slots (%.2f GiB, %d of them lent to prompts), runtime reserve=%.2f GiB',
                 len(self.residency.cold), len(blocks), len(self.residency.cold) * bank / 2**30,
                 'host' if embed_mapped else 'GPU', self.residency.slots,
-                self.residency.slots * bank / spec.num_experts / 2**30, reserve / 2**30,
+                self.residency.slots * bank / spec.num_experts / 2**30, self.residency.lent, reserve / 2**30,
             )
         if embed.dtype != "BF16":
             raise NemochonkDeviceError(f"{embed.name} expected BF16, checkpoint has {embed.dtype}")
@@ -1424,9 +1501,9 @@ class NemochonkDeviceWeights:
                 self._reader.copy_to_device(
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
-        # W1 and W2 are consumed by strip-major panel/decode/exact kernels;
-        # repack each bank once at load so every K strip is read as one
-        # coalesced 16B block per output row.  Peak extra memory is one
+        # The kernels read both matrices in strips of 32 columns: w1 as 16
+        # bytes for each row, w2 column by column so that they can skip the
+        # columns of zeros.  Repack each bank once.  Peak extra memory is one
         # projection's bank; the row-major allocation is released immediately
         # after the repack.
         from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
@@ -1439,13 +1516,14 @@ class NemochonkDeviceWeights:
     def _repack_expert_bank(
         self, glue: Any, key: str, count: int, rows: int, cols: int, *, mapped: bool = False
     ) -> None:
-        """Replace the uploaded row-major bank ``key`` (``cols`` bytes a row) with its strip-major form."""
+        """Replace the uploaded row-major bank ``key`` (``cols`` bytes a row) with the form the kernels read."""
         weight_ptr, scale_ptr = self.ptrs[key], self.ptrs[f"{key}_scale"]
         weight_bytes, scale_bytes = count * rows * cols, count * rows * (cols // 16)
         allocate = self.residency.mapped if mapped else self.allocator.alloc
         packed_weight = allocate(weight_bytes)
         packed_scale = allocate(scale_bytes)
-        glue.repack_mxfp4_weights(weight_ptr, scale_ptr, packed_weight, packed_scale, count, rows, cols * 2)
+        glue.repack_mxfp4_weights(weight_ptr, scale_ptr, packed_weight, packed_scale, count, rows, cols * 2,
+                                  by_column=key.endswith("expert_w2"))
         self.runtime.stream_synchronize(0)
         self.allocator.free(weight_ptr)
         self.allocator.free(scale_ptr)
@@ -1647,6 +1725,16 @@ class NemochonkDeviceWeights:
 
     # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
     packed_head = False
+    _head_sketch: HeadSketch | None = None
+
+    def head_sketch(self) -> HeadSketch | None:
+        """Two signs per weight of the output head, made for the first user. None without kernels for that head."""
+        if self._head_sketch is None and not self.packed_head and self.spec.hidden_size <= 4096:
+            self._head_sketch = HeadSketch(
+                self.ptr("lm_head"), quant="bf16", features=self.spec.hidden_size,
+                vocabulary=self.spec.vocab_size, runtime=self.runtime,
+            )
+        return self._head_sketch
 
     def packed_product(self, x, weight, out, rows, in_features, out_features, *, exact_arithmetic=False) -> bool:
         """Multiply by a packed matrix if present. Exact checks use the decode reduction order."""
@@ -1665,62 +1753,12 @@ class NemochonkDeviceWeights:
 
     def reserve(self, max_tokens: int) -> int:
         """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
-        # Offload keeps 8K-token prompt calls inside the 5.5 GiB runtime reserve:
-        # scratch is ~3.6 GiB at 8192 rows, leaving room for the KV pool and MTP.
-        return min(max_tokens, 8192) if self.residency.cold else max_tokens
+        # Offload keeps prompt calls inside the 5 GiB runtime reserve: scratch is
+        # 3.4 GiB at 8192 rows, of which the expert pool holds 2.7 GiB if it can.
+        return min(max_tokens, _OFFLOAD_PROMPT_TOKENS) if self.residency.cold else max_tokens
 
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
-
-    def ensure_w8_lm_head(self, *, chunk_rows: int = 4096) -> tuple[int, int]:
-        """Build a resident W8A16 copy of the LM head for MTP draft argmax.
-
-        The target verifier keeps using the BF16 LM head; only draft candidates
-        come from this quantized copy, so target output quality is unchanged.
-        """
-
-        if self._w8_lm_head is not None:
-            return self._w8_lm_head
-        from hipengine.quant.w8a16 import quantize_w8a16_per_output
-
-        spec = self.spec
-        info = self._lm_head_info
-        vocab = int(spec.vocab_size)
-        hidden = int(spec.hidden_size)
-        if info is None or info.dtype != "BF16" or tuple(_tensor_shape(info)) != (vocab, hidden):
-            raise NemochonkDeviceError(
-                "W8A16 draft LM head requires a BF16 lm_head.weight source"
-            )
-        if chunk_rows <= 0:
-            raise ValueError("chunk_rows must be positive")
-        started = time.perf_counter()
-        weight_ptr = self._alloc("lm_head_w8", vocab * hidden)
-        scale_ptr = self._alloc("lm_head_w8_scale", vocab * 4)
-        reader = _ShardReader()
-        try:
-            for start in range(0, vocab, chunk_rows):
-                end = min(vocab, start + chunk_rows)
-                rows = end - start
-                raw = reader.read_chunk(info, start * hidden * 2, rows * hidden * 2)
-                bits = np.frombuffer(raw, dtype=np.uint16).reshape(rows, hidden)
-                packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
-                self.runtime.memcpy(
-                    weight_ptr + start * hidden,
-                    packed.qweight.ctypes.data,
-                    packed.qweight.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
-                self.runtime.memcpy(
-                    scale_ptr + start * 4,
-                    packed.scales.ctypes.data,
-                    packed.scales.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
-        finally:
-            reader.close()
-        self.w8_lm_head_seconds = time.perf_counter() - started
-        self._w8_lm_head = (weight_ptr, scale_ptr)
-        return self._w8_lm_head
 
     def _lm_head_chunks(self, step: int) -> Iterator[tuple[int, np.ndarray]]:
         """The output head's BF16 bits, ``step`` rows at a time."""
@@ -1805,11 +1843,13 @@ class NemochonkDeviceWeights:
         self._shutdown_quant_pool()
         self._reader.close()
         self.residency.close()
+        if self._head_sketch is not None:
+            self._head_sketch.close()
+            self._head_sketch = None
         self.allocator.free_all()
         self.ptrs.clear()
         self._w8_by_bf16_ptr.clear()
         self._lowp_by_bf16_ptr.clear()
-        self._w8_lm_head = None
         self._lowp_lm_head = None
 
 
@@ -1883,8 +1923,13 @@ def _gdp_sizes(spec: NemochonkSpec) -> tuple[int, int]:
             spec.gdp_v_heads * spec.gdp_v_head_dim * spec.gdp_qk_head_dim * 4)
 
 
-def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int]:
-    """Target and draft bytes per page, and recurrent bytes per slot including rollback."""
+def _snapshot_rows(slots: int, pass_rows: int) -> int:
+    """Rows whose recurrent states are kept: those of one verification pass, which has up to ``pass_rows``."""
+    return min(slots * _SNAPSHOT_TOKENS, pass_rows)
+
+
+def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int, int]:
+    """Target and draft bytes per page, recurrent bytes per slot, and of each row that can be rolled back."""
     flags = _resolve_fp8_flags(spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, None, None)
     target = _kv_bytes(spec, *flags)
     draft = 0
@@ -1893,19 +1938,18 @@ def _resident_state_bytes(spec: NemochonkSpec) -> tuple[int, int, int]:
         flags = _resolve_fp8_flags(mtp.dsa_fp8_indexer, mtp.dsa_fp8_kv_cache, None, None)
         draft = _kv_bytes(spec, *flags, draft=True)
     layers = sum(block.is_gdp for block in spec.blocks)
-    per_layer = sum(_gdp_sizes(spec))
-    if draft:
-        per_layer = per_layer * (1 + _SNAPSHOT_TOKENS) + 4 * 8
-    return target * KV_PAGE_SIZE, draft * KV_PAGE_SIZE, layers * per_layer
+    state = layers * sum(_gdp_sizes(spec))
+    table = layers * 4 * 8 if draft else 0
+    return target * KV_PAGE_SIZE, draft * KV_PAGE_SIZE, state + table, state if draft else 0
 
 
-def _plan_resident_state(spec, *, context, slots, pool_bytes, prefix_contexts, bank_bytes, spare):
-    target, draft, recurrent = _resident_state_bytes(spec)
+def _plan_resident_state(spec, *, context, slots, pass_rows, pool_bytes, prefix_contexts, bank_bytes, spare):
+    target, draft, recurrent, snapshot = _resident_state_bytes(spec)
     pages = (context + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
     tables = (4 * pages + 8) * (2 if draft else 1)
     return plan_runtime(
         context=context, slots=slots, target_page=target,
-        draft_page=draft, state_bytes=slots * (recurrent + tables),
+        draft_page=draft, state_bytes=slots * (recurrent + tables) + _snapshot_rows(slots, pass_rows) * snapshot,
         pool_bytes=pool_bytes, prefix_contexts=prefix_contexts, bank_bytes=bank_bytes, spare=spare,
     )
 
@@ -2328,6 +2372,7 @@ class NemochonkDeviceRunner:
         kv_pool_pages: int | None = None,
         kv_pool_bytes: int | None = None,
         kv_pool_contexts: int | None = None,
+        screened_head: bool = True,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -2372,6 +2417,13 @@ class NemochonkDeviceRunner:
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
         # Stream of the routed branch, and its two events.
         self._branch: tuple[Any, int, int] | None = None
+        # Finds greedy tokens without the full head, if that is BF16. Its bounds are statistical, so the
+        # strict profile goes without. ``_screened`` are the input rows of its last pass, and
+        # ``_near`` the lists of likely tokens that draws have read from it.
+        self._screened_head = bool(screened_head)
+        self._screen: ScreenedHead | None = None
+        self._screened = (0, 0)
+        self._near: list[Any] | None = None
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self._packed_router = weights.use_lowp_trunk and any(
             weights.lowp_for(weights.ptr(f"b{block.index}.gate_w")) is not None
@@ -2403,10 +2455,11 @@ class NemochonkDeviceRunner:
             self.close()
             raise
         kv = self.kv_store.pool_pages * self.kv_page_size * self._kv_bytes_per_token()
+        sketch, screen = (0, 0) if self._screen is None else (self._screen.sketch.nbytes, self._screen.nbytes)
         logging.getLogger('hipengine.residency').info(
             'NemoChonk GPU: weights including expert pool=%.2f GiB, workspace=%.2f GiB, '
             'target KV=%.2f GiB, recurrent state and page tables=%.2f MiB (%d slots)',
-            weights.allocator.total_bytes / 2**30, workspace / 2**30, kv / 2**30,
+            (weights.allocator.total_bytes + sketch) / 2**30, (workspace + screen) / 2**30, kv / 2**30,
             (self.allocator.total_bytes - workspace - kv) / 2**20, self.state_slots,
         )
 
@@ -2431,64 +2484,13 @@ class NemochonkDeviceRunner:
         self.ws: dict[str, int] = {}
         t = self.max_tokens
         hidden = spec.hidden_size
-        streams = spec.num_residual_streams
-        q_width = spec.q_width
-        kv_width = spec.kv_width
-        gdp_out = spec.gdp_output_dim
-        gdp_conv = spec.gdp_conv_dim
-        gdp_in = gdp_conv + gdp_out
         latent = spec.expert_latent_dim
         expert_hidden = spec.expert_hidden_dim
-        max_ffn = max(
-            spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts
-        )
-        idx_width = spec.index_n_heads * spec.index_head_dim
-        idx_wk = spec.index_head_dim + spec.index_n_heads
-        decay_beta = spec.gdp_v_heads + spec.gdp_v_heads * spec.gdp_num_householder
 
         self._alloc_i32("ids", t)
-        self._alloc_bf16("embed", t * hidden)
-        self._alloc_bf16("streams_a", t * hidden * streams)
-        self._alloc_bf16("streams_b", t * hidden * streams)
-        self._alloc_bf16("normed", t * hidden)
-        self._alloc_bf16("shortcut_normed", t * hidden)
-        self._alloc_bf16("ffn_input", t * hidden)
-        self._alloc_bf16("update", t * hidden)
-        self._alloc_bf16("ffn_update", t * hidden)
-        self._alloc_bf16("routed_update", t * hidden)
         self._alloc_bf16("final_hidden", t * hidden)
         self._alloc_bf16("lm_rows", self.MAX_LOGIT_ROWS * hidden)
-        self._alloc_bf16("gdp_in", t * gdp_in)
-        self._alloc_bf16("gdp_conv", t * gdp_conv)
-        self._alloc_bf16("gdp_gate", t * gdp_out)
-        self._alloc_bf16("gdp_core", t * gdp_out)
-        self._alloc_bf16("gdp_gated", t * gdp_out)
-        self._alloc_bf16("decay_beta", t * decay_beta)
-        self._alloc_bf16("qkv", t * (q_width + 2 * kv_width))
-        self._alloc_bf16("q", t * q_width)
-        self._alloc_bf16("k", t * kv_width)
-        self._alloc_bf16("v", t * kv_width)
-        self._alloc_bf16("attn_out", t * q_width)
-        self._alloc_bf16("ffn_hidden", t * max_ffn)
-        self._alloc_bf16("routed_in", t * latent)
-        self._alloc_bf16("routed_latent", t * latent)
-        self._alloc_bf16("routed_latent_norm", t * latent)
-        max_pairs = t * spec.num_experts_per_tok
-        self._alloc_f32("pair_accum", max_pairs * latent)
-        self._alloc_bf16("pair_hidden", max_pairs * expert_hidden)
-        self._alloc_f32("router_logits", t * spec.num_experts)
-        self._alloc_i32("router_ids", max_pairs)
-        self._alloc_f32("router_weights", max_pairs)
-        self._alloc_i32("sorted_tokens", max_pairs)
-        self._alloc_f32("sorted_weights", max_pairs)
-        self._alloc_i32("sorted_orig", max_pairs)
         self._alloc_i32("expert_offsets", spec.num_experts + 1)
-        self._alloc_i32("chunk_expert", max_pairs)
-        self._alloc_i32("chunk_start", max_pairs)
-        self._alloc_i32("chunk_rows", max_pairs)
-        if self.weights.residency.caches:
-            self._alloc_i32("chunk_pooled", max_pairs)
-            self._alloc_i32("chunk_host", max_pairs)
         self._alloc_i32("chunk_count", 1)
         grouped_t = self.GROUPED_MAX_TOKENS
         self._alloc_bf16(
@@ -2498,13 +2500,6 @@ class NemochonkDeviceRunner:
         self._alloc_f32(
             "grouped_accum", grouped_t * spec.num_experts_per_tok * latent
         )
-        self._alloc_bf16("idx_q_input", t * hidden)
-        self._alloc_bf16("idx_q", t * idx_width)
-        self._alloc_bf16("idx_wk_weights", t * idx_wk)
-        self._alloc_bf16("idx_k_raw", t * spec.index_head_dim)
-        self._alloc_bf16("idx_k", t * spec.index_head_dim)
-        self._alloc_bf16("idx_weights", t * spec.index_n_heads)
-        self._alloc_i32("indices", t * spec.index_topk)
         logit_rows = self.MAX_LOGIT_ROWS
         self._alloc_f32("logits", logit_rows * spec.vocab_size)
         max_score_rows = max(
@@ -2538,38 +2533,15 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
-        self._lm_head_screen_enabled = (
-            hidden % 32 == 0 and spec.vocab_size > 0 and not self.weights.packed_head
-        )
-        if self._lm_head_screen_enabled:
-            screen_rows = min(logit_rows, 8)
-            shards = min(64, spec.vocab_size)
-            self.ws["screen_codes"] = self.allocator.alloc(
-                spec.vocab_size * hidden * 5 // 8
-            )
-            self.ws["screen_scales"] = self.allocator.alloc(
-                spec.vocab_size * (hidden // 32) * 2
-            )
-            self._alloc_f32("screen_radius", spec.vocab_size)
-            self._alloc_f32("screen_coarse", screen_rows * spec.vocab_size)
-            self._alloc_f32("screen_seed_scores", screen_rows * shards)
-            self._alloc_i32("screen_seed_ids", screen_rows * shards)
-            self._alloc_f32("screen_cutoff", screen_rows * 2)
-            self._alloc_i32("screen_seed_best", screen_rows)
-            self._alloc_i32("screen_survivors", screen_rows * spec.vocab_size)
-            self.glue.lm_head_screen_pack(
-                self.weights.ptr("lm_head"),
-                self.ws["screen_codes"],
-                self.ws["screen_scales"],
-                self.ws["screen_radius"],
-                spec.vocab_size,
-                hidden,
-            )
+        sketch = self.weights.head_sketch() if self._screened_head else None
+        if sketch is not None:
+            self._screen = ScreenedHead(sketch, min(logit_rows, SCREENED_HEAD_ROWS))
 
         self._alloc_bf16("moe_activation", 65536)
         self.glue.init_moe_activation(
             self.ws["moe_activation"], float(spec.activation_clamp_scale)
         )
+        _allocate_batch_arrays(self, _target_batch_arrays)
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
@@ -2585,29 +2557,41 @@ class NemochonkDeviceRunner:
             conv_bytes, state_bytes = _gdp_sizes(spec)
             conv_history = self.allocator.alloc(conv_bytes, zero=True)
             gdp_state = self.allocator.alloc(state_bytes, zero=True)
-            state["gdp"][block.index] = (conv_history, gdp_state, 0, 0)
+            state["gdp"][block.index] = (conv_history, gdp_state)
         return state
 
-    def _ensure_snapshots(self, state: dict[str, Any]) -> None:
-        """Allocate rollback storage on the first speculative write to this slot."""
-        layers = state['gdp']
-        if not layers or 'gdp_table' in state:
+    def _make_room_for_snapshots(self, rows: int) -> None:
+        """Storage for the recurrent states after each of ``rows`` rows, from the first pass that drafts.
+
+        All slots share it. A rollback follows its pass at once, so the states of one pass are enough.
+        """
+        slots = [list(state["gdp"].values()) for state in self._state_slots]
+        layers = len(slots[0])
+        if not layers or rows <= self._snapshot_rows:
             return
         conv, recurrent = _gdp_sizes(self.spec)
-        stride = self.max_snapshot_tokens * (conv + recurrent)
-        table_bytes = len(layers) * 4 * 8
-        # The kernels overwrite each saved row before it can be restored.
-        base = self.allocator.alloc(table_bytes + len(layers) * stride)
+        if self._snapshot_rows:
+            self.allocator.free(self._snapshot_tables)
+            self._snapshot_rows = 0
+        rows = max(rows, _snapshot_rows(len(slots), self.verification_rows))
+        table_bytes = len(slots) * layers * 4 * 8
+        base = self.allocator.alloc(table_bytes + layers * rows * (conv + recurrent))
         try:
-            entries = {}
-            for i, (block, (history, current, _, _)) in enumerate(layers.items()):
-                start = base + table_bytes + i * stride
-                entries[block] = (history, current, start, start + self.max_snapshot_tokens * conv)
-            self._memcpy_h2d(base, np.array(list(entries.values()), dtype=np.uint64))
+            places = [(start, start + rows * conv) for start in
+                      (base + table_bytes + i * rows * (conv + recurrent) for i in range(layers))]
+            self._memcpy_h2d(base, np.array(
+                [[own + place for own, place in zip(state, places, strict=True)] for state in slots], dtype=np.uint64))
         except BaseException:
             self.allocator.free(base)
             raise
-        state.update(gdp=entries, gdp_table=base)
+        self._snapshot_tables, self._snapshot_rows = base, rows
+        self._snapshots = dict(zip(self.state["gdp"], places, strict=True))
+
+    def _snapshots_from(self, block: int, row: int) -> tuple[int, int]:
+        """Where the states after a pass's ``row`` and later ones go."""
+        conv, recurrent = _gdp_sizes(self.spec)
+        history, state = self._snapshots[block]
+        return history + row * conv, state + row * recurrent
 
     def _kv_bytes_per_token(self) -> int:
         """Bytes of one position over all layers, as laid out by ``_NemochonkPagedKVStore.add_layer``."""
@@ -2616,6 +2600,11 @@ class NemochonkDeviceRunner:
     def _allocate_state(self) -> None:
         # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
         self.max_snapshot_tokens = _SNAPSHOT_TOKENS if self.spec.mtp is not None else 0
+        # Per slot and layer: the addresses of its state, then those of the snapshots, which all slots share.
+        self._snapshot_tables = self._snapshot_rows = 0
+        self._snapshots: dict[int, tuple[int, int]] = {}
+        # Slot -> its first row and how many it has in the last pass, if that saved them.
+        self._saved: dict[int, tuple[int, int]] = {}
         max_pages = (
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
@@ -2659,7 +2648,7 @@ class NemochonkDeviceRunner:
         state = self._state_slots[int(slot)]
         entries: list[tuple[int, int]] = []
         conv_bytes, state_bytes = _gdp_sizes(spec)
-        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
+        for conv_history, gdp_state in state["gdp"].values():
             entries.append((conv_history, conv_bytes))
             entries.append((gdp_state, state_bytes))
         return entries
@@ -2667,7 +2656,7 @@ class NemochonkDeviceRunner:
     # -- lifecycle ---------------------------------------------------------
     def reset_slot(self, slot: int = 0) -> None:
         state = self._state_slots[int(slot)]
-        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
+        for conv_history, gdp_state in state["gdp"].values():
             self.runtime.memset(
                 conv_history, 0, (self.spec.gdp_conv_kernel - 1) * self.spec.gdp_conv_dim * 2
             )
@@ -2680,6 +2669,7 @@ class NemochonkDeviceRunner:
                 * 4,
             )
         self.kv_store.reset_slot(int(slot))
+        self._saved.pop(int(slot), None)
 
     def set_position(self, position: int, *, slot: int = 0) -> None:
         """Continue after ``position`` tokens, whose state is in the slot."""
@@ -2713,33 +2703,26 @@ class NemochonkDeviceRunner:
                 f"accepted_tokens {accepted} exceeds snapshot capacity "
                 f"{self.max_snapshot_tokens}"
             )
-        layers = state["gdp"].values()
-        if accepted > 0 and layers and 'gdp_table' not in state:
-            raise ValueError('no GDP snapshots saved for this slot')
-        if accepted > 0 and layers and not (conv_bytes % 16 or state_bytes % 16):
-            # One launch for all layers instead of two copies for each.
-            self.glue.gdp_restore(state["gdp_table"], len(layers), accepted - 1, conv_bytes, state_bytes)
-            return
-        for conv_history, gdp_state, conv_snap, state_snap in layers:
-            if accepted <= 0:
+        layers = state["gdp"]
+        if accepted <= 0:
+            for conv_history, gdp_state in layers.values():
                 self.runtime.memset(conv_history, 0, conv_bytes)
                 self.runtime.memset(gdp_state, 0, state_bytes)
-                continue
-            index = accepted - 1
-            _memcpy_async_or_sync(
-                self.runtime,
-                conv_history,
-                conv_snap + index * conv_bytes,
-                conv_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-            _memcpy_async_or_sync(
-                self.runtime,
-                gdp_state,
-                state_snap + index * state_bytes,
-                state_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
+            return
+        if not layers:
+            return
+        first, rows = self._saved.get(int(slot), (0, 0))
+        if accepted > rows:
+            raise ValueError(f"the last pass saved {rows} GDP snapshots of slot {slot}, not {accepted}")
+        index = first + accepted - 1
+        if not (conv_bytes % 16 or state_bytes % 16):
+            # One launch for all layers instead of two copies for each.
+            table = self._snapshot_tables + int(slot) * len(layers) * 4 * 8
+            self.glue.gdp_restore(table, len(layers), index, conv_bytes, state_bytes)
+            return
+        for block, own in layers.items():
+            for target, source, size in zip(own, self._snapshots_from(block, index), (conv_bytes, state_bytes), strict=True):
+                _memcpy_async_or_sync(self.runtime, target, source, size, HipMemcpyKind.DEVICE_TO_DEVICE)
 
     def close(self) -> None:
         if self._branch is not None:
@@ -2748,6 +2731,9 @@ class NemochonkDeviceRunner:
             for event in events:
                 self.runtime.event_destroy(event)
             self.runtime.stream_destroy(glue.stream)
+        if self._screen is not None:
+            self._screen.close()
+            self._screen = None
         self.allocator.free_all()
 
     # -- helpers -----------------------------------------------------------
@@ -2758,6 +2744,7 @@ class NemochonkDeviceRunner:
     def _memcpy_d2h(self, array: np.ndarray, src: int) -> None:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        self.weights.residency.check()
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
@@ -3470,7 +3457,8 @@ class NemochonkDeviceRunner:
             self.ws["router_logits"], tokens, spec.hidden_size, spec.num_experts,
         )
         self._pick_experts(self.glue, block, tokens)
-        if not in_order or block not in weights.residency.caches:
+        planned = weights.residency.prepare_block(block, self.ws, tokens, spec.num_experts_per_tok, self.glue)
+        if planned or not in_order or block not in weights.residency.caches:
             return None
         return weights.residency.banks(
             weights, block, self.ws["router_ids"], tokens * spec.num_experts_per_tok, self.glue
@@ -3504,27 +3492,22 @@ class NemochonkDeviceRunner:
             nemochonk_lowp_gemv(x, codes, scales, out, tokens, inputs, outputs, bits=bits, out_f32=f32,
                                 stream=glue.stream, runtime=self.runtime, library=library)
 
-        hidden, latent, inner, top_k = (
-            spec.hidden_size, spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
-        )
+        hidden, latent, top_k = spec.hidden_size, spec.expert_latent_dim, spec.num_experts_per_tok
         self.runtime.event_record(ready, 0)
         self.runtime.stream_wait_event(glue.stream, ready)
         gemv(ws["shortcut_normed"], down, ws["routed_in"], hidden, latent)
         gemv(ws["shortcut_normed"], gate, ws["router_logits"], hidden, spec.num_experts, True)
         self._pick_experts(glue, block, tokens)
-        w1, s1, w2, s2 = weights.residency.banks(weights, block, ws["router_ids"], tokens * top_k, glue)
-        if tokens >= 3:
-            _run_mxfp4_dedup_small(glue, ws, w1, s1, w2, s2, tokens, top_k, latent, inner,
-                                   spec.activation_clamp_scale)
-            accum = ws["pair_accum"]
+        shared = weights.residency.share(block, ws, tokens, glue)
+        bank = shared.bank if shared else weights.residency.banks(
+            weights, block, ws["router_ids"], tokens * top_k, glue)
+        accum = _run_grouped_experts(glue, ws, bank, tokens, spec)
+        norm = weights.ptr(f"b{block}.routed_norm")
+        if shared:
+            glue.join_experts(accum, ws["router_ids"], shared.mail, shared.failed, norm, ws["routed_latent_norm"],
+                              tokens, top_k, latent, shared.sequence, CPU_PATIENCE, spec.rms_norm_eps)
         else:
-            accum = ws["grouped_accum"]
-            glue.mxfp4_grouped_relu2(ws["routed_in"], w1, s1, ws["router_ids"], ws["grouped_hidden"],
-                                     tokens, top_k, latent, inner, spec.activation_clamp_scale)
-            glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
-                                     accum, tokens, top_k, inner, latent)
-        _reduce_moe_output(glue, ws, accum, weights.ptr(f"b{block}.routed_norm"), tokens, top_k, latent,
-                           spec.rms_norm_eps)
+            _reduce_moe_output(glue, ws, accum, norm, tokens, top_k, latent, spec.rms_norm_eps)
         gemv(ws["routed_latent_norm"], up, ws["routed_update"], latent, hidden)
         self.runtime.event_record(done, glue.stream)
         return True
@@ -3717,6 +3700,7 @@ class NemochonkDeviceRunner:
         hidden_dst: int = 0,
         images: ImageRows | None = None,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> tuple[int, int]:
         """Run a forward pass keeping logits and hidden rows on the device.
 
@@ -3724,6 +3708,10 @@ class NemochonkDeviceRunner:
         workspace row set (one row for ``all_logits=False``, ``tokens`` rows
         for ``all_logits=True`` with at most eight rows).  ``hidden_ptr`` is
         either ``hidden_dst`` or the device final-hidden workspace.
+
+        With ``argmax_only`` only ``argmax_logits`` can read the former. With
+        ``temperatures``, one for each row of logits, ``copy_logits_row`` gives
+        scores that stay on the device and can settle most draws.
         """
 
         with self._arithmetic(exact_arithmetic):
@@ -3739,32 +3727,62 @@ class NemochonkDeviceRunner:
                 hidden_dst=int(hidden_dst),
                 images=images,
                 argmax_only=bool(argmax_only),
+                temperatures=temperatures,
             )
 
-    def _lm_head_screen_argmax(self, hidden_ptr: int, rows: int) -> None:
-        self.glue.lm_head_screen_argmax(
-            hidden_ptr,
-            self.weights.ptr("lm_head"),
-            self.ws["screen_codes"],
-            self.ws["screen_scales"],
-            self.ws["screen_radius"],
-            self.ws["screen_coarse"],
-            self.ws["screen_seed_scores"],
-            self.ws["screen_seed_ids"],
-            self.ws["screen_cutoff"],
-            self.ws["screen_seed_best"],
-            self.ws["screen_survivors"],
-            self.ws["argmax_ids"],
-            0,
-            rows,
-            self.spec.hidden_size,
-            self.spec.vocab_size,
-        )
+    def _screen_rows(self, hidden_ptr: int, rows: int, temperatures: Sequence[float] | None = None) -> int:
+        """Look for the likeliest token of each row, or for what draws at these temperatures need.
+
+        ``argmax_logits`` and ``copy_logits_row`` read it from what this returns.
+        """
+
+        if temperatures is None:
+            self._screen.launch(hidden_ptr, rows)
+        elif len(temperatures) != rows:
+            raise ValueError(f"got {len(temperatures)} temperatures for {rows} rows")
+        else:
+            self._screen.launch_draws(hidden_ptr, temperatures)
+        self._screened, self._near = (hidden_ptr, rows), None
+        return (self._screen.result if temperatures is None else self._screen.drawn)[0]
+
+    def _is_screened(self, logits_ptr: int) -> bool:
+        return self._screen is not None and logits_ptr in (self._screen.result[0], self._screen.drawn[0])
+
+    def _screened_logits(self, first: int, rows: int) -> int:
+        """FP32 logits of rows that the last pass has only screened. Their inputs are still there."""
+
+        hidden_ptr, screened = self._screened
+        if first + rows > screened:
+            raise RuntimeError(f"the last pass has {screened} screened rows, not {first} to {first + rows - 1}")
+        with self._arithmetic(True):
+            self._gemm_f32(
+                hidden_ptr + first * self.spec.hidden_size * 2, self.weights.ptr("lm_head"), self.ws["logits"], rows,
+                self.spec.hidden_size, self.spec.vocab_size,
+            )
+        return self.ws["logits"]
+
+    def _draw_rows(self) -> list[RowScores]:
+        """Scores of the last pass with a list of likely tokens. A row is read whole only if that does not settle it."""
+
+        if self._near is None:
+            lists, held = self._screen.shortlists(), self._screened
+            self.weights.residency.check()
+
+            def read(row: int) -> np.ndarray:
+                if self._screened is not held:
+                    raise RuntimeError("the device has overwritten these scores")
+                whole = np.empty(self.spec.vocab_size, np.float32)
+                self._memcpy_d2h(whole, self._screened_logits(row, 1))
+                return whole
+
+            self._near = [RowScores(near, partial(read, row)) for row, near in enumerate(lists)]
+        return self._near
 
     def row_scores(self, logits_ptr: int, row: int) -> int:
-        """FP32 scores of one row of the last pass: its logits, or the greedy screen's estimate of them."""
-        scores = self.ws["screen_coarse"] if logits_ptr == self.ws["argmax_ids"] else logits_ptr
-        return int(scores) + int(row) * self.spec.vocab_size * 4
+        """FP32 logits of one row of the last pass, or 0 if that only looked for likely tokens."""
+        if self._is_screened(logits_ptr):
+            return 0  # Only the draft head of a packed model wants them, and those have no screen.
+        return int(logits_ptr) + int(row) * self.spec.vocab_size * 4
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:
@@ -3775,15 +3793,19 @@ class NemochonkDeviceRunner:
             )
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
-        if logits_ptr == self.ws.get("argmax_ids"):
-            host = self._argmax_host[:rows]
-            self.runtime.memcpy(
-                host.ctypes.data,
-                logits_ptr,
-                rows * 4,
-                HipMemcpyKind.DEVICE_TO_HOST,
-            )
-            return [int(value) for value in host]
+        if self._is_screened(logits_ptr):
+            if rows > self._screened[1]:
+                raise ValueError(f"the last pass has {self._screened[1]} rows, got {rows}")
+            if logits_ptr == self._screen.drawn[0]:
+                found = [row.shortlist for row in self._draw_rows()[:rows]]
+                tokens = None if None in found else [int(near.ids[0]) for near in found]
+            else:
+                tokens = self._screen.tokens(rows)
+                self.weights.residency.check()
+            if tokens is not None:
+                return list(map(int, tokens))
+            # Too many tokens are as good as the best one.
+            logits_ptr = self._screened_logits(0, rows)
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -3795,12 +3817,7 @@ class NemochonkDeviceRunner:
             splits,
         )
         host = self._argmax_host[:rows]
-        self.runtime.memcpy(
-            host.ctypes.data,
-            self.ws["argmax_ids"],
-            rows * 4,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, self.ws["argmax_ids"])
         return [int(value) for value in host]
 
     def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
@@ -3826,6 +3843,7 @@ class NemochonkDeviceRunner:
         hidden_dst: int = 0,
         images: ImageRows | None = None,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -3849,12 +3867,17 @@ class NemochonkDeviceRunner:
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
+        self._saved = {}
         if save_snapshots:
-            self._ensure_snapshots(self.state)
+            self._make_room_for_snapshots(tokens)
         if self.kv_store.layers:
             self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
+        self._screened = (0, 0)
+        _select_batch_arrays(self, tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
+        if tokens > NEMO_DEDUP_MOE_MAX_TOKENS:
+            w.residency.begin_batch(tokens, tokens <= self.GROUPED_MAX_TOKENS, self.glue)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if images is not None:
             _write_image_rows(self, images, start_pos, tokens)
@@ -3994,7 +4017,8 @@ class NemochonkDeviceRunner:
                     self.ws["normed"], w.ptr(f"b{b}.gdp_in_proj"), self.ws["gdp_in"],
                     tokens, hidden, in_rows,
                 )
-                conv_history, gdp_state, conv_snap, state_snap = self.state["gdp"][b]
+                conv_history, gdp_state = self.state["gdp"][b]
+                conv_snap, state_snap = self._snapshots_from(b, 0) if save_snapshots else (0, 0)
                 conv_snap_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
                 state_snap_bytes = (
                     spec.gdp_v_heads
@@ -4011,7 +4035,7 @@ class NemochonkDeviceRunner:
                     spec.gdp_conv_dim,
                     spec.gdp_conv_kernel,
                     in_rows,
-                    conv_snap if save_snapshots else 0,
+                    conv_snap,
                     tokens if save_snapshots else 0,
                 )
                 decay_beta_rows = (
@@ -4036,7 +4060,7 @@ class NemochonkDeviceRunner:
                     spec.gdp_num_householder,
                     decay_beta_rows,
                     decay_beta_rows,
-                    state_snap if save_snapshots else 0,
+                    state_snap,
                     tokens if save_snapshots else 0,
                     self._decay_min,
                 )
@@ -4204,53 +4228,13 @@ class NemochonkDeviceRunner:
                     moe_accum_ptr = self.ws["pair_accum"]
                     packed = w.packed_experts(b, self.ws, tokens, self.glue)
                     if in_order and not packed:
-                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                        bank = pool or w.residency.original(w, b)
                     if packed:
                         pass
-                    elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                        _run_mxfp4_dedup_small(
-                            self.glue,
-                            self.ws,
-                            bank_w1,
-                            bank_s1,
-                            bank_w2,
-                            bank_s2,
-                            tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                    elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(
-                        w, b, self.ws, self.glue, tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                    ):
+                    elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(w, b, self.ws, self.glue, tokens):
                         moe_accum_ptr = self.ws["grouped_accum"]
                     elif tokens <= self.GROUPED_MAX_TOKENS:
-                        self.glue.mxfp4_grouped_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["router_ids"],
-                            self.ws["grouped_hidden"],
-                            tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_grouped_accum(
-                            self.ws["grouped_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["router_ids"],
-                            self.ws["router_weights"],
-                            self.ws["grouped_accum"],
-                            tokens,
-                            top_k,
-                            expert_hidden,
-                            latent,
-                        )
-                        moe_accum_ptr = self.ws["grouped_accum"]
+                        moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, tokens, spec)
                     else:
                         _run_sorted_experts(self, b, tokens, top_k, latent, expert_hidden)
                     _reduce_moe_output(
@@ -4278,6 +4262,8 @@ class NemochonkDeviceRunner:
                     ffn_next,
                 )
             streams, next_streams = next_streams, streams
+        if save_snapshots:
+            self._saved = {0: (0, tokens)}
         if update_position:
             self.position = start_pos + tokens
         hidden_ptr = 0
@@ -4297,23 +4283,10 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
-            if (
-                argmax_only
-                and self._lm_head_screen_enabled
-                and (tokens if all_logits else 1) <= 8
-            ):
-                if all_logits:
-                    if tokens > self.MAX_LOGIT_ROWS:
-                        raise ValueError(
-                            "device all_logits supports at most "
-                            f"{self.MAX_LOGIT_ROWS} rows"
-                        )
-                    self._lm_head_screen_argmax(self.ws["final_hidden"], tokens)
-                else:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"] + (tokens - 1) * hidden * 2, 1
-                    )
-                return self.ws["argmax_ids"], hidden_ptr
+            rows = tokens if all_logits else 1
+            if (argmax_only or temperatures) and self._screen is not None and rows <= self._screen.rows:
+                last = self.ws["final_hidden"] + (tokens - rows) * hidden * 2
+                return self._screen_rows(last, rows, None if argmax_only else temperatures), hidden_ptr
             if all_logits:
                 if tokens > self.MAX_LOGIT_ROWS:
                     raise ValueError(
@@ -4383,18 +4356,17 @@ class NemochonkDeviceRunner:
 
 
 
-    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
+    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray | RowScores:
+        """The scores of a row of the last pass, which a pass with ``temperatures`` leaves on the device."""
+
         if row_index < 0 or row_index >= rows:
             raise ValueError("logits row index out of range")
         if not logits_ptr:
             raise ValueError("copy_logits_row needs a device logits pointer")
+        if self._is_screened(logits_ptr):
+            return self._draw_rows()[row_index]
         host = np.empty((self.spec.vocab_size,), dtype=np.float32)
-        self.runtime.memcpy(
-            host.ctypes.data,
-            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
-            host.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4)
         return host
 
     def forward_batch(
@@ -4410,6 +4382,7 @@ class NemochonkDeviceRunner:
         exact_arithmetic: bool = False,
         save_snapshots: bool = False,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> tuple[int, int]:
         """Run one batched resident forward over per-slot token segments.
 
@@ -4430,6 +4403,7 @@ class NemochonkDeviceRunner:
                 logit_segment_indices=logit_segment_indices,
                 save_snapshots=save_snapshots,
                 argmax_only=bool(argmax_only),
+                temperatures=temperatures,
             )
 
     def _forward_batch_impl(
@@ -4445,6 +4419,7 @@ class NemochonkDeviceRunner:
         logit_segment_indices: Sequence[int] | None = None,
         save_snapshots: bool = False,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -4521,9 +4496,9 @@ class NemochonkDeviceRunner:
                     "logit_segment_indices supports at most "
                     f"{self.MAX_LOGIT_ROWS} rows"
                 )
+        self._saved = {}
         if save_snapshots:
-            for slot, *_ in parsed:
-                self._ensure_snapshots(self._state_slots[slot])
+            self._make_room_for_snapshots(total_tokens)
         if self.kv_store.layers:
             for slot, _ids, start_pos, rows, _row_offset in parsed:
                 self.kv_store.prepare_write(slot, start_pos, rows)
@@ -4532,7 +4507,16 @@ class NemochonkDeviceRunner:
             all_ids = parsed[0][1]
         else:
             all_ids = np.concatenate([item[1] for item in parsed])
+        self._screened = (0, 0)
+        _select_batch_arrays(self, total_tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
+        # Larger verification batches reuse expert weights better through
+        # the sorted path; its per-pair accumulation is bitwise equal.
+        use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS and not (
+            self._exact_arithmetic and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS
+        )
+        if total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS:
+            w.residency.begin_batch(total_tokens, use_grouped_moe, self.glue)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
         for segment, (_slot, _ids, start_pos, rows, row_offset) in zip(segments, parsed, strict=True):
             if segment.images is not None:
@@ -4662,12 +4646,7 @@ class NemochonkDeviceRunner:
             b = block.index
             branched = block.is_moe and self._start_routed_branch(b, total_tokens)
             if block.is_moe and not branched:
-                # Larger verification batches reuse expert weights better through
-                # the sorted path; its per-pair accumulation is bitwise equal.
-                use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS and not (
-                    self._exact_arithmetic and total_tokens >= 8
-                )
-                in_order = use_grouped_moe or 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS
+                in_order = use_grouped_moe
                 pool = self._route_experts(b, total_tokens, in_order)
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
@@ -4685,7 +4664,8 @@ class NemochonkDeviceRunner:
                 )
                 for slot, _ids, start_pos, rows, row_offset in parsed:
                     state = self._state_slots[slot]
-                    conv_history, gdp_state, conv_snap, state_snap = state["gdp"][b]
+                    conv_history, gdp_state = state["gdp"][b]
+                    conv_snap, state_snap = self._snapshots_from(b, row_offset) if save_snapshots else (0, 0)
                     self.glue.gdp_conv(
                         self.ws["gdp_in"] + row_offset * in_rows * 2,
                         w.ptr(f"b{b}.gdp_conv_w"),
@@ -4695,7 +4675,7 @@ class NemochonkDeviceRunner:
                         spec.gdp_conv_dim,
                         spec.gdp_conv_kernel,
                         in_rows,
-                        conv_snap if save_snapshots else 0,
+                        conv_snap,
                         rows if save_snapshots else 0,
                     )
                     decay_ptr = self.ws["decay_beta"] + row_offset * decay_beta_rows * 2
@@ -4714,7 +4694,7 @@ class NemochonkDeviceRunner:
                         spec.gdp_num_householder,
                         decay_beta_rows,
                         decay_beta_rows,
-                        state_snap if save_snapshots else 0,
+                        state_snap,
                         rows if save_snapshots else 0,
                         self._decay_min,
                     )
@@ -4892,53 +4872,13 @@ class NemochonkDeviceRunner:
                     moe_accum_ptr = self.ws["pair_accum"]
                     packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
                     if in_order and not packed:
-                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                        bank = pool or w.residency.original(w, b)
                     if packed:
                         pass
-                    elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                        _run_mxfp4_dedup_small(
-                            self.glue,
-                            self.ws,
-                            bank_w1,
-                            bank_s1,
-                            bank_w2,
-                            bank_s2,
-                            total_tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                    elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(
-                        w, b, self.ws, self.glue, total_tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                    ):
+                    elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(w, b, self.ws, self.glue, total_tokens):
                         moe_accum_ptr = self.ws["grouped_accum"]
                     elif use_grouped_moe:
-                        self.glue.mxfp4_grouped_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["router_ids"],
-                            self.ws["grouped_hidden"],
-                            total_tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_grouped_accum(
-                            self.ws["grouped_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["router_ids"],
-                            self.ws["router_weights"],
-                            self.ws["grouped_accum"],
-                            total_tokens,
-                            top_k,
-                            expert_hidden,
-                            latent,
-                        )
-                        moe_accum_ptr = self.ws["grouped_accum"]
+                        moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, total_tokens, spec)
                     else:
                         _run_sorted_experts(self, b, total_tokens, top_k, latent, expert_hidden)
                     _reduce_moe_output(
@@ -4966,6 +4906,8 @@ class NemochonkDeviceRunner:
                     ffn_next,
                 )
             streams, next_streams = next_streams, streams
+        if save_snapshots:
+            self._saved = {slot: (row_offset, rows) for slot, _ids, _start_pos, rows, row_offset in parsed}
         hidden_ptr = 0
         if resolved_segment_hidden is not None:
             for (_slot, _ids, _start_pos, rows, row_offset), dst in zip(
@@ -4998,26 +4940,14 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
-            if (
-                argmax_only
-                and self._lm_head_screen_enabled
-                and (total_tokens if all_logits else 1) <= 8
-            ):
+            wanted = total_tokens if all_logits else 1
+            if (argmax_only or temperatures) and self._screen is not None and wanted <= self._screen.rows:
                 if resolved_logit_indices is not None:
                     raise ValueError(
-                        "argmax_only cannot combine with logit_segment_indices"
+                        "argmax_only and temperatures cannot combine with logit_segment_indices"
                     )
-                if all_logits:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"], total_tokens
-                    )
-                else:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"]
-                        + (total_tokens - 1) * hidden * 2,
-                        1,
-                    )
-                return self.ws["argmax_ids"], hidden_ptr
+                last = self.ws["final_hidden"] + (total_tokens - wanted) * hidden * 2
+                return self._screen_rows(last, wanted, None if argmax_only else temperatures), hidden_ptr
             if all_logits:
                 self._gemm_f32(
                     self.ws["final_hidden"],
@@ -5070,6 +5000,10 @@ class NemochonkMTPDeviceRunner:
     MQA_FLASH_MIN_TOKENS = 16
     MQA_WMMA_MIN_TOKENS = 16
 
+    # All tokens after the best 16 weigh about as much as the 16th so many times. With it, the chance of a
+    # draft is 0.011 off on average (Nano, 1,305 drafts).
+    UNLISTED = 27.0
+
     def __init__(
         self,
         spec: NemochonkSpec,
@@ -5118,8 +5052,11 @@ class NemochonkMTPDeviceRunner:
         self.position = 0
         self._positions = [0] * self.state_slots
         self.ws: dict[str, int] = {}
-        self.draft_w8_head: tuple[int, int, int] | None = None
         self.draft_lowp_head: tuple[int, int, int] | None = None
+        # Lists the 16 likeliest tokens of each draft, and the host's copy of the last list.
+        self.draft_screen: ScreenedHead | None = None
+        self._shortlist: tuple[np.ndarray, np.ndarray] | None = None
+        self._shortlist_rows = 0
         self._draft_priors: int = 0
         self._draft_prior_slots: set[int] = set()
         self._draft_band_prefix: int = 0
@@ -5152,26 +5089,27 @@ class NemochonkMTPDeviceRunner:
         self.ws[name] = ptr
         return ptr
 
-    def enable_w8_lm_head(
-        self, weight_ptr: int, scale_ptr: int, *, threads: int = 256
-    ) -> None:
-        """Use the fused W8A16 LM-head argmax for draft candidates only."""
+    def enable_screened_lm_head(self, sketch: HeadSketch) -> None:
+        """Draft the token that the full head holds likeliest."""
 
-        if threads not in {128, 256, 512}:
-            raise ValueError("W8A16 draft head threads must be 128, 256, or 512")
-        if int(weight_ptr) <= 0 or int(scale_ptr) <= 0:
-            raise ValueError("W8A16 draft head pointers must be non-zero")
-        blocks = lm_head_argmax_stage1_blocks(
-            self.spec.vocab_size, threads=threads
-        )
-        scratch_rows = max(1, int(self.state_slots))
-        self.ws["draft_block_values"] = self.allocator.alloc(
-            blocks * scratch_rows * 4
-        )
-        self.ws["draft_block_indices"] = self.allocator.alloc(
-            blocks * scratch_rows * 4
-        )
-        self.draft_w8_head = (int(weight_ptr), int(scale_ptr), int(threads))
+        self.draft_screen = ScreenedHead(sketch, 8)
+        self._alloc_i32("shortlist", 8 * 2 * 16)  # Tokens of all rows, then their logits.
+
+    def _draft_shortlist(self, hidden_ptr: int, rows: int) -> int:
+        ids = self.ws["shortlist"]
+        self.draft_screen.shortlist(hidden_ptr, rows, ids, ids + rows * 64)
+        self._shortlist = None
+        self._shortlist_rows = rows
+        return ids
+
+    def _read_shortlist(self) -> tuple[np.ndarray, np.ndarray]:
+        """Tokens and logits of the last list, the best first."""
+
+        if self._shortlist is None:
+            words = np.empty((2, self._shortlist_rows, 16), dtype=np.int32)
+            self._memcpy_d2h(words, self.ws["shortlist"])
+            self._shortlist = words[0], words[1].view(np.float32)
+        return self._shortlist
 
     def enable_lowp_lm_head(
         self, bits: int, weight_ptr: int, scale_ptr: int
@@ -5282,44 +5220,10 @@ class NemochonkMTPDeviceRunner:
         assert mtp is not None
         t = self.max_tokens
         hidden = spec.hidden_size
-        q_width = spec.q_width
-        kv_width = spec.kv_width
         latent = spec.expert_latent_dim
         expert_hidden = spec.expert_hidden_dim
-        max_ffn = max(
-            spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts
-        )
-        idx_width = mtp.dsa_n_heads * mtp.dsa_head_dim
-        idx_wk = mtp.dsa_head_dim + mtp.dsa_n_heads
         self._alloc_i32("ids", t)
-        self._alloc_bf16("embed", t * hidden)
-        self._alloc_bf16("norm_e", t * hidden)
-        self._alloc_bf16("norm_h", t * hidden)
-        self._alloc_bf16("target_hidden", t * hidden)
-        self._alloc_bf16("concat", t * 2 * hidden)
-        self._alloc_bf16("x", t * hidden)
-        self._alloc_bf16("normed", t * hidden)
-        self._alloc_bf16("qkv", t * (q_width + 2 * kv_width))
-        self._alloc_bf16("q", t * q_width)
-        self._alloc_bf16("k", t * kv_width)
-        self._alloc_bf16("v", t * kv_width)
-        self._alloc_bf16("attn_out", t * q_width)
-        self._alloc_bf16("attn_update", t * hidden)
-        self._alloc_bf16("residual", t * hidden)
-        self._alloc_bf16("normed_ffn", t * hidden)
-        self._alloc_bf16("shortcut_normed", t * hidden)
-        self._alloc_bf16("routed_in", t * latent)
-        self._alloc_f32("router_logits", t * spec.num_experts)
-        max_pairs = t * spec.num_experts_per_tok
-        self._alloc_i32("router_ids", max_pairs)
-        self._alloc_f32("router_weights", max_pairs)
-        self._alloc_i32("sorted_tokens", max_pairs)
-        self._alloc_f32("sorted_weights", max_pairs)
-        self._alloc_i32("sorted_orig", max_pairs)
         self._alloc_i32("expert_offsets", spec.num_experts + 1)
-        self._alloc_i32("chunk_expert", max_pairs)
-        self._alloc_i32("chunk_start", max_pairs)
-        self._alloc_i32("chunk_rows", max_pairs)
         self._alloc_i32("chunk_count", 1)
         grouped_t = self.GROUPED_MAX_TOKENS
         self._alloc_bf16(
@@ -5329,22 +5233,7 @@ class NemochonkMTPDeviceRunner:
         self._alloc_f32(
             "grouped_accum", grouped_t * spec.num_experts_per_tok * latent
         )
-        self._alloc_bf16("ffn_hidden", t * max_ffn)
-        self._alloc_bf16("routed_latent", t * latent)
-        self._alloc_bf16("routed_latent_norm", t * latent)
-        self._alloc_bf16("routed_update", t * hidden)
-        self._alloc_bf16("shared_update", t * hidden)
-        self._alloc_bf16("ffn_out", t * hidden)
         self._alloc_bf16("final_hidden", t * hidden)
-        self._alloc_f32("pair_accum", max_pairs * latent)
-        self._alloc_bf16("pair_hidden", max_pairs * expert_hidden)
-        self._alloc_bf16("idx_q_input", t * hidden)
-        self._alloc_bf16("idx_q", t * idx_width)
-        self._alloc_bf16("idx_wk_weights", t * idx_wk)
-        self._alloc_bf16("idx_k_raw", t * mtp.dsa_head_dim)
-        self._alloc_bf16("idx_k", t * mtp.dsa_head_dim)
-        self._alloc_bf16("idx_weights", t * mtp.dsa_n_heads)
-        self._alloc_i32("indices", t * mtp.dsa_topk)
         self._alloc_f32("logits", 8 * spec.vocab_size)
         self._alloc_i32("argmax_ids", 8)
         self._alloc_f32("argmax_values", 8 * 16)
@@ -5359,6 +5248,7 @@ class NemochonkMTPDeviceRunner:
         self.glue.init_moe_activation(
             self.ws["moe_activation"], float(spec.activation_clamp_scale)
         )
+        _allocate_batch_arrays(self, _draft_batch_arrays)
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
@@ -5425,6 +5315,9 @@ class NemochonkMTPDeviceRunner:
         self.set_position(position, slot=slot)
 
     def close(self) -> None:
+        if self.draft_screen is not None:
+            self.draft_screen.close()
+            self.draft_screen = None
         self.allocator.free_all()
 
     def _memcpy_h2d(self, dst: int, array: np.ndarray) -> None:
@@ -5434,6 +5327,7 @@ class NemochonkMTPDeviceRunner:
     def _memcpy_d2h(self, array: np.ndarray, src: int) -> None:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        self.weights.residency.check()
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
@@ -5919,6 +5813,10 @@ class NemochonkMTPDeviceRunner:
     def draft_probabilities(self, rows: int) -> list[float] | None:
         """How likely the head holds its last ``rows`` drafts to be, or None from a head that does not say."""
 
+        if self.draft_screen is not None:
+            logits = self._read_shortlist()[1][:rows].astype(np.float64)
+            shares = np.exp(logits - logits[:, :1])
+            return (1.0 / (shares.sum(axis=1) + self.UNLISTED * shares[:, -1])).tolist()
         if not self._probs_ready:
             return None
         host = np.empty(int(rows), dtype=np.float32)
@@ -5932,14 +5830,11 @@ class NemochonkMTPDeviceRunner:
             raise ValueError("argmax_logits supports at most eight rows")
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
+        if logits_ptr == self.ws.get("shortlist"):
+            return self._read_shortlist()[0][:rows, 0].tolist()
         if logits_ptr == self.ws["argmax_ids"]:
             host = self._argmax_host[:rows]
-            self.runtime.memcpy(
-                host.ctypes.data,
-                logits_ptr,
-                rows * 4,
-                HipMemcpyKind.DEVICE_TO_HOST,
-            )
+            self._memcpy_d2h(host, logits_ptr)
             return [int(value) for value in host]
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
@@ -5952,12 +5847,7 @@ class NemochonkMTPDeviceRunner:
             splits,
         )
         host = self._argmax_host[:rows]
-        self.runtime.memcpy(
-            host.ctypes.data,
-            self.ws["argmax_ids"],
-            rows * 4,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, self.ws["argmax_ids"])
         return [int(value) for value in host]
 
     def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
@@ -5966,12 +5856,7 @@ class NemochonkMTPDeviceRunner:
         if not logits_ptr:
             raise ValueError("copy_logits_row needs a device logits pointer")
         host = np.empty((self.spec.vocab_size,), dtype=np.float32)
-        self.runtime.memcpy(
-            host.ctypes.data,
-            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
-            host.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4)
         return host
 
     def forward_batch_device(
@@ -6037,6 +5922,7 @@ class NemochonkMTPDeviceRunner:
                 for slot, _ids, start_pos, rows, _off, _thp in parsed:
                     self.kv_store.prepare_write(slot, start_pos, rows)
                     self.kv_store.set_live_count(slot, start_pos + rows)
+            _select_batch_arrays(self, total_tokens)
             hidden = spec.hidden_size
             for _slot, _ids, _start, rows, row_offset, target_hidden_ptr in parsed:
                 _memcpy_async_or_sync(
@@ -6253,10 +6139,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr("mtp.expert_w1")
-                bank_s1 = w.ptr("mtp.expert_w1_scale")
-                bank_w2 = w.ptr("mtp.expert_w2")
-                bank_s2 = w.ptr("mtp.expert_w2_scale")
+                bank = tuple(w.ptr(f"mtp.expert_{name}") for name in ("w1", "w1_scale", "w2", "w2_scale"))
                 bias_ptr = (
                     w.ptr("mtp.router_bias")
                     if spec.use_load_balancing_bias
@@ -6276,46 +6159,8 @@ class NemochonkMTPDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                    _run_mxfp4_dedup_small(
-                        self.glue,
-                        self.ws,
-                        bank_w1,
-                        bank_s1,
-                        bank_w2,
-                        bank_s2,
-                        total_tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                elif total_tokens <= self.GROUPED_MAX_TOKENS:
-                    self.glue.mxfp4_grouped_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["router_ids"],
-                        self.ws["grouped_hidden"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                    self.glue.mxfp4_grouped_accum(
-                        self.ws["grouped_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        self.ws["grouped_accum"],
-                        total_tokens,
-                        top_k,
-                        expert_hidden,
-                        latent,
-                    )
-                    moe_accum_ptr = self.ws["grouped_accum"]
+                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                    moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, total_tokens, spec)
                 else:
                     pairs = total_tokens * top_k
                     self.glue.sort_pairs_by_expert(
@@ -6346,8 +6191,7 @@ class NemochonkMTPDeviceRunner:
                     )
                     self.glue.sorted_mxfp4_panel_relu2(
                         self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
+                        *bank[:2],
                         self.ws["sorted_tokens"],
                         self.ws["chunk_expert"],
                         self.ws["chunk_start"],
@@ -6362,8 +6206,7 @@ class NemochonkMTPDeviceRunner:
                     )
                     self.glue.sorted_mxfp4_panel_accum(
                         self.ws["pair_hidden"],
-                        bank_w2,
-                        bank_s2,
+                        *bank[2:],
                         self.ws["sorted_orig"],
                         self.ws["sorted_weights"],
                         self.ws["chunk_expert"],
@@ -6479,25 +6322,10 @@ class NemochonkMTPDeviceRunner:
                     hidden * 2,
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                 )
+            if self.draft_screen is not None and not force_logits:
+                return self._draft_shortlist(self.ws["target_hidden"], len(parsed)), hidden_ptr
             if self.draft_lowp_head is not None and not force_logits:
                 self._draft_lowp_argmax(self.ws["target_hidden"], [item[0] for item in parsed])
-                return self.ws["argmax_ids"], hidden_ptr
-            if self.draft_w8_head is not None and not force_logits:
-                weight_ptr, scale_ptr, threads = self.draft_w8_head
-                w8a16_lm_head_argmax_rows_bf16(
-                    self.ws["target_hidden"],
-                    weight_ptr,
-                    scale_ptr,
-                    self.ws["draft_block_values"],
-                    self.ws["draft_block_indices"],
-                    self.ws["argmax_ids"],
-                    None,
-                    len(parsed),
-                    hidden,
-                    spec.vocab_size,
-                    threads=threads,
-                    runtime=self.runtime,
-                )
                 return self.ws["argmax_ids"], hidden_ptr
             lm_head = w.ptr("lm_head")
             self._gemm_f32(
@@ -6539,6 +6367,7 @@ class NemochonkMTPDeviceRunner:
             raise ValueError(
                 f"MTP forward accepts at most {self.max_tokens} tokens per call"
             )
+        _select_batch_arrays(self, tokens)
         if target_hidden is not None:
             hidden = np.asarray(target_hidden, dtype=np.float32)
             if hidden.shape != (tokens, spec.hidden_size):
@@ -6684,10 +6513,7 @@ class NemochonkMTPDeviceRunner:
             )
             top_k = spec.num_experts_per_tok
             expert_hidden = spec.expert_hidden_dim
-            bank_w1 = w.ptr("mtp.expert_w1")
-            bank_s1 = w.ptr("mtp.expert_w1_scale")
-            bank_w2 = w.ptr("mtp.expert_w2")
-            bank_s2 = w.ptr("mtp.expert_w2_scale")
+            bank = tuple(w.ptr(f"mtp.expert_{name}") for name in ("w1", "w1_scale", "w2", "w2_scale"))
             bias_ptr = (
                 w.ptr("mtp.router_bias")
                 if spec.use_load_balancing_bias
@@ -6707,46 +6533,8 @@ class NemochonkMTPDeviceRunner:
                 spec.routed_scale,
             )
             moe_accum_ptr = self.ws["pair_accum"]
-            if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                _run_mxfp4_dedup_small(
-                    self.glue,
-                    self.ws,
-                    bank_w1,
-                    bank_s1,
-                    bank_w2,
-                    bank_s2,
-                    tokens,
-                    top_k,
-                    latent,
-                    expert_hidden,
-                    spec.activation_clamp_scale,
-                )
-            elif tokens <= self.GROUPED_MAX_TOKENS:
-                self.glue.mxfp4_grouped_relu2(
-                    self.ws["routed_in"],
-                    bank_w1,
-                    bank_s1,
-                    self.ws["router_ids"],
-                    self.ws["grouped_hidden"],
-                    tokens,
-                    top_k,
-                    latent,
-                    expert_hidden,
-                    spec.activation_clamp_scale,
-                )
-                self.glue.mxfp4_grouped_accum(
-                    self.ws["grouped_hidden"],
-                    bank_w2,
-                    bank_s2,
-                    self.ws["router_ids"],
-                    self.ws["router_weights"],
-                    self.ws["grouped_accum"],
-                    tokens,
-                    top_k,
-                    expert_hidden,
-                    latent,
-                )
-                moe_accum_ptr = self.ws["grouped_accum"]
+            if tokens <= self.GROUPED_MAX_TOKENS:
+                moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, tokens, spec)
             else:
                 pairs = tokens * top_k
                 self.glue.sort_pairs_by_expert(
@@ -6777,8 +6565,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 self.glue.sorted_mxfp4_panel_relu2(
                     self.ws["routed_in"],
-                    bank_w1,
-                    bank_s1,
+                    *bank[:2],
                     self.ws["sorted_tokens"],
                     self.ws["chunk_expert"],
                     self.ws["chunk_start"],
@@ -6793,8 +6580,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 self.glue.sorted_mxfp4_panel_accum(
                     self.ws["pair_hidden"],
-                    bank_w2,
-                    bank_s2,
+                    *bank[2:],
                     self.ws["sorted_orig"],
                     self.ws["sorted_weights"],
                     self.ws["chunk_expert"],
@@ -6868,28 +6654,14 @@ class NemochonkMTPDeviceRunner:
         if device_outputs:
             if not compute_logits:
                 return 0, hidden_ptr
+            if self.draft_screen is not None and not force_logits:
+                last = self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2
+                return self._draft_shortlist(last, 1), hidden_ptr
             if self.draft_lowp_head is not None and not force_logits:
                 self._draft_lowp_argmax(
                     self.ws["final_hidden"]
                     + (tokens - 1) * spec.hidden_size * 2,
                     (slot,),
-                )
-                return self.ws["argmax_ids"], hidden_ptr
-            if self.draft_w8_head is not None and not force_logits:
-                weight_ptr, scale_ptr, threads = self.draft_w8_head
-                w8a16_lm_head_argmax_rows_bf16(
-                    self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
-                    weight_ptr,
-                    scale_ptr,
-                    self.ws["draft_block_values"],
-                    self.ws["draft_block_indices"],
-                    self.ws["argmax_ids"],
-                    None,
-                    1,
-                    spec.hidden_size,
-                    spec.vocab_size,
-                    threads=threads,
-                    runtime=self.runtime,
                 )
                 return self.ws["argmax_ids"], hidden_ptr
             lm_head = w.ptr("lm_head")

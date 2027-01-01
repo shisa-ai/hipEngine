@@ -282,75 +282,6 @@ __device__ __forceinline__ float ue8m0_quant_scale(float scale) {
   return scale == 0.0f ? 0.0f : 1.0f / scale;
 }
 
-// Packed strip-major expert-down (W2) decode helper.  The weight bank is
-// stored as [expert][strip][row][16B] where strip covers 32 K values; a warp
-// still owns two output rows and each lane handles eight consecutive K
-// values from one strip, matching the row-major accumulation order.
-template <bool TwoRows>
-__device__ __forceinline__ void mxfp4_warp_dot_two_rows_packed(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    int expert, int row, int k, int n, int lane,
-    float& acc0, float& acc1) {
-  acc0 = 0.0f;
-  acc1 = 0.0f;
-  const int strips = k >> 5;
-  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
-  for (int base = 0; base < k; base += 256) {
-    const int c0 = base + (lane << 3);
-    if (c0 + 8 <= k) {
-      const uint64_t raw0 = *reinterpret_cast<const uint64_t*>(x + c0);
-      const uint64_t raw1 = *reinterpret_cast<const uint64_t*>(x + c0 + 4);
-      const float x0 = bf16_to_f32(static_cast<uint16_t>(raw0));
-      const float x1 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 16));
-      const float x2 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 32));
-      const float x3 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 48));
-      const float x4 = bf16_to_f32(static_cast<uint16_t>(raw1));
-      const float x5 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 16));
-      const float x6 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 32));
-      const float x7 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 48));
-      const int strip = (base >> 5) + (lane >> 2);
-      const int byte_in_strip = (lane & 3) << 2;
-      const int64_t row_base = (expert_strip + strip) * n;
-      const uint32_t p0 = *reinterpret_cast<const uint32_t*>(
-          w + (row_base + row) * 16 + byte_in_strip);
-      const float sc0 = e8m0_value(scale[row_base + row]);
-      const uint8_t b00 = static_cast<uint8_t>(p0 & 0xFFu);
-      const uint8_t b01 = static_cast<uint8_t>((p0 >> 8) & 0xFFu);
-      const uint8_t b02 = static_cast<uint8_t>((p0 >> 16) & 0xFFu);
-      const uint8_t b03 = static_cast<uint8_t>(p0 >> 24);
-      float block0 = 0.0f;
-      block0 = fmaf(e2m1_value(b00 & 0x0F), x0, block0);
-      block0 = fmaf(e2m1_value(b00 >> 4), x1, block0);
-      block0 = fmaf(e2m1_value(b01 & 0x0F), x2, block0);
-      block0 = fmaf(e2m1_value(b01 >> 4), x3, block0);
-      block0 = fmaf(e2m1_value(b02 & 0x0F), x4, block0);
-      block0 = fmaf(e2m1_value(b02 >> 4), x5, block0);
-      block0 = fmaf(e2m1_value(b03 & 0x0F), x6, block0);
-      block0 = fmaf(e2m1_value(b03 >> 4), x7, block0);
-      acc0 = fmaf(sc0, block0, acc0);
-      if constexpr (TwoRows) {
-        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(
-            w + (row_base + row + 1) * 16 + byte_in_strip);
-        const float sc1 = e8m0_value(scale[row_base + row + 1]);
-        const uint8_t b10 = static_cast<uint8_t>(p1 & 0xFFu);
-        const uint8_t b11 = static_cast<uint8_t>((p1 >> 8) & 0xFFu);
-        const uint8_t b12 = static_cast<uint8_t>((p1 >> 16) & 0xFFu);
-        const uint8_t b13 = static_cast<uint8_t>(p1 >> 24);
-        float block1 = 0.0f;
-        block1 = fmaf(e2m1_value(b10 & 0x0F), x0, block1);
-        block1 = fmaf(e2m1_value(b10 >> 4), x1, block1);
-        block1 = fmaf(e2m1_value(b11 & 0x0F), x2, block1);
-        block1 = fmaf(e2m1_value(b11 >> 4), x3, block1);
-        block1 = fmaf(e2m1_value(b12 & 0x0F), x4, block1);
-        block1 = fmaf(e2m1_value(b12 >> 4), x5, block1);
-        block1 = fmaf(e2m1_value(b13 & 0x0F), x6, block1);
-        block1 = fmaf(e2m1_value(b13 >> 4), x7, block1);
-        acc1 = fmaf(sc1, block1, acc1);
-      }
-    }
-  }
-}
-
 // Decode the eight E2M1 weights packed in one word, low nibble first.
 __device__ __forceinline__ void e2m1_decode8(uint32_t p, float (&w)[8]) {
 #if defined(__gfx1100__)
@@ -376,72 +307,6 @@ __device__ __forceinline__ void e2m1_decode8(uint32_t p, float (&w)[8]) {
 #pragma unroll
   for (int i = 0; i < 8; ++i) w[i] = e2m1_value((p >> (4 * i)) & 0x0Fu);
 #endif
-}
-
-// Eight output rows per warp, four lanes per row.  At a fixed K strip the
-// 32 lanes read 32 consecutive 4-byte words from the strip-major
-// [expert][strip][row][16B] bank, so the weight read is one coalesced 128B
-// transaction instead of eight scattered 16B groups.
-__device__ __forceinline__ float mxfp4_lane_row_dot_packed(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    int expert, int row, int k, int n, int sub) {
-  const int strips = k >> 5;
-  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
-  float acc = 0.0f;
-#pragma unroll 4
-  for (int strip = 0; strip < strips; ++strip) {
-    const int64_t row_base = (expert_strip + strip) * n;
-    const uint32_t p = *reinterpret_cast<const uint32_t*>(
-        w + (row_base + row) * 16 + (sub << 2));
-    const float sc = e8m0_value(scale[row_base + row]);
-    const int c0 = (strip << 5) + (sub << 3);
-    const uint4 raw = *reinterpret_cast<const uint4*>(x + c0);
-    const float x0 = bf16_to_f32(static_cast<uint16_t>(raw.x));
-    const float x1 = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));
-    const float x2 = bf16_to_f32(static_cast<uint16_t>(raw.y));
-    const float x3 = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));
-    const float x4 = bf16_to_f32(static_cast<uint16_t>(raw.z));
-    const float x5 = bf16_to_f32(static_cast<uint16_t>(raw.z >> 16));
-    const float x6 = bf16_to_f32(static_cast<uint16_t>(raw.w));
-    const float x7 = bf16_to_f32(static_cast<uint16_t>(raw.w >> 16));
-#if defined(__gfx1100__)
-    // Look up the top two FP32 bytes for four E2M1 magnitudes at once.
-    // The low two bytes are always zero (perm selector 12).
-    const uint32_t even = p & 0x07070707u;
-    const uint32_t odd = (p >> 4) & 0x07070707u;
-    const uint32_t le = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, even);
-    const uint32_t lo = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, odd);
-    const uint32_t he = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, even)
-                        | ((p << 4) & 0x80808080u);
-    const uint32_t ho = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, odd)
-                        | (p & 0x80808080u);
-    float block = 0.0f;
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x04000c0cu)), x0, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x04000c0cu)), x1, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x05010c0cu)), x2, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x05010c0cu)), x3, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x06020c0cu)), x4, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x06020c0cu)), x5, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(he, le, 0x07030c0cu)), x6, block);
-    block = fmaf(__uint_as_float(__builtin_amdgcn_perm(ho, lo, 0x07030c0cu)), x7, block);
-#else
-    const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
-    const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
-    const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
-    const uint8_t b3 = static_cast<uint8_t>(p >> 24);
-    float block = 0.0f;
-    block = fmaf(e2m1_value(b0 & 0x0F), x0, block);
-    block = fmaf(e2m1_value(b0 >> 4), x1, block);
-    block = fmaf(e2m1_value(b1 & 0x0F), x2, block);
-    block = fmaf(e2m1_value(b1 >> 4), x3, block);
-    block = fmaf(e2m1_value(b2 & 0x0F), x4, block);
-    block = fmaf(e2m1_value(b2 >> 4), x5, block);
-    block = fmaf(e2m1_value(b3 & 0x0F), x6, block);
-    block = fmaf(e2m1_value(b3 >> 4), x7, block);
-#endif
-    acc = fmaf(sc, block, acc);
-  }
-  return acc;
 }
 
 // One warp per output row; each lane owns four consecutive columns (two
@@ -895,134 +760,90 @@ __global__ void nemochonk_wide_read_vec8_bf16_kernel(
   }
 }
 
+// The same for rows of whole vectors. All loads are made at once, since waiting
+// for memory is most of the time here, and both norms share one reduction.
+template <int Streams>
 __global__ void nemochonk_wide_write_vec8_bf16_kernel(
     const uint16_t* streams, const uint16_t* update, const uint16_t* extra_update,
     const float* write_logit, const float* retention_logit, float max_forget, uint16_t* out,
-    int rows, int hidden, int stream_count, int has_extra, const float* next_read_logit,
+    int hidden, int has_extra, const float* next_read_logit,
     const float* next_norm_weight, uint16_t* next_normed, const float* next_shortcut_logit,
     const float* next_shortcut_norm_weight, uint16_t* next_shortcut_normed, float eps) {
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  __shared__ float partial[33];
-  __shared__ float shared_writes[8];
-  __shared__ float shared_retentions[8];
-  __shared__ float shared_next_factors[8];
-  __shared__ float shared_next_shortcut_factors[8];
-  const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
-  const int64_t urow = static_cast<int64_t>(row) * hidden;
-  uint16_t* next_row = next_normed == nullptr
-                           ? nullptr
-                           : next_normed + static_cast<int64_t>(row) * hidden;
-  uint16_t* next_shortcut_row = next_shortcut_normed == nullptr
-                                    ? nullptr
-                                    : next_shortcut_normed + static_cast<int64_t>(row) * hidden;
-  const bool has_next = next_row != nullptr;
-  const bool has_next_shortcut = next_shortcut_row != nullptr;
-  const int vecs = hidden >> 3;
-  const bool active = tid < vecs;
-  if (tid < stream_count) {
-    const int s = tid;
-    shared_writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
-    shared_retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
-    if (has_next) shared_next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
-    if (has_next_shortcut) {
-      shared_next_shortcut_factors[s] =
-          bf16_round(sigmoidf_n(next_shortcut_logit[s]));
-    }
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * hidden;
+  const int tid = threadIdx.x, lane = tid & 31;
+  __shared__ float partial[2][32];
+  // Out of 0: the block's own streams, read after them for the next one: 1, and for its shortcut: 2.
+  const float* logits[2] = {next_read_logit, next_shortcut_logit};
+  const float* weights[2] = {next_norm_weight, next_shortcut_norm_weight};
+  uint16_t* normed[2] = {next_normed, next_shortcut_normed};
+  const bool active = tid < hidden >> 3;
+  const int d = tid << 3;
+  streams += row * Streams;
+  out += row * Streams;
+  float write[Streams], keep[Streams], factor[2][Streams];
+  float residual[Streams][8], combined[8], extra[8], weight[2][8];
+#pragma unroll
+  for (int s = 0; s < Streams; ++s) {
+    write[s] = write_logit[s];
+    keep[s] = retention_logit[s];
+#pragma unroll
+    for (int n = 0; n < 2; ++n) factor[n][s] = normed[n] ? logits[n][s] : 0.0f;
   }
-  __syncthreads();
-  float writes[8];
-  float retentions[8];
-  float next_factors[8];
-  float next_shortcut_factors[8];
-  for (int s = 0; s < stream_count; ++s) {
-    writes[s] = shared_writes[s];
-    retentions[s] = shared_retentions[s];
-    if (has_next) next_factors[s] = shared_next_factors[s];
-    if (has_next_shortcut) {
-      next_shortcut_factors[s] = shared_next_shortcut_factors[s];
-    }
-  }
-  float rounded[8];
-  float shortcut_rounded[8];
-  float sum = 0.0f;
-  float shortcut_sum = 0.0f;
   if (active) {
-    const int d = tid << 3;
-    float combined[8];
-    nemo_load_bf16x8(update + urow + d, combined);
+#pragma unroll
+    for (int s = 0; s < Streams; ++s) nemo_load_bf16x8(streams + s * hidden + d, residual[s]);
+    nemo_load_bf16x8(update + row + d, combined);
+    if (has_extra) nemo_load_bf16x8(extra_update + row + d, extra);
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+      if (normed[n]) nemo_load_f32x8(weights[n] + d, weight[n]);
+  }
+  float mixed[2][8] = {}, sum[2] = {};
+  if (active) {
     if (has_extra) {
-      float extra[8];
-      nemo_load_bf16x8(extra_update + urow + d, extra);
 #pragma unroll
       for (int j = 0; j < 8; ++j) combined[j] += extra[j];
     }
-    float mixed[8] = {};
-    float shortcut_mixed[8] = {};
-    for (int s = 0; s < stream_count; ++s) {
-      float residual[8];
-      nemo_load_bf16x8(streams + srow + static_cast<int64_t>(s) * hidden + d, residual);
-      uint16_t bits[8];
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        bits[j] = f32_to_bf16(fmaf(combined[j], writes[s], residual[j] * retentions[s]));
-      }
-      *reinterpret_cast<uint4*>(out + srow + static_cast<int64_t>(s) * hidden + d) =
-          make_uint4(
-              static_cast<uint32_t>(bits[0]) | (static_cast<uint32_t>(bits[1]) << 16),
-              static_cast<uint32_t>(bits[2]) | (static_cast<uint32_t>(bits[3]) << 16),
-              static_cast<uint32_t>(bits[4]) | (static_cast<uint32_t>(bits[5]) << 16),
-              static_cast<uint32_t>(bits[6]) | (static_cast<uint32_t>(bits[7]) << 16));
-      if (has_next) {
+    for (int s = 0; s < Streams; ++s) {
+      const float gain = 2.0f * sigmoidf_n(write[s]), retention = 1.0f - max_forget * sigmoidf_n(-keep[s]);
+      float value[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const float sv = bf16_to_f32(bits[j]);
-          mixed[j] += next_factors[s] * sv;
-          if (has_next_shortcut) shortcut_mixed[j] += next_shortcut_factors[s] * sv;
-        }
+      for (int j = 0; j < 8; ++j) value[j] = bf16_round(fmaf(combined[j], gain, residual[s][j] * retention));
+      nemo_store_bf16x8(out + s * hidden + d, value);
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        const float share = bf16_round(sigmoidf_n(factor[n][s]));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) mixed[n][j] += share * value[j];
       }
     }
-    if (has_next) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        rounded[j] = bf16_round(mixed[j]);
-        sum += rounded[j] * rounded[j];
-      }
-      if (has_next_shortcut) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          shortcut_rounded[j] = bf16_round(shortcut_mixed[j]);
-          shortcut_sum += shortcut_rounded[j] * shortcut_rounded[j];
-        }
+        mixed[n][j] = bf16_round(mixed[n][j]);
+        sum[n] += mixed[n][j] * mixed[n][j];
       }
     }
   }
-  if (has_next) {
-    const float variance = block_sum(sum, partial) / static_cast<float>(hidden);
-    const float inv = rsqrtf(variance + eps);
-    if (active) {
-      const int d = tid << 3;
-      float w[8];
-      float y[8];
-      nemo_load_f32x8(next_norm_weight + d, w);
+  if (!next_normed) return;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) y[j] = rounded[j] * inv * w[j];
-      nemo_store_bf16x8(next_row + d, y);
-    }
-    if (has_next_shortcut) {
-      const float shortcut_variance =
-          block_sum(shortcut_sum, partial) / static_cast<float>(hidden);
-      const float shortcut_inv = rsqrtf(shortcut_variance + eps);
-      if (active) {
-        const int d = tid << 3;
-        float w[8];
-        float y[8];
-        nemo_load_f32x8(next_shortcut_norm_weight + d, w);
+  for (int n = 0; n < 2; ++n) {
+    sum[n] = warp_sum(sum[n]);
+    if (lane == 0) partial[n][tid >> 5] = sum[n];
+  }
+  __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 8; ++j) y[j] = shortcut_rounded[j] * shortcut_inv * w[j];
-        nemo_store_bf16x8(next_shortcut_row + d, y);
-      }
-    }
+  for (int n = 0; n < 2; ++n) {
+    if (!normed[n]) continue;
+    const float total = warp_sum(lane < blockDim.x >> 5 ? partial[n][lane] : 0.0f);
+    const float inv = rsqrtf(total / static_cast<float>(hidden) + eps);
+    if (!active) continue;
+    float y[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = mixed[n][j] * inv * weight[n][j];
+    nemo_store_bf16x8(normed[n] + row + d, y);
   }
 }
 
@@ -4250,410 +4071,409 @@ __device__ inline void block_argmax(float& value, int& index, float* sval, int* 
   __syncthreads();
 }
 
-__global__ void nemochonk_router_topk_kernel(const float* logits, const float* bias, int32_t* ids,
-                                             float* weights, int tokens, int n_experts, int top_k,
-                                             int scoring, int use_bias, int bias_space,
-                                             float routed_scale) {
-  const int t = blockIdx.x;
-  const int tid = threadIdx.x;
+// First each wave finds the best of its experts, then one wave the best of
+// those. Nothing waits for memory but the first loads. PerLane: candidates a
+// lane of that wave holds, for top_k up to 4 PerLane.
+template <int PerLane>
+__global__ void __launch_bounds__(NEMO_BLOCK) nemochonk_router_topk_kernel(
+    const float* logits, const float* bias, int32_t* ids, float* weights, int tokens, int n_experts, int top_k,
+    int scoring, int use_bias, int bias_space, float routed_scale) {
+  constexpr int each = NEMO_ROUTER_MAX_EXPERTS / NEMO_BLOCK, waves = NEMO_BLOCK / 32;
   __shared__ float scores[NEMO_ROUTER_MAX_EXPERTS];
-  __shared__ float keys[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float partial[33];
+  __shared__ float best_key[PerLane * 32];
+  __shared__ int best_id[PerLane * 32];
+  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const float* lrow = logits + static_cast<int64_t>(t) * n_experts;
+  float logit[each], score[each], key[each];
+#pragma unroll
+  for (int j = 0; j < each; ++j) {
+    const int i = tid + j * NEMO_BLOCK;
+    logit[j] = i < n_experts ? lrow[i] : -INFINITY;
+    key[j] = use_bias && i < n_experts ? bias[i] : 0.0f;
+  }
   if (scoring == 1) {
     float local_max = -INFINITY;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float v = lrow[i];
-      if (v > local_max) local_max = v;
-    }
+#pragma unroll
+    for (int j = 0; j < each; ++j) local_max = logit[j] > local_max ? logit[j] : local_max;
     const float max_value = block_max(local_max, partial);
     float local_sum = 0.0f;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float e = expf(lrow[i] - max_value);
-      scores[i] = e;
-      local_sum += e;
+#pragma unroll
+    for (int j = 0; j < each; ++j) {
+      score[j] = expf(logit[j] - max_value);
+      local_sum += score[j];
     }
     const float sum_value = block_sum(local_sum, partial);
-    for (int i = tid; i < n_experts; i += blockDim.x) scores[i] /= sum_value;
+#pragma unroll
+    for (int j = 0; j < each; ++j) score[j] /= sum_value;
   } else {
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      scores[i] = 1.0f / (1.0f + expf(-lrow[i]));
-    }
+#pragma unroll
+    for (int j = 0; j < each; ++j) score[j] = 1.0f / (1.0f + expf(-logit[j]));
   }
-  if (use_bias) {
-    if (bias_space == 1) {
-      for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = lrow[i] + bias[i];
-    } else {
-      for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i] + bias[i];
+#pragma unroll
+  for (int j = 0; j < each; ++j) {
+    const int i = tid + j * NEMO_BLOCK;
+    if (i < n_experts) scores[i] = score[j];
+    key[j] = i >= n_experts ? -INFINITY : !use_bias ? score[j] : (bias_space == 1 ? logit[j] : score[j]) + key[j];
+  }
+#pragma clang loop unroll(disable)
+  for (int k = 0; k < top_k; ++k) {
+    float value = -INFINITY;
+    int index = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < each; ++j) {
+      const int i = tid + j * NEMO_BLOCK;
+      if (key[j] > value || (key[j] == value && i < index)) { value = key[j]; index = i; }
     }
-  } else {
-    for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i];
+    warp_argmax(value, index);
+    if (lane == 0) {
+      best_key[k * waves + wave] = value;
+      best_id[k * waves + wave] = index;
+    }
+#pragma unroll
+    for (int j = 0; j < each; ++j)
+      if (tid + j * NEMO_BLOCK == index) key[j] = -INFINITY;
   }
   __syncthreads();
-  if (tid < 32) {
-    constexpr int kMaxPerLane = (NEMO_ROUTER_MAX_EXPERTS + 31) / 32;
-    float local_keys[kMaxPerLane];
+  if (wave) return;
+  float held[PerLane];
+  int held_id[PerLane];
 #pragma unroll
-    for (int j = 0; j < kMaxPerLane; ++j) {
-      const int i = tid + j * 32;
-      local_keys[j] = i < n_experts ? keys[i] : -INFINITY;
+  for (int j = 0; j < PerLane; ++j) {
+    const int i = lane + j * 32;
+    held[j] = i < top_k * waves ? best_key[i] : -INFINITY;
+    held_id[j] = i < top_k * waves ? best_id[i] : 0x7fffffff;
+  }
+  float sum = 0.0f, mine = 0.0f;
+  int chosen = 0;
+#pragma clang loop unroll(disable)
+  for (int k = 0; k < top_k; ++k) {
+    float value = -INFINITY;
+    int index = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < PerLane; ++j)
+      if (held[j] > value || (held[j] == value && held_id[j] < index)) { value = held[j]; index = held_id[j]; }
+    warp_argmax(value, index);
+    const int selected = index < n_experts ? index : 0;
+    const float picked = scores[selected];
+    sum += picked;
+    if (lane == k) { mine = picked; chosen = selected; }
+#pragma unroll
+    for (int j = 0; j < PerLane; ++j)
+      if (held_id[j] == index) held[j] = -INFINITY;
+  }
+  if (lane < top_k) {
+    ids[static_cast<int64_t>(t) * top_k + lane] = chosen;
+    weights[static_cast<int64_t>(t) * top_k + lane] = (mine / sum) * routed_scale;
+  }
+}
+
+// The first matrix for small batches. A lane computes a whole row, so a wave
+// loads 512 bytes for a strip at once, and the inputs, which its rows share, lie
+// in scalar registers. Few waves then keep the memory busy and leave room for
+// what runs beside them. Each row sums four chains of eight columns a strip.
+constexpr int kNemoUpPart = 128;
+constexpr int kNemoUpShare = 4;  // pairs that share their loads
+
+typedef uint32_t NemoScalar16 __attribute__((ext_vector_type(16), aligned(4)));
+
+template <int Rows, int Batch>
+__device__ __forceinline__ void nemo_up_strips(
+    const uint16_t* const (&in)[kNemoUpShare], const uint8_t* __restrict__ codes, const uint8_t* __restrict__ units,
+    int strip, int n, int row, float (&acc)[kNemoUpShare][4]) {
+  uint4 code[Batch];
+  float unit[Batch];
+#pragma unroll
+  for (int b = 0; b < Batch; ++b) {
+    const uint32_t at = static_cast<uint32_t>((strip + b) * n + row);
+    code[b] = *reinterpret_cast<const uint4*>(codes + at * 16u);
+    unit[b] = e8m0_value(units[at]);
+  }
+#pragma unroll
+  for (int b = 0; b < Batch; ++b) {
+    const uint32_t word[4] = {code[b].x, code[b].y, code[b].z, code[b].w};
+    uint32_t pairs[Rows][16];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const auto* from = reinterpret_cast<const __attribute__((address_space(4))) NemoScalar16*>(
+          reinterpret_cast<uint64_t>(in[r] + (strip + b) * 32));
+#pragma unroll
+      for (int i = 0; i < 16; ++i) pairs[r][i] = (*from)[i];
     }
-    int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
-    float* weight_row = weights + static_cast<int64_t>(t) * top_k;
-    float sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      float best_key = -INFINITY;
-      int best = 0x7fffffff;
 #pragma unroll
-      for (int j = 0; j < kMaxPerLane; ++j) {
-        const int i = tid + j * 32;
-        const float key = local_keys[j];
-        if (i < n_experts && (key > best_key || (key == best_key && i < best))) {
-          best_key = key;
-          best = i;
+    for (int c = 0; c < 4; ++c) {
+      float weight[8];
+      e2m1_decode8(word[c], weight);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        float block = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+          const uint32_t two = pairs[r][c * 4 + j / 2];
+          block = fmaf(weight[j], __uint_as_float(two << 16), block);
+          block = fmaf(weight[j + 1], __uint_as_float(two & 0xffff0000u), block);
+        }
+        acc[r][c] = fmaf(unit[b], block, acc[r][c]);
+      }
+    }
+  }
+}
+
+template <int Rows>
+__device__ __forceinline__ void nemo_up_rows(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale, const int (&pair)[kNemoUpShare], int top_k,
+    int expert, int k, int n, uint16_t* out, float clamp_scale) {
+  const int row = blockIdx.x * kNemoUpPart + threadIdx.x, strips = k >> 5;
+  const bool active = row < n;
+  const uint8_t* codes = w + static_cast<int64_t>(expert) * strips * n * 16;
+  const uint8_t* units = scale + static_cast<int64_t>(expert) * strips * n;
+  const uint16_t* in[kNemoUpShare];
+  float acc[kNemoUpShare][4];
+#pragma unroll
+  for (int r = 0; r < kNemoUpShare; ++r) {
+    // Says that all lanes read the same input, for the compiler to load it once.
+    in[r] = x + static_cast<int64_t>(__builtin_amdgcn_readfirstlane(pair[r] / top_k)) * k;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+  }
+  const int at = active ? row : 0;
+  constexpr int kBatch = Rows == 1 ? 4 : 1;  // strips whose loads are under way together
+  int strip = 0;
+#pragma clang loop unroll(disable)
+  for (; strip + kBatch <= strips; strip += kBatch)
+    nemo_up_strips<Rows, kBatch>(in, codes, units, strip, n, at, acc);
+#pragma clang loop unroll(disable)
+  for (; strip < strips; ++strip) nemo_up_strips<Rows, 1>(in, codes, units, strip, n, at, acc);
+  if (!active) return;
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    const float rounded = bf16_round((acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]));
+    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+    const float relu = clamped > 0.f ? clamped : 0.f;
+    out[static_cast<int64_t>(pair[r]) * n + row] = f32_to_bf16(relu * relu);
+  }
+}
+
+// With Shared, up to 128 pairs. Those with the same expert run in groups, and
+// the first pair of each group does the work of all.
+template <bool Shared>
+__global__ void __launch_bounds__(kNemoUpPart) nemochonk_mxfp4_up_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale, const int32_t* selected, uint16_t* out,
+    int pairs, int top_k, int k, int n, float clamp_scale) {
+  const int own = blockIdx.y, expert = selected[own];
+  int pair[kNemoUpShare] = {own, own, own, own}, rows = 1;
+  if constexpr (Shared) {
+    const int lane = threadIdx.x & 31;
+    uint32_t same[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      same[b] = static_cast<uint32_t>(__ballot(lane + b * 32 < pairs && selected[lane + b * 32] == expert));
+    unsigned long long low = same[0] | static_cast<unsigned long long>(same[1]) << 32;
+    unsigned long long high = same[2] | static_cast<unsigned long long>(same[3]) << 32;
+    const unsigned long long below = (1ull << (own & 63)) - 1;
+    const int rank = own < 64 ? __popcll(low & below) : __popcll(low) + __popcll(high & below);
+    if (rank % kNemoUpShare) return;
+    if (own < 64) low &= ~below; else { low = 0; high &= ~below; }
+    rows = __popcll(low) + __popcll(high);
+#pragma unroll
+    for (int r = 0; r < kNemoUpShare; ++r) {
+      pair[r] = low ? __ffsll(low) - 1 : high ? __ffsll(high) + 63 : own;
+      if (low) low &= low - 1; else high &= high - 1;
+    }
+  }
+  if (expert < 0) return;  // computed on the CPU
+  switch (rows) {
+    case 1: return nemo_up_rows<1>(x, w, scale, pair, top_k, expert, k, n, out, clamp_scale);
+    case 2: return nemo_up_rows<2>(x, w, scale, pair, top_k, expert, k, n, out, clamp_scale);
+    case 3: return nemo_up_rows<3>(x, w, scale, pair, top_k, expert, k, n, out, clamp_scale);
+    default: return nemo_up_rows<4>(x, w, scale, pair, top_k, expert, k, n, out, clamp_scale);
+  }
+}
+
+// The second matrices lie by column, in tiles of 256 rows and a strip's 32
+// columns: [expert][strip][tile][column][128 bytes], row r of a tile in nibble
+// r. A last tile with fewer rows has shorter columns. The scales lie by row,
+// [expert][strip][row]. Most hidden values are zero, and no kernel for small
+// batches, here or on the CPU, reads the columns of those. A column is a cache
+// line of the GPU and a tile a page of the host.
+constexpr int kNemoTileRows = 256;
+__device__ __forceinline__ int nemo_down_column_bytes(int row, int n) {
+  const int rows = n - row / kNemoTileRows * kNemoTileRows;
+  return (rows < kNemoTileRows ? rows : kNemoTileRows) / 2;
+}
+// Byte of column 0 of an expert's first strip with the code of `row`. The next
+// column is nemo_down_column_bytes further, the next strip 16 n bytes.
+__device__ __forceinline__ int nemo_down_byte(int row) {
+  return row / kNemoTileRows * kNemoTileRows * 16 + row % kNemoTileRows / 2;
+}
+
+// The sums are those of nemo_up_strips, bit for bit: a wave runs one
+// of its four chains for kNemoDownPart rows, and a product with zero adds
+// nothing. First it lists the columns that one of its rows of input needs. Then
+// it loads them in batches, so that it waits for memory once per batch.
+constexpr int kNemoDownPart = 128, kNemoDownBatch = 16;
+constexpr int kNemoDownStrips = 128;                   // one list covers this many
+constexpr int kNemoDownList = kNemoDownStrips * 8;     // columns of a chain in them
+constexpr int kNemoDownShare = 2;                      // pairs that share their loads
+
+// 2^(e - 127) of byte j. Zero stands for the subnormal 2^-127.
+__device__ __forceinline__ float nemo_unit_of(uint32_t word, int j) {
+  const uint32_t v = (j == 0 ? word << 23 : j == 1 ? word << 15 : j == 2 ? word << 7 : word >> 1) & 0x7f800000u;
+  return __uint_as_float(v > 0x00400000u ? v : 0x00400000u);
+}
+
+template <int Rows>
+__device__ __forceinline__ void nemo_down_rows(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, const uint8_t* __restrict__ scale,
+    const int (&pair)[kNemoDownShare], const float* __restrict__ weights, float* __restrict__ accum,
+    int expert, int k, int n, uint16_t* column, uint16_t* value) {
+  const int sub = threadIdx.x >> 5, lane = threadIdx.x & 31, part = blockIdx.x * kNemoDownPart;
+  uint16_t* const values = value;
+  column += sub * kNemoDownList;
+  value += sub * kNemoDownList * Rows;
+  // Four rows a lane. n is a multiple of 32, so they all exist or none does.
+  const int row = part + lane * 4 < n ? part + lane * 4 : 0;
+  // Offsets in 32 bits: with 64, a fifth of the time goes into addresses.
+  const uint32_t stride = nemo_down_column_bytes(part, n), code_byte = nemo_down_byte(row), unit_byte = row;
+  const uint8_t* __restrict__ codes = w + static_cast<int64_t>(expert) * k * (n / 2);
+  const uint8_t* __restrict__ units = scale + static_cast<int64_t>(expert) * (k >> 5) * n;
+  float chain[Rows][4], block[Rows][4], unit[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unit[j] = 0.f;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) chain[r][j] = block[r][j] = 0.f;
+  }
+  int now = -1;
+#pragma clang loop unroll(disable)
+  for (int base = 0; base < k >> 5; base += kNemoDownStrips) {
+    const int strips = (k >> 5) - base < kNemoDownStrips ? (k >> 5) - base : kNemoDownStrips;
+    int count = 0;
+#pragma clang loop unroll(disable)
+    for (int turn = 0; turn < strips; turn += 32) {
+      const int strip = turn + lane;
+      uint4 raw[Rows];
+      uint32_t used = 0;
+      if (strip < strips) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          raw[r] = *reinterpret_cast<const uint4*>(
+              x + static_cast<int64_t>(pair[r]) * k + (base + strip) * 32 + sub * 8);
+          const uint32_t* q = &raw[r].x;
+#pragma unroll
+          for (int c = 0; c < 8; ++c) used |= uint32_t((q[c >> 1] >> (c & 1) * 16 & 0x7fffu) != 0) << c;
         }
       }
-      warp_argmax(best_key, best);
-      int selected = best;
-      if (selected >= n_experts) selected = 0;
-      if (tid == 0) {
-        id_row[k] = selected;
-        const float score = scores[selected];
-        weight_row[k] = score;
-        sum += score;
+      int before = 0, all = 0;
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        const uint32_t vote = static_cast<uint32_t>(__ballot(used >> c & 1u));
+        before = __builtin_amdgcn_mbcnt_lo(vote, before);
+        all += __popc(vote);
       }
 #pragma unroll
-      for (int j = 0; j < kMaxPerLane; ++j) {
-        if (tid + j * 32 == selected) local_keys[j] = -INFINITY;
-      }
-    }
-    if (tid == 0) {
-      for (int k = 0; k < top_k; ++k) {
-        weight_row[k] = (weight_row[k] / sum) * routed_scale;
-      }
-    }
-  }
-}
-
-__global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const uint8_t* w,
-                                                     const uint8_t* scale, const int32_t* selected,
-                                                     uint16_t* out, int tokens, int top_k, int k, int n,
-                                                     float clamp_scale) {
-  const int row = blockIdx.x * 8 + (threadIdx.x >> 5) * 2;
-  if (row >= n) return;
-  const int slot = blockIdx.y;
-  const int t = blockIdx.z;
-  const int lane = threadIdx.x & 31;
-  const int expert = selected[static_cast<int64_t>(t) * top_k + slot];
-  const bool valid1 = row + 1 < n;
-  float acc0, acc1;
-  if (valid1) {
-    mxfp4_warp_dot_two_rows_packed<true>(
-        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
-        acc0, acc1);
-  } else {
-    mxfp4_warp_dot_two_rows_packed<false>(
-        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
-        acc0, acc1);
-  }
-  const float total0 = warp_sum(acc0);
-  if (lane == 0) {
-    const float rounded = bf16_round(total0);
-    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-    const float relu = clamped > 0.f ? clamped : 0.f;
-    out[(static_cast<int64_t>(t) * top_k + slot) * n + row] = f32_to_bf16(relu * relu);
-  }
-  if (valid1) {
-    const float total1 = warp_sum(acc1);
-    if (lane == 0) {
-      const float rounded = bf16_round(total1);
-      const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-      const float relu = clamped > 0.f ? clamped : 0.f;
-      out[(static_cast<int64_t>(t) * top_k + slot) * n + row + 1] =
-          f32_to_bf16(relu * relu);
-    }
-  }
-}
-
-__global__ void nemochonk_mxfp4_grouped_relu2_1row_kernel(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, uint16_t* out, int tokens, int top_k, int k, int n,
-    float clamp_scale) {
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
-  const int sub = lane & 3;
-  const int slot = blockIdx.y;
-  const int t = blockIdx.z;
-  const int pair = t * top_k + slot;
-  const int expert = selected[pair];
-  float acc = 0.0f;
-  if (row < n) {
-    acc = mxfp4_lane_row_dot_packed(
-        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, sub);
-  }
-  acc += __shfl_xor(acc, 1, 32);
-  acc += __shfl_xor(acc, 2, 32);
-  if (sub == 0 && row < n) {
-    const float rounded = bf16_round(acc);
-    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-    const float relu = clamped > 0.f ? clamped : 0.f;
-    out[static_cast<int64_t>(pair) * n + row] = f32_to_bf16(relu * relu);
-  }
-}
-
-// Deduplicated small-batch routed-expert kernels.  Each block handles one
-// first-occurrence pair for an expert, scans the pair table for the other
-// tokens routed to that expert, and reuses the decoded weight strip across
-// all of them.  This avoids a separate sort launch and keeps the per-pair
-// accumulation order identical to the grouped single-row path.
-// Larger groups raise the register budget of every wave.
-constexpr int kDedupRows = 4;
-
-template <int Rows>
-struct DedupCount {
-  static constexpr int value = Rows;
-};
-
-template <int Rows, typename Body>
-__device__ __forceinline__ void mxfp4_dedup_dispatch(int rows, Body body) {
-  if (rows == Rows) {
-    body(DedupCount<Rows>{});
-  } else if constexpr (Rows > 1) {
-    mxfp4_dedup_dispatch<Rows - 1>(rows, body);
-  }
-}
-
-template <int Rows>
-__device__ __forceinline__ void mxfp4_dedup_relu2_rows(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* pair_local_in, int top_k, int expert, int k, int n,
-    int row, int sub, bool active, uint16_t* out, float clamp_scale) {
-  int pair_local[Rows];
-  int token_local[Rows];
+      for (int c = 0; c < 8; ++c) {
+        if (!(used >> c & 1u)) continue;
+        const int at = count + before + __popc(used & ((1u << c) - 1u));
+        column[at] = strip * 32 + sub * 8 + c;
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) {
-    pair_local[r] = pair_local_in[r];
-    token_local[r] = pair_local_in[r] / top_k;
-  }
-  const int strips = k >> 5;
-  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
-  float acc[Rows];
+        for (int r = 0; r < Rows; ++r) value[at * Rows + r] = (&raw[r].x)[c >> 1] >> (c & 1) * 16;
+      }
+      count += all;
+    }
+    count = __builtin_amdgcn_readfirstlane(count);
+    // Products with zero fill up the last batch.
+    const int fill = -count & (kNemoDownBatch - 1);
+    if (lane < fill) {
+      column[count + lane] = column[count - 1];
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-  if (active && Rows == 1) {
-    acc[0] = mxfp4_lane_row_dot_packed(
-        x + static_cast<int64_t>(token_local[0]) * k, w, scale, expert, row, k, n, sub);
-  } else if (active) {
+      for (int r = 0; r < Rows; ++r) value[(count + lane) * Rows + r] = 0;
+    }
 #pragma clang loop unroll(disable)
-    for (int strip = 0; strip < strips; ++strip) {
-      const int64_t row_base = (expert_strip + strip) * n;
-      const uint32_t p = *reinterpret_cast<const uint32_t*>(
-          w + (row_base + row) * 16 + (sub << 2));
-      const float sc = e8m0_value(scale[row_base + row]);
-      float weight[8];
-      e2m1_decode8(p, weight);
-      const int c0 = (strip << 5) + (sub << 3);
+    for (int first = 0; first < count; first += kNemoDownBatch) {
+      uint32_t word[kNemoDownBatch], e[kNemoDownBatch];
+      int cols[kNemoDownBatch];
+      float v[kNemoDownBatch][Rows];
 #pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(
-            x + static_cast<int64_t>(token_local[r]) * k + c0);
-        float block = 0.0f;
-        block = fmaf(weight[0], bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
-        block = fmaf(weight[1], bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
-        block = fmaf(weight[2], bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
-        block = fmaf(weight[3], bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
-        block = fmaf(weight[4], bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
-        block = fmaf(weight[5], bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
-        block = fmaf(weight[6], bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
-        block = fmaf(weight[7], bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
-        acc[r] = fmaf(sc, block, acc[r]);
+      for (int i = 0; i < kNemoDownBatch; ++i) cols[i] = column[first + i];
+#pragma unroll
+      for (int i = 0; i < kNemoDownBatch; ++i)
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) v[i][r] = bf16_to_f32(value[(first + i) * Rows + r]);
+#pragma unroll
+      for (int i = 0; i < kNemoDownBatch; ++i) cols[i] = base * 32 + __builtin_amdgcn_readfirstlane(cols[i]);
+#pragma unroll
+      for (int i = 0; i < kNemoDownBatch; ++i) {
+        const uint32_t strip = static_cast<uint32_t>(cols[i] >> 5) * n;
+        const uint32_t code = strip * 16 + (cols[i] & 31) * stride + code_byte, unit_at = strip + unit_byte;
+        word[i] = *reinterpret_cast<const uint16_t*>(codes + code);
+        e[i] = *reinterpret_cast<const uint32_t*>(units + unit_at);
+      }
+#pragma unroll
+      for (int i = 0; i < kNemoDownBatch; ++i) {
+        if (cols[i] >> 5 != now) {
+          now = cols[i] >> 5;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+              chain[r][j] = fmaf(unit[j], block[r][j], chain[r][j]);
+              block[r][j] = 0.f;
+            }
+            unit[j] = nemo_unit_of(e[i], j);
+          }
+        }
+        float weight[8];
+        e2m1_decode8(word[i], weight);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) block[r][j] = fmaf(weight[j], v[i][r], block[r][j]);
       }
     }
   }
+  // The four chains meet where the values were.
+  float* mine = reinterpret_cast<float*>(value);
+#pragma unroll
+  for (int r = 0; r < Rows; ++r)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      mine[r * kNemoDownPart + lane * 4 + j] = fmaf(unit[j], block[r][j], chain[r][j]);
+  __syncthreads();
+  const int at = threadIdx.x;
+  if (part + at >= n) return;
+  constexpr int step = kNemoDownList * Rows / 2;
 #pragma unroll
   for (int r = 0; r < Rows; ++r) {
-    float v = acc[r];
-    v += __shfl_xor(v, 1, 32);
-    v += __shfl_xor(v, 2, 32);
-    if (active && sub == 0) {
-      const float rounded = bf16_round(v);
-      const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-      const float relu = clamped > 0.f ? clamped : 0.f;
-      out[static_cast<int64_t>(pair_local[r]) * n + row] = f32_to_bf16(relu * relu);
+    const float* a = reinterpret_cast<const float*>(values) + r * kNemoDownPart + at;
+    accum[static_cast<int64_t>(pair[r]) * n + part + at] =
+        weights[pair[r]] * bf16_round((a[0] + a[step]) + (a[2 * step] + a[3 * step]));
+  }
+}
+
+template <bool Share>
+__global__ void __launch_bounds__(kNemoDownPart) nemochonk_mxfp4_accum_kernel(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ selected, const float* __restrict__ weights, float* __restrict__ accum,
+    int pairs, int k, int n) {
+  constexpr int most = Share ? kNemoDownShare : 1;
+  __shared__ uint16_t column[4 * kNemoDownList];
+  __shared__ __align__(4) uint16_t value[4 * kNemoDownList * most];
+  const int c = blockIdx.y, expert = selected[c];
+  if (expert < 0) return;  // computed on the CPU
+  int pair[kNemoDownShare] = {c, c};
+  if constexpr (Share) {
+    // Pairs with the same expert go together in twos. The first one runs both.
+    int rank = 0;
+    for (int j = 0; j < c; ++j) rank += selected[j] == expert;
+    if (rank % kNemoDownShare) return;
+    for (int j = c + 1; j < pairs; ++j) {
+      if (selected[j] != expert) continue;
+      pair[1] = j;
+      return nemo_down_rows<2>(x, w, scale, pair, weights, accum, expert, k, n, column, value);
     }
   }
-}
-
-template <int Rows>
-__device__ __forceinline__ void mxfp4_dedup_accum_rows(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* pair_local_in, const float* weights, int expert, int k,
-    int n, int row, int sub, bool active, float* accum) {
-  int pair_local[Rows];
-  float weight_local[Rows];
-#pragma unroll
-  for (int r = 0; r < Rows; ++r) {
-    pair_local[r] = pair_local_in[r];
-    weight_local[r] = weights[pair_local_in[r]];
-  }
-  const int strips = k >> 5;
-  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
-  float acc[Rows];
-#pragma unroll
-  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-  if (active && Rows == 1) {
-    acc[0] = mxfp4_lane_row_dot_packed(
-        x + static_cast<int64_t>(pair_local[0]) * k, w, scale, expert, row, k, n, sub);
-  } else if (active) {
-#pragma clang loop unroll(disable)
-    for (int strip = 0; strip < strips; ++strip) {
-      const int64_t row_base = (expert_strip + strip) * n;
-      const uint32_t p = *reinterpret_cast<const uint32_t*>(
-          w + (row_base + row) * 16 + (sub << 2));
-      const float sc = e8m0_value(scale[row_base + row]);
-      float weight[8];
-      e2m1_decode8(p, weight);
-      const int c0 = (strip << 5) + (sub << 3);
-#pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(
-            x + static_cast<int64_t>(pair_local[r]) * k + c0);
-        float block = 0.0f;
-        block = fmaf(weight[0], bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
-        block = fmaf(weight[1], bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
-        block = fmaf(weight[2], bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
-        block = fmaf(weight[3], bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
-        block = fmaf(weight[4], bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
-        block = fmaf(weight[5], bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
-        block = fmaf(weight[6], bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
-        block = fmaf(weight[7], bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
-        acc[r] = fmaf(sc, block, acc[r]);
-      }
-    }
-  }
-#pragma unroll
-  for (int r = 0; r < Rows; ++r) {
-    float v = acc[r];
-    v += __shfl_xor(v, 1, 32);
-    v += __shfl_xor(v, 2, 32);
-    if (active && sub == 0) {
-      accum[static_cast<int64_t>(pair_local[r]) * n + row] =
-          weight_local[r] * bf16_round(v);
-    }
-  }
-}
-
-__global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_relu2_kernel(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, uint16_t* out, int pairs, int top_k, int k,
-    int n, float clamp_scale) {
-  const int c = blockIdx.y;
-  if (c >= pairs) return;
-  const int expert = selected[c];
-  // Rows sharing an expert run in groups of kDedupRows; the first pair of
-  // each group owns it.
-  int rank = 0;
-  for (int j = 0; j < c; ++j) rank += selected[j] == expert;
-  if (rank % kDedupRows) return;
-  int pair_local[kDedupRows];
-  int rows = 0;
-  for (int j = c; j < pairs && rows < kDedupRows; ++j) {
-    if (selected[j] == expert) pair_local[rows++] = j;
-  }
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
-  const int sub = lane & 3;
-  const bool active = row < n;
-  mxfp4_dedup_dispatch<kDedupRows>(rows, [&](auto count) {
-    mxfp4_dedup_relu2_rows<decltype(count)::value>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale);
-  });
-}
-
-__global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_accum_kernel(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, const float* weights, float* accum, int pairs,
-    int k, int n) {
-  const int c = blockIdx.y;
-  if (c >= pairs) return;
-  const int expert = selected[c];
-  // Rows sharing an expert run in groups of kDedupRows; the first pair of
-  // each group owns it.
-  int rank = 0;
-  for (int j = 0; j < c; ++j) rank += selected[j] == expert;
-  if (rank % kDedupRows) return;
-  int pair_local[kDedupRows];
-  int rows = 0;
-  for (int j = c; j < pairs && rows < kDedupRows; ++j) {
-    if (selected[j] == expert) pair_local[rows++] = j;
-  }
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
-  const int sub = lane & 3;
-  const bool active = row < n;
-  mxfp4_dedup_dispatch<kDedupRows>(rows, [&](auto count) {
-    mxfp4_dedup_accum_rows<decltype(count)::value>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum);
-  });
-}
-
-__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, const float* weights, float* accum,
-    int tokens, int top_k, int k, int n) {
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
-  const int sub = lane & 3;
-  const int slot = blockIdx.y;
-  const int t = blockIdx.z;
-  const int pair = t * top_k + slot;
-  const int expert = selected[pair];
-  float acc = 0.0f;
-  if (row < n) {
-    acc = mxfp4_lane_row_dot_packed(
-        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, sub);
-  }
-  acc += __shfl_xor(acc, 1, 32);
-  acc += __shfl_xor(acc, 2, 32);
-  if (sub == 0 && row < n) {
-    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(acc);
-  }
-}
-
-__global__ void nemochonk_mxfp4_grouped_accum_kernel(const uint16_t* x, const uint8_t* w,
-                                                     const uint8_t* scale, const int32_t* selected,
-                                                     const float* weights, float* accum, int tokens,
-                                                     int top_k, int k, int n) {
-  const int row = blockIdx.x * 8 + (threadIdx.x >> 5) * 2;
-  if (row >= n) return;
-  const int slot = blockIdx.y;
-  const int t = blockIdx.z;
-  const int lane = threadIdx.x & 31;
-  const int pair = t * top_k + slot;
-  const int expert = selected[pair];
-  const bool valid1 = row + 1 < n;
-  float acc0, acc1;
-  if (valid1) {
-    mxfp4_warp_dot_two_rows_packed<true>(
-        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, lane,
-        acc0, acc1);
-  } else {
-    mxfp4_warp_dot_two_rows_packed<false>(
-        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, lane,
-        acc0, acc1);
-  }
-  const float total0 = warp_sum(acc0);
-  if (lane == 0) {
-    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total0);
-  }
-  if (valid1) {
-    const float total1 = warp_sum(acc1);
-    if (lane == 0) {
-      accum[static_cast<int64_t>(pair) * n + row + 1] = weights[pair] * bf16_round(total1);
-    }
-  }
+  nemo_down_rows<1>(x, w, scale, pair, weights, accum, expert, k, n, column, value);
 }
 
 // Sort routed (token, expert, weight) pairs by expert on device and build
@@ -4809,6 +4629,7 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
     const int32_t* chunk_rows, const int32_t* chunk_count,
     float* pair_accum, int k, int n) {
   __shared__ uint4 x_tile[NEMO_SORT_CHUNK_ROWS][32];
+  __shared__ uint32_t codes[2][256];  // 16 rows of 256 columns
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4845,38 +4666,32 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
           x_tile[r][lane_col] = make_uint4(0u, 0u, 0u, 0u);
         }
       }
+      const int column = base + (tid & 255), codes_row = blockIdx.x * 16 + (tid >> 8) * 8;
+      if (blockIdx.x * 16 < n && column < k) {
+        codes[tid >> 8][tid & 255] = *reinterpret_cast<const uint32_t*>(
+            w + (expert_strip + column / 32) * n * 16 + nemo_down_byte(codes_row) +
+            column % 32 * nemo_down_column_bytes(codes_row, n));
+      }
       __syncthreads();
       const int col = base + (lane << 3);
       if (active && col + 8 <= k) {
         const int strip = (base >> 5) + (lane >> 2);
-        const int byte_in_strip = (lane & 3) << 2;
-        const int64_t row_base = (expert_strip + strip) * n;
-        const uint32_t p = *reinterpret_cast<const uint32_t*>(
-            w + (row_base + row) * 16 + byte_in_strip);
-        const float sc = e8m0_value(scale[row_base + row]);
-        const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
-        const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
-        const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
-        const uint8_t b3 = static_cast<uint8_t>(p >> 24);
-        const float w0 = e2m1_value(b0 & 0x0F);
-        const float w1 = e2m1_value(b0 >> 4);
-        const float w2 = e2m1_value(b1 & 0x0F);
-        const float w3 = e2m1_value(b1 >> 4);
-        const float w4 = e2m1_value(b2 & 0x0F);
-        const float w5 = e2m1_value(b2 >> 4);
-        const float w6 = e2m1_value(b3 & 0x0F);
-        const float w7 = e2m1_value(b3 >> 4);
+        const float sc = e8m0_value(scale[(expert_strip + strip) * n + row]);
+        const uint32_t* column_codes = &codes[warp >> 3][lane << 3];
+        float weight[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) weight[i] = e2m1_value(column_codes[i] >> (warp & 7) * 4 & 15u);
         for (int r = 0; r < rows; ++r) {
           const uint4 raw = x_tile[r][lane];
           float block = 0.0f;
-          block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
-          block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
-          block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
-          block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
-          block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
-          block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
-          block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
-          block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+          block = fmaf(weight[0], bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+          block = fmaf(weight[1], bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+          block = fmaf(weight[2], bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+          block = fmaf(weight[3], bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+          block = fmaf(weight[4], bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+          block = fmaf(weight[5], bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+          block = fmaf(weight[6], bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+          block = fmaf(weight[7], bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
           acc[r] = fmaf(sc, block, acc[r]);
         }
       }
@@ -5144,6 +4959,16 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   }
 }
 
+// Nibble i of lane r from nibble r of lane i, for each eight lanes.
+__device__ __forceinline__ uint32_t nemo_turn_nibbles(uint32_t own, int lane) {
+  uint32_t other = __builtin_amdgcn_mov_dpp8(own, 0x688facu);  // 4 5 6 7 0 1 2 3
+  own = __builtin_amdgcn_perm(other, own, lane & 4 ? 0x03020706u : 0x05040100u);
+  other = __builtin_amdgcn_mov_dpp8(own, 0xb3e21au);  // 2 3 0 1 6 7 4 5
+  own = __builtin_amdgcn_perm(other, own, lane & 2 ? 0x03070105u : 0x06020400u);
+  other = __builtin_amdgcn_mov_dpp8(own, 0xde54c1u);  // 1 0 3 2 5 4 7 6
+  return lane & 1 ? (own & 0xf0f0f0f0u) | (other >> 4 & 0x0f0f0f0fu) : (own & 0x0f0f0f0fu) | (other & 0x0f0f0f0fu) << 4;
+}
+
 template <int M>
 __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
     const uint16_t* __restrict__ pair_hidden,
@@ -5176,7 +5001,6 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
       w + static_cast<int64_t>(expert) * strip_stride * 16;
   const uint8_t* __restrict__ sbase =
       scale + static_cast<int64_t>(expert) * strip_stride;
-  const bool valid_col = col < n;
   int32_t row_index[loads];
 #pragma unroll
   for (int i = 0; i < loads; ++i) {
@@ -5192,44 +5016,33 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
       for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
     }
   }
+  // Threads past the last row read another one, and nothing uses its sums.
+  const int from_row = col < n ? col : t & 7;
+  const int column_bytes = nemo_down_column_bytes(from_row, n);
+  const int column0 = nemo_down_byte(from_row & ~7) + (t & 7) * column_bytes;
 #pragma unroll 2
   for (int j = 0; j < k; j += 32) {
     NemoPanelW2Stage& stage = stages[(j >> 5) & 1];
-    if (valid_col) {
-      const int strip = j >> 5;
-      const int64_t woff = (static_cast<int64_t>(strip) * n + col) * 16;
-      const uint32_t words[4] = {
-          *reinterpret_cast<const uint32_t*>(wbase + woff),
-          *reinterpret_cast<const uint32_t*>(wbase + woff + 4),
-          *reinterpret_cast<const uint32_t*>(wbase + woff + 8),
-          *reinterpret_cast<const uint32_t*>(wbase + woff + 12),
-      };
-      const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        uint32_t v[4];
-        lut.Unpack(words[p], v);
-        stage.b[p][t] = make_uint4(v[0], v[1], v[2], v[3]);
-      }
-    } else {
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        stage.b[p][t] = make_uint4(0u, 0u, 0u, 0u);
-      }
-    }
-    const int strip = j >> 6;
-    const int in_strip = j & 63;
-#pragma unroll
-    for (int i = 0; i < loads; ++i) {
-      const int r = (t + i * 384) >> 2;
-      if (r < M) {
-        const int64_t offset =
-            (static_cast<int64_t>(strip) * slots + row_index[i]) * 64 +
-            in_strip + (t & 3) * 8;
-        stage.a[t & 3][r] =
-            *reinterpret_cast<const uint4*>(pair_hidden + offset);
-      }
-    }
+    // Eight rows of eight columns are one word in each of eight lanes.
+    const uint8_t* from = wbase + static_cast<int64_t>(j >> 5) * n * 16 + column0;
+    const auto word = [&](int p) { return *reinterpret_cast<const uint32_t*>(from + p * 8 * column_bytes); };
+    const uint32_t w0 = word(0), w1 = word(1), w2 = word(2), w3 = word(3);
+    const uint32_t unit = sbase[static_cast<int64_t>(j >> 5) * n + from_row];
+    const uint16_t* source = pair_hidden + static_cast<int64_t>(j >> 6) * slots * 64 + (j & 63) + (t & 3) * 8;
+    static_assert(loads <= 2);
+    uint4 in0, in1;
+    if (t >> 2 < M) in0 = *reinterpret_cast<const uint4*>(source + static_cast<int64_t>(row_index[0]) * 64);
+    if (loads > 1 && (t + 384) >> 2 < M) in1 = *reinterpret_cast<const uint4*>(source + static_cast<int64_t>(row_index[loads - 1]) * 64);
+    const NemoBfTable lut(unit);
+    const auto put = [&](int p, uint32_t word) {
+      uint32_t v[4];
+      // Turned, a lane has the eight columns of its row.
+      lut.Unpack(nemo_turn_nibbles(word, t), v);
+      stage.b[p][t] = make_uint4(v[0], v[1], v[2], v[3]);
+    };
+    put(0, w0); put(1, w1); put(2, w2); put(3, w3);
+    if (t >> 2 < M) stage.a[t & 3][t >> 2] = in0;
+    if (loads > 1 && (t + 384) >> 2 < M) stage.a[t & 3][(t + 384) >> 2] = in1;
     nemo_panel_sync();
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
@@ -5551,6 +5364,33 @@ __global__ void nemochonk_repack_mxfp4_w_kernel(
   }
 }
 
+// The same for the second matrices, into the layout at kNemoTileRows.
+__global__ void nemochonk_repack_mxfp4_columns_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int n,
+    int strips) {
+  __shared__ uint4 tile[8][32];
+  const int s = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int strip = static_cast<int>(blockIdx.y) * 8 + s, row = static_cast<int>(blockIdx.x) * 32;
+  const int64_t expert_base = static_cast<int64_t>(blockIdx.z) * n * strips;
+  if (strip < strips) {
+    tile[s][lane] = *reinterpret_cast<const uint4*>(
+        src + (expert_base + static_cast<int64_t>(row + lane) * strips + strip) * 16);
+  }
+  __syncthreads();
+  if (strip >= strips) return;
+  uint32_t out[4] = {};
+#pragma unroll
+  for (int r = 0; r < 32; ++r) {
+    const uint32_t word = reinterpret_cast<const uint32_t*>(&tile[s][r])[lane >> 3];
+    out[r >> 3] |= (word >> (lane & 7) * 4 & 15u) << (r & 7) * 4;
+  }
+  *reinterpret_cast<uint4*>(dst + (expert_base + static_cast<int64_t>(strip) * n) * 16 +
+                            nemo_down_byte(row) + lane * nemo_down_column_bytes(row, n)) =
+      make_uint4(out[0], out[1], out[2], out[3]);
+}
+
 __global__ void nemochonk_repack_mxfp4_s_kernel(
     const uint8_t* __restrict__ src,
     uint8_t* __restrict__ dst,
@@ -5594,17 +5434,23 @@ extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
     int count,
     int n,
     int k,
+    int by_column,
     hipStream_t stream) {
   if (!w_src || !s_src || !w_dst || !s_dst || count <= 0 || n <= 0 || k <= 0 ||
-      (k & 31) != 0) {
+      (k & 31) != 0 || (by_column && (n & 31) != 0)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int strips = k >> 5;
   const dim3 grid(static_cast<unsigned>((n + 31) / 32),
                   static_cast<unsigned>((strips + 31) / 32),
                   static_cast<unsigned>(count));
-  nemochonk_repack_mxfp4_w_kernel<<<grid, 256, 0, stream>>>(
-      w_src, w_dst, count, n, strips);
+  if (by_column) {
+    nemochonk_repack_mxfp4_columns_kernel<<<dim3(grid.x, static_cast<unsigned>((strips + 7) / 8), grid.z), 256, 0, stream>>>(
+        w_src, w_dst, n, strips);
+  } else {
+    nemochonk_repack_mxfp4_w_kernel<<<grid, 256, 0, stream>>>(
+        w_src, w_dst, count, n, strips);
+  }
   nemochonk_repack_mxfp4_s_kernel<<<grid, 256, 0, stream>>>(
       s_src, s_dst, count, n, strips);
   return static_cast<int>(hipGetLastError());
@@ -5613,7 +5459,8 @@ extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
 // Every spilled bank shares one pool of slots. Cache metadata and copies are
 // ordered with the expert readers on the same stream.
 //   state: clock, lookup[keys] (slot + 1), owner[slots] (key + 1), stamp[slots],
-//          misses[NEMO_POOL_PAIRS]
+//          misses[NEMO_POOL_PAIRS], heat[keys] (FP32), heated[keys] (clock)
+// A lookup below zero names a slot whose weights are still on their way.
 // A thread proposes the least recently used slot among those congruent to its
 // index, and the oldest proposals are evicted. Slots this batch uses are never
 // proposed. With pairs <= min(NEMO_POOL_PAIRS, slots) enough threads always
@@ -5716,12 +5563,13 @@ __global__ void nemo_promote_experts(const int* ids, const int* misses,
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
       const int64_t from = static_cast<int64_t>(src) * vectors + i;
       const int64_t to = static_cast<int64_t>(dst) * vectors + i;
+      const uint4 second = w2[from];
       dest[to] = w1[from];
-      dest[plane + to] = w2[from];
       if (i < scales) {
         dest[weights + dst * scales + i] = s1[src * scales + i];
         dest[plane + weights + dst * scales + i] = s2[src * scales + i];
       }
+      dest[plane + to] = second;
     }
   }
 }
@@ -5739,6 +5587,309 @@ extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
   if (status != hipSuccess) return status;
   nemo_promote_experts<<<kNemoCopyGroups, 256, 0, stream>>>(
       ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors, pairs);
+  return hipGetLastError();
+}
+
+// Mailbox of one block, in coherent host memory. Layout shared with
+// kernels/host_x86/mxfp4_experts.cpp: then BF16 latent rows, then FP32 sums.
+constexpr int kNemoMailTokens = 8, kNemoMailPairs = kNemoMailTokens * 16;
+struct NemoMail {
+  uint32_t ready, answered, unused[14];
+  int expert[kNemoMailPairs];
+  float weight[kNemoMailPairs];
+};
+
+// The `most` largest values of 256 threads. The waves choose first, so that
+// few values are left to compare. Equal values count in the order of the threads.
+struct NemoTop {
+  float value[8 * 16];
+  int item[2][8 * 16], place[16];
+  __device__ __forceinline__ void offer(float mine, int first, int second, int most) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (int r = 0; r < most; ++r) {
+      float best = mine;
+#pragma unroll
+      for (int step = 16; step; step >>= 1) best = fmaxf(best, __shfl_xor(best, step, 32));
+      const uint32_t equal = static_cast<uint32_t>(__ballot(mine == best));
+      if (lane == __ffs(equal) - 1) {
+        value[wave * most + r] = mine;
+        item[0][wave * most + r] = first;
+        item[1][wave * most + r] = second;
+        mine = -INFINITY;
+      }
+    }
+  }
+  // After a barrier. `place` is complete after another one.
+  __device__ __forceinline__ void rank(int most) {
+    const int t = threadIdx.x, count = 8 * most;
+    if (t >= count) return;
+    const float mine = value[t];
+    int before = 0;
+#pragma unroll 8
+    for (int j = 0; j < count; ++j) before += value[j] > mine || (value[j] == mine && j < t);
+    if (before < most) place[before] = t;
+  }
+};
+
+// Send a small batch's experts to where their weights are. Those with a slot
+// get it in `ids`, the others -1 and a place in the mail. Up to `most` of the
+// hottest missing ones are given the slots of colder experts: `copies` lists
+// slots, then experts, for a copy beside the next blocks. Until this block
+// runs again they count as missing. The CPU gets the mail before the search
+// for colder experts.
+__global__ void __launch_bounds__(256) nemo_split_routes(
+    int* ids, const float* route_weight, const uint16_t* latent, int* state, NemoMail* mail, int* copies,
+    int keys, int slots, int pairs, int tokens, int width, int experts, int base, int most,
+    uint32_t sequence, float cooling, float margin, float floor) {
+  __shared__ int id[256];
+  __shared__ NemoTop warmest, coldest;
+  extern __shared__ uint32_t used[];
+  constexpr int kAtOnce = 16;
+  const int t = threadIdx.x;
+  int* lookup = state + 1;
+  int* owner = lookup + keys;
+  uint32_t* stamp = reinterpret_cast<uint32_t*>(owner + slots);
+  float* heat = reinterpret_cast<float*>(owner + 2 * slots + NEMO_POOL_PAIRS);
+  uint32_t* heated = reinterpret_cast<uint32_t*>(heat + keys);
+  // Loads that depend on each other take most of the time here, so those that
+  // do not are made together.
+  const uint32_t clock = static_cast<uint32_t>(state[0]) + 1;
+  const int mine = t < pairs ? ids[t] : -1;
+  const float share = t < pairs ? route_weight[t] : 0.0f;
+  const uint4* rows = reinterpret_cast<const uint4*>(latent);
+  uint4* to = reinterpret_cast<uint4*>(mail + 1);
+  for (int i = t; i < tokens * width / 8; i += 256) to[i] = rows[i];
+  // The copies of this block's last turn have landed.
+  for (int i = t; i < experts; i += 256) {
+    const int l = lookup[base + i];
+    if (l < 0) lookup[base + i] = -l;
+  }
+  for (int i = t; i < (slots + 31) / 32; i += 256) used[i] = 0;
+  id[t] = mine;
+  __syncthreads();
+  bool leads = t < pairs;
+#pragma unroll 8
+  for (int j = 0; j < pairs; ++j) leads &= j >= t || id[j] != mine;
+  int found = 0;
+  float warm = -1.0f;
+  if (t < pairs) {
+    const int key = base + mine;
+    const int l = lookup[key];  // turned already, or not yet
+    const float before = heat[key];
+    const uint32_t since = heated[key];
+    found = l < 0 ? -l : l;
+    if (leads) {
+      warm = before * __expf(-cooling * static_cast<float>(clock - since)) + 1.0f;
+      heat[key] = warm;
+      heated[key] = clock;
+      if (found) {
+        stamp[found - 1] = clock;
+        atomicOr(&used[(found - 1) >> 5], 1u << ((found - 1) & 31));
+      }
+    }
+    ids[t] = found - 1;
+    mail->expert[t] = found ? -1 : mine;
+    mail->weight[t] = share;
+  }
+  // Every wave's own writes have to arrive before the number that announces them.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __syncthreads();
+  if (t == 0) {
+    state[0] = static_cast<int>(clock);
+    __atomic_store_n(&mail->ready, sequence, __ATOMIC_RELEASE);
+  }
+  if (most < 1) return;
+  // Each thread offers its coldest slot, and the coldest offers are taken.
+  float least = INFINITY;
+  int candidate = -1, held = -1;
+  for (int from = t; from < slots; from += 256 * kAtOnce) {
+    int key[kAtOnce], place[kAtOnce];
+    float h[kAtOnce];
+    uint32_t since[kAtOnce];
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      const int i = from + j * 256;
+      key[j] = i < slots && !(used[i >> 5] >> (i & 31) & 1u) ? owner[i] - 1 : -2;
+    }
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      place[j] = key[j] >= 0 ? lookup[key[j]] : 0;
+      h[j] = key[j] >= 0 ? heat[key[j]] : 0.0f;
+      since[j] = key[j] >= 0 ? heated[key[j]] : 0u;
+    }
+#pragma unroll
+    for (int j = 0; j < kAtOnce; ++j) {
+      if (key[j] == -2 || place[j] < 0) continue;  // in use, or still being filled
+      const float now = key[j] < 0 ? -1.0f : h[j] * __expf(-cooling * static_cast<float>(clock - since[j]));
+      if (now < least) { least = now; candidate = from + j * 256; held = key[j]; }
+    }
+  }
+  warmest.offer(leads && !found ? warm : -INFINITY, mine, 0, most);
+  coldest.offer(-least, candidate, held, most);
+  __syncthreads();
+  warmest.rank(most);
+  coldest.rank(most);
+  __syncthreads();
+  if (t < most) {
+    const int w = warmest.place[t], c = coldest.place[t];
+    const float hot = warmest.value[w], cold = -coldest.value[c];
+    int slot = -1, expert = -1;
+    if (hot > 0.0f && cold < INFINITY && (cold < 0.0f || hot > margin * cold + floor)) {
+      slot = coldest.item[0][c];
+      expert = warmest.item[0][w];
+      const int evicted = coldest.item[1][c], key = base + expert;
+      if (evicted >= 0) lookup[evicted] = 0;
+      owner[slot] = key + 1;
+      stamp[slot] = clock;
+      lookup[key] = -(slot + 1);
+    }
+    copies[t] = slot;
+    copies[most + t] = expert;
+  }
+}
+
+// The copies of every block have landed: readers that do not know about them may follow.
+__global__ void nemo_settle_lookup(int* state, int keys) {
+  for (int i = blockIdx.x * 256 + threadIdx.x; i < keys; i += gridDim.x * 256)
+    if (state[1 + i] < 0) state[1 + i] = -state[1 + i];
+}
+
+// Wait until the CPU has answered. That takes well under a millisecond, but
+// Linux may hold the process up, for instance to swap. Then the driver often
+// stops the queue as well, so only time in which this wave runs counts. After
+// `patience` ms of it, the wave gives up and says so in `failed`.
+__device__ __forceinline__ void nemo_await_cpu(
+    const NemoMail* mail, uint32_t sequence, uint32_t* failed, int patience) {
+  const long long limit = patience * 100000ll;  // at 100 MHz
+  long long waited = 0;
+  auto last = wall_clock64();
+  while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
+    const auto now = wall_clock64();
+    const long long passed = now - last;
+    waited += passed < 1000 ? passed : 1000;
+    last = now;
+    // Once one wait was in vain, the others need not last.
+    if (waited > limit || (waited > 100000 && __atomic_load_n(failed, __ATOMIC_RELAXED))) {
+      __atomic_store_n(failed, 1u, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
+
+// nemochonk_grouped_reduce_rms_norm_bf16_kernel for sums that come from both
+// processors, added in the same order.
+__global__ void __launch_bounds__(256) nemo_join_experts(
+    const float* accum, const int* ids, const NemoMail* mail, uint32_t* failed, const float* weight, uint16_t* out,
+    int top_k, int width, uint32_t sequence, int patience, float eps) {
+  __shared__ float partial[33];
+  const int token = blockIdx.x, t = threadIdx.x;
+  ids += token * top_k;
+  const int64_t base = static_cast<int64_t>(token) * top_k * width;
+  bool waits = false;
+  for (int s = 0; s < top_k; ++s) waits |= ids[s] < 0;
+  // Only constant indices, so that the sums stay in registers. With scratch
+  // memory the runtime stops the queue before and after every launch.
+  float here[4][16];
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    const int d = t + n * 256;
+#pragma unroll
+    for (int s = 0; s < 16; ++s)
+      here[n][s] = d < width && s < top_k && ids[s] >= 0 ? accum[base + static_cast<int64_t>(s) * width + d] : 0.0f;
+  }
+  if (waits) {
+    if (t == 0) nemo_await_cpu(mail, sequence, failed, patience);
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const float* sums = reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(mail + 1) + static_cast<int64_t>(kNemoMailTokens) * width * 2) + base;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      const int d = t + n * 256;
+#pragma unroll
+      for (int s = 0; s < 16; ++s)
+        if (d < width && s < top_k && ids[s] < 0) here[n][s] = sums[static_cast<int64_t>(s) * width + d];
+    }
+  }
+  float vals[4], squares = 0.0f;
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 16; ++s)
+      if (s < top_k) sum += here[n][s];
+    vals[n] = bf16_round(sum);
+  }
+#pragma unroll
+  for (int n = 0; n < 4; ++n)
+    if (t + n * 256 < width) squares += vals[n] * vals[n];
+  const float inv = rsqrtf(block_sum(squares, partial) / static_cast<float>(width) + eps);
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    const int d = t + n * 256;
+    if (d < width) out[static_cast<int64_t>(token) * width + d] = f32_to_bf16(vals[n] * inv * weight[d]);
+  }
+}
+
+// Sums of a prompt's pairs from the CPU, to where the GPU's own are.
+__global__ void nemo_await_sums(const NemoMail* mail, uint32_t* failed, uint32_t sequence, int patience) {
+  nemo_await_cpu(mail, sequence, failed, patience);
+}
+
+__global__ void nemo_place_sums(const float* sums, const int* place, float* accum, int width) {
+  const int64_t from = static_cast<int64_t>(blockIdx.x) * width, to = static_cast<int64_t>(place[blockIdx.x]) * width;
+  for (int d = threadIdx.x * 4; d < width; d += blockDim.x * 4)
+    *reinterpret_cast<float4*>(accum + to + d) = *reinterpret_cast<const float4*>(sums + from + d);
+}
+
+extern "C" int hipengine_nemo_place_sums(const void* mail, void* failed, const float* sums, const int* place,
+    float* accum, int pairs, int width, int sequence, int patience, hipStream_t stream) {
+  if (!mail || !failed || !sums || !place || !accum || pairs < 1 || width < 4 || width % 4) return hipErrorInvalidValue;
+  nemo_await_sums<<<1, 1, 0, stream>>>(static_cast<const NemoMail*>(mail), static_cast<uint32_t*>(failed),
+                                       static_cast<uint32_t>(sequence), patience);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  nemo_place_sums<<<pairs, 64, 0, stream>>>(sums, place, accum, width);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_split_routes(int* ids, const float* weights, const uint16_t* latent,
+    int* state, void* mail, int* copies, int keys, int slots, int pairs, int tokens, int width,
+    int experts, int base, int most, int sequence, float cooling, float margin, float floor, hipStream_t stream) {
+  const int words = (slots + 31) / 32;
+  if (!ids || !weights || !latent || !state || !mail || !copies || slots < 1 || pairs < 1 || pairs > kNemoMailPairs ||
+      tokens < 1 || tokens > kNemoMailTokens || width % 8 || experts < 1 || base < 0 || base + experts > keys ||
+      most < 0 || most > 16 || words > 4096) return hipErrorInvalidValue;
+  nemo_split_routes<<<1, 256, words * sizeof(uint32_t), stream>>>(
+      ids, weights, latent, state, static_cast<NemoMail*>(mail), copies, keys, slots, pairs, tokens, width,
+      experts, base, most, static_cast<uint32_t>(sequence), cooling, margin, floor);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_settle_lookup(int* state, int keys, hipStream_t stream) {
+  if (!state || keys < 1) return hipErrorInvalidValue;
+  nemo_settle_lookup<<<(keys + 255) / 256, 256, 0, stream>>>(state, keys);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_join_experts(const float* accum, const int* ids, const void* mail, void* failed,
+    const float* weight, uint16_t* out, int tokens, int top_k, int width, int sequence, int patience, float eps,
+    hipStream_t stream) {
+  if (!accum || !ids || !mail || !failed || !weight || !out || tokens < 1 || tokens > kNemoMailTokens ||
+      top_k < 1 || top_k > 16 || width < 1 || width > 1024) return hipErrorInvalidValue;
+  nemo_join_experts<<<tokens, 256, 0, stream>>>(accum, ids, static_cast<const NemoMail*>(mail),
+      static_cast<uint32_t*>(failed), weight, out, top_k, width, static_cast<uint32_t>(sequence), patience, eps);
+  return hipGetLastError();
+}
+
+// Copy experts src[i] of a bank into slots dst[i], both below zero to skip.
+extern "C" int hipengine_nemo_copy_experts(const int* dst, const int* src, const uint4* w1,
+    const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
+    int slots, int pairs, int vectors, hipStream_t stream) {
+  if (!dst || !src || !w1 || !s1 || !w2 || !s2 || !dest || slots < 1 || pairs < 1 ||
+      pairs > slots || vectors <= 0 || vectors % 16) return hipErrorInvalidValue;
+  nemo_promote_experts<<<kNemoCopyGroups, 256, 0, stream>>>(
+      dst, src, w1, s1, w2, s2, dest, slots, vectors, pairs);
   return hipGetLastError();
 }
 
@@ -5798,7 +5949,7 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_accum(
     hipStream_t stream) {
   if (!pair_hidden || !w || !scale || !sorted_orig || !sorted_weights ||
       !chunk_expert || !chunk_start || !chunk_rows || !chunk_count ||
-      !pair_accum || k <= 0 || n <= 0 || max_chunks <= 0) {
+      !pair_accum || k <= 0 || n <= 0 || n % 32 || max_chunks <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   const dim3 grid(static_cast<unsigned>((n + 383) / 384),
@@ -5855,519 +6006,6 @@ __global__ void nemochonk_grouped_reduce_rms_norm_bf16_kernel(
   }
 }
 
-
-// ---------------------------------------------------------------------------
-// Exact greedy LM-head screening
-// ---------------------------------------------------------------------------
-// The coarse table approximates the BF16 output head with G32 signed Q5
-// codes (per-32 BF16 scales) and a residual radius bounds the difference
-// from the BF16 head; every candidate whose upper bound cannot beat an exact
-// seed score is skipped.  Survivors are rescored with the same 256-thread
-// FMA and LDS reduction order as dense_gemv_bf16_f32_out, so the selected
-// token matches the full BF16 head exactly.
-__global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
-    const uint16_t* __restrict__ weight,
-    uint8_t* __restrict__ codes,
-    uint16_t* __restrict__ scales,
-    float* __restrict__ radius,
-    int vocab,
-    int hidden) {
-  const int row = blockIdx.x;
-  if (row >= vocab) return;
-  const int tid = threadIdx.x;
-  const int group = tid >> 2;
-  const int chunk = tid & 3;
-  const int groups = hidden >> 5;
-  const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
-  uint8_t* row_codes = codes + static_cast<size_t>(row) * (hidden * 5 / 8);
-  float peak = 0.0f;
-  if (group < groups) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(
-        wrow + group * 32 + chunk * 8);
-    const uint16_t words[8] = {
-        static_cast<uint16_t>(raw.x),
-        static_cast<uint16_t>(raw.x >> 16),
-        static_cast<uint16_t>(raw.y),
-        static_cast<uint16_t>(raw.y >> 16),
-        static_cast<uint16_t>(raw.z),
-        static_cast<uint16_t>(raw.z >> 16),
-        static_cast<uint16_t>(raw.w),
-        static_cast<uint16_t>(raw.w >> 16),
-    };
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      peak = fmaxf(peak, fabsf(bf16_to_f32(words[j])));
-    }
-  }
-  peak = fmaxf(peak, __shfl_xor(peak, 1, 32));
-  peak = fmaxf(peak, __shfl_xor(peak, 2, 32));
-  const uint16_t scale_bits = group < groups ? f32_to_bf16(peak / 15.0f) : 0;
-  const float scale = bf16_to_f32(scale_bits);
-  float ee = 0.0f;
-  float ww = 0.0f;
-  if (group < groups) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(
-        wrow + group * 32 + chunk * 8);
-    const uint16_t words[8] = {
-        static_cast<uint16_t>(raw.x),
-        static_cast<uint16_t>(raw.x >> 16),
-        static_cast<uint16_t>(raw.y),
-        static_cast<uint16_t>(raw.y >> 16),
-        static_cast<uint16_t>(raw.z),
-        static_cast<uint16_t>(raw.z >> 16),
-        static_cast<uint16_t>(raw.w),
-        static_cast<uint16_t>(raw.w >> 16),
-    };
-    uint32_t low = 0;
-    uint32_t high = 0;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float w = bf16_to_f32(words[j]);
-      const int q = scale != 0.0f
-          ? static_cast<int>(fminf(15.0f, fmaxf(-15.0f, rintf(w / scale))))
-          : 0;
-      const uint32_t code = static_cast<uint32_t>(q) & 31u;
-      low |= (code & 15u) << (4 * j);
-      high |= ((code >> 4) & 1u) << j;
-      const float dq = static_cast<float>(q) * scale;
-      const float err = w - dq;
-      ee += err * err;
-      ww += w * w;
-    }
-    uint8_t* group_codes = row_codes + group * 20;
-    *reinterpret_cast<uint32_t*>(group_codes + chunk * 4) = low;
-    group_codes[16 + chunk] = static_cast<uint8_t>(high);
-    if (chunk == 0) {
-      scales[static_cast<size_t>(row) * groups + group] = scale_bits;
-    }
-  }
-  __shared__ float sval[512];
-  __shared__ float swe[512];
-  sval[tid] = ee;
-  swe[tid] = ww;
-  __syncthreads();
-  for (int s = 256; s > 0; s >>= 1) {
-    if (tid < s) {
-      const int other = tid + s;
-      if (other < 384) {
-        sval[tid] += sval[other];
-        swe[tid] += swe[other];
-      }
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    const float te = sval[0];
-    const float tw = swe[0];
-    radius[row] = (!isfinite(te) || !isfinite(tw))
-        ? INFINITY
-        : 1.002f * sqrtf(te) + 0.002f * sqrtf(tw);
-  }
-}
-
-template <int Rows, int V>
-__global__ void nemochonk_screen_coarse_kernel(
-    const uint16_t* __restrict__ x,
-    const uint8_t* __restrict__ codes,
-    const uint16_t* __restrict__ scales,
-    float* __restrict__ coarse,
-    int rows,
-    int hidden,
-    int vocab) {
-  const int v0 = blockIdx.x * V;
-  if (v0 >= vocab) return;
-  const int tid = threadIdx.x;
-  const int row_base = blockIdx.y * Rows;
-  const int groups = hidden >> 5;
-  const size_t row_bytes = static_cast<size_t>(hidden) * 5 / 8;
-  const uint8_t* crow[V];
-  const uint16_t* srow[V];
-#pragma unroll
-  for (int vv = 0; vv < V; ++vv) {
-    const int v = v0 + vv;
-    if (v < vocab) {
-      crow[vv] = codes + static_cast<size_t>(v) * row_bytes;
-      srow[vv] = scales + static_cast<size_t>(v) * groups;
-    } else {
-      crow[vv] = nullptr;
-      srow[vv] = nullptr;
-    }
-  }
-  float acc[Rows][V];
-#pragma unroll
-  for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-    for (int vv = 0; vv < V; ++vv) acc[r][vv] = 0.0f;
-  }
-  const int vec_stride = 128 * 8;
-  const int main_end = (hidden / vec_stride) * vec_stride;
-  for (int k = tid * 8; k < main_end; k += vec_stride) {
-    uint16_t xv[Rows][8];
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-      const uint16_t* xp =
-          x + static_cast<size_t>(row_base + r) * hidden + k;
-      __builtin_memcpy(xv[r], xp, sizeof(xv[r]));
-    }
-    const int g = k >> 5;
-    const int chunk = (k >> 3) & 3;
-#pragma unroll
-    for (int vv = 0; vv < V; ++vv) {
-      if (crow[vv] == nullptr) continue;
-      const uint8_t* group_codes = crow[vv] + g * 20;
-      const uint32_t low =
-          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
-      const uint32_t high = group_codes[16 + chunk];
-      const float sc = bf16_to_f32(srow[vv][g]);
-      float wv[8];
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const unsigned code =
-            ((low >> (4 * j)) & 15u) | (((high >> j) & 1u) << 4);
-        const int val = static_cast<int>(code ^ 16u) - 16;
-        wv[j] = static_cast<float>(val) * sc;
-      }
-#pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          acc[r][vv] = fmaf(bf16_to_f32(xv[r][j]), wv[j], acc[r][vv]);
-        }
-      }
-    }
-  }
-  for (int k = main_end + tid; k < hidden; k += 128) {
-    uint16_t xv[Rows];
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-      xv[r] = x[static_cast<size_t>(row_base + r) * hidden + k];
-    }
-    const int g = k >> 5;
-    const int chunk = (k >> 3) & 3;
-    const int elem = k & 7;
-#pragma unroll
-    for (int vv = 0; vv < V; ++vv) {
-      if (crow[vv] == nullptr) continue;
-      const uint8_t* group_codes = crow[vv] + g * 20;
-      const uint32_t low =
-          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
-      const uint32_t high = group_codes[16 + chunk];
-      const unsigned code =
-          ((low >> (4 * elem)) & 15u) | (((high >> elem) & 1u) << 4);
-      const int val = static_cast<int>(code ^ 16u) - 16;
-      const float wv = static_cast<float>(val) * bf16_to_f32(srow[vv][g]);
-#pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-        acc[r][vv] = fmaf(bf16_to_f32(xv[r]), wv, acc[r][vv]);
-      }
-    }
-  }
-  __shared__ float sdata[Rows][V][128];
-#pragma unroll
-  for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-    for (int vv = 0; vv < V; ++vv) sdata[r][vv][tid] = acc[r][vv];
-  }
-  __syncthreads();
-  for (int s = 64; s > 0; s >>= 1) {
-    if (tid < s) {
-#pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-        for (int vv = 0; vv < V; ++vv) {
-          sdata[r][vv][tid] += sdata[r][vv][tid + s];
-        }
-      }
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-      for (int vv = 0; vv < V; ++vv) {
-        const int v = v0 + vv;
-        if (v < vocab) {
-          coarse[static_cast<size_t>(row_base + r) * vocab + v] =
-              sdata[r][vv][0];
-        }
-      }
-    }
-  }
-}
-
-__global__ void nemochonk_screen_seed_kernel(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ weight,
-    const float* __restrict__ coarse,
-    float* __restrict__ seed_scores,
-    int32_t* __restrict__ seed_ids,
-    int rows,
-    int hidden,
-    int vocab,
-    int shards) {
-  const int row = blockIdx.y;
-  const int shard = blockIdx.x;
-  const int tid = threadIdx.x;
-  const int begin = static_cast<int>(
-      (static_cast<long long>(shard) * vocab) / shards);
-  const int end = static_cast<int>(
-      (static_cast<long long>(shard + 1) * vocab) / shards);
-  __shared__ float sval[256];
-  __shared__ int32_t sid[256];
-  float best = -INFINITY;
-  int32_t best_id = INT32_MAX;
-  auto consume_seed = [&](int64_t i, float value) {
-    const int32_t index = static_cast<int32_t>(i);
-    if (value > best || (value == best && index < best_id)) {
-      best = value;
-      best_id = index;
-    }
-  };
-  scan_strided4(
-      coarse + static_cast<size_t>(row) * vocab, begin + tid, end, 256, consume_seed);
-  sval[tid] = best;
-  sid[tid] = best_id;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) {
-      const float ov = sval[tid + s];
-      const int32_t oi = sid[tid + s];
-      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
-        sval[tid] = ov;
-        sid[tid] = oi;
-      }
-    }
-    __syncthreads();
-  }
-  const int seed = sid[0];
-  if (seed < 0 || seed >= vocab) {
-    if (tid == 0) {
-      seed_scores[static_cast<size_t>(row) * shards + shard] = -INFINITY;
-      seed_ids[static_cast<size_t>(row) * shards + shard] = -1;
-    }
-    return;
-  }
-  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
-  const uint16_t* wp = weight + static_cast<size_t>(seed) * hidden;
-  float acc = 0.0f;
-  const int vec_stride = 256 * 8;
-  const int main_end = (hidden / vec_stride) * vec_stride;
-  for (int k = tid * 8; k < main_end; k += vec_stride) {
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      acc = fmaf(bf16_to_f32(xp[k + j]), bf16_to_f32(wp[k + j]), acc);
-    }
-  }
-  for (int k = main_end + tid; k < hidden; k += 256) {
-    acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
-  }
-  sval[tid] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) sval[tid] += sval[tid + s];
-    __syncthreads();
-  }
-  if (tid == 0) {
-    seed_scores[static_cast<size_t>(row) * shards + shard] = sval[0];
-    seed_ids[static_cast<size_t>(row) * shards + shard] = seed;
-  }
-}
-
-__global__ void nemochonk_screen_prepare_kernel(
-    const uint16_t* __restrict__ x,
-    const float* __restrict__ seed_scores,
-    const int32_t* __restrict__ seed_ids,
-    float* __restrict__ cutoff,
-    int32_t* __restrict__ seed_best,
-    int rows,
-    int hidden,
-    int shards) {
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  __shared__ double dval[256];
-  __shared__ float sval[256];
-  __shared__ int32_t sid[256];
-  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
-  double norm = 0.0;
-  for (int k = tid; k < hidden; k += 256) {
-    const float value = bf16_to_f32(xp[k]);
-    norm += static_cast<double>(value) * static_cast<double>(value);
-  }
-  dval[tid] = norm;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) dval[tid] += dval[tid + s];
-    __syncthreads();
-  }
-  float peak = -INFINITY;
-  int32_t best_id = INT32_MAX;
-  for (int s = tid; s < shards; s += 256) {
-    const float value = seed_scores[static_cast<size_t>(row) * shards + s];
-    const int32_t id = seed_ids[static_cast<size_t>(row) * shards + s];
-    if (value > peak || (value == peak && id < best_id)) {
-      peak = value;
-      best_id = id;
-    }
-  }
-  sval[tid] = peak;
-  sid[tid] = best_id;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) {
-      const float ov = sval[tid + s];
-      const int32_t oi = sid[tid + s];
-      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
-        sval[tid] = ov;
-        sid[tid] = oi;
-      }
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    cutoff[row * 2] = sval[0];
-    cutoff[row * 2 + 1] = static_cast<float>(sqrt(dval[0]) * 1.0005);
-    seed_best[row] = sid[0];
-  }
-}
-
-__global__ void nemochonk_screen_rescore_kernel(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ weight,
-    const float* __restrict__ radius,
-    const float* __restrict__ coarse,
-    const float* __restrict__ cutoff,
-    const int32_t* __restrict__ seed_best,
-    int32_t* __restrict__ survivors,
-    int32_t* __restrict__ out_ids,
-    float* __restrict__ out_values,
-    int rows,
-    int hidden,
-    int vocab) {
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  __shared__ float sdata[1024];
-  __shared__ int count;
-  const float peak = cutoff[row * 2];
-  const float norm = cutoff[row * 2 + 1];
-  float best = peak;
-  int32_t best_id = seed_best[row];
-  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
-  const float* crow = coarse + static_cast<size_t>(row) * vocab;
-  int32_t* srow = survivors + static_cast<size_t>(row) * vocab;
-  if (tid == 0) count = 0;
-  __syncthreads();
-  for (int id = tid; id < vocab; id += 1024) {
-    const double upper =
-        static_cast<double>(crow[id]) +
-        static_cast<double>(norm) * static_cast<double>(radius[id]);
-    if (!(upper < static_cast<double>(peak))) {
-      const int pos = atomicAdd(&count, 1);
-      srow[pos] = id;
-    }
-  }
-  __syncthreads();
-  const int n = count;
-  for (int j = 0; j < n; ++j) {
-    const int sid = srow[j];
-    const uint16_t* wp = weight + static_cast<size_t>(sid) * hidden;
-    float acc = 0.0f;
-    const int vec_stride = 1024 * 8;
-    const int main_end = (hidden / vec_stride) * vec_stride;
-    for (int k = tid * 8; k < main_end; k += vec_stride) {
-#pragma unroll
-      for (int q = 0; q < 8; ++q) {
-        acc = fmaf(bf16_to_f32(xp[k + q]), bf16_to_f32(wp[k + q]), acc);
-      }
-    }
-    for (int k = main_end + tid; k < hidden; k += 1024) {
-      acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
-    }
-    sdata[tid] = acc;
-    __syncthreads();
-    for (int s = 512; s > 0; s >>= 1) {
-      if (tid < s) sdata[tid] += sdata[tid + s];
-      __syncthreads();
-    }
-    if (tid == 0) {
-      const float value = sdata[0];
-      if (value > best || (value == best && sid < best_id)) {
-        best = value;
-        best_id = sid;
-      }
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    out_ids[row] = best_id;
-    if (out_values != nullptr) out_values[row] = best;
-  }
-}
-
-extern "C" int hipengine_nemochonk_lm_head_screen_pack(
-    const uint16_t* weight, uint8_t* codes, uint16_t* scales, float* radius,
-    int vocab, int hidden, hipStream_t stream) {
-  if (vocab <= 0 || hidden <= 0 || (hidden % 32) != 0 || weight == nullptr ||
-      codes == nullptr || scales == nullptr || radius == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  hipLaunchKernelGGL(nemochonk_screen_pack_kernel,
-                     dim3(static_cast<unsigned>(vocab)), dim3(384), 0,
-                     stream, weight, codes, scales, radius, vocab, hidden);
-  return static_cast<int>(hipGetLastError());
-}
-
-extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
-    const uint16_t* x, const uint16_t* weight, const uint8_t* codes,
-    const uint16_t* scales, const float* radius, float* coarse,
-    float* seed_scores, int32_t* seed_ids, float* cutoff,
-    int32_t* seed_best, int32_t* survivors, int32_t* out_ids,
-    float* out_values, int rows, int hidden, int vocab, hipStream_t stream) {
-  if (rows <= 0 || rows > 8 || hidden <= 0 || (hidden % 32) != 0 ||
-      vocab <= 0 || x == nullptr || weight == nullptr || codes == nullptr ||
-      scales == nullptr || radius == nullptr || coarse == nullptr ||
-      seed_scores == nullptr || seed_ids == nullptr || cutoff == nullptr ||
-      seed_best == nullptr || survivors == nullptr || out_ids == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  const int shards = vocab < 64 ? vocab : 64;
-#define NEMO_SCREEN_COARSE(R)                                                  \
-  hipLaunchKernelGGL(                                                          \
-      (nemochonk_screen_coarse_kernel<R, 4>),                                  \
-      dim3(static_cast<unsigned>((vocab + 3) / 4)), dim3(128), 0,              \
-      stream, x, codes, scales, coarse, rows, hidden, vocab)
-  switch (rows) {
-    case 1: NEMO_SCREEN_COARSE(1); break;
-    case 2: NEMO_SCREEN_COARSE(2); break;
-    case 3: NEMO_SCREEN_COARSE(3); break;
-    case 4: NEMO_SCREEN_COARSE(4); break;
-    case 5: NEMO_SCREEN_COARSE(5); break;
-    case 6: NEMO_SCREEN_COARSE(6); break;
-    case 7: NEMO_SCREEN_COARSE(7); break;
-    default: NEMO_SCREEN_COARSE(8); break;
-  }
-#undef NEMO_SCREEN_COARSE
-  hipError_t status = hipGetLastError();
-  if (status != hipSuccess) return static_cast<int>(status);
-  hipLaunchKernelGGL(
-      nemochonk_screen_seed_kernel,
-      dim3(static_cast<unsigned>(shards), static_cast<unsigned>(rows)),
-      dim3(NEMO_BLOCK), 0, stream, x, weight, coarse, seed_scores, seed_ids,
-      rows, hidden, vocab, shards);
-  status = hipGetLastError();
-  if (status != hipSuccess) return static_cast<int>(status);
-  hipLaunchKernelGGL(
-      nemochonk_screen_prepare_kernel, dim3(static_cast<unsigned>(rows)),
-      dim3(NEMO_BLOCK), 0, stream, x, seed_scores, seed_ids, cutoff, seed_best,
-      rows, hidden, shards);
-  status = hipGetLastError();
-  if (status != hipSuccess) return static_cast<int>(status);
-  hipLaunchKernelGGL(
-      nemochonk_screen_rescore_kernel, dim3(static_cast<unsigned>(rows)),
-      dim3(1024), 0, stream, x, weight, radius, coarse, cutoff, seed_best,
-      survivors, out_ids, out_values, rows, hidden, vocab);
-  return static_cast<int>(hipGetLastError());
-}
 
 // ---------------------------------------------------------------------------
 // C ABI launchers
@@ -6470,14 +6108,23 @@ extern "C" int hipengine_nemochonk_wide_write_bf16(
   if ((hidden & 7) == 0 && hidden <= 8192) {
     int threads = ((hidden >> 3) + 31) & ~31;
     if (threads > 1024) threads = 1024;
-    hipLaunchKernelGGL(nemochonk_wide_write_vec8_bf16_kernel,
-                       dim3(static_cast<unsigned>(rows), 1, 1),
-                       dim3(static_cast<unsigned>(threads), 1, 1), 0, stream, streams, update,
-                       extra_update, write_logit, retention_logit, max_forget, out, rows,
-                       hidden, stream_count, has_extra, next_read_logit, next_norm_weight,
-                       next_normed, next_shortcut_logit, next_shortcut_norm_weight,
-                       next_shortcut_normed, eps);
-    return static_cast<int>(hipGetLastError());
+    const auto launch = [&](auto kernel) {
+      hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(rows)), dim3(static_cast<unsigned>(threads)), 0, stream,
+                         streams, update, extra_update, write_logit, retention_logit, max_forget, out, hidden,
+                         has_extra, next_read_logit, next_norm_weight, next_normed, next_shortcut_logit,
+                         next_shortcut_norm_weight, next_shortcut_normed, eps);
+      return static_cast<int>(hipGetLastError());
+    };
+    switch (stream_count) {
+      case 1: return launch(nemochonk_wide_write_vec8_bf16_kernel<1>);
+      case 2: return launch(nemochonk_wide_write_vec8_bf16_kernel<2>);
+      case 3: return launch(nemochonk_wide_write_vec8_bf16_kernel<3>);
+      case 4: return launch(nemochonk_wide_write_vec8_bf16_kernel<4>);
+      case 5: return launch(nemochonk_wide_write_vec8_bf16_kernel<5>);
+      case 6: return launch(nemochonk_wide_write_vec8_bf16_kernel<6>);
+      case 7: return launch(nemochonk_wide_write_vec8_bf16_kernel<7>);
+      default: return launch(nemochonk_wide_write_vec8_bf16_kernel<8>);
+    }
   }
   NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, 1024, streams, update, extra_update,
                  write_logit, retention_logit, max_forget, out, rows, hidden, stream_count,
@@ -7271,12 +6918,16 @@ extern "C" int hipengine_nemochonk_router_topk(const float* logits, const float*
                                                  int scoring, int use_bias, int bias_space,
                                                  float routed_scale, hipStream_t stream) {
   if (tokens <= 0 || n_experts <= 0 || n_experts > NEMO_ROUTER_MAX_EXPERTS || top_k <= 0 ||
-      top_k > n_experts || (scoring != 0 && scoring != 1) || (use_bias && bias == nullptr) ||
+      top_k > n_experts || top_k > 32 || (scoring != 0 && scoring != 1) || (use_bias && bias == nullptr) ||
       (bias_space != 0 && bias_space != 1) || logits == nullptr || ids == nullptr ||
       weights == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_1D(nemochonk_router_topk_kernel, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
+  if (top_k <= 12) {
+    NEMO_LAUNCH_1D(nemochonk_router_topk_kernel<3>, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
+                   n_experts, top_k, scoring, use_bias, bias_space, routed_scale);
+  }
+  NEMO_LAUNCH_1D(nemochonk_router_topk_kernel<8>, tokens, NEMO_BLOCK, logits, bias, ids, weights, tokens,
                  n_experts, top_k, scoring, use_bias, bias_space, routed_scale);
 }
 
@@ -7289,8 +6940,14 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_relu2(const uint16_t* x, const 
       out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_1row_kernel, (n + 31) / 32, top_k, tokens, 128,
-                 x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale);
+  const int pairs = tokens * top_k;
+  const dim3 grid((n + kNemoUpPart - 1) / kNemoUpPart, pairs, 1);
+  if (tokens > 1 && pairs <= 128) {
+    nemochonk_mxfp4_up_kernel<true><<<grid, kNemoUpPart, 0, stream>>>(x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale);
+  } else {
+    nemochonk_mxfp4_up_kernel<false><<<grid, kNemoUpPart, 0, stream>>>(x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale);
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const uint8_t* w,
@@ -7298,43 +6955,18 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
                                                         const float* weights, float* accum, int tokens,
                                                         int top_k, int k, int n, hipStream_t stream) {
   if (tokens <= 0 || tokens > 65535 || top_k <= 0 || top_k > 65535 || k <= 0 || n <= 0 ||
-      (k % 32) != 0 || x == nullptr || w == nullptr || scale == nullptr || selected == nullptr ||
+      (k % 32) != 0 || (n % 32) != 0 || x == nullptr || w == nullptr || scale == nullptr || selected == nullptr ||
       weights == nullptr || accum == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 31) / 32, top_k, tokens, 128, x,
-                 w, scale, selected, weights, accum, tokens, top_k, k, n);
-}
-
-extern "C" int hipengine_nemochonk_mxfp4_dedup_relu2(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, uint16_t* out, int pairs, int top_k, int k,
-    int n, float clamp_scale, hipStream_t stream) {
-  if (pairs <= 0 || top_k <= 0 || k <= 0 || n <= 0 || (k % 32) != 0 ||
-      x == nullptr || w == nullptr || scale == nullptr || selected == nullptr ||
-      out == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
+  // Looking for pairs that share an expert pays while there are few of them.
+  const int pairs = tokens * top_k;
+  const dim3 grid((n + kNemoDownPart - 1) / kNemoDownPart, pairs, 1);
+  if (tokens > 1 && tokens <= 8) {
+    nemochonk_mxfp4_accum_kernel<true><<<grid, kNemoDownPart, 0, stream>>>(x, w, scale, selected, weights, accum, pairs, k, n);
+  } else {
+    nemochonk_mxfp4_accum_kernel<false><<<grid, kNemoDownPart, 0, stream>>>(x, w, scale, selected, weights, accum, pairs, k, n);
   }
-  dim3 grid(static_cast<unsigned>((n + 31) / 32),
-            static_cast<unsigned>(pairs), 1);
-  nemochonk_mxfp4_dedup_relu2_kernel<<<grid, 128, 0, stream>>>(
-      x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale);
-  return static_cast<int>(hipGetLastError());
-}
-
-extern "C" int hipengine_nemochonk_mxfp4_dedup_accum(
-    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-    const int32_t* selected, const float* weights, float* accum, int pairs,
-    int k, int n, hipStream_t stream) {
-  if (pairs <= 0 || k <= 0 || n <= 0 || (k % 32) != 0 || x == nullptr ||
-      w == nullptr || scale == nullptr || selected == nullptr ||
-      weights == nullptr || accum == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  dim3 grid(static_cast<unsigned>((n + 31) / 32),
-            static_cast<unsigned>(pairs), 1);
-  nemochonk_mxfp4_dedup_accum_kernel<<<grid, 128, 0, stream>>>(
-      x, w, scale, selected, weights, accum, pairs, k, n);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7382,7 +7014,7 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_accum(
     const int32_t* chunk_expert, const int32_t* chunk_start,
     const int32_t* chunk_rows, const int32_t* chunk_count,
     float* pair_accum, int k, int n, hipStream_t stream) {
-  if (k <= 0 || n <= 0 || (k % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || (n % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
       scale == nullptr || sorted_orig == nullptr || sorted_weights == nullptr ||
       chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
       chunk_count == nullptr || pair_accum == nullptr) {

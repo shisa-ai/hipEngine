@@ -22,6 +22,20 @@ def _hip_available() -> bool:
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 
 
+@pytest.fixture(autouse=True)
+def _sure_drafts(monkeypatch):
+    """A head with random weights is never sure of a token, and would hardly draft: draft as if it gave no chances.
+
+    Returns the real ones.
+    """
+
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    real = NemochonkMTPDeviceRunner.draft_probabilities
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "draft_probabilities", lambda self, rows: None)
+    return real
+
+
 def _build_runner(
     tmp_path: Path,
     pattern: str,
@@ -1577,8 +1591,9 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
         generator.close()
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.8])
-def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, temperature: float):
+def test_drafts_go_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, temperature: float, direct: bool):
     """Any mix of depths gives the tokens of the fixed one, and an explicit depth stays."""
     from hipengine.generation import nemochonk
     from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
@@ -1613,10 +1628,16 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
         )
         generator.speculative_candidate_budget = 3
         generator.speculative_candidate_budget_is_default = default
+        request = GenerationRequest(
+            prompts=((5, 9, 13, 2, 7),), max_tokens=40, temperature=temperature, top_p=1.0, seed=3, ignore_eos=True)
+        if direct:
+            try:
+                output = generator.generate_speculative_mtp_detailed(request)[0]
+                return output.generated_token_ids, generator.last_mtp_stats["depth_histogram"]
+            finally:
+                generator.close()
         adapter = SubmitPollTextGenerator(generator, capacity=1, config=EngineLoopConfig(max_active_requests=1))
         try:
-            request = GenerationRequest(
-                prompts=((5, 9, 13, 2, 7),), max_tokens=40, temperature=temperature, top_p=1.0, seed=3, ignore_eos=True)
             submission = adapter.submit_speculative_detailed(request)
             for _ in range(2000):
                 if adapter.generation_complete(submission):
@@ -2143,55 +2164,46 @@ def test_small_row_rowtile_matches_chunked_bitwise():
                 runtime.free(ptr)
 
 
-def test_device_mtp_w8_draft_head_matches_quantized_reference(tmp_path: Path):
-    from hipengine.core.hip import HipMemcpyKind
-    from hipengine.loading.nemochonk import bf16_bits_to_float32, round_bf16
-    from hipengine.quant.w8a16 import (
-        dequantize_w8a16_per_output,
-        quantize_w8a16_per_output,
-    )
-    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+def test_drafts_are_the_best_tokens_of_the_full_head(tmp_path: Path, _sure_drafts):
+    """One draft and a batch of them, with their chances from the best 16 tokens."""
 
-    spec, host, weights, runner = _build_runner(
-        tmp_path, "*E", with_mtp=True, index_topk=8
-    )
-    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.runtime.nemochonk_device import NemochonkMTPBatchSegment, NemochonkMTPDeviceRunner
+
+    spec, host, weights, runner = _build_runner(tmp_path, "*E", with_mtp=True, index_topk=8)
+    runner.close()
+    full, drafts = (NemochonkMTPDeviceRunner(spec, weights, context_length=128, state_slots=3) for _ in range(2))
     try:
-        w8_weight, w8_scale = weights.ensure_w8_lm_head(chunk_rows=3)
-        assert weights.ensure_w8_lm_head() == (w8_weight, w8_scale)
-        mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
-        assert mtp_runner.draft_w8_head == (w8_weight, w8_scale, 256)
+        sketch = weights.head_sketch()
+        assert sketch is weights.head_sketch()
+        drafts.enable_screened_lm_head(sketch)
         rng = np.random.default_rng(11)
-        hidden = round_bf16(
-            rng.standard_normal((1, spec.hidden_size)).astype(np.float32) * 0.1
-        )
-        logits_ptr, hidden_ptr = mtp_runner.forward_device(
-            [5],
-            target_hidden=hidden,
-            start_pos=0,
-            compute_logits=True,
-            return_hidden=True,
-        )
-        assert logits_ptr == mtp_runner.ws["argmax_ids"]
-        candidate = mtp_runner.argmax_logits(logits_ptr, 1)[0]
-        hidden_bits = np.empty(spec.hidden_size, dtype=np.uint16)
-        runner.runtime.memcpy(
-            hidden_bits.ctypes.data,
-            hidden_ptr,
-            hidden_bits.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
-        final_hidden = bf16_bits_to_float32(hidden_bits).reshape(1, -1)
-        quantized = quantize_w8a16_per_output(host["lm_head.weight"])
-        dequantized = dequantize_w8a16_per_output(
-            quantized.qweight, quantized.scales
-        )
-        expected = int(np.argmax(final_hidden @ dequantized.T))
-        assert candidate == expected
+        rows = float32_to_bf16_bits(rng.standard_normal(3 * spec.hidden_size).astype(np.float32) * 0.1)
+        found = []
+        for mtp in (full, drafts):
+            held = mtp.allocator.alloc(rows.nbytes)
+            mtp._memcpy_h2d(held, rows)
+            steps = [NemochonkMTPBatchSegment(slot=i, token_ids=(5 + i,), target_hidden_ptr=held + i * spec.hidden_size * 2,
+                                              start_pos=0) for i in range(3)]
+            batch, _ = mtp.forward_batch_device(steps, compute_logits=True)
+            found.append((batch, mtp.argmax_logits(batch, 3), _sure_drafts(mtp, 3)))
+            mtp.reset()
+            one, _ = mtp.forward_device((5,), target_hidden_ptr=held, start_pos=0, compute_logits=True)
+            assert mtp.argmax_logits(one, 1) == found[-1][1][:1]
+        (logits_ptr, expected, none), (listed, tokens, chances) = found
+        assert tokens == expected and none is None and listed == drafts.ws["shortlist"]
+        mtp_logits, _ = full.forward_batch_device(
+            [NemochonkMTPBatchSegment(slot=i, token_ids=(5 + i,), target_hidden_ptr=full.allocator._allocations[-1][0]
+                                      + i * spec.hidden_size * 2, start_pos=0) for i in range(3)], compute_logits=True)
+        for row, chance in enumerate(chances):
+            best = np.sort(full.copy_logits_row(mtp_logits, row, 3).astype(np.float64))[::-1][:16]
+            shares = np.exp(best - best[0])
+            assert abs(chance - 1 / (shares.sum() + drafts.UNLISTED * shares[-1])) < 1e-3
     finally:
-        mtp_runner.close()
-        runner.close()
+        drafts.close()
+        full.close()
         weights.free()
+    assert weights._head_sketch is None and not sketch._buffers
 
 
 def test_generator_mtp_greedy_uses_device_resident_path(tmp_path: Path):
@@ -2579,121 +2591,189 @@ def test_device_argmax_and_forward_device_parity(tmp_path: Path):
         weights.free()
 
 
-def test_device_lm_head_screen_argmax_matches_exact_head(tmp_path: Path):
-    from hipengine.core.hip import HipMemcpyKind
+@pytest.mark.parametrize("room", [None, 1])
+def test_greedy_screen_finds_the_token_of_the_full_head(tmp_path: Path, monkeypatch, room):
+    """Without room for its candidates, the screen leaves the rows to the full head."""
 
-    spec, host, weights, runner = _build_runner(
-        tmp_path, "M-M*E", with_mtp=True
-    )
-    runtime = runner.runtime
-    hidden = spec.hidden_size
+    from hipengine.runtime import nemochonk_device
+
+    if room is not None:
+        monkeypatch.setattr(nemochonk_device.ScreenedHead, "ROOM", room)
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    runtime, screen, vocab = runner.runtime, runner._screen, spec.vocab_size
+    full_heads = []
+    gemm = runner._gemm_f32
+
+    def multiply(x, weight, out, rows, *shape):
+        if weight == weights.ptr("lm_head"):
+            full_heads.append(rows)
+        gemm(x, weight, out, rows, *shape)
+
+    monkeypatch.setattr(runner, "_gemm_f32", multiply)
     try:
-        assert runner._lm_head_screen_enabled
-        for rows in (1, 2, 3, 4, 8):
+        for rows in (1, 2, 3, 4, 8, 16):
             tokens = list(range(3, 3 + rows))
             runner.reset()
-            logits_ptr, _ = runner.forward_device(
-                tokens, all_logits=True, exact_arithmetic=True
-            )
-            full_logits = np.stack(
-                [
-                    runner.copy_logits_row(logits_ptr, row, rows)
-                    for row in range(rows)
-                ]
-            )
+            logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
             full_ids = runner.argmax_logits(logits_ptr, rows)
 
             runner.reset()
-            argmax_ptr, hidden_ptr = runner.forward_device(
-                tokens,
-                all_logits=True,
-                exact_arithmetic=True,
-                argmax_only=True,
-                return_hidden=True,
-            )
-            assert argmax_ptr == runner.ws["argmax_ids"]
-            screen_ids = runner.argmax_logits(argmax_ptr, rows)
-            assert screen_ids == full_ids
+            full_heads.clear()
+            screened, _ = runner.forward_device(
+                tokens, all_logits=True, exact_arithmetic=True, argmax_only=True)
+            assert screened == screen.result[0] and not full_heads
+            assert runner.argmax_logits(screened, rows) == full_ids
+            assert full_heads == ([] if screen.candidates <= screen.ROOM else [rows])
+            assert runner.row_scores(screened, 0) == 0
+            with pytest.raises(ValueError, match=f"the last pass has {rows} rows"):
+                runner.argmax_logits(screened, rows + 1)
+        if room is not None:
+            assert full_heads
 
-            out_values = runner.allocator.alloc(rows * 4)
-            try:
-                runner.glue.lm_head_screen_argmax(
-                    hidden_ptr,
-                    runner.weights.ptr("lm_head"),
-                    runner.ws["screen_codes"],
-                    runner.ws["screen_scales"],
-                    runner.ws["screen_radius"],
-                    runner.ws["screen_coarse"],
-                    runner.ws["screen_seed_scores"],
-                    runner.ws["screen_seed_ids"],
-                    runner.ws["screen_cutoff"],
-                    runner.ws["screen_seed_best"],
-                    runner.ws["screen_survivors"],
-                    runner.ws["argmax_ids"],
-                    out_values,
-                    rows,
-                    hidden,
-                    spec.vocab_size,
-                )
-                runtime.stream_synchronize(0)
-                values = np.zeros(rows, dtype=np.float32)
-                runtime.memcpy(
-                    values.ctypes.data,
-                    out_values,
-                    values.nbytes,
-                    HipMemcpyKind.DEVICE_TO_HOST,
-                )
-                for row, token_id in enumerate(screen_ids):
-                    assert values[row] == full_logits[row, token_id]
-            finally:
-                runner.allocator.free(out_values)
+        # Every token is as good as any other. The lowest one wins.
+        nothing = runner.allocator.alloc(spec.hidden_size * 2, zero=True)
+        assert runner.argmax_logits(runner._screen_rows(nothing, 1), 1) == [0]
+        assert screen.candidates == vocab
 
-        # All-zero hidden scores tie at zero; both paths must pick token 0.
-        zero_hidden = runner.allocator.alloc(hidden * 2)
-        out_values = runner.allocator.alloc(4)
-        try:
-            runtime.memset(zero_hidden, 0, hidden * 2)
-            runner.glue.lm_head_screen_argmax(
-                zero_hidden,
-                runner.weights.ptr("lm_head"),
-                runner.ws["screen_codes"],
-                runner.ws["screen_scales"],
-                runner.ws["screen_radius"],
-                runner.ws["screen_coarse"],
-                runner.ws["screen_seed_scores"],
-                runner.ws["screen_seed_ids"],
-                runner.ws["screen_cutoff"],
-                runner.ws["screen_seed_best"],
-                runner.ws["screen_survivors"],
-                runner.ws["argmax_ids"],
-                out_values,
-                1,
-                hidden,
-                spec.vocab_size,
-            )
-            runtime.stream_synchronize(0)
-            assert runner.argmax_logits(runner.ws["argmax_ids"], 1) == [0]
-        finally:
-            runner.allocator.free(zero_hidden)
-            runner.allocator.free(out_values)
-
-        # More than eight rows deliberately falls back to the full head.
-        tokens = list(range(1, 10))
+        # More rows than the screen takes use the full head.
+        tokens = list(range(1, 18))
         runner.reset()
-        logits_ptr, _ = runner.forward_device(
-            tokens, all_logits=True, exact_arithmetic=True
-        )
+        logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
         full_ids = runner.argmax_logits(logits_ptr, len(tokens))
         runner.reset()
-        fallback_ptr, _ = runner.forward_device(
-            tokens,
-            all_logits=True,
-            exact_arithmetic=True,
-            argmax_only=True,
-        )
-        assert fallback_ptr == runner.ws["logits"]
-        assert runner.argmax_logits(fallback_ptr, len(tokens)) == full_ids
+        logits_ptr, _ = runner.forward_device(
+            tokens, all_logits=True, exact_arithmetic=True, argmax_only=True)
+        assert logits_ptr == runner.ws["logits"]
+        assert runner.argmax_logits(logits_ptr, len(tokens)) == full_ids
     finally:
+        runner.close()
+        assert runner._screen is None and not screen._buffers
+        weights.free()
+
+
+@pytest.mark.parametrize("room", [None, 1])
+def test_draws_give_the_tokens_of_whole_rows(tmp_path: Path, monkeypatch, room):
+    """What stays on the device settles a draw, or is read whole while it is still there."""
+
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.generation.row_scores import RowScores
+    from hipengine.generation.sampling import RowSamplingState, select_token
+    from hipengine.runtime import nemochonk_device
+
+    if room is not None:
+        monkeypatch.setattr(nemochonk_device.ScreenedHead, "ROOM", room)
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    temperatures, lists = (0.05, 0.3, 1.0, 1.5), 0
+    try:
+        for rows in (1, 2, 3, 8, 16):
+            tokens = list(range(3, 3 + rows))
+            runner.reset()
+            logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
+            whole = [np.array(runner.copy_logits_row(logits_ptr, row, rows)) for row in range(rows)]
+            runner.reset()
+            drawn_ptr, _ = runner.forward_device(
+                tokens, all_logits=True, exact_arithmetic=True,
+                temperatures=[temperatures[row % 4] for row in range(rows)])
+            assert runner.argmax_logits(drawn_ptr, rows) == [int(np.argmax(row)) for row in whole]
+            for row in reversed(range(rows)):
+                scores = runner.copy_logits_row(drawn_ptr, row, rows)
+                assert isinstance(scores, RowScores)
+                lists += scores.shortlist is not None
+                for seed in range(20):
+                    request = GenerationRequest(
+                        prompts=((1,),), max_tokens=1, temperature=temperatures[row % 4], ignore_eos=True,
+                        top_p=(1.0, 0.8)[seed % 2], top_k=(0, 0, 5)[seed % 3])
+                    one, other = (select_token(given, request, RowSamplingState(
+                        prompt_tokens=(1,), seed=seed, row_index=0)) for given in (whole[row], scores))
+                    assert one.token_id == other.token_id
+                np.testing.assert_allclose(np.asarray(scores), whole[row], rtol=1e-6, atol=1e-6)
+            runner.reset()
+            with pytest.raises(ValueError, match="temperatures for"):
+                runner.forward_device(tokens, all_logits=True, temperatures=[1.0] * (rows + 1))
+            runner.reset()
+            drawn_ptr, _ = runner.forward_device([5], temperatures=[1.0])
+            late = runner.copy_logits_row(drawn_ptr, 0, 1)
+            runner.forward_device([6], temperatures=[1.0])
+            with pytest.raises(RuntimeError, match="has overwritten"):
+                np.asarray(late)
+        assert (lists > 0) == (room is None)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_sampled_answers_do_not_depend_on_the_sketch(tmp_path: Path, monkeypatch):
+    """Alone, with drafts, and side by side with greedy, penalized and constrained requests."""
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner, NemochonkDeviceWeights
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8, vocab_size=1256))
+    settings = (
+        {"temperature": 0.7}, {"temperature": 0.0}, {"temperature": 1.3, "top_p": 0.8},
+        {"temperature": 0.9, "top_k": 12, "presence_penalty": 0.7}, {"temperature": 1.0, "min_p": 0.1},
+        {"temperature": 0.8, "grammar": {"format": "choice", "value": ["xyxyxyx", "yxyxyxy"]}})
+    requests = [GenerationRequest(**{
+        "prompts": (tuple(range(5 + 3 * n, 17 + 3 * n)),), "max_tokens": 24, "top_p": 1.0, "seed": n,
+        "ignore_eos": "grammar" not in setting, **setting}) for n, setting in enumerate(settings)]
+    passes, drawn = [], NemochonkDeviceRunner._draw_rows
+
+    def draw_rows(self):
+        rows = drawn(self)
+        passes.append((len(rows), sum(row.shortlist is not None for row in rows)))
+        return rows
+
+    monkeypatch.setattr(NemochonkDeviceRunner, "_draw_rows", draw_rows)
+    answers = {}
+    for sketch in (True, False):
+        if not sketch:
+            monkeypatch.setattr(NemochonkDeviceWeights, "head_sketch", lambda self: None)
+        generator = NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK, backend="hip_gfx1151",
+            context_length=256)
+        adapter = SubmitPollTextGenerator(generator, capacity=8, config=EngineLoopConfig(max_active_requests=8))
+        try:
+            passes.clear()
+            found = [[generator.generate_detailed(request)[0].generated_token_ids for request in requests]]
+            found.append([generator.generate_speculative_mtp_detailed(request)[0].generated_token_ids
+                          for request in requests if request.grammar is None])
+            assert (sum(listed for _, listed in passes) > 100) == sketch
+            for submit in (adapter.submit_detailed, adapter.submit_speculative_detailed):
+                passes.clear()
+                submissions = [submit(request) for request in requests
+                               if request.grammar is None or submit == adapter.submit_detailed]
+                for _ in range(4000):
+                    if all(adapter.generation_complete(submission) for submission in submissions):
+                        break
+                    adapter.poll(max_ticks=1)
+                found.append([adapter.take_result(submission)[0].generated_token_ids for submission in submissions])
+                assert (max((rows for rows, _ in passes), default=0) > 4) == sketch
+        finally:
+            adapter.close()
+            generator.close()
+        answers[sketch] = found
+    assert answers[True] == answers[False]
+    assert answers[True][0][:5] == answers[True][1]
+
+
+def test_strict_reads_the_full_head(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    strict = NemochonkDeviceRunner(spec, weights, context_length=128, screened_head=False)
+    try:
+        logits_ptr, _ = strict.forward_device([3, 4, 5], all_logits=True, argmax_only=True)
+        assert strict._screen is None and logits_ptr == strict.ws["logits"]
+        screened, _ = runner.forward_device([3, 4, 5], all_logits=True, argmax_only=True)
+        assert strict.argmax_logits(logits_ptr, 3) == runner.argmax_logits(screened, 3)
+    finally:
+        strict.close()
         runner.close()
         weights.free()
 
@@ -2703,7 +2783,7 @@ def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
 
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", with_mtp=True)
     try:
-        assert all(not conv and not state for _, _, conv, state in runner.state['gdp'].values())
+        assert not runner._snapshot_rows
         ref = NemochonkReference(spec, host)
         prompt = [1, 2, 3, 4]
         batch = [10, 11, 12]
@@ -5093,7 +5173,6 @@ def test_device_mtp_batch_w8_draft_head_matches_single_slot(tmp_path: Path):
         kv_pool_pages=12,
         index_topk=8,
     )
-    w8_weight, w8_scale = weights.ensure_w8_lm_head()
     multi = NemochonkMTPDeviceRunner(
         spec,
         weights,
@@ -5113,9 +5192,9 @@ def test_device_mtp_batch_w8_draft_head_matches_single_slot(tmp_path: Path):
         )
         for _ in range(3)
     ]
-    multi.enable_w8_lm_head(w8_weight, w8_scale)
+    multi.enable_screened_lm_head(weights.head_sketch())
     for single in singles:
-        single.enable_w8_lm_head(w8_weight, w8_scale)
+        single.enable_screened_lm_head(weights.head_sketch())
     try:
         rng = np.random.default_rng(37)
         hidden = spec.hidden_size

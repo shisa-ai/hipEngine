@@ -74,15 +74,14 @@ __device__ __forceinline__ void load_bf16x16(
   out[15] = bf16_to_f32(static_cast<uint16_t>(hi.w >> 16));
 }
 
-// Output rows per wave. Two saturate gfx1100 memory; gfx1151 prefers one for
-// a single input row.
-template <int Rows>
-constexpr int kLowpCols =
-#if defined(__gfx1100__)
-    2;
-#else
-    Rows == 1 ? 1 : 2;
+// Output rows per wave. For a single input row the build chooses (see
+// build_nemochonk_lowp): the launchers count groups with this number too, and
+// only the device's half of the compilation knows its architecture.
+#ifndef NEMO_LOWP_SINGLE_COLS
+#define NEMO_LOWP_SINGLE_COLS 1
 #endif
+template <int Rows>
+constexpr int kLowpCols = Rows == 1 ? NEMO_LOWP_SINGLE_COLS : 2;
 
 template <int Bits, int Rows>
 __global__ void __launch_bounds__(128) nemochonk_lowp_gemv_kernel(
@@ -1198,24 +1197,13 @@ extern "C" int hipengine_nemochonk_lowp_draft_argmax(
       !prefix_logits || !tail_ids || !tail_scores || !out_ids) {
     return hipErrorInvalidValue;
   }
-  // Full Q4 scores for the prefix rows.
-  auto launch_prefix = [&](int r) {
-    const int blocks = (prefix + 3) / 4;
-    nemochonk_lowp_gemv_kernel<4, 1>
-        <<<blocks, 128, 0, stream>>>(x, values, scales, prefix_logits,
-                                     1, prefix, hidden, 1);
-    return hipGetLastError();
-  };
-  // The generic kernel computes one row per wave and writes contiguous
-  // rows; call it once per input row with the row's hidden slice.
+  // Full Q4 scores for the prefix rows, which the generic kernel writes
+  // contiguously: call it once per input row with the row's hidden slice.
   for (int r = 0; r < rows; ++r) {
-    const int blocks = (prefix + 3) / 4;
-    nemochonk_lowp_gemv_kernel<4, 1>
-        <<<blocks, 128, 0, stream>>>(
-            x + static_cast<size_t>(r) * hidden, values, scales,
-            prefix_logits + static_cast<size_t>(r) * prefix, 1, prefix,
-            hidden, 1);
-    hipError_t status = hipGetLastError();
+    hipError_t status = launch_lowp_rows<4, 1>(
+        x + static_cast<size_t>(r) * hidden, values, scales,
+        prefix_logits + static_cast<size_t>(r) * prefix, prefix, hidden, 1,
+        stream);
     if (status != hipSuccess) return status;
     const int band_blocks = (tail_count + 3) / 4;
     nemochonk_draft_band_ids_kernel<<<band_blocks, 128, 0, stream>>>(

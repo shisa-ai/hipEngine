@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Does the screened output head of Qwen4 find the token of the whole head on real model states?
+"""Does the screened output head of Qwen4 or NemoChonk find the tokens of the whole head on real model states?
 
-Every text is read by the model in checks of 16 rows. For each row the whole head and the screen get the same
-input. Reported for each text:
+Every text is read by the model, and its rows are judged 16 at a time. For each row the whole head and the
+screen get the same input. Reported for each text:
 
 - ``different``: rows whose tokens differ. ``lost`` are those where the screen dropped the better token, and
   not one whose logit is the same up to the rounding of two kernels.
@@ -14,13 +14,22 @@ input. Reported for each text:
 
 The screen also runs a second time in other company. Its results must have the same bits.
 
+Then every row draws a token, at one of five temperatures and with one of four limits, from the whole row and from
+what the screen has found for a draw:
+
+- ``different``: draws that give another token. ``whole``: the share of draws that had to read the whole row, by
+  temperature.
+- ``outside``: rows that weigh more or less than the screen says is possible, and the largest share of a row
+  (``most_outside``) that was missed that way.
+
     python3 scripts/qualify_screened_head.py --model MODEL --output out.json --text russian=ru.txt
 """
 from __future__ import annotations
 
 import argparse
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 import sys
 import time
@@ -30,6 +39,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 ROWS = 16
+TEMPERATURES = (0.3, 0.6, 0.8, 1.0, 1.3)
+LIMITS = ({}, {"top_p": 0.95}, {"top_k": 40}, {"min_p": 0.05})
 
 
 def repository_texts() -> dict[str, str]:
@@ -55,19 +66,20 @@ def repository_texts() -> dict[str, str]:
 
 
 class Judge:
-    """Compares the two heads on the input that the last pass of ``batch`` left behind."""
+    """Compares the two heads on 16 inputs of theirs, with the logits of the whole head beside them."""
 
-    def __init__(self, batch) -> None:
+    def __init__(self, screen) -> None:
         from hipengine.core.memory import copy_device_to_host, host_array_ptr, malloc
 
-        self.batch, self.screen, self.runtime = batch, batch._screen, batch.runtime
+        self.screen, self.runtime = screen, screen.runtime
         self._read = lambda buffer, shape, dtype: self._get(copy_device_to_host, host_array_ptr, buffer, shape, dtype)
-        self.vocabulary = self.screen.sketch.vocabulary
-        about, seconds, closer = self.screen.sketch._buffers[2:5]  # After the common direction and the signs.
+        self.vocabulary, self.signs = screen.sketch.vocabulary, screen.form.signs
+        about, seconds, closer = screen.sketch._buffers[2:5]  # After the common direction and the signs.
         self.about = self._read(about, (self.vocabulary, 4), np.float32)
-        self.seconds = self._read(seconds, (self.vocabulary, 64), np.uint32)
+        self.seconds = self._read(seconds, (self.vocabulary, self.signs // 32), np.uint32)
         self.closer = self._read(closer, (self.vocabulary, 4), np.float32)
         self.lists = [malloc(ROWS * 64, runtime=self.runtime) for _ in range(2)]
+        self.draws = 0
 
     def _get(self, copy, address, buffer, shape, dtype):
         out = np.empty(shape, dtype=dtype)
@@ -80,20 +92,46 @@ class Judge:
         for buffer in self.lists:
             free(buffer, runtime=self.runtime)
 
-    def _result(self, first: int, rows: int) -> np.ndarray:
-        self.screen.launch(self.batch.head_scratch.mixed.ptr + first * 2048 * 4, rows)
+    def _result(self, inputs: int, first: int, rows: int) -> np.ndarray:
+        self.screen.launch(inputs + first * self.screen._stride, rows)
         if self.screen.tokens(rows) is None:
             return np.zeros(rows, dtype=np.uint64)
         return self._read(self.screen._results, (ROWS,), np.uint64)[:rows]
 
-    def __call__(self, whole: np.ndarray) -> dict[str, np.ndarray]:
+    def _draw(self, inputs: int, whole_logits: int) -> dict[str, np.ndarray]:
+        """Draw one token from each row, with and without the whole row."""
+
+        from hipengine.core.memory import DeviceBuffer
+        from hipengine.generation.registry import GenerationRequest
+        from hipengine.generation.sampling import RowSamplingState, select_listed_token, select_token
+
+        rows = self._read(DeviceBuffer(whole_logits, ROWS * self.vocabulary * 4), (ROWS, self.vocabulary), np.float32)
+        first, self.draws = self.draws, self.draws + ROWS
+        temperatures = [TEMPERATURES[(first + n) % len(TEMPERATURES)] for n in range(ROWS)]
+        self.screen.launch_draws(inputs, temperatures)
+        out = {"temperature": np.array(temperatures), "draw_whole": np.zeros(ROWS, bool),
+               "draw_different": np.zeros(ROWS, bool), "outside": np.zeros(ROWS)}
+        for n, (near, temperature) in enumerate(zip(self.screen.shortlists(), temperatures, strict=True)):
+            request = GenerationRequest(prompts=((1,),), max_tokens=1, temperature=temperature, ignore_eos=True,
+                                        **{"top_p": 1.0, **LIMITS[(first + n) // 7 % len(LIMITS)]})
+            token, listed = (choose(given, request, RowSamplingState(prompt_tokens=(1,), seed=first + n, row_index=0))
+                             for choose, given in ((select_token, rows[n]), (select_listed_token, near)))
+            out["draw_whole"][n] = listed is None
+            out["draw_different"][n] = listed is not None and listed.token_id != token.token_id
+            if near is not None:
+                weight = float(np.exp((rows[n].astype(np.float64) - near.scores[0]) / temperature).sum())
+                out["outside"][n] = max(0.0, abs(weight - near.weight) - near.error) / weight
+        return out
+
+    def __call__(self, whole: np.ndarray, inputs: int, whole_logits: int) -> dict[str, np.ndarray]:
         from hipengine.core.memory import DeviceBuffer
 
-        apart = np.concatenate([self._result(0, 1), self._result(1, 6), self._result(7, 9)])
-        best = self._result(0, ROWS)
-        found = (~best & 0xFFFFFFFF).astype(np.int64)
-        words = self._read(self.screen._queries, (ROWS, 8 + 64 * 6), np.uint32)
-        query, planes = words[:, :8].view(np.float32).astype(np.float64), words[:, 8:].reshape(ROWS, 64, 6)
+        apart = np.concatenate([self._result(inputs, 0, 1), self._result(inputs, 1, 6), self._result(inputs, 7, 9)])
+        best = self._result(inputs, 0, ROWS)
+        found = np.where(best == 0, whole, (~best & 0xFFFFFFFF).astype(np.int64))  # After a fallback, the whole head's.
+        count = self.signs // 32
+        words = self._read(self.screen._queries, (ROWS, 8 + count * 6), np.uint32)
+        query, planes = words[:, :8].view(np.float32).astype(np.float64), words[:, 8:].reshape(ROWS, count, 6)
         common, scale, offset, shift, reach = query[:, :5].T
         logits = np.empty((ROWS, 2))
         upper = np.empty(ROWS)
@@ -101,17 +139,17 @@ class Judge:
         row_floats = (self.vocabulary + 31) // 32 * 32
         for n in range(ROWS):
             for k, token in enumerate((whole[n], found[n])):
-                logits[n, k] = self._read(DeviceBuffer(self.batch.logits.ptr + n * size + int(token) * 4, 4), (1,), np.float32)[0]
+                logits[n, k] = self._read(DeviceBuffer(whole_logits + n * size + int(token) * 4, 4), (1,), np.float32)[0]
             upper[n] = self._read(
                 DeviceBuffer(self.screen._upper.ptr + (n * row_floats + int(whole[n])) * 4, 4), (1,), np.float32)[0]
         about, closer = self.about[whole].astype(np.float64), self.closer[whole].astype(np.float64)
         first_estimate = upper - 1e-3 - about[:, 2] * reach
         product = (first_estimate - about[:, 0] * common) / about[:, 1]
         ones = np.bitwise_count(self.seconds[whole][:, :, None] & planes).sum(axis=1) @ (1 << np.arange(6))
-        second = scale * 2.0 * ones + offset * (2.0 * closer[:, 3] - 2048) + shift
+        second = scale * 2.0 * ones + offset * (2.0 * closer[:, 3] - self.signs) + shift
         second_estimate = about[:, 0] * common + closer[:, 0] * (product + closer[:, 1] * second)
         length = reach / self.screen.DEVIATIONS
-        self.screen.shortlist(self.batch.head_scratch.mixed.ptr, ROWS, *(buffer.ptr for buffer in self.lists))
+        self.screen.shortlist(inputs, ROWS, *(buffer.ptr for buffer in self.lists))
         self.runtime.device_synchronize()
         values = self._read(self.lists[1], (ROWS, 16), np.float32)
         return {
@@ -119,7 +157,26 @@ class Judge:
             "behind": logits[:, 0] - logits[:, 1], "repeats": (apart == best) | (apart == 0) | (best == 0),
             "one": (logits[:, 0] - first_estimate) / (about[:, 2] * length),
             "two": (logits[:, 0] - second_estimate) / (closer[:, 2] * length),
+            **self._draw(inputs, whole_logits),
         }
+
+
+def read_nemochonk(runner, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
+    """Read ``positions`` tokens as so many prompts one after the other, and judge every row."""
+
+    size, parts = runner.spec.hidden_size * 2, []
+    each = positions // requests // ROWS * ROWS
+    for request in range(requests):
+        runner.reset()
+        for at in range(request * each, (request + 1) * each, 512):
+            part = tokens[at:min(at + 512, (request + 1) * each)]
+            _, hidden = runner.forward_device(part, compute_logits=False, return_hidden=True)
+            for first in range(0, len(part), ROWS):
+                inputs, logits = hidden + first * size, runner.ws["logits"]
+                with runner._arithmetic(True):  # The bits of the one-row head.
+                    runner._gemm_f32(inputs, runner.weights.ptr("lm_head"), logits, ROWS, runner.spec.hidden_size, judge.vocabulary)
+                parts.append(judge(np.array(runner.argmax_logits(logits, ROWS)), inputs, logits))
+    return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
 
 
 def read(batch, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
@@ -133,7 +190,7 @@ def read(batch, judge: Judge, tokens: list[int], positions: int, *, requests: in
         for at in range(0, each, count):
             pass_ = batch.check([(slot, owner, text[at:at + count])
                                  for slot, (owner, text) in enumerate(zip(owners, texts, strict=True))])
-            parts.append(judge(pass_.tokens))
+            parts.append(judge(pass_.tokens, batch.head_scratch.mixed.ptr, batch.logits.ptr))
             batch.commit_check([count] * requests)
     finally:
         for slot, owner in enumerate(owners):
@@ -149,13 +206,39 @@ def figures(rows: dict[str, np.ndarray]) -> dict[str, object]:
         "close": int((rows["gap"] < 0.1).sum()), "not_repeated": int((~rows["repeats"]).sum()),
         "deviations": {name: {"mean": round(float(rows[name].mean()), 3), "std": round(float(rows[name].std()), 3),
                               "largest": round(float(rows[name].max()), 2)} for name in ("one", "two")},
+        "draws": {"different": int(rows["draw_different"].sum()),
+                  "whole": {at: round(float(rows["draw_whole"][rows["temperature"] == at].mean()), 3) for at in TEMPERATURES},
+                  "outside": int((rows["outside"] > 0).sum()), "most_outside": float(rows["outside"].max())},
     }
 
 
-def main() -> int:
+@contextmanager
+def opened(model: str, positions: int):
+    """The model's tokenizer, its screen, and a function that reads a text and judges its rows."""
+
     from hipengine import LLM, SamplingParams
+    from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner
 
+    nemochonk = (Path(model) / "params.json").exists()  # Its checkpoints have no config.json.
+    options = {"max_sequence_length": positions + 16} if nemochonk else {
+        "kv_storage": "bf16", "max_sequence_length": 1024, "prefix_cache": "off"}
+    with closing(LLM(model, max_active_requests=1, speculative_mtp_serving="off", **options)) as llm:
+        llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
+        generator = llm._get_text_generator()
+        if nemochonk:
+            while not isinstance(generator, NemochonkGenerator):
+                generator = generator.inner
+            runner = generator._ensure_runner()
+            yield generator.tokenizer, runner._screen, partial(read_nemochonk, runner)
+            return
+        with closing(make_qwen4_exp_ar_batch_runner(
+                generator, state_slots=4, max_positions=positions + 16, check_rows=ROWS)) as batch:
+            batch.screened_head = False  # The passes themselves use the whole head.
+            yield generator.tokenizer, batch._screen, partial(read, batch)
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -165,33 +248,28 @@ def main() -> int:
     args = parser.parse_args()
     texts = repository_texts() | {name: Path(path).read_text() for name, _, path in (item.partition("=") for item in args.text)}
     report, everything, started = {"model": Path(args.model).name, "texts": {}}, [], time.monotonic()
-    with closing(LLM(args.model, kv_storage="bf16", max_sequence_length=1024, max_active_requests=1, prefix_cache="off",
-                     speculative_mtp_serving="off")) as llm:
-        llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
-        generator = llm._get_text_generator()
-        ids = {name: list(generator.tokenizer.encode(text[:args.positions * 12])) for name, text in texts.items()}
+    with opened(args.model, max(args.long, args.positions)) as (tokenizer, screen, read_text):
+        if screen is None:
+            raise SystemExit("this model's output head has no screen")
+        ids = {name: list(tokenizer.encode(text[:args.positions * 12])) for name, text in texts.items()}
         rng = np.random.default_rng(0)
         ids["random tokens"] = rng.integers(0, 240000, args.positions).tolist()
-        with closing(make_qwen4_exp_ar_batch_runner(
-                generator, state_slots=4, max_positions=max(args.long, args.positions) + 16, check_rows=ROWS)) as batch:
-            if batch._screen is None:
-                raise SystemExit("this model's output head has no screen")
-            batch.screened_head = False  # The passes themselves use the whole head.
-            with closing(Judge(batch)) as judge:
-                jobs = [(name, tokens, min(len(tokens), args.positions), 4) for name, tokens in ids.items()]
-                long = [token for name in ("python", "documents", "kernels") for token in ids[name]][:args.long]
-                jobs.append(("one long context", long, len(long), 1))
-                for name, tokens, positions, requests in jobs:
-                    if positions < 4 * ROWS:
-                        print(f"{name}: too short, left out")
-                        continue
-                    rows = read(batch, judge, tokens, positions, requests=requests)
-                    everything.append(rows)
-                    report["texts"][name] = figures(rows)
-                    f = report["texts"][name]
-                    print(f"{name:18} {f['positions']:6} positions, {f['tokens']:5} tokens, different {f['different']},"
-                          f" lost {f['lost']}, fallbacks {f['fallbacks']}, close {f['close']},"
-                          f" largest {f['deviations']['one']['largest']} / {f['deviations']['two']['largest']} deviations", flush=True)
+        with closing(Judge(screen)) as judge:
+            jobs = [(name, tokens, min(len(tokens), args.positions), 4) for name, tokens in ids.items()]
+            long = [token for name in ("python", "documents", "kernels") for token in ids[name]][:args.long]
+            jobs.append(("one long context", long, len(long), 1))
+            for name, tokens, positions, requests in jobs:
+                if positions < 4 * ROWS:
+                    print(f"{name}: too short, left out")
+                    continue
+                rows = read_text(judge, tokens, positions, requests=requests)
+                everything.append(rows)
+                report["texts"][name] = figures(rows)
+                f = report["texts"][name]
+                print(f"{name:18} {f['positions']:6} positions, {f['tokens']:5} tokens, different {f['different']},"
+                      f" lost {f['lost']}, fallbacks {f['fallbacks']}, close {f['close']},"
+                      f" largest {f['deviations']['one']['largest']} / {f['deviations']['two']['largest']} deviations;"
+                      f" draws {f['draws']}", flush=True)
     rows = {name: np.concatenate([part[name] for part in everything]) for name in everything[0]}
     report["all"], report["seconds"] = figures(rows), round(time.monotonic() - started)
     normal = [0.0227501, 0.00134990, 3.16712e-5]
@@ -200,7 +278,7 @@ def main() -> int:
         "two": [float((rows["two"] > k).mean()) for k in (2, 3, 4)], "normal": normal}
     print("all", json.dumps(report["all"]))
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
-    return 1 if report["all"]["lost"] or report["all"]["not_repeated"] else 0
+    return 1 if report["all"]["lost"] or report["all"]["not_repeated"] or report["all"]["draws"]["different"] else 0
 
 
 if __name__ == "__main__":

@@ -20,8 +20,8 @@ profile use the BF16 trunk. The default serving runner owns up to eight
 per-request GDP/MQA state slots backed by a shared paged KV pool with
 `KVLiveSpans` block tables, copy-on-write pages and retained shared prefixes
 for AR and MTP rows (default capacity eight); it batches independent AR and MTP
-rows through shared weight passes. MTP draft candidates use a W8A16 copy of the LM head for fused
-argmax; target verification keeps the BF16 LM-head weights. The checkpoint declares FP8 for its
+rows through shared weight passes. Greedy tokens and MTP drafts are found with a
+[sketch of the LM head](../KERNELS.md#screened-output-head) and exact products. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
@@ -119,7 +119,30 @@ libraries, 2026-12-18) against the pinned snapshot above:
   tok/s, ternary Flash 15.6 -> 28.4
   ([measurements](../../benchmarks/experiments/2026-12-29-nemochonk-unasked-drafts-w8Jd5TnGq3Ra.md),
   [how it works](../reference/DRAFTING.md)).
-- Exact LM-head screening (`acc186435`): greedy target verification and
+- Sketched LM head (2027-01-01, `gfx1100`): greedy passes of up to 16 rows find their
+  tokens from two signs per weight and the exact products of the few tokens that can win
+  ([how it works](../KERNELS.md#screened-output-head)). It replaced the 5-bit table of the
+  next entry, and takes 277 MB instead of 553. `strict` reads the whole head. W7900, four chat
+  prompts: 107.4 -> 119.0 tok/s and with MTP 155.2 -> 168.7 with the whole card,
+  86.9 -> 94.2 and 110.6 -> 115.8 with 23.6 GiB of it, and the same tokens
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-head-ROXo8dHR2CNv.md)).
+  The MTP head drafts from the same sketch. That is no faster, but needs 432 MiB less than its
+  4-bit copy of the head
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-drafts-hCUJ304Mr6aY.md)).
+  Sampled requests use it too. W7900, four chat prompts at temperature 0.7: 88.8 -> 123.7 tok/s and
+  with MTP 118.0 -> 167.7 with the whole card, 73.3 -> 97.2 and 90.1 -> 117.4 with 23.6 GiB of it,
+  and the same tokens. Requests for logprobs still read the whole head
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-draws-6B2bKMM8o8g8.md)).
+- Shared rollback states (2027-01-01, `gfx1100`): all slots share the recurrent states of the last
+  verification pass. With eight slots this frees 1.5 GiB for experts. On 23.6 GiB of a W7900, four
+  chat prompts went from 93.5 to 96.9 tok/s and with MTP from 116.2 to 124.2
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-shared-snapshots-9KtRcKVKTRwp.md)).
+- Second expert matrix without the columns of zeros (2027-01-01, `gfx1100`): the activation leaves
+  about one hidden value in seven, and passes of up to 64 rows now load only the columns of those,
+  as the CPU did before. W7900, four chat prompts: 118.9 -> 124.2 tok/s and with MTP 168.1 -> 185.5
+  with the whole card, 96.5 -> 98.0 and about 127 -> 130 with 23.6 GiB of it, and the same tokens
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sparse-second-matrix-a9eEcZFgwx1z.md)).
+- Exact LM-head screening (`acc186435`, replaced on 2027-01-01): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16
   head. Winner values and argmax match the full BF16 head bitwise for rows 1-8
@@ -444,7 +467,8 @@ versus 1193.2 at 2048-token calls, with 0.57 GiB free after the MTP workspace
 and a 33,024-token context; AR at 8192-token calls measured 2027.6 tok/s. With
 the expert budget capped to 12 GiB (the 24 GB card shape), code/general_en
 measured 34.1 tok/s AR and 40.5 tok/s MTP adaptive, still AR-identical; host
-expert reads bound that shape.
+expert reads bound that shape. This was before the CPU computed missing experts
+([current numbers](#open-limits)).
 
 On Radeon 8060S on 2026-12-31 (release workload at `499e72122`, the rest at `1cd290564`):
 
@@ -637,7 +661,31 @@ elementwise/normalization glue.
   expert banks exceed the device budget, the loader keeps the trunk, shared
   experts, draft head and early routed layers on the GPU. Later banks use
   pinned system RAM and share one pool of GPU slots for recently used
-  experts. Prompts read pooled experts from the GPU and the rest from RAM.
+  experts. Batches of up to 64 tokens leave the other experts to the CPU
+  (AVX2), which gives the same bits as the GPU. While decoding, the hottest of
+  them move into the pool in the background. In longer prompts the CPU takes the
+  experts with the fewest rows, and the others are copied into the pool once,
+  beside the computation. That choice depends on the prompt and on what the CPU and
+  the link need for an expert, which is measured while the model loads, so a repeated
+  prompt gives the same bits. With fixed costs of a 16-core host, a prompt of 2048
+  tokens read at 1044 tok/s on 4 cores and 562 on 2, with measured ones at 1651 and 1442
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-measured-split-JsSDHPmTx7el.md)). The profile with exact arithmetic copies them all.
+  Most of the workspace of long prompts lies in slots of the pool, which hold
+  experts again while decoding. A prompt empties only the slots it needs. Limited to 12 GiB of experts on a W7900 with a
+  PCIe 4.0 x8 link and a Ryzen 9 5950X (23 of 28 banks in RAM, the shape of a
+  24 GB card), four chat prompts decode at 97 tok/s, and at 125 tok/s with
+  MTP. With every missing expert copied first it was 48.8 and 44.3. On the whole
+  card, with 11 banks in RAM, they decode at 119 and 168 tok/s. Since the second
+  expert matrix skips zeros and the routes are sent faster, it is 100 and 132
+  tok/s at 24 GB, and 126 and 187 on the whole card. Prompts of
+  512, 2048 and 8192 tokens read at 1101, 2338 and 3902 tok/s, before 326, 831
+  and 1587, and a chat prompt takes 0.15 s, before 0.64 s.
+  The banks in RAM are not locked there. When memory is short, Linux swaps or moves
+  them, and the driver stops the GPU meanwhile. Generation then pauses, for about
+  ten seconds if 2.4 GB of banks are swapped out at once, and goes on with the same
+  tokens. Keep a few GB free beside the banks for steady speed. They are allocated
+  before the checkpoint is read, which took loading at 24 GB from 79-111 s to 55 s
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-banks-swapped-out-cc10DaRUNeCg.md)).
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for

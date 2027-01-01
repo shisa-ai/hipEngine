@@ -6,7 +6,7 @@ import functools
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ from hipengine.generation.prompt_images import (
     RecentImages,
     prompt_images,
 )
+from hipengine.generation.row_scores import RowScores
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -45,7 +46,9 @@ from hipengine.generation.sampling import (
     RowSamplingState,
     row_seed_for_index,
     sampler_fast_path_blockers,
+    select_listed_token,
     select_token,
+    shortlist_temperature,
 )
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.kvcache.prompt_reuse import STORED_PROMPT_BYTES, PromptReuse, PromptRun
@@ -218,6 +221,13 @@ def _greedy_device_path_allowed(request: GenerationRequest) -> bool:
         return False
     blockers = set(sampler_fast_path_blockers(request))
     return not (blockers - {"stop_token_ids", "stop_token_sequences"})
+
+
+def _draw_temperatures(requests: Iterable[GenerationRequest]) -> list[float] | None:
+    """What a pass has to know to leave the scores of its rows on the device. None if a request reads whole rows."""
+
+    found = [shortlist_temperature(request) for request in requests]
+    return None if None in found else found
 
 
 def _token_logprob(
@@ -427,25 +437,34 @@ class NemochonkGenerator:
 
     def _select_token_for_row(
         self,
-        logits: np.ndarray,
+        logits: np.ndarray | RowScores,
         request: GenerationRequest,
         state: RowSamplingState,
         grammar: Any | None,
     ):
-        scores = logits if grammar is None else grammar.mask_logits(logits)
         params = (
             request
             if request.eos_token_id is not None
             else replace(request, eos_token_id=self.tokenizer.eos_id)
         )
-        selection = select_token(
-            scores,
-            params,
-            state,
-            token_text_for_id=self.tokenizer.decode_token,
-        )
+        allowed = selection = None
         if grammar is not None:
-            if not np.isfinite(scores[int(selection.token_id)]):
+            allowed = grammar.allowed_tokens()
+            if isinstance(logits, RowScores):
+                selection = select_listed_token(
+                    logits.shortlist, params, state, token_text_for_id=self.tokenizer.decode_token,
+                    allows=allowed.__getitem__)
+            if selection is None:
+                logits = grammar.mask_logits(logits)
+        if selection is None:
+            selection = select_token(
+                logits,
+                params,
+                state,
+                token_text_for_id=self.tokenizer.decode_token,
+            )
+        if grammar is not None:
+            if not allowed[int(selection.token_id)]:
                 raise ValueError("grammar selected a disallowed token")
             grammar.accept_token(int(selection.token_id))
         if state.has_token_text_constraint:
@@ -739,7 +758,8 @@ class NemochonkGenerator:
         """The one-request runner of the direct paths; serving has its own and never needs this one."""
         if self._runner is None:
             self._runner = NemochonkDeviceRunner(
-                self.spec, self._ensure_weights(), context_length=self.context_length
+                self.spec, self._ensure_weights(), context_length=self.context_length,
+                screened_head=self.execution_profile != "strict",
             )
         return self._runner
 
@@ -781,17 +801,12 @@ class NemochonkGenerator:
             )
         )
         try:
-            # Only proposals read this head; the target checks them with its own.
-            packed_draft_supported = (
-                self.spec.vocab_size % 32 == 0
-                and self.spec.hidden_size % 128 == 0
-            )
-            if packed_draft_supported:
-                bits, codes, scales = self._weights.ensure_lowp_lm_head(4)
-                mtp_runner.enable_lowp_lm_head(bits, codes, scales)
-            else:
-                w8_weight, w8_scale = self._weights.ensure_w8_lm_head()
-                mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
+            # Without one of these, drafts read the full head.
+            sketch = weights.head_sketch()
+            if sketch is not None:
+                mtp_runner.enable_screened_lm_head(sketch)
+            elif self.spec.vocab_size % 32 == 0 and self.spec.hidden_size % 128 == 0:
+                mtp_runner.enable_lowp_lm_head(*weights.ensure_lowp_lm_head(4))
         except Exception:
             mtp_runner.close()
             raise
@@ -1022,6 +1037,7 @@ class NemochonkGenerator:
         hidden: PromptHiddenRows,
         stats: dict[str, Any],
         images: ImageRows | None,
+        temperatures: list[float] | None = None,
     ) -> tuple[PromptRun, int]:
         """Read the prompt, with the draft head one token behind the target. Returns the target's logits."""
 
@@ -1032,7 +1048,8 @@ class NemochonkGenerator:
         def forward(part: Sequence[int], last: bool) -> int:
             at = runner.position
             logits_ptr, _ = runner.forward_device(
-                part, compute_logits=last, hidden_dst=hidden.write(at, len(part)), images=images
+                part, compute_logits=last, hidden_dst=hidden.write(at, len(part)), images=images,
+                temperatures=temperatures,
             )
             # Before the state is stored, which has to have both.
             self._draft_head_reads(
@@ -1060,6 +1077,7 @@ class NemochonkGenerator:
         assert mtp is not None
         started = time.perf_counter()
         greedy = _greedy_device_path_allowed(request)
+        draws = None if greedy else _draw_temperatures((request,))
         controller = _mtp_depth_controller(self, mtp)
         stats: dict[str, Any] = {
             "iterations": 0,
@@ -1076,7 +1094,7 @@ class NemochonkGenerator:
             "emitted_tokens": 0,
             "depth_histogram": {},
             "requested_budget": controller.max_depth,
-            "candidate_budget": controller.max_depth,
+            "candidate_budget": max(controller.max_depth, controller.confident_depth),
         }
         self.last_mtp_stats = None
         stride = self.spec.hidden_size * 2
@@ -1110,25 +1128,27 @@ class NemochonkGenerator:
             ended = answer_end(request, generated, self.tokenizer.eos_id, phase="decode")
             return token_id
 
-        def head_reads(tokens: Sequence[int], hidden_ptr: int, start_pos: int) -> tuple[int, int]:
-            """The head's next draft after these tokens, and its hidden row there."""
+        def head_reads(tokens: Sequence[int], hidden_ptr: int, start_pos: int) -> tuple[int, int, float | None]:
+            """The head's next draft after these tokens, its hidden row there, and how likely it holds the draft."""
 
             stats["mtp_forwards"] += 1
             logits_ptr, output = mtp_runner.forward_device(
                 tokens, target_hidden_ptr=hidden_ptr, start_pos=start_pos, compute_logits=True, return_hidden=True)
             if not logits_ptr or not output:
                 raise RuntimeError("NemoChonk MTP returned no draft logits or hidden rows")
-            return int(mtp_runner.argmax_logits(logits_ptr, 1)[0]), output + (len(tokens) - 1) * stride
+            token_id = int(mtp_runner.argmax_logits(logits_ptr, 1)[0])
+            chances = mtp_runner.draft_probabilities(1) if controller.confident_depth else None
+            return token_id, output + (len(tokens) - 1) * stride, None if chances is None else chances[0]
 
         prompt_hidden = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
         try:
             run, logits_ptr = self._read_prompt_for_drafts(
-                runner, mtp_runner, prompt_ids, prompt_hidden, stats, images)
+                runner, mtp_runner, prompt_ids, prompt_hidden, stats, images, draws)
             root = commit(logits_ptr, 1, runner.argmax_logits(logits_ptr, 1) if greedy else None, 0)
             if ended is None:
                 at = len(prompt_ids) - 1
                 mtp_runner.set_draft_prior(runner.row_scores(logits_ptr, 0))
-                draft, draft_hidden = head_reads((root,), prompt_hidden.row(at), at)
+                draft, draft_hidden, chain = head_reads((root,), prompt_hidden.row(at), at)
         finally:
             runner.runtime.free(prompt_hidden.ptr)
         while ended is None:
@@ -1137,13 +1157,18 @@ class NemochonkGenerator:
             if mtp_runner.position != at:
                 raise RuntimeError(f"NemoChonk MTP position {mtp_runner.position} drifted from target {at}")
             remaining = request.max_tokens - len(generated)
-            depth = max(1, min(controller.depth, remaining))
+            depth = max(1, min(controller.depth if chain is None else controller.confident_depth, remaining))
             # An explicit depth holds for copies too.
             limit = min(_COPIED_DRAFTS, remaining) if controller.confident_depth else depth
             copied = copies.propose(generated, limit, first=draft)
             candidates = list(copied) or [draft]
-            while not copied and len(candidates) < depth:
-                draft, draft_hidden = head_reads(candidates[-1:], draft_hidden, at + len(candidates) - 1)
+            while not copied and len(candidates) < depth and (
+                    chain is None or _CHAIN.goes_on(chain, len(candidates))):
+                draft, draft_hidden, chance = head_reads(candidates[-1:], draft_hidden, at + len(candidates) - 1)
+                if chain is not None:
+                    chain *= 1.0 if chance is None else chance
+                    if not _CHAIN.keeps(chain):
+                        break
                 candidates.append(draft)
             budget = len(candidates)
             stats["iterations"] += 1
@@ -1160,6 +1185,7 @@ class NemochonkGenerator:
                 save_snapshots=True,
                 exact_arithmetic=True,
                 argmax_only=greedy,
+                temperatures=draws and draws * (budget + 1),
             )
             best = runner.argmax_logits(logits_ptr, budget + 1) if greedy else None
             accepted = 0
@@ -1186,11 +1212,11 @@ class NemochonkGenerator:
             else:
                 stats["bonus_tokens"] += 1
             runner.position = at + accepted + 1
-            # The head has read all its drafts but the last, and nothing of a copy.
+            # The head has read at least all its drafts but the last, and nothing of a copy.
             read = 0 if copied else min(accepted, budget - 1)
             mtp_runner.trim(at + read)
             mtp_runner.set_draft_prior(runner.row_scores(logits_ptr, accepted))
-            draft, draft_hidden = head_reads(
+            draft, draft_hidden, chain = head_reads(
                 (*candidates[read:accepted], root), hidden_ptr + read * stride, at + read)
         text = self._decode_generated(generated, ended)
         stats["emitted_tokens"] = len(generated)
@@ -1321,13 +1347,13 @@ class NemochonkGenerator:
                 images=images,
             )
         started = time.perf_counter()
-        logits = self._read_prompt(
+        draws = _draw_temperatures((request,))
+        logits_ptr, _ = self._read_prompt(
             runner,
             prompt_ids,
             run,
-            lambda part, last: runner.forward(part, compute_logits=last, images=images),
+            lambda part, last: runner.forward_device(part, compute_logits=last, images=images, temperatures=draws),
         )
-        row_logits = np.asarray(logits[0], dtype=np.float32)
         state = self._row_sampling_state(request, prompt_ids, row_index)
         grammar = self._grammar_session(request)
         generated: list[int] = []
@@ -1338,7 +1364,7 @@ class NemochonkGenerator:
         for step in range(request.max_tokens):
             raise_if_generation_deadline_expired(request)
             selection = self._select_token_for_row(
-                row_logits,
+                runner.copy_logits_row(logits_ptr, 0, 1),
                 request,
                 state,
                 grammar,
@@ -1358,8 +1384,7 @@ class NemochonkGenerator:
             ended = answer_end(request, generated, self.tokenizer.eos_id, phase="decode")
             if ended is not None:
                 break
-            next_logits = runner.forward([token_id])
-            row_logits = np.asarray(next_logits[0], dtype=np.float32)
+            logits_ptr, _ = runner.forward_device([token_id], temperatures=draws)
         text = self._decode_generated(generated, ended)
         self.last_generation_seconds = time.perf_counter() - started
         return GenerationOutput(
@@ -1631,6 +1656,7 @@ class NemochonkResidentModelRunner:
                 kv_pool_bytes=_KV_POOL_BYTES,
                 kv_pool_pages=plan.target_pages if plan is not None else None,
                 kv_pool_contexts=None if self.generator.prefix_cache_mode == "off" else _KV_PREFIX_CONTEXTS,
+                screened_head=self.generator.execution_profile != "strict",
             )
             self._prepared = True
 
@@ -2466,6 +2492,7 @@ class NemochonkResidentModelRunner:
                 exact_arithmetic=drafted,
                 save_snapshots=drafted,
                 argmax_only=all(greedy_flags),
+                temperatures=_draw_temperatures(row.request for row, tokens, _n in group for _ in range(len(tokens) + 1)),
             )
             argmax_tokens = (
                 device.argmax_logits(logits_ptr, total_tokens)
@@ -2921,6 +2948,7 @@ class NemochonkResidentModelRunner:
                 compute_logits=True,
                 return_hidden=any(row.paused_draft is not None for row, _ in advancing),
                 argmax_only=all(greedy_allowed),
+                temperatures=_draw_temperatures(row.request for row, _ in advancing),
             )
             for row, _token_id in advancing:
                 row.position += 1

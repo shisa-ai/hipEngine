@@ -30,7 +30,8 @@ from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.quant.gguf_t16 import GGUF_Q6_K_T16_BLOCK_BYTES, GGUF_T16_COLS, repack_gguf_q6_k_tile16
 from hipengine.quant.mxfp import split_gguf_mxfp4
 from hipengine.runtime.nemochonk_device import (
-    NemochonkDeviceError, NemochonkDeviceWeights, _lowp_trunk_bits, _pread_into, _resident_state_bytes)
+    NemochonkDeviceError, NemochonkDeviceRunner, NemochonkDeviceWeights, _lowp_trunk_bits, _pread_into,
+    _resident_state_bytes, _snapshot_rows)
 from hipengine.runtime.nemochonk_residency import KV_PAGE_SIZE, pool_page_count
 
 # Largest prompt batch; longer prompts run in several.
@@ -58,7 +59,7 @@ def ternary_serving_limits(spec, *, weight_bytes: int, device_bytes: int, host_b
     """
     free = device_bytes if host_bytes is None else min(device_bytes, host_bytes)
     budget = free - weight_bytes - (9 << 29) - TERNARY_PREFIX_BYTES - (5 << 30)
-    target, draft, recurrent = _resident_state_bytes(spec)
+    target, draft, recurrent, snapshot = _resident_state_bytes(spec)
     limit = spec.max_position_embeddings
     minimum = min(limit, 8192)
 
@@ -66,7 +67,8 @@ def ternary_serving_limits(spec, *, weight_bytes: int, device_bytes: int, host_b
         pages = -(-context // KV_PAGE_SIZE)
         pool = pool_page_count(pages, max(slots, prefix_contexts) * pages, pool_bytes, target)
         tables = (4 * pages + 8) * (2 if draft else 1)
-        return pool * (target + draft) + slots * (recurrent + tables) <= budget
+        snapshots = _snapshot_rows(slots, NemochonkDeviceRunner.MAX_LOGIT_ROWS) * snapshot
+        return pool * (target + draft) + slots * (recurrent + tables) + snapshots <= budget
 
     # Only unpinned slots can give way. Search page boundaries: the cost
     # flattens at the pool cap, then grows again for a single long request.

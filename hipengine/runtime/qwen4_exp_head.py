@@ -27,7 +27,8 @@ def head_sketch(resident: Any, *, backend: str, vocabulary: int, hidden: int, ru
             or not is_registered(key)):
         return None
     resident.head_sketch = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
-        head.allocation("raw").tensor.ptr, quant=head.spec.quant_key, vocabulary=vocabulary, runtime=runtime)
+        head.allocation("raw").tensor.ptr, quant=head.spec.quant_key, features=hidden, vocabulary=vocabulary,
+        runtime=runtime)
     return resident.head_sketch
 
 

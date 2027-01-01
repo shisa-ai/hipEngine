@@ -1849,6 +1849,13 @@ logit differences with gold texts and tasks before claiming a speedup or
 promoting the plan. See the [July results](../benchmarks/results/2026-07-22-gpu1-q3-q8-blockserial-decode-rejected.json)
 and [current quality checks](EXECUTION-PROFILES.md#4-the-production-quality-gate).
 
+**Those times came from the cache (checked 2027-01-02).** The July test ran one matrix
+again and again: 17.8 MB in 11.53 us is 1,546 GB/s, more than the 960 GB/s of the card's
+VRAM. In decode the weights come from VRAM. Timed that way on a W7900, the mapping is 6 to
+14% faster on these three shapes, and as close to float64 as pack8. The existing
+`gguf_q8_0_wave_rows` is within about 1% of it, so the retest needs no new kernel
+([measurements](../benchmarks/experiments/2027-01-01-q8-decode-from-vram-0Pu9ez0JdqPB.md)).
+
 ---
 
 ## Summary

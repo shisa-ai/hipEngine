@@ -79,11 +79,12 @@ def test_nothing_left_is_an_error():
         S.draw_token(np.full(9, -np.inf), _params(), temperature=1.0, draw=0.5)
 
 
-def _shortlist(scores, temperature, margin=10.0):
+def _shortlist(scores, temperature, margin=10.0, error=1e-5, off=1e-6):
     distance = (scores - scores.max()) / temperature
     ids = np.flatnonzero(distance >= -margin)
     ids = ids[np.lexsort((ids, -scores[ids]))]
-    return SimpleNamespace(ids=ids, scores=scores[ids], weight=float(np.exp(distance).sum() * (1 + 1e-6)),
+    weight = float(np.exp(distance).sum() * (1 + off))
+    return SimpleNamespace(ids=ids, scores=scores[ids], weight=weight, error=error * weight,
                            temperature=temperature, margin=margin, vocabulary=scores.size)
 
 
@@ -114,6 +115,21 @@ def test_a_shortlist_gives_the_token_of_the_whole_row(monkeypatch, shape, limits
         whole += len(found) - 2
     if shape == "peaked" and allowed != 0.01 and limits.get("top_k") != 3000:
         assert whole == 0  # A flat row, or a rule that forbids nearly everything, needs the whole row.
+
+
+@pytest.mark.parametrize("limits", [{}, {"top_p": 0.95}, {"top_p": 0.5}, {"top_k": 20, "top_p": 0.9}, {"min_p": 0.05}], ids=str)
+@pytest.mark.parametrize("error", [1e-3, 0.02])
+def test_a_list_with_a_rough_weight_still_gives_the_token_of_the_whole_row(limits, error):
+    rng, params, reads = np.random.default_rng(len(str(limits))), _params(**limits), []
+    for step in range(200):
+        scores, tokens = _scores(rng, "peaked" if step % 2 else "wide"), []
+        listed = _shortlist(scores, 0.7, margin=6.0, error=error, off=rng.choice([-0.9, 0.0, 0.9]) * error)
+        for row in (scores, RowScores(listed, lambda: reads.append(1) or scores.astype(np.float32))):
+            state = S.RowSamplingState(prompt_tokens=(1,), seed=step, row_index=0)
+            tokens.append(S.select_token(row, params, state).token_id)
+        assert tokens[0] == tokens[1]
+    # An unclear number of tokens is no matter if each gives the same. Half of the rows are wide.
+    assert len(reads) < (100 if error < 0.01 else 120)
 
 
 @pytest.mark.parametrize("values", [

@@ -13,6 +13,9 @@ _V = ctypes.c_void_p
 _I = ctypes.c_int
 _S = ctypes.c_void_p
 
+# Output rows that a wave computes for a single input row. Two saturate the memory of gfx1100.
+_SINGLE_COLS = {"gfx1100": 2}
+
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _FUNCTIONS: dict[tuple[str, str], object] = {}
 
@@ -24,7 +27,7 @@ def build_nemochonk_lowp(target_arch: str = "gfx1151") -> ctypes.CDLL:
             sources=[Path(__file__).with_suffix(".hip")],
             family="nemochonk_lowp",
             target_arch=target_arch,
-            extra_flags=("-ffp-contract=off",),
+            extra_flags=("-ffp-contract=off", f"-DNEMO_LOWP_SINGLE_COLS={_SINGLE_COLS.get(target_arch, 1)}"),
         )
         _LIBRARIES[target_arch] = library
     return library
