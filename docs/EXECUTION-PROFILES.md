@@ -108,6 +108,15 @@ quantization.
 | BF16 operands, FP32 accumulate | `<= 8e-3` |
 | Integer MMQ with declared activation quantization, vs a reference applying the same quantization | `<= 1e-5` |
 
+Compare at the declared output boundary. For a BF16 store from an FP32
+accumulator, form the independent float64 product, then apply the declared
+final conversion (FP32, then BF16 round-to-nearest, ties-to-even) **to the
+reference only**. Apply the operand-class bound to that comparison. Also
+report relative L2 and max-abs against the unrounded product to expose total
+error. Do not round intermediate sums, change the class to BF16 for an F16
+multiply, or round the candidate again. Keep an independent check of the
+unrounded accumulator when the operator exposes it.
+
 Require finite outputs and report max-abs error. Cover the declared shape
 range: extremes, representative interiors, tile boundary ±1 and ragged tails
 where supported (for example 1, 7, 33 and 4,096 rows on general kernels).

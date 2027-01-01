@@ -3,7 +3,7 @@
 
 First built-in soak target: the raw Q4_K WMMA prefill kernel's BF16-output
 route (`gguf_q4_k_wmma_prefill_bf16_bf16_out`), whose F16-operand/FP32-accum
-arithmetic class has a relative-L2 bound of 2e-3 against the float64 reference.
+arithmetic class has a relative-L2 bound of 2e-3 after the BF16 output store.
 The script records each fresh-input margin to that class bound, reports the
 closest margin and a tail-based per-run failure probability with a confidence
 interval, and compares against the existing fixed-shape BF16 gate case.
@@ -49,11 +49,12 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (  # noqa: E40
     gguf_q4_k_wmma_prefill_bf16_bf16_out,
 )
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data  # noqa: E402
+from scripts.wmma_output_reference import F16_BOUND, bf16_output_errors  # noqa: E402
 from tests._gguf_synthetic_weights import make_q4_k_weight  # noqa: E402
 
 KERNEL = "gguf_q4_k_wmma_prefill_bf16_bf16_out"
-METRIC = "relative_l2_f16_operands_f32_accumulate"
-CLASS_BOUND = 2.0e-3
+METRIC = "relative_l2_f16_operands_f32_accumulate_bf16_store"
+CLASS_BOUND = F16_BOUND
 ROWS_GRID = (4, 16, 17, 32, 64)
 SHAPE_GRID = ((256, 16), (256, 24), (512, 48), (512, 80), (768, 128))
 FIXED_GATE_CASE = (32, 512, 80)
@@ -86,15 +87,6 @@ def _reference_input(host_bf16: np.ndarray) -> np.ndarray:
     return _bf16_u16_to_f32(host_bf16).astype(np.float16).astype(np.float32)
 
 
-def _relative_l2(actual: np.ndarray, reference: np.ndarray) -> float:
-    actual64 = np.asarray(actual, dtype=np.float64)
-    reference64 = np.asarray(reference, dtype=np.float64)
-    return float(
-        np.linalg.norm(actual64 - reference64)
-        / max(np.linalg.norm(reference64), 1e-12)
-    )
-
-
 class _Runner:
     def __init__(self) -> None:
         self.runtime = get_hip_runtime()
@@ -119,7 +111,7 @@ class _Runner:
             self._weights[key] = weight
             self._weights64[key] = dequantize_gguf_data(
                 weight, GGMLQuantizationType.Q4_K
-            ).astype(np.float64)
+            ).astype(np.float16).astype(np.float64)
             self._weight_dev[key] = self._device(weight)
         return self._weights[key]
 
@@ -187,7 +179,8 @@ def _fixed_gate(runner: _Runner) -> dict[str, Any]:
     reference64 = _reference_input(host_bf16).astype(np.float64) @ runner.weight64(
         in_features, out_features
     ).T
-    rel_l2 = _relative_l2(actual, reference64)
+    errors = bf16_output_errors(actual, reference64)
+    rel_l2 = errors['relative_l2']
     record = margin_record(
         "fixed-bf16-bf16-32x512x80",
         METRIC,
@@ -203,6 +196,7 @@ def _fixed_gate(runner: _Runner) -> dict[str, Any]:
         "out_features": out_features,
         "existing_tolerance": dict(FIXED_GATE_TOLERANCE),
         "existing_gate_passed": existing_pass,
+        **errors,
         "class_bound_relative_l2": rel_l2,
         "class_bound_margin": rel_l2 / CLASS_BOUND,
         "class_bound_record": record,
@@ -284,15 +278,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 record["passed"] = False
             else:
-                rel_l2 = _relative_l2(actual, reference64)
+                errors = bf16_output_errors(actual, reference64)
                 record = margin_record(
                     f"trial-{trial}",
                     METRIC,
-                    rel_l2,
+                    errors['relative_l2'],
                     CLASS_BOUND,
                     shape=(rows, in_features, out_features),
                     seed=seed,
                     metadata={
+                        **errors,
                         "rows_grid_index": rows_grid_index,
                         "shape_grid_index": shape_grid_index,
                     },
@@ -351,9 +346,9 @@ def main(argv: list[str] | None = None) -> int:
         "class": "F16 operands, FP32 accumulate",
         "bound": CLASS_BOUND,
         "oracle": (
-            "float64 matmul over Q4_K-dequantized weights with the declared FP16 "
-            "activation operand cast; fixed-shape case uses CPU gguf_quant_gemv "
-            "with the same FP16 activation cast"
+            "float64 matmul with FP16 activations and dequantized FP16 weights; "
+            "FP32 then BF16 nearest-even output. Unrounded errors are diagnostic. "
+            "The separate fixed-case allclose uses CPU gguf_quant_gemv."
         ),
         "protocol": {
             "fresh_inputs": True,
