@@ -9,7 +9,7 @@
     "q4-mtp.json",
     "/models/gguf/Qwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
   ],
-  "commit": "af102907f6ff3fe0fef307ff6a371a603dcf70df",
+  "commit": "9c738dfdc35379a85c7561a194aba139b595b852",
   "family": "qwen4",
   "host": "gfx1100",
   "id": "2027-01-01-gfx1100-qwen4-q4-mtp",

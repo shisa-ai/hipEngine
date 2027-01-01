@@ -8,7 +8,7 @@
     "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
     "/tmp/gfx1100-ornith/release/gemma.json"
   ],
-  "commit": "41b3f446723b1bab1bace1ffeaa976dd772e08c5",
+  "commit": "34c3a1bfa4a087dee27a685090ac1af98af668f3",
   "family": "gemma4",
   "host": "gfx1100",
   "id": "2026-12-20-gfx1100-release-gemma",
@@ -23,7 +23,7 @@
     "hipengine/loading/gemma4*",
     "hipengine/kernels/**/*gemma4*"
   ],
-  "release": "unknown",
+  "release": "v0.10.0",
   "results": {
     "decode_tok_s": {
       "max": 55.79793638591023,

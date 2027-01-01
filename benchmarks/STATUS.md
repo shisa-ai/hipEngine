@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `af102907f` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `9c738dfdc` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable in the snapshot history. For live paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
@@ -37,10 +37,10 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 | Qwen3.8-27B Dense | GGUF UD-Q4_K_M | MTP | 656.1 | 46.0 |  2026-12-31 | unreleased | `1cd290564` | REFRESH | [denseud-mtp](results/2026-12-31-gfx1100-release/rates.json) |
 | Qwen3.8-27B Dense | GGUF UD-Q4_K_S | AR | 712.5 | 25.8 |  2026-12-31 | unreleased | `1cd290564` | REVIEW | [denseud_Q4_K_S](results/2026-12-31-gfx1100-release/rates.json) |
 | Qwen3.8-27B Dense | GGUF UD-Q4_K_S | MTP | 668.0 | 41.5 |  2026-12-31 | unreleased | `1cd290564` | REFRESH | [denseud_Q4_K_S-mtp](results/2026-12-31-gfx1100-release/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-IQ3_XXS | AR | 3,431.5 | 123.3 |  2027-01-01 | unreleased | `af102907f` | MEASURED | [q4_UD-IQ3_XXS](results/2027-01-01-gfx1100-qwen4/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-IQ3_XXS | MTP | 3,164.8 | 140.9 |  2027-01-01 | unreleased | `af102907f` | MEASURED | [q4_UD-IQ3_XXS-mtp](results/2027-01-01-gfx1100-qwen4/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 4,129.8 | 113.4 |  2027-01-01 | unreleased | `af102907f` | MEASURED | [q4](results/2027-01-01-gfx1100-qwen4/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | MTP | 3,735.8 | 143.2 |  2027-01-01 | unreleased | `af102907f` | MEASURED | [q4-mtp](results/2027-01-01-gfx1100-qwen4/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-IQ3_XXS | AR | 3,431.5 | 123.3 |  2027-01-01 | unreleased | `9c738dfdc` | MEASURED | [q4_UD-IQ3_XXS](results/2027-01-01-gfx1100-qwen4/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-IQ3_XXS | MTP | 3,164.8 | 140.9 |  2027-01-01 | unreleased | `9c738dfdc` | MEASURED | [q4_UD-IQ3_XXS-mtp](results/2027-01-01-gfx1100-qwen4/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 4,129.8 | 113.4 |  2027-01-01 | unreleased | `9c738dfdc` | MEASURED | [q4](results/2027-01-01-gfx1100-qwen4/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | MTP | 3,735.8 | 143.2 |  2027-01-01 | unreleased | `9c738dfdc` | MEASURED | [q4-mtp](results/2027-01-01-gfx1100-qwen4/rates.json) |
 
 ## gfx1151 · gfx1151 · ROCm 10.2.0 · 512 input / 129 output
 

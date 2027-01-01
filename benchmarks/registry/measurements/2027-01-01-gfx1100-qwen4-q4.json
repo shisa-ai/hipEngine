@@ -8,7 +8,7 @@
     "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
     "q4.json"
   ],
-  "commit": "af102907f6ff3fe0fef307ff6a371a603dcf70df",
+  "commit": "9c738dfdc35379a85c7561a194aba139b595b852",
   "family": "qwen4",
   "host": "gfx1100",
   "id": "2027-01-01-gfx1100-qwen4-q4",

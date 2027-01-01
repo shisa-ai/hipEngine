@@ -26,7 +26,7 @@
     "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
     "/tmp/gfx1100-ornith/release/q4.json"
    ],
-   "commit": "41b3f446723b1bab1bace1ffeaa976dd772e08c5",
+   "commit": "34c3a1bfa4a087dee27a685090ac1af98af668f3",
    "rows": [
     {
      "category": "code",
@@ -220,7 +220,7 @@
      "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
      "q4-check.json"
     ],
-    "commit": "41b3f44672"
+    "commit": "34c3a1bfa4"
    },
    "summary": {
     "peak_allocator_gib": 26.820046484470367,
@@ -500,7 +500,7 @@
      "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
      "q4-check.json"
     ],
-    "commit": "41b3f44672"
+    "commit": "34c3a1bfa4"
    },
    "summary": {
     "peak_allocator_gib": 29.029552273452282,
@@ -721,7 +721,7 @@
      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
      "dense-check.json"
     ],
-    "commit": "41b3f44672"
+    "commit": "34c3a1bfa4"
    },
    "summary": {
     "peak_allocator_gib": 16.65694246068597,
@@ -991,7 +991,7 @@
      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
      "dense-check.json"
     ],
-    "commit": "41b3f44672"
+    "commit": "34c3a1bfa4"
    },
    "summary": {
     "peak_allocator_gib": 18.399266950786114,
@@ -1482,7 +1482,7 @@
     "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
     "/tmp/gfx1100-ornith/release/gemma.json"
    ],
-   "commit": "41b3f446723b1bab1bace1ffeaa976dd772e08c5",
+   "commit": "34c3a1bfa4a087dee27a685090ac1af98af668f3",
    "rows": [
     {
      "category": "code",
@@ -1671,7 +1671,7 @@
      "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
      "gemma-check.json"
     ],
-    "commit": "41b3f44672"
+    "commit": "34c3a1bfa4"
    },
    "summary": {
     "peak_allocator_gib": 30.007607392966747,

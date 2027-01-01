@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on the Radeon Pro W7900
 
-These [measurements](rates.json) at `af102907f6` replace the [December 31 Qwen4 rows](../2026-12-31-gfx1100-release/README.md). The Q8_0 multi-token prediction (MTP) head now batches prompt key and value projections. For a single request, the W7900 scheduler chooses two or three drafts based on how many the target accepted.
+These [measurements](rates.json) at `9c738dfdc3` replace the [December 31 Qwen4 rows](../2026-12-31-gfx1100-release/README.md). The Q8_0 multi-token prediction (MTP) head now batches prompt key and value projections. For a single request, the W7900 scheduler chooses two or three drafts based on how many the target accepted.
 
 | Quant | Mode | Prefill (tok/s) | Decode (tok/s) | Request (s) |
 | --- | --- | ---: | ---: | ---: |
@@ -10,6 +10,8 @@ These [measurements](rates.json) at `af102907f6` replace the [December 31 Qwen4 
 | `UD-IQ3_XXS` | MTP | 3,164.8 | 140.9 | 1.072 |
 
 Each row reports medians across four 512-token prompts, with one warmup and three measured requests per prompt. The first generated token counts toward prefill, followed by 128 greedy decode steps. The production profile used one request at a time, a 4,096-token context and no prefix cache.
+
+The runs recorded `af102907f6`, the commit that a rebase onto `f0f1e53446` turned into `9c738dfdc3`. That rebase added only an audit document.
 
 The first measured code prompt took longer to prefill than the next two in both MTP rows and in plain IQ3. The table includes those runs. Each configuration reproduced its own outputs. Compared with December 31, the weights and prompts matched, as did plain outputs. Drafted outputs changed on all four Q4 prompts and two IQ3 prompts. These are separate runs, not a quality comparison.
 
