@@ -40,6 +40,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
 )
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf import GGMLQuantizationType
+from scripts.qwen38_wmma_reference import compare_wmma
 from hipengine.quant.gguf_t16 import (
     repack_gguf_q6_k_tile16,
     repack_gguf_q6_k_tile16_qmicro_planar,
@@ -1290,15 +1291,8 @@ def test_q6_t16_standard_shared4_wmma_is_bit_exact_to_retained_wmma(
             atol=3.0e-1,
             rtol=1.2e-2,
         )
-        kls = [
-            _stable_kl(cpu_expected[row], actual_f32[row])
-            for row in range(rows)
-        ]
-        top1 = np.mean(
-            np.argmax(cpu_expected, axis=1) == np.argmax(actual_f32, axis=1)
-        )
-        assert max(kls) <= 0.05
-        assert top1 >= 0.90
+        result = compare_wmma(x_ref, qweight, GGMLQuantizationType.Q6_K, actual_f32)
+        assert result['operator_passed'], result
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -1542,15 +1536,8 @@ def test_q6_t16_qmicro_planar_shared4_wmma_is_bit_exact_to_retained_wmma(
             atol=3.0e-1,
             rtol=1.2e-2,
         )
-        kls = [
-            _stable_kl(cpu_expected[row], actual_f32[row])
-            for row in range(rows)
-        ]
-        top1 = np.mean(
-            np.argmax(cpu_expected, axis=1) == np.argmax(actual_f32, axis=1)
-        )
-        assert max(kls) <= 0.05
-        assert top1 >= 0.90
+        result = compare_wmma(x_ref, qweight, GGMLQuantizationType.Q6_K, actual_f32)
+        assert result['operator_passed'], result
 
 
 def _run_selected_q6_t16_direct(
@@ -1645,21 +1632,8 @@ def test_q6_t16_dense_wmma_prefill_passes_cpu_quality_gate(
 
     np.testing.assert_array_equal(actual_bits, selected_bits)
     np.testing.assert_allclose(actual, expected, atol=3.0e-1, rtol=1.2e-2)
-    kls = [_stable_kl(expected[row], actual[row]) for row in range(rows)]
-    top1 = np.mean(np.argmax(expected, axis=1) == np.argmax(actual, axis=1))
-    assert max(kls) <= 0.05
-    assert top1 >= 0.90
-
-
-def _stable_kl(reference: np.ndarray, candidate: np.ndarray) -> float:
-    ref = reference.astype(np.float64)
-    got = candidate.astype(np.float64)
-    ref -= np.max(ref)
-    got -= np.max(got)
-    ref_lse = np.log(np.sum(np.exp(ref)))
-    got_lse = np.log(np.sum(np.exp(got)))
-    probabilities = np.exp(ref - ref_lse)
-    return float(np.sum(probabilities * ((ref - ref_lse) - (got - got_lse))))
+    result = compare_wmma(x_ref, qweight, GGMLQuantizationType.Q6_K, actual)
+    assert result['operator_passed'], result
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

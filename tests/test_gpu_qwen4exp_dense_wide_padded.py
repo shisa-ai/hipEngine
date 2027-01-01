@@ -71,15 +71,8 @@ def test_padded_fragments_preserve_output_and_bounds(rows, k, n, f16in):
         actual = c[guard:-guard].reshape(rows, n)
         reference = gguf_q8_0_gemv(x.astype(np.float32), w)
         assert np.isfinite(actual).all()
-        logits = actual.astype(np.float64)
-        ref = reference.astype(np.float64)
-        logits -= logits.max(axis=-1, keepdims=True)
-        ref -= ref.max(axis=-1, keepdims=True)
-        lp = logits - np.log(np.exp(logits).sum(axis=-1, keepdims=True))
-        lr = ref - np.log(np.exp(ref).sum(axis=-1, keepdims=True))
-        kl = np.sum(np.exp(lr) * (lr - lp), axis=-1)
-        assert float(np.max(kl)) <= 0.05
-        assert np.mean(np.argmax(actual, axis=-1) == np.argmax(reference, axis=-1)) >= 0.9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(actual, reference, bound=1e-5)
     finally:
         for dev in buffers:
             free(dev, runtime=runtime)

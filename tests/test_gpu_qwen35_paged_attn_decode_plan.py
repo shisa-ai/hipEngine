@@ -1053,20 +1053,8 @@ def test_bf16_gqa_splitk_matches_generic_and_cpu(
         for actual in (generic_f32, grouped_f32):
             assert np.linalg.norm(actual - cpu) <= 8e-3 * np.linalg.norm(cpu)
 
-    def probabilities(values: np.ndarray) -> np.ndarray:
-        shifted = values - np.max(values, axis=1, keepdims=True)
-        exp = np.exp(shifted, dtype=np.float64)
-        return exp / np.sum(exp, axis=1, keepdims=True)
-
-    expected_p = probabilities(cpu)
-    actual_p = probabilities(grouped_f32)
-    kl = np.sum(
-        expected_p * (np.log(expected_p + 1e-12) - np.log(actual_p + 1e-12)),
-        axis=1,
-    )
-    top1 = np.mean(np.argmax(cpu, axis=1) == np.argmax(grouped_f32, axis=1))
-    assert float(np.max(kl)) <= 0.05
-    assert float(top1) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(grouped_f32, cpu, bound=8e-3, bf16=True)
 
 
 def test_qwen35_paged_attn_decode_build_plan_is_dry_run_safe(tmp_path) -> None:

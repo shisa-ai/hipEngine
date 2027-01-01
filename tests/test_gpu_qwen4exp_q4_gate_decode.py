@@ -60,10 +60,8 @@ def test_fixed_q4_gate_decode_matches_parent_and_cpu():
         want = f32(bf16(a / (1.0 + np.exp(-a)) * b)).astype(np.float64)
         actual = f32(results[1][:6]).astype(np.float64)
         np.testing.assert_allclose(actual, want, atol=0.005, rtol=0.01)
-        p = want - np.logaddexp.reduce(want, axis=1, keepdims=True)
-        q = actual - np.logaddexp.reduce(actual, axis=1, keepdims=True)
-        assert np.max(np.sum(np.exp(p) * (p - q), axis=1)) <= 0.05
-        assert np.mean(actual.argmax(axis=1) == want.argmax(axis=1)) >= 0.9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(actual, want, bound=8e-3)
     finally:
         for dev in reversed(allocations):
             free(dev, runtime=rt)

@@ -69,23 +69,50 @@ def mmq_reference(packed: np.ndarray, weight: np.ndarray, *, quant: str = "q5") 
 def source_iq_activations(x, *, planes: int) -> np.ndarray:
     """Decode the source IQ kernel's one-plane DS4 or residual D4x2 inputs."""
     assert planes in (1, 2)
+    return quantized_rows(x, storage='ds4' if planes == 1 else 'd4', planes=planes)
+
+
+def quantized_rows(x, *, storage: str, planes: int) -> np.ndarray:
+    """Reconstruct the sum of signed 32-value planes, including stored scales."""
+    if storage not in ('q8_1', 'ds4', 'd4') or planes not in (1, 2, 3):
+        raise ValueError('expected Q8_1, DS4 or D4 with one to three planes')
     residual = np.asarray(x, dtype=np.float32).reshape(len(x), -1, 32)
     total = np.zeros_like(residual, dtype=np.float64)
     for _ in range(planes):
         peak = np.max(np.abs(residual), axis=-1, keepdims=True)
-        if planes == 1:
+        if storage == 'ds4':
             inverse = np.divide(127, peak, out=np.zeros_like(peak), where=peak != 0)
             scaled = residual * inverse
             scale = np.divide(1, inverse, out=np.zeros_like(peak), where=inverse != 0).astype(np.float16)
         else:
             scale = peak / np.float32(127)
             scaled = np.divide(residual, scale, out=np.zeros_like(residual), where=scale != 0)
+            if storage == 'q8_1':
+                scale = scale.astype(np.float16)
         # roundf breaks ties away from zero. The D4 producer subtracts with fmaf.
         q = np.copysign(np.floor(np.abs(scaled.astype(np.float64)) + 0.5), scaled)
         decoded = q * scale
         total += decoded
         residual = (residual - decoded).astype(np.float32)
     return total.reshape(x.shape)
+
+
+def selected_product(x, weights, selected, quant, *, f16: bool = False) -> np.ndarray:
+    """Apply each expert to its assigned rows. A shared input serves adjacent lanes."""
+    selected = np.asarray(selected).reshape(-1)
+    assert len(x) and len(selected) and len(selected) % len(x) == 0
+    assert np.all((selected >= 0) & (selected < len(weights)))
+    x = np.repeat(x, len(selected) // len(x), axis=0)
+    if f16:
+        x = x.astype(np.float16)
+    out = np.empty((len(selected), weights.shape[1]), dtype=np.float64)
+    for expert in np.unique(selected):
+        rows = selected == expert
+        w = dequantize_gguf_data(weights[expert], quant)
+        if f16:
+            w = w.astype(np.float16)
+        out[rows] = x[rows].astype(np.float64) @ w.astype(np.float64).T
+    return out
 
 
 def selected_ds4_reference(fixture, *, quant: str) -> np.ndarray:

@@ -118,17 +118,8 @@ def test_register_gdn_exact(tokens):
             expected = sigmoid_gated_rmsnorm(core, f.norm, f.gate)
             np.testing.assert_allclose(parent[0], expected, rtol=5e-5, atol=5e-5)
             np.testing.assert_allclose(parent[1], state[0], rtol=5e-5, atol=5e-5)
-            logits = parent[0].astype(np.float64).reshape(-1, 128)
-            reference = expected.astype(np.float64).reshape(-1, 128)
-
-            def log_softmax(x):
-                x = x - x.max(axis=-1, keepdims=True)
-                return x - np.log(np.exp(x).sum(axis=-1, keepdims=True))
-
-            lp, lq = log_softmax(reference), log_softmax(logits)
-            kl = np.sum(np.exp(lp) * (lp - lq), axis=-1)
-            assert float(kl.max()) <= 0.05
-            assert np.mean(logits.argmax(-1) == reference.argmax(-1)) >= 0.90
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(parent[0], expected, bound=1e-5)
     finally:
         f.close()
 

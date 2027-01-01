@@ -22,6 +22,44 @@ def test_iq_producer_uses_stored_scales_and_rounds_ties_away(planes):
         np.testing.assert_allclose(result, x, atol=1e-7)
 
 
+@pytest.mark.parametrize('storage', ['d4', 'q8_1'])
+def test_plain_and_residual_quantization_use_the_declared_scale(storage):
+    from tests._quantized_operator import quantized_rows
+    x = np.zeros((2, 64), dtype=np.float32)
+    x[0, :4] = [127, .5, -.5, 0]
+    x[0, 32] = 1
+    scale = float(np.float16(1 / 127)) if storage == 'q8_1' else float(np.float32(1 / 127))
+    first = quantized_rows(x, storage=storage, planes=1)
+    np.testing.assert_array_equal(first[0, :4], [127, 1, -1, 0])
+    assert first[0, 32] == 127 * scale
+    np.testing.assert_array_equal(first[1], 0)
+    residual = quantized_rows(x, storage=storage, planes=2)
+    np.testing.assert_allclose(residual, x, atol=2e-4)
+    with pytest.raises(ValueError):
+        quantized_rows(x, storage='other', planes=1)
+
+
+@pytest.mark.parametrize('f16', [False, True])
+def test_selected_product_preserves_lane_order_and_expands_shared_inputs(f16):
+    from tests._quantized_operator import selected_product
+    qtype = GGMLQuantizationType.Q5_K
+    raw = make_q5_k_weight(4, 256).reshape(2, 2, -1)
+    x = np.random.default_rng(7).normal(size=(2, 256))
+    selected = np.array([1, 0, 1, 1])
+    expected = []
+    for i, expert in enumerate(selected):
+        w = dequantize_gguf_data(raw[expert], qtype)
+        row = x[i // 2]
+        if f16:
+            w, row = w.astype(np.float16), row.astype(np.float16)
+        expected.append(w.astype(np.float64) @ row.astype(np.float64))
+    np.testing.assert_allclose(selected_product(x, raw, selected, qtype, f16=f16), expected)
+    with pytest.raises(AssertionError):
+        selected_product(x, raw, [-1, 0], qtype)
+    with pytest.raises(AssertionError):
+        selected_product(x, raw, [1, 0, 1], qtype)
+
+
 def test_projection_measures_math_instead_of_token_rank():
     reference = np.array([[1.0, 1.000001]], dtype=np.float64)
     assert_integer_projection(reference[:, ::-1], reference)

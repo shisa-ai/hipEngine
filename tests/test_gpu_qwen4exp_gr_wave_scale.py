@@ -85,16 +85,9 @@ def test_exact_gate_and_mixed(rows, k, h):
             np.testing.assert_allclose(
                 parent[1], (norm * expected).mean(axis=1), rtol=1e-4, atol=1e-5
             )
-            for actual, reference in zip(parent, (expected, (norm * expected).mean(axis=1))):
-
-                def log_softmax(a):
-                    a = a.astype(np.float64)
-                    a -= a.max(axis=-1, keepdims=True)
-                    return a - np.log(np.exp(a).sum(axis=-1, keepdims=True))
-
-                lp, lq = log_softmax(reference), log_softmax(actual)
-                assert np.max(np.sum(np.exp(lp) * (lp - lq), axis=-1)) <= 0.05
-                assert np.mean(reference.argmax(-1) == actual.argmax(-1)) >= 0.9
+            from tests._quantized_operator import assert_operator_error
+            for actual, reference in zip(parent, (expected, (norm * expected).mean(axis=1)), strict=True):
+                assert_operator_error(actual, reference, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)

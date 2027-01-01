@@ -196,7 +196,9 @@ def test_q5_paired_columns_match_shared_fp16_parent() -> None:
     actual = _bf16_bits_to_float(outputs[1])
     # The CPU oracle uses FP32 weights, before the kernel's FP16 staging.
     np.testing.assert_allclose(actual, ref, rtol=0.015, atol=0.5)
-    assert np.mean(actual.argmax(axis=1) == ref.argmax(axis=1)) >= 0.97
+    from scripts.qwen38_wmma_reference import compare_wmma
+    result = compare_wmma(x, weights, GGMLQuantizationType.Q5_K, actual)
+    assert result['operator_passed'], result
 
 
 @pytest.mark.skipif(not _hip_available(), reason="ROCm/HIP runtime unavailable")

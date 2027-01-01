@@ -86,13 +86,8 @@ def test_norm_f16_publication_parent_bits_guards_and_cpu(rows, hidden):
         finite_groups = np.isfinite(expected).all(axis=-1)
         assert finite_groups.any()
         np.testing.assert_allclose(f32[finite_groups], expected[finite_groups], atol=2e-5, rtol=2e-5)
-        def log_softmax(values):
-            values = values.astype(np.float64)
-            values -= values.max(axis=-1, keepdims=True)
-            return values - np.log(np.exp(values).sum(axis=-1, keepdims=True))
-        lp, lq = log_softmax(expected[finite_groups]), log_softmax(f32[finite_groups])
-        assert np.max(np.sum(np.exp(lp) * (lp - lq), axis=-1)) <= 0.05
-        assert np.mean(lp.argmax(-1) == lq.argmax(-1)) >= 0.90
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(f32[finite_groups], expected[finite_groups], bound=1e-5)
         # Repeat publication after poison proves both planes are really written.
         runtime.memset_async(out_ptr, 0x5a, f32_bytes, stream)
         runtime.memset_async(half_ptr, 0x5a, f16_bytes, stream)

@@ -257,15 +257,8 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
             oracle = weights.astype(np.float64) @ f32(x[row // topk]).astype(np.float64)
             np.testing.assert_allclose(f32(got[row]), oracle, rtol=0.008, atol=0.005)
             oracles.append(oracle)
-        def logsoftmax(v):
-            v = np.asarray(v,dtype=np.float64)
-            v -= v.max(axis=-1,keepdims=True)
-            return v - np.log(np.exp(v).sum(axis=-1,keepdims=True))
-        oracle = np.stack(oracles)
-        actual = f32(got[:len(oracles)])
-        lp,lq = logsoftmax(oracle),logsoftmax(actual)
-        assert np.max(np.sum(np.exp(lp)*(lp-lq),axis=-1)) <= .05
-        assert np.mean(oracle.argmax(-1)==actual.argmax(-1)) >= .9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(f32(got[:len(oracles)]), np.stack(oracles), bound=8e-3, bf16=True)
     finally:
         runtime.device_synchronize()
         for ptr in reversed(allocations):

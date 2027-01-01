@@ -68,13 +68,8 @@ def test_narrow_exact_replay_and_ownership(tokens):
             actual = f.result(True)
             np.testing.assert_allclose(actual[0], reference, rtol=5e-5, atol=5e-5)
             np.testing.assert_allclose(actual[1], state[0], rtol=5e-5, atol=5e-5)
-            def log_softmax(x):
-                x = x.astype(np.float64).reshape(-1, 128)
-                x -= x.max(axis=-1, keepdims=True)
-                return x - np.log(np.exp(x).sum(axis=-1, keepdims=True))
-            lp, lq = log_softmax(reference), log_softmax(actual[0])
-            assert np.max(np.sum(np.exp(lp) * (lp - lq), axis=-1)) <= 0.05
-            assert np.mean(lp.argmax(-1) == lq.argmax(-1)) >= 0.90
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(actual[0], reference, bound=1e-5)
     finally:
         f.close()
 
