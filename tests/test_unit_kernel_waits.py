@@ -11,7 +11,7 @@ WAITS = {
     "hip_gfx1100/fused/qwen4_exp_mixer.hip": 1,  # For items that running workgroups have taken from a counter.
     "hip_gfx1100/moe/qwen4_exp_router.hip": 1,  # The same.
     "hip_gfx1100/moe/router.hip": 1,  # For the launch before it on the same queue.
-    "hip_gfx1151/nemochonk.hip": 2,  # For threads of the CPU, which need nothing from the GPU, and for 1.5 s at most.
+    "hip_gfx1151/nemochonk.hip": 1,  # For threads of the CPU, which need nothing from the GPU, and for a minute at most.
 }
 
 

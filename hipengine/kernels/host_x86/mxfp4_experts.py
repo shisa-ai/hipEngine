@@ -106,9 +106,9 @@ class HostExperts:
             self._handle, *bank, experts.ctypes.data, weights.ctypes.data, latent.ctypes.data, out.ctypes.data, tokens)
 
     def stats(self) -> dict[str, float]:
-        out = (ctypes.c_double * 4)()
+        out = (ctypes.c_double * 3)()
         _library().hipengine_host_experts_stats(self._handle, out)
-        return dict(zip(("experts", "busy_us", "requests", "failures"), out, strict=True))
+        return dict(zip(("experts", "busy_us", "requests"), out, strict=True))
 
     def close(self) -> None:
         handle, self._handle = self._handle, None

@@ -1,7 +1,7 @@
 """One rule says whether a failure leaves the device healthy."""
 import pytest
 
-from hipengine.core.failure import error_chain, is_device_fault, is_out_of_memory
+from hipengine.core.failure import DeviceWorkFailed, error_chain, is_device_fault, is_out_of_memory
 from hipengine.core.hip import HipError
 from hipengine.core.hipblaslt import HipblasLtError
 from tests.support.failures import FAULTS, _wrap, shortage
@@ -23,7 +23,7 @@ def test_a_shortage_has_to_be_what_failed() -> None:
 
 
 def test_other_errors() -> None:
-    assert is_device_fault(HipblasLtError(1, "matmul"))
+    assert is_device_fault(HipblasLtError(1, "matmul")) and is_device_fault(DeviceWorkFailed("waited in vain"))
     refused = HipError(801, "not supported")  # Nothing ran.
     for error in (refused, ValueError("layout"), None):
         assert not is_device_fault(error) and not is_out_of_memory(error)

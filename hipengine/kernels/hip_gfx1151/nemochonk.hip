@@ -5830,7 +5830,7 @@ extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
 // kernels/host_x86/mxfp4_experts.cpp: then BF16 latent rows, then FP32 sums.
 constexpr int kNemoMailTokens = 8, kNemoMailPairs = kNemoMailTokens * 16;
 struct NemoMail {
-  uint32_t ready, answered, failed, unused[13];
+  uint32_t ready, answered, unused[14];
   int expert[kNemoMailPairs];
   float weight[kNemoMailPairs];
 };
@@ -5990,11 +5990,33 @@ __global__ void nemo_settle_lookup(int* state, int keys) {
     if (state[1 + i] < 0) state[1 + i] = -state[1 + i];
 }
 
+// Wait until the CPU has answered. That takes well under a millisecond, but
+// Linux may hold the process up, for instance to swap. Then the driver often
+// stops the queue as well, so only time in which this wave runs counts. After
+// `patience` ms of it, the wave gives up and says so in `failed`.
+__device__ __forceinline__ void nemo_await_cpu(
+    const NemoMail* mail, uint32_t sequence, uint32_t* failed, int patience) {
+  const long long limit = patience * 100000ll;  // at 100 MHz
+  long long waited = 0;
+  auto last = wall_clock64();
+  while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
+    const auto now = wall_clock64();
+    const long long passed = now - last;
+    waited += passed < 1000 ? passed : 1000;
+    last = now;
+    // Once one wait was in vain, the others need not last.
+    if (waited > limit || (waited > 100000 && __atomic_load_n(failed, __ATOMIC_RELAXED))) {
+      __atomic_store_n(failed, 1u, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
+
 // nemochonk_grouped_reduce_rms_norm_bf16_kernel for sums that come from both
 // processors, added in the same order.
 __global__ void __launch_bounds__(256) nemo_join_experts(
-    const float* accum, const int* ids, NemoMail* mail, const float* weight, uint16_t* out,
-    int top_k, int width, uint32_t sequence, float eps) {
+    const float* accum, const int* ids, const NemoMail* mail, uint32_t* failed, const float* weight, uint16_t* out,
+    int top_k, int width, uint32_t sequence, int patience, float eps) {
   __shared__ float partial[33];
   const int token = blockIdx.x, t = threadIdx.x;
   ids += token * top_k;
@@ -6012,16 +6034,7 @@ __global__ void __launch_bounds__(256) nemo_join_experts(
       here[n][s] = d < width && s < top_k && ids[s] >= 0 ? accum[base + static_cast<int64_t>(s) * width + d] : 0.0f;
   }
   if (waits) {
-    if (t == 0) {
-      // An answer takes well under a millisecond. Give up before the driver would.
-      const auto start = wall_clock64();
-      while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
-        if (wall_clock64() - start > 150000000ll) {  // 1.5 s at 100 MHz
-          __atomic_store_n(&mail->failed, 1u, __ATOMIC_RELEASE);
-          break;
-        }
-      }
-    }
+    if (t == 0) nemo_await_cpu(mail, sequence, failed, patience);
     __syncthreads();
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const float* sums = reinterpret_cast<const float*>(
@@ -6055,14 +6068,8 @@ __global__ void __launch_bounds__(256) nemo_join_experts(
 }
 
 // Sums of a prompt's pairs from the CPU, to where the GPU's own are.
-__global__ void nemo_await_sums(NemoMail* mail, uint32_t sequence) {
-  const auto start = wall_clock64();
-  while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
-    if (wall_clock64() - start > 150000000ll) {
-      __atomic_store_n(&mail->failed, 1u, __ATOMIC_RELEASE);
-      return;
-    }
-  }
+__global__ void nemo_await_sums(const NemoMail* mail, uint32_t* failed, uint32_t sequence, int patience) {
+  nemo_await_cpu(mail, sequence, failed, patience);
 }
 
 __global__ void nemo_place_sums(const float* sums, const int* place, float* accum, int width) {
@@ -6071,10 +6078,11 @@ __global__ void nemo_place_sums(const float* sums, const int* place, float* accu
     *reinterpret_cast<float4*>(accum + to + d) = *reinterpret_cast<const float4*>(sums + from + d);
 }
 
-extern "C" int hipengine_nemo_place_sums(void* mail, const float* sums, const int* place, float* accum,
-    int pairs, int width, int sequence, hipStream_t stream) {
-  if (!mail || !sums || !place || !accum || pairs < 1 || width < 4 || width % 4) return hipErrorInvalidValue;
-  nemo_await_sums<<<1, 1, 0, stream>>>(static_cast<NemoMail*>(mail), static_cast<uint32_t>(sequence));
+extern "C" int hipengine_nemo_place_sums(const void* mail, void* failed, const float* sums, const int* place,
+    float* accum, int pairs, int width, int sequence, int patience, hipStream_t stream) {
+  if (!mail || !failed || !sums || !place || !accum || pairs < 1 || width < 4 || width % 4) return hipErrorInvalidValue;
+  nemo_await_sums<<<1, 1, 0, stream>>>(static_cast<const NemoMail*>(mail), static_cast<uint32_t*>(failed),
+                                       static_cast<uint32_t>(sequence), patience);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
   nemo_place_sums<<<pairs, 64, 0, stream>>>(sums, place, accum, width);
@@ -6100,12 +6108,13 @@ extern "C" int hipengine_nemo_settle_lookup(int* state, int keys, hipStream_t st
   return hipGetLastError();
 }
 
-extern "C" int hipengine_nemo_join_experts(const float* accum, const int* ids, void* mail,
-    const float* weight, uint16_t* out, int tokens, int top_k, int width, int sequence, float eps, hipStream_t stream) {
-  if (!accum || !ids || !mail || !weight || !out || tokens < 1 || tokens > kNemoMailTokens ||
+extern "C" int hipengine_nemo_join_experts(const float* accum, const int* ids, const void* mail, void* failed,
+    const float* weight, uint16_t* out, int tokens, int top_k, int width, int sequence, int patience, float eps,
+    hipStream_t stream) {
+  if (!accum || !ids || !mail || !failed || !weight || !out || tokens < 1 || tokens > kNemoMailTokens ||
       top_k < 1 || top_k > 16 || width < 1 || width > 1024) return hipErrorInvalidValue;
-  nemo_join_experts<<<tokens, 256, 0, stream>>>(accum, ids, static_cast<NemoMail*>(mail), weight, out,
-      top_k, width, static_cast<uint32_t>(sequence), eps);
+  nemo_join_experts<<<tokens, 256, 0, stream>>>(accum, ids, static_cast<const NemoMail*>(mail),
+      static_cast<uint32_t*>(failed), weight, out, top_k, width, static_cast<uint32_t>(sequence), patience, eps);
   return hipGetLastError();
 }
 

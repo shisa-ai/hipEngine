@@ -20,6 +20,10 @@ from hipengine.core.virtual_memory import HIP_ERROR_NOT_SUPPORTED
 
 
 
+class DeviceWorkFailed(RuntimeError):
+    """Work on the device went on without something it needed. What it has written since then is wrong."""
+
+
 def error_chain(error: BaseException | None) -> Iterator[BaseException]:
     """Walk every cause, context and group member of a failure once."""
 
@@ -51,7 +55,7 @@ def is_device_fault(error: BaseException | None) -> bool:
     """
 
     return any(
-        isinstance(item, HipblasLtError)
+        isinstance(item, HipblasLtError | DeviceWorkFailed)
         or isinstance(item, HipError) and item.code not in (HIP_ERROR_OUT_OF_MEMORY, HIP_ERROR_NOT_SUPPORTED)
         for item in error_chain(error)
     )

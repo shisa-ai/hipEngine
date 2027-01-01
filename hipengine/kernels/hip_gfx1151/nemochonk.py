@@ -431,18 +431,18 @@ class NemochonkGlue:
     def settle_lookup(self, state, keys):
         self._call("hipengine_nemo_settle_lookup", (_V, _I), (state, keys))
 
-    def place_sums(self, mail, sums, place, accum, pairs, width, sequence):
+    def place_sums(self, mail, failed, sums, place, accum, pairs, width, sequence, patience):
         self._call(
             "hipengine_nemo_place_sums",
-            (_V,) * 4 + (_I,) * 3,
-            (mail, sums, place, accum, pairs, width, sequence),
+            (_V,) * 5 + (_I,) * 4,
+            (mail, failed, sums, place, accum, pairs, width, sequence, patience),
         )
 
-    def join_experts(self, accum, ids, mail, weight, out, tokens, top_k, width, sequence, eps):
+    def join_experts(self, accum, ids, mail, failed, weight, out, tokens, top_k, width, sequence, patience, eps):
         self._call(
             "hipengine_nemo_join_experts",
-            (_V,) * 5 + (_I,) * 4 + (_F,),
-            (accum, ids, mail, weight, out, tokens, top_k, width, sequence, eps),
+            (_V,) * 6 + (_I,) * 5 + (_F,),
+            (accum, ids, mail, failed, weight, out, tokens, top_k, width, sequence, patience, eps),
         )
 
     def split_chunks(self, chunk_expert, chunk_count, lookup, pooled, host, max_chunks):

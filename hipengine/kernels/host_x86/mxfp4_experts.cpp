@@ -267,7 +267,7 @@ void find_used(const uint16_t* x, int n, uint32_t* used) {
 struct Mail {
   std::atomic<uint32_t> ready;     // sequence number, written last
   std::atomic<uint32_t> answered;  // the same number once `sums` is complete
-  uint32_t failed, unused[13];
+  uint32_t unused[14];
   int32_t expert[kMaxTokens * 16];  // below zero: in VRAM, or no route
   float weight[kMaxTokens * 16];
   // then BF16 latent rows, then FP32 sums for each pair
@@ -322,7 +322,6 @@ class Engine {
     out[0] = experts_run_;
     out[1] = busy_us_;
     out[2] = requests_;
-    out[3] = failures_;
   }
   void compute(const Bank& bank, const Pairs& pairs) {
     std::lock_guard<std::mutex> lock(direct_);
@@ -382,19 +381,14 @@ class Engine {
         active_ = submitted_.load() > served + 1;
         continue;
       }
-      auto limit = Clock::now() + std::chrono::seconds(10);
-      bool arrived = true;
+      // The GPU may be far behind, or stopped by the driver. Its kernels wait for the answer, so never give up.
+      const auto patience = Clock::now() + std::chrono::seconds(1);
       for (int i = 0; int32_t(r.mail->ready.load(std::memory_order_acquire) - r.sequence) < 0; ++i) {
         _mm_pause();
         if (stop_) return;
-        if (i % 1024 == 1023 && Clock::now() > limit) {
-          arrived = false;
-          break;
-        }
+        if (i % 1024 == 1023 && Clock::now() > patience) std::this_thread::sleep_for(std::chrono::microseconds(50));
       }
-      if (arrived && r.mail->ready.load(std::memory_order_acquire) != r.sequence) {
-        // passed
-      } else if (arrived) {
+      if (r.mail->ready.load(std::memory_order_acquire) == r.sequence) {  // otherwise it was not needed
         auto* latent = reinterpret_cast<const uint16_t*>(r.mail + 1);
         auto* sums = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(r.mail + 1) + size_t(kMaxTokens) * g_.latent * 2);
         const auto start = Clock::now();
@@ -403,8 +397,7 @@ class Engine {
         busy_us_ = busy_us_ + std::chrono::duration<double, std::micro>(Clock::now() - start).count();
         requests_ = requests_ + 1;
         r.mail->answered.store(r.sequence, std::memory_order_release);
-      } else
-        failures_ = failures_ + 1;
+      }
       active_ = submitted_.load() > served + 1;
     }
   }
@@ -556,7 +549,7 @@ class Engine {
   std::atomic<bool> stop_{false};
   std::atomic<int> sleepers_{0};
   std::atomic<uint64_t> submitted_{0};
-  std::atomic<double> experts_run_{0}, busy_us_{0}, requests_{0}, failures_{0};
+  std::atomic<double> experts_run_{0}, busy_us_{0}, requests_{0};
   std::mutex mutex_, direct_;
   std::condition_variable changed_;
   std::vector<Request> queue_;

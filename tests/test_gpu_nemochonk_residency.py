@@ -462,7 +462,59 @@ def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu, le
         (times, probe), = measured
         assert [rows for rows, _ in times] == [1, 4, 16] and all(0 < us < 1e5 for _, us in times)
         assert probe['requests'] >= 6 and not probe['requests'] % 3
-        assert ran[0]['experts'] > 500 + probe['experts'] and not ran[0]['failures']
+        assert ran[0]['experts'] > 500 + probe['experts']
+
+
+@pytest.mark.parametrize('rows', [1, 20, 100])
+def test_an_expert_that_never_comes_ends_every_use(device, tmp_path, monkeypatch, rows):
+    """The pass it happens in reports it, whether it reads a prompt or generates, and so does all that follows."""
+    import time
+
+    from hipengine.core.failure import DeviceWorkFailed, is_device_fault
+    from hipengine.kernels.host_x86.mxfp4_experts import supports_experts
+    from hipengine.loading.nemochonk import load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime import nemochonk_device, nemochonk_residency as residency
+
+    path, _, _ = write_tiny_nemochonk_checkpoint(tmp_path / 'model', params=tiny_params(
+        pattern='ME*EME', num_experts=128, experts_per_tok=10, dim=256, expert_latent_dim=128, expert_hidden_dim=256))
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    if not supports_experts(128, 256, spec.num_experts_per_tok):
+        pytest.skip('requires AVX2')
+    plan = residency.ExpertResidency.plan
+    monkeypatch.setattr(residency.ExpertResidency, 'plan', lambda self, blocks, *, budget, bank_bytes, host_budget, **kw: plan(
+        self, blocks, bank_bytes=bank_bytes, budget=int(2.4 * bank_bytes), host_budget=2 * bank_bytes, **kw))
+    monkeypatch.setattr(residency.ExpertResidency, '_measure_cpu', lambda self: [(1, 9.0), (4, 13.5), (16, 31.5)])
+    for module in (nemochonk_device, residency):
+        monkeypatch.setattr(module, 'CPU_PATIENCE', 200)
+    weights = nemochonk_device.NemochonkDeviceWeights(
+        spec, index, target_arch=device.glue.target_arch, use_w8_trunk=True, use_lowp_trunk=True)
+    try:
+        tier = weights.residency
+        assert tier.cpu and not any(tier._ahead.values())
+        runner = nemochonk_device.NemochonkDeviceRunner(spec, weights, context_length=256)
+        try:
+            tokens = list(range(1, rows + 1))
+            assert np.isfinite(runner.forward(tokens)).all()
+            with monkeypatch.context() as patch:
+                for name in ('submit', 'submit_pairs'):
+                    patch.setattr(tier.cpu.engine, name, lambda *_: None)
+                runner.reset()
+                start = time.perf_counter()
+                with pytest.raises(DeviceWorkFailed) as caught:
+                    runner.forward([token + 130 for token in tokens])
+                assert time.perf_counter() - start < 1  # the waits after the first one are short
+                assert is_device_fault(caught.value)
+            for again in range(2):
+                runner.reset()
+                with pytest.raises(DeviceWorkFailed):
+                    runner.forward(tokens)
+                tier._invalidate()  # as a failed launch does; the CPU's part is gone then
+        finally:
+            runner.close()
+    finally:
+        weights.free()
 
 
 @pytest.mark.parametrize('arch', ['gfx1100', 'gfx1151'])

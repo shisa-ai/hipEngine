@@ -6,12 +6,13 @@ import ctypes
 import logging
 import math
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from hipengine.core.failure import DeviceWorkFailed
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.host_x86.mxfp4_experts import (
     MAIL_TOKENS, HostExperts, mail_bytes, supports_experts,
@@ -38,6 +39,9 @@ PROMOTE_FLOOR = 1.5
 CPU_PROMPT_SHARE = 0.7
 # Rows of a prompt batch that the CPU takes at most.
 CPU_PAIRS = 24576
+# How long the GPU waits for the CPU, in ms. Usually well under one, but Linux can hold a process up for
+# seconds, and a wait in vain ends with an error after which the model has to be loaded again.
+CPU_PATIENCE = 60_000
 # Slots that stay with the pool while the others hold a prompt's arrays.
 LEAST_SLOTS = 128
 _PAGE = 4096
@@ -190,6 +194,7 @@ class _CpuShare:
 
     bank: tuple[int, ...]
     mail: int
+    failed: int
     sequence: int
 
 
@@ -203,11 +208,10 @@ class _CpuExperts:
         self.index = {block: i for i, block in enumerate(blocks)}
         self.stride = -(-mail_bytes(latent, top_k) // 4096) * 4096
         size = self.stride * len(blocks)
-        self.host, self.device = residency.mapped_both(size, coherent=True)
-        ctypes.memset(self.host, 0, size)
-        # A kernel that waited in vain sets the third word of its mail.
-        self.failed = np.ndarray((len(blocks),), np.uint32, (ctypes.c_char * size).from_address(self.host),
-                                 offset=8, strides=(self.stride,))
+        self.host, self.device = residency.mapped_both(size + 4096, coherent=True)
+        ctypes.memset(self.host, 0, size + 4096)
+        # A kernel that waited in vain sets this word, for the host and for the other kernels.
+        self.failed, self.failed_device = ctypes.c_uint32.from_address(self.host + size), self.device + size
         self.engine = HostExperts(latent=latent, hidden=spec.expert_hidden_dim, top_k=top_k, activation=activation)
         # Per block: its copies are chosen, and have landed.
         self.events = [(runtime.event_create(), runtime.event_create()) for _ in blocks]
@@ -297,6 +301,9 @@ class ExpertResidency:
         # A promotion failure may leave the shared slot metadata partial. Until
         # it is rebuilt, no block may join the pool again.
         self._pool_valid = False
+        self._failed = False
+        # Host memory for banks that are still to be loaded, by size.
+        self._ahead: dict[int, list[int]] = {}
         self._hot_blocks: list[int] = []
         self._owner_bytes = 0
         self._all_blocks: list[int] = []
@@ -488,9 +495,21 @@ class ExpertResidency:
         self._pool_valid = False
         if self.cpu is not None:
             self.runtime.device_synchronize()
+            self._failed = self._failed or bool(self.cpu.failed.value)
             self.cpu.close()
             self.cpu = None
         self.caches.clear()
+
+    def check(self) -> None:
+        """Raise if a kernel has given up waiting for the CPU. Call this before using what the device computed.
+
+        Nobody knows which states and stored prompts have been wrong since then, so this stays.
+        """
+        if self._failed or self.cpu is not None and self.cpu.failed.value:
+            self._failed = True
+            raise DeviceWorkFailed(
+                f"the CPU did not deliver an expert within {CPU_PATIENCE / 1000:g} s, so what the GPU computed "
+                "since then is wrong; the model has to be loaded again")
 
     def share(self, block: int, ws, tokens: int, glue) -> _CpuShare | None:
         """Split a small batch's experts between the pool and the CPU.
@@ -502,8 +521,7 @@ class ExpertResidency:
         cpu, cache = self.cpu, self.caches.get(block)
         if cpu is None or cache is None or tokens > MAIL_TOKENS:
             return None
-        if cpu.failed.any():
-            raise RuntimeError("the CPU did not deliver an expert in time, so the last output is wrong")
+        self.check()
         self.finish_batch()
         runtime, (base, source) = self.runtime, cache
         link = self._link(glue)
@@ -532,7 +550,7 @@ class ExpertResidency:
             raise
         cpu.copied.add(block)
         cpu.last_copy = landed
-        return _CpuShare(self.pool, cpu.device + mail, cpu.sequence)
+        return _CpuShare(self.pool, cpu.device + mail, cpu.failed_device, cpu.sequence)
 
     def _settle(self, glue) -> None:
         """Let the copies ``share`` started land before something else uses the pool."""
@@ -688,7 +706,8 @@ class ExpertResidency:
             return
         pairs, cpu.pairs = cpu.pairs, None
         room = [device for _, device in cpu.room]
-        glue.place_sums(room[0], room[5], room[4], accum, pairs.count, cpu.latent, pairs.sequence)
+        glue.place_sums(room[0], cpu.failed_device, room[5], room[4], accum, pairs.count, cpu.latent, pairs.sequence,
+                        CPU_PATIENCE)
 
     def _send_parts(self) -> None:
         """Queue every copy whose slots have a reader queued before it."""
@@ -795,8 +814,18 @@ class ExpertResidency:
         self._host_of[device] = host
         return host, device
 
+    def allocate_ahead(self, sizes: Iterable[int]) -> None:
+        """Get the host memory that ``mapped`` will hand out while the model is read.
+
+        ROCm asks for pages of 2 MB. Once the file cache has filled and fragmented the memory, Linux has to move
+        other pages for each of them, and the driver stops the GPU's queues whenever a page of an earlier bank moves.
+        """
+        for size in sizes:
+            self._ahead.setdefault(size, []).append(self.mapped_both(size)[1])
+
     def mapped(self, size: int) -> int:
-        return self.mapped_both(size)[1]
+        ahead = self._ahead.get(size)
+        return ahead.pop() if ahead else self.mapped_both(size)[1]
 
     @property
     def hot_block_count(self) -> int:

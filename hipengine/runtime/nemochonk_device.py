@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import numpy as np
 
 from hipengine.runtime.nemochonk_residency import (
-    KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
+    CPU_PATIENCE, KV_PAGE_SIZE, ExpertResidency, RuntimePlan, host_expert_budget, host_spill_fits,
     RUNTIME_FLOOR, plan_runtime, pool_page_count,
 )
 from hipengine.core.device import Device
@@ -1382,6 +1382,9 @@ class NemochonkDeviceWeights:
                 experts=spec.num_experts, top_k=spec.num_experts_per_tok,
                 host_budget=None if (host := host_expert_budget()) is None else host - embed_bytes,
             )
+            plane = spec.num_experts * spec.expert_hidden_dim * spec.expert_latent_dim // 2
+            self.residency.allocate_ahead(
+                [plane, plane // 16] * 2 * len(self.residency.cold) + [embed_bytes] * embed_mapped)
             for b in blocks:
                 self._upload_expert_banks(
                     f"b{b}", expert_entries.get(b, {}), f"block {b}", mapped=b in self.residency.cold
@@ -2772,6 +2775,7 @@ class NemochonkDeviceRunner:
     def _memcpy_d2h(self, array: np.ndarray, src: int) -> None:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        self.weights.residency.check()
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
@@ -3542,8 +3546,8 @@ class NemochonkDeviceRunner:
                                      accum, tokens, top_k, inner, latent)
         norm = weights.ptr(f"b{block}.routed_norm")
         if shared:
-            glue.join_experts(accum, ws["router_ids"], shared.mail, norm, ws["routed_latent_norm"],
-                              tokens, top_k, latent, shared.sequence, spec.rms_norm_eps)
+            glue.join_experts(accum, ws["router_ids"], shared.mail, shared.failed, norm, ws["routed_latent_norm"],
+                              tokens, top_k, latent, shared.sequence, CPU_PATIENCE, spec.rms_norm_eps)
         else:
             _reduce_moe_output(glue, ws, accum, norm, tokens, top_k, latent, spec.rms_norm_eps)
         gemv(ws["routed_latent_norm"], up, ws["routed_update"], latent, hidden)
@@ -3809,12 +3813,7 @@ class NemochonkDeviceRunner:
             splits,
         )
         host = self._argmax_host[:rows]
-        self.runtime.memcpy(
-            host.ctypes.data,
-            self.ws["argmax_ids"],
-            rows * 4,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, self.ws["argmax_ids"])
         return [int(value) for value in host]
 
     def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
@@ -4397,12 +4396,7 @@ class NemochonkDeviceRunner:
         if not logits_ptr:
             raise ValueError("copy_logits_row needs a device logits pointer")
         host = np.empty((self.spec.vocab_size,), dtype=np.float32)
-        self.runtime.memcpy(
-            host.ctypes.data,
-            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
-            host.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4)
         return host
 
     def forward_batch(
@@ -5399,6 +5393,7 @@ class NemochonkMTPDeviceRunner:
     def _memcpy_d2h(self, array: np.ndarray, src: int) -> None:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        self.weights.residency.check()
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
@@ -5905,12 +5900,7 @@ class NemochonkMTPDeviceRunner:
             return self._read_shortlist()[0][:rows, 0].tolist()
         if logits_ptr == self.ws["argmax_ids"]:
             host = self._argmax_host[:rows]
-            self.runtime.memcpy(
-                host.ctypes.data,
-                logits_ptr,
-                rows * 4,
-                HipMemcpyKind.DEVICE_TO_HOST,
-            )
+            self._memcpy_d2h(host, logits_ptr)
             return [int(value) for value in host]
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
@@ -5923,12 +5913,7 @@ class NemochonkMTPDeviceRunner:
             splits,
         )
         host = self._argmax_host[:rows]
-        self.runtime.memcpy(
-            host.ctypes.data,
-            self.ws["argmax_ids"],
-            rows * 4,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, self.ws["argmax_ids"])
         return [int(value) for value in host]
 
     def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
@@ -5937,12 +5922,7 @@ class NemochonkMTPDeviceRunner:
         if not logits_ptr:
             raise ValueError("copy_logits_row needs a device logits pointer")
         host = np.empty((self.spec.vocab_size,), dtype=np.float32)
-        self.runtime.memcpy(
-            host.ctypes.data,
-            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
-            host.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
+        self._memcpy_d2h(host, int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4)
         return host
 
     def forward_batch_device(

@@ -671,9 +671,17 @@ elementwise/normalization glue.
   PCIe 4.0 x8 link and a Ryzen 9 5950X (23 of 28 banks in RAM, the shape of a
   24 GB card), four chat prompts decode at 97 tok/s, and at 125 tok/s with
   MTP. With every missing expert copied first it was 48.8 and 44.3. On the whole
-  card, with 11 banks in RAM, they decode at 119 and 168 tok/s. Prompts of
+  card, with 11 banks in RAM, they decode at 119 and 168 tok/s. Since the second
+  expert matrix skips zeros and the routes are sent faster, it is 100 and 132
+  tok/s at 24 GB, and 126 and 187 on the whole card. Prompts of
   512, 2048 and 8192 tokens read at 1101, 2338 and 3902 tok/s, before 326, 831
   and 1587, and a chat prompt takes 0.15 s, before 0.64 s.
+  The banks in RAM are not locked there. When memory is short, Linux swaps or moves
+  them, and the driver stops the GPU meanwhile. Generation then pauses, for about
+  ten seconds if 2.4 GB of banks are swapped out at once, and goes on with the same
+  tokens. Keep a few GB free beside the banks for steady speed. They are allocated
+  before the checkpoint is read, which took loading at 24 GB from 79-111 s to 55 s
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-banks-swapped-out-cc10DaRUNeCg.md)).
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for
