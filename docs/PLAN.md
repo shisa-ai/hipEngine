@@ -40,7 +40,7 @@ All numbers marked ✓ were measured directly against the checked-out source in 
 | **llama.cpp** Qwen slice ✓ | ~60k (25k `src/` + 34k `common/`) | ~62k (25k ggml core + 37k ggml-cuda, reused by ggml-hip via hipify) | ~122k | C/C++ | Vulkan beats HIP on W7900 due to workgroup shape (64-thread wave64 vs 256-thread 8-wave32); `sudot4` mixed-signed dot4; coalesced Q8_1_x4 activation loads; graph-level fusion; `-amdgpu-unroll-threshold-local=600` compiler flag |
 | **llama.cpp** total ✓ | ~104k (70k `src/` + 34k `common/`) | ~215k (cpu 75k, cuda 37k, vulkan 31k, sycl 31k, metal 20k, hexagon 21k, opencl 15k, others ~25k) | ~320k | C/C++ | (same) |
 | **vLLM** | ~50,000 (unverified) | ~15,000 CUDA + Triton (unverified) | ~65,000 | Python/C++ | Continuous batching; PagedAttention; FlashAttention integration; production serving features; **CUDA-only kernel layer** |
-| **ExLlamaV3** | ~8,000 (unverified) | ~25,000 CUDA PTX-heavy (unverified) | ~33,000 | Python/C++/CUDA | EXL3 quantization (QTIP-based); Marlin-inspired GEMM; persistent cooperative-group kernels; **PTX intrinsics make ROCm port ~2-4 weeks for GEMM alone** |
+| **ExLlamaV3** | ~8,000 (unverified) | ~25,000 CUDA PTX-heavy (unverified) | ~33,000 | Python/C++/CUDA/HIP | EXL3 quantization (QTIP-based); Marlin-inspired GEMM; persistent cooperative-group kernels; **now ships RDNA Wave32 kernels for Linux ROCm** |
 
 ### What Each Reference Taught Us
 
@@ -73,7 +73,7 @@ All numbers marked ✓ were measured directly against the checked-out source in 
 
 **vLLM** — The feature set is the target (continuous batching, PagedAttention, production serving) but the implementation is CUDA-only and ~65,000 lines. Not directly portable; we match features selectively.
 
-**ExLlamaV3** — The EXL3 quantization format is interesting but the ~25,000-line CUDA kernel layer with heavy PTX (`mma.sync.aligned`, `cp.async`, `ldmatrix`) makes ROCm support a large project (4-8 weeks estimated). We defer EXL3 support.
+**ExLlamaV3** — EXL3 is no longer CUDA-only (checked 2027-01-02). Upstream has RDNA Wave32 kernels (MIT), and Crucible (Apache-2.0), Kyojin (MIT) and strix-trellis (Apache-2.0) have gfx1151 ones. The earlier 4–8 week estimate and deferral assumed porting the PTX layer. [TRELLIS.md](reference/TRELLIS.md) owns the implementation sequence.
 
 ## Multi-GPU Strategy
 
@@ -1607,7 +1607,7 @@ Quant plugins own layout gymnastics. The ~4,753-line `paroquant.py` collapses in
 | `w4_gptaq` / GPT-AQ variants | 3 | `gemm_dequant` | hip_gfx1100 | Adaptive-granularity GPTQ; same kernel family |
 | `w4_awq` | 3 | `gemm_dequant` | hip_gfx1100 | AWQ scales; paroquant already lineage-compatible |
 | `fp8_e4m3` weight | 5 | `gemm_intN_actN` | `hip_gfx1200`+, `cuda_sm90`+ | **Not on gfx1100** (no HW FP8 matmul); software fallback would be slower than BF16 |
-| `w4_exl3` / QTIP trellis | 5+ | `codebook_lut` | all (HIP + CUDA) | ~8k LoC of new HIP kernels; ExLlamaV3's CUDA lineage is PTX-heavy. Research 2–4 weeks |
+| `w4_exl3` / QTIP trellis | 5+ | `codebook_lut` | all (HIP + CUDA) | New kernel family, with RDNA and gfx1151 HIP sources to port from; size not re-estimated. See [TRELLIS.md](reference/TRELLIS.md) |
 | `w4_qtip_yaqa` | 5+ | `codebook_lut` | all | QTIP with YAQA (Yet Another Quantization Algorithm) refinement; same codebook kernel family |
 | `fastkron` | Research | `kronecker` | all | Compute is reformulated: `W x = vec(Aᵀ vec(x) B)` — two small matmuls per linear |
 | `gguf_q4_k_m` | 5 | `gemm_dequant` | all | llama.cpp-compatible dequant; loader is the hard part |
@@ -2271,7 +2271,7 @@ These are deliberately deferred. Each has a `rocprofv3` or benchmarking prerequi
 | Do we maintain a Triton fallback for portability to backends we haven't HIP-ported yet? | Usage evidence from users on non-gfx1100 hardware | Phase 3 |
 | `tilelang` for fused prefill attention or for the DMS compact-decode kernels? | Write our FA2 prefill kernel and one DMS kernel as HIP first; compare a tilelang prototype | Phase 4 |
 | Share the CPU reference backend with test-time inference (true offline mode)? | Measure cpu_reference perf on Qwen3-0.6B; if within 10× of GPU decode, worth it for CI | Phase 1 |
-| EXL3 / QTIP codebook kernel port priority | Evidence of user demand for EXL3 models on W7900; port cost is ~8k LoC from ExLlamaV3 CUDA (PTX-heavy) | Phase 5 |
+| EXL3 / QTIP codebook kernel port priority | Matched quality and speed against our GGUF formats, per [TRELLIS.md](reference/TRELLIS.md); HIP sources now exist, so the PTX port cost no longer applies | Phase 5 |
 | FastKron for any target layer? | Needs a model / layer where Kronecker decomposition beats W8A16 by enough to justify a new kernel family | Research |
 | YAQA refinement on top of QTIP — does it change the codebook kernel shape? | Write QTIP base first; if YAQA only changes calibration, it's free | Phase 5+ |
 | AQUA-KV + HIGGS 4-bit KV stack (the 25.6× sansho finding)? | HIGGS is ~50% BF16 speed in `kvcache-quantization-research/`; defer until kernel faster | Research |
