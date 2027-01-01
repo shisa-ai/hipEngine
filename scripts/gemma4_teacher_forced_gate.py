@@ -802,7 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "chain_sha256": chain_sha256(prompt_ids),
             "chain_kind": chain_kind,
             "thresholds": dict(THRESHOLDS),
-            "threshold_source": "docs/EXECUTION-PROFILES.md production table "
+            "threshold_source": "retired teacher envelope, diagnostics only "
             "(mean/p95/p99/max KL, top-1)",
             "direction": "kl(baseline || candidate)",
             "capture_seconds": round(elapsed, 1),

@@ -226,7 +226,7 @@ def test_current_sparse_moe_policy_computes_robust_metrics() -> None:
     aggregate = envelope["aggregate"]
 
     assert envelope["binding"] is True
-    assert envelope["source"] == "docs/EXECUTION-PROFILES.md 2.11"
+    assert envelope["source"] == "retired EXECUTION-PROFILES 2.11"
     assert aggregate["rows"] == 100
     assert aggregate["median_kl"] == pytest.approx(1.0e-6)
     assert aggregate["p90_kl"] == pytest.approx(1.0e-6)
@@ -288,7 +288,7 @@ def test_legacy_mean_tail_envelope_sample_is_reported_by_name() -> None:
     assert report["policy_decision"] == "inconclusive"
     assert "mean_kl" not in report["execution_checks"]
     assert report["envelope_disagreement"]["disagree"] is True
-    assert "binding 2.11" in report["envelope_disagreement"]["note"]
+    assert "historical 2.11" in report["envelope_disagreement"]["note"]
 
 
 def test_envelopes_agree_when_both_exceed_sample_limits() -> None:

@@ -202,21 +202,21 @@ that `exact_ar_match` (spec tokens == same-session AR tokens) holds. But:
 - `exact_ar_match` is just `spec_tokens == ar_tokens` (`mtp_chain_e2e_smoke.py`
   line 585) — a **self-consistency** check between the AR path and the verify
   path *in the same run*. It is **not** a model-quality bar.
-- The project's actual kernel correctness gate is the **relaxed**
-  KL ≤ 0.05 AND top-1 ≥ 90% vs `kernels/cpu_reference/` (`AGENTS.md`,
-  `docs/TESTING.md`). Bit-exact-vs-legacy is a *self-imposed* verifier add-on.
+- [Execution profiles](../EXECUTION-PROFILES.md) §§3–5 govern operator
+  checks and model quality. The June tiers below explain historical choices;
+  their KL and top-1 thresholds no longer apply.
 
 Three accuracy tiers for the megakernel:
 
 | tier | rule | kernel difficulty | exact_ar_match | model quality |
 |---|---|---|---|---|
 | **T0 bit-exact-legacy** (today) | fused == legacy 4-kernel chain, bit-for-bit | **very hard** (match slow scalar rounding/order) | preserved vs legacy AR | identical |
-| **T1 self-consistent + KL** ⭐ | one **row-invariant** megakernel for **both** AR (rows=1) and verify (rows=B+1); gate KL≤0.05/top-1≥90% vs cpu_reference | **much easier** (pick the fastest row-deterministic kernel) | **preserved by construction** | within KL gate |
+| **T1 self-consistent + KL** ⭐ | one **row-invariant** megakernel for **both** AR (rows=1) and verify (rows=B+1); check operator accuracy and model quality | **much easier** (pick the fastest row-deterministic kernel) | **preserved by construction** | within KL gate |
 | **T2 fully relaxed** | verify need not equal AR; gate sequence-KL + acceptance within tolerance | easiest | dropped | within KL gate |
 
 **Recommendation: T1 (self-consistent + KL-gated).** — **ADOPTED 2026-06-09**
 (human lead sign-off) **for the verify path**; see §8.1 and §9.4. The verify GDN /
-megakernel correctness gate is now KL ≤ 0.05 / top-1 ≥ 90% vs `cpu_reference`,
+megakernel checks at the time compared drift against `cpu_reference`,
 **not** bit-exact `exact_ar_match`.
 
 Why T1 preserves `exact_ar_match` without bit-exact-vs-legacy: if the *same*
@@ -234,8 +234,7 @@ What T1 buys (simpler **and** faster):
 - Free to fuse aggressively (rotate+GEMV+silu+GEMV+combine) without per-stage
   bit-reproduction — only the *fused* output must clear the KL gate.
 
-T1 costs: the legacy per-row path's exact token stream shifts slightly (within
-KL≤0.05), so any goldens/fixtures pinned to legacy outputs regenerate, and AR is
+T1 costs: the legacy per-row path's exact token stream can shift, so any goldens/fixtures pinned to legacy outputs regenerate, and AR is
 re-baselined through the new kernel (must be ≥ current AR tok/s).
 
 **Hard requirement for T1: prove row-invariance.** RED test:
@@ -289,9 +288,9 @@ performance work, and so GGUF (no rotation) front-loads the architecture.
 
 | # | stage | gate (must pass before commit) |
 |---|---|---|
-| **B0** | Golden oracle + fixtures: cpu_reference FFN (gate_up→silu→down→combine) for GGUF Q4_K and PARO W4, fixed inputs/weights | fixture committed; legacy chain reproduces it within KL≤0.05 |
-| **B1** | GGUF fused FFN megakernel (one block per (token,expert), intermediate on-chip), rows∈{1,4} | KL≤0.05/top-1≥90% vs B0; **row-invariance RED** (rows=1 vs in-batch per-row identical); `rocprofv3 --kernel-trace` shows 1 launch/layer |
-| **B2** | Wire GGUF AR decode + (if applicable) verify to B1; re-baseline AR | GGUF E2E KL≤0.05; AR tok/s ≥ prior; launches/layer down |
+| **B0** | Golden oracle + fixtures: cpu_reference FFN (gate_up→silu→down→combine) for GGUF Q4_K and PARO W4, fixed inputs/weights | fixture committed; legacy chain checked against the oracle |
+| **B1** | GGUF fused FFN megakernel (one block per (token,expert), intermediate on-chip), rows∈{1,4} | operator check vs B0; **row-invariance RED** (rows=1 vs in-batch per-row identical); `rocprofv3 --kernel-trace` shows 1 launch/layer |
+| **B2** | Wire GGUF AR decode + (if applicable) verify to B1; re-baseline AR | GGUF model-quality gate; AR tok/s ≥ prior; launches/layer down |
 | **B3** ✅ | PARO fused FFN: B1 + fused PARO rotate as first in-block stage | **DONE** (kernel `9d2d31c`): KL≤0.05 vs PARO B0, row-invariance RED bit-exact, f32 1.8e-7, 1 launch/layer. Micro-opt loop: 4.1x past the unfused chain at c=4 (B5 crossover), ~7.8x off the correctness-first baseline. |
 | **B4** ✗ closed | Wire PARO verifier to B3; measure; fix microbench; parallelize | **DONE, negative + closed.** Wired (gated, default off); exact_ar_match=True on-model, but `C_B` **regressed** ~4.4→~5.3. rocprof: megakernel 216.9 us/call vs production selected FFN 81.6 us (2.66x slower). Microbench fixed (HIP-graph GPU timing now matches rocprof; the old per-call loop measured Python launch overhead vs an 8x strawman). Occupancy redesign (split-K gate_up, LDS and warp-shuffle) **regressed** to ~520 us (lost coalescing + occupancy). **Conclusion:** single-launch on-chip fusion is the wrong design at 32 rows; the production two-kernel staged path already fills the GPU. Megakernel stays default OFF. |
 | **B5+** | Next megakernels: GDN/full-attn block, rmsnorm fold, router fuse — only those that remove **big-grid** launches or real work | same gates |
@@ -307,8 +306,8 @@ kept.
 ## 8. Open decisions (for the human lead)
 
 1. ✅ **RESOLVED (2026-06-09): T1 adopted for the verify path** (human lead
-   sign-off). The verify GDN / megakernel correctness gate is now KL ≤ 0.05 /
-   top-1 ≥ 90% vs `cpu_reference` (the project gate), **not** bit-exact
+   sign-off). The verify GDN / megakernel comparison then used the former
+   drift thresholds against `cpu_reference`, **not** bit-exact
    `exact_ar_match`. First application: the GDN dv-tiling win (§9.4) — KL-correct
    (out/leaf ~1e-6 vs cpu_reference) but flips `exact_ar_match` true→false via a
    ~1 ULP FP-reorder; landed under T1. **T1 cost CLOSED (2026-06-09):**

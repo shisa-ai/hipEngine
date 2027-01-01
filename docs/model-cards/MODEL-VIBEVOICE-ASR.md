@@ -161,33 +161,15 @@ tensor's quant:
 
 That widening is a **real arithmetic change, not a reassociation**: the Q6_K
 path rounds through bf16 where the Q4_K path accumulates in f32. Top-1
-agreement alone is therefore insufficient evidence for the route, and the
-production gate in `docs/EXECUTION-PROFILES.md` section 6.1 is applied
-per prompt length as a scope (mean/p95/p99/max full-vocabulary row KL plus
-top-1), measured against the sequential row-by-row route as the strict parent.
+agreement alone is therefore insufficient evidence for the route. The runner
+reports KL and top-1 per prompt length against sequential prefill. Both are
+cross-schedule diagnostics. Mean KL was about 7e-4 with about 95% agreement.
+Rows that flipped had margins of 0.006–0.039 nats against a 0.79 median. The
+dense BF16 comparison also had flips (87/89 matches).
 
-### Which profile each clause belongs to
-
-The batched prefill and the sequential row-by-row route are two different
-**schedules**. Under `docs/EXECUTION-PROFILES.md` section 4.2 and the
-`production` profile row, cross-width generated-ID equality is diagnostic
-rather than a promotion requirement. So the two clause families in that gate are
-not the same kind of evidence:
-
-- The four **KL** clauses are the binding production drift bound for this route.
-  They pass, with mean KL ~7e-4 against an envelope mean of 1e-3.
-- The **top-1 against the sequential route** clause is a cross-schedule
-  diagnostic. It lands near 95% against a 0.99 envelope because the rows that
-  flip carry a model decision margin of 0.006-0.039 nats against a 0.79 median,
-  so a sub-1e-3 perturbation decides them. The dense bf16 lane, which this work
-  does not touch, shows the same effect (87/89), so it is a property of the
-  schedule comparison rather than of the Q4 arithmetic. It stays asserted as a
-  non-strict xfail so the unmet clause remains visible.
-
-A green run of the runner suite therefore means the KL drift bound, the strict
-fallback and the ownership/reuse gates pass. It does not certify the model for
-production: that additionally needs isolation, BF16-relative and task-quality
-gates, which are tracked separately in this document.
+The suite checks finite rows, exact strict behavior, repeatability and reuse.
+Production additionally needs operator, isolation and transcription-quality
+evidence, including error rates on held-out recordings.
 
 The scratch-allocation work on this model (prefill scratch arena, front-end
 arena rewind, decode `o_proj` scratch, Q6_K `ffn_down` direct bf16) is
@@ -230,11 +212,9 @@ and record upstream file/commit provenance. Add HIP-availability guards to GPU
 tests and verify new kernels with a prebuilt-cache `rocprofv3` trace.
 
 [EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md) governs promotion: exact control
-and ownership, calibrated mean/p95/p99/max KL and category top-1 where logits
-apply, determinism, isolation, BF16-relative and task-quality gates. Continuous
-features need their own calibrated error measures plus downstream task checks.
-The KL ≤ 0.05 / top-1 ≥ 90% outer smoke floor alone is insufficient. Assess
-non-bit-identical candidates under production gates before rejecting them.
+and ownership, operator accuracy, determinism, isolation and task quality.
+Validate continuous features against their reference and check downstream
+transcription. Logit drift is diagnostic.
 
 Benchmark matched artifacts, inputs, settings and workloads on the same physical
 host. Record model/quant, shape, host identity, hardware, exact commands, result

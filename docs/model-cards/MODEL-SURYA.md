@@ -304,8 +304,7 @@ captured for it.
 
 The lane's arithmetic gate was exact greedy-id equality: all-or-nothing, and
 unable to qualify a reassociation or report how much drift a route introduced.
-`scripts/surya_numerical_gate.py` measures the project's declared production
-envelope instead (`docs/EXECUTION-PROFILES.md` section 6): mean/p95/p99/max row
+`scripts/surya_numerical_gate.py` reports drift for diagnosis: mean/p95/p99/max row
 KL of a candidate against the teacher over teacher-forced full-vocabulary rows,
 top-1 agreement globally and per page, and the BF16-relative comparison. The
 teacher's own greedy chain is forced into every arm; vision features stay
@@ -729,9 +728,9 @@ Use three independent layers of evidence:
   same-schedule repeats, and neighboring-request isolation. Include text-only,
   image-plus-text, mixed-size batches, empty/blank pages, and truncated outputs.
 - **Numerics:** common-input CPU/FP32 oracle at patch, block, merger, logits,
-  and cached-step boundaries. For new kernels the outer floor is KL ≤ 0.05
-  and top-1 ≥ 90% where output distributions apply; continuous vision features
-  also need calibrated feature-error gates and downstream-logit evaluation.
+  and cached-step boundaries. Apply the precision-class operator gate and
+  measure recognition errors on held-out pages. Compare continuous vision
+  features against their reference and report downstream drift.
   Production promotion requires the complete mean/p95/p99/max KL, category
   top-1, determinism/isolation, BF16-relative and task gates in
   [EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md). Calibrate the OCR task envelope

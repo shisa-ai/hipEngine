@@ -15,15 +15,15 @@ prompt, not full qualification.
 
 Verdicts. This is a one-prompt screen, so it issues no policy verdict at any row
 count. Two named envelopes are reported as observed sample comparisons.
-``current_sparse_moe_policy`` (``docs/EXECUTION-PROFILES.md`` 2.11) is the
-binding envelope for this sparse top-k MoE model class on median/p90 row KL, a
+``current_sparse_moe_policy`` is a historical field name. It reports the
+old sparse top-k MoE comparison on median/p90 row KL, a
 flip-damage budget and top-1 agreement. ``legacy_mean_tail_kl_envelope`` is the
 2026-08-16 mean/p95/p99/max KL plus 99%/97% top-1 envelope; its thresholds and
 observed comparisons are reported unchanged so saved historical rejections stay
-readable, but it is not binding for this model class. Per 6.1, a declared scope
-binds on its top-1 floor only and its scope KL is reported as an advisory.
+readable. Both envelopes and their scope rules are retired. See
+``docs/EXECUTION-PROFILES.md`` §4 for model qualification.
 
-Per 6.4 a reduced run reports every metric but decides no rate gate (top-1,
+A reduced run reports every metric but decides no rate gate (top-1,
 flip damage) at any sample size, and its continuous metrics cannot be read
 against a full-protocol limit without a control scope and a screen-to-full
 ratio interval. A one-prompt capture contains neither, so ``policy_decision`` is
@@ -106,9 +106,7 @@ _FAST_FLAGS = {
     "HIPENGINE_MTP_DECODE_BATCHED_FULL_ATTN_EXACT_SUFFIX": "0",
 }
 
-# 2026-08-16 mean/tail envelope (``docs/EXECUTION-PROFILES.md`` 6.1). Binding for
-# model classes without sparse top-k expert routing; for this sparse MoE model
-# class 2.11 supersedes it. Thresholds and observed comparisons are reported
+# Retired 2026-08-16 mean/tail envelope. Thresholds and comparisons are reported
 # unchanged so saved historical rejections keep their recorded meaning.
 _THRESHOLDS = {
     "mean_kl_max": 1.0e-3,
@@ -119,9 +117,7 @@ _THRESHOLDS = {
     "per_scope_top1_min": 0.97,
 }
 
-# Router-routing-scoped production KL envelope (``docs/EXECUTION-PROFILES.md``
-# 2.11). Binding for this model class; its limits name the observed sample
-# comparisons. No envelope decides status (6.4).
+# Retired sparse MoE comparison. No envelope decides status.
 _CURRENT_SPARSE_MOE_THRESHOLDS = {
     "median_kl_max": 1.0e-3,
     "p90_kl_max": 2.0e-2,
@@ -132,7 +128,7 @@ _CURRENT_SPARSE_MOE_THRESHOLDS = {
     "top1_min_category": 0.94,
 }
 
-# ``docs/EXECUTION-PROFILES.md`` 6.4: the canonical full-protocol fixture caps at
+# Historical protocol: the canonical full-protocol fixture caps at
 # 12 cases x 129 transitions = 1548 rows across the prompt suite. Reported for
 # context only: one prompt's row count never constitutes that protocol, so this
 # is not a decision threshold and no gate is decided by reaching it.
@@ -588,7 +584,7 @@ def _row_review_diagnostic(
 
 
 def _scope_summaries(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Per-scope summaries with the 6.1 binding rule applied.
+    """Per-scope summaries reproducing the historical scope rule.
 
     A declared scope binds on its top-1 floor only (``passed``). Its mean/p95/p99
     KL against the same global limits is reported as ``kl_within_global_limits``
@@ -657,7 +653,7 @@ def _envelope_metadata() -> dict[str, Any]:
 
     return {
         "current_sparse_moe_policy": {
-            "source": "docs/EXECUTION-PROFILES.md 2.11",
+            "source": "retired EXECUTION-PROFILES 2.11",
             "binding": True,
             "applies_to": (
                 "sparse top-k expert routing; this harness targets "
@@ -674,7 +670,7 @@ def _envelope_metadata() -> dict[str, Any]:
         },
         "legacy_mean_tail_kl_envelope": {
             "source": (
-                "2026-08-16 calibration recorded in docs/EXECUTION-PROFILES.md 6.1"
+                "retired 2026-08-16 calibration"
             ),
             "binding": False,
             "binding_basis": (
@@ -682,7 +678,7 @@ def _envelope_metadata() -> dict[str, Any]:
                 "comparisons are reported unchanged so saved historical rejections "
                 "keep their recorded meaning; they do not decide admission here. For "
                 "a model class without sparse top-k expert routing these thresholds "
-                "remain the binding 6.1 envelope."
+                "also use this retired envelope for diagnosis only."
             ),
             "decides": "nothing; observed sample metrics only",
             "policy_decision": "inconclusive",
@@ -701,7 +697,7 @@ def _observed_comparison(
     """One observed sample value beside its limit; never a policy verdict.
 
     ``sample_within_limit`` states only what this sample did. ``decides_policy``
-    is always false: ``docs/EXECUTION-PROFILES.md`` 6.4 forbids deciding a rate
+    is always false: the historical protocol forbids deciding a rate
     gate from a reduced run, and forbids reading a screen's continuous metric
     against a full-protocol limit without a calibrated control and a ratio
     interval.
@@ -727,7 +723,7 @@ def _rate_gate_policy() -> dict[str, Any]:
         "gates": ["top1_agreement", "large_drift_rate"],
         "decided": False,
         "reason": (
-            "docs/EXECUTION-PROFILES.md 6.4 rule 1: top-1 agreement and the "
+            "Retired protocol 6.4 rule 1: top-1 agreement and the "
             "flip-damage rate are rate gates. A reduced run reports them as counts "
             "with intervals and never as a pass/fail, at any row count. This "
             "single-prompt capture is not the full protocol, so no rate gate is "
@@ -750,7 +746,7 @@ def _sample_scope(
         "control_scopes": [],
         "screen_to_full_ratio_interval": None,
         "continuous_gate_policy": (
-            "docs/EXECUTION-PROFILES.md 6.4 rules 1-3: median and p90 KL are reported "
+            "Retired protocol 6.4 rules 1-3: median and p90 KL are reported "
             "as observed sample values. Reading a sample against a full-protocol "
             "limit needs a control scope with a known full-gate verdict in the same "
             "batch and a screen-to-full ratio interval; a one-prompt capture has "
@@ -808,7 +804,7 @@ def _robust_scope_summary(
 
 
 def _current_policy_envelope(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """The binding 2.11 envelope, reported as observed sample comparisons."""
+    """The historical sparse MoE envelope, reported for comparison."""
 
     categories = sorted({str(row["category"]) for row in rows})
     aggregate = _robust_scope_summary(rows, scope_kind="global")
@@ -1018,7 +1014,7 @@ def _qualification_scope(*, rows: int) -> dict[str, Any]:
             (
                 "the full protocol across the prompt suite, whose top-1 and "
                 "flip-damage rate gates a single-prompt capture cannot decide "
-                "(EXECUTION-PROFILES 6.4)"
+                "(retired protocol 6.4)"
             ),
             "B2/B3 captures through the public adapter",
         ],
@@ -1040,7 +1036,7 @@ def _numerical_report(
     independent execution check failed, ``inconclusive`` otherwise. It is never
     ``passed``, because a one-prompt screen decides no policy gate.
 
-    ``scope_failures`` lists binding scopes whose sample top-1 missed the 6.1
+    ``scope_failures`` lists scopes whose sample top-1 missed the retired
     floor. The sibling aggregation script consumes it across prompts; on one
     prompt it is an observation, not a decision, and no envelope reads it.
     """
@@ -1101,8 +1097,8 @@ def _numerical_report(
             "note": (
                 "Both envelopes are reported as observed sample comparisons and "
                 "neither decides admission or a rate gate. Where the 2026-08-16 "
-                "mean/tail sample exceeds a limit the binding 2.11 sample does not, "
-                "2.11 is the applicable envelope for this sparse top-k MoE model "
+                "mean/tail sample exceeds a limit the historical 2.11 sample does not, "
+                "2.11 was the applicable envelope for this sparse top-k MoE model "
                 "class; the legacy numbers stay reported so saved rejections remain "
                 "readable."
             ),
@@ -1578,7 +1574,7 @@ def _capture_result(
         "scopes": report["scopes"],
         "scope_failures": report["scope_failures"],
         "scope_failures_note": (
-            "Binding scopes whose sample top-1 missed the 6.1 floor. On a "
+            "Scopes whose sample top-1 missed the retired floor. On a "
             "single-prompt capture this is an observation, not a rate-gate "
             "decision; the sibling aggregation script consumes it across prompts."
         ),

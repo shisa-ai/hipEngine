@@ -1231,8 +1231,8 @@ Every test that loads HIP/HSA or runs a kernel first probes
 7. Targeted real decode graph native/PM4 equality.
 8. Lifecycle close/cancellation/recovery.
 
-A new/ported compute kernel correctness threshold remains KL <= 0.05 and top-1
->= 90%; transport parity should normally be bit exact because device code and
+Check new or ported compute kernels under [execution profiles](../EXECUTION-PROFILES.md)
+§4. Transport parity should normally be bit exact because device code and
 kernargs are identical.
 
 ## Promotion policy

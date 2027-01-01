@@ -186,9 +186,8 @@ Current format comparison:
 | llama.cpp ROCm Q8 KV | `GGML_TYPE_Q8_0` K + V | interleaved fp16 scale per 32 values | External comparator; completes but does not pass hipEngine's strict BF16-vs-candidate quality bar on this GGUF. |
 | hipEngine PARO KV8 | int8 K + int8 V | sideband scale per token x KV-head x K/V side | Passing control case for the packed PARO model. |
 
-Strict hipEngine GGUF KV quality is judged against the BF16-KV candidate with the
-repository logit guard (KL mean <= `0.05` and top-1 agreement >= `0.9`). Under
-that guard, the current GGUF results are:
+These GGUF comparisons used the former BF16-KV logit guard. Their verdicts
+are historical. Use [execution profiles](../EXECUTION-PROFILES.md) for new work:
 
 - Dense Qwen3.6-27B now has a CPU-reference-gated and traced 24-query/4-KV-
   head native split-K consumer. Pure per-token/head INT8 with FP32 scales passes
@@ -1240,7 +1239,7 @@ For each native quant kernel:
 
 1. CPU dequant oracle from internal code and/or `gguf-py`.
 2. Deterministic GPU fixture: tiny rows/K/N, exact or tight tolerance.
-3. hipEngine correctness gate per `AGENTS.md`: KL <= 0.05 and top-1 agreement >= 90% vs CPU reference on fixture inputs.
+3. Check the declared precision against the float64 reference per [execution profiles](../EXECUTION-PROFILES.md) §4.
 4. `rocprofv3 --kernel-trace` showing the expected kernel name and plausible duration.
 5. Only then benchmark against existing hipEngine fallback and llama.cpp reference.
 
@@ -1626,7 +1625,7 @@ Every new batched prefill kernel must:
 2. Pass an end-to-end logit gate on the existing fixtures:
    - `tests/fixtures/gguf/qwen35_0_8b_q4_k_m_e2e.json` (dense Qwen3.5),
    - `tests/fixtures/gguf/qwen36_35b_a3b_q4km_smoke.json` (qwen35moe Qwen3.6),
-   with `max_kl <= 0.05`, top-1 agreement `>= 90 %`, and exact generated-ID
+   with sampled drift diagnostics and exact generated-ID
    match for greedy decoding at temperature 0.
 3. Add `tests/test_gpu_gguf_q8_0_wmma_prefill.py` (and per-quant siblings):
    construct synthetic GGUF block bytes via the existing `make_q8_0_weight` /
@@ -1813,8 +1812,8 @@ segmented variant for long prefill that is already linked in our
   `hipengine/kernels/hip_gfx1100/linear_attn/gdn.hip`.
 - **P9.A2** CPU-reference correctness fixture. Compare GDN recurrent state
   and final RMSNorm-gate output of `decode_order` vs `k2` vs `segments_k2`
-  paths on synthetic and Qwen3.6-35B-A3B-shaped inputs. Gate: KL ≤ 0.05 and
-  top-1 ≥ 90% on the qwen35moe 512/128 fixture.
+  paths on synthetic and Qwen3.6-35B-A3B-shaped inputs. Record drift on the
+  qwen35moe 512/128 fixture separately from the operator gate.
 - **P9.A3** Retain a benchmark row: target GDN prefill bucket ≤ 200 ms at
   512/0 (≥ 3.3× over the current 666.9 ms), plus the matching rocprof CSV
   showing only `*_recurrent_k2*_kernel` and
@@ -2099,7 +2098,7 @@ The perf tracks above will be hard to evaluate without these:
   audit in `docs/ROOFLINE.md` §12.4 for our pipeline.
 - **P9.E2** Add a public E2E KL/top-1 correctness fixture that runs the full
   qwen35moe 512/128 with `HIPENGINE_GGUF_WMMA_PREFILL=1` and the new decode
-  GEMV opt-in, gates on KL ≤ 0.05 and top-1 ≥ 90% vs the row-GEMV reference,
+  GEMV opt-in, reports KL and top-1 against the row-GEMV reference,
   and fails the gate if the reduction-order drift the P8 acceptance flagged
   becomes worse than this threshold.
 - **P9.E3** Expand the qwen35moe decode hipGraph bucket policy so the
@@ -2163,7 +2162,7 @@ Every P9 kernel honours the project policy:
    Q8_0). WMMA F32 accumulation should be nearly bit-exact when K reduction
    order is preserved.
 2. Pass the P9.E2 KL/top-1 E2E fixture on qwen35moe 512/128 with the new
-   decode opt-in active. KL ≤ 0.05 and top-1 ≥ 90% vs the row-GEMV reference.
+   decode opt-in active. Record drift against the row-GEMV reference.
 3. Provide a `rocprofv3 --kernel-trace` smoke proving the new kernel symbols
    are present and the relevant decode-shaped `_prefill_out_kernel` symbols
    are absent on the decode code path.
@@ -2977,11 +2976,11 @@ and Q8T16 buckets still on the GEMV path until P10.B2–B4 land.
 
 **Pass / fail criteria.**
 
-- Pass: P9.E2 KL `≤ 0.05` and top-1 `≥ 90%` with effective WMMA prefill on,
+- Check P9.E2 under the operator gate with effective WMMA prefill on,
   effective GEMV decode on, decode repack on.
 - Pass: 512/0 wall prefill `≥ 800 tok/s` (conservative; the Q5/Q6/Q8 buckets
   are still GEMV after only P10.B1).
-- Fail: any KL > 0.05 → revert, file follow-up.
+- Investigate drift. Decide production promotion under §§3–5 of the execution profiles.
 
 ### P10.3 — P10.B2/B3/B4: build Q5T16 / Q6T16 / Q8T16 WMMA prefill kernels
 

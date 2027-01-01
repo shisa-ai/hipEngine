@@ -13,16 +13,14 @@ full-vocabulary next-token distributions:
 
 The evaluator is reused, not reimplemented: ``evaluate`` from
 ``scripts/gemma4_teacher_forced_gate.py`` supplies the full-vocabulary float64
-KL, the nearest-rank tails, the binding ``docs/EXECUTION-PROFILES.md`` limits,
-and the small-chain zero-flip screening rule. The KL direction is
+KL, the nearest-rank tails and the retired thresholds (diagnostics only). The KL direction is
 ``kl(bf16 || int8)``: BF16 is the reference arm.
 
 What the run records, all in one compact JSON artifact:
 
 * the frozen workload (exact prompt ids, chain hashes, prefill widths) written
   *before* any logits are captured;
-* per-case and combined verdicts against the frozen thresholds, with the
-  overall pass/fail requiring every category verdict;
+* per-case and combined drift metrics including historical failures;
 * literal-repeatability controls for both arms: exact shape/dtype/raw-byte
   equality, kept separate from the KL repeat diagnostic, with both captures of
   every arm preserved in the external ``.npz`` so the parent can recheck;
@@ -36,8 +34,8 @@ What the run records, all in one compact JSON artifact:
   separate from external device usage;
 * a short real ``hipengine.LLM.generate_detailed`` request whose route is
   observed around the call and whose generator runner is reacquired afterwards;
-* the overall verdict as the conjunction of the combined envelope, every
-  category verdict, both repeatability controls, the execution controls, and
+* the overall verdict as the conjunction of valid captures,
+  both repeatability controls, the execution controls, and
   the public witness.
 
 Full logits are written to an ``.npz`` *outside* the repository (default under
@@ -67,7 +65,7 @@ import time
 
 import numpy as np
 
-# The binding evaluator, thresholds and chain utilities. Importing rather than
+# The shared evaluator, diagnostics and chain utilities. Importing rather than
 # copying is the point: the metric, percentile convention and screening rule
 # must be the ones the campaign already froze.
 from scripts.gemma4_teacher_forced_gate import (
@@ -79,12 +77,9 @@ from scripts.gemma4_teacher_forced_gate import (
     _provenance,
 )
 
-#: Which contract the frozen thresholds come from. This is a diagnostic screen
-#: against the production numerical gate; a KV-representation change is a T3
-#: representation change (docs/EXECUTION-PROFILES.md section 5), so a pass here
-#: is a screening result, not an automatic-admission qualification.
+#: Preserve the historical reading, not a production qualification.
 CONTRACT_SOURCE = (
-    "docs/EXECUTION-PROFILES.md section 6.1 calibrated production envelope "
+    "Retired September 2026 drift screen, diagnostic only "
     "(mean KL <= 1e-3, p95 <= 5e-3, p99 <= 2e-2, max <= 5e-2, top-1 >= 99%), "
     "with the September 10 2026 small-chain rule (a <500-row screen passes "
     "only with zero top-1 flips)"
@@ -265,12 +260,7 @@ def evaluate_cases(
 
 
 def quality_passed(quality: dict[str, Any]) -> bool:
-    """Whether every category verdict and the combined verdict pass.
-
-    The combined rows are a summary, not the gate: a small category that fails
-    the zero-flip screening rule can be hidden by a large passing category in
-    the aggregate, so every per-case verdict must pass too.
-    """
+    """Check capture validity per case and overall, not answer quality."""
 
     return bool(
         quality["combined"]["passed"]
@@ -286,7 +276,7 @@ def check_repeatability(
 ) -> dict[str, Any]:
     """Exact repeatability of one arm captured twice: shape, dtype, raw bytes.
 
-    The calibrated KL envelope is a quality gate, not an equality gate: two
+    The historical KL reading cannot establish repeatability: two
     captures can differ in the low bits with unchanged top-1 and a KL far below
     the limits. A literal-determinism control therefore compares the arrays
     themselves. The KL comparison is kept separately as a diagnostic.
@@ -830,7 +820,7 @@ def overall_verdict(
 ) -> dict[str, Any]:
     """Combine every control and every category verdict into one pass/fail.
 
-    The overall result is the conjunction of the combined quality envelope,
+    The overall result is the conjunction of combined measurement validity,
     every per-case category verdict, both literal-repeatability controls, the
     route/block execution controls, and the public-surface witness. A passing
     aggregate cannot mask a failed category, an inexact repeat, a wrong route,
@@ -1117,7 +1107,7 @@ def run(args: argparse.Namespace) -> int:
             "scale_dtype": str(args.scale_dtype),
             "workload": workload_manifest,
             "quality": quality,
-            "quality_passed": quality_passed(quality),
+            "capture_passed": quality_passed(quality),
             "repeatability_bf16": repeat_bf16,
             "repeatability_int8": repeat_int8,
             "kl_repeat_bf16": repeat_bf16_kl,

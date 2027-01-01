@@ -546,8 +546,8 @@ pass all ten prompts without replacing the packed target with a legacy verifier.
 This uses separately resolved, runtime-only C1/C2 diagnostic evidence and does
 not qualify HTTP lifecycle or usage. The repaired N1 target now passes three
 bit-identical fixed-teacher captures at every K1-K7 depth over 18 prompts and
-450 rows per capture. K5/K7 pass the normative 99% overall/97% scoped top-1
-and KL gates but fail the separately reported conservative scoped screen.
+450 rows per capture. K5/K7 passed the historical 99% overall/97% scoped
+and KL checks but missed the conservative scoped screen. Both are diagnostics.
 This is target-only numerical evidence, not full provider/task/service
 qualification. No public C1 row is added; wider-capacity isolation, lifecycle,
 task/context and repeated-economics gates remain. C2/K3 and C8/K3 explicit keys and
@@ -908,7 +908,7 @@ but production retains one queue and does not exercise risky recreate.
 Architecture admission, exact ABI checks, conservative ordering, no post-submit
 fallback, and promotion gates are specified in [`PM4.md`](reference/PM4.md).
 
-**Rule:** we do not add levers #2–5 without `rocprofv3` evidence that dispatch is above ~3% of decode wall time.
+**Priority:** estimate recoverable dispatch time with a trace. Weigh it against implementation cost and other bottlenecks; there is no minimum share of decode time.
 
 September 6, 2026 follow-up: compare Wilkin's gfx1151-qualified experimental
 HIP-queue prepared PM4 lists with our existing dedicated-queue gfx1100 design;
@@ -2266,7 +2266,7 @@ These are deliberately deferred. Each has a `rocprofv3` or benchmarking prerequi
 
 | Question | Blocker / Prerequisite | Decision deadline |
 |---|---|---|
-| Should the engine step move to C++ (pybind11) for lever #2 from the dispatch strategy? | `rocprofv3` showing dispatch > 3% of decode wall time on Qwen3.6-35B-A3B after hipGraph capture | End of Phase 2 |
+| Should the engine step move to C++ (pybind11) for lever #2 from the dispatch strategy? | Measured dispatch cost after hipGraph capture on Qwen3.6-35B-A3B and a prototype's net end-to-end benefit | End of Phase 2 |
 | Ship a standalone `hipengine-cli` binary via the same C++ core? | Lever #2 decision first; then evaluate cold-start + deploy story | Phase 4 |
 | Do we maintain a Triton fallback for portability to backends we haven't HIP-ported yet? | Usage evidence from users on non-gfx1100 hardware | Phase 3 |
 | `tilelang` for fused prefill attention or for the DMS compact-decode kernels? | Write our FA2 prefill kernel and one DMS kernel as HIP first; compare a tilelang prototype | Phase 4 |

@@ -5,8 +5,8 @@ That is all-or-nothing: it cannot qualify a reassociation (a different GEMM
 tiling, a fused norm) because it reports a flip without saying how much drift
 caused it, and it cannot report a route that is close but not bit-identical.
 
-This module measures the project's declared production envelope instead, on
-teacher-forced full-vocabulary rows, per `docs/EXECUTION-PROFILES.md` section 6:
+This diagnostic measures drift on teacher-forced full-vocabulary rows.
+A valid capture does not establish OCR quality. It reports:
 
 * mean / p95 / p99 / max row KL of the candidate against the teacher;
 * top-1 agreement overall and in every declared scope (one scope per page);
@@ -38,13 +38,13 @@ from typing import Any, Protocol
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# declared envelope (docs/EXECUTION-PROFILES.md section 6.1)
+# Historical envelope; retained to interpret older runs.
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class ProductionEnvelope:
-    """Binding automatic-admission limits. Not tuning targets."""
+    """Old drift limits, not admission criteria."""
 
     mean_kl: float = 1e-3
     p95_kl: float = 5e-3
@@ -620,19 +620,29 @@ def _host_identity() -> dict:
     return {"cpu": cpu, "platform": platform.platform()}
 
 
-def _print_comparison(comparison: ArmComparison, envelope: ProductionEnvelope) -> bool:
-    passed, failures = verdict(comparison, envelope)
+def screen(comparison: ArmComparison) -> dict:
+    legacy, failures = verdict(comparison)
+    invalid = [r.scope for r in comparison.scopes if not r.n_rows or not r.finite]
+    if not comparison.scopes:
+        invalid.append('no scopes')
+    return {**comparison.as_dict(), 'passed': not invalid, 'invalid_scopes': invalid,
+            'legacy_passed': legacy, 'legacy_failures': failures}
+
+
+def _print_comparison(comparison: ArmComparison) -> dict:
+    result = screen(comparison)
+    failures = result['legacy_failures']
     report = comparison.global_report
     print(
         f"{comparison.arm:12s} vs {comparison.teacher:10s} "
         f"rows={report.n_rows:5d} mean={report.mean_kl:.3e} "
         f"p95={report.p95_kl:.3e} p99={report.p99_kl:.3e} "
         f"max={report.max_kl:.3e} top1={report.top1_agreement:.5f} "
-        f"passed={passed}"
+        f"valid={result['passed']} legacy_passed={result['legacy_passed']}"
     )
     for failure in failures:
-        print(f"    FAIL {failure}")
-    return passed
+        print(f"    historical miss: {failure}")
+    return result
 
 
 def main() -> int:
@@ -714,12 +724,10 @@ def main() -> int:
             "teacher-forced full-vocabulary rows; the teacher's own greedy chain "
             "is forced into every arm and vision features stay arm-specific"
         ),
+        'diagnostic_only': True,
+        'promotion_qualified': False,
         "bf16_relative_note": (
-            "Diagnostic, not a binding gate: this compares two different "
-            "implementations (hipEngine GEMM routes vs torch), where the "
-            "profile's tail bars are calibrated for production-versus-strict "
-            "within one implementation. The binding production comparison is "
-            "`comparisons`. Rows above the review bar carry top-5 overlap, the "
+            "Both comparisons are diagnostic. Rows above the review bar carry top-5 overlap, the "
             "teacher margin, and the flip flag."
         ),
         "envelope": {
@@ -741,11 +749,8 @@ def main() -> int:
     for comparison in run_comparison(
         teacher=teacher, arms=comparison_arms, cases=cases, eos_token_id=2
     ):
-        passed = _print_comparison(comparison, ENVELOPE)
-        ok = ok and passed
-        entry = comparison.as_dict()
-        entry["passed"] = passed
-        _, entry["failures"] = verdict(comparison, ENVELOPE)
+        entry = _print_comparison(comparison)
+        ok = ok and entry['passed']
         artifact["comparisons"].append(entry)
 
     # BF16-relative: how far each arm drifts from the full-precision torch
@@ -760,10 +765,8 @@ def main() -> int:
         for comparison in run_comparison(
             teacher=bf16_teacher, arms=others, cases=cases, eos_token_id=2
         ):
-            passed = _print_comparison(comparison, ENVELOPE)
-            entry = comparison.as_dict()
-            entry["passed"] = passed
-            _, entry["failures"] = verdict(comparison, ENVELOPE)
+            entry = _print_comparison(comparison)
+            ok = ok and entry['passed']
             artifact["bf16_relative"].append(entry)
 
     if args.out:

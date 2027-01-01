@@ -233,8 +233,7 @@ LLM).
 ### 5.2 Scope and non-goals (Phase C)
 
 **In scope:** text-only GGUF `Q3_K_L` StepFun 3.7 greedy decode, correct, on
-gfx1151. Correctness gate per `docs/TESTING.md` and `docs/KERNELS.md`: KL ≤ 0.05
-and top-1 agreement ≥ 90% vs `kernels/cpu_reference/` on fixture inputs, plus a
+gfx1151. Apply the [operator gate](../EXECUTION-PROFILES.md) to fixture inputs, plus a
 `rocprofv3 --kernel-trace` smoke showing the kernel ran under the expected
 name with plausible duration.
 
@@ -312,7 +311,7 @@ Goal: correct text-only GGUF Q3_K_L StepFun 3.7 greedy decode on gfx1151.
    `KVLiveSpans`), RMSNorm, router, and the StepFun rotation/state primitives.
 3. Add the StepFun 3.7 model plugin with tensor-name mapping and layer
    classification.
-4. Pass the correctness gate (KL ≤ 0.05, top-1 ≥ 90%) vs `cpu_reference/` and
+4. Pass the precision-class operator check against the CPU reference and
    the `rocprofv3 --kernel-trace` smoke.
 5. Add HIP-availability guards on all new tests.
 

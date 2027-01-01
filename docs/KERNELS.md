@@ -2143,16 +2143,15 @@ Backend packages may refresh missing keys after test isolation. `hip_gfx1151` al
 
 A new or ported kernel lands only when all applicable checks pass:
 
-1. **Declaration:** name execution profile, T0/T1/T2/T3 source, supported
+1. **Declaration:** name execution profile, precision class, supported
    backend/model/quant/shape envelope, and strict fallback.
 2. **RED fixture/oracle:** write or identify the strict/CPU/primitive oracle
    before implementation when math or storage changes.
 3. **Registry:** exact intended and strict-fallback keys resolve under the correct backend, layer, quant, and variant; manifest selection adds no fifth axis.
-4. **Numerics:** the CPU-reference KL ≤ 0.05 / top-1 ≥ 90% outer floor passes.
-   Strict preserves its exact/parent boundary. Production additionally passes
-   calibrated strict-teacher mean/tail/max KL and top-1 by category/shape/
-   transition, same-schedule determinism, isolation, BF16-relative, and task
-   gates.
+4. **Numerics:** apply the precision-class operator test against the float64
+   reference and preserve exact contracts. At production promotion require
+   model quality, determinism and isolation per [execution profiles](EXECUTION-PROFILES.md)
+   §§3–5. Strict-relative KL and top-1 are diagnostics across variants.
 5. **Fallback:** every fused/production composite retains its registered strict unfused chain.
 6. **Profiler:** cache-only `rocprofv3 --kernel-trace` or Nsight trace names the expected kernel with plausible resources/duration.
 7. **Integration:** run the narrowest applicable strict, production, or batch-invariant model/dynamic gate from `TESTING.md`.

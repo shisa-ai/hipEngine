@@ -436,13 +436,10 @@ Follow [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) and
 
 - **Strict paths** preserve their declared exact or parent-parity arithmetic
   contract.
-- **Production paths** may reassociate only after exact state/control ownership,
-  deterministic/isolation checks, calibrated mean/tail/max KL and top-1 gates,
-  BF16-relative checks where applicable, and the full task/category suite.
+- **Production paths** require exact state/control ownership, determinism,
+  isolation, precision-class operator checks and applicable model outcomes.
 - Every fused or production variant keeps a registered strict fallback.
-- The broad smoke floor—KL at most 0.05 and at least 90% top-1 agreement against
-  the CPU reference—is necessary but not enough to promote a production
-  default.
+- Strict-relative KL and top-1 help locate changes, not decide promotion.
 
 Reduction order, conversion points, and softmax chronology are semantics, not
 mere implementation detail. A faster kernel that changes one mandatory token or

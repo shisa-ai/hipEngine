@@ -291,7 +291,7 @@ Conclusions:
 - Keep existing `dflash_dense_bf16_to_{bf16,f32}` kernels registered as fallback.
 - Add new registry variants; do not branch on backend/quant in engine code.
 - Gate with `HIPENGINE_DFLASH_DRAFTER_DENSE={naive,wmma}` or equivalent until exactness/perf passes.
-- Correctness gate: KL ≤ 0.05 and top-1 ≥ 90% vs CPU reference / unfused current kernel on fixture inputs.
+- Apply the [operator gate](../EXECUTION-PROFILES.md) and preserve exact contracts against the unfused chain.
 - Perf gate: `rocprofv3 --kernel-trace` shows WMMA kernel durations in the rough range:
   - `2048×512`: `~8–15 µs` at 20–30% BW
   - `2048×2048`: `~32–50 µs` at 20–30% BW

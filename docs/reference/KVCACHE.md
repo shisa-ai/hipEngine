@@ -403,15 +403,12 @@ produced the final `1.029 GiB` margin; it does not alter retained K/V fidelity.
 
 ### Primary gate
 
-The repository gate is:
+[Execution profiles](../EXECUTION-PROFILES.md) §§3–5 govern promotion.
+The KL and token thresholds in historical runs explain those decisions only.
+Keep KL, agreement, first mismatch, reference-token rank and per-position rows
+as diagnostics. All logits must be finite.
 
-- mean KL divergence <= `0.05`; and
-- top-1 agreement >= `90%`.
-
-Both must pass. Max KL, first mismatch, reference-token rank, and per-position
-rows are retained as diagnostics. All logits must be finite.
-
-For the current long-context gate:
+For the long-context drift comparison:
 
 1. Run BF16 reference prefill and retain the prompt-final full-logit row.
 2. Greedily choose the BF16 reference token.
@@ -1058,7 +1055,7 @@ spans:   KVLiveSpans(storage_dtype=int8_per_token_head)
 ### Required gates for any replacement
 
 1. Unit quantize/dequantize fixtures, zero-scale and page-boundary cases.
-2. CPU/reference attention gate: KL <= `0.05`, top-1 >= `90%`.
+2. Verify attention against the float64 operator reference.
 3. Native 512 screen, then 4K/16 transfer, then clean 128K/16 matched context.
 4. Multi-prompt natural/functional suite with a scorable BF16 reference.
 5. No-shadow memory audit and a 256K row below 24 GiB tracked peak.
@@ -1411,8 +1408,8 @@ span_role       prefill | decode | verify_chain | verify_tree
 Correctness/quality:
 
 - DMS-off/no-evict compact mode equals dense reference.
-- DMS-on mode passes KL ≤ 0.05 and top-1 ≥ 90% against no-evict/full-KV on the
-  fixture set.
+- For DMS-on, measure drift against no-evict/full-KV. Require long-context
+  retrieval and applicable model-quality checks for promotion.
 - Add a longer PPL/logit-distillation smoke for the DMS-retrofitted checkpoint;
   record token-match/KLD over scored decode tokens like FastDMS did.
 - Forced accept/reject speculative fixtures remain isolated from canonical KV.

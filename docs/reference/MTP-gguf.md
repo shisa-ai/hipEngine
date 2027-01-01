@@ -441,7 +441,7 @@ accept/commit metadata, and scheduler-facing results.
 - Exact/default token, hidden, all Conv/GDN state, and all live K/V equality.
   Accuracy-traded routes retain their explicit semantic labels and compare
   against their own current outputs.
-- Standard new-kernel gate: KL `<= 0.05`, top-1 `>= 90%`, plus a profiler trace
+- Standard [operator gate](../EXECUTION-PROFILES.md), plus a profiler trace
   proving the expected registered kernels ran.
 - gfx1100 `llama-compat` break-even is closed: the conservative clean run is
   **122.67 tok/s / 8.186 ms-output**, **1.2679x** its 96.75 tok/s graph AR and
@@ -588,8 +588,8 @@ defeats the parity goal:
   tie-break (lowest token id); assert `hipEngine-AR-greedy == llama.cpp-AR-greedy`
   on the same tokens. hipEngine's verifier already requires greedy-fast sampling
   and its spec oracle is same-session greedy AR equality.
-- **(c) Numeric gate.** `KL <= 0.05` AND top-1 agreement `>= 90%` vs
-  `kernels/cpu_reference/` on fixture inputs (the standard CLAUDE.md kernel gate).
+- **(c) Numeric gate.** Apply the precision-class operator check against the
+  float64 reference on fixture inputs.
 
 Current status: `scripts/gguf_mtp_parity_precheck.py` wraps the token-id
 inventory comparison and optional exact sampling-settings comparison into a
@@ -934,8 +934,8 @@ Acceptance:
 
 - Fixed hidden/token fixture produces deterministic finite logits.
 - Draft top-k agrees with the captured llama.cpp trace (M0) **or** the
-  `cpu_reference` NextN forward within the gate: `KL <= 0.05` AND top-1 agreement
-  `>= 90%` vs `kernels/cpu_reference/`. M3 blocks on at least one of these
+  `cpu_reference` NextN forward within the declared operator tolerance.
+  M3 blocks on at least one of these
   oracles actually existing. Use `scripts/gguf_mtp_oracle_gate.py --fail-on-fail`
   for the committed CPU-reference fixture gate.
 - No full target trunk re-execution inside the MTP draft-only path.
