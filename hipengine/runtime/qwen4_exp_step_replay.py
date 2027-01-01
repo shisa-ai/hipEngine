@@ -88,9 +88,10 @@ def verify_replay_plan(runner, start, rows):
 
 
 def create_step_replay(batch, *, min_capture_steps: int = 0):
-    """Capture only fixed bindings with ordered attention scratch, for steps of a single row."""
-    if batch.selection.ordered_c1_workspace is None:
-        return None
+    """What records the passes of ``batch``, or None if it has launches that no recording can hold.
+
+    Without the ordered attention, which has 16 heads, a step of a single row is recorded as one of any rows.
+    """
     layers = (*batch.gdn_bindings.values(), *batch.qsa_bindings.values())
     if any(layer.attention_gr.inject is None or layer.ffn_gr.inject is None for layer in layers):
         return None
@@ -98,7 +99,8 @@ def create_step_replay(batch, *, min_capture_steps: int = 0):
     if transport == 'hipgraph':
         return None
     resolve_submission_transport_factory(batch.backend, transport)
-    return StepReplay(batch.runtime, batch.backend, transport, min_capture_steps=min_capture_steps)
+    return StepReplay(batch.runtime, batch.backend, transport, min_capture_steps=min_capture_steps,
+                      ordered=batch.selection.ordered_c1_workspace is not None)
 
 
 def capture_span(position: int, end: int | None, sparse: bool, dense_limit: int) -> int:
@@ -133,8 +135,9 @@ class CannotRecord(RuntimeError):
 class StepReplay:
     """One persistent transport context with one generation per attention mode and policy."""
 
-    def __init__(self, runtime, backend: str, transport: str, *, min_capture_steps: int = 0):
+    def __init__(self, runtime, backend: str, transport: str, *, min_capture_steps: int = 0, ordered: bool = True):
         self.runtime = runtime
+        self.ordered = ordered  # Whether a step of a single row has an attention kernel and a recording of its own.
         self.min_capture_steps = min_capture_steps
         self._at_once = False
         self.options = dict(runtime=runtime, backend=backend, gfx_arch=backend.removeprefix('hip_'),

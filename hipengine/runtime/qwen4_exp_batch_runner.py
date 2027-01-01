@@ -2461,7 +2461,7 @@ class Qwen4ExpGGUFBatchRunner:
                 self.ple_state.prepare(plan.slots)
         replay = getattr(self, '_step_replay', None)
         mode = None
-        if (replay is not None and owner_plans.reuse_single
+        if (replay is not None and replay.ordered and owner_plans.reuse_single
                 and self._graphs is not None and self._graphs.enabled):
             from hipengine.runtime.qwen4_exp_step_replay import capture_mode, capture_span
             position, slot = int(position_host[0]), plan.slots[0]
@@ -2513,7 +2513,8 @@ class Qwen4ExpGGUFBatchRunner:
         """
 
         if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
-                or (plan.rows == 1 and not plan.requests)):
+                or (plan.rows == 1 and not plan.requests and self._step_replay.ordered)
+                or (plan.requests and not self._records_checks)):
             return None
         longest, scored = int(plan.positions.max()), 0
         if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
@@ -2522,6 +2523,16 @@ class Qwen4ExpGGUFBatchRunner:
             scored = self.index_states[0].complete_blocks
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
                 self._replay_policy(plan.rows), scored)
+
+    @property
+    def _records_checks(self) -> bool:
+        """Whether a recorded check is faster. Each of its shapes costs 25 to 90 ms to record.
+
+        The layers of Flash-Next, the geometry without the ordered attention, are three times those of Qwen4-35B. The
+        GPU is then busy for longer than the launches take, and a check takes the same time with and without a recording.
+        """
+
+        return self._step_replay is not None and self._step_replay.ordered
 
     def _selects_any_rows(self) -> bool:
         """Whether a pass with long contexts can run without the host: selection and attention for any rows."""
@@ -3072,7 +3083,7 @@ class Qwen4ExpGGUFBatchRunner:
         so an empty slot is put where it is needed.
         """
 
-        replay, rows = self._step_replay, tuple(rows)
+        replay, rows = self._step_replay, tuple(rows) if self._records_checks else ()
         if replay is None or self._graphs is None or not self._graphs.enabled:
             return
         sink = dict.fromkeys(taps, lambda ptr, count, stream: None)

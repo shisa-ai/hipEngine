@@ -54,7 +54,6 @@ QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
 QWEN4_EXP_QUANTS = ("gguf_q4_k_m", "gguf_ud_q4_k_xl")
 _SEGMENTED = 'request_owned_exact_moe_graph_c1'
-_DIRECT_C1 = 'direct_ar_c1'
 # gfx1151 cold capture costs about 74 decode steps. Budget each attention
 # mode separately; an already resident graph pays no capture cost.
 _STEP_CAPTURE_STEPS = 96
@@ -2152,7 +2151,6 @@ def _bind(
     _publish_gr_iu8(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_selected_q8_down(generator, production=production, quant=resolved.manifest.get('quant'))
     graph_policy = resolved.manifest.get('graph_policy')
-    generator.ar_direct_c1 = production and graph_policy == _DIRECT_C1
     generator.ar_step_capture_steps = (
         _STEP_CAPTURE_MINIMUM.get(graph_policy) if production else None
     )
@@ -2371,11 +2369,11 @@ def register_qwen4_exp_gfx1151_profiles(
         for quant in QWEN4_EXP_QUANTS
     }
     strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
-    # The 24-head UD layout cannot use ordered whole-step replay. Its 97
-    # separate graph launches cost more than direct single-slot decode.
+    # Both geometries record whole passes. The 24 heads of Flash-Next have no ordered attention for a step of one row,
+    # which is then recorded as one of any rows.
     _register_plans(QWEN4_EXP_BACKEND, strict_plans, gdn_prefill_variant,
                     graph_policies={QWEN4_35B_A3B_QUANT: _STEP_REPLAY,
-                                    'gguf_ud_q4_k_xl': _DIRECT_C1})
+                                    'gguf_ud_q4_k_xl': _STEP_REPLAY})
     return True
 
 

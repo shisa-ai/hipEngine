@@ -817,7 +817,6 @@ def make_qwen4_exp_ar_batch_runner(
         **({} if storage is None else {"storage": storage}),
         **({"check_rows": int(check_rows)} if check_rows else {}),
         **({} if (kv := getattr(runner, "kv_storage", "bf16")) == "bf16" else {"kv_storage": kv}),
-        graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)
     capture_steps = getattr(generator, 'ar_step_capture_steps', None)
