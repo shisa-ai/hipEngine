@@ -28,7 +28,7 @@ _RESULTS = np.dtype([("best", "<u8", _R), ("candidates", "<u4"), ("room", "<u4")
                      ("floor", "<f4", _R), ("base", "<f4", _R), ("rest", "<u8", (_R, 3))])
 _BLOCKS = {  # Quants in blocks: the kernels' number for it, the bytes of 256 weights, and the format.
     "gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K), "gguf_q8_0": (8, 8 * 34, GGMLQuantizationType.Q8_0)}
-_BLOCK_FEATURES = (2048, 2560)
+_BLOCK_SIGNS = {2048: 2048, 2304: 2560, 2560: 2560, 2816: 3072, 5120: 5120}  # Of a row with so many weights in blocks.
 _NEAR = np.dtype([("token", "<i4"), ("logit", "<f4")])
 
 
@@ -38,22 +38,23 @@ class _Format:
 
     bits: int
     features: int
+    signs: int  # per row, and the values that are turned for them
     input_bytes: int  # per value: FP32 or BF16
     row_bytes: int
     blocks: GGMLQuantizationType | None = None
 
     @classmethod
-    def of(cls, quant: str, features: int) -> _Format:
-        if quant in _BLOCKS and features in _BLOCK_FEATURES:
+    def of(cls, quant: str, features: int, inputs: str | None = None) -> _Format:
+        inputs = inputs or ("bf16" if quant == "bf16" else "f32")
+        if inputs not in ("f32", "bf16"):
+            raise ValueError(f"no screened head for {inputs} inputs")
+        input_bytes = 2 if inputs == "bf16" else 4
+        if quant in _BLOCKS and features in _BLOCK_SIGNS:
             bits, block_bytes, kind = _BLOCKS[quant]
-            return cls(bits, features, 4, features // 256 * block_bytes, kind)
+            return cls(bits, features, _BLOCK_SIGNS[features], input_bytes, features // 256 * block_bytes, kind)
         if quant == "bf16" and 0 < features <= 4096:
-            return cls(16, features, 2, features * 2)
+            return cls(16, features, next(signs for signs in (2048, 2560, 4096) if features <= signs), input_bytes, features * 2)
         raise ValueError(f"no screened head for {quant} rows of {features} features")
-
-    @property
-    def signs(self) -> int:
-        return next(signs for signs in (2048, 2560, 4096) if self.features <= signs)
 
     def values(self, raw: np.ndarray) -> np.ndarray:
         if self.blocks is not None:
@@ -61,10 +62,10 @@ class _Format:
         return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def variant(features: int) -> str:
-    """The registered head for rows of so many weights in GGUF blocks."""
+def variant(features: int, quant: str = "gguf_q6_k") -> str:
+    """The registered head for rows of so many weights."""
 
-    return f"two_signs_k{features}"
+    return SCREENED_HEAD_BF16_VARIANT if quant == "bf16" else f"two_signs_k{features}"
 
 
 def k_wave_flag() -> str:
@@ -74,13 +75,14 @@ def k_wave_flag() -> str:
     return f"-DGGUF_K_WAVE_HASH={digest}"
 
 
-def build_gguf_screened_head(*, quant: str = "gguf_q6_k", features: int = 2048, profile: str = "decode",
-                             load: bool = True, **kwargs):
-    form = _Format.of(quant, features)
+def build_gguf_screened_head(*, quant: str = "gguf_q6_k", features: int = 2048, inputs: str | None = None,
+                             profile: str = "decode", load: bool = True, **kwargs):
+    form = _Format.of(quant, features, inputs)
     flags, name = [k_wave_flag()], "gguf_screened_head.so"
-    if (form.bits, features) != (6, 2048):
-        flags += [f"-DHEAD_BITS={form.bits}", f"-DHEAD_FEATURES={features}"]
-        name = f"screened_head_{quant}_{features}.so"
+    if (form.bits, features, form.input_bytes) != (6, 2048, 4):
+        flags += [f"-DHEAD_BITS={form.bits}", f"-DHEAD_FEATURES={features}", f"-DHEAD_SIGNS={form.signs}",
+                  f"-DHEAD_INPUT={8 * form.input_bytes}"]
+        name = f"screened_head_{quant}_{features}_{'bf16' if form.input_bytes == 2 else 'f32'}.so"
     return build_hip(sources=[_SOURCE], family="gguf_screened_head", profile=profile,
                      output_name=name, extra_flags=flags, load=load, **kwargs)
 
@@ -88,10 +90,10 @@ def build_gguf_screened_head(*, quant: str = "gguf_q6_k", features: int = 2048, 
 class _Owner:
     """Device buffers that are freed once, the last one first."""
 
-    def __init__(self, quant: str, features: int, runtime: HipRuntime | None) -> None:
+    def __init__(self, quant: str, features: int, runtime: HipRuntime | None, inputs: str | None = None) -> None:
         self.runtime = runtime or get_hip_runtime()
-        self.quant, self.form = quant, _Format.of(quant, features)
-        self._library = build_gguf_screened_head(quant=quant, features=features, load=True)
+        self.quant, self.form = quant, _Format.of(quant, features, inputs)
+        self._library = build_gguf_screened_head(quant=quant, features=features, inputs=inputs, load=True)
         self._buffers: list[DeviceBuffer] = []
 
     def _own(self, nbytes: int) -> DeviceBuffer:
@@ -159,6 +161,7 @@ class HeadSketch(_Owner):
 class ScreenedHead(_Owner):
     """The launches that find likely tokens with a sketch, and their scratch for up to ``rows`` rows at once.
 
+    ``inputs`` is "f32" or "bf16". By default, rows in blocks take FP32 and BF16 rows BF16.
     They run kernels only, always the same for a number of rows, so they can be recorded. More than
     ``SCREENED_HEAD_ROWS`` rows run one part after the other, each with results of its own.
     """
@@ -171,10 +174,10 @@ class ScreenedHead(_Owner):
     # standard deviations are added to it.
     MARGIN, REACH, REST = 10.0, 8.0, 6.0
 
-    def __init__(self, sketch: HeadSketch, rows: int) -> None:
+    def __init__(self, sketch: HeadSketch, rows: int, *, inputs: str | None = None) -> None:
         if rows < 1:
             raise ValueError("a screened head needs at least one row")
-        super().__init__(sketch.quant, sketch.form.features, sketch.runtime)
+        super().__init__(sketch.quant, sketch.form.features, sketch.runtime, inputs)
         self.sketch, self.rows = sketch, int(rows)
         self._stride = self.form.features * self.form.input_bytes
         try:
@@ -312,7 +315,7 @@ class ScreenedHead(_Owner):
 
 
 def register_gguf_screened_head_kernels(*, replace: bool = False) -> None:
-    blocks = [(quant, variant(features)) for quant in _BLOCKS for features in _BLOCK_FEATURES]
+    blocks = [(quant, variant(features, quant)) for quant in _BLOCKS for features in _BLOCK_SIGNS]
     for quant, name in (*blocks, ("bf16", SCREENED_HEAD_BF16_VARIANT)):
         register(KernelKey("hip_gfx1100", "head_sketch", quant, name), HeadSketch, replace=replace)
 

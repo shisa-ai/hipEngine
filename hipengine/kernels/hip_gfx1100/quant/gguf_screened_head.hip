@@ -24,8 +24,8 @@
 // tells how large that sum can be: a token with the estimate e and the deviation d weighs about exp(e / T + d^2 / 2T^2)
 // if lower logits are at least as frequent as higher ones, and surely no more than its bound.
 //
-// The build chooses the head: Q6_K or Q8_0 rows of 2048 or 2560 weights with FP32 inputs, or BF16 rows of up to 4096
-// with BF16 inputs. Shorter rows than K are turned with zeros after them.
+// The build chooses the head: Q6_K or Q8_0 rows in blocks of 256 weights, with FP32 or BF16 inputs, or BF16 rows of up
+// to 4096 with either. Shorter rows than K are turned with zeros after them.
 //
 // A screen of the head by bounds, then one of sign bits, is an idea of gufo (MIT License,
 // Copyright (c) 2026 gufo contributors, qwen4exp_mmq/head_sketch.hpp at 7906f0e).
@@ -44,16 +44,20 @@ using namespace gguf_wave;
 #ifndef HEAD_BITS
 #define HEAD_BITS 6
 #define HEAD_FEATURES 2048
+#define HEAD_SIGNS 2048
+#define HEAD_INPUT 32
 #endif
 constexpr int kBits = HEAD_BITS, kFeatures = HEAD_FEATURES;
-constexpr int K = kFeatures <= 2048 ? 2048 : kFeatures <= 2560 ? 2560 : 4096;  // Signs per row.
+constexpr int K = HEAD_SIGNS;  // Signs per row.
+constexpr bool kParts = K != 2048 && K != 4096;  // No Hadamard matrix is that large, but K / 512 smaller ones are.
 constexpr int kWords = K / 32;
-constexpr int kTurn = K == 2560 ? 320 : 256;  // Threads of a group that turns a row. Each wave has whole blocks of it.
+constexpr int kTurn = kParts ? K / 8 : 256;  // Threads of a group that turns a row. Each wave has whole blocks of it.
 constexpr int kTurnWaves = kTurn / 32;
 constexpr int kEach = K / kTurn;  // Values per thread of such a group.
-static_assert(kBits == 16 ? kFeatures > 0 && kFeatures <= 4096
-                          : (kBits == 6 || kBits == 8) && (kFeatures == 2048 || kFeatures == 2560));
-using Input = std::conditional_t<kBits == 16, uint16_t, float>;
+static_assert(K % 512 == 0 && K >= 2048 && K <= 5120 && kFeatures > 0 && kFeatures <= K);
+static_assert(kBits == 16 ? kFeatures <= 4096
+                          : (kBits == 6 || kBits == 8) && kEach == 8 && kFeatures % kBlock == 0);
+using Input = std::conditional_t<HEAD_INPUT == 16, uint16_t, float>;
 constexpr int kPlanes = 6;       // Bits per value of the turned input.
 constexpr int kMostRows = 16;
 constexpr int kNominees = 64;    // Per input row.
@@ -159,14 +163,13 @@ __device__ __forceinline__ void Butterflies(float* y, int first, int stride, Pla
 
 // y <- H D1 H D0 y / K for K values in LDS. H is the Hadamard matrix.
 //
-// There is none for 2560. Those turn as five times 512 values, three rounds with new signs: first 512 that follow each
-// other, then every fifth, then the first ones again. Each round keeps all lengths, and after two of them every value
-// depends on every other.
+// There is none for 2560, say. Those turn as five times 512 values, three rounds with new signs: first 512 that follow
+// each other, then every fifth, then the first ones again. Each round keeps all lengths, and after two of them every
+// value depends on every other. Other multiples of 512 do the same.
 __device__ __forceinline__ void Rotate(float* y) {
-  constexpr bool kFifths = K == 2560;
   const int t = threadIdx.x;
 #pragma unroll 1
-  for (int round = 0; round < (kFifths ? 3 : 2); ++round) {
+  for (int round = 0; round < (kParts ? 3 : 2); ++round) {
 #pragma unroll
     for (int i = 0; i < kEach; ++i) {
       const int at = t + i * kTurn;
@@ -177,17 +180,17 @@ __device__ __forceinline__ void Rotate(float* y) {
       Butterflies<8>(y, first, 1, place);
       Butterflies<8>(y, first, 8, place);
       Butterflies<8>(y, first, 64, place);
-      if constexpr (!kFifths) Butterflies<K / 512>(y, first, 512, place);
+      if constexpr (!kParts) Butterflies<K / 512>(y, first, 512, place);
     };
-    if constexpr (kFifths) {
-      const int fifth = t / 64;
-      turn(t % 64, [=](int at) { return round == 1 ? at * 5 + fifth : fifth * 512 + at; });
+    if constexpr (kParts) {
+      const int part = t / 64;
+      turn(t % 64, [=](int at) { return round == 1 ? at * (K / 512) + part : part * 512 + at; });
     } else {
       turn(t, [](int at) { return at; });
     }
   }
 #pragma unroll
-  for (int i = 0; i < kEach; ++i) y[t + i * kTurn] *= kFifths ? 8.6316745750310946e-5f : 1.0f / K;  // 512 ** -1.5
+  for (int i = 0; i < kEach; ++i) y[t + i * kTurn] *= kParts ? 8.6316745750310946e-5f : 1.0f / K;  // 512 ** -1.5
   __syncthreads();
 }
 
@@ -208,7 +211,11 @@ __device__ __forceinline__ T BlockSum(T value, T* shared) {
 template <int Q>
 __device__ __forceinline__ void OneRow(const uint8_t* weights, int row, int block, int lane, float (&w)[kEach]) {
   if constexpr (Q != 16) {
-    Decode<Q>(weights + (static_cast<int64_t>(row) * (K / kBlock) + block) * kBlockBytes<Q>, lane, w);
+    if (block < kFeatures / kBlock) {
+      Decode<Q>(weights + (static_cast<int64_t>(row) * (kFeatures / kBlock) + block) * kBlockBytes<Q>, lane, w);
+    } else {
+      for (float& value : w) value = 0.0f;
+    }
   } else {
     const uint16_t* from = reinterpret_cast<const uint16_t*>(weights) + static_cast<int64_t>(row) * kFeatures;
 #pragma unroll
@@ -440,9 +447,9 @@ template <int Q>
 __device__ __forceinline__ float Exact(const uint8_t* weights, const Input* x, int row, int lane) {
   if constexpr (Q != 16) {
     float acc[1][4] = {}, total[1];
-    const uint8_t* w = weights + static_cast<int64_t>(row) * (K / kBlock) * kBlockBytes<Q>;
+    const uint8_t* w = weights + static_cast<int64_t>(row) * (kFeatures / kBlock) * kBlockBytes<Q>;
 #pragma unroll 2
-    for (int b = 0; b < K / kBlock; ++b) {
+    for (int b = 0; b < kFeatures / kBlock; ++b) {
       float weight[8];
       Decode<Q>(w + b * kBlockBytes<Q>, lane, weight);
 #pragma unroll
@@ -460,9 +467,10 @@ __device__ __forceinline__ float Exact(const uint8_t* weights, const Input* x, i
     for (int from = 0; from < kWhole; from += 2048) {
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
-        uint16_t a[8], b[8];
-        __builtin_memcpy(a, w + from + (lane + 32 * s) * 8, 16);
-        __builtin_memcpy(b, x + from + (lane + 32 * s) * 8, 16);
+        uint16_t a[8];
+        Input b[8];
+        __builtin_memcpy(a, w + from + (lane + 32 * s) * 8, sizeof(a));
+        __builtin_memcpy(b, x + from + (lane + 32 * s) * 8, sizeof(b));
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[s] = fmaf(Value(b[i]), FromBf16(a[i]), acc[s]);
       }

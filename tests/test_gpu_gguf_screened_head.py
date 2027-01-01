@@ -48,13 +48,19 @@ def _q8_rows(rng, vocabulary, features):
     return raw.reshape(vocabulary, -1)
 
 
+def _as_bf16(x):
+    """The values in BF16, cut off, and exactly what they are then."""
+
+    x = (np.ascontiguousarray(x).view(np.uint32) >> 16).astype(np.uint16)
+    return x, (x.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
 class _Blocks:
-    """Rows in the blocks of a GGUF quant, with FP32 inputs."""
+    """Rows in the blocks of a GGUF quant, with FP32 or BF16 inputs."""
 
-    input_type = np.float32
-
-    def __init__(self, quant, features):
-        self.quant, self.features = quant, features
+    def __init__(self, quant, features, inputs="f32"):
+        self.quant, self.features, self.inputs = quant, features, inputs
+        self.input_type = np.uint16 if inputs == "bf16" else np.float32
         self.rows, self.kind = {"gguf_q6_k": (_q6_rows, GGMLQuantizationType.Q6_K),
                                 "gguf_q8_0": (_q8_rows, GGMLQuantizationType.Q8_0)}[quant]
 
@@ -66,35 +72,34 @@ class _Blocks:
 
     def input(self, x):
         """What the kernels read, and its exact values."""
-        return x, x.astype(np.float64)
+        return _as_bf16(x) if self.inputs == "bf16" else (x, x.astype(np.float64))
 
 
 class _BF16:
-    quant, input_type = "bf16", np.uint16
+    quant = "bf16"
 
-    def __init__(self, features):
-        self.features = features
+    def __init__(self, features, inputs="bf16"):
+        self.features, self.inputs = features, inputs
+        self.input_type = np.uint16 if inputs == "bf16" else np.float32
 
     def head(self, rng, vocabulary):
         common = rng.normal(size=self.features)
         rows = rng.normal(size=(vocabulary, self.features)) + 0.15 * common
-        return self.input((rows * rng.uniform(0.01, 0.03, size=(vocabulary, 1))).astype(np.float32))[0]
+        return _as_bf16((rows * rng.uniform(0.01, 0.03, size=(vocabulary, 1))).astype(np.float32))[0]
 
     @staticmethod
     def weights(raw):
         return (raw.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
 
-    @classmethod
-    def input(cls, x):
-        x = (np.ascontiguousarray(x).view(np.uint32) >> 16).astype(np.uint16)
-        return x, cls.weights(x)
+    input = _Blocks.input
 
 
 Q6K = _Blocks("gguf_q6_k", 2048)
-BLOCKS = (Q6K, _Blocks("gguf_q8_0", 2560), _Blocks("gguf_q8_0", 2048), _Blocks("gguf_q6_k", 2560))
+BLOCKS = (Q6K, _Blocks("gguf_q8_0", 2560), _Blocks("gguf_q6_k", 2048, "bf16"), _Blocks("gguf_q8_0", 2304),
+          _Blocks("gguf_q8_0", 2816, "bf16"), _Blocks("gguf_q6_k", 5120, "bf16"))
 KINDS = pytest.mark.parametrize(
-    "kind", (*BLOCKS, _BF16(3072), _BF16(4096), _BF16(2560), _BF16(2400), _BF16(1792), _BF16(100)),
-    ids=lambda kind: f"{kind.quant}-{kind.features}")
+    "kind", (*BLOCKS, _BF16(3072), _BF16(4096), _BF16(2560), _BF16(2400), _BF16(1792), _BF16(100), _BF16(3072, "f32")),
+    ids=lambda kind: f"{kind.quant}-{kind.features}-{kind.inputs}")
 
 
 class _Device:
@@ -110,7 +115,7 @@ class _Device:
     def head(self, raw, rows=16, *, kind):
         self.heads.append(module.HeadSketch(
             self.put(raw).ptr, quant=kind.quant, features=kind.features, vocabulary=len(raw), runtime=self.runtime))
-        self.heads.append(module.ScreenedHead(self.heads[-1], rows))
+        self.heads.append(module.ScreenedHead(self.heads[-1], rows, inputs=kind.inputs))
         return self.heads[-1]
 
 
@@ -335,7 +340,7 @@ def test_sizes_that_do_not_fit_are_refused(device):
         module.ScreenedHead(head.sketch, 0)
     with pytest.raises(ValueError, match="room for 2"):
         head.launch(device.put(np.zeros((3, Q6K.features), np.float32)).ptr, 3)
-    for quant, features in (("gguf_q6_k", 3072), ("gguf_q8_0", 2304), ("bf16", 0), ("bf16", 4097), ("q4", 2048)):
+    for quant, features in (("gguf_q6_k", 3072), ("gguf_q8_0", 2300), ("bf16", 0), ("bf16", 4097), ("q4", 2048)):
         with pytest.raises(ValueError, match="no screened head"):
             module.HeadSketch(head.sketch.weights_ptr, quant=quant, features=features, vocabulary=64)
 
