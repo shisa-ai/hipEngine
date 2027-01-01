@@ -710,8 +710,14 @@ class SubmitPollTextGenerator:
         return capability and (opaque or staged)
 
     @property
+    def _buffers_drafts(self) -> bool:
+        """Whether the runner itself drafts for the rows that are registered as speculative."""
+
+        return self._has_resident_runner and bool(getattr(self._runner, "supports_buffered_speculative_decode", False))
+
+    @property
     def supports_bounded_generic_speculative_children(self) -> bool:
-        return callable(getattr(self._inner, "create_generic_speculative_child", None))
+        return self._buffers_drafts or callable(getattr(self._inner, "create_generic_speculative_child", None))
 
     @property
     def last_speculative_submission(self) -> GenerationSubmission | None:
@@ -906,7 +912,14 @@ class SubmitPollTextGenerator:
         if self.supports_bounded_generic_speculative_children and not self.supports_speculative_mtp:
             if len(request.prompts) != 1:
                 raise ValueError("one generic child requires exactly one prompt")
+            if (self._buffers_drafts and request.grammar is not None
+                    and not getattr(self._inner, "supports_speculative_grammar", False)):
+                raise NotImplementedError("grammar-constrained speculative decoding is not supported")
             with self._submission_priority.submission(self._loop_lock):
+                if self._buffers_drafts:
+                    submission = self._submit_staged_speculative_detailed_locked(request)
+                    self._last_speculative_submission = submission
+                    return submission
                 child = self._inner.create_generic_speculative_child(request)
                 if not callable(getattr(child, "advance", None)) or not callable(getattr(child, "close", None)):
                     close = getattr(child, "close", None)

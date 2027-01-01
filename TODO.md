@@ -57,6 +57,16 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 - [ ] **GPU idle gaps** — how often a pass finds its recording, and the idle time between launches where it does not.
 - [ ] **Review backlog of 2026-12-30** — long concurrent 27B prompts; PARO checks deeper than four rows.
 
+### Several requests in one pass, January 2027
+
+Inkling 2, Hy4.1 and Muse Glimmer serve several requests since 2027-01-02 ([lessons](docs/reference/TUNING-gfx1151.md#carried-over-to-other-models)).
+
+- [ ] **On the W7900** — [Inkling 2](benchmarks/experiments/2027-01-01-inkling2-shared-rows-8z5aqmA25eOh.md) and [Glimmer](benchmarks/experiments/2027-01-01-glimmer-shared-checks-tloiKQfzYuXR.md) share passes there by the same code, untimed. Check the bits alone and in company, then 1, 2, 4 and 8 requests through `hipengine serve`. Two rows may be slower than two passes there: `_TILE_ROWS` and `SHARED_DECODE_ROWS` are gfx1151 numbers.
+- [ ] **Glimmer reads one prompt at a time** — with four requests of 4,000 tokens the last one waits 28 s for its first token (measured). Prompts of several requests could share a chunk, or take turns in smaller pieces.
+- [ ] **Hy4.1: drafts in shared steps** — from three requests on it decodes without drafts. A check of eight rows takes 122 ms and a step of four 94 (measured), so two requests with four rows each are the case to try first.
+- [ ] **Hy4.1 ignores `"speculative_mtp": false`** — its session drafts by itself, and the field only reaches models that declare an MTP route. Give its plugin a serving declaration like Gemma 4's and let `open_frame(drafts=)` choose.
+- [ ] **Hy4.1's host session and the dense Llama path** still serve one request at a time.
+
 ## After v0.13.0
 
 - [ ] **NemoChonk Nano's loss in Japanese** — production is 0.011 ± 0.007 nats/token worse than `strict` on the quality gate's Japanese texts. Small, within the limit of 0.02, but more than rounding. Find which FP16 or fused route causes it. See [MODEL-NEMOCHONK.md](docs/model-cards/MODEL-NEMOCHONK.md).
@@ -88,6 +98,7 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
   - [Gemma 4 26B-A4B, UD-Q4_K_XL](benchmarks/experiments/2027-01-01-gemma4-screened-head-p8A8NZGSVrqO.md): `a61760fb8` screens packed greedy decode and MTP verification when every row needs only the winning token. Compare with and without drafts.
   - [Inkling 2 Mini, UD-Q4_K_M](benchmarks/experiments/2027-01-01-inkling2-screened-head-2JfoJDaxT78c.md): `8fde68326` screens single-request greedy decode. `872f66566` adds token suppression. Test with thinking off and force a forbidden winner to check full-head fallback.
   - [Qwen3.6-35B-A3B and Qwen3.8-27B](benchmarks/experiments/2027-01-01-qwen35-screened-head-7oDRZQ7GEMBf.md): `440bdf8dd` serves steps, checks and MTP drafts, recorded ones included, where the gfx1100 plan is a production one (`LaunchDecisionOwner.production`; the dense gfx1100 profile does not say so today). Compare answers of greedy, sampled and drafted requests, alone and together.
+  - [Hy4.1 Flash](benchmarks/experiments/2027-01-01-hy41-screened-head-cDLGeJAIlqYo.md): gfx1151 only, nothing to check.
   - Check kernel correctness against the full head, force fallback and confirm which path ran.
   - Alternate screened and full-head runs through `hipengine serve` on identical prompts. Record peak device memory, latency and throughput for single and concurrent requests. Check whether screening saves time at W7900 memory bandwidth rather than assuming the Strix Halo gains transfer.
 

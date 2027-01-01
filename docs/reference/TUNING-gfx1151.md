@@ -81,6 +81,68 @@ not as expected gains. The examples below are from Qwen4.
   after sampling. Publishing before that step saved about 18 ms without
   changing answer throughput. Drafted requests already did this.
 
+### Carried over to other models
+
+These are results on other models of 2027-01-01 and 2027-01-02, mostly single runs on
+Strix Halo. Each linked record has its protocol.
+
+- **Divide bytes by time before you write a kernel.** Take the tensor sizes from the file,
+  not from memory. Inkling 2's experts read 1.58 GB per token in 7.6 ms and its dense
+  products 1.37 GB in 6.4 ms, 207 and 214 GB/s. A miscount had them at half of that, and
+  new kernels for one request would have gained little.
+- **The whole output head is the same bill on every model.** It took 2 to 5 ms of a token on
+  the five models measured. Two signs per weight find the greedy token instead
+  ([kernel notes](../KERNELS.md#screened-output-head)):
+
+  | Model | ms per token, whole head | with the sketch | Left to the whole head, real text |
+  | --- | ---: | ---: | ---: |
+  | [Gemma 4 26B-A4B](../../benchmarks/experiments/2027-01-01-gemma4-screened-head-p8A8NZGSVrqO.md) | 20.9 | 18.0 | 1.2% |
+  | [Inkling 2 Mini](../../benchmarks/experiments/2027-01-01-inkling2-screened-head-2JfoJDaxT78c.md) | 25.2 | 23.1 | none |
+  | [Qwen3.6-35B-A3B](../../benchmarks/experiments/2027-01-01-qwen35-screened-head-7oDRZQ7GEMBf.md) | 15.1 | 13.6 | none |
+  | [Qwen3.8-27B](../../benchmarks/experiments/2027-01-01-qwen35-screened-head-7oDRZQ7GEMBf.md) | 83.1 | 79.4 | none |
+  | [Hy4.1 Flash](../../benchmarks/experiments/2027-01-01-hy41-screened-head-cDLGeJAIlqYo.md) | 52.9 | 49.7 | none |
+
+  It needs a fallback to the whole head, and 130 to 330 MB. Lists for sampled requests overflow on flat text: at temperature 1 up to 11% of
+  the rows on Hy4.1 and 41% on the 27B read the whole head after all. Muse Glimmer does not
+  have it: its head is 5% of a step, and rows of 6,656 weights need a wider sketch.
+- **Time one pass over 1, 2, 4 and 8 rows before you build batching.** That is its upper
+  bound, and shows kernels that are wrong for a few rows. Inkling 2's Q5_K expert tile took
+  5.2 ms for two rows and 0.7 for one.
+
+  | Model | 1 row | 2 | 4 | 8 | Four requests, server, before and after |
+  | --- | ---: | ---: | ---: | ---: | --- |
+  | [Inkling 2 Mini](../../benchmarks/experiments/2027-01-01-inkling2-shared-rows-8z5aqmA25eOh.md), without the head | 21 ms | 34 | 52 | 84 | 40 -> 62 tok/s |
+  | [Hy4.1 Flash](../../benchmarks/experiments/2027-01-01-hy41-shared-steps-bNGeMOTx5PzX.md) | 49 | 76 | 94 | 122 | 34 -> 42 |
+  | [Muse Glimmer 1.5](../../benchmarks/experiments/2027-01-01-glimmer-shared-checks-tloiKQfzYuXR.md), INT8 checks | 67 | 67 | 67 | 68 | 46 -> 91, with drafts |
+
+- **Share weight reads, keep K/V apart.** Projections, experts and the head take the rows of all
+  requests. Attention, histories and positions run per request. Where every shared kernel
+  keeps the one-row order of additions, a row has the same bits alone and in company. Then
+  answers do not depend on neighbours, and sharing needs no quality gate.
+- **Fill the tile that is paid for anyway, and no more.** Glimmer's INT8 check costs 67 ms up to
+  16 rows and 125 from the 17th. Requests divide those rows, so each drafts less. Sharing
+  the drafter's pass as well took four requests from 77 to 106 tok/s. But two Hy4.1
+  requests with drafts of their own beat a shared step without drafts.
+- **Follow a request through the server before tuning its kernels.** Some requests never
+  reached the fast path: turning thinking off forbids a token, which sent Inkling 2 to host
+  sampling; Glimmer's drafter did not declare that it takes several requests, so the
+  server drafted for the first only; both sent chat text at the end instead of as it came.
+- **A reader that touches a file-backed table row by row pays for each page fault in turn.**
+  [Asking for all pages first](../../benchmarks/experiments/2027-01-01-qwen4-embedding-table-page-reads-UlCn5L5vFMp2.md) cut 352 cold rows from 20.8 to 1.5 ms.
+
+What did not carry over, or not pay:
+
+- Padding rows only helps where a row fills whole 4 KiB pages. It does for hidden size 2,048
+  ([Qwen3.6](../../benchmarks/experiments/2027-01-01-qwen36-row-pad-bound-2LSNLQZ2dr9b.md)), not for 2,560, 2,816 or 6,656. On
+  Qwen3.6 [raw weights with register tiles](../../benchmarks/experiments/2027-01-01-qwen36-raw-q8-gfVaOquyHp4I.md) were better still.
+- [Recording whole steps](../../benchmarks/experiments/2027-01-01-flash-next-recordings-tpSwg9zpNg9Q.md) brought Flash-Next 43.1 to 41.3 ms for one row and
+  nothing for two or four, and its checks got no faster. The GPU outlasts the launches there.
+  It pays on models with many short kernels.
+- Capturing layer graphs for passes that rarely repeat [costs more than it saves](../../benchmarks/experiments/2027-01-01-flash-next-check-graphs-EGhnS5DVFkZR.md):
+  240 to 400 ms at each new width.
+- A [price per draft measured on the model](../../benchmarks/experiments/2027-01-01-screened-head-flash-next-ynzV4TNZamHQ.md) changed nothing beyond the spread of two runs.
+- [Checking unchanged host state less often](../../benchmarks/experiments/2027-01-01-qwen4-unchanged-rows-om6XDvdDxko6.md) saved 0.3% at most.
+
 When transferring a change, confirm which kernels and replay path actually ran
 through `hipengine serve` or `LLM.generate()`. Compare whole requests at the
 intended concurrency and on both sides of dispatch thresholds. Follow the

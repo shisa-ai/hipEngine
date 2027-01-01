@@ -20,7 +20,7 @@ from hipengine.generation.engine_loop import _SubmitPollTextRunner
 from hipengine.generation.muse_glimmer_dflash import DrafterRows, MuseGlimmerDFlashTextProvider
 from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator, prefix_cache_telemetry
 from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages, RecentImages
-from hipengine.generation.registry import GenerationOutput, GenerationRequest
+from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationRequest
 from hipengine.kernels.cpu_reference.muse_glimmer import MuseGlimmerConfig
 from hipengine.kvcache.prompt_parts import block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
@@ -184,6 +184,7 @@ def _image_generator(encoded: list):
                 seen.extend(first + offset + i for offset, rows in s._images.runs(first, end - first)
                             for i in range(len(rows)))
             _write(s, ids[first:end], first)
+            yield end
         return np.zeros(32, np.float32)
 
     def decode_step(token, *, remaining_steps=1):
@@ -191,7 +192,7 @@ def _image_generator(encoded: list):
         _write(s, [token], s._length)
         return np.zeros(32, np.float32)
 
-    s.prefill, s.decode_step, s.decode_launches = prefill, decode_step, Counter()
+    s.prefill_steps, s.decode_step, s.decode_launches = prefill, decode_step, Counter()
     s.decode_graph_stats = lambda before: None
     gen = object.__new__(MuseGlimmerGGUFGenerator)
     gen._closed, gen._lock = False, threading.RLock()
@@ -202,7 +203,7 @@ def _image_generator(encoded: list):
         final_logit_softcapping=None,
     )
     gen.tokenizer, gen._session, gen._vision_runner = Tokenizer(), s, Vision()
-    gen._recent_images = RecentImages()
+    gen._recent_images, gen._lanes, gen._shared_checks = RecentImages(), [], None
     gen._vision_config = SimpleNamespace(patch_size=2, spatial_merge_size=2, max_image_tokens=16)
     gen._reuse, gen._speculative_provider = PromptReuse(s.max_context), None
     s.runtime, s.config = _HostMemory(), SimpleNamespace(kv_dim=3)
@@ -309,7 +310,7 @@ def _conversations(chunk: int = 8, free: int = 1 << 24):
     s.arrays, s._kv = _kv(2, s.max_context, 3)
     gen = object.__new__(MuseGlimmerGGUFGenerator)
     gen._reuse, gen._speculative_provider = PromptReuse(s.max_context), None
-    gen._lock, gen._closed = threading.RLock(), False
+    gen._lock, gen._closed, gen._lanes, gen._shared_checks = threading.RLock(), False, [], None
 
     def prefill(ids, start, check_stop=None):
         s._begin_prefill(np.asarray(ids), start)
@@ -405,6 +406,7 @@ class _Drafter:
         self.config = SimpleNamespace(sliding_window=window, n_layers=1, n_kv_heads=1, head_dim=2)
         self.runtime, self.max_context, self._kv_capacity = runtime, 64, 64
         self._ctx_len = self._kv_start = 0
+        self.tokens = np.zeros(0, np.int64)
         self.arrays, self._kv = _kv(1, 64, 2)
 
     def fill(self, ids) -> None:
@@ -419,7 +421,7 @@ class _Drafter:
 def _draft_turns(window: int = 10):
     gen, s, ask = _conversations()
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
-    provider.target, provider._drafter_tokens = gen, np.zeros(0, np.int64)
+    provider.target = gen
     drafter = _Drafter(window, s.runtime)
     s.drafter_rows, gen._speculative_provider = DrafterRows(provider, drafter, s), provider
 
@@ -434,7 +436,7 @@ def _draft_turns(window: int = 10):
             np.testing.assert_array_equal(a[:start, 0], np.asarray(ids[:start]) + 1000 * n)
         ask(ids)
         drafter.fill(ids)
-        provider._drafter_tokens = np.asarray(ids)
+        drafter.tokens = np.asarray(ids)
         return start
 
     return gen, drafter, ask, turn, s
@@ -523,12 +525,12 @@ def test_a_streamed_draft_reply_reports_its_reuse() -> None:
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
     telemetry = prefix_cache_telemetry(
         mode="radix", prompt_tokens=9, generated_tokens=1, reused_tokens=8, execution_path="x")
-    provider.target = SimpleNamespace(tokenizer=None)
+    provider.target = SimpleNamespace(_lock=threading.RLock(), run_passes=None, make_decoder=lambda: None)
 
-    def steps(request):
-        yield from ()
-        return GenerationOutput(text="a", telemetry=telemetry)
+    def frame(request):
+        yield 0
+        return GenerationOutput(text="a", telemetry=telemetry, finish_details=FinishDetails("stop"))
 
-    provider._request_steps = steps
-    (chunk,) = provider.stream_detailed(None)
+    provider._request_frame = frame
+    (chunk,) = provider.stream_detailed(_image_request())
     assert chunk.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 8

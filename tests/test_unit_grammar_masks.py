@@ -368,12 +368,18 @@ def test_speculative_grammar_cannot_silently_bypass_mask():
     from hipengine.generation.registry import GenerationRequest
     driver = SubmitPollTextGenerator.__new__(SubmitPollTextGenerator)
     driver._inner = SimpleNamespace(supports_grammar=True)  # AR grammar is not MTP grammar.
+    driver._has_resident_runner = False
     request = GenerationRequest(prompts=("x",),max_tokens=2,temperature=0.,top_p=1.,
         ignore_eos=False,grammar={"format":"choice","value":["x"]})
     with pytest.raises(NotImplementedError,match="grammar"):
         driver.submit_speculative_detailed(request)
     with pytest.raises(NotImplementedError,match="grammar"):
         driver.submit_speculative_many_detailed((request,))
+    # A drafter asked for by name, in a runner that buffers its drafts.
+    driver._has_resident_runner, driver._inner.supports_speculative_mtp = True, False
+    driver._runner = SimpleNamespace(supports_buffered_speculative_decode=True)
+    with pytest.raises(NotImplementedError,match="grammar"):
+        driver.submit_speculative_detailed(request)
 
 
 def test_single_tool_contract_masks_second_call():

@@ -14,18 +14,17 @@ refused by name where it does not.
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import Any
 
 import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_stop_requested
-from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider
+from hipengine.generation.frames import Frame, Written
+from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider, _CycleCounters
 from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationRequest
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.generation.speculative_controls import ControlSupport
-from hipengine.generation.token_steps import TokenSteps
 from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -44,6 +43,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
 
     provider_name = "solospec"
     label = "Muse Glimmer SoloSpec"
+    shares_checks = False  # The adapter belongs to one session, and its drafts fill the rows of a check.
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         super().__init__(target_generator, config)
@@ -93,10 +93,10 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
             **self.controls.as_capabilities(),
         }
 
-    def _row_steps(self, request: GenerationRequest, prompt_ids: tuple[int, ...]) -> TokenSteps:
-        session = self.target._ensure_session()
+    def _row_steps(self, request: GenerationRequest, prompt_ids: tuple[int, ...], lane: Any) -> Frame:
+        session, counters = lane.session, _CycleCounters()
         adapter = self._ensure_adapter(session)
-        mask, before, launches = adapter.mask_token_id, replace(self.counters), session.verify_launches.copy()
+        mask, launches = adapter.mask_token_id, session.verify_launches.copy()
         stop_ids = self.target.stop_ids(request)
         processed = self._processed(request)
         state = row_sampling_state(request, prompt_ids) if processed else None
@@ -113,11 +113,11 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
 
         started = time.perf_counter()
         reused = self.target.prefix_reuse_start(session, prompt_ids)
-        logits = session.prefill(prompt_ids, start=reused,
-                                 check_stop=lambda: raise_if_generation_stop_requested(request))
-        self.counters.target_forwards += 1
+        logits = yield from session.prefill_steps(prompt_ids, start=reused,
+                                                  check_stop=lambda: raise_if_generation_stop_requested(request))
+        counters.target_forwards += 1
         generated = [draw(logits if processed else np.argmax(logits))]
-        self.counters.committed += 1
+        counters.committed += 1
         copies = CopyDrafts(prompt_ids, sampled=request.temperature > 0,
                             tokenizer=getattr(self.target, "tokenizer", None))
         plan, copied = chain(generated[0], ()), ()
@@ -125,14 +125,14 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
         self.last_prefill_seconds = decode_started - started
 
         while generated[-1] not in stop_ids and len(generated) < request.max_tokens:
-            yield generated
+            yield Written(generated)
             raise_if_generation_stop_requested(request)
-            self.counters.target_forwards += 1
+            counters.target_forwards += 1
             if session.max_context - session.history.size < _BLOCK:
                 # The last places of the context hold no whole block.
                 verify = session.verify_with_taps if processed else session.verify_greedy_with_taps
                 generated.append(draw(verify([generated[-1]], ())[0][0]))
-                self.counters.committed += 1
+                counters.committed += 1
                 continue
             checked = max(self.candidate_budget + 1, len(plan.tokens))
             drafts = min(_BLOCK - checked, adapter.draft_width or _BLOCK)
@@ -144,14 +144,14 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
             end = next((i + 1 for i, t in enumerate(new) if t in stop_ids), len(new))
             generated += new[:end]
             accepted = min(len(path) - 1, end)
-            self.counters.draft_forwards += not copied
-            self.counters.lookup_forwards += bool(copied)
-            self.counters.proposed += len(plan.tokens) - 1
-            self.counters.accepted += accepted
-            self.counters.committed += end
+            counters.draft_forwards += not copied
+            counters.lookup_forwards += bool(copied)
+            counters.proposed += len(plan.tokens) - 1
+            counters.accepted += accepted
+            counters.committed += end
             if copied:
                 copies.observe(len(path) - 1)
-                self.counters.lookup_accepted += accepted
+                counters.lookup_accepted += accepted
 
             ids, scores = ids[len(path):], scores[len(path):]
             limit = _COPY_ROWS - 1 if self.chooses_depth else self.candidate_budget
@@ -160,6 +160,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
             plan = (chain(generated[-1], copied) if copied
                     else plan_proposal(generated[-1], ids, scores, self.candidate_budget + 1))
 
+        self.counters.add(counters)
         stopped = generated[-1] in stop_ids
         # Later requests must never continue from K/V that the INT8 rows wrote.
         session.truncate(min(session.history.size, len(prompt_ids)))
@@ -182,7 +183,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
                 generated_tokens=len(generated), reused_tokens=reused,
                 verify_graph=session.verify_graph_stats(launches),
                 execution_path=MUSE_GLIMMER_SOLOSPEC_EXECUTION_PATH,
-                drafts=self._draft_counts(before, len(generated)),
+                drafts=self._draft_counts(counters, len(generated)),
             ),
         )
 

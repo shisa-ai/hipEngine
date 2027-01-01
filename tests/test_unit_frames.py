@@ -251,9 +251,13 @@ def test_a_failed_pass_ends_the_requests_that_shared_it():
     assert not model.live
 
 
-def test_drafted_requests_say_so_to_their_frame():
+@pytest.mark.parametrize("named", [False, True])  # A drafter that is no MTP head of the model is asked for by name.
+def test_drafted_requests_say_so_to_their_frame(named):
     model = Model()
+    if named:
+        model.supports_speculative_mtp = False
     with driver(model) as running:
+        assert running.supports_bounded_generic_speculative_children and running.supports_speculative_mtp is not named
         submission, = running.submit_speculative_many_detailed((request((3, 1), tokens=7),))
         plain = running.submit_detailed(request((3, 1), tokens=7))
         for each in (submission, plain):

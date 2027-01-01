@@ -28,6 +28,7 @@ from hipengine.chat.muse_glimmer import (
     render_muse_glimmer_chat, render_muse_glimmer_template,
 )
 from hipengine.generation.deadline import raise_if_generation_stop_requested
+from hipengine.generation.frames import Frame, FrameRunner, Pass, TextStream, Written, answer, chunks
 from hipengine.generation.muse_glimmer_multimodal import (
     expand_muse_glimmer_images, muse_glimmer_image_text, muse_glimmer_media_images,
 )
@@ -37,14 +38,14 @@ from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
     GenerationRequest,
+    GenerationStreamChunk,
     GenerationTelemetry,
     PreparedPromptInput,
     register_text_generator,
 )
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
-from hipengine.generation.token_steps import TokenSteps, run_steps, stream_steps
 from hipengine.kernels.backends import resolve_backend
-from hipengine.kvcache.prefix_store import prefix_cache_diagnostics
+from hipengine.kvcache.prefix_store import host_available_bytes, prefix_cache_diagnostics
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.muse_glimmer_gguf import (
@@ -54,6 +55,7 @@ from hipengine.loading.muse_glimmer_gguf import (
 )
 from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
+from hipengine.runtime.muse_glimmer_shared import Check, SharedChecks, drafted
 from hipengine.tokenization.gguf import MuseGlimmerGGUFTokenizer
 
 _MUSE_GLIMMER_QUANT = "gguf_q4_k_m"
@@ -62,6 +64,36 @@ _MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_ar"
 #: grows to the artifact's declared length.
 _DEFAULT_CONTEXT = 8192
 _LOG = logging.getLogger(__name__)
+# What one more conversation leaves free, on the device and on a host that may share its memory.
+_KEEP_DEVICE, _KEEP_HOST = 1 << 30, 4 << 30
+MOST_REQUESTS = 8
+# Rows of a check that read the weights once: the tiles of the INT8 and of the exact projections.
+_TILE_ROWS = {True: 16, False: 8}
+
+
+@dataclass
+class _Lane:
+    """A target session for one answer at a time, and the drafter that follows it."""
+
+    session: Any
+    drafter: Any = None  # Of a sibling session. The first drafter belongs to the provider.
+    busy: bool = False
+    decoding: bool = False
+
+    def shared(self, ids: np.ndarray) -> int:
+        """How many of these tokens it holds."""
+
+        held = self.session.history[:ids.size]
+        mismatch = np.flatnonzero(held != ids[:held.size])
+        return int(mismatch[0]) if mismatch.size else int(held.size)
+
+    def close(self) -> None:
+        drafter, self.drafter = self.drafter, None
+        try:
+            if drafter is not None:
+                drafter.close()
+        finally:
+            self.session.close()
 
 
 @dataclass
@@ -81,6 +113,8 @@ class MuseGlimmerGGUFGenerator:
     max_prompt_tokens: int = field(init=False)
     _loaded: MuseGlimmerLoadedWeights | None = field(default=None, init=False, repr=False)
     _session: MuseGlimmerResidentSession | None = field(default=None, init=False, repr=False)
+    _lanes: list[_Lane] = field(default_factory=list, init=False, repr=False)
+    _shared_checks: SharedChecks | None = field(default=None, init=False, repr=False)
     _vision_runner: Any = field(default=None, init=False, repr=False)
     _recent_images: RecentImages = field(default_factory=RecentImages, init=False, repr=False)
     _vision_reader: Any = field(default=None, init=False, repr=False)
@@ -97,7 +131,9 @@ class MuseGlimmerGGUFGenerator:
     supports_stream_many = False
     supports_resident_session_kv = False
     supports_stream_logprobs = False
-    server_plain_ar_max_active_requests = 1
+    engine_loop_config_defaults = {"prefill_decode_policy": "fair"}
+    #: How far a drafted answer may be ahead of its client and still join a check.
+    frame_allowance = 16
     chat_template_family = "muse-glimmer"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
@@ -137,6 +173,8 @@ class MuseGlimmerGGUFGenerator:
     @property
     def supports_speculative(self) -> bool:
         return self._speculative_provider is not None
+
+    frames_draft = supports_speculative
 
     def attach_speculative_provider(self, provider: Any) -> None:
         """Attach one registry-resolved provider before target materialization."""
@@ -238,12 +276,35 @@ class MuseGlimmerGGUFGenerator:
         self.context_length = requested
         self.max_prompt_tokens = requested
 
+    @property
+    def server_plain_ar_max_active_requests(self) -> int:
+        provider = self._speculative_provider
+        return 4 if provider is None or getattr(provider, "shares_checks", False) else 1
+
     def declare_serving_capacity(self, capacity: int | None) -> None:
-        if capacity is not None and int(capacity) > 1:
+        most = 1 if self.server_plain_ar_max_active_requests == 1 else MOST_REQUESTS
+        if capacity is not None and int(capacity) > most:
             raise NotImplementedError(
-                f"the Muse Glimmer bring-up path serves 1 resident request, not "
-                f"{int(capacity)}; batched decode needs the paged attention path"
-            )
+                f"Muse Glimmer serves up to {most} requests at once"
+                + (f" with {self._speculative_provider.label} drafts" if most == 1 else "") + f", not {int(capacity)}")
+
+    def create_resident_model_runner(self, *, capacity: int | None = None) -> FrameRunner:
+        self.declare_serving_capacity(capacity)
+        return FrameRunner(self, capacity=self.server_plain_ar_max_active_requests if capacity is None else capacity)
+
+    def prepare(self, *, max_sequence_length: int | None = None, sampling_params: Any = None) -> int:
+        """Load the model, and the drafter if there is one. Returns the context length."""
+
+        del sampling_params
+        with self._lock:
+            self._require_open()
+            if max_sequence_length is not None:
+                self.declare_max_sequence_length(max_sequence_length)
+            self._ensure_session()
+            load = getattr(self._speculative_provider, "_ensure_drafter", None)
+            if callable(load) and getattr(self._speculative_provider, "shares_checks", False):
+                load()
+            return self.context_length
 
     # -- text --------------------------------------------------------------
     # -- prefix reuse and context snapshots --------------------------------
@@ -407,6 +468,8 @@ class MuseGlimmerGGUFGenerator:
     def decode(self, token_ids, *, skip_special: bool = False) -> str:
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
 
+    detokenize = decode
+
     # -- lifecycle ---------------------------------------------------------
     def _ensure_session(self) -> MuseGlimmerResidentSession:
         if self._session is not None:
@@ -454,6 +517,8 @@ class MuseGlimmerGGUFGenerator:
                 if loaded is not None:
                     loaded.free()
 
+            lanes, self._lanes = self._lanes, []
+            shared, self._shared_checks = self._shared_checks, None
             with ExitStack() as steps:
                 steps.callback(close_target, self._session, self._loaded)
                 steps.callback(self._reuse.close)
@@ -461,6 +526,10 @@ class MuseGlimmerGGUFGenerator:
                     steps.callback(self._vision_runner.close)
                 if self._speculative_provider is not None:
                     steps.callback(self._speculative_provider.close)
+                for lane in lanes[1:]:  # They work in what the first one owns.
+                    steps.callback(lane.close)
+                if shared is not None:
+                    steps.callback(shared.close)
                 self._loaded = self._session = self._vision_runner = None
                 self._vision_reader = self._speculative_provider = None
 
@@ -472,6 +541,18 @@ class MuseGlimmerGGUFGenerator:
     def generate(self, request: GenerationRequest) -> list[str]:
         return [output.text for output in self.generate_detailed(request)]
 
+    def prepare_request(self, request: GenerationRequest) -> GenerationRequest:
+        self._validate_request(request)
+        return request
+
+    def validate_drafts(self, request: GenerationRequest) -> None:
+        """Refuse a drafted request that the provider cannot follow."""
+
+        self._speculative_provider.validate(request)
+
+    def validate_length(self, prompt_tokens: int, max_tokens: int) -> None:
+        self._validate_prompt_length(prompt_tokens, max_tokens)
+
     def generate_detailed(self, request: GenerationRequest) -> tuple[GenerationOutput, ...]:
         self._validate_request(request)
         with self._lock:
@@ -482,11 +563,10 @@ class MuseGlimmerGGUFGenerator:
             )
             for ids in prompt_ids:
                 self._validate_prompt_length(len(ids), request.max_tokens)
-            session = self._ensure_session()
             outputs: list[GenerationOutput] = []
-            for row_index in range(len(request.prompts)):
+            for row_index, ids in enumerate(prompt_ids):
                 raise_if_generation_stop_requested(request)
-                outputs.append(run_steps(self._row_steps(session, request, row_index, prompt_ids[row_index])))
+                outputs.append(answer(self.open_frame(request, row_index, ids), self.run_passes))
             return tuple(outputs)
 
     def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:
@@ -499,9 +579,118 @@ class MuseGlimmerGGUFGenerator:
             self._require_open()
             prompt_ids = self._prompt_ids(request, 0)
             self._validate_prompt_length(len(prompt_ids), request.max_tokens)
-            session = self._ensure_session()
             raise_if_generation_stop_requested(request)
-            yield from stream_steps(self._row_steps(session, request, 0, prompt_ids), self.tokenizer)
+            yield from chunks(self.open_frame(request, 0, prompt_ids), self.run_passes,
+                              TextStream(request, self.make_decoder()))
+
+    def make_decoder(self) -> Any:
+        return self.tokenizer.incremental_decoder()
+
+    # -- several conversations ---------------------------------------------
+    def _new_lane(self) -> _Lane:
+        """One more conversation beside the first one, if that leaves memory for everything else."""
+
+        main, runtime = self._session, self._session.runtime
+        needed = main.max_context * self.config.n_layers * 2 * self.config.kv_dim * 2
+        free, host = int(runtime.mem_get_info()[0]), host_available_bytes()
+        if free - needed < _KEEP_DEVICE or (host is not None and host - needed < _KEEP_HOST):
+            raise MemoryError(f"another Muse Glimmer conversation of {main.max_context} tokens needs "
+                              f"{needed / 2**30:.1f} GiB beside {free / 2**30:.1f} GiB free; lower --max-context-tokens")
+        lane = _Lane(main.sibling())
+        self._lanes.append(lane)
+        return lane
+
+    def _take_lane(self, prompt_ids: Sequence[int]) -> _Lane:
+        """The free conversation that has most of this prompt."""
+
+        session = self._ensure_session()
+        if not self._lanes:
+            self._lanes.append(_Lane(session))
+        free = [lane for lane in self._lanes if not lane.busy] or [self.with_room(self._new_lane)]
+        ids = np.asarray(prompt_ids, dtype=np.int64)
+        lane = max(free, key=lambda lane: (lane.shared(ids), -lane.session.history.size))
+        lane.busy = True
+        return lane
+
+    def _give_back(self, lane: _Lane) -> None:
+        lane.busy = lane.decoding = False
+        if lane is not self._lanes[0] and getattr(lane.session, "_decode_poisoned", False):
+            self._lanes.remove(lane)
+            lane.close()
+
+    def open_frame(self, request: GenerationRequest, row_index: int, prompt_ids: Sequence[int], *,
+                   drafts: bool = False) -> Frame:
+        """The answer to one prompt as a frame, in a conversation of its own."""
+
+        if request.max_tokens == 0:
+            return GenerationOutput(
+                text="", generated_token_ids=(), prompt_tokens=len(prompt_ids),
+                finish_details=FinishDetails(reason="length", length_limit=0, sampler_mode="greedy"))
+        self._require_open()
+        raise_if_generation_stop_requested(request)
+        lane = self._take_lane(prompt_ids)
+        steps = None
+        try:
+            yield 0
+            steps = (self._speculative_provider.frame(request, tuple(prompt_ids), lane) if drafts
+                     else self._frame(lane, request, row_index, prompt_ids))
+            result = None
+            while True:
+                try:
+                    event = steps.send(result)
+                except StopIteration as done:
+                    return done.value
+                lane.decoding = lane.decoding or not isinstance(event, int)
+                result = yield event
+        finally:
+            try:
+                if steps is not None:
+                    steps.close()
+            finally:
+                self._give_back(lane)
+
+    def check_rows(self, tile: int) -> int | None:
+        """How many rows of a shared check are for one request. None if it decodes alone."""
+
+        rows = sum(lane.decoding for lane in self._lanes)
+        return None if rows < 2 else max(1, tile // rows)
+
+    def run_passes(self, passes: Sequence[Pass]) -> list[tuple[np.ndarray, np.ndarray | None, list[int]]]:
+        """Run checks and steps of several conversations, with as many of their rows as one tile takes in each pass.
+
+        For each: its rows of results, its taps if they are on the host, and what the drafter proposed for it.
+        """
+
+        checks, proposed = drafted([asked.work for asked in passes])
+        groups: list[dict[str, Any]] = []
+        for at, check in enumerate(checks):
+            integer, rows = check.session._int8_verify is not None, len(check.tokens)
+            fits = check.taps is not None and len(check.tap_layers) <= 5 or not check.tap_layers
+            group = next((group for group in groups if fits and group["integer"] == integer
+                          and group["rows"] + rows <= _TILE_ROWS[integer]), None)
+            if group is None:
+                group = {"integer": integer, "rows": 0 if fits else 1 << 30, "members": []}
+                groups.append(group)
+            group["rows"] += rows
+            group["members"].append(at)
+        found: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+        for members in (group["members"] for group in groups):
+            if len(members) == 1:
+                found[members[0]] = checks[members[0]].alone()
+                continue
+            shared = self._checks_for(next((checks[at].tap_layers for at in members if checks[at].tap_layers), ()))
+            for at, rows in zip(members, shared.run([checks[at] for at in members]), strict=True):
+                found[at] = rows, None
+        return [(*found[at], proposed[at]) for at in range(len(checks))]
+
+    def _checks_for(self, tap_layers: tuple[int, ...]) -> SharedChecks:
+        held = self._shared_checks
+        if held is None or tap_layers and held.tap_layers != tap_layers:
+            self._shared_checks = None
+            if held is not None:
+                held.close()
+            self._shared_checks = self.with_room(lambda: SharedChecks(self._session, tap_layers))
+        return self._shared_checks
 
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
@@ -521,13 +710,10 @@ class MuseGlimmerGGUFGenerator:
                 f"tokens exceeds the {self.context_length}-token context"
             )
 
-    def _row_steps(
-        self,
-        session: MuseGlimmerResidentSession,
-        request: GenerationRequest,
-        row_index: int,
-        prompt_ids: Sequence[int],
-    ) -> TokenSteps:
+    def _frame(self, lane: _Lane, request: GenerationRequest, row_index: int, prompt_ids: Sequence[int]) -> Frame:
+        """One answer without drafts on the session of this lane."""
+
+        session = lane.session
         started = time.perf_counter()
         images = prompt_images(request.prompts[row_index])
         with nullcontext() if images is None else session.image_input(ImageRows(
@@ -535,9 +721,8 @@ class MuseGlimmerGGUFGenerator:
             self.config.n_embd, self._recent_images,
         )):
             reused = self.prefix_reuse_start(session, prompt_ids)
-            row_logits = np.asarray(session.prefill(
-                prompt_ids, start=reused, check_stop=lambda: raise_if_generation_stop_requested(request),
-            ), dtype=np.float32)
+            row_logits = yield from session.prefill_steps(
+                prompt_ids, start=reused, check_stop=lambda: raise_if_generation_stop_requested(request))
 
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
@@ -570,9 +755,8 @@ class MuseGlimmerGGUFGenerator:
                 break
             if step + 1 >= request.max_tokens:
                 break
-            yield generated
-            row_logits = np.asarray(session.decode_step(
-                token_id, remaining_steps=request.max_tokens - step - 1), dtype=np.float32)
+            yield Written(generated)
+            (row_logits,), *_ = yield Pass(Check(session, (token_id,), greedy=False, remaining=request.max_tokens - step - 1))
 
         text = self.tokenizer.decode(generated, skip_special=False)
         self.last_decode_seconds = time.perf_counter() - decode_started

@@ -223,7 +223,7 @@ def test_tiny_ora_glimmer_llm_generate(tmp_path):
     path = tmp_path / "tiny-ora-glimmer.gguf"
     _tiny_glimmer_ora(path)
     llm = LLM(
-        str(path), backend="hip_gfx1100", max_sequence_length=128,
+        str(path), backend="auto", max_sequence_length=128,
         speculative_mtp_serving="off",
     )
     try:

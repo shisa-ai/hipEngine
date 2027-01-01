@@ -432,9 +432,12 @@ class _MuseSession:
     def truncate(self, rows):
         self.history = self.history[:rows]
 
-    def prefill_with_taps(self, ids, layers, *, tap_sink, start, check_stop=None):
+    _int8_verify = None
+
+    def prefill_with_taps_steps(self, ids, layers, *, tap_sink, start, check_stop=None):
         self.history = np.asarray(ids, dtype=np.int64)
         tap_sink(np.zeros((len(ids), 1)), 0)
+        yield len(ids)
         return target_scores(self.history), None
 
     def verify_with_taps(self, ids, layers, *, tap_destination=None):
@@ -453,6 +456,11 @@ def _muse(module: str, generator_name: str, provider_module: str, provider_name:
     class Drafter:
         context_length = 0
         tap_destination = None
+        tokens = np.zeros(0, dtype=np.int64)
+        config = NS(block_size=BUDGET + 1)
+
+        def reset(self):
+            self.context_length = 0
 
         def can_resume(self, start):
             return True
@@ -474,7 +482,7 @@ def _muse(module: str, generator_name: str, provider_module: str, provider_name:
 
     generator = _bare(module, generator_name, tokenizer=Tokenizer(), backend="hip_gfx1151",
                       _lock=threading.RLock(), _closed=False, max_prompt_tokens=512, context_length=512,
-                      _reuse=NS(mode="off"),
+                      _reuse=NS(mode="off"), _lanes=[], _shared_checks=None,
                       _ensure_session=lambda: session, prefix_reuse_start=lambda *_: 0)
     provider_class = getattr(import_module(f"hipengine.generation.{provider_module}"), provider_name)
     provider = provider_class(generator, SpeculativeProviderConfig(
@@ -510,8 +518,9 @@ def muse_solospec(monkeypatch, tmp_path):
         def verify_graph_stats(self, before):
             return {}
 
-        def prefill(self, ids, *, start, check_stop=None):
+        def prefill_steps(self, ids, *, start, check_stop=None):
             self.history = np.asarray(ids, dtype=np.int64)
+            yield len(ids)
             return target_scores(self.history)
 
         def verify_and_draft(self, plan, rows, *, logits):
@@ -530,7 +539,7 @@ def muse_solospec(monkeypatch, tmp_path):
     session = Session()
     generator = _bare("muse_glimmer_gguf", "MuseGlimmerGGUFGenerator", tokenizer=Tokenizer(), backend="hip_gfx1151",
                       _lock=threading.RLock(), _closed=False, max_prompt_tokens=512, context_length=512,
-                      uniform_verify_variant="int8", sampled_verify_variant="int8", _reuse=NS(mode="off"),
+                      uniform_verify_variant="int8", sampled_verify_variant="int8", _reuse=NS(mode="off"), _lanes=[], _shared_checks=None,
                       _ensure_session=lambda: session, prefix_reuse_start=lambda *_: 0)
     provider = MuseGlimmerSoloSpecTextProvider(generator, SpeculativeProviderConfig("solospec", "unused", BUDGET))
     generator._speculative_provider = provider

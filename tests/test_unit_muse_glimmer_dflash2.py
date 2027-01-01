@@ -474,15 +474,14 @@ def test_draft_rope_rejects_invalid_extent_before_launch(start, rows, queries):
 
 
 def test_draft_counts_cover_one_request() -> None:
-    from types import SimpleNamespace
-
     from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider, _CycleCounters
 
-    now = _CycleCounters(draft_forwards=9, lookup_forwards=3, proposed=48, accepted=30)
-    counts = MuseGlimmerDFlashTextProvider._draft_counts(
-        SimpleNamespace(counters=now), _CycleCounters(draft_forwards=5, lookup_forwards=1, proposed=24, accepted=12), 25)
-    assert counts == {
+    made, total = _CycleCounters(draft_forwards=4, lookup_forwards=2, proposed=24, accepted=18), _CycleCounters(proposed=7)
+    assert MuseGlimmerDFlashTextProvider._draft_counts(made, 25) == {
         "cycles": 6, "generated_draft_tokens": 24, "accepted_draft_tokens": 18, "mtp_output_tokens": 25}
+    assert MuseGlimmerDFlashTextProvider._draft_counts(made, 9)["accepted_draft_tokens"] == 9
+    total.add(made)
+    assert (total.proposed, total.accepted, total.draft_forwards) == (31, 18, 4)
 
 
 @pytest.mark.parametrize('limit,stops,visible', [(3, (), 2), (6, (ord('x'),), 1)])
@@ -595,7 +594,12 @@ def test_configured_depth_bounds_muse_drafts_and_copies(monkeypatch, tmp_path, i
     seen = []
     # A unique continuation leaves room for the whole copy after each match.
     prompt = tuple(range(32, 128))
-    session.prefill_with_taps = lambda *a, **kw: (np.eye(1, 256, prompt[0])[0], None)
+
+    def read(ids, *args, **kwargs):
+        yield len(ids)
+        return np.eye(1, 256, prompt[0])[0], None
+
+    session.prefill_with_taps_steps = read
     session.verify_greedy_with_taps = lambda ids, *a, **kw: ([t + 1 for t in ids], np.zeros((len(ids), 1)))
 
     def propose(block, **kwargs):

@@ -355,11 +355,14 @@ def test_generator_does_not_free_weights_if_the_session_cannot_retire():
     gen._session = Mock()
     gen._session.close.side_effect = RuntimeError('unretired submission')
     gen._speculative_provider = gen._vision_runner = None
-    gen._reuse = Mock()
+    gen._reuse, gen._shared_checks = Mock(), None
+    lane = Mock()
+    gen._lanes = [Mock(), lane]
     with pytest.raises(RuntimeError, match='unretired'):
         gen.close()
     loaded.free.assert_not_called()
     gen._reuse.close.assert_called_once()
+    lane.close.assert_called_once()
 
 
 def test_session_close_releases_graph_resources_before_backing_storage(monkeypatch):

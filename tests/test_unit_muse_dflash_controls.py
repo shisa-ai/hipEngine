@@ -26,11 +26,11 @@ def test_fast_greedy_capabilities_and_failure_cleanup():
     assert caps['tree_supported'] and not caps['adaptive_depth']
     assert caps['candidate_budget'] == 15
     provider._drafter = Mock()
-    provider._drafter_tokens = (1, 2, 3)
+    provider._drafter.tokens = (1, 2, 3)
     provider._row_steps = Mock(side_effect=RuntimeError('interrupted'))
     request = GenerationRequest(prompts=('p',), max_tokens=8, temperature=0., top_p=1., ignore_eos=False)
     with pytest.raises(RuntimeError, match='interrupted'):
-        provider.generate_detailed(request)
+        next(provider.frame(request, (1, 2, 3), NS(session=session, drafter=None)))
     session.reset.assert_called_once()
     provider._drafter.reset.assert_called_once()
     assert not provider._drafter_tokens

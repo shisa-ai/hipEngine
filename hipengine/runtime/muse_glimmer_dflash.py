@@ -18,6 +18,8 @@ injected context persists.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from copy import copy
 from functools import partial
 from pathlib import Path
 
@@ -99,6 +101,8 @@ class MuseGlimmerDFlashDrafter:
         self.vocab_size = int(target_weights.config.vocab_size)
         self._closed = False
         self._ctx_len = self._kv_start = 0
+        # The tokens behind its rows. They only count as long as the target still holds the same ones.
+        self.tokens = np.zeros(0, dtype=np.int64)
         self._kv_capacity = self.kv_capacity(
             self.max_context, config.sliding_window, self._INJECT_CHUNK, config.block_size,
         )
@@ -177,14 +181,33 @@ class MuseGlimmerDFlashDrafter:
             self._inj_normed = self._alloc(ic * h * 2)
             self._inj_k_bf16 = self._alloc(ic * kv_dim * 2)
             self._inj_v_bf16 = self._alloc(ic * kv_dim * 2)
-            for _ in range(cfg.n_layers):
-                self._kv.append((
-                    self._alloc(self._kv_capacity * kv_dim * 2),
-                    self._alloc(self._kv_capacity * kv_dim * 2),
-                ))
+            self._allocate_kv()
         except BaseException:
             self.close()
             raise
+
+    def _allocate_kv(self) -> None:
+        size = self._kv_capacity * self.config.n_kv_heads * self.config.head_dim * 2
+        for _ in range(self.config.n_layers):
+            self._kv.append((self._alloc(size), self._alloc(size)))
+
+    def sibling(self) -> MuseGlimmerDFlashDrafter:
+        """Another drafter with the same weights and scratch, and rows of its own for K/V and for what the target taps.
+
+        Only one of them may run at a time. This one is closed after its siblings.
+        """
+
+        other = copy(self)
+        other._owned, other._kv, other._map, other._weights = [], [], None, dict(self._weights)
+        other._ctx_len = other._kv_start = 0
+        other.tokens = self.tokens[:0]
+        try:
+            other._inj_feat = other._alloc(self._inj_feat.nbytes)
+            other._allocate_kv()
+        except BaseException:
+            other.close()
+            raise
+        return other
 
     _embedding = staticmethod(launch_gguf_embedding)
 
@@ -240,8 +263,11 @@ class MuseGlimmerDFlashDrafter:
         return (cfg.conv_kernel_size == 2 and cfg.conv_group_size == 16
                 and hidden % 256 == 0 and rows * hidden < 2**31)
 
-    def _linear_group(self, x, rows, inf, projections, verifier, *, conv_prefix=None, swiglu_out=None):
-        """Share the input only through this group. Keep both sets of taps until the residual add."""
+    def _linear_group(self, x, rows, inf, projections, verifier, *, conv_prefix=None, swiglu_out=None, blocks=()):
+        """Share the input only through this group. Keep both sets of taps until the residual add.
+
+        ``blocks`` are (first row, rows) of each draft if there are several: the convolution does not look back beyond one.
+        """
         items = []
         if verifier is not None:
             items = [(self._weight(name), out, n) for name, out, n in projections]
@@ -253,14 +279,16 @@ class MuseGlimmerDFlashDrafter:
             self._linear_bf16_dense(x, conv_prefix + 'conv_proj.weight', self.conv_dyn.ptr,
                                     rows, inf, self._conv_features, verifier=verifier)
             base = self._ptr(conv_prefix + 'conv_base')
-            if items and verifier.prepare_conv is not None and self._conv_pair_fits(rows, inf):
+            if len(blocks) < 2 and items and verifier.prepare_conv is not None and self._conv_pair_fits(rows, inf):
                 verifier.prepare_conv(x, self.conv_dyn.ptr, base, verifier.work, rows, inf, runtime=rt)
                 prepared = True
             else:
-                dflash2_grouped_conv_f32base(
-                    x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, inf,
-                    cfg.conv_group_size, cfg.conv_kernel_size, dyn_stride=self._conv_features, runtime=rt,
-                )
+                for first, count in blocks or ((0, rows),):
+                    dflash2_grouped_conv_f32base(
+                        x + first * inf * 2, self.conv_dyn.ptr + first * self._conv_features * 2, base,
+                        self.conv_out.ptr + first * inf * 2, count, inf,
+                        cfg.conv_group_size, cfg.conv_kernel_size, dyn_stride=self._conv_features, runtime=rt,
+                    )
                 x = self.conv_out.ptr
         if items:
             return verifier.linears(x, items, rows, inf, prepared=prepared,
@@ -272,22 +300,27 @@ class MuseGlimmerDFlashDrafter:
         """After the last block (or with no blocks), normalize for the output head."""
         return self._ptr(f'blk.{layer}.attn_norm.weight' if layer < self.config.n_layers else 'output_norm.weight')
 
-    def _finish_branch(self, x, skip, out, weight, rows, verifier, *, conv_prefix):
+    def _finish_branch(self, x, skip, out, weight, rows, verifier, *, conv_prefix, blocks=()):
         """Write the residual and normalize it for the next branch or the final head."""
         cfg, rt = self.config, self.runtime
         h = cfg.n_embd
         if conv_prefix is not None:
             base = self._ptr(conv_prefix + 'conv_base') + cfg.conv_kernel_size * h * 4
-            if (verifier is not None and verifier.conv_add_norm is not None
-                    and h <= 8192 and self._conv_pair_fits(rows, h)):
-                verifier.conv_add_norm(x, self.conv_dyn.ptr, base, skip, weight, out,
-                                       self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
+            fused = (verifier is not None and verifier.conv_add_norm is not None
+                     and h <= 8192 and self._conv_pair_fits(rows, h))
+            for first, count in blocks or ((0, rows),):
+                at, dyn = first * h * 2, self.conv_dyn.ptr + first * self._conv_features * 2
+                if fused:
+                    verifier.conv_add_norm(x + at, dyn, base, skip + at, weight, out + at,
+                                           self.normed.ptr + at, count, h, cfg.rms_eps, runtime=rt)
+                    continue
+                dflash2_grouped_conv_f32base(
+                    x + at, dyn, base, self.conv_out.ptr + at, count, h,
+                    cfg.conv_group_size, cfg.conv_kernel_size, dyn_offset=self._conv_features // 2,
+                    dyn_stride=self._conv_features, runtime=rt,
+                )
+            if fused:
                 return
-            dflash2_grouped_conv_f32base(
-                x, self.conv_dyn.ptr, base, self.conv_out.ptr, rows, h,
-                cfg.conv_group_size, cfg.conv_kernel_size, dyn_offset=self._conv_features // 2,
-                dyn_stride=self._conv_features, runtime=rt,
-            )
             x = self.conv_out.ptr
         gguf_bf16_add(skip, x, out, rows * h, runtime=rt)
         gemma4_rmsnorm_f32w_bf16(out, weight, self.normed.ptr, rows, h, cfg.rms_eps, runtime=rt)
@@ -583,16 +616,23 @@ class MuseGlimmerDFlashDrafter:
         stops at BF16 logits; other consumers require transformed FP32 logits.
         """
 
+        return self._forward_blocks(((self, token_ids),), verifier=verifier, raw_logits=raw_logits)
+
+    def _forward_blocks(self, drafts: Sequence[tuple[MuseGlimmerDFlashDrafter, np.ndarray]], *,
+                        verifier: UniformVerifier | None = None, raw_logits: bool = False) -> int:
+        """Run a block of each of these siblings, one after the other in the rows, and return how many rows that is."""
+
         cfg, rt = self.config, self.runtime
-        ids = np.asarray(token_ids, dtype=np.int64)
+        for drafter, block in drafts:
+            if not 2 <= len(block) <= cfg.block_size:
+                raise ValueError(f"draft block must be 2..{cfg.block_size} tokens")
+            if drafter._ctx_len + len(block) > drafter.max_context:
+                raise ValueError("draft KV overflow")
+        ids = np.concatenate([np.asarray(block, dtype=np.int64) for _, block in drafts])
         tokens = int(ids.size)
-        if not 2 <= tokens <= cfg.block_size:
-            raise ValueError(f"draft block must be 2..{cfg.block_size} tokens")
-        if self._ctx_len + tokens > self.max_context:
-            raise ValueError("draft KV overflow")
+        if tokens > cfg.block_size:
+            raise ValueError(f"drafts of {tokens} rows need more than the {cfg.block_size} of a block")
         h, q_dim, kv_dim, d = cfg.n_embd, cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
-        position_offset = self._ctx_len
-        keys = position_offset + tokens
         use_conv = cfg.conv_kernel_size > 0 and cfg.conv_group_size > 0
         # The draft completes before target replay. Borrow scratch only for
         # this block; injected prompt rows keep their usual arithmetic.
@@ -605,14 +645,18 @@ class MuseGlimmerDFlashDrafter:
         # attention runs over that slice of the KV: the strict kernel's
         # resident logits scale with the key count, and the full context would
         # overflow its LDS past ~16K and walk masked keys for nothing.
-        window = int(cfg.sliding_window)
-        key_start = max(0, position_offset - window + 1) if window > 0 else 0
-        span = keys - key_start
-        physical = self._reserve(tokens)
-        key_start -= self._kv_start
         # The non-causal WMMA block-flash derives the window mask on-device
         # (key > position - window, no causal upper bound), so no host keep-mask
         # upload is needed.
+        window, first = int(cfg.sliding_window), 0
+        parts = []  # (drafter, first row, rows, position, first key, keys, where its rows go) of each block
+        for drafter, block in drafts:
+            position, count = drafter._ctx_len, len(block)
+            key_start = max(0, position - window + 1) if window > 0 else 0
+            physical = drafter._reserve(count)
+            parts.append((drafter, first, count, position, key_start - drafter._kv_start, position + count - key_start, physical))
+            first += count
+        blocks = [part[1:3] for part in parts]
 
         self._embedding(
             self.target_weights.weight("token_embd.weight"),
@@ -632,33 +676,35 @@ class MuseGlimmerDFlashDrafter:
                 (p + "attn_q.weight", self.q_bf16.ptr, q_dim),
                 (p + "attn_k.weight", self.k_bf16.ptr, kv_dim),
                 (p + "attn_v.weight", self.v_bf16.ptr, kv_dim),
-            ), verifier, conv_prefix=attn_conv)
-            k_cache, v_cache = self._kv[il]
+            ), verifier, conv_prefix=attn_conv, blocks=blocks)
             row_bytes = kv_dim * 2
-            self._append_kv(
-                self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
-                self._ptr(p + 'attn_q_norm.weight'), self._ptr(p + 'attn_k_norm.weight'),
-                self.cos_table.ptr, self.sin_table.ptr, self.q_rope.ptr,
-                k_cache.ptr + physical * row_bytes, v_cache.ptr + physical * row_bytes,
-                eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, head_dim=d,
-                position_offset=position_offset, max_positions=self.max_context, tokens=tokens, runtime=rt,
-            )
-            muse_glimmer_draft_flash_attention(
-                self.q_rope.ptr, k_cache.ptr + key_start * row_bytes,
-                v_cache.ptr + key_start * row_bytes, self.attn_out.ptr,
-                n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, keys=span,
-                tokens=tokens, window=window, scale=float(d) ** -0.5, runtime=rt,
-                # The head writes all live logits after the last attention merge.
-                partials=self.logits_f32,
-            )
+            for drafter, first, count, position, key_start, span, physical in parts:
+                k_cache, v_cache = drafter._kv[il]
+                wide, narrow = first * q_dim * 2, first * row_bytes
+                self._append_kv(
+                    self.q_bf16.ptr + wide, self.k_bf16.ptr + narrow, self.v_bf16.ptr + narrow,
+                    self._ptr(p + 'attn_q_norm.weight'), self._ptr(p + 'attn_k_norm.weight'),
+                    self.cos_table.ptr, self.sin_table.ptr, self.q_rope.ptr + wide,
+                    k_cache.ptr + physical * row_bytes, v_cache.ptr + physical * row_bytes,
+                    eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, head_dim=d,
+                    position_offset=position, max_positions=self.max_context, tokens=count, runtime=rt,
+                )
+                muse_glimmer_draft_flash_attention(
+                    self.q_rope.ptr + wide, k_cache.ptr + key_start * row_bytes,
+                    v_cache.ptr + key_start * row_bytes, self.attn_out.ptr + wide,
+                    n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads, keys=span,
+                    tokens=count, window=window, scale=float(d) ** -0.5, runtime=rt,
+                    # The head writes all live logits after the last attention merge.
+                    partials=self.logits_f32,
+                )
             linear(self.attn_out.ptr, p + "attn_output.weight", self.proj.ptr, tokens, q_dim, h)
             self._finish_branch(self.proj.ptr, src.ptr, dst.ptr, self._ptr(p + 'ffn_norm.weight'),
-                                tokens, verifier, conv_prefix=attn_conv)
+                                tokens, verifier, conv_prefix=attn_conv, blocks=blocks)
             src, dst = dst, src
             product = self._linear_group(self.normed.ptr, tokens, h, (
                 (p + "ffn_gate.weight", self.ff_gate.ptr, cfg.n_ff),
                 (p + "ffn_up.weight", self.ff_up.ptr, cfg.n_ff),
-            ), verifier, conv_prefix=ffn_conv, swiglu_out=self.ff_act.ptr)
+            ), verifier, conv_prefix=ffn_conv, swiglu_out=self.ff_act.ptr, blocks=blocks)
             down = p + 'ffn_down.weight'
             if product is not None:
                 linear(product, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
@@ -671,7 +717,7 @@ class MuseGlimmerDFlashDrafter:
                 )
                 linear(self.ff_act.ptr, down, self.ff_out.ptr, tokens, cfg.n_ff, h)
             self._finish_branch(self.ff_out.ptr, src.ptr, dst.ptr, self._next_norm(il + 1),
-                                tokens, verifier, conv_prefix=ffn_conv)
+                                tokens, verifier, conv_prefix=ffn_conv, blocks=blocks)
             src, dst = dst, src
         self._project_head(tokens, verifier=verifier)
         if raw_logits:
@@ -733,36 +779,45 @@ class MuseGlimmerDFlashDrafter:
         )
         return np.ascontiguousarray(self._logits_host[:tokens], dtype=np.float32)
 
-    def _run_selector(self, tokens: int, *, walk: bool) -> None:
+    def _run_selector(self, tokens: int, *, walk: bool, first: int = 0, out: int = 0) -> None:
+        """Select from the rows of one block, which begins at row ``first``, into row ``out`` of the results."""
+
         cfg, rt = self.config, self.runtime
         rows = tokens - 1
-        top_k = cfg.selector_top_k
+        top_k, rank = cfg.selector_top_k, cfg.selector_rank
         h = cfg.n_embd
-        logits_row1 = self.logits_f32.ptr + self.vocab_size * 4
-        hidden_row1 = self.normed.ptr + h * 2
+        ids, values = self.topk_ids.ptr + out * top_k * 4, self.topk_vals.ptr + out * top_k * 4
+        logits_row1 = self.logits_f32.ptr + (first + 1) * self.vocab_size * 4
+        hidden_row1 = self.normed.ptr + (first + 1) * h * 2
         dflash2_top16_rows(
-            logits_row1, self.topk_ids.ptr, self.topk_vals.ptr,
+            logits_row1, ids, values,
             rows, self.vocab_size, top_k, runtime=rt,
         )
         # The first int32 on little-endian HIP is the low word of the
         # int64 anchor already uploaded by _draft_forward.
         dflash2_selector(
             hidden_row1, self._ptr("selector_hidden.weight"),
-            self.topk_ids.ptr, self.topk_vals.ptr, self.token_ids.ptr,
+            ids, values, self.token_ids.ptr + first * 8,
             self._ptr("selector_predecessor.weight"),
             self._ptr("selector_successor.weight"),
-            self.selector_h.ptr, self.selector_path.ptr if walk else 0, self.selector_scores.ptr,
-            rows, h, cfg.selector_rank, top_k, self.vocab_size, runtime=rt,
+            self.selector_h.ptr + out * rank * 4, self.selector_path.ptr + out * 4 if walk else 0,
+            self.selector_scores.ptr + out * top_k * 4,
+            rows, h, rank, top_k, self.vocab_size, runtime=rt,
         )
 
-    def _selector_ids(self, tokens: int) -> np.ndarray:
-        self._run_selector(tokens, walk=True)
-        rows, rt = tokens - 1, self.runtime
+    def _selector_ids(self, widths: Sequence[int]) -> list[np.ndarray]:
+        """The selected path of each block of so many rows."""
+
+        first = out = 0
+        for tokens in widths:
+            self._run_selector(tokens, walk=True, first=first, out=out)
+            first, out = first + tokens, out + tokens - 1
         copy_device_to_host(
             self._path_host.ctypes.data,
-            DeviceBuffer(self.selector_path.ptr, rows * 4), runtime=rt,
+            DeviceBuffer(self.selector_path.ptr, out * 4), runtime=self.runtime,
         )
-        return self._path_host[:rows].astype(np.int64, copy=True)
+        paths, ends = self._path_host[:out].astype(np.int64, copy=True), np.cumsum([tokens - 1 for tokens in widths])
+        return np.split(paths, ends[:-1])
 
     def draft_block_edges(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None) -> tuple[np.ndarray, np.ndarray]:
         """Return request-owned top-k IDs and conditional scores, excluding the anchor."""
@@ -814,14 +869,22 @@ class MuseGlimmerDFlashDrafter:
     def draft_block_ids(self, token_ids: np.ndarray, *, verifier: UniformVerifier | None = None) -> list[int]:
         """Draft mask rows: DFlash2 selector path or DFlash1 row argmax."""
 
-        cfg = self.config
-        ids = np.asarray(token_ids, dtype=np.int64)
-        tokens = self._draft_forward(ids, verifier=verifier)
-        if cfg.selector_top_k > 0:
-            path = self._selector_ids(tokens)
-            return [int(token) for token in path]
-        logits = self._copy_logits(tokens)
-        return [int(np.argmax(logits[i])) for i in range(1, tokens)]
+        ids, = self.draft_blocks(((self, token_ids),), verifier=verifier)
+        return ids
+
+    def draft_blocks(self, drafts: Sequence[tuple[MuseGlimmerDFlashDrafter, np.ndarray]], *,
+                     verifier: UniformVerifier | None = None) -> list[list[int]]:
+        """What each of these siblings drafts for its own block. Together they have at most the rows of one block."""
+
+        widths = [len(block) for _, block in drafts]
+        tokens = self._forward_blocks(drafts, verifier=verifier)
+        if self.config.selector_top_k > 0:
+            return [[int(token) for token in path] for path in self._selector_ids(widths)]
+        logits, found, first = self._copy_logits(tokens), [], 0
+        for count in widths:
+            found.append([int(np.argmax(logits[i])) for i in range(first + 1, first + count)])
+            first += count
+        return found
 
     def draft_block_lattice(self, token_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (logits, draft_ids) for parity tests of the DFlash2 path."""
@@ -831,7 +894,7 @@ class MuseGlimmerDFlashDrafter:
         tokens = self._draft_forward(ids)
         logits = self._copy_logits(tokens)
         if cfg.selector_top_k > 0:
-            return logits, self._selector_ids(tokens)
+            return logits, self._selector_ids((tokens,))[0]
         return logits, np.argmax(logits[1:], axis=1).astype(np.int64)
 
 

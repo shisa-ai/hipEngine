@@ -25,10 +25,11 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Generator, Sequence
 
 import numpy as np
 
+from hipengine.core.generators import drained
 from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -211,7 +212,11 @@ class MuseGlimmerResidentSession:
         prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
         graph_policy: str = 'hipgraph',
         runtime: HipRuntime | None = None,
+        scratch_of: MuseGlimmerResidentSession | None = None,
     ) -> None:
+        """``scratch_of`` is a session whose scratch this one works in, as ``sibling`` makes it."""
+
+        self._scratch_of, self._graph_policy = scratch_of, graph_policy
         self.runtime = runtime or get_hip_runtime()
         self.loaded = loaded
         self.config = loaded.config
@@ -257,6 +262,16 @@ class MuseGlimmerResidentSession:
         self._kv: list[tuple[DeviceBuffer, DeviceBuffer]] = []
         self._buffers: list[DeviceBuffer] = []
         self._allocate()
+
+    def sibling(self) -> MuseGlimmerResidentSession:
+        """Another conversation with the same weights and scratch, and K/V rows and recordings of its own.
+
+        Only one of them may run at a time. This one is closed after its siblings.
+        """
+
+        self._require_open()
+        return MuseGlimmerResidentSession(self.loaded, max_context=self.max_context, prefill_chunk=self.prefill_chunk,
+                                          graph_policy=self._graph_policy, runtime=self.runtime, scratch_of=self)
 
     def _dense_iq_context(self):
         """Bind the dense raw-IQ execution-owner session for this backend."""
@@ -333,9 +348,14 @@ class MuseGlimmerResidentSession:
         kv_dim = cfg.kv_dim
         scratch = _SessionScratch()
         self._scratch = scratch
+        bf16 = 2
+        f32 = 4
         try:
-            bf16 = 2
-            f32 = 4
+            if self._scratch_of is not None:
+                for name in self._SCRATCH:
+                    setattr(self, name, getattr(self._scratch_of, name))
+                self._allocate_kv(scratch)
+                return
             self.hidden_a = scratch.alloc(t_max * hidden * bf16, rt)
             self.hidden_b = scratch.alloc(t_max * hidden * bf16, rt)
             self.normed = scratch.alloc(t_max * hidden * bf16, rt)
@@ -385,16 +405,24 @@ class MuseGlimmerResidentSession:
                 self.identity_sin, np.zeros_like(sin), runtime=rt
             )
 
-            kv_row_bytes = kv_dim * bf16
-            for _ in range(cfg.n_layers):
-                k_cache = scratch.alloc(self.max_context * kv_row_bytes, rt)
-                v_cache = scratch.alloc(self.max_context * kv_row_bytes, rt)
-                self._kv.append((k_cache, v_cache))
+            self._allocate_kv(scratch)
         except Exception:
             scratch.close(rt)
             self._scratch = None
             self._kv.clear()
             raise
+
+    # What ``_allocate`` makes beside the K/V rows. Nothing in it outlives a pass.
+    _SCRATCH = ("hidden_a", "hidden_b", "normed", "q_rot_f32", "q_bf16", "k_bf16", "v_bf16", "gate_bf16", "attn_out",
+                "attn_proj", "ff_gate", "ff_up", "ff_act", "ff_out", "logits_f32", "logits_bf16", "token_ids", "positions",
+                "cos_table", "sin_table", "identity_cos", "identity_sin", "_attn_partial_rows", "attn_partials",
+                "_f16_staging", "_logits_host", "_ids_host", "_pos_host")
+
+    def _allocate_kv(self, scratch: _SessionScratch) -> None:
+        row = self.config.kv_dim * 2
+        for _ in range(self.config.n_layers):
+            self._kv.append((scratch.alloc(self.max_context * row, self.runtime),
+                             scratch.alloc(self.max_context * row, self.runtime)))
 
     # -- lifecycle ---------------------------------------------------------
     @property
@@ -537,7 +565,25 @@ class MuseGlimmerResidentSession:
     # -- forward -----------------------------------------------------------
     def prefill(self, token_ids: Sequence[int], *, start: int = 0,
                 check_stop: Callable[[], None] | None = None) -> np.ndarray:
-        """Run the prompt in chunks; return the final row's logits (F32).
+        """Run the prompt in chunks; return the final row's logits (F32)."""
+
+        return drained(self.prefill_steps(token_ids, start=start, check_stop=check_stop))
+
+    @contextmanager
+    def _prefill_context(self):
+        """What one chunk of a prompt runs in. Other conversations may run between two of them."""
+
+        with self._dense_iq_context(), prefill_f16_staging_session(
+            True,
+            workspace_ptr=int(self._f16_staging.ptr),
+            workspace_nbytes=int(self._f16_staging.nbytes),
+            workspace_owner=self._prefill_fullgemm_workspace,
+        ):
+            yield
+
+    def prefill_steps(self, token_ids: Sequence[int], *, start: int = 0,
+                      check_stop: Callable[[], None] | None = None) -> Generator[int, None, np.ndarray]:
+        """``prefill``, which yields how many tokens have been read after each chunk.
 
         ``start`` resumes after a cached prefix (see ``PromptReuse``):
         positions below it keep their KV and only the suffix is computed.
@@ -553,14 +599,10 @@ class MuseGlimmerResidentSession:
             )
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
-        with self._dense_iq_context(), prefill_f16_staging_session(
-            True,
-            workspace_ptr=int(self._f16_staging.ptr),
-            workspace_nbytes=int(self._f16_staging.nbytes),
-            workspace_owner=self._prefill_fullgemm_workspace,
-        ):
-            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
+        for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
+            with self._prefill_context():
                 logits = self._forward_block(ids[begin:end], position_offset=begin)
+            yield end
         assert logits is not None
         return logits
 
@@ -1213,6 +1255,17 @@ class MuseGlimmerResidentSession:
         *, start: int = 0, check_stop: Callable[[], None] | None = None,
         staged_sink: tuple[DeviceBuffer, Callable[[int, int], None]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """``prefill_with_taps_steps`` in one go."""
+
+        return drained(self.prefill_with_taps_steps(token_ids, tap_layers, tap_sink, start=start, check_stop=check_stop,
+                                                    staged_sink=staged_sink))
+
+    def prefill_with_taps_steps(
+        self, token_ids: Sequence[int], tap_layers: Sequence[int],
+        tap_sink: Callable[[np.ndarray, int], None] | None = None,
+        *, start: int = 0, check_stop: Callable[[], None] | None = None,
+        staged_sink: tuple[DeviceBuffer, Callable[[int, int], None]] | None = None,
+    ) -> Generator[int, None, tuple[np.ndarray, np.ndarray]]:
         """Prompt pass capturing layer-input taps; returns (last logits, taps).
 
         ``taps`` is [n_tokens, len(tap_layers), n_embd] F32 in tap_layers order
@@ -1224,7 +1277,7 @@ class MuseGlimmerResidentSession:
         BF16 rows directly into the borrowed device buffer. ``consume(count,
         position_offset)`` runs before reuse. ``tap_sink`` remains the host
         fallback for unsupported kernels or larger chunks. ``start`` resumes
-        after a cached prefix as in :meth:`prefill`.
+        after a cached prefix as in :meth:`prefill_steps`. Yields how many tokens have been read after each chunk.
         """
 
         self._require_open()
@@ -1246,31 +1299,25 @@ class MuseGlimmerResidentSession:
         self._begin_prefill(ids, int(start))
         logits: np.ndarray | None = None
         tap_chunks: list[np.ndarray] = []
-        with self._dense_iq_context(), prefill_f16_staging_session(
-            True,
-            workspace_ptr=int(self._f16_staging.ptr),
-            workspace_nbytes=int(self._f16_staging.nbytes),
-            workspace_owner=self._prefill_fullgemm_workspace,
-        ):
-            for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
-                rows, hidden = end - begin, self.config.n_embd
-                stride = len(tap_layers) * hidden
-                if copy_rows is not None and rows * stride * 2 <= destination.nbytes:
-                    def write_tap(src, slot):
-                        copy_rows(src, destination.ptr, rows, hidden, stride, slot * hidden, runtime=self.runtime)
+        for begin, end in self._prefill_chunks(ids.size, int(start), check_stop):
+            rows, hidden = end - begin, self.config.n_embd
+            stride = len(tap_layers) * hidden
+            staged = copy_rows is not None and rows * stride * 2 <= destination.nbytes
 
-                    logits, _ = self._forward_block(
-                        ids[begin:end], position_offset=begin, tap_layers=tap_layers, tap_writer=write_tap,
-                    )
-                    consume(rows, begin)
-                    continue
+            def write_tap(src, slot, rows=rows, stride=stride):
+                copy_rows(src, destination.ptr, rows, hidden, stride, slot * hidden, runtime=self.runtime)
+
+            with self._prefill_context():
                 logits, taps = self._forward_block(
-                    ids[begin:end], position_offset=begin, tap_layers=tap_layers,
+                    ids[begin:end], position_offset=begin, tap_layers=tap_layers, tap_writer=write_tap if staged else None,
                 )
-                if tap_sink is not None:
+                if staged:
+                    consume(rows, begin)
+                elif tap_sink is not None:
                     tap_sink(taps, begin)
                 else:
                     tap_chunks.append(taps)
+            yield end
         assert logits is not None
         if tap_sink is not None:
             return logits, np.empty((0, len(tap_layers), self.config.n_embd), np.float32)

@@ -35,6 +35,17 @@ the request's own seed, so a seed can give other text than without drafts.
 gfx1151 `production` and `fast` on both GPUs do this. gfx1100 `production` and
 `strict` draw from the exact logits. These requests check chains, not trees.
 
+**Several requests** run at once: four by default, and up to eight with
+`--max-active-requests`. Each has its own K/V rows (53 KB per token of context)
+and, with DFlash, its own draft cache. They divide the sixteen rows of one
+draft pass and one INT8 check, so each drafts a chain of up to seven tokens for
+two requests, three for four and one for eight. Without drafts, every request
+gets the bits that it gets alone. On Strix Halo one, two, four and eight code
+requests reach 46, 67, 91 and 94 tok/s with drafts and 15, 26, 42 and 62
+without ([single runs](../../benchmarks/experiments/2027-01-01-glimmer-shared-checks-tloiKQfzYuXR.md)).
+SoloSpec still serves one request at a time. A request that finds no memory for
+its conversation waits for the others.
+
 With a matching DFlash2 selector and automatic depth, the INT8 verifier can
 check a 16-row tree. Setting `speculative_candidate_budget` instead fixes the
 depth and disables branching. See the
