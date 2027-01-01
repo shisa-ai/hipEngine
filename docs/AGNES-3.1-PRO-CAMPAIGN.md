@@ -72,6 +72,12 @@ Freeze trunk, tokenizer, hash function, KV precision, prompt token IDs, chunking
 - **Speed:** repeat paired cold and warm runs at short, 32K, 128K and near-256K lengths. Document and verify cache state. Measure physical reads, page faults, unique rows/pages, CPU decode and staging stalls, first-token latency, prompt throughput, decode latency distribution and memory peaks. Sixteen separate 4 KiB reads per token would touch 16 GiB over 256K before reuse or straddling. Logical bytes alone cannot predict SSD time.
 - **Decision:** compare mmap first, then isolate row coalescing, chunk prefetch and direct reads on finalists. Report variation and quality by workload. Prefer the fastest quality-preserving option within budget; retain BF16 if compression buys no useful time or capacity. Retest the winner with the final KV, vision and draft combination.
 
+## First drafter to test
+
+Use [Dyluhn/Agnes-3.1-Pro-DFlash2](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) independently of the Radiance pack. The author reports fine-tuning Flash-Next DFlash2 on Agnes-generated examples, not just remapping layers. Budget 1.12 GiB for the standalone BF16 weights before cache and workspace. The author also reports no native MTP tensors in Agnes; check the source tensor index rather than relying on its config.
+
+Preserve the [draft config](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2/blob/main/config.json) in conversion: take the unweighted mean of all four residual streams at logical layers `[5, 15, 33, 43, 53]` of 56, even when weights are shared. Block size 8 allows up to seven proposals. The drafter supports 262,144 positions but attends over only 2,048 tokens. Measure acceptance and wall time separately on long-document questions that depend on earlier context.
+
 ## Execution checklist
 
 - [ ] Verify source and geometry, capture reference tensors and establish llama.cpp controls. Compare the same GGUF where supported; mark cross-quant comparisons separately.
