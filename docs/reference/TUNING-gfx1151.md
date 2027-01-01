@@ -143,6 +143,11 @@ What did not carry over, or not pay:
 - A [price per draft measured on the model](../../benchmarks/experiments/2027-01-01-screened-head-flash-next-ynzV4TNZamHQ.md) changed nothing beyond the spread of two runs.
 - [Checking unchanged host state less often](../../benchmarks/experiments/2027-01-01-qwen4-unchanged-rows-om6XDvdDxko6.md) saved 0.3% at most.
 
+Where this leaves us against other engines, on [the same files and without drafts](../../benchmarks/experiments/2027-01-01-engines-same-files-aDbpVXHpVTS0.md):
+for one request hipEngine leads on four of five models, and Gufo on Inkling 2. At four requests
+llama.cpp leads on four of five by 5 to 40%. Much of that is its first token: it reads
+short prompts of several requests together.
+
 When transferring a change, confirm which kernels and replay path actually ran
 through `hipengine serve` or `LLM.generate()`. Compare whole requests at the
 intended concurrency and on both sides of dispatch thresholds. Follow the
