@@ -1076,7 +1076,7 @@ class NemochonkGenerator:
             "emitted_tokens": 0,
             "depth_histogram": {},
             "requested_budget": controller.max_depth,
-            "candidate_budget": controller.max_depth,
+            "candidate_budget": max(controller.max_depth, controller.confident_depth),
         }
         self.last_mtp_stats = None
         stride = self.spec.hidden_size * 2
@@ -1110,15 +1110,17 @@ class NemochonkGenerator:
             ended = answer_end(request, generated, self.tokenizer.eos_id, phase="decode")
             return token_id
 
-        def head_reads(tokens: Sequence[int], hidden_ptr: int, start_pos: int) -> tuple[int, int]:
-            """The head's next draft after these tokens, and its hidden row there."""
+        def head_reads(tokens: Sequence[int], hidden_ptr: int, start_pos: int) -> tuple[int, int, float | None]:
+            """The head's next draft after these tokens, its hidden row there, and how likely it holds the draft."""
 
             stats["mtp_forwards"] += 1
             logits_ptr, output = mtp_runner.forward_device(
                 tokens, target_hidden_ptr=hidden_ptr, start_pos=start_pos, compute_logits=True, return_hidden=True)
             if not logits_ptr or not output:
                 raise RuntimeError("NemoChonk MTP returned no draft logits or hidden rows")
-            return int(mtp_runner.argmax_logits(logits_ptr, 1)[0]), output + (len(tokens) - 1) * stride
+            token_id = int(mtp_runner.argmax_logits(logits_ptr, 1)[0])
+            chances = mtp_runner.draft_probabilities(1) if controller.confident_depth else None
+            return token_id, output + (len(tokens) - 1) * stride, None if chances is None else chances[0]
 
         prompt_hidden = _prompt_hidden_rows(self, runner, len(prompt_ids), runner.runtime.malloc)
         try:
@@ -1128,7 +1130,7 @@ class NemochonkGenerator:
             if ended is None:
                 at = len(prompt_ids) - 1
                 mtp_runner.set_draft_prior(runner.row_scores(logits_ptr, 0))
-                draft, draft_hidden = head_reads((root,), prompt_hidden.row(at), at)
+                draft, draft_hidden, chain = head_reads((root,), prompt_hidden.row(at), at)
         finally:
             runner.runtime.free(prompt_hidden.ptr)
         while ended is None:
@@ -1137,13 +1139,18 @@ class NemochonkGenerator:
             if mtp_runner.position != at:
                 raise RuntimeError(f"NemoChonk MTP position {mtp_runner.position} drifted from target {at}")
             remaining = request.max_tokens - len(generated)
-            depth = max(1, min(controller.depth, remaining))
+            depth = max(1, min(controller.depth if chain is None else controller.confident_depth, remaining))
             # An explicit depth holds for copies too.
             limit = min(_COPIED_DRAFTS, remaining) if controller.confident_depth else depth
             copied = copies.propose(generated, limit, first=draft)
             candidates = list(copied) or [draft]
-            while not copied and len(candidates) < depth:
-                draft, draft_hidden = head_reads(candidates[-1:], draft_hidden, at + len(candidates) - 1)
+            while not copied and len(candidates) < depth and (
+                    chain is None or _CHAIN.goes_on(chain, len(candidates))):
+                draft, draft_hidden, chance = head_reads(candidates[-1:], draft_hidden, at + len(candidates) - 1)
+                if chain is not None:
+                    chain *= 1.0 if chance is None else chance
+                    if not _CHAIN.keeps(chain):
+                        break
                 candidates.append(draft)
             budget = len(candidates)
             stats["iterations"] += 1
@@ -1186,11 +1193,11 @@ class NemochonkGenerator:
             else:
                 stats["bonus_tokens"] += 1
             runner.position = at + accepted + 1
-            # The head has read all its drafts but the last, and nothing of a copy.
+            # The head has read at least all its drafts but the last, and nothing of a copy.
             read = 0 if copied else min(accepted, budget - 1)
             mtp_runner.trim(at + read)
             mtp_runner.set_draft_prior(runner.row_scores(logits_ptr, accepted))
-            draft, draft_hidden = head_reads(
+            draft, draft_hidden, chain = head_reads(
                 (*candidates[read:accepted], root), hidden_ptr + read * stride, at + read)
         text = self._decode_generated(generated, ended)
         stats["emitted_tokens"] = len(generated)

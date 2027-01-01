@@ -1577,8 +1577,9 @@ def test_engine_ends_one_of_two_overlapping_requests_and_uses_its_slot_again(
         generator.close()
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.8])
-def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, temperature: float):
+def test_drafts_go_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, temperature: float, direct: bool):
     """Any mix of depths gives the tokens of the fixed one, and an explicit depth stays."""
     from hipengine.generation import nemochonk
     from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
@@ -1613,10 +1614,16 @@ def test_engine_drafts_as_deep_as_the_head_is_sure(tmp_path: Path, monkeypatch, 
         )
         generator.speculative_candidate_budget = 3
         generator.speculative_candidate_budget_is_default = default
+        request = GenerationRequest(
+            prompts=((5, 9, 13, 2, 7),), max_tokens=40, temperature=temperature, top_p=1.0, seed=3, ignore_eos=True)
+        if direct:
+            try:
+                output = generator.generate_speculative_mtp_detailed(request)[0]
+                return output.generated_token_ids, generator.last_mtp_stats["depth_histogram"]
+            finally:
+                generator.close()
         adapter = SubmitPollTextGenerator(generator, capacity=1, config=EngineLoopConfig(max_active_requests=1))
         try:
-            request = GenerationRequest(
-                prompts=((5, 9, 13, 2, 7),), max_tokens=40, temperature=temperature, top_p=1.0, seed=3, ignore_eos=True)
             submission = adapter.submit_speculative_detailed(request)
             for _ in range(2000):
                 if adapter.generation_complete(submission):
