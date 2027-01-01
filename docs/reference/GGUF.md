@@ -1016,7 +1016,7 @@ Implemented target:
 
 Validation result: `tests/test_live_qwen35_gguf_full_attention_gpu.py` compares the
 first full-attention layer against the old CPU bridge over two prompt positions
-and asserts hidden tolerance, lm-head top-1 agreement, and KL <= 0.05. The public
+and checked hidden tolerance and the old lm-head top-1/KL thresholds. The public
 E2E oracle still passes repeat=2 (`" 1.\n\n"`, IDs `[220, 16, 13, 271]`, no
 `torch` import). `rocprofv3 --kernel-trace` over `LLM.generate(max_tokens=1)`
 shows 18 launches each of `qwen35_split_qgate_bf16_kernel`, `bf16_to_f32_kernel`,
@@ -1054,7 +1054,7 @@ Implemented target:
 Validation result: the threshold sweep with `attn_aotriton_min_tokens=3` selected
 `native_sequential` for rows 1/2 and `aotriton_v3` for rows 4. The layer oracle
 compares the final prefill row for layer 3 against the old CPU bridge and checks
-hidden tolerance, lm-head top-1 agreement, and KL <= 0.05. The P0 public E2E
+hidden tolerance and the historical lm-head top-1/KL thresholds. The P0 public E2E
 oracle still passes repeat=2 (`" 1.\n\n"`, IDs `[220, 16, 13, 271]`, no `torch`
 import). `rocprofv3 --kernel-trace` over an eligible rows=4 layer prefill shows
 `attn_fwd` plus the expected GGUF multi-position q/k norm+RoPE, BF16 prompt-KV
@@ -2355,10 +2355,10 @@ IDs are stable for `WORKLOG.md` and commit messages.
 | P10.D4 | Decode-only Q4T16 fused-K micro-batch (write 2 tokens per launch when capture allows) | ~0 | +5 to +10 | small scratch | M | pending | | | hipGraph 2-step replay extension; needs P9.E3 graph bucket update |
 | P10.D5 | Drop `f32_to_bf16` casts already folded for `ssm_out` (P9.D14) into other narrow surfaces (router logits, lm-head) | ~0 | +1 to +3 | 0 | S | pending | | | mirror P9.D14 |
 | **Wave 4 — stretch moonshots (only if Wave 1–3 still short of target)** | | | | | | | | | |
-| P10.E1 | INT8 activation quant for Q8_0 dense path (`W8A8` WMMA INT32 accum) | +200 to +400 | ~0 | 0 | L (correctness-gated by P9.E2) | research | | | RDNA3 has `v_wmma_i32_16x16x16_iu8` at `2×` BF16 rate; deliberately deferred in P9 "not doing" list |
-| P10.E2 | Replace Q4_K dequant in K-loop with on-chip `scale/min` LUT precomputed once per workgroup | +50 to +150 | +2 to +5 | small LDS | M | research (P9.D8 d-scale shared cache regressed Q8 decode −7.6%; needs different design) | | | parent kernel R&D; do not retry without parent workspace win |
+| P10.E1 | INT8 activation quant for Q8_0 dense path (`W8A8` WMMA INT32 accum) | +200 to +400 | ~0 | 0 | L (check activation quantization and model quality) | research | | | RDNA3 has `v_wmma_i32_16x16x16_iu8` at `2×` BF16 rate; deliberately deferred in P9 "not doing" list |
+| P10.E2 | Replace Q4_K dequant in K-loop with on-chip `scale/min` LUT precomputed once per workgroup | +50 to +150 | +2 to +5 | small LDS | M | research (P9.D8 d-scale shared cache regressed Q8 decode −7.6%; needs different design) | | | check whether the parent workspace cost still dominates before retrying |
 | P10.E3 | rocBLAS / hipBLASLt for Q8_0 dense BF16 GEMM after on-the-fly dequant | +50 to +150 | ~0 | +1 GiB transient | L (adds runtime dep behind extra) | research | | | llama.cpp HIP uses rocBLAS for dense GEMM; would add `roc::rocblas` runtime link |
-| P10.E4 | Lossy MoE expert path with sticky hot-expert cache (top-N pre-decode of expert weights) | +100 to +200 | +5 to +10 | +1 to +2 GiB | L (gate on KL drift) | research | | | parent workspace evidence required first |
+| P10.E4 | Lossy MoE expert path with sticky hot-expert cache (top-N pre-decode of expert weights) | +100 to +200 | +5 to +10 | +1 to +2 GiB | L (check gold-text likelihood and tasks) | research | | | parent workspace evidence required first |
 
 #### Wave 1 “if everything hits the low end” math
 
@@ -3005,7 +3005,7 @@ starting point and swap the inner K-loop dequant for the T16 layout:
 **Acceptance per kernel.**
 
 1. Standalone CPU-reference fixture under `tests/test_gguf_q*_t16_wmma_prefill.py`.
-   Same KL `≤ 0.05` / top-1 `≥ 90%` policy.
+   Apply the [operator class bound](../EXECUTION-PROFILES.md#41-operator-gate-before-ranking-a-kernel).
 2. `rocprofv3 --kernel-trace` smoke verifies the new kernel symbol launches
    under the expected name and old `gguf_q*_t16_*gemv_*` bucket drops to
    `<= 5 ms` per layer at 512/0.
@@ -3114,13 +3114,15 @@ not the hot path.
 
 ### P10.8 — Sequencing and acceptance
 
-1. **P10.B1** (one-line dispatch fix, `XS`). Bench + rocprof + KL gate. Land.
+These waves and targets describe the May plan, not a required order for new work.
+
+1. **P10.B1** (one-line dispatch fix, `XS`). Benchmark, trace and check operator accuracy.
 2. **P10.B2 / B3 / B4** in parallel where staffing allows. Each lands its
    own correctness fixture, rocprof smoke, and contributes a column to a
    single retained 512/0 + 512/128 acceptance artifact after all four
    ship. **Do not retain partial Wave 1 perf rows** — they confuse the
    roadmap. Use `status=diagnostic` until Wave 1 closes.
-3. **P10.B5 + P10.B6 acceptance.** P9.E2 KL/top-1 must pass with
+3. **P10.B5 + P10.B6 acceptance.** Verify actual routing with
    `effective_wmma_prefill=true` and `effective_gemv_decode=true`. The
    accepted artifact replaces the current `2026-05-20-hipengine-qwen36-35b-a3b-q4km-p9_d18-splitk-gqa-gate.json`
    row in `benchmarks/README.md`.
@@ -3128,16 +3130,14 @@ not the hot path.
    only until the closeout artifact lands.
 5. **Wave 3 (P10.D)** drives decode to ≥120. Each retained row updates the
    same rollup.
-6. **Wave 4 (P10.E)** triggers only if Wave 1–3 closes short. Open a fresh
-  research task in `WORKLOG.md` first; do not let moonshots run in parallel
-  with the deterministic levers.
+6. **Wave 4 (P10.E)** covered higher-cost alternatives if Waves 1–3 fell short.
 
 ### Performance gates
 
 | Gate | Target | Where it lives |
 | --- | --- | --- |
 | P10.B1 Q4T16 WMMA prefill dispatched | rocprof shows `gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_*` on Q4 selected at 512/0 | rocprof CSV + dispatch test |
-| P10.B5 P9.E2 effective fastpath gate | `effective_wmma_prefill=true` + `effective_gemv_decode=true`, KL `≤ 0.05`, top-1 `≥ 90%` over 3 runs | `scripts/qwen35_gguf_p9_e2e_correctness.py` |
+| P10.B5 P9.E2 fastpath screen | Check `effective_wmma_prefill=true` and `effective_gemv_decode=true` in the capture, require finite repeatable outputs, report drift | `scripts/qwen35_gguf_p9_e2e_correctness.py` |
 | P10.B6 Wave 1 closeout | 512/0 ≥ 1500 tok/s and 512/128 decode ≥ 95 tok/s in one accepted artifact | `benchmarks/results/` + rollup |
 | P10.C closeout | 512/0 ≥ 2500 tok/s and 512/128 decode ≥ 95 tok/s | same |
 | P10.D closeout | 512/128 decode ≥ 120 tok/s, 512/0 prefill ≥ 2500 tok/s | same |
@@ -3145,8 +3145,8 @@ not the hot path.
 
 ### Correctness gates
 
-Identical to P9: KL `≤ 0.05` and top-1 `≥ 90%` vs the cpu-reference oracle for
-every new kernel, plus the full P9.E2 KL gate before promotion. Each new
+Use [operator and model checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+P9.E2 compares free-running paths and cannot certify model quality. Each new
 kernel ships with a CPU-reference fixture (extend
 `tests/test_gguf_q*_wmma_prefill.py` pattern) and a rocprof smoke.
 

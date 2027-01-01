@@ -232,7 +232,7 @@ What T1 buys (simpler **and** faster):
   scalar per-row path chosen to match AR's rows==1 numerics.
 - Free to fp32-accumulate / reorder for speed; no matching legacy rounding.
 - Free to fuse aggressively (rotate+GEMV+silu+GEMV+combine) without per-stage
-  bit-reproduction — only the *fused* output must clear the KL gate.
+  bit-reproduction. Check the fused operator against its reference and the model against gold.
 
 T1 costs: the legacy per-row path's exact token stream can shift, so any goldens/fixtures pinned to legacy outputs regenerate, and AR is
 re-baselined through the new kernel (must be ≥ current AR tok/s).
@@ -267,7 +267,7 @@ MTP/DFlash economics (those need the PARO+MTP target or a matching DFlash
 drafter). Two ways to use GGUF anyway:
 
 1. **Prototype substrate (recommended).** Build + validate the fused-FFN
-   *architecture* (T1 row-invariance, KL gate, on-chip intermediate, launch-count
+   *architecture* (T1 row-invariance, operator check, on-chip intermediate, launch-count
    and kernel-time mechanics) on the **GGUF AR decode** path first, where it is
    simplest and independently valuable (faster GGUF decode is a real product
    win). Then port the proven structure to PARO, adding PARO rotation as the

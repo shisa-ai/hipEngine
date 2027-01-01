@@ -80,7 +80,7 @@ def test_p9_e2e_metric_gate_accepts_small_logit_drift_and_deterministic_tail() -
     assert result["worst_top1_agreement"] >= 0.90
 
 
-def test_p9_e2e_metric_gate_fails_loudly_on_reduction_order_drift() -> None:
+def test_p9_drift_is_not_a_capture_failure_or_quality_claim() -> None:
     reference = _run(
         [0, 1, 2, 3],
         np.array(
@@ -117,10 +117,28 @@ def test_p9_e2e_metric_gate_fails_loudly_on_reduction_order_drift() -> None:
         finite_final_logits_required=True,
     )
 
-    assert not result["passed"]
-    assert result["worst_top1_agreement"] == pytest.approx(0.0)
-    assert result["worst_kl_mean"] > 0.05
-    assert any("drift exceeds threshold" in error for error in result["errors"])
+    assert result['passed'] and not result['promotion_qualified']
+    assert result['worst_top1_agreement'] == pytest.approx(0.0)
+    assert result['worst_kl_mean'] > 0.05
+    assert not any(r['legacy_envelope_passed'] for r in result['per_repeat'])
+
+
+@pytest.mark.parametrize('fault', ['one', 'logits', 'nan', 'length'])
+def test_p9_needs_complete_identical_finite_repeats(fault):
+    reference = _run([0, 0], np.array([[2, 1], [2, 1]]))
+    other = _run([0, 0], reference.logits.copy())
+    if fault == 'logits':
+        other.logits[0, 0] += 0.001
+    elif fault == 'nan':
+        other.logits[0, 1] = np.nan
+    elif fault == 'length':
+        other.generated_token_ids.pop()
+    result = p9_gate.evaluate_candidate_repeats(
+        reference=reference, candidates=[reference] if fault == 'one' else [reference, other, reference],
+        kl_threshold=0.05, top1_threshold=0.90, deterministic_tail_required=True,
+        finite_final_logits_required=True)
+    assert not result['passed']
+    assert result['status'] == ('screen' if fault == 'one' else 'failed')
 
 
 def test_p9_e2e_metric_gate_fails_when_candidate_tail_is_not_deterministic() -> None:

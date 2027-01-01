@@ -302,7 +302,7 @@ Conclusions:
 
 1. **Small N=512 shapes may underutilize WMMA.** K/V projection shapes have only 32 output tiles; launch overhead and occupancy may dominate. If v1 underperforms here, leave K/V on naive or add a specialized 16×32 / multi-N tile.
 2. **Input reuse across N tiles is not perfect in v1.** The 16×K input slab is reread by every N tile. This is acceptable because weights dominate, but a persistent CTA design could stage input more efficiently if profiling shows input bandwidth matters.
-3. **BF16 store rounding must match tolerance gates.** Exact bitwise identity to the naive FP32 accumulation order is not expected; use KL/top-1 gate, not bit-equality, for WMMA.
+3. **Check BF16 store rounding.** Compare WMMA with a float64 reference using [the arithmetic class bound](../EXECUTION-PROFILES.md). Do not expect bitwise identity to a different FP32 accumulation order.
 4. **R3.4 is necessary but insufficient.** Even 30% BW projects cycle wall to `~49 ms`; prompt-3 still needs verifier/topology work. Do not over-claim.
 
 ## R3.4 work order

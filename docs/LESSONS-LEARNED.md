@@ -715,8 +715,8 @@ Retained rows need cheap sanity gates:
   `proof_of_life_native.py --swap-moe` now runs an `n_ctx=128`
   HF-PARO-vs-native smoke that reports mean KL, top-1 agreement, PPL, and the
   first layer whose hidden state drifts. After the RMSNorm and RoPE fixes the
-  retained smoke is KL `0.001944` / top-1 `95.24%`; the default gate is
-  tightened to KL `<=0.05` and top-1 `>=0.90`.
+  retained smoke measured KL `0.001944` / top-1 `95.24%`. The limits used then
+  are historical; see [the current checks](EXECUTION-PROFILES.md).
 - model-specific normalization semantics before native-layer promotion:
   Qwen3.5 normal RMSNorm stores an offset parameter and applies
   `norm(x) * (1 + weight)`, while the gated linear-attention norm uses a direct

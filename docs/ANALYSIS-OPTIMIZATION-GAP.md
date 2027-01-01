@@ -288,6 +288,9 @@ rule told it to stop and escalate the gate question instead.
 
 ## 6. Recommended changes
 
+These recommendations predate the December 11 rewrite. In particular, the
+round-off and hair-trigger procedures below are no longer promotion criteria.
+
 ### Qwen4-35B-A3B, in order
 
 1. **Run the gate the document already defines on the existing fast
