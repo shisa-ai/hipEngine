@@ -9,12 +9,12 @@ its GGUF artifact with the embedded chat template rendered directly. See the
 [server setup](../API.md#muse-glimmer-15) for launch and vision commands. With
 the projector loaded, [any message can hold images](../API.md#images-in-a-conversation).
 
-## Greedy DFlash on gfx1100 and gfx1151
+## DFlash on gfx1100 and gfx1151
 
-Greedy DFlash can check its drafts with INT8 activations. `production`, the
-default, does so on gfx1100. On gfx1151 it checks them with the arithmetic of
-ordinary decode, and `execution_profile="fast"` selects the INT8 verifier.
-`strict` always keeps the exact arithmetic. Attach a matching `draft_model` with
+DFlash can check its drafts with INT8 activations. `production`, the default,
+and `fast` do so on both GPUs, except that gfx1100 `production` checks requests
+that sample or use penalties with the arithmetic of ordinary decode. `strict`
+always keeps that exact arithmetic. Attach a matching `draft_model` with
 `speculative_provider="dflash"` and call `LLM.generate_speculative_detailed`.
 Look for `muse_glimmer_dflash_uniform_int8` in
 `telemetry.decode_state.execution_path`. For a plain decoding control,
@@ -25,9 +25,15 @@ constructing `LLM`. Otherwise the loader can find a drafter beside the target.
 decode. It quantizes activations for projections whose Q4_K scales and minimums
 are uniform within each block. The verifier, prefill and ordinary decode share
 one copy of each weight. Only the prompt remains reusable after INT8
-verification. Ordinary generation, sampling and logit processing keep their
-usual target arithmetic. If no target projection qualifies, DFlash uses exact
-verification and reports the reason in `telemetry.diagnostics['verify_fallback']`.
+verification. Ordinary generation keeps its usual target arithmetic. If no
+target projection qualifies, DFlash uses exact verification and reports the
+reason in `telemetry.diagnostics['verify_fallback']`.
+
+**Drafted requests that sample or use penalties** choose their verifier on their
+own. With INT8 checks, every token is drawn from the target's INT8 logits with
+the request's own seed, so a seed can give other text than without drafts.
+gfx1151 `production` and `fast` on both GPUs do this. gfx1100 `production` and
+`strict` draw from the exact logits. These requests check chains, not trees.
 
 With a matching DFlash2 selector and automatic depth, the INT8 verifier can
 check a 16-row tree. Setting `speculative_candidate_budget` instead fixes the
@@ -42,6 +48,31 @@ across attention mode changes. On gfx1151, ordinary decode can share that
 queue without skipping the tree warmup. Chains still use HIP. Check per-request
 launch counts and any fallback in `telemetry.diagnostics['verify_graph']`.
 Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph` to keep HIP replay.
+
+### gfx1151 production gate
+
+INT8 checks became the gfx1151 `production` default on 2027-01-01, for greedy
+and sampled requests. The gate ran the `fast` plan of `931b96c3c`, which selects
+the same verifier, on a Radeon 8060S with the UD-Q4_K_XL target and the
+Q4_K_M DFlash2 drafter.
+
+- **Likelihood against `strict`:** mean ΔNLL -0.0023 ± 0.0025 over 10,335 tokens
+  in 52 texts (limit 0.005). The worst category, mixed Japanese and English, is
+  +0.0034 (limit 0.02). Retrieval 16/16 for both, three identical repeats.
+- **Task battery** (`scripts/model_evals.py`, low reasoning, one request at a
+  time, drafts on, prefix cache off). Sampling used temperature 0.7, top-p 0.95
+  and seed 1. No task lost more than its limit of one item:
+
+| Requests | Checks | Tools | Code | Math | Instructions | All | Output tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | INT8 | 73/76 | 38/40 | 69/72 | 51/56 | 231/244 | 38.1 |
+| Greedy | `strict` | 74/76 | 38/40 | 68/72 | 49/56 | 229/244 | 18.4 |
+| Sampled | INT8 | 75/76 | 38/40 | 68/72 | 52/56 | 233/244 | 32.7 |
+| Sampled | `strict` | 74/76 | 38/40 | 69/72 | 50/56 | 231/244 | 17.3 |
+
+The rates cover whole requests, prompts included, and are not release benchmarks.
+gfx1100 passed the same gate with [greedy requests](../campaigns/GFX1100-GLIMMER-CITRI.md#production-promotion-gate)
+only.
 
 ## Reasoning controls
 

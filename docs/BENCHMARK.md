@@ -94,6 +94,18 @@ procedure and environment/version capture, follow
 [`reference/BENCHMARK-REFRESH-CHECKLIST.md`](reference/BENCHMARK-REFRESH-CHECKLIST.md).
 See also [`campaigns/BENCHMARK-FRESHNESS.md`](campaigns/BENCHMARK-FRESHNESS.md).
 
+A record must name a commit that others can fetch, and a rebase or amend replaces
+commits. Run `python3 scripts/commit_refs.py install-hooks` once per clone:
+
+- **After a rebase or amend**, `post-rewrite` replaces the old hashes in
+  `benchmarks/`, `docs/` and `TODO.md` and regenerates the tables. Commit the edits.
+- **Before a push**, `pre-push` stops records that name an unpublished commit.
+  `commit_refs.py fix` finds the replacement in the clone that rebased. Elsewhere,
+  name it: `commit_refs.py fix OLD=NEW`.
+
+If the rebase also changed code that a row depends on, the record lists it in
+`rebased_paths` and the row reads `REFRESH` or `REVIEW` until it is measured again.
+
 Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and
 only when the lead asks.
 

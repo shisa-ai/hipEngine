@@ -26,7 +26,7 @@
  },
  "device": "0",
  "gpu": "AMD Radeon Pro W7900",
- "commit": "af102907f6ff3fe0fef307ff6a371a603dcf70df",
+ "commit": "9c738dfdc35379a85c7561a194aba139b595b852",
  "dirty": false,
  "models": {
   "q4": {

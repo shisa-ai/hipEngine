@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-31-gfx1151-qwen4-concurrency",
+  "artifact": "benchmarks/results/2026-12-31-gfx1151-qwen4-concurrency/measurements.json",
+  "benchmark": "serving-concurrency",
+  "host": "gfx1151",
+  "model": "Qwen4-35B-A3B",
+  "family": "qwen4",
+  "quant": "GGUF UD-Q4_K_XL",
+  "mode": "plain and DFlash2",
+  "measured_at": "2026-12-31",
+  "commit": "f0f1e53446cd5a5fd58726d42ea0e68bdcaf87f0",
+  "release": "unreleased",
+  "workload": {
+    "pattern": "steady",
+    "kind": "mixed",
+    "in_flight": [1, 2, 3, 4, 5, 6, 7, 8, 16],
+    "context": 8192,
+    "output_tokens": 192,
+    "prefix_cache": "off",
+    "temperature": 0,
+    "repeats_per_category": 3
+  },
+  "results": {
+    "hipengine_best_median_tok_s": [96.0, 104.87, 111.42, 115.08, 121.89, 121.62, 125.82, 126.05, 145.28],
+    "llamacpp_best_median_tok_s": [41.63, 44.55, 40.34, 49.68, 48.83, 46.16, 53.44, 51.5, 81.52]
+  },
+  "refresh_paths": ["hipengine/**/qwen4*", "hipengine/**/dflash2*", "hipengine/serving/**", "scripts/load_bench.py", "benchmarks/prompts/load-v1.json"],
+  "review_paths": ["hipengine/kernels/hip_gfx1151/**", "hipengine/runtime/**", "hipengine/generation/**"],
+  "notes": "The artifact lists each server and client command under runs. Compare the higher median of the two modes per engine and request count."
+}

@@ -1,8 +1,8 @@
 """Live tier: Muse Glimmer 1.5 DFlash2 exactness, acceptance, and public surface.
 
 Requires ROCm + the local 1.5 target/draft artifacts. Exact verification must
-match true AR token-for-token. Fast greedy tests check the INT8 path, repeated
-outputs, cache isolation and the return to exact target draws.
+match true AR token-for-token. Fast tests check the INT8 path, repeated
+outputs, draws against one-row INT8 passes, and cache isolation.
 """
 
 from __future__ import annotations
@@ -410,8 +410,6 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
 
     if not TARGET.is_file() or not DRAFT.is_file():
         pytest.skip('requires local Glimmer 1.5 target and draft')
-    if profile == 'production' and hip_test_target_arch != 'gfx1100':
-        pytest.skip('production verifies exactly on this GPU')
     monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
     with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile=profile,
                      speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
@@ -612,12 +610,18 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
         features.clear()
         fused.clear()
         sample = SamplingParams(temperature=.7, seed=31, top_k=10, max_tokens=12)
-        ar, = llm.generate_detailed([ids], sample)
         spec, = llm.generate_speculative_detailed([ids], sample)
-        assert ar.generated_token_ids == spec.generated_token_ids
-        assert 'target_draws' in spec.telemetry.decode_state.execution_path
-        assert not injections and not features and not fused
+        path = spec.telemetry.decode_state.execution_path
+        if gen.sampled_verify_variant:
+            assert 'uniform_int8' in path and features and not injections
+            assert tuple(session.history) == ids
+        else:
+            ar, = llm.generate_detailed([ids], sample)
+            assert ar.generated_token_ids == spec.generated_token_ids
+            assert 'target_draws' in path
+            assert not injections and not features and not fused
         assert native.launches == cold.launches
+        fused.clear()
 
         # The two drafts see the same injected KV. Compare selector scores,
         # not just the tokens that survive target verification.
@@ -662,6 +666,59 @@ def test_integer_verifier_shares_resident_tiles_and_isolates_generated_kv(
     assert native.closed and context.closed and not context.children
 
 
+def _draws_one_by_one(gen, request):
+    """What INT8 rows give one at a time, without any draft."""
+    from hipengine.generation.sampling import row_sampling_state, select_token
+
+    session, ids = gen._ensure_session(), request.prompt_token_ids(0, gen.tokenize)
+    state, stops, out = row_sampling_state(request, ids), gen.stop_ids(request), []
+    with session.uniform_verification(gen.sampled_verify_variant):
+        row = session.prefill(ids)
+        while True:
+            out.append(int(select_token(row, request, state).token_id))
+            if out[-1] in stops or len(out) == request.max_tokens:
+                break
+            row = session.verify_with_taps([out[-1]], ())[0][0]
+    session.truncate(len(ids))
+    return tuple(out)
+
+
+def test_int8_draws_match_one_row_passes(hip_test_target_arch):
+    from contextlib import closing
+    from hipengine import LLM
+
+    if not TARGET.is_file() or not DRAFT.is_file():
+        pytest.skip('requires local Glimmer 1.5 target and draft')
+    with closing(LLM(str(TARGET), backend=f'hip_{hip_test_target_arch}', execution_profile='fast',
+                     speculative_provider='dflash', draft_model=str(DRAFT), max_sequence_length=2048)) as llm:
+        gen = llm._get_text_generator()
+        provider, session = gen._speculative_provider, gen._ensure_session()
+        sampled = replace(_request(PROMPT, 24), temperature=.8, top_p=.95, top_k=40, min_p=.02, seed=42,
+                          repetition_penalty=1.1, presence_penalty=.3)
+        source = ' '.join(f'item_{i:03d}' for i in range(40))
+        copied = replace(_request(f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n', 48),
+                         temperature=.3, seed=5)
+        plain, = gen.generate_detailed(sampled)
+        seen = []
+        # Penalties alone, a lone last token, and no room for a full tile.
+        long = tuple(gen.tokenize('The river runs past the mill and under the old bridge. ' * 200))[:2048 - 21]
+        for request in (sampled, replace(sampled, seed=7), copied, replace(sampled, temperature=0.),
+                        replace(sampled, max_tokens=2), replace(sampled, prompts=(long,), max_tokens=20)):
+            want = _draws_one_by_one(gen, request)
+            for _ in range(1 if seen else 2):  # The second request reuses the prompt.
+                got, = gen.generate_speculative_detailed(request)
+                assert got.generated_token_ids == want
+                assert 'uniform_int8' in got.telemetry.decode_state.execution_path
+                assert session.history.size == got.prompt_tokens and session._int8_verify is None
+            seen.append(want)
+        stop = next(t for i, t in enumerate(seen[0]) if i > 5 and t not in seen[0][:i])
+        ended, = gen.generate_speculative_detailed(replace(sampled, stop_token_ids=(stop,)))
+        assert ended.finish_details.reason == 'stop' and ended.generated_token_ids == seen[0][:seen[0].index(stop) + 1]
+        assert len(set(seen)) == 6 and provider.counters.lookup_accepted and provider.counters.accepted
+        # An ordinary request must not continue from INT8 rows.
+        assert gen.generate_detailed(sampled)[0].generated_token_ids == plain.generated_token_ids
+
+
 @pytest.mark.parametrize('profile', ['production', 'fast'])
 def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch, profile):
     from contextlib import closing
@@ -678,8 +735,7 @@ def test_public_candidate_budget_fixes_copy_and_draft_width(hip_test_target_arch
         prompt = f'Repeat the following sequence verbatim:\n{source}\n\nSequence:\n'
         params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True)
         out, = llm.generate_speculative_detailed([prompt], params)
-        integer = profile == 'fast' or hip_test_target_arch == 'gfx1100'
-        assert ('uniform_int8' in out.telemetry.decode_state.execution_path) == integer
+        assert 'uniform_int8' in out.telemetry.decode_state.execution_path
         counts = out.telemetry.diagnostics['specdec2_mtp2']
         assert provider.counters.lookup_forwards and provider.counters.draft_forwards
         assert not provider.counters.tree_forwards

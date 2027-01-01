@@ -23,6 +23,21 @@ unnamed batches.
 
 ## Outstanding work
 
+### R0539 — One INT8 verifier scope for Muse Glimmer DFlash
+
+Owner: `hipengine/generation/muse_glimmer_gguf.py`.
+
+Scope: the `dflash_sampled_verify` plan scope, the `sampled` argument of
+`register_plans` and `sampled_verify_variant`. They exist because gfx1100
+`production` checks greedy drafts with INT8 and sampled ones exactly.
+
+Done when: gfx1100 passes the task battery with sampled requests, `fast` against
+`strict`, and its `production` plan uses INT8 for them; then
+`dflash_uniform_verify` decides for every request. Run `scripts/model_evals.py run`
+on each server with `--extra-body '{"speculative": true, "temperature": 0.7,
+"top_p": 0.95, "seed": 1}'`, then `scripts/model_evals.py compare`. If it fails,
+record the lost items here and keep the scope.
+
 ### R0537 — Keep chat permission controls explicit
 
 Owner: `hipengine/chat_cli.py`.

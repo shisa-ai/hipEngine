@@ -65,6 +65,8 @@ class Measurement:
     runtime: str = ''
     machine: str = ''
     mode: str = ''
+    # Paths a rebase changed between the tree that ran and the named commit.
+    rebased_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], source: Path | None = None) -> "Measurement":
@@ -112,6 +114,7 @@ class Measurement:
             runtime=str(raw.get('runtime', '')),
             machine=str(raw.get('machine', '')),
             mode=str(raw.get('mode', '')),
+            rebased_paths=tuple(raw.get('rebased_paths', ())),
         )
 
 
@@ -390,7 +393,7 @@ def classify(
         return StatusResult("HISTORICAL", "record is retained as historical evidence")
     if not measured_commit_known:
         return StatusResult("UNKNOWN", f"measured commit {record.commit} is unavailable in the evaluated history")
-    changed_set = set(changed)
+    changed_set = {*changed, *record.rebased_paths}
     dirty_set = set(dirty)
     # Qwen4's named implementation is not generic GDN.
     if record.family in {'qwen35', 'qwen35_paro', 'ornith'}:
@@ -427,7 +430,8 @@ def classify(
     dirty_review = tuple(sorted((*dirty_review, *(p for p in dirty_refresh if indirect(p)))))
     refresh = tuple(p for p in refresh if not indirect(p))
     dirty_refresh = tuple(p for p in dirty_refresh if not indirect(p))
-    if target_commit.startswith(record.commit) or record.commit.startswith(target_commit):
+    if not record.rebased_paths and (
+            target_commit.startswith(record.commit) or record.commit.startswith(target_commit)):
         if dirty_refresh:
             return StatusResult(
                 "REFRESH",
@@ -512,7 +516,8 @@ def evaluate(
                         raise ValueError(f'could not check ancestry of {commit} at {target}')
                 resolved[record.commit] = commit
             base = resolved[record.commit]
-            scope = (record.commit, record.host, record.family, record.historical, record.refresh_paths, record.review_paths)
+            scope = (record.commit, record.host, record.family, record.historical,
+                     record.refresh_paths, record.review_paths, record.rebased_paths)
             if scope in results:
                 rows.append(StatusRow(record, results[scope]))
                 continue

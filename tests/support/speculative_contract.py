@@ -437,12 +437,12 @@ class _MuseSession:
         tap_sink(np.zeros((len(ids), 1)), 0)
         return target_scores(self.history), None
 
-    def verify_with_taps(self, ids, layers):
+    def verify_with_taps(self, ids, layers, *, tap_destination=None):
         rows = target_rows(self.history, ids)
         self.history = np.concatenate([self.history, np.asarray(ids, dtype=np.int64)])
         return np.asarray(rows), np.zeros((len(ids), 1))
 
-    def verify_greedy_with_taps(self, ids, layers, tap_destination=None):
+    def verify_greedy_with_taps(self, ids, layers, *, tap_destination=None):
         rows, taps = self.verify_with_taps(ids, layers)
         return rows.argmax(axis=1), taps
 

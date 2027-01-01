@@ -107,6 +107,8 @@ class MuseGlimmerGGUFGenerator:
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
     uniform_verify_variant: str | None = None
+    #: The same verifier for drafted requests that sample or process logits.
+    sampled_verify_variant: str | None = None
     verify_fallback: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -428,7 +430,7 @@ class MuseGlimmerGGUFGenerator:
         # Only materialization knows whether any target projection can
         # consume INT8 activations. Keep ordinary drafting on other layouts.
         if loaded.compact_uniform and not any(w.spec.uniform_t16 for w in loaded.weights.values()):
-            self.uniform_verify_variant = None
+            self.uniform_verify_variant = self.sampled_verify_variant = None
             self.verify_fallback = 'no uniform Q4_K target projections; using exact verification'
         self._adopt_session(loaded, session, started)
         return session
@@ -770,10 +772,11 @@ def register_muse_glimmer_profiles() -> None:
     if not is_registered(KernelKey('hip_gfx1151', 'attention_decode', 'bf16', variant)):
         register_muse_glimmer_decode_attention_kernels()
     registered = registered_runtime_profile_keys()
-    # The integer verifier changes greedy sequences. Production and fast use
-    # it for raw greedy requests; strict preserves Glimmer's exact AR contract,
-    # and seeded target draws or requests with logit processing stay on target
-    # draws.
+    # The integer verifier changes sequences. Strict preserves Glimmer's exact
+    # AR contract. Requests that sample or process logits select it on their
+    # own: gfx1100 has run the model gate with greedy requests only, so its
+    # production draws stay exact until scripts/model_evals.py passes there with
+    # `--extra-body '{"temperature": ...}'`.
     from hipengine.kernels.hip_gfx1100.quant import gguf_t16_selected_gemv, gguf_q4_k_uniform
     from hipengine.quant.gguf_q4_k_uniform import UNIFORM_WMMA
 
@@ -783,12 +786,12 @@ def register_muse_glimmer_profiles() -> None:
         gguf_t16_selected_gemv.register_gguf_t16_selected_gemv_kernels()
 
     def bind_integer_verifier(generator, resolution):
-        generator.uniform_verify_variant = next(
-            item['selected_variant'] for item in resolution.manifest['selections']
-            if item['scope'] == 'dflash_uniform_verify'
-        )
+        chosen = {item['scope']: item['selected_variant'] for item in resolution.manifest['selections']}
+        generator.uniform_verify_variant = chosen['dflash_uniform_verify']
+        sampled = chosen['dflash_sampled_verify']
+        generator.sampled_verify_variant = None if sampled == exact else sampled
 
-    def register_plans(backend, factory, *, graphs, integer, resident_ar=False):
+    def register_plans(backend, factory, *, graphs, integer, sampled, resident_ar=False):
         identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
         for profile, graph in zip(('strict', 'production', 'fast'), graphs, strict=True):
             if RuntimeProfileKey(**identity, profile=profile) in registered:
@@ -803,6 +806,8 @@ def register_muse_glimmer_profiles() -> None:
             # layout, including for target draws on an integer verifier load.
             selections.extend((
                 VariantSelection('linear', 'dflash_uniform_verify', uniform, fallback, registry_quant=UNIFORM_WMMA),
+                VariantSelection('linear', 'dflash_sampled_verify', uniform if profile in sampled else exact,
+                                 fallback, registry_quant=UNIFORM_WMMA),
                 VariantSelection('linear', 'dflash_uniform_t16_verify', uniform, fallback, registry_quant=quant),
                 VariantSelection('linear', 'dflash_t16_verify', exact, fallback, registry_quant=quant),
             ))
@@ -812,9 +817,10 @@ def register_muse_glimmer_profiles() -> None:
             ))
 
     register_plans('hip_gfx1100', make_muse_glimmer_gguf_generator_gfx1100,
-                   graphs=('hipgraph', 'pm4_tree16', 'pm4_tree16'), integer=('production', 'fast'))
+                   graphs=('hipgraph', 'pm4_tree16', 'pm4_tree16'), integer=('production', 'fast'), sampled=('fast',))
     register_plans('hip_gfx1151', make_muse_glimmer_gguf_generator_gfx1151,
-                   graphs=('hipgraph', 'pm4_min32', 'pm4_min32_tree16'), integer=('fast',), resident_ar=True)
+                   graphs=('hipgraph', 'pm4_min32_tree16', 'pm4_min32_tree16'),
+                   integer=('production', 'fast'), sampled=('production', 'fast'), resident_ar=True)
 
 
 register_text_generator(

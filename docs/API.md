@@ -963,8 +963,9 @@ agent conversation, which repeats the earlier turns) prefills only the rest.
 Reuse resumes at the 1,024-token prefill-chunk boundary at or below the end of
 the shared prefix, so at most 1,023 cached tokens are recomputed, and the
 result is bit-identical to a fresh prefill when the reused rows were
-themselves prefilled. Rows written during decode are reused too; they hold the
-same tokens with decode arithmetic. Images are matched by their content.
+themselves prefilled. Rows written during ordinary decode are reused too; they
+hold the same tokens with decode arithmetic. Rows written while checking drafts
+in INT8 are not, so the next turn reads that answer again. Images are matched by their content.
 
 Before another prompt overwrites the resident cache, its full chunks are copied
 to a store, and they come back when a later prompt needs them. Conversations
