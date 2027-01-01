@@ -1293,6 +1293,7 @@ class Qwen4ExpDenseAttentionState:
     closed: bool = False
     owns_position_context: bool = True
     kv_storage: str = "bf16"
+    owns_cache: bool = True
 
     @classmethod
     def allocate(
@@ -1306,7 +1307,10 @@ class Qwen4ExpDenseAttentionState:
         position_view: DeviceBuffer | None = None,
         context_view: DeviceBuffer | None = None,
         kv_storage: str = "bf16",
+        cache: tuple[DeviceBuffer, DeviceBuffer] | None = None,
     ) -> "Qwen4ExpDenseAttentionState":
+        """``cache`` is room for the keys and the values that belongs to somebody else, who keeps and frees it."""
+
         if max_positions <= 0 or block_size <= 0 or kv_heads <= 0 or head_dim <= 0:
             raise ValueError("attention state dimensions must be positive")
         active_runtime = runtime or get_hip_runtime()
@@ -1316,13 +1320,16 @@ class Qwen4ExpDenseAttentionState:
         context_host = np.ones(1, dtype=np.int64)
         buffers: list[DeviceBuffer] = []
         try:
-            key_cache = malloc(
-                blocks * block_size * kv_token_bytes(kv_storage, kv_heads, head_dim),
-                runtime=active_runtime,
-            )
-            buffers.append(key_cache)
-            value_cache = malloc(key_cache.nbytes, runtime=active_runtime)
-            buffers.append(value_cache)
+            cache_bytes = blocks * block_size * kv_token_bytes(kv_storage, kv_heads, head_dim)
+            if cache is None:
+                key_cache = malloc(cache_bytes, runtime=active_runtime)
+                buffers.append(key_cache)
+                value_cache = malloc(cache_bytes, runtime=active_runtime)
+                buffers.append(value_cache)
+            else:
+                key_cache, value_cache = cache
+                if key_cache.nbytes != cache_bytes or value_cache.nbytes != cache_bytes:
+                    raise ValueError("a lent K/V cache must have room for exactly these positions")
             block_table = malloc(block_host.nbytes, runtime=active_runtime)
             buffers.append(block_table)
             owns_position_context = True
@@ -1379,6 +1386,7 @@ class Qwen4ExpDenseAttentionState:
             block_size, max_positions, active_runtime,
             owns_position_context=owns_position_context,
             kv_storage=kv_storage,
+            owns_cache=cache is None,
         )
 
     def written_cache_bytes(self) -> int:
@@ -1437,9 +1445,9 @@ class Qwen4ExpDenseAttentionState:
     def close(self) -> None:
         if self.closed:
             return
-        owned: tuple[DeviceBuffer, ...] = (
-            self.key_cache, self.value_cache, self.block_table,
-        )
+        owned: tuple[DeviceBuffer, ...] = (self.block_table,)
+        if self.owns_cache:
+            owned = (self.key_cache, self.value_cache, *owned)
         if self.owns_position_context:
             owned = owned + (self.position, self.context)
         for buffer in reversed(owned):
@@ -1724,6 +1732,7 @@ class Qwen4ExpQSAIndexDeviceState:
     count: int = 0
     pooled_count: int = 0
     closed: bool = False
+    owns_keys: bool = True
 
     @classmethod
     def allocate(
@@ -1735,7 +1744,10 @@ class Qwen4ExpQSAIndexDeviceState:
         compression_ratio: int,
         block_budget: int,
         runtime: HipRuntime | None = None,
+        keys: tuple[DeviceBuffer, DeviceBuffer] | None = None,
     ) -> "Qwen4ExpQSAIndexDeviceState":
+        """``keys`` is room for the raw and the pooled keys that belongs to somebody else, who keeps and frees it."""
+
         if attention_state.closed:
             raise RuntimeError("QSA index state requires an open attention state")
         active_runtime = runtime or attention_state.runtime
@@ -1786,10 +1798,18 @@ class Qwen4ExpQSAIndexDeviceState:
             query_position_init.nbytes,
             (budget * ratio + ratio - 1) * DType.INT64.itemsize,
         )
+        lent = {} if keys is None else {0: keys[0], 3: keys[1]}
+        if any(buffer.nbytes != sizes[place] for place, buffer in lent.items()):
+            raise ValueError("lent index keys must have room for exactly these positions")
         buffers: list[DeviceBuffer] = []
+        owned: list[DeviceBuffer] = []
         try:
-            for size in sizes:
+            for place, size in enumerate(sizes):
+                if place in lent:
+                    buffers.append(lent[place])
+                    continue
                 buffers.append(malloc(size, runtime=active_runtime))
+                owned.append(buffers[-1])
             copy_host_array_to_device(buffers[1], member_host, runtime=active_runtime)
             copy_host_array_to_device(
                 buffers[2], block_starts_init, runtime=active_runtime
@@ -1805,7 +1825,7 @@ class Qwen4ExpQSAIndexDeviceState:
             )
             active_runtime.memset(buffers[0].ptr, 0, buffers[0].nbytes)
         except Exception:
-            for buffer in reversed(buffers):
+            for buffer in reversed(owned):
                 free(buffer, runtime=active_runtime)
             raise
         return cls(
@@ -1819,6 +1839,7 @@ class Qwen4ExpQSAIndexDeviceState:
             ratio,
             budget,
             active_runtime,
+            owns_keys=keys is None,
         )
 
     @property
@@ -2055,10 +2076,9 @@ class Qwen4ExpQSAIndexDeviceState:
             return
         for buffer in reversed(
             (
-                self.raw_keys,
+                *((self.raw_keys, self.pooled_keys) if self.owns_keys else ()),
                 self.member_indices,
                 self.block_starts,
-                self.pooled_keys,
                 self.scores,
                 self.selected_starts,
                 self.selected_count,
@@ -8595,11 +8615,15 @@ def _batch_selected_pack8_variant(
     return key.variant if is_registered(key) else None
 
 
-def _one_token_experts_variant(backend: str, quant: str, rows: int, in_features: int) -> str | None:
-    """The kernel with a wave per output feature for the experts of a single token, where the plan has its like."""
+_FEW_TOKENS = 16  # Measured up to here on a Radeon 8060S.
+
+
+def _few_tokens_experts_variant(backend: str, quant: str, rows: int, in_features: int) -> str | None:
+    """The kernel with a wave per output feature for the experts of a few tokens, where the plan has its like."""
 
     key = KernelKey(backend, "linear", quant, WAVE_SELECTED_VARIANT)
-    return key.variant if rows == 1 and in_features % 256 == 0 and few_rows_enabled() and is_registered(key) else None
+    return key.variant if (
+        rows <= _FEW_TOKENS and in_features % 256 == 0 and few_rows_enabled() and is_registered(key)) else None
 
 
 def _qwen4_exp_selected_gate_decode_variant(
@@ -8607,9 +8631,9 @@ def _qwen4_exp_selected_gate_decode_variant(
     in_features: int, out_features: int, experts: int,
 ) -> str:
     """Use the exact fixed-K singleton or packed batch gate/up leaf."""
-    alone = _one_token_experts_variant(backend, quant, rows, in_features)
-    if alone is not None:
-        return alone
+    few = _few_tokens_experts_variant(backend, quant, rows, in_features)
+    if few is not None:
+        return few
     if rows > 1 and (in_features, out_features) == (2048, 512):
         batch = _batch_selected_pack8_variant(
             backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
@@ -8650,9 +8674,9 @@ def _qwen4_exp_selected_down_decode_variant(
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
     """Select the published window kernel, or the exact singleton or packed batch owner."""
-    alone = _one_token_experts_variant(backend, quant, rows, in_features)
-    if alone is not None:
-        return alone
+    few = _few_tokens_experts_variant(backend, quant, rows, in_features)
+    if few is not None:
+        return few
     if quant in published and in_features % 256 == 0 and out_features % 8 == 0:
         key = KernelKey(backend, "linear", quant, IQ_EXPERT_GEMV_VARIANT)
         if is_registered(key):

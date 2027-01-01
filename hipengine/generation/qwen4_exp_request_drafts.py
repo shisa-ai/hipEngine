@@ -141,7 +141,8 @@ class RequestDrafts:
         """What a draft of so many tokens takes, in rows of the target, where ``beside`` requests draft."""
 
         if not self.drafts_blocks:
-            return float(self.draft.draft_cost * tokens)
+            together = getattr(self.draft, "pass_cost", None)
+            return float(tokens * (self.draft.draft_cost if together is None else together(beside) / beside))
         together = getattr(self.draft, "cost_beside", None)
         return float(self.draft.block_cost if together is None else together(beside))
 
@@ -177,7 +178,8 @@ def offer_together(requests: Sequence[tuple[RequestDrafts, Sequence[int], int, i
     together = getattr(asked[0].draft, "propose_together", None) if asked else None
     if together is not None:
         answers = together([drafts.draft for drafts in asked], [drafts._ask[0] for drafts in asked],
-                           [drafts._ask[1] for drafts in asked], [drafts.policy for drafts in asked])
+                           [drafts.hidden for drafts in asked], [drafts._ask[1] for drafts in asked],
+                           [drafts.policy for drafts in asked])
         for drafts, answer in zip(asked, answers, strict=True):
             drafts.propose(answer)
     else:

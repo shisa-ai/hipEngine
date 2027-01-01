@@ -55,30 +55,50 @@ def test_the_first_rows_of_a_draft_match_float64(device, hidden):
     assert np.abs(rows - exact).max() < 5e-3 * np.abs(exact).max()
 
 
-@pytest.mark.parametrize("own_rows,width,features", [(False, 2048, 512), (True, 512, 2048), (False, 2560, 640)])
-def test_one_token_s_experts_match_float64(device, own_rows, width, features):
+def test_the_first_rows_of_several_drafts_are_those_of_each_alone(device):
+    hidden, rng = 2048, np.random.default_rng(5)
+    embedding, states = rng.normal(0, 0.02, (3, hidden)).astype(np.float32), rng.normal(0, 3, (5, 4, hidden)).astype(np.float32)
+    gammas = [device.put(rng.normal(1, 0.2, n).astype(np.float32)).ptr for n in (hidden, 4 * hidden)]
+    size, places = 4 * 2 * hidden, np.array([4, 0, 3], np.int64)
+    together = device.put(np.full(3 * size + 64, 7, np.uint16))
+    how = dict(hidden=hidden, eps=1e-6, runtime=device.runtime)
+    embeddings, rows = device.put(_to_bf16_bits(embedding)), device.put(_to_bf16_bits(states))
+    qwen4_exp_mtp_inputs(embeddings.ptr, rows.ptr, *gammas, together.ptr, rows=3, places_ptr=device.put(places).ptr, **how)
+    got = device.get(together, 3 * size + 64)
+    assert (got[-64:] == 7).all()
+    for row, place in enumerate(places):
+        alone = device.put(np.zeros(size, np.uint16))
+        qwen4_exp_mtp_inputs(embeddings.ptr + row * hidden * 2, rows.ptr + int(place) * 4 * hidden * 2, *gammas, alone.ptr, **how)
+        assert np.array_equal(got[row * size:(row + 1) * size], device.get(alone, size))
+    qwen4_exp_mtp_inputs(embeddings.ptr, rows.ptr, *gammas, together.ptr, rows=2, **how)
+    assert np.array_equal(device.get(together, 3 * size + 64)[2 * size:], got[2 * size:]), "the third row is not its own"
+
+
+@pytest.mark.parametrize("tokens,own_rows,width,features", [
+    (1, False, 2048, 512), (1, True, 512, 2048), (1, False, 2560, 640), (3, False, 2048, 512), (3, True, 512, 2048)])
+def test_the_experts_of_a_few_tokens_match_float64(device, tokens, own_rows, width, features):
     rng, experts = np.random.default_rng(width + features), 12
     raw = [_quantize_q8_0_raw(rng.normal(0, 0.05, (features, width)).astype(np.float32)) for _ in range(experts)]
     exact_weights = np.stack([_weights(one, width) for one in raw])
-    chosen = np.array([11, 0, 5, 3, 7, 1, 10, 2], np.int64)
-    x = _to_bf16_bits(rng.normal(0, 1, (8 if own_rows else 1, width)).astype(np.float32))
-    out = device.put(np.full(8 * features + 64, 7, np.uint16))
+    chosen = np.array([11, 0, 5, 3, 7, 1, 10, 2, *range(3, 11), *range(8)], np.int64)[:8 * tokens]
+    x = _to_bf16_bits(rng.normal(0, 1, (len(chosen) if own_rows else tokens, width)).astype(np.float32))
+    out = device.put(np.full(len(chosen) * features + 64, 7, np.uint16))
     waves.gguf_q8_0_wave_selected(
-        device.put(x).ptr, device.put(chosen).ptr, device.put(np.stack(raw)).ptr, out.ptr, len(x), 8, experts, width,
-        features, runtime=device.runtime)
-    got = device.get(out, 8 * features + 64)
+        device.put(x).ptr, device.put(chosen).ptr, device.put(np.stack(raw)).ptr, out.ptr, len(x), len(chosen), experts,
+        width, features, runtime=device.runtime)
+    got = device.get(out, len(chosen) * features + 64)
     assert (got[-64:] == 7).all()
     seen = _from_bf16_bits(x).astype(np.float64)
-    exact = np.einsum("eij,ej->ei", exact_weights[chosen], np.broadcast_to(seen, (8, width)))
-    values = _from_bf16_bits(got[:-64].reshape(8, features))
+    exact = np.einsum("eij,ej->ei", exact_weights[chosen], np.repeat(seen, len(chosen) // len(x), axis=0))
+    values = _from_bf16_bits(got[:-64].reshape(len(chosen), features))
     assert np.linalg.norm(values - exact) < 2.5e-3 * np.linalg.norm(exact)  # BF16 output.
 
 
 def test_shapes_without_a_kernel_are_refused():
     with pytest.raises(ValueError, match="multiple of 256"):
         qwen4_exp_mtp_inputs(1, 1, 1, 1, 1, hidden=2000, eps=1e-6)
-    with pytest.raises(ValueError, match="one row or a row each"):
-        waves.gguf_q8_0_wave_selected(1, 1, 1, 1, 2, 8, 256, 2048, 512)
+    with pytest.raises(ValueError, match="evenly"):
+        waves.gguf_q8_0_wave_selected(1, 1, 1, 1, 3, 8, 256, 2048, 512)
 
 
 def test_the_same_matrix_is_recognized_in_another_format(device):

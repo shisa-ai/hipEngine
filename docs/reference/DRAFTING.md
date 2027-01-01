@@ -70,7 +70,10 @@ that do not. The same file has what that takes:
   one pass, `price` gives the cost of a draft by the number that would draft.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
-puts them together for one request. What it needs from a drafter beyond the table
+puts them together for one request. A drafter with `propose_together` answers for all
+requests that draft in a cycle at once. For chains, such as the Qwen4 MTP head, each of its passes
+drafts one token for every request that goes on
+([`qwen4_exp_mtp_slots.py`](../../hipengine/runtime/qwen4_exp_mtp_slots.py)). What it needs from a drafter beyond the table
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
 Qwen4 reserves one row for each request that needs a target step. An ordinary
@@ -100,7 +103,7 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | NemoChonk MTP | up to 7 | probability, up to 5; several requests share [one check](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
 | Qwen3.8-27B MTP | up to 5 with one configured slot, 7 with more | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.8, 0.6), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.75, 0.45), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens. On Qwen4-35B they also draft in one pass |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |

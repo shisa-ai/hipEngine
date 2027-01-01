@@ -76,15 +76,14 @@ def gguf_q8_0_wave_selected(
     x_ptr: int, selected_ptr: int, weight_ptr: int, out_ptr: int, x_rows: int, selected_rows: int, experts: int,
     in_features: int, out_features: int, *, stream: int = 0, library=None, runtime=None,
 ) -> None:
-    """The products of one token's ``selected`` experts (int64), from BF16 to BF16: ``[selected_rows, out_features]``.
+    """The products of ``selected`` experts (int64) of a few tokens, from BF16 to BF16: ``[selected_rows, out_features]``.
 
-    The experts read the same row of ``x``, or with as many ``x_rows`` each its own. ``weight`` holds the raw Q8_0
-    matrices of all ``experts``.
+    The output rows share the rows of ``x`` evenly: each row of ``x`` is read by the next ``selected_rows / x_rows`` of
+    them. ``weight`` holds the raw Q8_0 matrices of all ``experts``.
     """
 
-    if x_rows not in (1, selected_rows) or selected_rows < 1 or experts < 1 or out_features <= 0 or (
-            in_features <= 0 or in_features % 256):
-        raise ValueError("selected experts read one row or a row each, of a multiple of 256 features")
+    if min(x_rows, selected_rows, experts, out_features, in_features) < 1 or selected_rows % x_rows or in_features % 256:
+        raise ValueError("selected experts share rows of a multiple of 256 features evenly")
     fn = signed_kernel_fn(library or _library(), "hipengine_gguf_q8_0_wave_selected",
                           (_P,) * 4 + (_I,) * 4 + (_P,), _I)
     (runtime or get_hip_runtime()).check(int(fn(

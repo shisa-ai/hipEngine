@@ -310,10 +310,10 @@ class Qwen4DFlash2Draft:
 
         A block has all of them, so a policy only decides whether they may be left out.
         """
-        return self.propose_together([self], [start_token], [most], [policy])[0]
+        return self.propose_together([self], [start_token], [hidden], [most], [policy])[0]
 
     @staticmethod
-    def propose_together(drafts, starts, mosts, policies):
+    def propose_together(drafts, starts, hidden, mosts, policies):
         """``propose_likely`` for several requests, in as few passes of the drafter as they fit into."""
         first, results = drafts[0]._first, []
         blocks = 1 if first.batch is None else first.BLOCKS

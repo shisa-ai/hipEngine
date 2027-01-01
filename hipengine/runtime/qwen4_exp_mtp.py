@@ -184,21 +184,9 @@ class Qwen4ExpGGUFMTPDraftRunner:
         load_backend_kernel_package(self.backend)
         self._unpacked: list[DeviceBuffer] = []  # Small weights in FP32.
         self.binding = self._bind_layer()
-        self.attention = Qwen4ExpDenseAttentionState.allocate(
-            max_positions=self.max_sequence_length,
-            block_size=256,
-            kv_heads=self.config.attention_kv_head_count,
-            head_dim=self.config.attention_key_length,
-            runtime=self.runtime,
-        )
-        self.index = Qwen4ExpQSAIndexDeviceState.allocate(
-            attention_state=self.attention,
-            index_heads=self.config.indexer_head_count,
-            index_dim=self.config.indexer_key_length,
-            compression_ratio=self.config.qsa_compression_ratio,
-            block_budget=self.config.qsa_block_budget,
-            runtime=self.runtime,
-        )
+        # A server's drafts keep their keys and values in one table, so that several can go on in one pass.
+        self.slots, self.slot = getattr(lender, "slots", None), 0
+        self._allocate_state()
         self.layer_scratch = Qwen4ExpQSALayerScratch.allocate(
             rows=1,
             branches=self.config.residual_branch_count,
@@ -233,6 +221,61 @@ class Qwen4ExpGGUFMTPDraftRunner:
         except Exception:
             self.close()
             raise
+
+    def _allocate_state(self) -> None:
+        """The keys and values of this draft: a slot of the shared table, or memory of its own."""
+
+        cache = keys = None
+        if self.slots is not None:
+            self.slot, cache, keys = self.slots.take()
+        self.attention = Qwen4ExpDenseAttentionState.allocate(
+            max_positions=self.max_sequence_length,
+            block_size=256,
+            kv_heads=self.config.attention_kv_head_count,
+            head_dim=self.config.attention_key_length,
+            runtime=self.runtime,
+            cache=cache,
+        )
+        self.index = Qwen4ExpQSAIndexDeviceState.allocate(
+            attention_state=self.attention,
+            index_heads=self.config.indexer_head_count,
+            index_dim=self.config.indexer_key_length,
+            compression_ratio=self.config.qsa_compression_ratio,
+            block_budget=self.config.qsa_block_budget,
+            runtime=self.runtime,
+            keys=keys,
+        )
+
+    def share_slots(self, slots: int) -> bool:
+        """Move this draft, and those that borrow from it later, to one table with room for ``slots`` of them.
+
+        ``propose_together`` then drafts for all of them in one pass. Returns whether the kernels can do that.
+        A table for more than half of the free memory is refused, and a draft that cannot move stays as it is.
+        """
+
+        from hipengine.runtime.qwen4_exp_mtp_slots import MTPDraftSlots
+
+        self._require_open()
+        if self.slots is not None:
+            return True
+        if self.position:
+            raise RuntimeError("a draft in use cannot move")
+        if not MTPDraftSlots.supports(self):
+            return False
+        needed, (free_bytes, _) = MTPDraftSlots.state_bytes(self, slots), self.runtime.mem_get_info()
+        if needed > int(free_bytes) // 2:
+            raise MemoryError(f"out of memory: the draft K/V of {slots} requests takes {needed} of {int(free_bytes)} free bytes")
+        before = self.index, self.attention
+        self.slots = MTPDraftSlots(self, slots)
+        try:
+            self._allocate_state()
+        except BaseException:
+            self.slots.close()
+            self.slots, (self.index, self.attention) = None, before
+            raise
+        for state in before:
+            state.close()
+        return True
 
     def _allocate_buffers(self) -> None:
         hidden = self.config.hidden_size
@@ -1002,6 +1045,21 @@ class Qwen4ExpGGUFMTPDraftRunner:
         return (tuple(draft.token_id for draft in drafts),
                 self.last_proposal_reach if policy is not None else (1.0,) * len(drafts), cost)
 
+    @staticmethod
+    def propose_together(drafts, starts, hidden, mosts, policies):
+        """``propose_likely`` for several requests, in passes for all of them where they share a table."""
+
+        table = drafts[0].slots
+        if table is not None and all(draft.slots is table for draft in drafts):
+            return table.propose(drafts, starts, hidden, mosts, policies)
+        return [draft.propose_likely(start, state, most, policy=policy) for draft, start, state, most, policy in zip(
+            drafts, starts, hidden, mosts, policies, strict=True)]
+
+    def pass_cost(self, rows: int) -> float:
+        """The time of drafting one token for each of ``rows`` requests, in rows of the target."""
+
+        return rows * self.draft_cost if self.slots is None else self.slots.pass_cost(rows)
+
     def _draft_probability(self) -> float:
         """The probability of the last draft, from its rivals: the next 15, or the best of every vocabulary block."""
 
@@ -1071,6 +1129,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self.index.close()
         if hasattr(self, "attention"):
             self.attention.close()
+        if getattr(self, "slots", None) is not None and self._lender is None:
+            self.slots.close()
 
     def _require_open(self) -> None:
         if self.closed:

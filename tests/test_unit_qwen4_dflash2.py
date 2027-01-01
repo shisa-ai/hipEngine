@@ -136,7 +136,7 @@ def test_several_requests_draft_in_as_few_passes_as_they_fit_into():
 
     first._blocks = blocks
     starts, mosts = list(range(10, 100, 10)), [1, 2, 3, 4, 5, 6, 7, 1, 2]
-    answers = Qwen4DFlash2Draft.propose_together(others, starts, mosts, [None] * 8 + [object()])
+    answers = Qwen4DFlash2Draft.propose_together(others, starts, [None] * 9, mosts, [None] * 8 + [object()])
     assert passes == [(tuple(others[:8]), tuple(starts[:8])), ((others[8],), (90,))]
     assert [tokens for tokens, _, _ in answers] == [
         tuple(start + i for i in range(1, most + 1)) for start, most in zip(starts, mosts)]

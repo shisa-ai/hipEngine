@@ -42,6 +42,13 @@ class Qwen4ExpServingMTP:
         if not self._all_drafts:
             self._all_drafts.append(provider.draft)
             self._available_drafts.append(provider.draft)
+            share = getattr(provider.draft, "share_slots", None)
+            if callable(share):
+                try:
+                    share(self.capacity)
+                except Exception as error:
+                    if not is_out_of_memory(error):
+                        raise
         # One for every request that may run. A request in the batch keeps its draft until it ends.
         while len(self._all_drafts) < self.capacity:
             try:
