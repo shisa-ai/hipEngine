@@ -101,6 +101,18 @@ def _manifest_sequences() -> list[dict]:
 # Gate G2
 
 
+@pytest.mark.parametrize("gate", ["g0", "g1", "g2"])
+def test_historical_distribution_misses_are_not_invalid_captures(gate):
+    prefill = _balanced_prefill_rows()
+    decode = _balanced_decode_rows(kl=2.0, top1_agrees=False)
+    result = _verdict(gate, prefill=prefill, decode=decode)
+    assert not result["passed"] and result["capture_valid"]
+    assert not result["promotion_qualified"]
+    assert not _verdict(gate, prefill=[], decode=decode)["capture_valid"]
+    decode[0]["kl"] = float("inf")
+    assert not _verdict(gate, prefill=prefill, decode=decode)["capture_valid"]
+
+
 def test_g2_passes_when_all_scopes_meet_every_threshold() -> None:
     verdict = _verdict("g2", prefill=_balanced_prefill_rows(), decode=_balanced_decode_rows())
     assert verdict["passed"] is True

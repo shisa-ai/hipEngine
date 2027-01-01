@@ -328,15 +328,45 @@ def test_dms_int8_codec_is_independently_qualified_and_roundtrips() -> None:
     assert payload.dtype == np.int8
     assert scales is not None and scales.shape == (12,)
     assert float(np.max(np.abs(restored - values))) < 0.005
-    with pytest.raises(ValueError, match="KL"):
-        DMSCodecQualification(
-            codec="int8_per_token_head",
-            artifact_fingerprint="artifact",
-            kl_divergence=0.051,
-            top1_agreement=1.0,
-            no_dense_shadow=True,
-            evidence_source="fixture",
-        )
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_int8_evidence_checks_measurements_not_model_quality(compact):
+    from dataclasses import replace
+    from hipengine.kvcache import DenseKVArtifactQualification
+
+    metrics = dict(artifact_fingerprint="artifact", kl_divergence=2.5,
+                   top1_agreement=0.0, evidence_source="fixture")
+    if compact:
+        evidence = DMSCodecQualification(codec="int8_per_token_head", no_dense_shadow=True, **metrics)
+        with pytest.raises(ValueError):
+            replace(evidence, codec="bf16")
+    else:
+        evidence = DenseKVArtifactQualification(no_bf16_mirror=True, **metrics)
+    assert evidence.kl_divergence == 2.5 and evidence.top1_agreement == 0.0
+    assert replace(evidence, kl_divergence=0.0, top1_agreement=1.0).top1_agreement == 1.0
+    for field, values in {
+        "kl_divergence": [-0.01, np.inf, np.nan],
+        "top1_agreement": [-0.01, 1.01, np.inf, np.nan],
+        "no_dense_shadow" if compact else "no_bf16_mirror": [False, "false"],
+        "artifact_fingerprint": ["", None],
+        "evidence_source": [" ", None],
+    }.items():
+        for value in values:
+            with pytest.raises(ValueError):
+                replace(evidence, **{field: value})
+
+
+def test_codec_file_does_not_turn_false_string_into_shadow_proof(tmp_path):
+    from scripts.dms_backend_gate import _qualification
+
+    path = tmp_path / "codec.json"
+    data = dict(kl_divergence=1.0, top1_agreement=0.1, no_dense_shadow=True, evidence_source="fixture")
+    path.write_text(json.dumps(data))
+    assert _qualification(path, "artifact").top1_agreement == 0.1
+    path.write_text(json.dumps({**data, "no_dense_shadow": "false"}))
+    with pytest.raises(ValueError, match="shadow"):
+        _qualification(path, "artifact")
 
 
 def test_dms_cpu_reference_kernels_register_and_stream_without_shadow() -> None:
@@ -398,7 +428,7 @@ def test_compact_attention_matches_dense_prefix_for_variable_gqa_counts() -> Non
     np.testing.assert_allclose(output, expected, atol=1e-6, rtol=1e-6)
 
 
-def test_dms_int8_codec_passes_fixture_kl_and_top1_gate() -> None:
+def test_dms_int8_codec_records_fixture_diagnostics() -> None:
     rng = np.random.default_rng(77)
     q = rng.normal(size=(16, 4, 8)).astype(np.float32)
     k = rng.normal(0.0, 0.2, size=(16, 2, 12, 8)).astype(np.float32)
@@ -435,8 +465,8 @@ def test_dms_int8_codec_passes_fixture_kl_and_top1_gate() -> None:
         )
     )
 
-    assert kl <= 0.05
-    assert top1 >= 0.90
+    # Compare the compact outputs themselves, not a softmax over flattened heads.
+    np.testing.assert_allclose(candidate, teacher, atol=0.005, rtol=0)
     qualification = DMSCodecQualification(
         codec="int8_per_token_head",
         artifact_fingerprint="artifact:dms-fixture",
