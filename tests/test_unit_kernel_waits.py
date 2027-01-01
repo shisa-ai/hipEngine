@@ -1,4 +1,4 @@
-"""Kernels that wait in a loop for other workgroups: each needs a reason why those have started.
+"""Kernels that wait in a loop for other workgroups or the CPU: each needs a reason why those have started.
 
 A launch gets the room that is free. A workgroup that waits for one without room waits as long as others hold that room,
 and it keeps its own meanwhile. ``test_gpu_qwen4exp_gr_read_shared_gpu.py`` shows what one foreign wave then does.
@@ -11,6 +11,7 @@ WAITS = {
     "hip_gfx1100/fused/qwen4_exp_mixer.hip": 1,  # For items that running workgroups have taken from a counter.
     "hip_gfx1100/moe/qwen4_exp_router.hip": 1,  # The same.
     "hip_gfx1100/moe/router.hip": 1,  # For the launch before it on the same queue.
+    "hip_gfx1151/nemochonk.hip": 2,  # For threads of the CPU, which need nothing from the GPU, and for 1.5 s at most.
 }
 
 
