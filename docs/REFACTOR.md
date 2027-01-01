@@ -19,7 +19,8 @@ Preserve supported fallback paths and apply the verification rules in
 Scripts under `scripts/` are retained by default (lead decision, 2026-11-08). Retire one
 only through a specific proposal that names the path, its current callers and doc
 references, and its replacement command or why none is needed. Do not delete scripts in
-unnamed batches.
+unnamed batches. This retention rule does not cover your own untracked
+scratch probes or temporary experiment scripts.
 
 ## Outstanding work
 

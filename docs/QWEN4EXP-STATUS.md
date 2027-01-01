@@ -4,6 +4,9 @@ owns: Current Qwen3.8-Flash-Next optimization status and headline measurements.
 ---
 # Qwen3.8-Flash-Next (Qwen4Exp) Optimization Status
 
+The dated results below use historical protocols. Their KL, top-1 and exact
+answer comparisons do not govern new arithmetic. Follow [execution profiles](EXECUTION-PROFILES.md) §4.
+
 **2026-10-18 MTP economics re-measured:** on gfx1151/zbook the full category
 suite runs 1.163-1.167x AR in-process and the heldouts 1.157x, with identical
 draft acceptance (56.1%) and identical cycle counts to the 2026-10-14 row.
@@ -65,9 +68,8 @@ performance or numerical qualification.
   figures remain the scoreboard's basis.
 
 **2026-10-13 UTC, later state additions: the F16 route composition is the
-production plan.** The owner decided that the production envelope's KL limits bind on
-the complete row set and that a scope binds on its top-1 floor only
-(`docs/EXECUTION-PROFILES.md` section 6.1). The composition described in the
+production plan.** That evaluation applied KL limits to the complete row set
+and top-1 floors to individual scopes. The composition described in the
 2026-10-13 paragraph below passes that gate, so it is now the `production`
 plan for `gguf_ud_q4_k_xl` and the default for a caller that names no
 profile. `production` measures **769.2 / 932.9 / 1108.4 tok/s** prefill at
@@ -79,8 +81,7 @@ produced
 and currently selects the same routes. The attention K/V gather now takes
 `KVLiveSpans`. Against the plan it replaced, 9 of the 12 canonical cases
 generate a different 128-token continuation; cross-route generated-ID
-equality is a diagnostic, and the teacher-forced gates are the binding
-evidence. `strict` could not prefill more than 256 tokens in one chunk
+equality is a diagnostic. The October decision used teacher-forced scores. `strict` could not prefill more than 256 tokens in one chunk
 between 2026-10-06 and this date (a dropped kernel entry point, now
 restored), so no earlier gate covered a long prefill chunk. The first
 long-context gate (four prompts of about 2,000 to 2,600 tokens) puts
@@ -88,7 +89,7 @@ long-context gate (four prompts of about 2,000 to 2,600 tokens) puts
 only reorders one projection's F32 summation at 2.09e-3: at that length the
 envelope measures sensitivity to any perturbation and does not single out a
 route. How long prompts should be gated is an open owner item
-(`docs/EXECUTION-PROFILES.md` section 6.1). Two bit-identical prefill
+(the [October protocol](archive/EXECUTION-PROFILES-2026-12.md) §6.1). Two bit-identical prefill
 kernels followed (tiled attention block scoring and a fused hyper-connection
 epilogue), taking `production` to **779.4 / 977.9 / 1190.3 tok/s** with
 unchanged output tokens, and a 1024/8192/16384-token fixture now measures
@@ -404,7 +405,7 @@ later capture costs, not an interleaved measurement of an aggregate MoE gain.
 
 Competitor numbers are **not accuracy-comparable to ours**. The cited records
 do not establish a matched qualification under
-[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §6.1.
+[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.
 
 ### 2.1 Kernel time, one 4096-token prefill
 
@@ -701,8 +702,7 @@ Link applicable full-stack evidence before claiming all requirements of
 [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) are closed; runtime promotion
 and proof of complete qualification are separate facts.
 
-Numerical verdicts use the thresholds in
-[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §6.1. Sources:
+These numerical verdicts used the [historical thresholds](archive/EXECUTION-PROFILES-2026-12.md) §6.1. Sources:
 [`2026-09-16-q8-wmma-dense-prefill-layers-gate`](../benchmarks/results/2026-09-16-q8-wmma-dense-prefill-layers-gate/README.md),
 [`2026-09-16-q8-wmma-layers-recoverable-time`](../benchmarks/results/2026-09-16-q8-wmma-layers-recoverable-time/README.md).
 

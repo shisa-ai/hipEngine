@@ -44,6 +44,21 @@ records 155.46 → 233.25 prefill tokens/s for 8,192 tokens on the ZBook and
 separate task and isolation evidence. This is evidence for judging the outcome,
 not for assuming that all four rejected candidates would have passed.
 
+## Dated decisions inside the architecture plan
+
+The follow-up review found 2,508 lines of [campaign history](PLAN-OPTIMIZATION-HISTORY.md)
+inside the normative roadmap. At `71cce20bd`, `docs/PLAN.md:2168` applied a
+maximum KL of 0.05 and line 3558 forbade reruns. The move preserves the
+observations and leaves the phase estimates in the plan. Reconsider WPF-H1
+through H4 against present hardware and bottlenecks; the old veto alone
+neither rules them out nor establishes a win. A file fingerprint identifies a
+measurement, never eligibility to run.
+
+A product feature can ship enabled without making unqualified arithmetic the
+default. Measure `fast` explicitly, qualify a combined plan at the end of the
+batch, then confirm default dispatch. Shipping first and rolling back on a
+failed quality check would expose users to an unverified change.
+
 ## Other sources of friction
 
 | Finding at the audit revision | Decision and verification |

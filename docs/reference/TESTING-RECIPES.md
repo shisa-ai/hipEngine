@@ -177,14 +177,10 @@ with parallel/tree reductions that are not guaranteed bit-exact to a scalar
 decode-order contraction. This established that teacher-forced model quality,
 not state bytes or free-running greedy identity, is the right denominator for
 T2 production arithmetic. It does not remain a standalone broad admission
-policy: new and re-certified routes use the tighter profile-wide mean/tail/max
-KL, top-1, isolation, determinism, BF16-relative, and task gates in
-`EXECUTION-PROFILES.md`. The historical KL <= 0.05 / top-1 >= 90% semantic gate
-is calibration evidence and the outer safety ceiling. It never retroactively
-admits a candidate that failed primitive, determinism, category, task, decode,
-or speed gates.
+policy. Use [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for new routes. Historical thresholds are diagnostic across arithmetic variants.
 
-Run the semantic gate before the speed gate:
+To reproduce that investigation:
 
 ```bash
 python3 scripts/gguf_gdn_semantic_gate.py \

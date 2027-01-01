@@ -50,7 +50,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | [`LOOM.md`](LOOM.md) | current | Compiling Loom kernels for HIP, binding them to the kernel registry, and validating mixed HIP and Loom execution on AMD GPUs. |
 | [`MODELS.md`](MODELS.md) | current | Model families, formats, hardware coverage, optional sidecars and limits for each public interface. |
 | [`MTP-SERVING.md`](MTP-SERVING.md) | current | The what-works-where MTP serving policy matrix across models, backends, sampling modes, concurrency widths, and automatic-versus-explicit admission, plus the per-request force semantics. |
-| [`OPTIMIZATION.md`](OPTIMIZATION.md) | **normative** | The optimization loop for kernel and performance work: measure, Amdahl-rank, change one mechanism, operator gate, end-to-end A/B, keep or delete, log one row. |
+| [`OPTIMIZATION.md`](OPTIMIZATION.md) | **normative** | Performance experiments, search priorities, end-to-end validation and experiment records. |
 | [`PLAN.md`](PLAN.md) | **normative** | Architecture, plugin boundaries, phase roadmap, LoC budgets, and the invariants that define hipEngine. |
 | [`PREFILL-WILKIN-INDEPENDENT-AUDIT.md`](PREFILL-WILKIN-INDEPENDENT-AUDIT.md) | closed | The September 2026 independent source and evidence audit of the prefill and Wilkin work. |
 | [`PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md`](PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md) | closed | The predeclared 2026-09-16 accuracy recalibration proposal, frozen before its measurements. |
@@ -79,7 +79,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | Directory | Contents | Files |
 | --- | --- | --- |
 | [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 60 |
-| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 98 |
+| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 99 |
 | [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 20 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
@@ -123,32 +123,30 @@ front-matter, and this table names the ones whose current state matters most.
 
 - **Before changing architecture or dispatch:** [`PLAN.md`](PLAN.md), then
   [`reference/IMPLEMENTATION.md`](reference/IMPLEMENTATION.md).
-- **Before optimizing a kernel or asserting any number:**
+- **Before optimizing a kernel:**
   [`OPTIMIZATION.md`](OPTIMIZATION.md) first — it is the scoped rules file and
   names which gates actually apply to you. Then [`KERNELS.md`](KERNELS.md) and
   [`ROOFLINE.md`](ROOFLINE.md) to check the change matches the measured
   bottleneck, and [`RDNA3-TUNING-GUIDE.md`](RDNA3-TUNING-GUIDE.md) for
   RDNA3-specific technique.
-- **Before making a performance claim:** [`BENCHMARK.md`](BENCHMARK.md), verify
+- **Before publishing a benchmark:** [`BENCHMARK.md`](BENCHMARK.md), verify
   the host ROCm environment against [`reference/THEROCK.md`](reference/THEROCK.md),
   and do not compare absolute rates across independent hardware lanes. Then
   update [`../benchmarks/README.md`](../benchmarks/README.md),
   [`../benchmarks/CHANGELOG.md`](../benchmarks/CHANGELOG.md), and write an
   artifact under [`../benchmarks/results/`](../benchmarks/results/).
 - **Before changing math or correctness-sensitive code:**
-  [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md), the dated
-  [production accuracy review](reference/PRODUCTION-ACCURACY-POLICY-REVIEW-2026-08-31.md),
-  and [`TESTING.md`](TESTING.md). Declare the applicable contract and add a
+  [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) and [`TESTING.md`](TESTING.md). Declare the applicable contract and add a
   CPU-reference or fixture gate before relying on benchmark output.
 - **Before changing server, API, or default behavior:** [`API.md`](API.md) and
   [`ENVS.md`](ENVS.md), plus `AGENTS.md` "Product Defaults". Kernel promotion
   gates do not apply to product decisions.
 - **Before opening a less-bounded optimization search:**
-  [`reference/PROCESS-EXPLORATION.md`](reference/PROCESS-EXPLORATION.md) — freeze
-  the evaluator and generalization envelope, then seed distinct hypotheses.
+  [Bound the investigation](OPTIMIZATION.md#2-ceiling-and-pivot) and fix the
+  evaluation protocol before comparing candidates.
 - **Looking for what was already tried:** search
-  [`campaigns/`](campaigns/) before starting a new campaign, and
-  [`LESSONS-LEARNED.md`](LESSONS-LEARNED.md) for the do-not-chase catalog.
+  [experiment files](../benchmarks/experiments/) and the
+  [frozen ledger](../benchmarks/EXPERIMENTS.md).
 
 Current immutable handoff entries live under
 [`../worklog/entries/`](../worklog/entries/);

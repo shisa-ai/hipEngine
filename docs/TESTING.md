@@ -24,11 +24,15 @@ KV page and state) is exact in every profile.
 3. Make the minimal change that passes.
 4. Run the tier in §6 that covers the change.
 
-If a failing test cannot come first, say why in the commit message.
+For a performance rewrite within an existing contract, run the independent
+numerical and route tests first. Extend missing coverage; do not manufacture a
+failure for equivalent behavior. For other exceptions explain why in the commit.
 
-**A red test you did not cause is still your problem.** Check pre-existence at
-an ancestor commit, never a descendant. A failure whose name mentions the
-kernel, quant or layer you touched is about your change.
+Investigate relevant failures and fix regressions you introduced. If attribution
+is uncertain, compare with the parent or another appropriate ancestor under
+matched conditions. Record unrelated, pre-existing failures and continue. If a
+failure blocks validation, resolve it or report what remains unverified. A
+matching test name alone does not establish cause.
 
 **A guard must exercise what changed.** A keep/kill decision must read the
 metric of the phase the change acts on (prefill change, prefill number). An
@@ -96,8 +100,10 @@ Run the narrowest tier that covers the change.
 | Scope | Run |
 | --- | --- |
 | Docs | Re-read the change; `python3 scripts/docs/check_all.py`. |
-| Code, registry, dispatch | The targeted tests, then the default unit tier: `uv run pytest`. |
-| Kernel | Operator gate + targeted GPU test + one kernel trace. |
+| Iteration or local tooling | Targeted tests and affected modules; check the hypothesis with the cheapest relevant measurement. |
+| Landing shared code, registry or dispatch changes | Cover affected consumers and run the default unit tier (`uv run pytest`) once per completed unit. |
+| Landing a kernel | Operator gate + targeted GPU test + one kernel trace; verify public dispatch and performance per [OPTIMIZATION.md](OPTIMIZATION.md). |
+| Promoting arithmetic | Apply [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) §4 to the exact combined plan. |
 | Server / product surface | Targeted tests + one real request through `hipengine serve` or `LLM.generate()` confirming the intended route ran. |
 | Milestone or release | `uv run pytest --suite all`. |
 

@@ -596,7 +596,7 @@ the default path never selects is not a win.
   `not_covered`. Run the committed 18-prompt task battery and the current
   structured-output/tool-calling qualification separately and record both in
   the gate evidence.
-- **Same-host A/B.** Baseline and candidate in one process or back-to-back on
+- **Same-host A/B.** Run different profiles in separate processes on
   the same host, alternating order, at least three measured runs each, median
   reported. A microbenchmark gain must survive the full path. Never compare
   absolute rates across independent hardware lanes.
@@ -605,11 +605,11 @@ the default path never selects is not a win.
   an explicitly exact rewrite. Within one candidate, MTP must remain lossless
   relative to AR under the same target arithmetic (greedy and sampled token
   parity, tree vs serial, rollback/replay, prefix reuse).
-- **Keep or delete.** A kept win becomes the default in the `fast` plan and
+- **After the investigation.** A kept win becomes the default in the `fast` plan and
   then `production` after the model gate; delete the losing route unless
-  rollback or bisection needs it. A rejected or neutral candidate gets one row
-  in [`benchmarks/EXPERIMENTS.md`](../../benchmarks/EXPERIMENTS.md) and the code
-  is deleted. Decisions, blockers and handoffs get one worklog entry.
+  rollback or bisection needs it. Record concluded sweeps in
+  [`benchmarks/experiments/`](../../benchmarks/experiments/README.md) and delete
+  rejected code. Decisions, blockers and handoffs get one worklog entry.
 - **Flags are a cost.** Prefer no flags. Any rollback lever defaults to the
   production behavior and gets a [`REFACTOR.md`](../REFACTOR.md) entry naming
   its removal condition. Delete experiment toggles when decided.
@@ -620,7 +620,7 @@ the default path never selects is not a win.
 
 ### 5.4 Prior NemoChonk experiments (do not repeat unchanged)
 
-Grep [`benchmarks/EXPERIMENTS.md`](../../benchmarks/EXPERIMENTS.md) before
+Search `benchmarks/experiments/` and the frozen `benchmarks/EXPERIMENTS.md` before
 trying a mechanism. The relevant closed rows as of this snapshot:
 
 - **Depth 4/5 MTP** (2026-12-19) was rejected for token mismatch and lower
@@ -738,7 +738,7 @@ output from W1 for W2 (the prefill half lands in P1-1).
   0.011 nats is against its own exact path, not hipEngine's BF16 strict;
   re-measure on hipEngine.
 - Confirm the default route through `LLM.generate()`/`hipengine serve`; record
-  an `EXPERIMENTS.md` row and a worklog entry if the unit is a handoff.
+  the sweep in `benchmarks/experiments/` and a worklog entry for handoffs.
 
 **Risks.** Quant quality on hipEngine's gate; reduction-order changes breaking
 bitwise AR/MTP parity unless one contraction order is kept per row; startup
@@ -1209,8 +1209,8 @@ prompts and context once the engine-specific packs are available; record pack
 identity, commands and protocol. Until then, keep external rates labeled
 author-reported.
 
-**Every phase:** update the status board, add one `benchmarks/EXPERIMENTS.md`
-row per candidate, run the applicable tests, and write a worklog entry for any
+**Every phase:** update the status board, add one `benchmarks/experiments/`
+file per concluded sweep, run the applicable tests, and write a worklog entry for any
 decision, blocker or handoff.
 
 ## 8. Validation and non-goals
@@ -1242,13 +1242,13 @@ The campaign is complete when:
 
 - every P0 item is either landed with a same-host A/B, operator gate,
   model-quality gate (for promotion), default-route confirmation and recorded
-  evidence, or rejected with a row in `benchmarks/EXPERIMENTS.md` and deleted
+  evidence, or rejected with a record in `benchmarks/experiments/` and deleted
   code;
 - the `production` path passes the model-quality gate on the pinned checkpoint;
 - a same-host comparison against Crucible and faf (once their packs are
   available) shows the gap is closed or the remaining gap is attributed to named
   measured walls;
-- the model card, benchmark rollup, `EXPERIMENTS.md` and this campaign status
+- the model card, benchmark rollup, experiment files and this campaign status
   reflect the final state.
 
 ## 10. Source map

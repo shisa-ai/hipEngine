@@ -93,7 +93,7 @@ pins the known split-dependent shapes.
 
 Two parts, run at different cadences.
 
-### 4.1 Operator gate (every kernel change, every iteration)
+### 4.1 Operator gate (before ranking a kernel)
 
 Compare the kernel's output with a float64 NumPy reference
 (`hipengine/kernels/cpu_reference/`) on the same quantized inputs. The
@@ -108,13 +108,15 @@ quantization.
 | BF16 operands, FP32 accumulate | `<= 8e-3` |
 | Integer MMQ with declared activation quantization, vs a reference applying the same quantization | `<= 1e-5` |
 
-Also required: finite outputs; max-abs error reported; shapes covering 1, 7, 33
-and 4,096 rows, tile boundary ±1 and ragged tails; the strict fallback still
-registered. A kernel outside its class bound has a bug or the wrong declared
+Require finite outputs and report max-abs error. Cover the declared shape
+range: extremes, representative interiors, tile boundary ±1 and ragged tails
+where supported (for example 1, 7, 33 and 4,096 rows on general kernels).
+Exercise selection and the registered strict fallback outside specialized
+ranges. A kernel outside its class bound has a bug or the wrong declared
 class. Fix it or declare it honestly; do not loosen the bound per kernel.
 
-The operator gate is cheap. It is the gate an optimization loop runs on every
-candidate, together with the end-to-end speed measurement.
+Check each variant before ranking. Incomplete diagnostic probes may guide
+work but cannot establish correctness or speed. Confirm retained gains end to end.
 
 **Soak tooling for near-bound kernels.** A deterministic fixed-shape gate can
 pass while fresh inputs occasionally exceed the class bound.
@@ -154,8 +156,9 @@ readings:
 | unclear, needs more texts | Zero is inside, and so is a loss above the limit | If the check failed, add texts |
 
 The reading never decides: the limits above do. When a category fails and reads
-`unclear`, write more texts for it before scoring any of them, add them as a
-further `--gold` file, and count all of them, whatever they show. One change in
+`unclear`, investigate or raise the uncertainty with the lead. For a larger
+sample, freeze an unused set before scoring, add it as a further `--gold`
+file and count all texts regardless of outcome. An unclear failure still fails. One change in
 twenty that is only rounding still reads as better or worse. Two texts settle
 nothing, because their margin is 13 standard errors.
 
@@ -164,8 +167,8 @@ each category keeps the weight it has in the first file, so more texts in one
 category do not dilute a loss in another. The repeats for determinism run the
 first file and the retrieval suite only.
 
-A candidate that beats `strict` on NLL passes the likelihood check by
-definition. Report alongside, never as the decision: NLL of the same GGUF
+Both overall and per-category limits apply. A better mean cannot offset a
+failing category. Report alongside, never as the decision: NLL of the same GGUF
 under llama.cpp, or of a BF16 teacher where available. A gap of more than 1%
 against llama.cpp on the same GGUF triggers a bug hunt in both of our profiles.
 
@@ -237,11 +240,12 @@ models and is not a quality loss unless NLL or tasks move.
 
 ## 5. Promotion and rejection
 
-**Promote.** A route that passes the operator gate and is faster joins the
-`fast` plan immediately. When it also passes the model gate it becomes the
-`production` default. There is no minimum percentage: every measured,
-quality-passing improvement ships. Keep the old route only while rollback or
-bisection still needs it, and log it in [`REFACTOR.md`](REFACTOR.md).
+**Promote.** Measure the operator-correct, faster route explicitly in `fast`.
+Batch compatible wins and qualify the final combined plan once, including
+long history for prompt changes. Verify the intended route ran. Promote after
+§§3–4 pass and the gain holds against the incumbent. Recheck affected evidence
+if the plan changes. Preserve required fallbacks; log temporary rollback or
+bisection routes in [`REFACTOR.md`](REFACTOR.md). There is no minimum gain.
 
 **Reject or withhold** only for a concrete, recorded reason:
 
@@ -254,7 +258,11 @@ bisection still needs it, and log it in [`REFACTOR.md`](REFACTOR.md).
    [`BENCHMARK.md`](BENCHMARK.md)).
 
 A withheld route records the failing artifact and the command that would clear
-it. Missing evaluation is never a rejection reason: run the evaluation.
+it. Missing evidence leaves promotion pending; it does not reject the idea or
+block users of the existing plan. If standard tooling cannot run, name the
+missing adapter or coverage, implement it or supply equivalent reproducible
+evidence under the same criteria. Escalate unresolved coverage to the lead;
+do not claim a pass or create an identity allowlist.
 
 ## 6. Registry and runtime
 

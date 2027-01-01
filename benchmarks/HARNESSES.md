@@ -184,7 +184,7 @@ VRAM/GTT unless `--skip-idle-check` is passed. Metrics for model files that are
 absent are skipped rather than failed.
 
 ```bash
-# refresh the baseline after an accepted win (merges into the per-GPU file)
+# deliberate baseline refresh on a matched idle host, after investigating misses
 python3 scripts/perf_regression_check.py --save
 
 # check the current tree against the stored baseline
@@ -198,15 +198,15 @@ python3 scripts/perf_regression_check.py \
 python3 scripts/perf_regression_check.py --only linear.q8_0.decode
 ```
 
-## Qwen4Exp production gates (short and long prompts)
+## Qwen4Exp diagnostics (short and long prompts)
 
-A route that changes arithmetic in the Qwen4Exp `production` plan runs two
-gates, each requiring a clean committed tree:
+Use [execution profiles §4](../docs/EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for promotion. To investigate drift or reproduce old results on a clean tree:
 
 - `scripts/qwen4exp_layer2_profile_gate.py --candidate <id>`: the 18-prompt
   calibrated envelope against `strict` (about 5 minutes).
 - `scripts/qwen4exp_long_context_gate.py --candidate <id>`: the long-prompt
-  gate (`docs/EXECUTION-PROFILES.md` section 6.1). The AR batch arm uses
+  diagnostic. The AR batch arm uses
   `--candidate ar_batch --batch-width 1|2`; width 4 is rejected rather than run
   below its 2,048-position bound. Its KL limits come from `strict` reruns with
   one rounding flip in the prompt embeddings, and it scores retrieval answers at

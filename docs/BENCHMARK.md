@@ -10,8 +10,10 @@ standard workloads, the artifact schema and harness gotchas are in
 The quality gate is in [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md).
 
 This file binds **published numbers**: rows in `benchmarks/README.md`, the root
-README, model cards, and claims made to the lead. Loop iterations and rejected
-experiments need only one new [experiment file](../benchmarks/experiments/README.md).
+README, model cards and other retained public results. For progress reports
+to the lead and commit messages, give the command, host and model, distinguish
+measurements from estimates and state the scope. Record a mechanism or sweep
+in one [experiment file](../benchmarks/experiments/README.md).
 
 ## 1. What a published number carries
 
@@ -35,7 +37,8 @@ rates as before → after unless one same-host protocol measured both.
 - End-to-end: one warmup, three measured runs, median reported, with min/max.
   Stdev above 5% of the median needs a named cause or more runs.
 - Microbenchmark: about 50 warmup and 200 measured iterations.
-- A/B: alternate baseline and candidate in one session on one host.
+- A/B: alternate arms on one host in one measurement session. Use separate
+  model-owning processes for different profiles or process-wide settings.
 - Sub-percent microbenchmark keeps: derive a noise floor from A/A runs across
   random placement pads, `max(0.3%, 2 * worst A/A median deviation)`, then
   require the candidate median gain above that floor, run agreement, and a
@@ -106,8 +109,8 @@ commits. Run `python3 scripts/commit_refs.py install-hooks` once per clone:
 If the rebase also changed code that a row depends on, the record lists it in
 `rebased_paths` and the row reads `REFRESH` or `REVIEW` until it is measured again.
 
-Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and
-only when the lead asks.
+Follow [`HOWTO-README.md`](HOWTO-README.md) Rule 0. The rollup covers numbers
+in existing generated cells only. Other changes need a specific lead request.
 
 ## 5. Capacity questions
 

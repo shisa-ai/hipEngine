@@ -56,8 +56,8 @@ they are not substitutes for the logical-unit status.
 
 Write an entry for a decision, a blocker, a handoff, or a substantial landed
 unit the next session needs, and commit it with the code it describes. Do not
-write entries for rejected or neutral experiments: those get one row in
-`benchmarks/EXPERIMENTS.md` (see `docs/OPTIMIZATION.md` §6). Do not write
+write entries for rejected or neutral experiments: create one file per
+mechanism or sweep in `benchmarks/experiments/` (see `docs/OPTIMIZATION.md` §6). Do not write
 entries for routine commits, trivial commands or typos. Published benchmark
 numbers follow `docs/BENCHMARK.md`.
 
