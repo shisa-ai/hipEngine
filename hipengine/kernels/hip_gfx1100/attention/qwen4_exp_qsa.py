@@ -1268,24 +1268,32 @@ def qwen4_exp_qsa_pool_rows_f32(
         rows, blocks, ratio, index_dim, rotary_dim, float(theta), float(eps), stream))
 
 
+# Workgroups of a row, each with eight blocks at a time. On a Radeon 8060S 128 to 512 take the same time up to 4,096
+# blocks, and with 8,192 a context of 65,536 takes half as long again. Workgroups that find nothing to do cost nothing
+# up to about 2,048 a row.
+SCORE_GROUPS = 256
+
+
 def qwen4_exp_qsa_score_slots_h4_d128_f32(
     queries_ptr: int, pooled_keys_ptr: int, scores_ptr: int, positions_ptr: int, slots_ptr: int,
-    rows: int, blocks: int, slot_blocks: int, ratio: int, *,
+    rows: int, blocks: int, slot_blocks: int, ratio: int, *, groups: int = SCORE_GROUPS,
     stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
     """Score each row's four queries of 128 against the complete blocks of its slot, at most ``blocks`` of them.
 
     ``scores`` has ``slot_blocks`` places per row. The scores have the bits of ``qwen4_exp_qsa_score_f32``.
+    A row reads its own context only, whatever ``blocks`` allows, in at most ``groups`` workgroups.
     """
 
-    if min(rows, blocks, ratio) <= 0 or blocks > slot_blocks:
+    if min(rows, blocks, ratio, groups) <= 0 or blocks > slot_blocks:
         raise ValueError("rows, blocks and ratio must be positive, and blocks within those of a slot")
     library = library or build_qwen4_exp_qsa(load=True)
     fn = signed_kernel_fn(
         library, "hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32",
-        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
     _check_launch(runtime or get_hip_runtime(), fn(
-        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, stream))
+        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, groups,
+        stream))
 
 
 def qwen4_exp_qsa_score_f32(

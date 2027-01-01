@@ -1450,6 +1450,8 @@ class Qwen4ExpResidentServingRunner(
         # MTP owners first: the batch pool is sized from what they leave.
         self._prepare_mtp()
         self._prepare_ar_batch()
+        if not self._prepared:
+            self._record_passes()
         self._prepared = True
         return required
 

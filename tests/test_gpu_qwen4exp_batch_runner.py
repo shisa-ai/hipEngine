@@ -1534,6 +1534,39 @@ def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, mon
             batch.close()
 
 
+def test_what_a_lone_request_runs_is_recorded_beforehand(two_qsa_model, monkeypatch) -> None:
+    """Checks in any slot replay from the first on, with the bits of an unrecorded runner."""
+
+    from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    # This small model lacks the scratch of ordered attention, without which a plain step is not recorded.
+    monkeypatch.setattr(replay_module.StepReplay, "can_run", lambda *args: False)
+    batches = [_batch(two_qsa_model, slots=2, check_rows=4) for _ in range(2)]
+    recorded, eager = batches
+    replay = recorded._step_replay = replay_module.StepReplay(recorded.runtime, recorded.backend, "pm4")
+    try:
+        empty = [_live_state(eager, slot) for slot in range(2)]
+        recorded.record_lone_request(range(1, 4))
+        made = replay.captures
+        assert made >= 3 and recorded.free_slots == (0, 1)
+        assert [_live_state(recorded, slot) for slot in range(2)] == empty
+        for slot in (1, 0):
+            owners = [batch.admit(slot) for batch in batches]
+            for rows in (1, 3, 2):
+                outs = []
+                for batch, owner in zip(batches, owners, strict=True):
+                    out = batch.check([(slot, owner, [5 + rows + at for at in range(rows)])], capture_logits=True)
+                    batch.commit_check([1])
+                    outs.append(out.logits)
+                assert np.array_equal(*outs)
+            for batch, owner in zip(batches, owners, strict=True):
+                batch.release(slot, owner)
+        assert replay.captures == made
+    finally:
+        for batch in batches:
+            batch.close()
+
+
 def test_a_check_without_drafts_is_a_plain_step(two_qsa_model) -> None:
     """Same kernels, so the same bits: logits, recurrent states and histories."""
 

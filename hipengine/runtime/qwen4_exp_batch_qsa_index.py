@@ -273,8 +273,6 @@ class Qwen4ExpBatchQsaIndexState:
     identity: int
     active: Qwen4ExpBatchQsaIndexActiveRows | None = None
     capture_step: bool = False
-    # The blocks that a recorded step scores, at least those of its longest context. 0: all that fit in the window.
-    capture_blocks: int = 0
     _placed_slots: set[int] = field(default_factory=set)  # Those with other places than ``block_starts`` began with.
     pending_rollback: Qwen4ExpBatchQsaIndexRollback | None = None
     #: Non-owning device view the published query positions are read from when
@@ -546,6 +544,16 @@ class Qwen4ExpBatchQsaIndexState:
             raise ValueError(f"slot {parsed} cannot go from cursor {int(self.cursor_host[parsed])} to {cursor}")
         self.cursor_host[parsed] = cursor
         self.pooled_count_host[parsed] = min(int(self.pooled_count_host[parsed]), cursor // self.compression_ratio)
+        self.active = None
+
+    def stand_at(self, slot: int, cursor: int) -> None:
+        """Count ``cursor`` keys in an empty ``slot``, which holds zeros. Only for steps whose answer nobody reads."""
+
+        parsed = self._require_slot(slot)
+        if int(self.cursor_host[parsed]) or not 0 < cursor <= self.complete_blocks * self.compression_ratio:
+            raise ValueError(f"slot {parsed} cannot be put at {cursor}")
+        self.cursor_host[parsed] = cursor
+        self.pooled_count_host[parsed] = cursor // self.compression_ratio
         self.active = None
 
     def validate_rows(
@@ -909,16 +917,13 @@ class Qwen4ExpBatchQsaIndexState:
         query_stride = self.index_heads * self.index_dim * DType.FP32.itemsize
         pooled_stride = self.complete_blocks * self.index_dim * DType.FP32.itemsize
         score_stride = self.complete_blocks * DType.FP32.itemsize
-        recorded = self.capture_blocks or self.complete_blocks
-        if self.capture_step and recorded < int(blocks.max()):
-            raise ValueError(f"a recording of {recorded} scored blocks does not cover {int(blocks.max())}")
         for row, slot in enumerate(slots.tolist()):
             qwen4_exp_qsa_score_f32(
                 queries + row * query_stride,
                 self.pooled_keys.ptr + slot * pooled_stride,
                 self.scores.ptr + row * score_stride,
                 1,
-                recorded if self.capture_step else int(blocks[row]),
+                self.complete_blocks if self.capture_step else int(blocks[row]),
                 self.index_heads,
                 self.index_dim,
                 stream=stream,
@@ -1008,8 +1013,8 @@ class Qwen4ExpBatchQsaIndexState:
         """The selection of every active row, short contexts included, with launches that do not depend on the rows.
 
         Slots and positions come from device tables, so a recording of the launches fits any requests. A row
-        with no more complete blocks than the budget gets all of its positions. ``pool_backlog`` comes before,
-        and ``scored_blocks`` covers the longest row.
+        with no more complete blocks than the budget gets all of its positions. ``pool_backlog`` comes before.
+        ``scored_blocks`` covers the longest row that the recording is for. A shorter one costs no more for it.
         """
 
         self._require_open()

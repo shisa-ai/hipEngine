@@ -19,10 +19,6 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
         params = SamplingParams(max_tokens=17, temperature=0, ignore_eos=True)
         generator = llm._get_text_generator()
         service = generator.create_resident_model_runner(capacity=1)
-        service.prepare()
-        batch = service._ar_batch.runner
-        owner = batch._step_replay
-        assert owner.options['transport'] == 'pm4'
 
         from hipengine.runtime import qwen4_exp_batch_runner as layers
         original = layers.run_qwen4_exp_gr_read
@@ -34,7 +30,19 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
                 deferred.append(args[0])
             return original(*args, **kwargs)
 
+        service.prepare()
+        batch = service._ar_batch.runner
+        owner = batch._step_replay
+        assert owner.options['transport'] == 'pm4'
+        # Each PLE stage needs a materialized residual. The head can consume the last layer's deferred result just
+        # like another attention read.
         monkeypatch.setattr(layers, 'run_qwen4_exp_gr_read', record_read)
+        for key in tuple(owner.entries):
+            owner._forget(key)
+        owner.captures = owner.replays = 0
+        batch.record_lone_request()
+        expected = sum(i + 1 not in batch._ple_layers for i in range(len(batch.config.layer_types)))
+        assert owner.captures == 4 and len(deferred) == 4 * expected > 0
 
         def run(prompt):
             chunks = list(llm.stream_detailed(prompt, params))
@@ -42,10 +50,12 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
             return chunks[-1].generated_token_ids, ''.join(c.text for c in chunks)
 
         if hip_test_target_arch == 'gfx1151':
+            # Recorded before the first request: greedy and sampled steps, with a short context and with a long one.
+            assert owner.captures == 4 and sorted(sparse for sparse, _ in owner.entries) == [False, False, True, True]
             short = run(tuple(range(100, 612)))
-            assert not owner.entries and owner.context is None
+            assert owner.captures == 4 and owner.replays > 10
             params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True)
-        # Short, long, across the change to sparse attention, and across 1,024 blocks, where a recording of its own begins.
+        # Short, long, across the change to sparse attention, and across 1,024 blocks.
         for length in (512, 4096, 2045, 4032):
             prompt = tuple(100 + i % 1000 for i in range(length))
             batch._step_replay = None
@@ -63,15 +73,9 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
             params = SamplingParams(max_tokens=17, temperature=0, ignore_eos=True)
             assert run(tuple(range(100, 612))) == short
             assert owner.replays > prior
-        scored = {policy[-1] for sparse, policy, _ in owner.entries if sparse}
-        assert scored == {1024, 4352 // batch.index_states[0].compression_ratio}
-        assert owner.captures == 3 and owner.replays > 0
+        assert owner.captures == 4 and owner.replays > 0
         assert sum(sub.launches for sub in owner.entries.values()) == owner.captures + owner.replays
         assert not batch.graph_stats['reject'] and not batch.graph_stats['eager']
-        # Each PLE stage needs a materialized residual. The head can consume
-        # the last layer's deferred result just like another attention read.
-        expected = sum(i + 1 not in batch._ple_layers for i in range(len(batch.config.layer_types)))
-        assert len(deferred) == owner.captures * expected > 0
     assert not owner.entries and owner.context is None
     after = memory_stats()
     for key in ('current_allocated_bytes', 'active_allocations'):
@@ -109,7 +113,8 @@ def test_a_lone_request_replays_in_any_slot(hip_test_target_arch, monkeypatch):
                 assert replay.replays - before > 100
             if other is not None:
                 batch.release(0, other)
-        assert {(sparse, at) for sparse, _, at in replay.entries} == {(False, 0), (True, 0), (True, 1)}
+        # A recording holds for every slot and any length of the context. There is one for greedy and one for sampled steps.
+        assert sorted(key[0] for key in replay.entries if len(key) == 2) == [False, False, True, True]
         # Two requests share steps of two rows, recorded as well, though one is long. A lone one after them replays again.
         before = replay.replays
         assert all(len(out.generated_token_ids) == 129 for out in llm.generate_detailed(prompts[:2], params))

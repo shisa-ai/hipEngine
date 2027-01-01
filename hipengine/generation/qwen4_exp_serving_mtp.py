@@ -58,11 +58,23 @@ class Qwen4ExpServingMTP:
                 checkpoint = target.begin_device_transaction(reuse_snapshot=True)
                 target.commit_device_transaction(checkpoint)
                 self._mtp_snapshot_ready.add(id(target))
-                # A recording belongs to one runner and one draft. Only a lone slot
-                # always pairs the same two.
-                record = getattr(provider, "record_widths", None)
-                if callable(record) and len(self._all_runners) == len(self._all_drafts) == 1:
-                    record(target, self._all_drafts[0])
+
+    def _record_passes(self):
+        """Record what every request runs, before the first one comes."""
+
+        provider, batch = self.generator._speculative_provider, self._ar_batch
+        drafts = self._all_drafts
+        if batch is not None:
+            most = getattr(provider, "max_drafts", 0) if batch.checks_drafts else 0
+            record = getattr(batch.runner, "record_lone_request", None)
+            if callable(record):
+                record(range(1, most + 2) if most else (), taps=getattr(drafts[0], "taps", None) or () if drafts else ())
+        if provider is not None and not (batch is not None and batch.checks_drafts):
+            # Here a recording belongs to one runner and one draft. Only a lone slot
+            # always pairs the same two.
+            record = getattr(provider, "record_widths", None)
+            if callable(record) and len(self._all_runners) == len(drafts) == 1:
+                record(self._all_runners[0], drafts[0])
 
     def _new_draft(self, provider):
         if callable(getattr(provider, 'new_draft', None)):

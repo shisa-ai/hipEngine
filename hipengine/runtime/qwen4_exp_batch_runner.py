@@ -171,10 +171,6 @@ from hipengine.runtime.qwen4_exp_runner import (
 QWEN4_EXP_BATCH_BLOCK_SIZE = 256
 
 
-# A recorded pass with long contexts scores as many blocks each time: these at least, or twice as many, and so on.
-LEAST_SCORED_BLOCKS = 1024
-
-
 @dataclass(frozen=True)
 class Qwen4ExpBatchDecodeResult:
     """One N-row decode step's output, indexed by batch row.
@@ -2461,15 +2457,14 @@ class Qwen4ExpGGUFBatchRunner:
             mode = capture_mode(self.index_states, position, slot)
             if mode is not None:
                 policy = self._replay_policy(rows)
-                if mode:
-                    scored = self._blocks_to_score(position)
-                    policy += (scored,)
-                    for index in self.index_states:
-                        index.capture_blocks = scored
+                # The selection for any rows finds the slot in a table. Otherwise the recording is for this slot.
+                tabled = mode and all(index.selects_any_rows for index in self.index_states)
+                if mode and not tabled:
+                    policy += (slot,)
                 # Pool capacity is page-rounded and can overstate the request budget.
                 remaining = capture_span(position, self._admissions[slot].requested_end, mode,
                                          self.index_states[0].dense_equivalent_limit)
-                if not replay.can_run(mode, policy, remaining, slot):
+                if not replay.can_run(mode, policy, remaining):
                     mode = None
         if mode is None:
             key = None if replay is None else self._rows_replay_key(plan)
@@ -2478,8 +2473,16 @@ class Qwen4ExpGGUFBatchRunner:
             else:
                 self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
         else:
-            replay.run(self.index_states, position, mode, policy,
-                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True), slot=slot)
+            def execute(stream: int) -> int:
+                if tabled:
+                    self.selection.scored_blocks = self.index_states[0].complete_blocks
+                    self.selection.row_slots_ptr = step_metadata.row_slots.ptr
+                try:
+                    return self._execute_layers(rows, stream, None, chain_residuals=True)
+                finally:
+                    self.selection.scored_blocks = 0
+
+            replay.run(self.index_states, position, mode, policy, execute, slot=slot)
         if self.updates is not None and not plan.requests:
             for slot in plan.slots:
                 self.updates.keep(slot, 1)
@@ -2493,7 +2496,7 @@ class Qwen4ExpGGUFBatchRunner:
         """What the launches of this step depend on, or None if it cannot be recorded.
 
         Slots and positions only come from tables. With every request in the range of dense attention there is no
-        selection. Otherwise all rows go through it, and the number of blocks to score grows by powers of two.
+        selection. Otherwise all rows go through it, and each scores its own context.
         """
 
         if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
@@ -2503,21 +2506,9 @@ class Qwen4ExpGGUFBatchRunner:
         if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
             if not self._selects_any_rows():
                 return None
-            scored = self._blocks_to_score(longest)
+            scored = self.index_states[0].complete_blocks
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
                 self._replay_policy(plan.rows), scored)
-
-    def _blocks_to_score(self, longest: int) -> int:
-        """How many blocks a recording scores for contexts up to position ``longest``.
-
-        It is a power of two, so that few lengths need a recording of their own. Scoring all blocks of a window of
-        262,144 tokens instead takes 1.9 ms of each step on a Radeon 8060S, whatever the context holds.
-        """
-
-        index, scored = self.index_states[0], LEAST_SCORED_BLOCKS
-        while scored < (longest + 1) // index.compression_ratio:
-            scored *= 2
-        return min(scored, index.complete_blocks)
 
     def _selects_any_rows(self) -> bool:
         """Whether a pass with long contexts can run without the host: selection and attention for any rows."""
@@ -3059,6 +3050,38 @@ class Qwen4ExpGGUFBatchRunner:
         except BaseException:
             self._poisoned.update(request.slot for request in plan.requests)
             raise
+
+    def record_lone_request(self, rows: Sequence[int] = (), *, taps: Iterable[int] = ()) -> None:
+        """Record what a request alone runs: plain steps, and checks of ``rows`` rows with these ``taps`` layers.
+
+        With a short and with a long context, in any slot, greedy and sampled, as a draw needs the scores of the whole
+        head. Without this its first answers run unrecorded, or wait for the recordings. Shapes are all that counts,
+        so an empty slot is put where it is needed.
+        """
+
+        replay, rows = self._step_replay, tuple(rows)
+        if replay is None or self._graphs is None or not self._graphs.enabled:
+            return
+        sink = dict.fromkeys(taps, lambda ptr, count, stream: None)
+        limit = min((index.dense_equivalent_limit for index in self.index_states), default=self.max_positions)
+        for start in (1, limit + 16):
+            end = start + 6 + max(rows, default=1)
+            if end > self.max_positions:
+                return
+            owner = self.admit(0, positions=end)
+            try:
+                self._admissions[0].position = start
+                for index in self.index_states:
+                    index.stand_at(0, start)
+                with replay.at_once():
+                    for draws in (False, [1.0]):
+                        for count in rows:
+                            self.check([(0, owner, [0] * count)], taps=[sink], capture_logits=draws)
+                            self.commit_check([1]) if count == 1 else self.discard_check()
+                        for _ in range(2):  # Only a second step finds the tables of its slot in place, as a replay does.
+                            self.step([0], slots=[0], owners=[owner], capture_logits=draws)
+            finally:
+                self.release(0, owner)
 
     def discard_check(self) -> None:
         """Forget the last check, if there is one: every request with drafts stands where it stood before.
