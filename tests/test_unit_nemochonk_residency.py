@@ -115,6 +115,21 @@ def test_no_prefix_or_draft_reservation_without_those_features():
     assert (plan.target_pages, plan.draft_pages, plan.reserve) == (257, 0, RUNTIME_FLOOR)
 
 
+@pytest.mark.parametrize("expert, row, link, steps", [
+    (49.0, 12.5, 234.0, (4 / 27, 1 / 27)),  # a Ryzen 9 5950X beside PCIe 4.0 x8
+    (49.0, 12.5, 117.0, (8 / 27, 2 / 27)),  # with twice the lanes
+    (41.4, 42.5, 234.0, (2 ** 1.75 / 27, 2 ** 1.75 / 27)),  # with four cores
+])
+def test_measured_costs_split_a_prompt_in_steps(expert, row, link, steps):
+    from hipengine.runtime.nemochonk_residency import split_costs
+
+    for noise in (0.95, 1.0, 1.05):
+        times = [(n, (expert + row * n) * noise) for n in (1, 4, 16)]
+        assert split_costs(link, times) == pytest.approx(steps)
+    # Times that grow faster than the rows leave nothing for the expert, which still costs something.
+    assert 0 < split_costs(link, [(1, 10.0), (4, 60.0), (16, 400.0)])[0] < 1e-3
+
+
 def _snapshot_runner(slots, *, packed=True):
     """A runner with two recurrent layers and the allocator's sizes, without a device."""
     from hipengine.runtime.nemochonk_device import DeviceAllocator, NemochonkDeviceRunner

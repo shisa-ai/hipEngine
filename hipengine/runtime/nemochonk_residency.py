@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,9 +32,10 @@ PROMOTE_MOST = 2
 HEAT_KEEP = 0.97
 PROMOTE_MARGIN = 1.1
 PROMOTE_FLOOR = 1.5
-# What an expert costs in a prompt, in microseconds: over the link, and on the
-# CPU by expert and by row. Measured on PCIe 4.0 x8 and a Ryzen 9 5950X.
-LINK_US, CPU_US, CPU_ROW_US = 232.0, 50.0, 10.0
+# The CPU skips activations of zero, and prompts have more of them than random
+# inputs. They took 0.66 to 0.71 of the time for each row with 1 to 16 cores,
+# and were split best with 0.7.
+CPU_PROMPT_SHARE = 0.7
 # Rows of a prompt batch that the CPU takes at most.
 CPU_PAIRS = 24576
 # Slots that stay with the pool while the others hold a prompt's arrays.
@@ -40,6 +43,21 @@ LEAST_SLOTS = 128
 _PAGE = 4096
 # Host memory left for the page cache, the process and everything else.
 _HOST_MARGIN = 8 << 30
+
+
+def split_costs(link_us: float, cpu_us: Sequence[tuple[int, float]]) -> tuple[float, float]:
+    """What the CPU needs for an expert of a prompt and for each of its rows, by the time of a copy over the link.
+
+    ``cpu_us`` holds times of an expert with a number of random rows. The steps
+    of 19% keep the noise of a measurement out of the split, which changes
+    the rounding of a prompt's sums.
+    """
+    rows, times = np.array(cpu_us, np.float64).T
+    fit = np.linalg.lstsq(np.stack([1 / times, rows / times], 1), np.ones(len(rows)), rcond=None)[0]
+    shares = np.maximum(fit * CPU_PROMPT_SHARE / link_us, 1e-4)
+    # A Ryzen 9 5950X beside PCIe 4.0 x8 lies in the middle of its steps, 4 and 1 of 27.
+    expert, row = 2 ** (np.round(4 * np.log2(27 * shares)) / 4) / 27
+    return float(expert), float(row)
 
 
 def available_host_bytes() -> int | None:
@@ -218,6 +236,38 @@ class _CpuExperts:
         self.room = [(host + int(o), device + int(o)) for o in at[:-1]]
         self.tokens, self.rows = tokens, rows
 
+    def compute_pairs(self, bank: tuple[int, ...], experts: np.ndarray, starts: np.ndarray, tokens: np.ndarray,
+                      weights: np.ndarray) -> None:
+        """Start on pairs grouped by expert. ``bank`` holds host pointers, and the inputs lie in the room."""
+        arrays = experts, starts, tokens, weights
+        self.sequence += 1
+        self.held = self.held[1:] + (arrays,)
+        self.engine.submit_pairs(self.room[0][0], bank, *arrays, self.room[3][0], self.room[5][0], self.sequence)
+
+    def measure(self, bank: tuple[int, ...], experts: int) -> list[tuple[int, float]]:
+        """Microseconds for an expert with a few numbers of random rows."""
+        rng = np.random.default_rng(0)
+        tokens = -(-2048 // self.top_k)
+        self.make_room(tokens)
+        inputs = rng.standard_normal(tokens * self.latent).astype(np.float32).view(np.uint32) >> 16
+        self.view(3, len(inputs), np.uint16)[:] = inputs
+        best = {1: math.inf, 4: math.inf, 16: math.inf}
+        answer = ctypes.c_uint32.from_address(self.room[0][0] + 4)
+        began, turns = time.perf_counter(), 0
+        while turns < 2 or time.perf_counter() - began < 0.5:
+            turns += 1
+            for rows in best:
+                count = min(experts, 2048 // rows, 256)
+                pairs = (rng.permutation(experts)[:count].astype(np.int32), np.arange(count + 1, dtype=np.int32) * rows,
+                         rng.integers(0, tokens, count * rows, np.int32), np.ones(count * rows, np.float32))
+                start = time.perf_counter()
+                self.compute_pairs(bank, *pairs)
+                while answer.value != self.sequence:
+                    if time.perf_counter() - start > 10:
+                        raise RuntimeError("the CPU did not deliver experts in time")
+                best[rows] = min(best[rows], (time.perf_counter() - start) * 1e6 / count)
+        return list(best.items())
+
     def view(self, part: int, count: int, dtype) -> np.ndarray:
         size = count * np.dtype(dtype).itemsize
         return np.frombuffer((ctypes.c_char * size).from_address(self.room[part][0]), dtype)
@@ -259,6 +309,8 @@ class ExpertResidency:
         self._staged: _StagedPrompt | None = None
         # While set, second matrices in host memory lie in the CPU's column layout.
         self.cpu: _CpuExperts | None = None
+        # CPU time of an expert of a prompt and of each of its rows, in copies of an expert over the link.
+        self.costs = (math.inf, math.inf)
         self._cpu_copies = 0
         self._host_of: dict[int, int] = {}
 
@@ -407,6 +459,34 @@ class ExpertResidency:
         for _, source in self.caches.values():
             self._flip(source, pack=True)
         self.cpu = _CpuExperts(self, blocks, spec, activation)
+        link, cpu = self._measure_link(NemochonkGlue(weights.target_arch, runtime=self.runtime)), self._measure_cpu()
+        self.costs = split_costs(link, cpu)
+        logging.getLogger('hipengine.residency').info(
+            'NemoChonk: an expert takes %.0f us over the link, and %s us on %d CPU cores with %s random rows; '
+            'prompts are split by %.3f copies for an expert and %.3f for a row',
+            link, '/'.join(f'{us:.0f}' for _, us in cpu), self.cpu.engine.threads, '/'.join(str(n) for n, _ in cpu),
+            *self.costs)
+
+    def _measure_link(self, glue) -> float:
+        """Microseconds to copy an expert into the pool, which must be empty."""
+        link, batch = self._link(glue), self._stage_batch
+        source = next(iter(self.caches.values()))[1]
+        host, device = self._stage_tables
+        table = np.frombuffer((ctypes.c_int32 * (2 * batch)).from_address(host), np.int32)
+        table[:batch], table[batch:] = np.arange(batch), np.arange(batch) % self.experts
+        best = math.inf
+        for _ in range(4):
+            start = time.perf_counter()
+            for _ in range(STAGE_PARTS):
+                link.copy_experts(device, device + 4 * batch, source, self.pool[0], self.slots, batch, self.vectors,
+                                  columns=True)
+            self.runtime.stream_synchronize(link.stream)
+            best = min(best, (time.perf_counter() - start) * 1e6 / (STAGE_PARTS * batch))
+        return best
+
+    def _measure_cpu(self) -> list[tuple[int, float]]:
+        source = next(iter(self.caches.values()))[1]
+        return self.cpu.measure(tuple(self._host_of[part] for part in source), self.experts)
 
     def _flip(self, bank: tuple[int, ...], *, pack: bool) -> None:
         flip_down(self._host_of[bank[2]], *self._shape, pack=pack)
@@ -561,8 +641,9 @@ class ExpertResidency:
             mine = used[:0]
         else:
             used = used[np.argsort(rows[used], kind='stable')]
-            on_cpu = np.concatenate(([0.0], np.cumsum(CPU_US + CPU_ROW_US * rows[used])))
-            on_link = LINK_US * np.arange(len(used), -1, -1)
+            expert, row = self.costs
+            on_cpu = np.concatenate(([0.0], np.cumsum(expert + row * rows[used])))
+            on_link = np.arange(len(used), -1, -1)
             cut = int(np.argmin(np.maximum(on_cpu, on_link)))
             cut = min(cut, int(np.searchsorted(np.cumsum(rows[used]), cpu.rows, 'right')))
             mine = used[:cut]
@@ -577,13 +658,11 @@ class ExpertResidency:
             place = np.flatnonzero(order < self.experts)
             place = place[np.argsort(order[place], kind='stable')].astype(np.int32)
             cpu.view(4, len(place), np.int32)[:] = place
-            arrays = (mine.astype(np.int32), np.concatenate(([0], np.cumsum(rows[mine]))).astype(np.int32),
-                      (place // cpu.top_k).astype(np.int32), cpu.view(2, pairs, np.float32)[place])
-            cpu.sequence += 1
+            cpu.compute_pairs(
+                tuple(self._host_of[part] for part in source), mine.astype(np.int32),
+                np.concatenate(([0], np.cumsum(rows[mine]))).astype(np.int32), (place // cpu.top_k).astype(np.int32),
+                cpu.view(2, pairs, np.float32)[place])
             cpu.pairs = _CpuPairs(cpu.sequence, len(place))
-            cpu.held = cpu.held[1:] + (arrays,)
-            cpu.engine.submit_pairs(cpu.room[0][0], tuple(self._host_of[part] for part in source), *arrays,
-                                    cpu.room[3][0], cpu.room[5][0], cpu.sequence)
         if in_order:
             routes[:] = on_gpu[routes] - 1
             self.runtime.memcpy_async(ws["router_ids"], cpu.room[1][0], routes.nbytes, MemcpyKind.HOST_TO_DEVICE,

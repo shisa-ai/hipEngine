@@ -236,6 +236,19 @@ def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu, le
         pytest.skip('requires AVX2')
     if lend:
         monkeypatch.setattr(residency, 'PROMOTE_MOST', 16)  # to fill the pool in a few steps
+    measured = []
+    measure, link = residency.ExpertResidency._measure_cpu, residency.ExpertResidency._measure_link
+
+    def measure_cpu(self):
+        measured.append((measure(self), self.cpu.engine.stats()))
+        return [(1, 90.0), (4, 135.0), (16, 315.0)]  # the split below must not depend on the host
+
+    def measure_link(self, glue):
+        assert 0 < link(self, glue) < 1e4
+        return 232.0
+
+    monkeypatch.setattr(residency.ExpertResidency, '_measure_cpu', measure_cpu)
+    monkeypatch.setattr(residency.ExpertResidency, '_measure_link', measure_link)
     sent, ran, held = [], [], []
     steps = ((1, 1), (80, 2), (2, 3), (200, 1), (20, 4), (200, 7), *((1, i) for i in range(6)), (200, 7), (80, 2), (1, 9),
              (65, 2), (64, 1), (33, 5), *((n, 5 * n) for n in range(1, 9)), (100, 3), (20, 2), (1, 1))
@@ -296,7 +309,10 @@ def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu, le
         assert max(n for *_, n in held) > 0 and not any(n for rows, _, n in held if rows > 64)
         assert all((lent > 0) == (rows > 64) for rows, lent, _ in held) and len({lent for _, lent, _ in held}) == 3
     if cpu:
-        assert ran[0]['experts'] > 500 and not ran[0]['failures']
+        (times, probe), = measured
+        assert [rows for rows, _ in times] == [1, 4, 16] and all(0 < us < 1e5 for _, us in times)
+        assert probe['requests'] >= 6 and not probe['requests'] % 3
+        assert ran[0]['experts'] > 500 + probe['experts'] and not ran[0]['failures']
 
 
 @pytest.mark.parametrize('arch', ['gfx1100', 'gfx1151'])

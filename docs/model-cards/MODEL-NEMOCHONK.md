@@ -656,17 +656,19 @@ elementwise/normalization glue.
   (AVX2), which gives the same bits as the GPU. While decoding, the hottest of
   them move into the pool in the background. In longer prompts the CPU takes the
   experts with the fewest rows, and the others are copied into the pool once,
-  beside the computation. That choice depends on the prompt alone, so a repeated
-  prompt gives the same bits. The profile with exact arithmetic copies them all.
+  beside the computation. That choice depends on the prompt and on what the CPU and
+  the link need for an expert, which is measured while the model loads, so a repeated
+  prompt gives the same bits. With fixed costs of a 16-core host, a prompt of 2048
+  tokens read at 1044 tok/s on 4 cores and 562 on 2, with measured ones at 1651 and 1442
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-measured-split-JsSDHPmTx7el.md)). The profile with exact arithmetic copies them all.
   Most of the workspace of long prompts lies in slots of the pool, which hold
   experts again while decoding. A prompt empties only the slots it needs. Limited to 12 GiB of experts on a W7900 with a
   PCIe 4.0 x8 link and a Ryzen 9 5950X (23 of 28 banks in RAM, the shape of a
-  24 GB card), four chat prompts decode at 86 tok/s, and at 111 tok/s with
+  24 GB card), four chat prompts decode at 97 tok/s, and at 125 tok/s with
   MTP. With every missing expert copied first it was 48.8 and 44.3. On the whole
-  card, with 13 banks in RAM, they decode at 106 and 156 tok/s. Prompts of
+  card, with 11 banks in RAM, they decode at 119 and 168 tok/s. Prompts of
   512, 2048 and 8192 tokens read at 1101, 2338 and 3902 tok/s, before 326, 831
-  and 1587, and a chat prompt takes 0.15 s, before 0.64 s. The split between the
-  CPU and the link uses costs measured on that host.
+  and 1587, and a chat prompt takes 0.15 s, before 0.64 s.
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for
