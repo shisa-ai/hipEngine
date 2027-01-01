@@ -40,6 +40,7 @@ DENSE_F16_GEMM_K_MULTIPLE = 32
 # The same FP32-weight GEMM as a multi-row router-logits producer: the launch
 # ABI (hidden rows, router weight, logits, rows, hidden, experts) is identical.
 ROUTER_F16_GEMM_VARIANT = "f32_hidden_f16_wmma_gemm"
+DENSE_F16_PAIR_VARIANT = "f16_wmma_pair_f32w_f32_out"
 ROUTER_BF16_HILO_VARIANT = "bf16_hidden_bf16_hilo_wmma_gemm"
 ROUTER_F32_HILO_VARIANT = "f32_hidden_bf16_hilo_wmma_gemm"
 
@@ -138,6 +139,19 @@ def _make(weight_dtype: str):
 dense_f16_gemm_f32_f32w_f32_out = _make("f32")
 dense_f16_gemm_f32_bf16w_f32_out = _make("bf16")
 dense_f16_gemm_f32_f16w_f32_out = _make("f16")  # K must be a multiple of 64
+
+
+def dense_f16_gemm_pair(
+    x_f16_ptr: int, weight_a_ptr: int, weight_b_ptr: int, out_a_ptr: int, out_b_ptr: int, rows: int,
+    in_features: int, out_features: int, x_stride: int, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """The products of FP16 rows, ``x_stride`` values apart, with two FP32 matrices of ``out_features`` rows each."""
+
+    fn = (library or build_dense_f16_gemm(load=True)).hipengine_dense_f16_gemm_f16_f32w_pair
+    fn.argtypes, fn.restype = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 4 + [ctypes.c_void_p], ctypes.c_int
+    (runtime or get_hip_runtime()).check(int(fn(
+        x_f16_ptr, weight_a_ptr, weight_b_ptr, out_a_ptr, out_b_ptr, rows, in_features, out_features, x_stride, stream)))
 
 
 def _make_hilo(act_dtype: str, weight_dtype: str):
@@ -239,6 +253,7 @@ def register_dense_f16_gemm_kernels(*, replace: bool = True) -> None:
             fn,
             replace=replace,
         )
+    register(KernelKey("hip_gfx1100", "linear_pair", "f32", DENSE_F16_PAIR_VARIANT), dense_f16_gemm_pair, replace=replace)
     register(
         KernelKey("hip_gfx1100", "router_logits", "f32", ROUTER_F16_GEMM_VARIANT),
         dense_f16_gemm_f32_f32w_f32_out,
@@ -266,6 +281,7 @@ register_dense_f16_gemm_kernels()
 __all__ = [
     "DENSE_F16_GEMM_K_MULTIPLE",
     "DENSE_F16_GEMM_VARIANT",
+    "DENSE_F16_PAIR_VARIANT",
     "ROUTER_BF16_HILO_VARIANT",
     "ROUTER_HILO_K_MULTIPLE",
     "ROUTER_HILO_MIN_OUTPUTS",
@@ -279,6 +295,7 @@ __all__ = [
     "dense_f16_gemm_f32_bf16w_f32_out",
     "dense_f16_gemm_f32_f16w_f32_out",
     "dense_f16_gemm_f32_f32w_f32_out",
+    "dense_f16_gemm_pair",
     "plan_dense_f16_gemm_build",
     "plan_router_hilo",
     "register_dense_f16_gemm_kernels",

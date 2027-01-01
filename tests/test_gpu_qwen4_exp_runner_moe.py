@@ -462,5 +462,5 @@ def _upload(array: np.ndarray, runtime, allocations):
 
 def _download(device, shape, dtype, runtime):
     host = np.empty(shape, dtype=dtype)
-    copy_device_to_host(host_array_ptr(host), device, runtime=runtime)
+    copy_device_to_host(host_array_ptr(host), device, host.nbytes, runtime=runtime)
     return host

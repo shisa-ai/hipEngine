@@ -174,7 +174,11 @@ __device__ __forceinline__ halfx4_t stage4(const half_t* p) {
 // the eight waves split the columns; the rest split the rows. Operand roles in
 // the WMMA call match the scalar kernel (A = weights, B = activations), so each
 // output is the same sequence of 16-element F16 products accumulated in FP32.
-template <typename WeightT, int BM, int BN, int WAVES_M, typename ActT = float>
+// With PAIR two matrices of out_features columns each share the activations:
+// the columns of weight_b follow those of weight, and their products go to
+// out_b.
+template <typename WeightT, int BM, int BN, int WAVES_M, typename ActT = float,
+          bool PAIR = false>
 __launch_bounds__(256, 1)
 __global__ void dense_f16_gemm_staged_kernel(
     const ActT* __restrict__ x,
@@ -183,7 +187,10 @@ __global__ void dense_f16_gemm_staged_kernel(
     int rows,
     int in_features,
     int out_features,
-    int x_stride) {
+    int x_stride,
+    const WeightT* __restrict__ weight_b = nullptr,
+    float* __restrict__ out_b = nullptr) {
+  const int columns = PAIR ? 2 * out_features : out_features;
   constexpr int BK = 64;
   constexpr int STRIDE = BK + 8;
   constexpr int WAVES_N = 8 / WAVES_M;
@@ -212,8 +219,10 @@ __global__ void dense_f16_gemm_staged_kernel(
       const int idx = tid + i * 256;
       const int col = col0 + idx / (BK / 4);
       const int k = k0 + (idx % (BK / 4)) * 4;
-      if (col < out_features) {
-        areg[i] = stage4(weight + static_cast<size_t>(col) * in_features + k);
+      if (col < columns) {
+        const bool second = PAIR && col >= out_features;
+        areg[i] = stage4((second ? weight_b : weight) +
+                         static_cast<size_t>(second ? col - out_features : col) * in_features + k);
       } else {
         areg[i] = halfx4_t{0, 0, 0, 0};
       }
@@ -249,7 +258,7 @@ __global__ void dense_f16_gemm_staged_kernel(
   bool mlive[TM], nlive[TN];
 #pragma unroll
   for (int fm = 0; fm < TM; ++fm) {
-    mlive[fm] = col0 + wm * WTM + fm * 16 < out_features;
+    mlive[fm] = col0 + wm * WTM + fm * 16 < columns;
 #pragma unroll
     for (int fn = 0; fn < TN; ++fn) {
       acc[fm][fn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -321,8 +330,10 @@ __global__ void dense_f16_gemm_staged_kernel(
         const float* src = stg + (lane >> 1) * 16 + (lane & 1) * 8;
         const float4 v0 = *reinterpret_cast<const float4*>(src);
         const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
-        float* dst = out + static_cast<size_t>(row) * out_features + col;
-        if (col + 8 <= out_features) {
+        const bool second = PAIR && col >= out_features;
+        float* dst = (second ? out_b : out) + static_cast<size_t>(row) * out_features +
+                     (second ? col - out_features : col);
+        if (PAIR ? col < columns : col + 8 <= out_features) {
           *reinterpret_cast<float4*>(dst) = v0;
           *reinterpret_cast<float4*>(dst + 4) = v1;
         } else {
@@ -788,6 +799,29 @@ int launch_f16_act(const void* x, const WeightT* weight, float* out,
       dim3(256), 0, stream, static_cast<const half_t*>(x), weight, out,
       static_cast<int>(rows), static_cast<int>(in_features),
       static_cast<int>(out_features), static_cast<int>(x_stride));
+  return static_cast<int>(hipGetLastError());
+}
+
+// Two FP32 matrices of out_features columns each, a multiple of 8.
+extern "C" int hipengine_dense_f16_gemm_f16_f32w_pair(
+    const void* x, const float* weight_a, const float* weight_b, float* out_a,
+    float* out_b, int64_t rows, int64_t in_features, int64_t out_features,
+    int64_t x_stride, hipStream_t stream) {
+  if (!x || !weight_a || !weight_b || !out_a || !out_b || rows <= 0 ||
+      rows > INT32_MAX || in_features <= 0 || in_features % 64 != 0 ||
+      in_features > INT32_MAX || out_features <= 0 || out_features % 8 != 0 ||
+      out_features > 4096 || x_stride < in_features || x_stride % 4 != 0 ||
+      x_stride > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      (dense_f16_gemm_staged_kernel<float, 64, 256, 1, half_t, true>),
+      dim3(static_cast<unsigned int>((2 * out_features + 63) / 64),
+           static_cast<unsigned int>((rows + 255) / 256)),
+      dim3(256), 0, stream, static_cast<const half_t*>(x), weight_a, out_a,
+      static_cast<int>(rows), static_cast<int>(in_features),
+      static_cast<int>(out_features), static_cast<int>(x_stride), weight_b,
+      out_b);
   return static_cast<int>(hipGetLastError());
 }
 

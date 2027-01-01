@@ -6,6 +6,7 @@ Optional MMQ, graph, verification and transaction resources are not included.
 """
 
 from hipengine.kernels.hip_gfx1100.fused import qwen4_exp_mixer
+from hipengine.kernels.hip_gfx1100.linear.f16_mirror import ROW_PAD
 from hipengine.kernels.hip_gfx1100.moe import qwen4_exp_router
 
 GR_SMALL_M_MAX_ROWS = 16  # One WMMA tile.
@@ -112,7 +113,7 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
         tiles = (compact + 15 * experts + 15) // 16
         return (
             n * (4 * experts + 10 * h + 12 * ffn + 4)
-            + compact * (40 + 2 * h + 10 * ffn)
+            + compact * (40 + 2 * (h + ROW_PAD) + 10 * ffn + 2 * ROW_PAD)
             + 12 * experts + 16 * (experts + 1) + 8 * tiles + 8 + qwen4_exp_router.COUNTER_BYTES
         )
 

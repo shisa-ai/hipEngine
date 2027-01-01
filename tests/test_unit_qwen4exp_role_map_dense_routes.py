@@ -165,9 +165,9 @@ def test_dense_q8_0_sources_are_classified(filename: str) -> None:
             )
 
     if filename == "gguf_q8_0_dense_wide.hip":
-        # The F16-activation route's converters, for packed and for padded rows. Pinned so that a rename or
-        # a dropped kernel cannot silently remove the conversion coverage.
-        assert conversions == 2, f"{filename}: expected 2 conversions, got {conversions}"
+        # The F16-activation route's converters: for packed rows, for padded ones and back. Pinned so that
+        # a rename or a dropped kernel cannot silently remove the conversion coverage.
+        assert conversions == 3, f"{filename}: expected 3 conversions, got {conversions}"
 
 
 def test_routed_kernels_are_not_dense_projections() -> None:

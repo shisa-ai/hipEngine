@@ -337,13 +337,13 @@ def _layer_weights():
 def _gr_read(*args, **kwargs):
     return SimpleNamespace(normalized=None, gate=None,
                            mixed=SimpleNamespace(ptr=11),
-                           inject_logits=SimpleNamespace(ptr=12))
+                           inject_logits=SimpleNamespace(ptr=12), write_held=False, halves_only=False)
 
 
 def _moe_seen(seen):
     def moe(*args, **kwargs):
         seen.append(kwargs.get("q8_mapped_down", "absent"))
-        return SimpleNamespace(output=SimpleNamespace(ptr=14))
+        return SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None)
     return moe
 
 

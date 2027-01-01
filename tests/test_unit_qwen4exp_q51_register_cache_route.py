@@ -326,7 +326,7 @@ def test_current_chunk_counts(monkeypatch, tokens, expected):
 def _moe_seen(seen):
     def moe(*args, **kwargs):
         seen.append(kwargs.get("q51_register_cache", "absent"))
-        return SimpleNamespace(output=SimpleNamespace(ptr=14))
+        return SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None)
     return moe
 
 

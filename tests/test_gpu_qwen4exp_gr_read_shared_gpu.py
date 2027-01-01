@@ -136,7 +136,7 @@ def test_the_read_finishes_beside_other_work(one_launch, rows, tmp_path, monkeyp
         def read(stream):
             runner.run_qwen4_exp_gr_read(
                 following.ptr, norm.ptr, down, up, inject, scratch, rows=rows, branches=BRANCHES, hidden=HIDDEN, low_rank=RANK,
-                pending_write=(source.ptr, block.ptr, logits.ptr, False), stream=stream, runtime=runtime)
+                pending_write=runner.ResidualWrite(source.ptr, block.ptr, logits.ptr), stream=stream, runtime=runtime)
 
         def everything(stream):
             with few_rows(one_launch):

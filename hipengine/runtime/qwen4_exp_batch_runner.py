@@ -134,7 +134,7 @@ from hipengine.runtime.qwen4_exp_batch_updates import RecurrentUpdates
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
-    ExpertGridPolicy, resolve_expert_grid_policy,
+    ResidualWrite, ExpertGridPolicy, resolve_expert_grid_policy,
     _qwen4_exp_q8_tile_scope,
     _resolve_production_moe_prefill_enabled,
     _resolve_q4_dp4a_decode,
@@ -300,8 +300,8 @@ def run_qwen4_exp_batch_gdn_layer(
     residual_ptr: int,
     weights: Qwen4ExpGDNLayerDeviceWeights,
     *,
-    pending_write: tuple[int, int, int, bool] | None = None,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    pending_write: ResidualWrite | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -575,7 +575,7 @@ def _run_layer_ffn(
     weights: object,
     scratch: object,
     *,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -646,7 +646,7 @@ def _run_layer_ffn(
 
     attention_inject = scratch.attention_gr.inject_logits
     # The read launches this write, in one kernel with its norm where there is one for the shape.
-    pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
+    pending_write = ResidualWrite(residual_ptr, mixer_output_ptr, attention_inject.ptr)
     ffn_read = run_qwen4_exp_gr_read(
         scratch.after_attention.ptr,
         weights.ffn_gr.norm_weight_ptr,
@@ -706,8 +706,8 @@ def _run_layer_ffn(
         q5k_iu8_exact_enabled=q5k_iu8_exact_enabled,
     )
     if defer_write is not None:
-        defer_write.append((scratch.after_attention.ptr, moe_output.output.ptr,
-                            ffn_read.inject_logits.ptr, True))
+        defer_write.append(ResidualWrite(scratch.after_attention.ptr, moe_output.output.ptr,
+                                         ffn_read.inject_logits.ptr, block_bf16=True))
         return
     qwen4_exp_gr_write_bf16_bf16(
         scratch.after_attention.ptr,
@@ -726,8 +726,8 @@ def run_qwen4_exp_batch_qsa_layer(
     residual_ptr: int,
     weights: Qwen4ExpQSALayerDeviceWeights,
     *,
-    pending_write: tuple[int, int, int, bool] | None = None,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    pending_write: ResidualWrite | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),

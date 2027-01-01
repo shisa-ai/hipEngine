@@ -8,6 +8,7 @@ from hipengine.kernels.hip_gfx1100.moe import qwen4_exp_router as router
 from hipengine.loading.qwen4_exp_gguf import qwen4_exp_gguf_config_from_metadata
 from hipengine.loading.qwen4_exp_scratch import qwen4_exp_scratch_breakdown
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpPrefillWorkspace
+from hipengine.kernels.hip_gfx1100.linear.f16_mirror import ROW_PAD
 from scripts.qwen4exp_allocation_census import census, simulated_runner
 from scripts.qwen4exp_chunk_workspace import capture_workspace, use_workspace
 from tests._qwen4_exp_gguf_fixtures import _info
@@ -50,8 +51,14 @@ def test_allocation_sequence_matches_frozen_census_with_moe_and_barrier_deltas()
         for item in row["allocations"]:
             if item["owner"] in retired:
                 continue
-            expected.append(item)
             owner, _, field = item["owner"].rpartition(".")
+            if field in ("expert_intermediate", "expert_down"):
+                # Their rows are padded since 2027-01-01.
+                layer_rows = 1 if owner in ("gdn_scratch.moe", "qsa_scratch.moe") else rows
+                pad = layer_rows * config().expert_used_count * ROW_PAD * 2
+                item = {**item, "nbytes": item["nbytes"] + pad}
+                owners[owner.split(".")[0]] += pad
+            expected.append(item)
             if field == "group_lane_to_row":
                 expected.append({"owner": f"{owner}.router_counters", "nbytes": router.COUNTER_BYTES})
                 owners[owner.split(".")[0]] += router.COUNTER_BYTES

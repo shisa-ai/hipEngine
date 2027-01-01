@@ -89,7 +89,7 @@ def _layer(monkeypatch: pytest.MonkeyPatch, recorded: dict[str, object], **extra
     def gr_read(*args, **kwargs):
         return SimpleNamespace(normalized=None, gate=None,
                                mixed=SimpleNamespace(ptr=11),
-                               inject_logits=SimpleNamespace(ptr=12))
+                               inject_logits=SimpleNamespace(ptr=12), write_held=False, halves_only=False)
 
     def mixer(*args, **kwargs):
         recorded["gdn_exact_bulk_conv"] = kwargs.get(
@@ -100,7 +100,7 @@ def _layer(monkeypatch: pytest.MonkeyPatch, recorded: dict[str, object], **extra
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gdn_token_mixer", mixer)
     monkeypatch.setattr(
         runner_module, "run_qwen4_exp_moe",
-        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14)),
+        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None),
     )
     monkeypatch.setattr(runner_module, "_qwen4_exp_gr_pending_write", lambda *a, **k: None)
     monkeypatch.setattr(runner_module, "_qwen4_exp_gr_defer_write", lambda *a, **k: False)

@@ -518,10 +518,10 @@ def test_the_dense_layer_forwards_the_owner_to_the_mixer(
         runner_module, "run_qwen4_exp_gr_read",
         lambda *a, **k: SimpleNamespace(
             normalized=None, gate=None, mixed=SimpleNamespace(ptr=11),
-            inject_logits=SimpleNamespace(ptr=12)))
+            inject_logits=SimpleNamespace(ptr=12), write_held=False, halves_only=False))
     monkeypatch.setattr(
         runner_module, "run_qwen4_exp_moe",
-        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14)))
+        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None))
     monkeypatch.setattr(
         runner_module, "_qwen4_exp_gr_pending_write", lambda *a, **k: None)
     monkeypatch.setattr(

@@ -1,4 +1,8 @@
-"""Route raw GGUF experts as a unit: BF16 input, private FP16 hidden, BF16 output."""
+"""Route raw GGUF experts as a unit: BF16 or FP16 input, private FP16 hidden, BF16 output.
+
+There are two sets of the same kernels. Those for an FP16 input take and write rows with ``ROW_PAD`` more values than
+they are wide, which keeps the scattered rows of a tile out of each other's way in the caches.
+"""
 from contextlib import ExitStack
 import ctypes as ct
 from functools import partial
@@ -10,6 +14,7 @@ from hipengine.kernels import launch_census
 from hipengine.kernels.backends import hip_target_arch_for_backend
 from hipengine.kernels.registry import KernelKey, register
 from ..convert.cast import bf16_to_fp16
+from ..linear.f16_mirror import ROW_PAD
 
 VARIANT = 'loom_routed_f16'
 # Each expert may contribute a partial tile in addition to full 128-route tiles.
@@ -23,15 +28,20 @@ _CONFIG = {'flash_next.moe.hidden_size': 2048, 'flash_next.moe.ffn_size': 512,
            'flash_next.token_count': 4096, 'flash_next.wide_stage': 0}
 
 
+PADDED_HIDDEN, PADDED_FFN = 2048 + ROW_PAD, 512 + ROW_PAD
+assert ROW_PAD == 64, "the source adds 64"
+
+
 class LoomExperts:
-    def __init__(self, *, backend, runtime):
+    def __init__(self, *, backend, runtime, padded=False):
+        self.padded = padded
         self.runtime = runtime
         self.backend = backend
         source = Path(__file__).with_name('loom_src').joinpath('qwen4_experts.loom').read_text()
         arch = hip_target_arch_for_backend(backend)
         with ExitStack() as stack:
             def load(root):
-                path = compile_loom(source, arch=arch, root=root, config=_CONFIG)
+                path = compile_loom(source, arch=arch, root=root, config={**_CONFIG, 'flash_next.wide_stage': int(padded)})
                 return stack.enter_context(LoomKernel(path, root, runtime=runtime))
 
             self.route = load('q4_expert_routes')
@@ -48,6 +58,7 @@ class LoomExperts:
 
 
 def _run(g, d, x, ids, tasks, gate, up, down, intermediate, output, rows, *, library, stream=0):
+    """``x`` has the BF16 rows, or for a ``padded`` library the FP16 ones."""
     if not LEAST_ROWS <= rows <= 4096 or not all((x, ids, tasks, gate, up, down, intermediate, output)):
         raise ValueError('invalid Loom expert rows or buffers')
 
@@ -57,10 +68,12 @@ def _run(g, d, x, ids, tasks, gate, up, down, intermediate, output, rows, *, lib
                       block=(threads, 1, 1), stream=stream)
 
     launch(library.route, 1, 1024, library.spans.ptr + (rows - 1) * 12, ids, tasks)
-    # Convert once per token, not once per expert and column tile. The down
-    # output has top_k times the required space and is idle until gate finishes.
-    bf16_to_fp16(x, output, rows * 2048, stream=stream, runtime=library.runtime)
-    launch(library.gates[g], _RECORDS * 8, 256, output, tasks, gate, up, intermediate)
+    if not library.padded:
+        # Convert once per token, not once per expert and column tile. The down
+        # output has top_k times the required space and is idle until gate finishes.
+        bf16_to_fp16(x, output, rows * 2048, stream=stream, runtime=library.runtime)
+        x = output
+    launch(library.gates[g], _RECORDS * 8, 256, x, tasks, gate, up, intermediate)
     launch(library.downs[d], _RECORDS * 16, 256, intermediate, tasks, down, output)
 
 
