@@ -18,6 +18,7 @@ from hipengine.benchmark.provenance import collect_artifact_provenance
 from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import memory_stats
 from hipengine.runtime.laguna_gguf_runner import LagunaGGUFResidentSession
+from scripts.laguna_target_ar_bench import _timing_screen
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = Path("/home/lhl/models/gguf/laguna-s-2.1-Q4_K_M.gguf")
@@ -281,13 +282,11 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     passed = bool(exact and every_setup_improved and ttft_non_regressive and recovered)
 
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_session_pool_benchmark",
-        "status": "accepted" if passed else "rejected",
-        "pass": passed,
-        "performance_claim": passed,
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             "direct synchronized target first-token wall; resident model load excluded; "
             "fresh borrowing session versus reset borrowing session"
         ),

@@ -532,3 +532,22 @@ def test_mixed_q6_fixed_metadata_cli_defaults_on_with_explicit_disable(
         ["laguna_target_ar_bench.py", "--disable-mixed-q6-fixed-meta-attention"],
     )
     assert benchmark._parse_args().disable_mixed_q6_fixed_meta_attention
+
+
+def test_no_laguna_bench_grants_a_speed_claim():
+    import ast
+    from pathlib import Path
+
+    scripts = sorted(Path(benchmark.__file__).parent.glob("laguna_*.py"))
+    claims, screens = [], set()
+    for path in scripts:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Dict):
+                claims += [f"{path.name}:{value.lineno}" for key, value in zip(node.keys, node.values, strict=True)
+                           if isinstance(key, ast.Constant) and key.value == "performance_claim"
+                           and not (isinstance(value, ast.Constant) and value.value is False)]
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_timing_screen":
+                screens.add(path.stem)
+    assert not claims
+    assert {"laguna_f16_prefill_bench", "laguna_swa_prefill_bench", "laguna_grouped_down_prefill_bench",
+            "laguna_session_pool_bench", "laguna_q4_k_x8_exact_decode_bench"} <= screens

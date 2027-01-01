@@ -45,6 +45,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_x8_selected_gemv import (
 from hipengine.loading.gguf import GGUFReader
 from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16_qmicro
 from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8
+from scripts.laguna_target_ar_bench import _timing_screen
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = Path("/home/lhl/models/gguf/laguna-s-2.1-Q4_K_M.gguf")
@@ -451,11 +452,10 @@ def main() -> None:
         item["candidate_over_t16"] <= 1.02 for item in results.values()
     )
     artifact = {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_q4_k_exact_decode_leaf",
-        "status": "retained" if exact and within_gate else "rejected",
-        "performance_claim": bool(exact and within_gate),
+        **_timing_screen(bool(exact and within_gate)),
         "scope": (
             "actual layer-1 K3072/N1024 Q4_K gate/up selected exact leaf"
         ),

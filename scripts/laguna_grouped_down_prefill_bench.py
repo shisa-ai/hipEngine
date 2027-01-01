@@ -32,6 +32,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _sha256_bytes,
     _sha256_json,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -434,21 +435,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         _sha256_bytes(manifest_path.read_bytes()) if manifest_path.is_file() else None
     )
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": (
             "hipengine_laguna_prefill_grouped_combine_ab"
             if comparison_kind == "grouped_combine"
             else "hipengine_laguna_prefill_grouped_down_ab"
         ),
-        "status": (
-            "screen_passed" if passed and comparison_kind == "grouped_combine"
-            else "retained" if passed
-            else "rejected"
-        ),
-        "pass": passed,
-        "performance_claim": bool(passed and comparison_kind == "grouped_down"),
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             "exact grouped weighted-reduction+shared-add candidate screen; no default or "
             "wall claim without separate kernel and category evidence"
             if comparison_kind == "grouped_combine"

@@ -36,6 +36,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _sha256_bytes,
     _sha256_json,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -344,13 +345,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     prompt_payload = args.prompts.read_bytes()
     manifest_path = args.repacked_cache / "manifest.json"
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_prefill_lpf5_swa_wave32_ab",
-        "status": "retained" if passed else "rejected",
-        "pass": passed,
-        "performance_claim": passed,
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             "same resident weights and deterministic 512/1K/4K prefill; model/session "
             "construction excluded; exact baseline/candidate device-state hashes"
         ),
@@ -399,7 +398,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "tests/test_gpu_laguna_kv_attention.py::test_laguna_bulk_global_and_swa_prefill_match_serial_across_ring_wrap",
             ],
         },
-        "promotion": promotion,
+        "timing_gate": promotion,
         "memory": {
             "tracked_before": tracked_before,
             "tracked_after": tracked_after,

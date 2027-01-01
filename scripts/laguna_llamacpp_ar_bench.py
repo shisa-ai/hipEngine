@@ -30,6 +30,7 @@ from scripts.laguna_target_ar_bench import (
     EXPECTED_PROMPT_COUNT,
     RETAINED_HORIZONS,
     _load_prompts,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -878,13 +879,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     server_log_sha256 = _sha256_file(args.server_log)
     created_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017 - Python 3.10
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": created_at,
         "kind": "llamacpp_hip_laguna_matched_post_ttft_ar",
-        "status": "accepted" if eligible else "rejected",
-        "pass": eligible,
-        "performance_claim": eligible,
-        "performance_claim_scope": (
+        **_timing_screen(eligible),
+        "timing_scope": (
             "same W7900, model bytes, 18 prompt token streams, natural greedy sampling, "
             "BF16 K/V, FA on, context 4096, h16/h32, and post-TTFT transition count"
         ),
