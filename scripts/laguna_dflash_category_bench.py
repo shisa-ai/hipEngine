@@ -775,7 +775,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         backend=args.backend,
     )
     suite_correctness = _correctness(pairs)
-    correctness_passed = bool(oracle_gate.get("pass") and suite_correctness["pass"] and recovered)
+    correctness_passed = bool(oracle_gate.get("capture_valid") and suite_correctness["pass"] and recovered)
     full_metrics = _aggregate_scope(pairs)
     train_pairs = [row for row in pairs if row["split"] == "train"]
     heldout_pairs = [row for row in pairs if row["split"] == "heldout"]
@@ -896,6 +896,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     artifact.update(
         {
             "kind": "hipengine_laguna_dflash_category_economics",
+            "promotion_qualified": False,
             "pass": correctness_passed,
             "performance_claim": bool(promotion["pass"]),
             "performance_claim_scope": (

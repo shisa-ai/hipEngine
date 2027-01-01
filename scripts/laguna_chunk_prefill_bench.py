@@ -229,8 +229,8 @@ def _promotion_gate(
     failed: list[str] = []
     if not correctness["pass"]:
         failed.append("chunk_outputs_not_exact")
-    if not oracle["pass"]:
-        failed.append("poolside_oracle_failed")
+    if not oracle["capture_valid"]:
+        failed.append("poolside_oracle_invalid")
     if not recovered:
         failed.append("tracked_lifecycle_not_recovered")
     if float(comparison["prefill_speedup"]) <= 1.0:
@@ -252,7 +252,7 @@ def _promotion_gate(
         "pass": not failed,
         "failed_checks": failed,
         "policy": (
-            "exact outputs and oracle; aggregate plus every-category prefill/E2E non-regressive; "
+            "exact paired outputs and valid oracle capture; aggregate plus every-category prefill/E2E non-regressive; "
             "decode within 2%; lifecycle exact"
         ),
     }
@@ -383,6 +383,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "status": "retained" if passed else "rejected",
         "pass": passed,
         "performance_claim": passed,
+        "promotion_qualified": False,
         "performance_claim_scope": (
             "same-session Laguna chunk-64 versus chunk-128 target AR over all canonical categories; "
             "LPF-1 tiled F16 default active; model load excluded"

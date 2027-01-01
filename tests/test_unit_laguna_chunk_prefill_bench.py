@@ -61,7 +61,7 @@ def test_lpf4_chunk128_aggregate_passes_exact_category_gate() -> None:
     promotion = _promotion_gate(
         aggregate,
         correctness,
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )
@@ -85,7 +85,7 @@ def test_lpf4_gate_fails_on_output_mismatch_or_decode_regression() -> None:
     mismatch_gate = _promotion_gate(
         _aggregate(mismatch_rows, HORIZONS),
         mismatch,
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )
@@ -109,7 +109,7 @@ def test_lpf4_gate_fails_on_output_mismatch_or_decode_regression() -> None:
     decode_gate = _promotion_gate(
         _aggregate(decode_rows, HORIZONS),
         _paired_correctness(decode_rows, HORIZONS),
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )

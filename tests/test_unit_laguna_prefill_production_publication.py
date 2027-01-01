@@ -130,7 +130,8 @@ def test_laguna_production_publication_accepts_bound_quality_and_speed() -> None
     artifact = summarize_publication(_quality(), _matrix(), defaults=_defaults())
 
     assert artifact["pass"] is True
-    assert artifact["status"] == "retained_production_default"
+    assert artifact["status"] == "historical_reproduction"
+    assert not artifact["promotion_qualified"] and not artifact["performance_claim"]
     assert artifact["headline"]["median_tok_s"] == pytest.approx(355.0)
     assert artifact["quality"]["teacher_forced_steps"] == 320
     assert artifact["decision"]["failed_checks"] == []
@@ -140,6 +141,7 @@ def test_laguna_production_publication_accepts_bound_quality_and_speed() -> None
     ("mutation", "failed_check"),
     [
         ("slow", "pp512_median_below_target"),
+        ("new_screen", "unexpected_quality_artifact_schema"),
         ("mode", "quality_candidate_modes_do_not_match_defaults"),
         ("nondeterministic", "matrix_same_mode_not_deterministic"),
         ("quality", "teacher_forced_quality_failed"),
@@ -152,7 +154,9 @@ def test_laguna_production_publication_fails_closed(
     quality = _quality()
     matrix = _matrix()
     defaults = _defaults()
-    if mutation == "slow":
+    if mutation == "new_screen":
+        quality["schema"] = 2
+    elif mutation == "slow":
         matrix["aggregate"]["512"]["lengths"]["512"]["median_tok_s"] = 349.0
     elif mutation == "mode":
         defaults["selected_gate_up_mode"] = "wrong"

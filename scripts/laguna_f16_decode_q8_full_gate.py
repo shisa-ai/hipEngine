@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full-model quality gate for diagnostic Laguna source-F16 Q8 decode."""
+"""Full-model drift screen for diagnostic Laguna source-F16 Q8 decode (exit 3)."""
 
 from __future__ import annotations
 
@@ -209,10 +209,12 @@ def _summarize_records(
         [bool(record["top1_match"]) for record in records],
         dtype=np.bool_,
     )
+    if not np.isfinite(kls).all():
+        raise ValueError("nonfinite KL in Laguna Q8 capture")
     maximum_kl = float(np.max(kls))
     top1_agreement = float(np.mean(matches))
     return {
-        "passed": bool(
+        "legacy_passed": bool(
             maximum_kl <= float(kl_limit)
             and top1_agreement >= float(top1_minimum)
         ),
@@ -1062,7 +1064,8 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "schema": 1,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_f16_decode_q8_full_model_gate",
-        "status": "diagnostic",
+        "status": "screen",
+        "promotion_qualified": False,
         "performance_claim": False,
         "source": {
             "revision": _revision(),
@@ -1080,7 +1083,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             "activation_path": args.activation_path,
             "modes": list(args.modes),
             "scopes": list(args.scopes),
-            "quality_gate": {
+            "legacy_thresholds": {
                 "maximum_kl": args.kl_limit,
                 "top1_agreement": args.top1_minimum,
             },
@@ -1101,7 +1104,7 @@ def main() -> int:
     print(rendered)
     if args.output is not None:
         args.output.write_text(rendered + "\n")
-    return 0
+    return 3
 
 
 if __name__ == "__main__":

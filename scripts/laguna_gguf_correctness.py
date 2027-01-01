@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate eager Laguna S 2.1 logits and greedy state against Poolside."""
+"""Screen Laguna S 2.1 against Poolside (exit 3); require valid captures and repeats."""
 
 from __future__ import annotations
 
@@ -58,11 +58,13 @@ def _kl_from_reference_log_probs(
 ) -> float:
     reference = _normalized_log_probs(reference_log_probs)
     candidate = _normalized_log_probs(candidate_logits)
+    if reference.shape != candidate.shape or not np.isfinite(candidate).all():
+        raise ValueError("expected paired finite candidate logits")
     probabilities = np.exp(reference)
     return float(np.sum(probabilities * (reference - candidate)))
 
 
-def _quality_gate_passes(
+def _capture_valid(
     result: dict[str, object],
     *,
     captures_pass: bool,
@@ -73,12 +75,12 @@ def _quality_gate_passes(
     candidate_vs_exact = teacher_forced.get("candidate_vs_exact")
     return (
         bool(first["finite_logits"])
-        and float(first["kl_divergence"]) <= 0.05
-        and float(first["top1_agreement"]) >= 0.9
-        and float(teacher_forced["top1_agreement"]) >= 0.9
+        and math.isfinite(float(first["kl_divergence"]))
+        and 0 <= float(first["top1_agreement"]) <= 1
+        and 0 <= float(teacher_forced["top1_agreement"]) <= 1
         and (
             candidate_vs_exact is None
-            or float(candidate_vs_exact["max_kl"]) <= 0.05
+            or math.isfinite(float(candidate_vs_exact["max_kl"]))
         )
         and bool(repeat["exact"])
         and float(repeat["first_logits_max_abs"]) <= 1e-6
@@ -94,6 +96,8 @@ def _greedy_step_metrics(
     top_n: int = 5,
 ) -> dict[str, object]:
     values = np.asarray(logits, dtype=np.float32)
+    if not np.isfinite(values).all():
+        raise ValueError("nonfinite Laguna logits")
     top = np.argpartition(values, -top_n)[-top_n:]
     top = top[np.argsort(values[top])[::-1]]
     expected = int(expected_id)
@@ -435,7 +439,7 @@ def main() -> int:
     captures_pass = all(bool(metrics["finite"]) for metrics in result["hidden_captures"].values())
     strict_greedy_exact = bool(result["greedy"]["exact"])
     result["strict_cross_runtime_greedy_exact"] = strict_greedy_exact
-    result["quality_gate"] = {
+    result["legacy_thresholds"] = {
         "max_kl": 0.05,
         "max_teacher_forced_candidate_vs_exact_kl": 0.05,
         "min_first_top1_agreement": 0.9,
@@ -443,14 +447,14 @@ def main() -> int:
         "requires_cross_runtime_greedy_exact": False,
         "requires_repeat_exact": True,
     }
-    passed = _quality_gate_passes(result, captures_pass=captures_pass)
-    result["pass"] = passed
+    valid = _capture_valid(result, captures_pass=captures_pass)
+    result.update(schema=2, status="screen" if valid else "failed", promotion_qualified=False)
     payload = json.dumps(result, indent=2, sort_keys=True)
     print(payload)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(payload + "\n", encoding="utf-8")
-    return 0 if passed else 1
+    return 3 if valid else 1
 
 
 if __name__ == "__main__":

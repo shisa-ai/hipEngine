@@ -58,7 +58,15 @@ def test_oracle_session_scope_covers_prefill_and_copy_then_restores(monkeypatch,
         with pytest.raises(RuntimeError, match="prefill failed"):
             benchmark._oracle_gate(owner, args, session_scope=scope)
     else:
-        assert benchmark._oracle_gate(owner, args, session_scope=scope)["pass"]
+        same = benchmark._oracle_gate(owner, args, session_scope=scope)
+        assert same["capture_valid"] and not same["legacy_failures"] and "pass" not in same
+        np.save(distribution, np.array([100., 0.]))
+        drift = benchmark._oracle_gate(owner, args, session_scope=scope)
+        assert drift["capture_valid"] and drift["legacy_failures"] == ["kl_divergence"]
+        assert drift["diagnostic_only"] and not drift["promotion_qualified"]
+        np.save(distribution, np.zeros(1))
+        with pytest.raises(ValueError, match="shape"):
+            benchmark._oracle_gate(owner, args, session_scope=scope)
     assert events[-2:] == ["restore", "close"]
 
 
