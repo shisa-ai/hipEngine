@@ -1,4 +1,4 @@
-// GGUF Q4_K, Q5_K and Q6_K rows for kernels in which one wave of 32 lanes holds one row.
+// GGUF Q4_K, Q5_K, Q6_K and Q8_0 rows for kernels in which one wave of 32 lanes holds one row.
 //
 // Lane l takes the weights at positions 32 s + l of every block. It keeps four partial sums,
 // number s & 3 for sub-block s, as the one-row kernels with 128 lanes do, and Reduce adds them
@@ -12,9 +12,9 @@
 namespace gguf_wave {
 
 using half_t = _Float16;
-constexpr int kBlock = 256;  // Weights per block.
+constexpr int kBlock = 256;  // Weights per block. Of Q8_0, eight of its own blocks.
 template <int Q>
-constexpr int kBlockBytes = Q == 4 ? 144 : Q == 5 ? 176 : 210;
+constexpr int kBlockBytes = Q == 4 ? 144 : Q == 5 ? 176 : Q == 6 ? 210 : 8 * 34;
 
 __device__ __forceinline__ float FromBf16(uint16_t value) {
   return __builtin_bit_cast(float, static_cast<uint32_t>(value) << 16);
@@ -58,6 +58,13 @@ __device__ __forceinline__ void Decode(const uint8_t* block, int lane, float (&w
                                      (((hi >> (2 * (s & 3))) & 3u) << 4)) - 32;
       const int scale = static_cast<int8_t>(head[s / 2] >> ((s & 1) * 16 + (lane >> 4) * 8));
       w[s] = d * static_cast<float>(scale * q);
+    }
+  } else if constexpr (Q == 8) {
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      uint16_t bits;
+      __builtin_memcpy(&bits, block + s * 34, 2);
+      w[s] = FromF16(bits) * static_cast<float>(static_cast<int8_t>(block[s * 34 + 2 + lane]));
     }
   } else {
     // Words 1 to 3: six bits each of the scales, then of the offsets. Those of the second half

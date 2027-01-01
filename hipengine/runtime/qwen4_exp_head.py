@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
-from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_VARIANT, ScreenedHead
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead, variant
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.qwen4_exp_materialize import LAYOUT_RAW_GGUF
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
@@ -22,9 +22,9 @@ def head_sketch(resident: Any, *, backend: str, vocabulary: int, hidden: int, ru
     held = getattr(resident, "head_sketch", None)
     if held is not None:
         return held
-    key = KernelKey(backend, "head_sketch", head.spec.quant_key, SCREENED_HEAD_VARIANT)
+    key = KernelKey(backend, "head_sketch", head.spec.quant_key, variant(hidden))
     if (head.spec.layout != LAYOUT_RAW_GGUF or tuple(head.spec.source.shape) != (vocabulary, hidden)
-            or hidden != 2048 or not is_registered(key)):
+            or not is_registered(key)):
         return None
     resident.head_sketch = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
         head.allocation("raw").tensor.ptr, quant=head.spec.quant_key, vocabulary=vocabulary, runtime=runtime)

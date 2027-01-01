@@ -10,7 +10,7 @@ from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free
 from hipengine.kernels.hip_gfx1100.quant import gguf_screened_head as module
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 
-FEATURES, BLOCKS, BLOCK_BYTES = 2048, 8, 210
+KINDS = [("gguf_q6_k", 2048), ("gguf_q8_0", 2560), ("gguf_q8_0", 2048), ("gguf_q6_k", 2560)]
 
 
 def _hip_available() -> bool:
@@ -24,21 +24,35 @@ def _hip_available() -> bool:
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 
 
-def _head(rng, vocabulary):
+def _q6_rows(rng, vocabulary, width):
     """Q6_K rows of different lengths that share a direction, as those of a trained head do."""
 
-    raw = rng.integers(0, 256, size=(vocabulary, BLOCKS, BLOCK_BYTES), dtype=np.uint8)
-    raw[..., 192:208] = rng.integers(20, 60, size=(vocabulary, BLOCKS, 16), dtype=np.int8).view(np.uint8)
+    blocks = width // 256
+    raw = rng.integers(0, 256, size=(vocabulary, blocks, 210), dtype=np.uint8)
+    raw[..., 192:208] = rng.integers(20, 60, size=(vocabulary, blocks, 16), dtype=np.int8).view(np.uint8)
     raw[..., 208:] = (rng.uniform(2e-5, 6e-5, size=(vocabulary, 1, 1)).astype(np.float16) *
-                      np.ones((1, BLOCKS, 1), np.float16)).view(np.uint8)
-    common = rng.integers(0, 256, size=(BLOCKS, 192), dtype=np.uint8)
-    share = rng.random((vocabulary, BLOCKS, 192)) < 0.15
+                      np.ones((1, blocks, 1), np.float16)).view(np.uint8)
+    common = rng.integers(0, 256, size=(blocks, 192), dtype=np.uint8)
+    share = rng.random((vocabulary, blocks, 192)) < 0.15
     raw[..., :192] = np.where(share, common, raw[..., :192])
-    return raw.reshape(vocabulary, BLOCKS * BLOCK_BYTES)
+    return raw.reshape(vocabulary, blocks * 210)
+
+
+def _q8_rows(rng, vocabulary, width):
+    """The same in Q8_0."""
+
+    codes = np.clip(rng.normal(0, 45, (vocabulary, width // 32, 32)), -127, 127).astype(np.int8)
+    common = np.clip(rng.normal(0, 45, (width // 32, 32)), -127, 127).astype(np.int8)
+    raw = np.empty((vocabulary, width // 32, 34), np.uint8)
+    raw[..., :2] = (rng.uniform(4e-4, 1.2e-3, (vocabulary, 1, 1)).astype(np.float16) *
+                    np.ones((1, width // 32, 1), np.float16)).view(np.uint8)
+    raw[..., 2:] = np.where(rng.random(codes.shape) < 0.15, common, codes).view(np.uint8)
+    return raw.reshape(vocabulary, -1)
 
 
 class _Device:
-    def __init__(self):
+    def __init__(self, quant, width):
+        self.quant, self.width = quant, width
         self.runtime, self.buffers, self.heads = get_hip_runtime(), [], []
 
     def put(self, array):
@@ -47,16 +61,23 @@ class _Device:
         copy_host_to_device(self.buffers[-1], host_array_ptr(array), array.nbytes, runtime=self.runtime)
         return self.buffers[-1]
 
+    def raw(self, rng, vocabulary):
+        return (_q6_rows if self.quant == "gguf_q6_k" else _q8_rows)(rng, vocabulary, self.width)
+
+    def dense(self, raw):
+        kind = GGMLQuantizationType.Q6_K if self.quant == "gguf_q6_k" else GGMLQuantizationType.Q8_0
+        return dequantize_gguf_data(raw, kind)
+
     def head(self, raw, rows=16):
         self.heads.append(module.HeadSketch(
-            self.put(raw).ptr, quant="gguf_q6_k", vocabulary=len(raw), runtime=self.runtime))
+            self.put(raw).ptr, quant=self.quant, width=self.width, vocabulary=len(raw), runtime=self.runtime))
         self.heads.append(module.ScreenedHead(self.heads[-1], rows))
         return self.heads[-1]
 
 
-@pytest.fixture
-def device():
-    owner = _Device()
+@pytest.fixture(params=KINDS, ids=lambda kind: f"{kind[0]}-{kind[1]}")
+def device(request):
+    owner = _Device(*request.param)
     yield owner
     for head in reversed(owner.heads):
         head.close()
@@ -69,15 +90,15 @@ def _inputs(rng, weights, count):
     """Inputs that point to a token, more or less, and some that point nowhere."""
 
     chosen = weights[rng.integers(len(weights), size=count)]
-    noise = rng.normal(size=(count, FEATURES)) * np.linalg.norm(chosen, axis=1, keepdims=True) / FEATURES**0.5
+    noise = rng.normal(size=(count, weights.shape[1])) * np.linalg.norm(chosen, axis=1, keepdims=True) / weights.shape[1]**0.5
     return ((chosen * rng.choice([0.0, 0.15, 0.4, 2.0], size=(count, 1)) + noise) * 30).astype(np.float32)
 
 
 @pytest.mark.parametrize("vocabulary", (5, 4096, 30011))
 def test_the_screen_finds_the_token_of_the_whole_head(device, vocabulary):
     rng = np.random.default_rng(vocabulary)
-    raw = _head(rng, vocabulary)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    raw = device.raw(rng, vocabulary)
+    weights = device.dense(raw).astype(np.float64)
     head, checked = device.head(raw), 0
     for rows in (*range(1, 17), 16, 16, 16, 16):
         x = _inputs(rng, weights, rows)
@@ -99,8 +120,8 @@ def test_the_screen_finds_the_token_of_the_whole_head(device, vocabulary):
 def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviations, share, monkeypatch):
     monkeypatch.setattr(module.ScreenedHead, "DRAFT_DEVIATIONS", deviations)
     rng = np.random.default_rng(vocabulary)
-    raw = _head(rng, vocabulary)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    raw = device.raw(rng, vocabulary)
+    weights = device.dense(raw).astype(np.float64)
     head, there, wanted = device.head(raw), 0, min(16, vocabulary)
     for rows in (1, 7, 28, 28, 28, 28):
         x = _inputs(rng, weights, rows)
@@ -121,8 +142,8 @@ def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviati
 
 def test_a_shortlist_of_the_first_tokens_is_that_of_a_head_without_the_others(device):
     rng = np.random.default_rng(8)
-    raw = _head(rng, 8192)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    raw = device.raw(rng, 8192)
+    weights = device.dense(raw).astype(np.float64)
     head, rows = device.head(raw), 5
     x = device.put(_inputs(rng, weights, rows)).ptr
 
@@ -148,17 +169,17 @@ def test_a_shortlist_of_the_first_tokens_is_that_of_a_head_without_the_others(de
 def _read(device, ptr, rows):
     from hipengine.core.memory import DeviceBuffer
 
-    values = np.empty((rows, 2048), np.float32)
+    values = np.empty((rows, device.width), np.float32)
     copy_device_to_host(host_array_ptr(values), DeviceBuffer(ptr, values.nbytes), values.nbytes, runtime=device.runtime)
     return values
 
 
 def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device):
     rng = np.random.default_rng(5)
-    raw = _head(rng, 2000)
+    raw = device.raw(rng, 2000)
     raw[[1999, 700, 31]] = raw[1200]
-    x = _inputs(rng, dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K)[1200:1201].astype(np.float64), 1) * 0
-    x += dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K)[1200] * 50
+    x = _inputs(rng, device.dense(raw)[1200:1201].astype(np.float64), 1) * 0
+    x += device.dense(raw)[1200] * 50
     head, x_ptr = device.head(raw), device.put(np.repeat(x, 3, axis=0)).ptr
     for _ in range(5):
         head.launch(x_ptr, 3)
@@ -168,11 +189,11 @@ def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device):
 def test_without_room_for_all_candidates_the_caller_is_told(device, monkeypatch):
     monkeypatch.setattr(module.ScreenedHead, "ROOM", 40)
     rng = np.random.default_rng(6)
-    raw = _head(rng, 4096)
+    raw = device.raw(rng, 4096)
     head = device.head(raw, rows=2)
-    head.launch(device.put(np.zeros((2, FEATURES), np.float32)).ptr, 2)  # Every token is as good as any other.
+    head.launch(device.put(np.zeros((2, device.width), np.float32)).ptr, 2)  # Every token is as good as any other.
     assert head.tokens(2) is None and head.candidates == 2 * 4096
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float32)
+    weights = device.dense(raw).astype(np.float32)
     head.launch(device.put(weights[[9, 4000]] * 100).ptr, 2)
     assert head.tokens(2).tolist() == [9, 4000]
 
@@ -181,8 +202,8 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
     """The first bound is 6.5 deviations above the estimate. No product may come near it."""
 
     rng = np.random.default_rng(7)
-    raw = _head(rng, 8192)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    raw = device.raw(rng, 8192)
+    weights = device.dense(raw).astype(np.float64)
     head = device.head(raw)
     x = _inputs(rng, weights, 16)
     head.launch(device.put(x).ptr, 16)
@@ -190,7 +211,7 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
     upper, about = np.empty((16, 8192), np.float32), np.empty((8192, 4), np.float32)
     copy_device_to_host(host_array_ptr(upper), head._upper, upper.nbytes, runtime=head.runtime)
     copy_device_to_host(host_array_ptr(about), head.sketch._buffers[2], about.nbytes, runtime=head.runtime)
-    mean = np.empty(FEATURES, np.float32)
+    mean = np.empty(device.width, np.float32)
     copy_device_to_host(host_array_ptr(mean), head.sketch._mean, mean.nbytes, runtime=head.runtime)
     length = np.linalg.norm(x - np.outer(x @ mean, mean), axis=1)
     deviation = np.outer(length, about[:, 2])
@@ -200,19 +221,19 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
 
 
 def test_sizes_that_do_not_fit_are_refused(device):
-    raw = _head(np.random.default_rng(8), 64)
+    raw = device.raw(np.random.default_rng(8), 64)
     head = device.head(raw, rows=2)
     with pytest.raises(ValueError, match="at least one"):
         module.ScreenedHead(head.sketch, 0)
     with pytest.raises(ValueError, match="room for 2"):
-        head.launch(device.put(np.zeros((3, FEATURES), np.float32)).ptr, 3)
+        head.launch(device.put(np.zeros((3, device.width), np.float32)).ptr, 3)
 
 
 @pytest.mark.parametrize("rows", [17, 40, 64])
 def test_more_rows_than_a_part_give_the_tokens_of_the_whole_head(device, rows):
     rng = np.random.default_rng(rows)
-    raw = _head(rng, 4096)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    raw = device.raw(rng, 4096)
+    weights = device.dense(raw).astype(np.float64)
     head = device.head(raw, rows=64)
     x = _inputs(rng, weights, rows)
     buffer = device.put(x)
@@ -222,6 +243,6 @@ def test_more_rows_than_a_part_give_the_tokens_of_the_whole_head(device, rows):
     alone = []
     for first in range(0, rows, 16):
         count = min(16, rows - first)
-        head.launch(buffer.ptr + first * FEATURES * 4, count)
+        head.launch(buffer.ptr + first * device.width * 4, count)
         alone += head.tokens(count).tolist()
     assert tokens.tolist() == alone

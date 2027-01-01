@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -19,8 +20,13 @@ _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
 SCREENED_HEAD_VARIANT = "two_signs_k2048"
 SCREENED_HEAD_ROWS = 16
 SHORTLIST = 16  # Tokens that ``ScreenedHead.shortlist`` lists for a row.
-_FEATURES = 2048
-_QUANTS = {"gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K)}
+WIDTHS = (2048, 2560)  # Of the heads that there are kernels for.
+_QUANTS = {  # The kernels' number for the format, the bytes of 256 weights, and the format.
+    "gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K), "gguf_q8_0": (8, 8 * 34, GGMLQuantizationType.Q8_0)}
+
+
+def variant(width: int) -> str:
+    return f"two_signs_k{width}"
 
 
 def k_wave_flag() -> str:
@@ -30,17 +36,18 @@ def k_wave_flag() -> str:
     return f"-DGGUF_K_WAVE_HASH={digest}"
 
 
-def build_gguf_screened_head(*, profile: str = "decode", load: bool = True, **kwargs):
+def build_gguf_screened_head(*, width: int = 2048, bits: int = 6, profile: str = "decode", load: bool = True, **kwargs):
     return build_hip(sources=[_SOURCE], family="gguf_screened_head", profile=profile,
-                     output_name="gguf_screened_head.so", extra_flags=[k_wave_flag()], load=load, **kwargs)
+                     output_name="gguf_screened_head.so", load=load,
+                     extra_flags=[k_wave_flag(), f"-DSKETCH_WIDTH={width}", f"-DSKETCH_BITS={bits}"], **kwargs)
 
 
 class _Owner:
     """Device buffers that are freed once, the last one first."""
 
-    def __init__(self, runtime: HipRuntime | None) -> None:
+    def __init__(self, runtime: HipRuntime | None, *, width: int, bits: int) -> None:
         self.runtime = runtime or get_hip_runtime()
-        self._library = build_gguf_screened_head(load=True)
+        self._library = build_gguf_screened_head(width=width, bits=bits, load=True)
         self._buffers: list[DeviceBuffer] = []
 
     def _own(self, nbytes: int) -> DeviceBuffer:
@@ -71,13 +78,14 @@ class _Owner:
 class HeadSketch(_Owner):
     """Two signs per weight of an output head. It belongs to the weights, and any number of heads can use it."""
 
-    def __init__(self, weights_ptr: int, *, quant: str, vocabulary: int, runtime: HipRuntime | None = None) -> None:
-        super().__init__(runtime)
+    def __init__(self, weights_ptr: int, *, quant: str, vocabulary: int, width: int = 2048,
+                 runtime: HipRuntime | None = None) -> None:
         self.bits, block_bytes, kind = _QUANTS[quant]
-        self.weights_ptr, self.vocabulary = weights_ptr, int(vocabulary)
+        super().__init__(runtime, width=width, bits=self.bits)
+        self.weights_ptr, self.vocabulary, self.width = weights_ptr, int(vocabulary), int(width)
         try:
-            self._mean = self._own(_FEATURES * 4)
-            row_bytes = _FEATURES // 256 * block_bytes
+            self._mean = self._own(self.width * 4)
+            row_bytes = self.width // 256 * block_bytes
             copy_host_array_to_device(self._mean, self._common_direction(row_bytes, kind), runtime=self.runtime)
             signs = [self._own(size).ptr for size in self._sizes(self.vocabulary, 1)[0][:4]]
             self.pointers = (weights_ptr, self._mean.ptr, *signs)
@@ -90,7 +98,7 @@ class HeadSketch(_Owner):
         """The mean of 64 groups of 64 rows. Any direction is correct, and one that many rows share helps."""
 
         count = min(64, self.vocabulary)
-        total = np.zeros(_FEATURES, dtype=np.float64)
+        total = np.zeros(self.width, dtype=np.float64)
         for first in np.linspace(0, self.vocabulary - count, 64, dtype=np.int64).tolist():
             raw = np.empty((count, row_bytes), dtype=np.uint8)
             copy_device_to_host(host_array_ptr(raw), DeviceBuffer(self.weights_ptr + first * row_bytes, raw.nbytes),
@@ -116,7 +124,7 @@ class ScreenedHead(_Owner):
     def __init__(self, sketch: HeadSketch, rows: int) -> None:
         if rows < 1:
             raise ValueError("a screened head needs at least one row")
-        super().__init__(sketch.runtime)
+        super().__init__(sketch.runtime, width=sketch.width, bits=sketch.bits)
         self.sketch, self.rows = sketch, int(rows)
         try:
             sizes, self._most_kept = self._sizes(sketch.vocabulary, min(self.rows, SCREENED_HEAD_ROWS))
@@ -142,7 +150,7 @@ class ScreenedHead(_Owner):
         if not 1 <= rows <= self.rows:
             raise ValueError(f"this screened head has room for {self.rows} rows, got {rows}")
         for part, first in enumerate(range(0, rows, SCREENED_HEAD_ROWS)):
-            self._launch(x_ptr + first * _FEATURES * 4, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
+            self._launch(x_ptr + first * self.sketch.width * 4, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
                          (0, 0, 0), stream, part)
 
     def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0,
@@ -158,7 +166,7 @@ class ScreenedHead(_Owner):
 
         most = min(self.rows, SCREENED_HEAD_ROWS)
         for first in range(0, rows, most):
-            self._launch(x_ptr + first * _FEATURES * 4, min(most, rows - first), self.DRAFT_DEVIATIONS,
+            self._launch(x_ptr + first * self.sketch.width * 4, min(most, rows - first), self.DRAFT_DEVIATIONS,
                          (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream, vocabulary=vocabulary)
 
     @property
@@ -186,10 +194,12 @@ class ScreenedHead(_Owner):
 
 def register_gguf_screened_head_kernels(*, replace: bool = False) -> None:
     for quant in _QUANTS:
-        register(KernelKey("hip_gfx1100", "head_sketch", quant, SCREENED_HEAD_VARIANT), HeadSketch, replace=replace)
+        for width in WIDTHS:
+            register(KernelKey("hip_gfx1100", "head_sketch", quant, variant(width)), partial(HeadSketch, width=width),
+                     replace=replace)
 
 
 register_gguf_screened_head_kernels()
 
 __all__ = ["HeadSketch", "SCREENED_HEAD_ROWS", "SCREENED_HEAD_VARIANT", "ScreenedHead", "build_gguf_screened_head", "k_wave_flag",
-           "register_gguf_screened_head_kernels"]
+           "register_gguf_screened_head_kernels", "variant"]
