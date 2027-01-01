@@ -2,6 +2,15 @@
 
 Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `docs/campaigns/`.
 
+## Resume here
+
+- [ ] **Qwen3.6-35B: faster Q8 decode** (`UD-Q3_K_M`, `UD-Q4_K_M`, `UD-Q4_K_S`; the plain `Q4_K_M` has no dense Q8) — send the single-row BF16 products to `gguf_q8_0_wave_rows`. Estimate: 0.39 ms per token, 3 to 4% at 93 tok/s. Not measured with the model.
+  - Why: the kernel rejected in July 2026 was 34 to 55% faster only with its weights in the 96 MB cache. From VRAM, as in decode, it gains 6 to 14% on the large matrices, and `wave_rows`, which we have, gets almost all of that with the same error ([measurements](benchmarks/experiments/2027-01-01-q8-decode-from-vram-0Pu9ez0JdqPB.md), [ROOFLINE 12.13](docs/ROOFLINE.md)).
+  - First: register `wave_rows_bf16_bf16` for `hip_gfx1100` (today only `hip_gfx1151` has it) and select it in `_pack8_decode_dispatch` for one row and a multiple of 256 inputs, in `fast`. Pairs that share a launch (`ffn_gate_shexp` with `ffn_up_shexp`, `attn_k` with `attn_v`) need a comparison of their own.
+  - Profile again at the same time: in July, 2.5 of 11.3 ms per token lay outside the kernels, with 671 launches. That may be the larger gain.
+  - Done when: alternating runs on the W7900 show the gain, the quality gate passes, and the route is the production default. Look at the logits that moved by up to 3.9 in July; all three kernels are equally far from float64, so rounding is the likely cause.
+  - Time kernels on more matrices than the cache holds (768 MiB here), or the result is that of the cache.
+
 ## Top priority
 
 1. [ ] **inference-optimization pass on gfx1100** — work through https://github.com/lhl/inference-optimization against hipEngine on gfx1100; evaluate/land applicable techniques.
