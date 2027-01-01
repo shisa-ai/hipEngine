@@ -1,5 +1,6 @@
 """The live streams of chat formats made of messages, against their parsers on the finished output."""
 import json
+import random
 
 import pytest
 
@@ -14,6 +15,10 @@ CALL = f'{M}write{TOOL}{{"name":"write","args":{{"path":"a.py","text":"if x[0] =
 INKLING_OUTPUTS = [
     "Plain answer without any markers, 5 < 6 <| and more.",
     f"{M}{TEXT}answer{E}{S}",
+    "  def f():\n    return 1\n\n  ",  # Blank space beside plain text is text.
+    " \n ",
+    f"loose text \n {M}{TEXT}answer{E} \n after  {S}",
+    f" \n {M}{TEXT}answer{E} \n {S}",
     f"{M}{THINK}plan{E}{M}{TEXT}answer, a < b and <|end{E}{S}",
     f"{M}{THINK}plan{E}\n {M}{TEXT}  spaces stay \n{E}{S}",
     f"{M}{THINK}cut off while thin",
@@ -97,3 +102,20 @@ def test_every_piece_is_sent_as_soon_as_no_marker_can_begin_in_it(parser, header
     assert list(stream.feed("Let me")) == [("reasoning_content", -1, "", "Let me")]
     assert list(stream.feed(f" see {partial}")) == [("reasoning_content", -1, "", " see ")]
     assert list(stream.feed("x")) == [("reasoning_content", -1, "", f"{partial}x")]
+
+
+@pytest.mark.parametrize("parser,outputs", [(INKLING, INKLING_OUTPUTS), (MUSE, MUSE_OUTPUTS)])
+def test_the_pieces_in_which_the_text_arrives_do_not_matter(parser, outputs):
+    rng = random.Random(0)
+    for text in outputs:
+        joined = set()
+        for _ in range(60):
+            stream, events, at = parser.tool_stream(WRITE), [], 0
+            while at < len(text):
+                piece = text[at : at + rng.choice((1, 2, 3, 8, 20))]
+                at += len(piece)
+                events.extend(stream.feed(piece))
+            events.extend(stream.finish())
+            joined.add((_joined(events, "content"), _joined(events, "reasoning_content")))
+        whole = _split_reasoning(parser.parse(text, tools=TOOLS).content)
+        assert joined == {(whole.content, whole.reasoning_content)}, text

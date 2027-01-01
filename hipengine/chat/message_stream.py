@@ -35,6 +35,8 @@ class MessageStream:
         self._field = "content"
         self._header = ""
         self._gave_up = False
+        self._loose = False  # Whether there has been text since the last message. Blank space beside it is text, too.
+        self._framed = False  # Whether there has been any message.
 
     def open_header(self, text: str) -> Opened | None:
         """Read the header that ``text`` begins with, or return None as long as it may go on."""
@@ -88,11 +90,11 @@ class MessageStream:
                 found = self._first((*markers, *self.terminal))
                 if found is None:
                     settled = len(self.pending) - max(_overlap(self.pending, m) for m in (*markers, *self.terminal))
-                    if not between or self.pending[:settled].strip():  # Blank space between messages is no text.
+                    if not between or self._is_text(settled):
                         yield from self._say(settled)
                     return
                 at, marker = found
-                if not between or self.pending[:at].strip():
+                if not between or self._is_text(at):
                     yield from self._say(at)
                 else:
                     self.pending = self.pending[at:]
@@ -102,10 +104,18 @@ class MessageStream:
     def finish(self) -> Iterator[tuple[str, int, str, str]]:
         """Send held-back text."""
 
-        if self._part == "text" or self.pending.strip():
+        if self._part == "text" or self._is_text(len(self.pending)) or not self._framed:
             yield from self._say(len(self.pending))
 
+    def _is_text(self, length: int) -> bool:
+        """Whether what stands between two messages is text. Blank space alone is not."""
+
+        self._loose = self._loose or bool(self.pending[:length].strip())
+        return self._loose
+
     def _close(self, marker: str) -> None:
+        self._framed = self._framed or marker not in self.terminal
+        self._loose = False
         self._part = "header" if self.start in (None, marker) else "between"
         self._field = "content"
 
