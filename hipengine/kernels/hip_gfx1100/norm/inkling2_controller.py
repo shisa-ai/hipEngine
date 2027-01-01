@@ -34,29 +34,30 @@ def _triples(values):
 @lru_cache(maxsize=2)
 def _project_symbol(target_arch):
     launch = _build(target_arch).hipengine_inkling2_controller_project_direct
-    launch.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_int] * 3 + [ctypes.c_float, ctypes.c_void_p]
+    launch.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_int] * 4 + [ctypes.c_float, ctypes.c_void_p]
     launch.restype = ctypes.c_int
     return launch
 
 
 def launch_controller_project(inputs, messages, downs, forgets, gains, gate, forget, gain, count, width, rank, eps, *,
-                              stream=None, target_arch=None):
-    """The norms and the down, forget and gain products of one row for up to three controllers, in two launches.
+                              rows=1, stream=None, target_arch=None):
+    """The norms and the down, forget and gain products for up to three controllers, in two launches.
 
-    `inputs` and `messages` hold the row of each controller; `downs`, `forgets` and `gains` its weight
-    pointers (rank by 2*width, then width by rank, twice). `gate` takes `count * rank` values, `forget`
-    and `gain` `count * width` each, a controller's row at a time, where the separate projections write
+    Several rows share the weight reads, and each has the bits that it has alone.
+    `inputs` and `messages` hold the rows of each controller; `downs`, `forgets` and `gains` its weight
+    pointers (rank by 2*width, then width by rank, twice). `gate` takes `count * rows * rank` values, `forget`
+    and `gain` `count * rows * width` each, a controller's rows at a time, where the separate projections write
     them. The first launch forms every gate value from the rows themselves; the second reads them for
     the forget and gain values. The unfused chain is `input_direct`, the three projections, then
     `blend_norm_direct`, which this launch leaves to its caller.
     """
     inputs, messages, downs, forgets, gains = (list(part) for part in (inputs, messages, downs, forgets, gains))
-    if not 0 < count <= 3 or len(inputs) != count:
-        raise ValueError("Inkling 2 controller projection takes one row of at most three controllers")
+    if not 0 < count <= 3 or len(inputs) != count or rows < 1:
+        raise ValueError("Inkling 2 controller projection takes rows of at most three controllers")
     if any(len(part) != count for part in (messages, downs, forgets, gains)):
         raise ValueError("Inkling 2 controller projection needs one pointer per controller for every argument")
     status = _project_symbol(target_arch)(*_triples(inputs), *_triples(messages), *_triples(downs),
-                                          *_triples(forgets), *_triples(gains), gate, forget, gain, count, width,
+                                          *_triples(forgets), *_triples(gains), gate, forget, gain, rows, count, width,
                                           rank, eps, capture_stream() if stream is None else stream)
     if status != HIP_SUCCESS:
         raise HipError(status, "Inkling 2 controller projection failed")

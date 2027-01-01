@@ -351,6 +351,18 @@ def gguf_q8_0_group5_pack8_f32_f32_out(projections, width, *, library, runtime, 
     _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
 
 
+def gguf_q8_0_group_pack8_rows_f32_f32_out(projections, rows, width, *, library, runtime, stream=0):
+    """One to five projections of 2 to 8 rows each, with the bits of pack8 for every row."""
+    if not 1 <= len(projections) <= 5 or not 2 <= rows <= 8 or width <= 0 or width % 32:
+        raise ValueError('a group of pack8 rows takes one to five Q8_0 projections of 2 to 8 rows and block-aligned input')
+    if any(not (x and w and y) or m <= 0 or m % 8 for x, w, y, m in projections):
+        raise ValueError('a group of pack8 rows requires valid pointers and complete output packs')
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_group_pack8_rows_f32_f32_out',
+                    [_VOID, _VOID, _VOID, ctypes.c_int] * 5 + [ctypes.c_int] * 2 + [_VOID])
+    unused = (0, 0, 0, 0) * (5 - len(projections))
+    _check_launch(runtime, fn(*(arg for group in projections for arg in group), *unused, rows, width, _ambient(stream)))
+
+
 def _make_pack8_wrapper(quant: str, symbol: str):
     def wrapper(*args, **kwargs) -> None:
         _launch(quant, symbol, *args, require_pack8=True, **kwargs)
@@ -2482,6 +2494,7 @@ _WRAPPERS = {
         "dual_gemv_bf16_bf16_out": gguf_q8_0_dual_gemv_bf16_bf16_out,
         "pack8_gemv_f32_f32_out": gguf_q8_0_pack8_gemv_f32_f32_out,
         "group4_pack8_f32_f32_out": gguf_q8_0_group4_pack8_f32_f32_out,
+        "group_pack8_rows_f32_f32_out": gguf_q8_0_group_pack8_rows_f32_f32_out,
         "pack8_conv_f32_f32_out": gguf_q8_0_pack8_conv_f32_f32_out,
         "pack8_gemv_bf16_f32_out": gguf_q8_0_pack8_gemv_bf16_f32_out,
         "pack8_gemv_bf16_bf16_out": gguf_q8_0_pack8_gemv_bf16_bf16_out,

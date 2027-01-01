@@ -2767,6 +2767,23 @@ __global__ void gguf_k_pack8_rows_out_kernel(
   }
 }
 
+// Up to five Q8_0 products of ROWS rows each in one launch. They share every weight read, and each row gets the
+// bits of gguf_q8_0_group5_pack8_kernel.
+template <int ROWS>
+__launch_bounds__(128)
+__global__ void gguf_q8_0_group_pack8_rows_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d, Pack8Projection e, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) { i -= a.packs; a = b;
+    if (i >= a.packs) { i -= a.packs; a = c;
+      if (i >= a.packs) { i -= a.packs; a = d;
+        if (i >= a.packs) { i -= a.packs; a = e; }
+      }
+    }
+  }
+  gguf_k_pack8_rows_block<float, float, 8, ROWS>(a.x, a.w, a.y, width, 8 * a.packs, i);
+}
+
 // QKV and gate use the verifier's pack8 tree. One additional block per
 // coefficient and row reproduces dense_gemv_out_kernel's 256-thread tree.
 constexpr int GDN_QKV_PACKS = 8192 / 8;
@@ -7231,6 +7248,30 @@ extern "C" int hipengine_gguf_q8_0_group5_pack8_f32_f32_out(
       Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8},
       Pack8Projection{x4, w4, y4, m4 / 8}, width);
   return static_cast<int>(hipGetLastError());
+}
+
+namespace {
+template <int ROWS>
+int launch_group_pack8_rows(const Pack8Projection* p, int blocks, int rows, int width, hipStream_t stream) {
+  if constexpr (ROWS > 2) {
+    if (rows < ROWS) return launch_group_pack8_rows<ROWS - 1>(p, blocks, rows, width, stream);
+  }
+  gguf_q8_0_group_pack8_rows_kernel<ROWS><<<blocks, 128, 0, stream>>>(p[0], p[1], p[2], p[3], p[4], width);
+  return static_cast<int>(hipGetLastError());
+}
+}  // namespace
+
+// Up to five products of 2 to 8 rows each. An unused one has no outputs.
+extern "C" int hipengine_gguf_q8_0_group_pack8_rows_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3,
+    const float* x4, const uint8_t* w4, float* y4, int m4, int rows, int width, hipStream_t stream) {
+  if (rows < 2 || rows > 8 || width <= 0 || width % 32) return hipErrorInvalidValue;
+  const Pack8Projection p[5] = {{x0, w0, y0, m0 / 8}, {x1, w1, y1, m1 / 8}, {x2, w2, y2, m2 / 8},
+                                {x3, w3, y3, m3 / 8}, {x4, w4, y4, m4 / 8}};
+  return launch_group_pack8_rows<8>(p, (m0 + m1 + m2 + m3 + m4) / 8, rows, width, stream);
 }
 
 extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(

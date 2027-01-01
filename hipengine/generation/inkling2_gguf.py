@@ -331,6 +331,7 @@ def register_inkling2_gguf_profiles():
     window_evidence = "worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md"
     decode_kv_evidence = 'worklog/entries/20261213T154202.277102Z-lhl-inkling2-mini-0434fd.md'
     post_evidence = 'worklog/entries/20261213T162635.251975Z-lhl-inkling2-mini-bf4768.md'
+    rows_evidence = 'benchmarks/experiments/2027-01-01-inkling2-shared-rows-8z5aqmA25eOh.md'
     tile_shared = "selected_tile4_shared_input_f32_f32_out"
     tile = "selected_tile4_f32_f32_out"
     wmma = "selected_wmma_f16_parts_f32_out"
@@ -374,6 +375,8 @@ def register_inkling2_gguf_profiles():
         ('inkling2_attention_prepare', 'resident_decode_kv', 'host_clip', 'decode_kv', decode_kv_evidence, 'decode_kv'),
         ('linear', 'resident_decode_q8_0_post_conv', 'pack8_gemv_f32_f32_out', 'pack8_conv_f32_f32_out',
          post_evidence, 'pack8_conv_f32_f32_out'),
+        ('linear', 'resident_2_to_8_rows_q8_0', 'coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out',
+         'group_pack8_rows_f32_f32_out', rows_evidence, 'group_pack8_rows_f32_f32_out'),
         ("inkling2_target_attention", "resident_single_token_relative_bias", "split", "split", None,
          "decode_table_sigmoid"),
         ('inkling2_target_attention', 'resident_single_token_live_ge_513_at_capture_or_eager', 'split', 'split',
@@ -403,7 +406,7 @@ def register_inkling2_gguf_profiles():
         elif production == DOWN_MIX_VARIANT:
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
         elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence,
-                                  prefill_evidence):
+                                  prefill_evidence, rows_evidence):
             evidence_artifact = reduced_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)
 

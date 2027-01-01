@@ -159,7 +159,7 @@ def test_prompt_rows_take_the_narrow_kernel_where_it_is_faster():
         assert plain.narrow_f32 is None and plain._narrow_f32 is None
         assert narrow._narrow_f32 is not None
         assert (_NARROW_F32_MIN_ROWS[24], _NARROW_F32_MIN_ROWS[32],
-                _NARROW_F32_MIN_ROWS[64], _NARROW_F32_MIN_ROWS[128]) == (2, 2, 9, 9)
+                _NARROW_F32_MIN_ROWS[64], _NARROW_F32_MIN_ROWS[128]) == (9, 9, 9, 9)
         for outputs in (24, 32, 64, 128):
             start = _NARROW_F32_MIN_ROWS[outputs]
             assert _route(narrow, start, outputs) == "narrow"

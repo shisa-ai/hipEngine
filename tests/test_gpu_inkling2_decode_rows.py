@@ -273,38 +273,67 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
         alone = [llm.generate_detailed([prompt], params)[0] for prompt in PROMPTS]
         for rows in (2, 3, 4):
             widths = []
-            replay_widths = set()
-            decode_rows = text.decode_rows
-            project = text.projection.project_decode_head
-            shared_widths = []
-
-            def shared(hidden):
-                shared_widths.append(len(hidden))
-                return project(hidden)
+            decode_rows, pass_of, heads = text.decode_rows, text._shared_hidden, text.projection.greedy_heads
+            shared_widths, head_widths = set(), set()
 
             def counted(rows, _decode_rows=decode_rows, _widths=widths, **kwargs):
                 _widths.append(len(rows))
-                before = text._graph_replays
-                result = _decode_rows(rows, **kwargs)
-                if rows and text._graph_replays - before == len(rows):
-                    replay_widths.add(len(rows))
-                return result
+                return _decode_rows(rows, **kwargs)
 
             text.decode_rows = counted
-            text.projection.project_decode_head = shared
+            text._shared_hidden = lambda rows, _run=pass_of: shared_widths.add(len(rows)) or _run(rows)
+            text.projection.greedy_heads = lambda hidden, _run=heads: head_widths.add(len(hidden)) or _run(hidden)
             try:
                 together = llm.generate_detailed(list(PROMPTS[:rows]), params)
             finally:
-                text.decode_rows = decode_rows
-                text.projection.project_decode_head = project
+                text.decode_rows, text._shared_hidden, text.projection.greedy_heads = decode_rows, pass_of, heads
             assert [out.generated_token_ids for out in together] == [
                 out.generated_token_ids for out in alone[:rows]]
             assert all(out.telemetry.diagnostics["execution_path"] == "inkling2_gguf_packed_hip"
                        for out in together)
             assert not text._graphs
             if profile == 'production' and text.decode_graph and text.resident_decode:
-                assert rows in replay_widths
-                if text.projection.supports_shared_head:
-                    assert rows in shared_widths
+                assert rows in shared_widths and rows in head_widths
             # Admission can stagger the first steps before the whole cohort is active.
             assert rows in widths and max(widths) == rows
+
+
+@pytest.mark.parametrize("rows", [2, 3, 5, 8])
+def test_a_session_gets_the_same_bits_alone_and_in_a_shared_pass(rows):
+    """Prompts of other lengths and a session that leaves must not change a bit of the rest."""
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile="production", max_sequence_length=512,
+                     prefix_cache="off", speculative_mtp_serving="off")) as llm:
+        generator = llm._get_text_generator()
+        text = generator.model
+        prompts = [generator.tokenize(PROMPTS[i % 4] * (1 + 3 * i)) for i in range(rows)]
+        sessions = [text.session(512) for _ in range(2 * rows)]
+        try:
+            alone, together = sessions[:rows], sessions[rows:]
+            tokens = [int(np.argmax(session.prefill_block(prompt))) for session, prompt in zip(alone, prompts, strict=True)]
+            for session, prompt in zip(together, prompts, strict=True):
+                session.prefill_block(prompt)
+            assert text._can_share(together)
+            for step in range(10):
+                live = rows if step < 7 or rows == 2 else rows - 1
+                expected = np.stack([text._decode_hidden(session, token) for session, token in zip(alone[:live], tokens)])
+                found = np.stack(text._shared_hidden(list(zip(together[:live], tokens))))
+                np.testing.assert_array_equal(found.view(np.uint32), expected.view(np.uint32))
+                tokens = [int(row.argmax()) for row in text.projection.project_decode_head(expected)]
+        finally:
+            for session in sessions:
+                session.close()
+
+
+def test_requests_together_answer_as_alone_with_forbidden_tokens_and_sampling():
+    with closing(LLM(model=_skip_unless_runnable(), execution_profile="production", max_sequence_length=256,
+                     prefix_cache="off", speculative_mtp_serving="off")) as llm:
+        prompts = list(PROMPTS[:3])
+        plain = [out.generated_token_ids for out in llm.generate_detailed(prompts, SamplingParams(**PARAMS))]
+        for extra in (dict(suppress_token_ids=(plain[0][2], plain[1][5])), dict(temperature=0.7, seed=5)):
+            params = SamplingParams(**{**PARAMS, **extra})
+            together = [out.generated_token_ids for out in llm.generate_detailed(prompts, params)]
+            if "seed" not in extra:
+                assert together == [llm.generate_detailed([p], params)[0].generated_token_ids for p in prompts]
+                assert not {plain[0][2], plain[1][5]} & set(sum(map(list, together), []))
+            else:
+                assert together == [out.generated_token_ids for out in llm.generate_detailed(prompts, params)]

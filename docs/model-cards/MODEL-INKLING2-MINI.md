@@ -31,6 +31,12 @@ The [long-context report](../campaigns/INKLING2-LONG-CONTEXT.md) separates
 first-text latency from decode throughput. Its W7900 HTTP comparison used
 one request, no drafting and no prefix reuse. It does not measure batch speed.
 
+Requests that decode at the same time share one pass in `production`, up to
+eight of them. Each gets the answer that it gets alone, to the bit. On Strix
+Halo two, four and eight requests together reach
+[50, 62 and 71 tok/s](../../benchmarks/experiments/2027-01-01-inkling2-shared-rows-8z5aqmA25eOh.md), and one reaches 41
+(code prompts, 96 tokens, single runs).
+
 ## Reasoning controls
 
 The Inkling 2 Mini template (`Inkling-2-Mini-UD-Q4_K_M.gguf`) maps effort

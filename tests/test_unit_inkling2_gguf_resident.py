@@ -189,3 +189,36 @@ def test_resident_waits_for_a_whole_block_when_the_budget_splits_it():
     assert blocks_per_tick(3) == [[(1, 1, 1)], [(1, 1, 1), (1, 1, 1)], [(1, 1, 1), (1, 1, 1), (1,)]]
     # Two tokens per round: the first block waits for the second round and the row idles between blocks.
     assert blocks_per_tick(2) == [[], [(1, 1, 1)], [(1, 1, 1), (1, 1, 1)]]
+
+
+def test_several_greedy_requests_take_tokens_and_only_a_forbidden_winner_needs_scores():
+    inner, _, _ = _generator()
+    asked, looked = [], []
+
+    def decode_rows(rows, *, greedy=False):
+        asked.append((len(rows), greedy))
+        found = [session.step(token) for session, token in rows]
+        decode_rows.scores = found
+        return [int(row.argmax()) for row in found] if greedy else found
+
+    def greedy_scores(row):
+        looked.append(row)
+        return decode_rows.scores[row]
+
+    inner.model.decode_greedy = None
+    params = dict(max_tokens=5, temperature=0.0, top_p=1.0, ignore_eos=True)
+
+    def answers(**extra):
+        request = GenerationRequest(prompts=((1, 1), (8, 8, 8)), **params, **extra)
+        config = EngineLoopConfig(max_active_requests=2, max_prefill_chunk_tokens=3, round_prefill_token_budget=6,
+                                  prefill_decode_policy='fair', prefix_cache='off', speculative_mtp_serving='off')
+        with closing(SubmitPollTextGenerator(inner, config=config)) as driver:
+            return [out.generated_token_ids for out in driver.generate_detailed(request)]
+
+    expected = answers(), answers(suppress_token_ids=(2, 14))
+    inner.model.decode_rows, inner.model.decode_greedy, inner.model.greedy_scores = decode_rows, object(), greedy_scores
+    assert answers() == expected[0] and (2, True) in asked and not looked
+    assert answers(suppress_token_ids=(2, 14)) == expected[1] and looked and len(looked) < 8
+    asked.clear()
+    answers(logit_bias=((3, -1.0),))
+    assert asked and not any(greedy for _, greedy in asked)

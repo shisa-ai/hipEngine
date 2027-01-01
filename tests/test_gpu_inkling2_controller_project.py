@@ -165,6 +165,34 @@ def test_controllers_in_one_launch_give_the_bits_of_separate_launches():
             np.testing.assert_array_equal(host.view(np.uint32), together[name][i:i + 1].view(np.uint32))
 
 
+@pytest.mark.parametrize("rows", (2, 3, 8))
+@pytest.mark.parametrize(("count", "width", "rank"), SHAPES)
+def test_rows_that_share_weights_keep_the_bits_they_have_alone(count, width, rank, rows):
+    arch = _available()
+    rng = np.random.default_rng(rows)
+    with ExitStack() as owned:
+        case = _Case(owned, count, width, rank, 902 + rows)
+        inputs, messages = ([rng.standard_normal((rows, width)).astype(np.float32) for _ in range(count)] for _ in range(2))
+        xs, ms = ([case._upload(owned, host) for host in hosts] for hosts in (inputs, messages))
+        shapes = [(count, rows, rank), (count, rows, width), (count, rows, width)]
+
+        def project(x, m, rows, hosts):
+            out = [case._upload(owned, host) for host in hosts]
+            launch_controller_project(x, m, case.d, case.f, case.g, *out, count, width, rank, _EPS, rows=rows, target_arch=arch)
+            for host, ptr in zip(hosts, out, strict=True):
+                case.runtime.memcpy(host.ctypes.data, ptr, host.nbytes, Copy.DEVICE_TO_HOST)
+            return hosts
+
+        together = project(xs, ms, rows, [np.full(shape, np.nan, np.float32) for shape in shapes])
+        for row in range(rows):
+            step = row * width * 4
+            alone = project([x + step for x in xs], [m + step for m in ms], 1,
+                            [np.full((count, 1, shape[2]), np.nan, np.float32) for shape in shapes])
+            for name, one, many in zip(NAMES, alone, together, strict=True):
+                assert np.isfinite(one).all(), name
+                np.testing.assert_array_equal(many[:, row].view(np.uint32), one[:, 0].view(np.uint32))
+
+
 def test_the_launch_refuses_what_it_does_not_compute():
     arch = _available()
     with pytest.raises(ValueError, match="at most three controllers"):

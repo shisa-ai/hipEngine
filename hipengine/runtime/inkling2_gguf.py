@@ -12,6 +12,7 @@ from hipengine.core.memory import free, malloc
 from hipengine.core.pm4.transport import create_graph_submission
 from hipengine.kernels.cpu_reference.inkling2_mini import select_expert_routes, split_expert_activation
 from hipengine.kernels.hip_gfx1100.norm.inkling2_residual import launch_resident_tick
+from hipengine.loading.inkling2_gguf_device import SHARED_DECODE_ROWS
 from hipengine.runtime.inkling2_mini_reference import Inkling2TextReference, _rms
 
 
@@ -128,6 +129,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         self._query_bank_ptr = None
         self._query_rows = None
         self.decode_graph = False
+        self._greedy_rows = None  # Inputs of the head whose tokens several sessions got.
 
     def _resident_attention(self, session, visit, inputs, messages, norm_names):
         """Attention half of one block visit on the device; only the branch output reaches the host.
@@ -137,12 +139,12 @@ class Inkling2GGUFText(Inkling2TextReference):
         return self.projection.project_attention_resident(
             self._attention_plan(session, visit, inputs, messages, norm_names))
 
-    def _attention_plan(self, session, visit, inputs, messages, norm_names, *, sources=None, device=None):
+    def _attention_plan(self, session, visit, inputs, messages, norm_names, *, sources=None, device=None, shared=None):
         """Bind one block visit's attention half to matrices and device pointers.
 
         Without `sources` the plan carries host rows and `project_attention_resident` owns the arena.
         A caller that owns an arena passes device `sources` and a `device` cursor instead, and keeps
-        the branch output resident.
+        the branch output resident. ``shared`` are the sessions of the rows, if each has one of its own.
         """
         c, w, tensors = self.config, self.weights, self.weights.names
         layer = f"layers.{visit.weight_layer}"
@@ -205,9 +207,9 @@ class Inkling2GGUFText(Inkling2TextReference):
             controllers, norm_weights = None, ()
         elif messages is None:
             # Without loop controllers each input is normalized on the host before its projection group.
-            shared = all(x is inputs[0] for x in inputs)
+            alike = all(x is inputs[0] for x in inputs)
             sources = tuple(_rms(x, c["rms_norm_eps"]) * w.dense(layer + "." + name + ".weight")
-                            for x, name in zip(inputs[:1] if shared else inputs, norm_names))
+                            for x, name in zip(inputs[:1] if alike else inputs, norm_names))
             controllers, norm_weights = None, ()
         else:
             sources = inputs
@@ -219,22 +221,36 @@ class Inkling2GGUFText(Inkling2TextReference):
             norm_tensors = tuple(tensors[layer + "." + name + ".weight"].name for name in norm_names)
         table = coefficient("rel_logits_proj.proj", w.dense(attn + "rel_logits_proj.proj").T, ":lag")
 
-        def attend(q, k, v, rel, sink, gate, out, *, prepare_kv=None):
-            session.attention.step_block_resident(slot, pos, q, k, v, rel, sink, gate, out, table, rel_width, rows,
-                                                  undo=undo, prepare_kv=prepare_kv)
+        def attend_to(session, rows, undo=None):
+            def attend(q, k, v, rel, sink, gate, out, *, prepare_kv=None):
+                session.attention.step_block_resident(slot, session.position, q, k, v, rel, sink, gate, out, table,
+                                                      rel_width, rows, undo=undo, prepare_kv=prepare_kv)
+            return attend
 
-        decode_inputs = None
-        if rows == 1 and device is not None and self._uses_decode_kv(session):
+        decode_inputs = own_rows = None
+        if device is not None and (shared or (rows == 1 and self._uses_decode_kv(session))):
             taps = static_taps if dynamic else kv_taps
-            decode_inputs = conv.decode_kv_inputs(slot, taps('k'), taps('v'), dynamic=dynamic)
+            owners = [owner.convolution.decode_kv_inputs(slot, taps('k'), taps('v'), dynamic=dynamic)
+                      for owner in shared or (session,)]
+            decode_inputs = owners[0]
+            if shared:
+                own_rows = [SimpleNamespace(position=owner.position, decode_inputs=found, convolve=convolve,
+                                            attend=attend_to(owner, 1)) for owner, found in zip(shared, owners, strict=True)]
 
         post_taps = w.dense(layer + '.attn_sconv.weight')[:, 0, ::-1]
         post_inputs = (partial(conv.static_inputs, slot, 'attn_sconv', post_taps)
                        if rows == 1 and device is not None and undo is None and ksize <= 16 else None)
+
+        def convolve_output(ptr, shape):
+            if not shared:
+                return conv.apply_static(slot, "attn_sconv", post_taps, ptr, shape, position=pos, undo=undo)
+            for i, owner in enumerate(shared):
+                owner.convolution.apply_static(slot, "attn_sconv", post_taps, ptr + i * shape[1] * 4, shape[1:])
+
         return SimpleNamespace(
             rows=rows, hidden=inputs[0].shape[1], position=pos, eps=c["rms_norm_eps"], sources=sources,
             controllers=controllers, norm_weights=norm_weights, norm_names=norm_tensors, groups=groups,
-            convolve=convolve, attend=attend, decode_inputs=decode_inputs,
+            convolve=convolve, attend=attend_to(session, rows, undo), decode_inputs=decode_inputs, shared=own_rows,
             prepare=SimpleNamespace(
                 nh=nh, nkv=nkv, dim=dim, rel_width=rel_width, eps=c["rms_norm_eps"],
                 clip=coefficient("q_l2_clip.scale", w.dense(attn + "q_l2_clip.scale")),
@@ -244,8 +260,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                 logscale=None if visit.is_local else (c["log_scaling_alpha"], c["log_scaling_n_floor"]),
                 query=0, relative=1, sink=2, gate=3, key=4, value=value_index),
             post_inputs=post_inputs,
-            output=(*names("wo_ud.weight"),
-                    partial(conv.apply_static, slot, "attn_sconv", post_taps, position=pos, undo=undo)),
+            output=(*names("wo_ud.weight"), convolve_output),
             device=device)
 
     def _resident_controllers(self, controllers, *, norm_weights, eps):
@@ -539,7 +554,8 @@ class Inkling2GGUFText(Inkling2TextReference):
         self._query_rows = rows
         return self._query_bank_ptr
 
-    def _resident_body(self, session, h, *, limit, recording, boundaries=(), captured=None):
+    def _resident_body(self, session, h, *, limit, recording, boundaries=(), captured=None, shared=None):
+        """Run the visits on the rows ``h`` of ``session``, or of the sessions ``shared``, one row each."""
         c, w, tensors = self.config, self.weights, self.weights.names
         projection, eps = self.projection, c["rms_norm_eps"]
         rows, hidden = h.shape
@@ -684,7 +700,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                             projection.copy_device(cursor + 3 * row + i * row, messages[i], row)
                         device = SimpleNamespace(cursor=cursor, result=at("branch"))
                     plan = self._attention_plan(session, visit, (blank,) * 3, np.empty((rows, 4, hidden), np.float32),
-                                                names, device=device)
+                                                names, device=device, shared=shared)
                 else:
                     sources = []
                     if norm_group is not None:
@@ -699,7 +715,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                                          hidden, eps)
                             sources.append(at("normalized") + i * row)
                     plan = self._attention_plan(session, visit, (blank,) * len(inputs), None, names,
-                                                sources=sources,
+                                                sources=sources, shared=shared,
                                                 device=SimpleNamespace(cursor=at("attention"), result=at("branch"),
                                                                        sources=sources))
                 projection.project_attention_resident(plan)
@@ -739,10 +755,14 @@ class Inkling2GGUFText(Inkling2TextReference):
                 # One row: the output convolution takes the step's residual add in its launch and
                 # writes h itself; the input at `ptr` is left as it was.
                 convolution = session.convolution
-                conv_residual = (rows == 1 and getattr(convolution, "launch_residual", None) is not None)
+                conv_residual = ((rows == 1 or shared) and getattr(convolution, "launch_residual", None) is not None)
                 if conv_residual:
-                    transform = partial(convolution.apply_static_residual, visit.state_slot, "mlp_sconv", taps,
-                                        residual=a, out=at("h"), position=session.position, undo=session._undo)
+                    def transform(ptr, shape, slot=visit.state_slot, taps=taps, residual=a, out=at("h")):
+                        for i, owner in enumerate(shared or (session,)):
+                            step = i * shape[-1] * item
+                            owner.convolution.apply_static_residual(
+                                slot, "mlp_sconv", taps, ptr + step, shape[-1:], residual=residual + step, out=out + step,
+                                position=owner.position, undo=owner._undo)
                 else:
                     transform = partial(convolution.apply_static, visit.state_slot, "mlp_sconv", taps,
                                         position=session.position, undo=session._undo)
@@ -862,12 +882,30 @@ class Inkling2GGUFText(Inkling2TextReference):
         result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
         return result if isinstance(result, int) else self.cap_logits(result)
 
-    def greedy_scores(self):
-        """The capped scores of the row that ``decode_greedy`` has just found a token for."""
+    def greedy_scores(self, row=0):
+        """The capped scores of a row that ``decode_rows`` has just found a token for."""
+        if self._greedy_rows is not None:
+            return self.cap_logits(self.projection.project_decode_head(self._greedy_rows[row:row + 1])[0])
         return self.cap_logits(self.projection.greedy_head_scores())
 
+    def _can_share(self, sessions):
+        """Whether one pass can take a row of each of these sessions."""
+        return all(getattr(session, 'attention', None) is not None and session._undo is None
+                   and self._uses_decode_kv(session) and session.convolution.launch_residual is not None
+                   for session in sessions)
+
+    def _shared_hidden(self, rows):
+        """Advance up to ``SHARED_DECODE_ROWS`` sessions by one token each in one pass."""
+        sessions = [session for session, _ in rows]
+        h = np.ascontiguousarray([session._embed_step(token, None) for session, token in rows], dtype=np.float32)
+        out, blocks = self._resident_body(sessions[0], h, limit=None, recording=None, shared=sessions)
+        for session in sessions:
+            session.position += 1
+        return [session._output_hidden(out[i], [block[i] for block in blocks]) for i, session in enumerate(sessions)]
+
     def decode_rows(self, rows, *, greedy=False):
-        """Advance independent sessions, staging visits together on the non-graph path."""
+        """Advance independent sessions. Returns the scores of each, or with ``greedy`` its token where that is known."""
+        self._greedy_rows = None
         if greedy and len(rows) == 1 and self.projection is not None:
             return (self.decode_greedy(*rows[0]),)
         if len(rows) <= 1 or self.projection is None:
@@ -876,8 +914,17 @@ class Inkling2GGUFText(Inkling2TextReference):
                 and all(session._undo is None for session, _ in rows)):
             if not self.projection.supports_shared_head:
                 return tuple(session.step(token) for session, token in rows)
-            # Each replay finishes before the next borrows scratch. Only the final projection is shared.
-            hidden = np.stack([self._decode_hidden(session, token) for session, token in rows])
+            parts = [rows[at:at + SHARED_DECODE_ROWS] for at in range(0, len(rows), SHARED_DECODE_ROWS)]
+            # Without a shared pass each replay finishes before the next borrows scratch.
+            hidden = np.stack([row for part in parts for row in (
+                self._shared_hidden(part) if len(part) > 1 and self._can_share([s for s, _ in part])
+                else [self._decode_hidden(session, token) for session, token in part])])
+            if greedy:
+                found = [token for at in range(0, len(hidden), SHARED_DECODE_ROWS)
+                         for token in self.projection.greedy_heads(hidden[at:at + SHARED_DECODE_ROWS])]
+                if None not in found:
+                    self._greedy_rows = hidden
+                    return tuple(found)
             return tuple(self.cap_logits(row) for row in self.projection.project_decode_head(hidden))
         with ExitStack() as owned:
             cursors = [owned.enter_context(closing(session.stage_decode(token))) for session, token in rows]

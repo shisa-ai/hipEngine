@@ -138,14 +138,14 @@ class Inkling2ResidentRunner:
         for row in stepped:
             if len(row.generated) == 1:
                 self.generator.prepare_decode(row.session, row.request.kv_storage)
-        greedy = getattr(self.generator.model, 'decode_greedy', None)
-        forbidden = greedy_without(stepped[0].request) if len(stepped) == 1 and greedy is not None else None
-        if forbidden is not None and stepped[0].sampling.peek_forced_token() is None and stepped[0].grammar is None:
-            logits = self.generator.model.decode_rows([(stepped[0].session, stepped[0].generated[-1])], greedy=True)
-            if isinstance(logits[0], int) and logits[0] in forbidden:
-                logits = (self.generator.model.greedy_scores(),)
+        model, work_rows = self.generator.model, [(row.session, row.generated[-1]) for row in stepped]
+        forbidden = [None if row.grammar is not None or row.sampling.peek_forced_token() is not None
+                     else greedy_without(row.request) for row in stepped]
+        if stepped and None not in forbidden and getattr(model, 'decode_greedy', None) is not None:
+            logits = [model.greedy_scores(i) if isinstance(found, int) and found in without else found
+                      for i, (found, without) in enumerate(zip(model.decode_rows(work_rows, greedy=True), forbidden, strict=True))]
         else:
-            logits = self.generator.model.decode_rows([(row.session, row.generated[-1]) for row in stepped])
+            logits = model.decode_rows(work_rows)
         for row, scores in zip(stepped, logits, strict=True):
             row.logits = scores
         return tuple(self._decode(rid, row) for rid, row in zip(work.request_ids, rows, strict=True))

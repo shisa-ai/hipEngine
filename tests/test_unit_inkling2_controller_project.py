@@ -1,8 +1,9 @@
-"""The resident controller chain picks the fused projections for one row and keeps the separate ones elsewhere."""
+"""The resident controller chain takes the fused projections for up to eight rows and keeps the separate ones elsewhere."""
 
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from hipengine.loading.inkling2_gguf_device import Inkling2GGUFDeviceProjections
 
@@ -19,7 +20,7 @@ class _Chain:
         self.rows, self.count = rows, 2
 
         def record(name):
-            return lambda *args: self.calls.append((name, *args))
+            return lambda *args, rows=None: self.calls.append((name, *args) if rows is None else (name, *args, rows))
 
         owner._controller_direct = (record("form"), record("blend"))
         owner._controller_project = record("project") if fused else None
@@ -44,14 +45,16 @@ class _Chain:
         return self.calls
 
 
-def test_one_row_takes_the_fused_projections_of_every_controller():
-    chain = _Chain(rows=1, fused=True)
+@pytest.mark.parametrize("rows", (1, 5, 8))
+def test_few_rows_take_the_fused_projections_of_every_controller(rows):
+    chain = _Chain(rows=rows, fused=True)
     plans = chain.plans()
     calls = chain.run(plans)
     # No input kernel and no separate product: the fused launch, then the blend over its rows.
     assert [call[0] for call in calls] == ["project", "blend"]
     project = calls[0]
-    gate = 2 * 1 * _WIDTH * _ITEM
+    gate = 2 * rows * _WIDTH * _ITEM
+    assert project[-2:] == (_EPS, rows)
     assert project[1:6] == ([5000, 5001], [6000, 6001], [1000, 2000], [1010, 2010], [1020, 2020])
     # The gate values open the scratch where the down inputs were; the forget and gain rows keep their places.
     assert project[6:12] == (9000, 9000 + 2 * gate, 9000 + 3 * gate, 2, _WIDTH, _RANK)
@@ -60,18 +63,18 @@ def test_one_row_takes_the_fused_projections_of_every_controller():
     assert blend[5:7] == ([7000, 7001], 8000)
 
 
-def test_several_rows_keep_the_input_kernel_and_the_separate_projections():
-    chain = _Chain(rows=4, fused=True)
+def test_more_rows_keep_the_input_kernel_and_the_separate_projections():
+    chain = _Chain(rows=9, fused=True)
     calls = chain.run(chain.plans())
     assert [call[0] for call in calls] == ["form", *["projection"] * 6, "blend"]
-    gate = 2 * 4 * _WIDTH * _ITEM
+    gate = 2 * 9 * _WIDTH * _ITEM
     # Each product reads the stored down inputs or its controller's gate row, and writes the chain's rows.
     assert [(call[1], call[2], call[3]) for call in calls[1:4]] == [
         (1000, 9000, 8000 + gate), (1010, 8000 + gate, 9000 + 2 * gate), (1020, 8000 + gate, 9000 + 3 * gate)]
     assert [(call[1], call[2], call[3]) for call in calls[4:7]] == [
-        (2000, 9000 + 2 * 4 * _WIDTH * _ITEM, 8000 + gate + 4 * _RANK * _ITEM), (2010, 8000 + gate + 4 * _RANK * _ITEM,
-                                                                                9000 + 2 * gate + 4 * _WIDTH * _ITEM),
-        (2020, 8000 + gate + 4 * _RANK * _ITEM, 9000 + 3 * gate + 4 * _WIDTH * _ITEM)]
+        (2000, 9000 + 2 * 9 * _WIDTH * _ITEM, 8000 + gate + 9 * _RANK * _ITEM), (2010, 8000 + gate + 9 * _RANK * _ITEM,
+                                                                                9000 + 2 * gate + 9 * _WIDTH * _ITEM),
+        (2020, 8000 + gate + 9 * _RANK * _ITEM, 9000 + 3 * gate + 9 * _WIDTH * _ITEM)]
 
 
 def test_a_row_without_the_selection_keeps_the_chain():

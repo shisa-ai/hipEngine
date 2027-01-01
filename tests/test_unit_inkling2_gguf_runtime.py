@@ -139,16 +139,17 @@ def test_inkling_gguf_fast_profile_keeps_strict_and_default_distinct(backend):
     post = dense.pop('resident_decode_q8_0_post_conv')
     assert post['selected_variant'] == 'pack8_conv_f32_f32_out'
     assert post['strict_fallback_variant'] == 'pack8_gemv_f32_f32_out'
+    rows = dense.pop('resident_2_to_8_rows_q8_0')
+    assert rows['selected_variant'] == 'group_pack8_rows_f32_f32_out'
     assert sorted(dense) == ["prompt_block_q8_0_dense_n1024_n2304_n3072", "prompt_block_q8_0_dense_n384"]
     assert {item["selected_variant"] for item in dense.values()} == {"dense_wide64x128_f32_f32_out"}
     assert {item["strict_fallback_variant"] for item in dense.values()} == {
         "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out"}
     assert {item["registry_quant"] for item in dense.values()} == {"gguf_q8_0"}
     strict_dense = [item for item in strict.manifest["selections"] if item["layer"] == "linear"]
-    assert len(strict_dense) == 3 and all(item["strict_fallback_variant"] is None for item in strict_dense)
+    assert len(strict_dense) == 4 and all(item["strict_fallback_variant"] is None for item in strict_dense)
     assert {item['scope']: item['selected_variant'] for item in strict_dense} == {
-        **{scope: item['strict_fallback_variant'] for scope, item in dense.items()},
-        post['scope']: post['strict_fallback_variant']}
+        item['scope']: item['strict_fallback_variant'] for item in (*dense.values(), post, rows)}
     assert selections["inkling2_expert_pointwise"]["selected_variant"] == "split_activation_device"
     assert selections["inkling2_expert_pointwise"]["strict_fallback_variant"] == "split_activation_host"
     attention = {item["scope"]: item for item in fast.manifest["selections"]

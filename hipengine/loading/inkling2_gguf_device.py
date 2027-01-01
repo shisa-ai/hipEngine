@@ -49,14 +49,19 @@ _WMMA_MIN_ROWS = 192
 _DEVICE_WMMA_MIN_ROWS = 9
 _WMMA_GROUP_ROWS = 64
 # The rows from which a prompt block's F32 projection of few outputs takes the narrow FP32 kernel, by
-# outputs; below them a row at a time takes the matrix-vector product. W7900, rocBLAS then the kernel,
+# outputs. Below them `small_rows` shares the weights and keeps the bits that a row has alone. W7900, rocBLAS then the kernel,
 # in the prefill under rocprofv3: 1,024 rows, 4,608 inputs to 64 outputs: 262 and 119 us; nine rows:
-# 208 and 82; 2,304 to 24: 131 and 31; to 32: 128 and 34; to 128: 135 and 108. Below nine rows a row at
-# a time is the faster of the two for 64 and 128 outputs (two rows: 31 us against 114 for the kernel
-# with its weights hot in L2), and the kernel for 24 and 32 (three rows: 38 against 29 us).
-_NARROW_F32_MIN_ROWS = {24: 2, 32: 2, 64: 9, 128: 9}
+# 208 and 82; 2,304 to 24: 131 and 31; to 32: 128 and 34; to 128: 135 and 108.
+_NARROW_F32_MIN_ROWS = {24: 9, 32: 9, 64: 9, 128: 9}
+# Banks whose routes of 2 to 8 rows are worth sorting by expert. A K quant's tile takes four times as long as one row
+# after the other (Strix Halo, 2027-01-02).
+_TILED_ROUTES = {Q.NVFP4}
 # The fused projections of a decode row's loop controllers.
 CONTROLLER_PROJECT_VARIANT = "project_direct"
+
+
+# A pass reads the weights once for up to so many rows of different sessions.
+SHARED_DECODE_ROWS = 8
 
 
 class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
@@ -128,6 +133,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._five = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=five.layer,
                                                        quant=five.quant, variant=five.variant))
                       if self._q8_group and is_registered(five) else None)
+        # Two to eight rows read the weights once, and each keeps the bits of the one-row kernels.
+        rows_key = KernelKey(backend, 'linear', 'gguf_q8_0', 'group_pack8_rows_f32_f32_out')
+        self._q8_rows = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=rows_key.layer,
+                                                          quant=rows_key.quant, variant=rows_key.variant))
+                         if fast_experts and self._q8_decode and is_registered(rows_key) else None)
         # `wide_dense` names the tile a prompt block's Q8_0 projections take, or None for the exact kernel.
         self.wide_dense = wide_dense
         if wide_dense is not None and wide_dense not in _WIDE_DENSE_MIN_ROWS:
@@ -423,7 +433,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         """The controller chain over input, message and weight rows that stay where they are.
 
         `scratch` holds the down inputs, the forget and gain rows; `out` the blended rows and, after
-        them, the gate values. Same kernels as `_controller_kernels` over unpacked rows. One row takes
+        them, the gate values. Same kernels as `_controller_kernels` over unpacked rows. Up to eight rows take
         the fused projections where they are selected: then `scratch` opens with the gate values in
         place of the down inputs, which no projection reads.
         """
@@ -437,11 +447,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         project = getattr(self, "_controller_project", None)
         rank = plans[0][2][1][0]
         # `packed` is False for a plain F32 matrix, the quantization kind otherwise.
-        if (rows == 1 and project is not None
+        if (rows <= SHARED_DECODE_ROWS and project is not None
                 and all(not plan[2][2] and plan[2][1][0] == rank for plan in plans)):
             project(inputs, messages, [plan[2][0].ptr for plan in plans], [plan[3][0][0].ptr for plan in plans],
                     [plan[3][1][0].ptr for plan in plans], down_inputs, forgets, gains, count, hidden_size, rank,
-                    eps)
+                    eps, rows=rows)
         else:
             form(inputs, messages, down_inputs, rows, hidden_size, count, eps)
             for i, (_, _, first, tails) in enumerate(plans):
@@ -593,7 +603,6 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         prep = plan.prepare
         query_bytes = rows * prep.nh * prep.dim * item
         kv_bytes = rows * prep.nkv * prep.dim * item
-        alpha, floor = prep.logscale or (0.0, 1)
         projected, projections = [], []
         for (index, _, consumers), group in zip(plan.groups, matrices, strict=True):
             src = sources[0 if index is None else index]
@@ -616,9 +625,16 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             else:
                 self._q8_group(grouped, plan.hidden)
             done = {dst for _, _, dst, _ in grouped}
+        elif 1 < rows <= SHARED_DECODE_ROWS and self._q8_rows is not None:
+            grouped = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
+                       if packed == Q.Q8_0 and n == plan.hidden and not m % 8 and not n % 32]
+            for at in range(0, len(grouped), 5):
+                self._q8_rows(grouped[at:at + 5], rows, plan.hidden)
+            done = {dst for _, _, dst, _ in grouped}
         prepare = self._prepare_decode_kv
         sink_args = {}
-        if (plan.decode_inputs is not None and rows == 1 and self._prepare_sink is not None
+        shared = getattr(plan, "shared", None)
+        if (plan.decode_inputs is not None and (rows == 1 or shared) and self._prepare_sink is not None
                 and self._small_rows is not None and self._narrow_f32 is not None and (prep.nh, prep.nkv) == (24, 8)):
             src, (weight, shape, packed), dst, consume = projections[prep.sink]
             if not packed and consume is None and shape == (24, 2304):
@@ -635,11 +651,44 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         query = cursor
         key, value = query + query_bytes, query + query_bytes + kv_bytes
         rel = value + kv_bytes
-        scaled = dict(first=plan.position + 1, target_arch=self._target_arch)
+        attended = rel + rows * prep.nh * prep.rel_width * item
+        outputs = query, key, value, rel, attended
+        if shared is None:
+            self._attend(plan, prep, projected, outputs, rows, prepare, sink_args)
+        else:
+            # Each row belongs to another session, with K/V, histories and a position of its own.
+            steps = [matrix[1][0] * item for _, matrix, _, _ in projections]
+            wide, narrow = prep.nh * prep.dim * item, prep.nkv * prep.dim * item
+            for i, own in enumerate(shared):
+                own_sink = {}
+                if sink_args:
+                    src, weight, dst, m, n = sink_args['sink']
+                    own_sink['sink'] = (src + i * n * item, weight, dst + i * m * item, m, n)
+                self._attend(own, prep, [ptr + i * step for ptr, step in zip(projected, steps, strict=True)],
+                             [ptr + i * step for ptr, step in zip(
+                                 outputs, (wide, narrow, narrow, prep.nh * prep.rel_width * item, wide), strict=True)],
+                             1, prepare, own_sink)
+        result = attended + query_bytes if result_ptr is None else result_ptr
+        weight, (m, n), packed = output
+        if (plan.post_inputs is not None and self._q8_post is not None and packed == Q.Q8_0
+                and m == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8 and not n % 32):
+            history, taps, width, scale = plan.post_inputs()
+            self._q8_post(attended, weight.ptr, result, history, taps, n, m, width, scale)
+            return result
+        self._launch_projection(attended, result, rows, 2, output, None)
+        if plan.output[1] is not None:
+            plan.output[1](result, (rows, output[1][0]))
+        return result
+
+    def _attend(self, own, prep, projected, outputs, rows, prepare, sink_args):
+        """Prepare the projected rows of one session and attend to its K/V."""
+        query, key, value, rel, attended = outputs
+        alpha, floor = prep.logscale or (0.0, 1)
+        scaled = dict(first=own.position + 1, target_arch=self._target_arch)
         prepare_kv = None
-        if plan.decode_inputs is not None:
+        if own.decode_inputs is not None:
             # Delay preparation until attention has selected the current replay header and live spans.
-            deltas = ((projected[prep.key + 1], projected[prep.value + 1]) if plan.convolve is not None
+            deltas = ((projected[prep.key + 1], projected[prep.value + 1]) if own.convolve is not None
                       else (None, None))
             prepare_kv = partial(prepare, query=projected[prep.query], query_out=query,
                                  query_scale=prep.clip, heads=prep.nh, threshold=prep.threshold, alpha=alpha,
@@ -647,7 +696,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                  value=projected[prep.value], kv_heads=prep.nkv, eps=prep.eps,
                                  relative=projected[prep.relative], relative_out=rel, relative_scale=prep.rel_scale,
                                  relative_threshold=prep.rel_threshold, relative_width=prep.rel_width,
-                                 dim=prep.dim, deltas=deltas, **scaled, **sink_args, **plan.decode_inputs)
+                                 dim=prep.dim, deltas=deltas, **scaled, **sink_args, **own.decode_inputs)
         elif self._prepare_group is not None:
             # One launch for the four steps; each part is the separate kernel's arithmetic.
             self._prepare_group(projected[prep.query], query, prep.clip, prep.nh, prep.threshold,
@@ -668,20 +717,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self._prepare_clip(projected[prep.relative], rel, prep.rel_scale, rows, prep.rel_width, prep.nh,
                                prep.rel_threshold, alpha=alpha, floor=floor, logscale=prep.logscale is not None,
                                **scaled)
-        attended = rel + rows * prep.nh * prep.rel_width * item
-        plan.attend(query, key, value, rel, projected[prep.sink], projected[prep.gate], attended,
+        own.attend(query, key, value, rel, projected[prep.sink], projected[prep.gate], attended,
                     prepare_kv=prepare_kv)
-        result = attended + query_bytes if result_ptr is None else result_ptr
-        weight, (m, n), packed = output
-        if (plan.post_inputs is not None and self._q8_post is not None and packed == Q.Q8_0
-                and m == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8 and not n % 32):
-            history, taps, width, scale = plan.post_inputs()
-            self._q8_post(attended, weight.ptr, result, history, taps, n, m, width, scale)
-            return result
-        self._launch_projection(attended, result, rows, 2, output, None)
-        if plan.output[1] is not None:
-            plan.output[1](result, (rows, output[1][0]))
-        return result
 
     def _bind_packed(self, quant, launch):
         if quant == Q.NVFP4:
@@ -768,8 +805,17 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             x = np.ascontiguousarray(hidden, dtype=np.float32)
             return self._greedy_head(self._scratch('_input', x.nbytes).ptr, cap, x)
 
-    def _screened_token(self, inp, host):
-        """The likeliest token by the sketch of the head, or None if it cannot tell or there is none."""
+    def greedy_heads(self, hidden):
+        """For each hidden row its likeliest token, or None where only the whole head can tell."""
+        with self._lock:
+            if self._closed or hidden.ndim != 2 or not len(hidden) or hidden.shape[1] != self._head.shape[1]:
+                raise ValueError('Inkling greedy heads require an open owner and hidden rows')
+            x = np.ascontiguousarray(hidden, dtype=np.float32)
+            self._greedy_input = None  # It may be overwritten.
+            return self._screened_tokens(self._scratch('_input', x.nbytes).ptr, x, len(x))
+
+    def _screened_tokens(self, inp, host, rows=1):
+        """The likeliest token of each row by the sketch of the head, or None if it cannot tell or there is none."""
         from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
         from hipengine.runtime.head_sketch import sketch_of
 
@@ -777,15 +823,15 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             weight, (_, width), _ = self._matrix(self._head.name, self._vocab)
             sketch = sketch_of(self, weight.ptr, quant="gguf_q8_0", features=width, vocabulary=self._vocab,
                                backend=self._backend, runtime=self._runtime)
-            self._screen = None if sketch is None else ScreenedHead(sketch, 1)
+            self._screen = None if sketch is None else ScreenedHead(sketch, SHARED_DECODE_ROWS)
             self.screened_head = sketch is not None
-        if self._screen is None:
-            return None
+        if self._screen is None or rows > self._screen.rows:
+            return [None] * rows
         if host is not None:
             self._runtime.memcpy(inp, host.ctypes.data, host.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
-        self._screen.launch(inp, 1)
-        tokens = self._screen.tokens(1)
-        return None if tokens is None or tokens[0] >= self._vocab else int(tokens[0])
+        self._screen.launch(inp, rows)
+        tokens = self._screen.tokens(rows)
+        return [None] * rows if tokens is None else [int(token) if token < self._vocab else None for token in tokens]
 
     def greedy_head_scores(self):
         """All raw scores of the row whose token was asked for last. The caller has launched nothing since."""
@@ -800,7 +846,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
 
     def _greedy_head(self, inp, cap, host=None):
         self._greedy_input = inp
-        found = self._screened_token(inp, host)
+        found, = self._screened_tokens(inp, host)
         if found is not None:
             return found
         matrix = self._matrix(self._head.name, self._vocab)
@@ -961,6 +1007,9 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             if (self._q8_wide is not None and rows >= self._wide_min_rows[m < _WIDE_DENSE_WIDE_OUTPUTS]
                     and n % gguf_q8_0_dense_wide.K_TILE == 0):
                 self._launch_wide_dense(src, weight, dst, rows, n, m)
+                return
+            if self._q8_rows is not None and 1 < rows <= 8 and m % 8 == 0 and n % 32 == 0:
+                self._q8_rows([(src, weight.ptr, dst, m)], rows, n)
                 return
             if self._q8_prefill is not None and rows > 1 and m % 8 == 0:
                 self._q8_prefill(src, weight.ptr, dst, rows, n, m)
@@ -1163,10 +1212,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             if out_ptr is None:
                 out_ptr = self._scratch("_device_route_out", routes // k * dm * 4).ptr
             out_ptr = int(out_ptr)
-            grouped = (k < routes <= 8 * k and route.get('ids64') and experts <= 1024
-                       and gate_q in self._shared_tiled_launches and down_q in self._tiled_launches)
+            several = k < routes <= 8 * k and route.get('ids64') and experts <= 1024
+            gate_tiles = several and gate_q in _TILED_ROUTES and gate_q in self._shared_tiled_launches
+            down_tiles = several and down_q in _TILED_ROUTES and down_q in self._tiled_launches
             # One padded [expert, route x 4] record per selection plus the device count.
-            extra = (5 * routes + 1) * 4 if grouped else 0
+            extra = (5 * routes + 1) * 4 if gate_tiles or down_tiles else 0
             interim = self._scratch("_device_route_interim", routes * (gm + dn) * 4 + extra).ptr
             if gate_q in self._selected_launches and down_q in self._selected_launches:
                 if self._activation is None:
@@ -1174,12 +1224,13 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 active = interim + routes * gm * 4
                 gate_scales = int(route["gate_scales"] or 0)
                 fused = self._shared_situ_launches.get(gate_q) if routes <= 8 * k else None
-                if grouped:
+                if extra:
                     records = active + routes * dn * 4
                     if self._tile_library is None:
                         self._tile_library = build_inkling2_route_tiles(load=True)
                     launch_route_tiles(route['ids64'], routes, experts, 4, None, None, records,
                                        records + 5 * routes * 4, routes, library=self._tile_library, runtime=self._runtime)
+                if gate_tiles:
                     self._shared_tiled_launches[gate_q](int(hidden_ptr), gate_weight.ptr, interim, records,
                                                        gate_scales, routes, routes, experts, gn, gm, routes_per_input=k)
                     self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)
@@ -1211,7 +1262,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                             if routes == k == 8 and dn == 1152 and dm == 2304 else None)
                 if down_mix is not None:
                     down_mix(active, down_weight.ptr, out_ptr, ids_ptr, down_scales, mix_ptr, experts)
-                elif grouped:
+                elif down_tiles:
                     self._tiled_launches[down_q](active, down_weight.ptr, interim, records, down_scales,
                                                  routes, routes, experts, dn, dm)
                 else:

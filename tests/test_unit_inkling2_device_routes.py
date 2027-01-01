@@ -137,7 +137,7 @@ def test_device_route_experts_use_the_selected_f32_kernels_with_the_route_scales
     assert projection.device_routes_supported(_visit()) is True
 
 
-def test_grouped_routes_share_one_bounded_schedule_and_require_both_tiles(monkeypatch):
+def test_grouped_routes_share_one_bounded_schedule_for_the_banks_with_tiles(monkeypatch):
     from hipengine.loading import inkling2_gguf_device as module
     from hipengine.quant.gguf import GGMLQuantizationType as Q
 
@@ -157,6 +157,10 @@ def test_grouped_routes_share_one_bounded_schedule_and_require_both_tiles(monkey
     assert not copies
     owner._tiled_launches.clear()
     calls.clear()
+    owner.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
+    assert [c[0] for c in calls] == ['tiles', 'gate', 'activation', 'selected', 'mix']
+    calls.clear()
+    monkeypatch.setattr(module, '_TILED_ROUTES', set())  # As for a K quant, whose tiles are slower than its rows.
     owner.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
     assert [c[0] for c in calls] == ['shared', 'activation', 'selected', 'mix']
 
