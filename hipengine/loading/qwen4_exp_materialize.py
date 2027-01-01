@@ -22,6 +22,7 @@ from hipengine.loading.materialize import (
     load_host_array_to_device_as_dtype,
 )
 from hipengine.loading.page_cache_prewarm import BackgroundPageCacheWarmer
+from hipengine.loading.page_reads import read_ahead
 from hipengine.loading.qwen35_gguf_materialize import (
     LAYOUT_DENSE_BF16,
     LAYOUT_DENSE_F32,
@@ -669,6 +670,10 @@ class Qwen4ExpPLEMMapTable:
             self.prefetch_rows(
                 indices, random_access=self._random_access_requested_mode
             )
+        elif isinstance(self._raw, np.memmap):
+            # Checks and prompts read hundreds of rows, most of them from the disk where the table does not fit in memory.
+            row_bytes = int(self.tensor.byte_shape[1])
+            read_ahead(self._raw.ctypes.data + indices * row_bytes, row_bytes)
         started = time.perf_counter_ns() if self._telemetry is not None else 0
         before_faults = resource.getrusage(resource.RUSAGE_SELF) if started else None
         # Decode gathers one row; prefill chunks often repeat n-grams. Gather
