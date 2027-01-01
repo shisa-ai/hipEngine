@@ -34,7 +34,7 @@ from hipengine.core.memory import (
     malloc,
     memory_stats,
 )
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
+from scripts.qwen38_wmma_reference import compare_wmma
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import build_gguf_ops, gguf_bf16_add
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     build_gguf_q6_k_t16_gemv,
@@ -334,33 +334,12 @@ def _top1_gate(runtime, library, root: WeightCase, seed: int) -> dict[str, objec
             free(buffer, runtime=runtime)
 
 
-def _stable_kl(reference: np.ndarray, candidate: np.ndarray) -> np.ndarray:
-    ref = reference.astype(np.float64)
-    got = candidate.astype(np.float64)
-    ref -= ref.max(axis=-1, keepdims=True)
-    got -= got.max(axis=-1, keepdims=True)
-    ref_logp = ref - np.log(np.exp(ref).sum(axis=-1, keepdims=True))
-    got_logp = got - np.log(np.exp(got).sum(axis=-1, keepdims=True))
-    return np.sum(np.exp(ref_logp) * (ref_logp - got_logp), axis=-1)
-
-
 def _quality_gate(weight: WeightCase, x: np.ndarray, candidate: np.ndarray) -> dict[str, object]:
     if weight.raw_for_quality is None:
         raise ValueError("quality gate requires retained narrow raw bytes")
-    reference = gguf_quant_gemv(
-        _bf16_f32(x), weight.raw_for_quality, GGMLQuantizationType.Q6_K
+    return compare_wmma(
+        _bf16_f32(x), weight.raw_for_quality, GGMLQuantizationType.Q6_K, _bf16_f32(candidate)
     )
-    actual = _bf16_f32(candidate)
-    kl = _stable_kl(reference, actual)
-    top1 = reference.argmax(axis=-1) == actual.argmax(axis=-1)
-    return {
-        "max_kl": float(kl.max()),
-        "top1_matches": int(top1.sum()),
-        "top1_total": int(top1.size),
-        "top1_agreement": float(top1.mean()),
-        "max_abs": float(np.max(np.abs(reference - actual))),
-        "finite": bool(np.isfinite(actual).all()),
-    }
 
 
 def _validate_smoke(path: Path) -> dict[str, object]:
@@ -482,17 +461,16 @@ def main() -> int:
             flat.extend(value.values())
     exact = all(bool(item["exact"]) for item in flat)
     finite = all(bool(item["finite"]) for item in flat)
-    quality_passed = bool(
-        quality and quality["max_kl"] <= 0.05 and quality["top1_agreement"] >= 0.9
-    )
+    operator_passed = bool(quality and quality["operator_passed"])
     smoke = _validate_smoke(args.full_model_smoke)
     teardown = final_current == initial_current
-    passed = exact and finite and quality_passed and smoke["passed"] and teardown
+    passed = exact and finite and operator_passed and smoke["passed"] and teardown
     artifact = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "qwen38_q6_role_qualified_actual_operation_gate",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "status": "exact_quality_gated" if passed else "failed",
+        "status": "exact_operation_passed" if passed else "failed",
+        "promotion_qualified": False,
         "performance_claim": False,
         "model": str(args.model.resolve()),
         "model_size_bytes": args.model.stat().st_size,
@@ -523,7 +501,7 @@ def main() -> int:
             "operation_verdicts": len(flat),
             "all_bit_exact_to_standard_q6_t16": exact,
             "all_finite": finite,
-            "cpu_quality": {**quality, "passed": quality_passed},
+            "cpu_quality": quality,
             "full_model": smoke,
         },
         "ownership": {

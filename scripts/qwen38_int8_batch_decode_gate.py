@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Gate Qwen3.8 direct row-batched INT8 KV decode against independent c1.
 
-This is a correctness/ownership harness, not a performance benchmark. Prompts
+This is an explicit IKV-C2 identity check, not a general cross-width quality
+requirement. Compare the same arithmetic and packed lane layout. Prompts
 are prefetched independently through the exact scalar path so IKV-C2 decode can
 be qualified without claiming IKV-C3 shared-prefill ownership.
 """
@@ -203,9 +204,11 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
 def _logit_metrics(actual: np.ndarray, expected: np.ndarray) -> dict[str, Any]:
     got = np.asarray(actual, dtype=np.float32)
     want = np.asarray(expected, dtype=np.float32)
-    if got.shape != want.shape:
+    if (got.shape != want.shape or not got.size
+            or not np.isfinite(got).all() or not np.isfinite(want).all()):
         return {
-            "shape_match": False,
+            "shape_match": got.shape == want.shape,
+            "exact": False,
             "max_abs": None,
             "kl": None,
             "top1_match": False,
@@ -215,7 +218,8 @@ def _logit_metrics(actual: np.ndarray, expected: np.ndarray) -> dict[str, Any]:
     kl = float(np.sum(p * (np.log(np.maximum(p, 1e-30)) - np.log(np.maximum(q, 1e-30)))))
     return {
         "shape_match": True,
-        "max_abs": float(np.max(np.abs(got - want))),
+        "exact": bool(np.array_equal(got, want)),
+        "max_abs": float(np.max(np.abs(got.astype(np.float64) - want))),
         "kl": kl,
         "top1_match": int(np.argmax(got)) == int(np.argmax(want)),
     }
@@ -581,7 +585,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             metric = _logit_metrics(batch_logits[row][step], reference_logits[row][step])
             metric.update({"row": row, "step": step})
             logit_metrics.append(metric)
-    max_kl = max(float(metric["kl"]) for metric in logit_metrics if metric["kl"] is not None)
+    max_kl = max((m["kl"] for m in logit_metrics if m["kl"] is not None), default=None)
     top1 = sum(bool(metric["top1_match"]) for metric in logit_metrics) / len(logit_metrics)
     state_mismatches = _state_mismatches(batch_state, reference_state)
     route_ok = bool(manifests) and all(
@@ -591,7 +595,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         for manifest in manifests
     )
     token_exact = batch_tokens == reference_tokens
-    logits_passed = max_kl <= 0.05 and top1 >= 0.90
+    logits_passed = bool(logit_metrics) and all(m["exact"] for m in logit_metrics)
     passed = bool(
         token_exact
         and logits_passed
@@ -609,8 +613,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     visible_devices = os.environ.get("HIP_VISIBLE_DEVICES")
     observed_device = _device_product_name(visible_devices)
     return {
-        "schema": 2,
+        "schema": 3,
         "kind": "qwen38_int8_row_batched_decode_correctness",
+        "promotion_qualified": False,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "passed" if passed else "failed",
         "performance_claim": False,
@@ -645,11 +650,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "correctness": {
             "passed": passed,
             "token_exact": token_exact,
+            "logits_exact": logits_passed,
             "reference_trajectories": reference_tokens,
             "batch_trajectories": batch_tokens,
             "max_kl": max_kl,
             "top1_agreement": top1,
-            "max_logit_abs": max(float(metric["max_abs"]) for metric in logit_metrics),
+            "max_logit_abs": max((m["max_abs"] for m in logit_metrics if m["max_abs"] is not None), default=None),
             "logit_metrics": logit_metrics,
             "hidden_mismatches": hidden_mismatches,
             "state_kv_scale_mismatches": state_mismatches,
