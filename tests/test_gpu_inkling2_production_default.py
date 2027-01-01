@@ -344,3 +344,22 @@ def test_production_decode_fuses_nvfp4_gate_up_and_situ(route_environment):
         assert calls
         assert set(calls) <= {layer.top_k for layer in projection._weights.mapping.layers
                               if layer.gate_up.weight.ggml_type == Q.NVFP4}
+
+
+def test_greedy_tokens_from_the_sketch_are_those_of_the_whole_head(route_environment, monkeypatch):
+    model, params = _skip_unless_runnable(), SamplingParams(max_tokens=24, temperature=0)
+    with closing(_open(model, execution_profile="strict")) as llm:
+        assert not llm._get_text_generator().model.projection.screened_head
+    with closing(_open(model)) as llm:
+        projection = llm._get_text_generator().model.projection
+        answer = lambda: llm.generate_detailed([PROMPT], params)[0].generated_token_ids  # noqa: E731
+        projection.screened_head = False
+        whole = answer()
+        assert projection._screen is None
+        projection.screened_head = True
+        assert answer() == whole
+        screen, launched = projection._screen, []
+        assert screen is not None and projection.head_sketch is screen.sketch
+        # Where the sketch cannot tell, the whole head decides.
+        monkeypatch.setattr(screen, "tokens", lambda rows: launched.append(rows))
+        assert answer() == whole and launched

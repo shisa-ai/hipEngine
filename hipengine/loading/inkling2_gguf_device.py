@@ -148,6 +148,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._small_rows = (resolve(backend=backend, layer=small.layer, quant=small.quant, variant=small.variant)
                             if narrow_f32 and is_registered(small) else None)
         self._head = weights.mapping.root["output.weight"]
+        self.screened_head = False  # Whether greedy tokens may come from the sketch of the head. The profile decides.
+        self.head_sketch = self._screen = None
         self._vocab = weights.mapping.vocab_size
         padded = (self._vocab + 7) // 8 * 8
         self._tiled_head_rows = (padded if self._head.ggml_type == Q.Q8_0 and self._q8_prefill is not None
@@ -765,7 +767,29 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             x = np.ascontiguousarray(hidden, dtype=np.float32)
             return self._greedy_head(self._scratch('_input', x.nbytes).ptr, cap, x)
 
+    def _screened_token(self, inp, host):
+        """The likeliest token by the sketch of the head, or None if it cannot tell or there is none."""
+        from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
+        from hipengine.runtime.head_sketch import sketch_of
+
+        if self._screen is None and self.screened_head and self._head.ggml_type == Q.Q8_0:
+            weight, (_, width), _ = self._matrix(self._head.name, self._vocab)
+            sketch = sketch_of(self, weight.ptr, quant="gguf_q8_0", features=width, vocabulary=self._vocab,
+                               backend=self._backend, runtime=self._runtime)
+            self._screen = None if sketch is None else ScreenedHead(sketch, 1)
+            self.screened_head = sketch is not None
+        if self._screen is None:
+            return None
+        if host is not None:
+            self._runtime.memcpy(inp, host.ctypes.data, host.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        self._screen.launch(inp, 1)
+        tokens = self._screen.tokens(1)
+        return None if tokens is None or tokens[0] >= self._vocab else int(tokens[0])
+
     def _greedy_head(self, inp, cap, host=None):
+        found = self._screened_token(inp, host)
+        if found is not None:
+            return found
         matrix = self._matrix(self._head.name, self._vocab)
         token = np.empty(1, np.int32)
         size = 4 + 16 * ((self._vocab + 255) // 256)
@@ -1191,6 +1215,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             return int(out_ptr)
 
     def close(self):
+        for name in ("_screen", "head_sketch"):
+            if (held := getattr(self, name, None)) is not None:
+                held.close()
+                setattr(self, name, None)
         try:
             super().close()
         finally:

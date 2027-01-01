@@ -193,6 +193,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
                 device_routes=_device_routes_requested(production), q8_dot_experts=reduced,
                 wide_dense=_wide_dense_variant(fast, production), narrow_f32=_narrow_f32_variant(fast),
                 controller_project=_controller_project_variant(fast)))
+            projection.screened_head = fast
             model = self.model = Inkling2GGUFText(weights, projection=projection)
             model.resident_decode = _resident_decode_requested(production)
             model.decode_graph = _decode_graph_requested(production)
