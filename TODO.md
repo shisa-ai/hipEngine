@@ -84,6 +84,9 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 ## Open qualification / campaigns
 
 - [ ] **W7900 (gfx1100): qualify screened output heads for Gemma 4 and Inkling 2 Mini.** Keep both production paths enabled pending measurements.
+  - The shared kernels already register on gfx1100. Start with `489116f6b` (more head widths and BF16 inputs) and `tests/test_gpu_gguf_screened_head.py`. Test current `main`; no cherry-pick needed.
+  - [Gemma 4 26B-A4B, UD-Q4_K_XL](benchmarks/experiments/2027-01-01-gemma4-screened-head-p8A8NZGSVrqO.md): `a61760fb8` screens packed greedy decode and MTP verification when every row needs only the winning token. Compare with and without drafts.
+  - [Inkling 2 Mini, UD-Q4_K_M](benchmarks/experiments/2027-01-01-inkling2-screened-head-2JfoJDaxT78c.md): `8fde68326` screens single-request greedy decode. `872f66566` adds token suppression. Test with thinking off and force a forbidden winner to check full-head fallback.
   - Check kernel correctness against the full head, force fallback and confirm which path ran.
   - Alternate screened and full-head runs through `hipengine serve` on identical prompts. Record peak device memory, latency and throughput for single and concurrent requests. Check whether screening saves time at W7900 memory bandwidth rather than assuming the Strix Halo gains transfer.
 
