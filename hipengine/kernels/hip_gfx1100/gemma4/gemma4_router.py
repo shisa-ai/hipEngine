@@ -447,9 +447,8 @@ def gemma4_router_topk_bf16(
         # (tile 0.946 ms vs SGEMM 0.564 ms per launch at the same
         # geometry, interleaved). The cast is a bit-exact bf16 -> f32 of
         # the prescaled row; only the accumulation order changes versus
-        # the tile, so a near-tie top-8 routing decision can flip. The
-        # binding production gate for that class is the section 2.11
-        # router-routing-scoped envelope: on the 2048/1024 teacher-forced
+        # the tile, so a near-tie top-8 routing decision can flip.
+        # Historical drift diagnostics on the 2048/1024 teacher-forced
         # chain vs a frozen tile8 baseline, median KL ~1e-6, p99 8e-5,
         # flip-damage 1/1023 rows (0.098% vs the 3% budget), top-1 100%.
         prescaled_f32 = scratch.buffer("prescaled_f32")

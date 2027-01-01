@@ -649,19 +649,19 @@ def _scope_summaries(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]
 
 
 def _envelope_metadata() -> dict[str, Any]:
-    """Named envelope identities: which one binds, and what each one reports."""
+    """Keep historical names for saved reports. Neither comparison binds."""
 
     return {
         "current_sparse_moe_policy": {
             "source": "retired EXECUTION-PROFILES 2.11",
-            "binding": True,
+            "binding": False,
             "applies_to": (
                 "sparse top-k expert routing; this harness targets "
                 f"{PARO_MTP_MODEL}"
             ),
             "binding_basis": (
-                "Router-routing-scoped production KL envelope for models with sparse "
-                "top-k expert routing. It is the envelope this report's observed "
+                "Historical comparison for sparse top-k expert routing. "
+                "It is the envelope this report's observed "
                 "median/p90 KL, flip-damage and top-1 comparisons are named against."
             ),
             "decides": "nothing; observed sample metrics only",
@@ -978,7 +978,7 @@ def _qualification_scope(*, rows: int) -> dict[str, Any]:
         "status": "not_qualified",
         "full_qualification": False,
         "policy_decision": "inconclusive",
-        "binding_envelope": "current_sparse_moe_policy",
+        "binding_envelope": None,
         "scope": "b1_target_verifier_teacher_forced_diagnostic",
         "rows": int(rows),
         "prompts": 1,
@@ -1582,7 +1582,7 @@ def _capture_result(
         "sample_scope": report["sample_scope"],
         "envelope_disagreement": report["envelope_disagreement"],
         "review": {
-            "binding_envelope": "current_sparse_moe_policy",
+            "binding_envelope": None,
             "policy_decision": report["policy_decision"],
             "current_sample_limits_exceeded": report["envelopes"][
                 "current_sparse_moe_policy"
@@ -1617,7 +1617,7 @@ def _summary_line(result: Mapping[str, Any]) -> dict[str, Any]:
         "status": result["status"],
         "policy_decision": result["policy_decision"],
         "qualification_status": result["qualification"]["status"],
-        "binding_envelope": "current_sparse_moe_policy",
+        "binding_envelope": None,
         "current_sample_limits_exceeded": current["sample_limits_exceeded"],
         "legacy_sample_limits_exceeded": legacy["sample_limits_exceeded"],
         "rate_gates_decided": current["rate_gate_policy"]["decided"],

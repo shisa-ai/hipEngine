@@ -1,8 +1,8 @@
 """Teacher-forced evaluator gate: math, thresholds, schema, and chain wiring.
 
 The evaluator freezes the incumbent path's full-vocabulary logits on the
-frozen prompt chain, then gates changed-arithmetic candidates against it with
-the production KL/top-1 limits from ``docs/EXECUTION-PROFILES.md``. Only the
+frozen prompt chain, then reports changed-arithmetic drift against it. The
+archived KL/top-1 thresholds are not promotion criteria. Only the
 math, schema, and chain construction are tested here on the CPU tier; the GPU
 capture path is exercised by the freeze run itself, which captures the chain
 twice and requires a bit-identical (KL == 0, top-1 100%) self-gate.
@@ -46,6 +46,20 @@ class _FakeRunner:
         if not self._rows:
             raise AssertionError("fake runner exhausted")
         return self._rows.pop(0)
+
+
+@pytest.mark.parametrize('used,stable,valid', [(True, True, True), (False, True, False), (True, False, False)])
+def test_mmq_length_screen_needs_route_and_repeat_not_agreement(used, stable, valid):
+    from scripts.gemma4_mmq_prefill_length_probe import length_screen
+
+    row = dict(ids=16, kl=54., route_used=used, deterministic=stable)
+    result = length_screen([row])
+    assert result['capture_valid'] is valid
+    assert result['status'] == ('screen' if valid else 'failed')
+    assert result['diagnostic_only'] and not result['promotion_qualified']
+    assert result['legacy_over_bar_lengths'] == ([16] if used else [])
+    assert not length_screen([])['capture_valid']
+    assert not length_screen([dict(row, kl=np.nan)])['capture_valid']
 
 
 class TestRowKL:

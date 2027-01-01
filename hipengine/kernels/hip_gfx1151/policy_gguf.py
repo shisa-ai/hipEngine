@@ -330,7 +330,7 @@ GGUF_GDN_INDEXED_SINGLETON_DECODE = True
 # diagnostic, not binding; the complete strict-teacher gate admits exact c4/c8
 # logits, and width-scoped timing wins both shapes. Keep c2 on the direct owner.
 GGUF_Q8_T16_DECODE_ROWTILE_ALL = False
-# Preserve the shared singleton shape policy independently of the broad floor.
+# The shared singleton shape is independent of the general minimum row count.
 GGUF_Q8_T16_SINGLE_ROWTILE_VARIANTS_BY_SHAPE = {
     (5120, 1024): "t16_gemv_decode_rowtile4_bf16_bf16_out",
 }
@@ -966,10 +966,10 @@ GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
 #   four-quant integer MMQ     171.9   0.002110  0.006797  0.024044  0.170390    1
 #   four-quant W4A16 (below)   150.9   0.000827  0.004547  0.012475  0.023513    0
 #
-# The integer-MMQ route breaches the binding 5e-2 absolute maximum-row ceiling
-# by 3.4x at one position; W4A16 passes every threshold in the calibrated
-# envelope. W4A16 is therefore the default at a 12% throughput cost, and the
-# integer-MMQ variant name is kept below so a route swap is a one-word edit.
+# The integer-MMQ route exceeded the retired maximum-row limit at one
+# position. That comparison explains the historical W4A16 selection at a
+# 12% throughput cost. Retest supported shapes under the current operator
+# and model checks; neither this drift nor the old timing decides promotion.
 #
 # Route coverage differs. The integer-MMQ route needs each K32 group to be
 # expressible as scale*int8, which excludes Q3_K, IQ2_S and IQ2_XS: they carry

@@ -225,7 +225,7 @@ def test_current_sparse_moe_policy_computes_robust_metrics() -> None:
     envelope = _report(rows)["envelopes"]["current_sparse_moe_policy"]
     aggregate = envelope["aggregate"]
 
-    assert envelope["binding"] is True
+    assert envelope["binding"] is False
     assert envelope["source"] == "retired EXECUTION-PROFILES 2.11"
     assert aggregate["rows"] == 100
     assert aggregate["median_kl"] == pytest.approx(1.0e-6)
@@ -344,7 +344,7 @@ def test_status_is_not_full_qualification() -> None:
     assert qualification["status"] == "not_qualified"
     assert qualification["full_qualification"] is False
     assert qualification["policy_decision"] == "inconclusive"
-    assert qualification["binding_envelope"] == "current_sparse_moe_policy"
+    assert qualification["binding_envelope"] is None
     assert qualification["scope"] == "b1_target_verifier_teacher_forced_diagnostic"
     assert qualification["rate_gates_decided"] is False
     assert qualification["full_protocol_reached"] is False
@@ -536,11 +536,11 @@ def test_capture_result_assembles_named_envelopes_and_attestation() -> None:
     assert result["ambient_env"]["present"] is True
     assert result["ambient_env"]["route_env_at_start"] == {}
     assert result["runner_reported_metadata"]["all_cycles_logits_finite"] is True
-    assert result["envelopes"]["current_sparse_moe_policy"]["binding"] is True
+    assert result["envelopes"]["current_sparse_moe_policy"]["binding"] is False
     assert result["envelopes"]["legacy_mean_tail_kl_envelope"]["binding"] is False
     assert result["sample_scope"]["policy_decision"] == "inconclusive"
     assert result["thresholds_envelope"] == "legacy_mean_tail_kl_envelope"
-    assert result["review"]["binding_envelope"] == "current_sparse_moe_policy"
+    assert result["review"]["binding_envelope"] is None
     assert result["review"]["policy_decision"] == "inconclusive"
     assert result["review"]["rate_gates_decided"] is False
 
@@ -571,7 +571,7 @@ def test_summary_line_reports_the_status_and_named_samples() -> None:
     assert line["status"] == "inconclusive"
     assert line["policy_decision"] == "inconclusive"
     assert line["qualification_status"] == "not_qualified"
-    assert line["binding_envelope"] == "current_sparse_moe_policy"
+    assert line["binding_envelope"] is None
     assert line["current_sample_limits_exceeded"] == []
     assert line["legacy_sample_limits_exceeded"] == []
     assert line["rate_gates_decided"] is False
@@ -591,7 +591,7 @@ def test_describe_scope_cli_reports_unqualified_scope(monkeypatch, capsys) -> No
     assert payload["qualification"]["full_qualification"] is False
     assert payload["manifests"]["candidate_selected_by_production"] is True
     assert payload["manifests"]["candidate_certified"] is True
-    assert payload["envelopes"]["current_sparse_moe_policy"]["binding"] is True
+    assert payload["envelopes"]["current_sparse_moe_policy"]["binding"] is False
     assert payload["envelopes"]["legacy_mean_tail_kl_envelope"]["binding"] is False
     assert payload["route_attestation"]["matches_registered_binder"] is True
     assert payload["backend_scope"]["restriction"] == "gfx1100_only_diagnostic"

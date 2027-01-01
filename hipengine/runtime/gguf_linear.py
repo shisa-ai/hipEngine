@@ -12845,8 +12845,8 @@ _PACK8_GEMV_WIDE_MAX_OUT = 640
 def _pack8_gemv_wide_threads_enabled() -> bool:
     """Whether the narrow-projection block-size lever is active.
 
-    Default-on.  The T2 profile gate passed every binding production gate on the
-    full 18-prompt / 450-row suite: ``kl_mean`` 0.000287 against a 0.001 bound,
+    Default-on. The original comparison on the 18-prompt / 450-row suite
+    recorded these diagnostics under retired limits: ``kl_mean`` 0.000287 against 0.001,
     ``kl_p99`` 0.004831 against 0.02, ``kl_max`` 0.018131 against 0.05, top-1
     0.9978 against 0.99, all four categories passing their 0.97 per-scope floor,
     three repeat runs bit-identical, and a clean lifecycle.  The one top-1

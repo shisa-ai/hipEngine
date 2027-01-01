@@ -51,9 +51,7 @@ import numpy as np
 
 from hipengine.benchmark.position_buckets import bucketize_position_rows
 
-# Binding production limits, docs/EXECUTION-PROFILES.md "Metric over
-# full-vocabulary teacher-forced rows". These are admission limits, not
-# tuning targets: every limit binds together.
+# Retired teacher-forced limits populate legacy_failures for comparison only.
 THRESHOLDS: dict[str, float] = {
     "kl_mean": 1e-3,
     "kl_p95": 5e-3,

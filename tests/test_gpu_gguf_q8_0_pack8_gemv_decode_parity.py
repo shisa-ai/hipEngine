@@ -20,8 +20,8 @@ The two kernels are *not* bit-exact to each other, by construction:
 Per-thread partial sums therefore cover different k-sets, so f32 rounding
 differs and a small fraction of bf16 outputs land one ULP apart (~1e-4 of
 elements; measured 1-2 per 8192 at ``blk.5.attn_q.weight``). Each kernel is
-individually accurate against the f32 oracle, but the noise is enough to fail
-the binding production gate (``docs/EXECUTION-PROFILES.md``: top-1 0.9687 vs
+individually accurate against the f32 oracle. The drift missed the retired
+teacher comparison (top-1 0.9687 vs
 0.99, kl_max 2.45 vs 5e-2 on the frozen teacher-forced chain). The
 8-consecutive/hoisted-scale walk *is* the optimization, so bit-exactness and
 the speed trick are mutually exclusive at this design point.
