@@ -22,7 +22,7 @@ from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
-from hipengine.speculative.draft_vocab import common_tokens
+from hipengine.speculative.draft_vocab import common_to_all, common_tokens
 
 
 # What a cycle costs before its first verified row, in units of one more row.
@@ -342,7 +342,8 @@ class Qwen4DFlash2Draft:
 
         def shortlist(hidden, rows, ids, values):
             bf16_to_f32(hidden, self.wide.ptr, rows * 2048, runtime=self.runtime)
-            self.screen.shortlist(self.wide.ptr, rows, ids, values)
+            self.screen.shortlist(self.wide.ptr, rows, ids, values,
+                                  vocabulary=common_to_all(draft.scored_tokens for draft in drafts))
 
         return self.batch.propose([draft.model for draft in drafts], starts, embed=embed, shortlist=shortlist)
 

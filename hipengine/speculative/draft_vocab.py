@@ -24,6 +24,7 @@ __all__ = [
     "DEFAULT_PREFIX_SIZE",
     "DEFAULT_WINDOW",
     "MTPDraftVocabulary",
+    "common_to_all",
     "common_tokens",
 ]
 
@@ -49,6 +50,13 @@ def common_tokens(committed: Sequence[int], vocab_size: int) -> int | None:
         return None
     rare = sum(token >= DEFAULT_PREFIX_SIZE for token in committed[-DEFAULT_WINDOW:])
     return DEFAULT_PREFIX_SIZE if rare < 2 else None
+
+
+def common_to_all(scored: Iterable[int | None]) -> int | None:
+    """What a pass for several requests scores: the first tokens that suit all, or ``None`` if one needs them all."""
+
+    counts = list(scored)
+    return None if None in counts else max(counts, default=None)
 
 
 def _as_int(value: object, name: str) -> int:

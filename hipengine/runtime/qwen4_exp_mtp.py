@@ -68,6 +68,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     run_qwen4_exp_gr_read,
 )
 from hipengine.speculative.draft_policy import COPIED_DRAFTS, ChainPolicy, top_probability
+from hipengine.speculative.draft_vocab import common_tokens
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
     mtp_eh_prefill: bool = False
     # Whose prompt kernels and staging read this draft's prompts, where the backend has them for long pieces.
     prompt_target: Any = None
+    scored_tokens: int | None = None  # How many first tokens of the vocabulary may be drafted now, or None for all.
     _shares_head: tuple[Any, bool] | None = None  # The target's weights, and whether their output head is this draft's.
 
     def __init__(
@@ -423,6 +425,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
         from hipengine.runtime.mtp_draft_head import MTPSubsetHead
 
         self._require_open()
+        self.scored_tokens = None
         if self._screen() is not None:
             return  # It looks at the whole vocabulary in a third of the time.
         special_ids = tuple(special_ids)
@@ -457,6 +460,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
         head = getattr(self, "_draft_head", None)
         if head is not None:
             head.prepare(committed, anchor=anchor)
+        else:
+            self.scored_tokens = common_tokens(committed, self.config.vocab_size)
 
     def draft_vocabulary_diagnostics(self) -> dict:
         head = getattr(self, "_draft_head", None)
@@ -464,6 +469,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
 
     def reset(self) -> None:
         self._require_open()
+        self.scored_tokens = None
         head = getattr(self, "_draft_head", None)
         if head is not None:
             head.reset()
@@ -723,7 +729,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
         subset_head = getattr(self, "_draft_head", None)
         screen = None if capture_logits else self._screen()
         if screen is not None:
-            screen.shortlist(head.mixed.ptr, 1, self.argmax_block_indices.ptr, self.argmax_block_values.ptr)
+            screen.shortlist(head.mixed.ptr, 1, self.argmax_block_indices.ptr, self.argmax_block_values.ptr,
+                             vocabulary=self.scored_tokens)
         elif subset_head is None:
             score_count = self.config.vocab_size
             launch_gguf_linear(

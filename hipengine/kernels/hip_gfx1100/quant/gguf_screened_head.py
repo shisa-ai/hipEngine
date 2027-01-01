@@ -129,11 +129,12 @@ class ScreenedHead(_Owner):
             self.close()
             raise
 
-    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0) -> None:
+    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0,
+                vocabulary: int | None = None) -> None:
         sketch = self.sketch
         self._call("", (x_ptr, *sketch.pointers, self._queries.ptr, self._upper.ptr, self._nominees.ptr,
                         self._exact.ptr, self._list.ptr, self._kept.ptr, self._results.ptr + part * self._result_bytes, *lists),
-                   (sketch.bits, sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
+                   (sketch.bits, vocabulary or sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
 
     def launch(self, x_ptr: int, rows: int, *, stream: int = 0) -> None:
         """Find the likeliest token after each of ``rows`` FP32 inputs of the head, for ``tokens`` to read."""
@@ -144,17 +145,21 @@ class ScreenedHead(_Owner):
             self._launch(x_ptr + first * _FEATURES * 4, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
                          (0, 0, 0), stream, part)
 
-    def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0) -> None:
+    def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0,
+                  vocabulary: int | None = None) -> None:
         """Write the 16 likeliest tokens after each input, best first, as ``int32`` and their FP32 logits.
 
         They are proposals, which may lack a token now and then. Any number of rows runs
-        in parts.
+        in parts. With ``vocabulary`` only so many first tokens are looked at, in groups of 32.
         """
+
+        if vocabulary is not None and (not SHORTLIST <= vocabulary <= self.sketch.vocabulary or vocabulary % 32):
+            raise ValueError(f"no shortlist of the first {vocabulary} of {self.sketch.vocabulary} tokens")
 
         most = min(self.rows, SCREENED_HEAD_ROWS)
         for first in range(0, rows, most):
             self._launch(x_ptr + first * _FEATURES * 4, min(most, rows - first), self.DRAFT_DEVIATIONS,
-                         (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
+                         (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream, vocabulary=vocabulary)
 
     @property
     def result(self) -> tuple[int, int]:

@@ -170,6 +170,13 @@ def test_scores_that_are_not_finite_do_not_choose():
     assert chain_length(scores, 7) == 7
 
 
+def test_a_pass_for_several_requests_scores_what_suits_all():
+    from hipengine.speculative.draft_vocab import common_to_all
+
+    assert common_to_all([COMMON_TOKENS, COMMON_TOKENS]) == COMMON_TOKENS
+    assert common_to_all([COMMON_TOKENS, None]) is None and common_to_all([None]) is None and common_to_all([]) is None
+
+
 def test_a_draft_scores_the_common_tokens_unless_the_text_uses_others():
     draft = Qwen4DFlash2Draft.__new__(Qwen4DFlash2Draft)
     draft.model = SimpleNamespace(vocab_size=248320)

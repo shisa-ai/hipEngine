@@ -39,6 +39,7 @@ from hipengine.runtime.qwen4_exp_runner import (
 )
 from hipengine.runtime.qwen4_exp_step_replay import CannotRecord, create_step_replay, overlap_next
 from hipengine.speculative.draft_policy import ChainPolicy, top_probability
+from hipengine.speculative.draft_vocab import common_to_all
 
 
 class _Chain:
@@ -77,10 +78,10 @@ class MTPDraftSlots:
     def pass_cost(rows: int) -> float:
         """The time of a pass, in rows of the target, where one takes 2.1 ms.
 
-        Radeon 8060S, Qwen4-35B-A3B with its Q8_0 head: 0.98 ms for one request, 1.12 for two, 1.43 for four and 2.05
-        for eight. One after the other they take 1.07 ms each.
+        Radeon 8060S, Qwen4-35B-A3B with its Q8_0 head, looking at the common tokens: 0.78 ms for one request, 0.90 for
+        two, 1.19 for four and 1.76 for eight. With the whole vocabulary it is 0.2 ms more.
         """
-        return 0.40 + 0.073 * rows
+        return 0.30 + 0.068 * rows
 
     @staticmethod
     def supports(draft: Any) -> bool:
@@ -102,6 +103,7 @@ class MTPDraftSlots:
         config = first.config
         self.first, self.config, self.runtime, self.backend = first, config, first.runtime, first.backend
         self.slots, self.taken = int(slots), 0
+        self.scored_tokens: int | None = None  # In this pass, for all of its requests.
         self._owned: list[Any] = []
         self._buffers: list[DeviceBuffer] = []
         self.replay = None
@@ -208,6 +210,7 @@ class MTPDraftSlots:
         if states.shape[1] != self.config.residual_width:
             raise ValueError(f"a hidden row has {self.config.residual_width} values")
         enqueue_host_array_to_device(self.states, np.ascontiguousarray(states), states.nbytes, runtime=self.runtime)
+        self.scored_tokens = common_to_all(draft.scored_tokens for draft in drafts)
         going, tokens, places = list(range(len(drafts))), [int(token) for token in starts], list(range(len(drafts)))
         while going:
             ids, scores = self._pass([drafts[i].slot for i in going], [chains[i].position for i in going], tokens, places)
@@ -255,7 +258,7 @@ class MTPDraftSlots:
                     _stage_selection(self.selection, rows=rows, contexts=self.attention.context_host, sparse_rows=(),
                                      sparse_counts=None, sparse_positions=None, runtime=self.runtime)
                 try:
-                    _, recorded = self.replay.run_rows((rows, scored), execute, single=rows == 1)
+                    _, recorded = self.replay.run_rows((rows, scored, self.scored_tokens), execute, single=rows == 1)
                 except CannotRecord:
                     index.cursor_host[:], index.pooled_count_host[:] = before
             if recorded is None:
@@ -301,7 +304,8 @@ class MTPDraftSlots:
             output.ptr, raw("root.head_hc_norm"), weight("root.head_hc_down"), weight("root.head_hc_up"), None,
             self.head_scratch, rows=rows, branches=cfg.residual_branch_count, hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank, stream=stream, runtime=runtime)
-        self.screen.shortlist(head.mixed.ptr, rows, self.found.ptr, self.found.ptr + self.found.nbytes // 2, stream=stream)
+        self.screen.shortlist(head.mixed.ptr, rows, self.found.ptr, self.found.ptr + self.found.nbytes // 2, stream=stream,
+                              vocabulary=self.scored_tokens)
 
     def _input_product(self, rows: int, stream: int) -> None:
         """Every stream of every token times the layer's first matrix."""

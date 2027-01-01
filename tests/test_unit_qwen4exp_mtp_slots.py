@@ -37,7 +37,7 @@ class _Table(MTPDraftSlots):
 class _Draft:
     def __init__(self, table, slot, position):
         self.slots, self.slot, self.position, self.max_sequence_length = table, slot, position, 100
-        self.index = NS(count=position, pooled_count=0)
+        self.index, self.scored_tokens = NS(count=position, pooled_count=0), 98_304
 
     def _require_open(self):
         pass
@@ -74,6 +74,16 @@ def test_chains_of_different_lengths_leave_the_passes_one_by_one(_no_device):
     assert drafts[0].index.pooled_count == 10 and _no_device == [(3, WIDTH)]
     share = table.pass_cost(3) / 3
     assert [cost for _, _, cost in answers] == pytest.approx([2 * share + table.pass_cost(1), 2 * share, 2 * share])
+
+
+def test_a_request_with_rare_tokens_gets_the_whole_vocabulary_for_all():
+    table = _Table(2)
+    drafts = [_Draft(table, slot, 30) for slot in range(2)]
+    _propose(table, drafts, [5, 6], [1, 1], [None, None])
+    assert table.scored_tokens == 98_304
+    drafts[1].scored_tokens = None
+    _propose(table, drafts, [5, 6], [1, 1], [None, None])
+    assert table.scored_tokens is None
 
 
 def test_a_request_whose_first_draft_is_unlikely_has_read_its_last_token():

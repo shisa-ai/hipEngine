@@ -119,6 +119,40 @@ def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviati
     assert there > share * 120 * wanted
 
 
+def test_a_shortlist_of_the_first_tokens_is_that_of_a_head_without_the_others(device):
+    rng = np.random.default_rng(8)
+    raw = _head(rng, 8192)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+    head, rows = device.head(raw), 5
+    x = device.put(_inputs(rng, weights, rows)).ptr
+
+    def listed(**how):
+        ids, values = device.put(np.zeros((rows, 16), np.int32)), device.put(np.zeros((rows, 16), np.float32))
+        head.shortlist(x, rows, ids.ptr, values.ptr, **how)
+        device.runtime.device_synchronize()
+        got, logits = np.empty((rows, 16), np.int32), np.empty((rows, 16), np.float32)
+        copy_device_to_host(host_array_ptr(got), ids, got.nbytes, runtime=device.runtime)
+        copy_device_to_host(host_array_ptr(logits), values, logits.nbytes, runtime=device.runtime)
+        return got, logits
+
+    first, logits = listed(vocabulary=2048)
+    assert first.max() < 2048 <= listed()[0].max()
+    exact = (x_rows := _read(device, x, rows)).astype(np.float64) @ weights[:2048].T
+    assert x_rows.any() and (first[:, 0] == exact.argmax(axis=1)).all()
+    np.testing.assert_allclose(logits, np.take_along_axis(exact, first, axis=1), rtol=0, atol=2e-5 * np.abs(exact).max())
+    for wrong in (0, 2047, 8224):
+        with pytest.raises(ValueError, match="no shortlist of the first"):
+            head.shortlist(x, rows, x, x, vocabulary=wrong)
+
+
+def _read(device, ptr, rows):
+    from hipengine.core.memory import DeviceBuffer
+
+    values = np.empty((rows, 2048), np.float32)
+    copy_device_to_host(host_array_ptr(values), DeviceBuffer(ptr, values.nbytes), values.nbytes, runtime=device.runtime)
+    return values
+
+
 def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device):
     rng = np.random.default_rng(5)
     raw = _head(rng, 2000)
