@@ -76,6 +76,63 @@ The screen examples use synthetic fixtures, not model benchmarks. The audit ran
 nor the 33 single-experiment-only commits among 1,026 non-merge commits in
 `bed1e51b7..71cce20bd` measures developer time saved.
 
+## Follow-up review and checks
+
+- **Small gains.** The [Glimmer draft projection experiment](../../benchmarks/experiments/2026-12-29-glimmer-draft-product-Kxl1eRvd3YrZ.md)
+  won all six integrated passes on the W7900. Its first median gain was
+  0.29577%, below the fixed 0.30% floor. Reverse order gave 0.31567%. The
+  [follow-up](../../benchmarks/experiments/2026-12-29-glimmer-conv-in-pair-WlwssgaYHPzB.md)
+  did try a combination. The summary does not give the raw A/A pairs, so
+  the new rule cannot certify an individual win retroactively. Use measured
+  noise and `stack` for consistent but unresolved gains. Confirm the combined
+  patch against the original incumbent.
+- **Task losses.** The [task comparator](../reference/MODEL-EVALS.md) now
+  returns `unclear` on a first loss beyond the allowance. Inspect the replies,
+  freeze an independent sample and count both. A repeated loss outside the
+  pooled allowance fails. An unresolved result cannot promote the plan.
+  Matching llama.cpp on the same file supports review, not an automatic pass.
+- **Controls.** The regression checker now separates host and GPU and checks
+  compiler provenance before comparing or merging measurements. A busy ZBook
+  blocked `--save`. On an idle trusted control, run `uv run python
+  scripts/perf_regression_check.py --pci-id 0000:c3:00.0 --save` and rerun
+  without `--save`. Do not infer a host for old rows.
+- **Non-text quality.** The [EVIE scorer](../model-cards/MODEL-EVIE.md)
+  compares retrieval against labeled pages overall and by group. Four live
+  FP16 fixture checks passed on the ZBook. The fixture has no multi-page
+  relevance set. Reconsider faster arithmetic on independently labeled inputs
+  before promoting it. Speech and forecasting need held-out outcomes for
+  their own tasks, not a text gate or a tolerance copied from a previous run.
+
+### Route checks
+
+`fast` now inherits Qwen4Exp production selections. On the ZBook 8060S,
+`LLM.generate()` with Flash-Next UD-Q4_K_XL and `execution_profile="fast"`
+selected `fast` and set `verify_gr_decode_rows`, `dense_f16_pair_enabled` and
+`routed_f16_work_queue` on both generator and runner. This verifies binding,
+not verifier throughput or a new arithmetic win.
+
+The [dense-IQ overrides](../REFACTOR.md#r0540--retest-dense-iq-slot-overrides-on-each-backend)
+are keyed by file type and preset, then by layer slot, not by a literal
+filename. Their original divergence readings do not establish a quality loss.
+The following probe removes them only in the candidate worker:
+
+```bash
+uv run python scripts/quality_gate.py --model /models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf \
+  --backend hip_gfx1151 --probe-iq-unpin decode --limit 1 --no-retrieval \
+  --max-sequence-length 2048 --repeats 1 --output /tmp/iq-decode-screen.json
+```
+
+On the ZBook the strict reference recorded `gemv_bf16_bf16_out` and the
+modified production candidate recorded `local32_gemv_bf16_bf16_out` for IQ3_S.
+The candidate's negative log likelihood was 0.0009155 nats/token higher on
+**one** 310-token answer (screen exit 3, not a quality verdict). This
+checks the probe, not the effect of the pins alone. Compare again with
+`--reference production` to isolate the change. Check matching slot lists
+and actual owners, including multi-row verification separately. Repeat decode
+on gfx1100 and check `--probe-iq-unpin prefill` there. All override runs are
+screens. Before deleting pins, test the actual replacement with no probe,
+including operator accuracy, gold texts, tasks, ownership and public speed.
+
 ## Strict-teacher tool inventory
 
 At the audit revision, `rg -l hard_gates_passed scripts` found 20 scripts.
