@@ -497,8 +497,9 @@ def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu, le
         assert ran[0]['experts'] > 500 + probe['experts']
 
 
+@pytest.mark.parametrize('read', ['whole', 'greedy', 'draw'])
 @pytest.mark.parametrize('rows', [1, 20, 100])
-def test_an_expert_that_never_comes_ends_every_use(device, tmp_path, monkeypatch, rows):
+def test_an_expert_that_never_comes_ends_every_use(device, tmp_path, monkeypatch, rows, read):
     """The pass it happens in reports it, whether it reads a prompt or generates, and so does all that follows."""
     import time
 
@@ -529,19 +530,27 @@ def test_an_expert_that_never_comes_ends_every_use(device, tmp_path, monkeypatch
         try:
             tokens = list(range(1, rows + 1))
             assert np.isfinite(runner.forward(tokens)).all()
+
+            def run(tokens):
+                if read == 'whole':
+                    return runner.forward(tokens)
+                if read == 'greedy':
+                    return runner.argmax_logits(runner.forward_device(tokens, argmax_only=True)[0], 1)
+                return runner.copy_logits_row(runner.forward_device(tokens, temperatures=[1.0])[0], 0, 1)
+
             with monkeypatch.context() as patch:
                 for name in ('submit', 'submit_pairs'):
                     patch.setattr(tier.cpu.engine, name, lambda *_: None)
                 runner.reset()
                 start = time.perf_counter()
                 with pytest.raises(DeviceWorkFailed) as caught:
-                    runner.forward([token + 130 for token in tokens])
+                    run([token + 130 for token in tokens])
                 assert time.perf_counter() - start < 1  # the waits after the first one are short
                 assert is_device_fault(caught.value)
             for again in range(2):
                 runner.reset()
                 with pytest.raises(DeviceWorkFailed):
-                    runner.forward(tokens)
+                    run(tokens)
                 tier._invalidate()  # as a failed launch does; the CPU's part is gone then
         finally:
             runner.close()

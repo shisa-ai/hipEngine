@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import numpy as np
@@ -34,6 +35,7 @@ from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
+from hipengine.generation.row_scores import RowScores
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
     w8a16_prefill_wmma128_out_bf16,
@@ -2416,10 +2418,12 @@ class NemochonkDeviceRunner:
         # Stream of the routed branch, and its two events.
         self._branch: tuple[Any, int, int] | None = None
         # Finds greedy tokens without the full head, if that is BF16. Its bounds are statistical, so the
-        # strict profile goes without. ``_screened`` are the input rows of its last pass.
+        # strict profile goes without. ``_screened`` are the input rows of its last pass, and
+        # ``_near`` the lists of likely tokens that draws have read from it.
         self._screened_head = bool(screened_head)
         self._screen: ScreenedHead | None = None
         self._screened = (0, 0)
+        self._near: list[Any] | None = None
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self._packed_router = weights.use_lowp_trunk and any(
             weights.lowp_for(weights.ptr(f"b{block.index}.gate_w")) is not None
@@ -3696,6 +3700,7 @@ class NemochonkDeviceRunner:
         hidden_dst: int = 0,
         images: ImageRows | None = None,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> tuple[int, int]:
         """Run a forward pass keeping logits and hidden rows on the device.
 
@@ -3703,6 +3708,10 @@ class NemochonkDeviceRunner:
         workspace row set (one row for ``all_logits=False``, ``tokens`` rows
         for ``all_logits=True`` with at most eight rows).  ``hidden_ptr`` is
         either ``hidden_dst`` or the device final-hidden workspace.
+
+        With ``argmax_only`` only ``argmax_logits`` can read the former. With
+        ``temperatures``, one for each row of logits, ``copy_logits_row`` gives
+        scores that stay on the device and can settle most draws.
         """
 
         with self._arithmetic(exact_arithmetic):
@@ -3718,18 +3727,60 @@ class NemochonkDeviceRunner:
                 hidden_dst=int(hidden_dst),
                 images=images,
                 argmax_only=bool(argmax_only),
+                temperatures=temperatures,
             )
 
-    def _screen_rows(self, hidden_ptr: int, rows: int) -> int:
-        """Look for the likeliest token of each row. ``argmax_logits`` reads them from what this returns."""
+    def _screen_rows(self, hidden_ptr: int, rows: int, temperatures: Sequence[float] | None = None) -> int:
+        """Look for the likeliest token of each row, or for what draws at these temperatures need.
 
-        self._screen.launch(hidden_ptr, rows)
-        self._screened = (hidden_ptr, rows)
-        return self._screen.result[0]
+        ``argmax_logits`` and ``copy_logits_row`` read it from what this returns.
+        """
+
+        if temperatures is None:
+            self._screen.launch(hidden_ptr, rows)
+        elif len(temperatures) != rows:
+            raise ValueError(f"got {len(temperatures)} temperatures for {rows} rows")
+        else:
+            self._screen.launch_draws(hidden_ptr, temperatures)
+        self._screened, self._near = (hidden_ptr, rows), None
+        return (self._screen.result if temperatures is None else self._screen.drawn)[0]
+
+    def _is_screened(self, logits_ptr: int) -> bool:
+        return self._screen is not None and logits_ptr in (self._screen.result[0], self._screen.drawn[0])
+
+    def _screened_logits(self, first: int, rows: int) -> int:
+        """FP32 logits of rows that the last pass has only screened. Their inputs are still there."""
+
+        hidden_ptr, screened = self._screened
+        if first + rows > screened:
+            raise RuntimeError(f"the last pass has {screened} screened rows, not {first} to {first + rows - 1}")
+        with self._arithmetic(True):
+            self._gemm_f32(
+                hidden_ptr + first * self.spec.hidden_size * 2, self.weights.ptr("lm_head"), self.ws["logits"], rows,
+                self.spec.hidden_size, self.spec.vocab_size,
+            )
+        return self.ws["logits"]
+
+    def _draw_rows(self) -> list[RowScores]:
+        """Scores of the last pass with a list of likely tokens. A row is read whole only if that does not settle it."""
+
+        if self._near is None:
+            lists, held = self._screen.shortlists(), self._screened
+            self.weights.residency.check()
+
+            def read(row: int) -> np.ndarray:
+                if self._screened is not held:
+                    raise RuntimeError("the device has overwritten these scores")
+                whole = np.empty(self.spec.vocab_size, np.float32)
+                self._memcpy_d2h(whole, self._screened_logits(row, 1))
+                return whole
+
+            self._near = [RowScores(near, partial(read, row)) for row, near in enumerate(lists)]
+        return self._near
 
     def row_scores(self, logits_ptr: int, row: int) -> int:
-        """FP32 logits of one row of the last pass, or 0 if that only looked for greedy tokens."""
-        if self._screen is not None and logits_ptr == self._screen.result[0]:
+        """FP32 logits of one row of the last pass, or 0 if that only looked for likely tokens."""
+        if self._is_screened(logits_ptr):
             return 0  # Only the draft head of a packed model wants them, and those have no screen.
         return int(logits_ptr) + int(row) * self.spec.vocab_size * 4
 
@@ -3742,20 +3793,19 @@ class NemochonkDeviceRunner:
             )
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
-        if self._screen is not None and logits_ptr == self._screen.result[0]:
-            hidden_ptr, screened = self._screened
-            if rows > screened:
-                raise ValueError(f"the last pass has {screened} rows, got {rows}")
-            tokens = self._screen.tokens(rows)
+        if self._is_screened(logits_ptr):
+            if rows > self._screened[1]:
+                raise ValueError(f"the last pass has {self._screened[1]} rows, got {rows}")
+            if logits_ptr == self._screen.drawn[0]:
+                found = [row.shortlist for row in self._draw_rows()[:rows]]
+                tokens = None if None in found else [int(near.ids[0]) for near in found]
+            else:
+                tokens = self._screen.tokens(rows)
+                self.weights.residency.check()
             if tokens is not None:
-                return tokens.tolist()
-            # Too many tokens are as good as the best one. The rows are still there for the full head.
-            logits_ptr = self.ws["logits"]
-            with self._arithmetic(True):
-                self._gemm_f32(
-                    hidden_ptr, self.weights.ptr("lm_head"), logits_ptr, rows,
-                    self.spec.hidden_size, self.spec.vocab_size,
-                )
+                return list(map(int, tokens))
+            # Too many tokens are as good as the best one.
+            logits_ptr = self._screened_logits(0, rows)
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -3793,6 +3843,7 @@ class NemochonkDeviceRunner:
         hidden_dst: int = 0,
         images: ImageRows | None = None,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -3822,6 +3873,7 @@ class NemochonkDeviceRunner:
         if self.kv_store.layers:
             self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
+        self._screened = (0, 0)
         _select_batch_arrays(self, tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         if tokens > NEMO_DEDUP_MOE_MAX_TOKENS:
@@ -4232,9 +4284,9 @@ class NemochonkDeviceRunner:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
             rows = tokens if all_logits else 1
-            if argmax_only and self._screen is not None and rows <= self._screen.rows:
+            if (argmax_only or temperatures) and self._screen is not None and rows <= self._screen.rows:
                 last = self.ws["final_hidden"] + (tokens - rows) * hidden * 2
-                return self._screen_rows(last, rows), hidden_ptr
+                return self._screen_rows(last, rows, None if argmax_only else temperatures), hidden_ptr
             if all_logits:
                 if tokens > self.MAX_LOGIT_ROWS:
                     raise ValueError(
@@ -4304,11 +4356,15 @@ class NemochonkDeviceRunner:
 
 
 
-    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
+    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray | RowScores:
+        """The scores of a row of the last pass, which a pass with ``temperatures`` leaves on the device."""
+
         if row_index < 0 or row_index >= rows:
             raise ValueError("logits row index out of range")
         if not logits_ptr:
             raise ValueError("copy_logits_row needs a device logits pointer")
+        if self._is_screened(logits_ptr):
+            return self._draw_rows()[row_index]
         host = np.empty((self.spec.vocab_size,), dtype=np.float32)
         self._memcpy_d2h(host, int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4)
         return host
@@ -4326,6 +4382,7 @@ class NemochonkDeviceRunner:
         exact_arithmetic: bool = False,
         save_snapshots: bool = False,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> tuple[int, int]:
         """Run one batched resident forward over per-slot token segments.
 
@@ -4346,6 +4403,7 @@ class NemochonkDeviceRunner:
                 logit_segment_indices=logit_segment_indices,
                 save_snapshots=save_snapshots,
                 argmax_only=bool(argmax_only),
+                temperatures=temperatures,
             )
 
     def _forward_batch_impl(
@@ -4361,6 +4419,7 @@ class NemochonkDeviceRunner:
         logit_segment_indices: Sequence[int] | None = None,
         save_snapshots: bool = False,
         argmax_only: bool = False,
+        temperatures: Sequence[float] | None = None,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -4448,6 +4507,7 @@ class NemochonkDeviceRunner:
             all_ids = parsed[0][1]
         else:
             all_ids = np.concatenate([item[1] for item in parsed])
+        self._screened = (0, 0)
         _select_batch_arrays(self, total_tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
         # Larger verification batches reuse expert weights better through
@@ -4881,13 +4941,13 @@ class NemochonkDeviceRunner:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
             wanted = total_tokens if all_logits else 1
-            if argmax_only and self._screen is not None and wanted <= self._screen.rows:
+            if (argmax_only or temperatures) and self._screen is not None and wanted <= self._screen.rows:
                 if resolved_logit_indices is not None:
                     raise ValueError(
-                        "argmax_only cannot combine with logit_segment_indices"
+                        "argmax_only and temperatures cannot combine with logit_segment_indices"
                     )
                 last = self.ws["final_hidden"] + (total_tokens - wanted) * hidden * 2
-                return self._screen_rows(last, wanted), hidden_ptr
+                return self._screen_rows(last, wanted, None if argmax_only else temperatures), hidden_ptr
             if all_logits:
                 self._gemm_f32(
                     self.ws["final_hidden"],

@@ -160,6 +160,51 @@ def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviati
     assert there > share * 120 * wanted
 
 
+@KINDS
+@pytest.mark.parametrize("vocabulary", (5, 4096, 30011))
+def test_a_draw_gets_all_likely_tokens_and_the_weight_of_the_rest(device, kind, vocabulary, monkeypatch):
+    monkeypatch.setattr(module.ScreenedHead, "REACH", 2.0)  # These heads have many more tokens near the best one.
+    rng = np.random.default_rng(vocabulary + 1)
+    raw = kind.head(rng, vocabulary)
+    weights = kind.weights(raw)
+    head, off, checked = device.head(raw, kind=kind), 0, 0
+    for rows in (1, 2, 5, 16, 16, 16):
+        temperatures = rng.choice([1e-7, 0.05, 0.3, 0.7, 1.0, 2.0], size=rows).tolist()
+        x, exact = kind.input(_inputs(rng, weights, rows))
+        given, logits = device.put(x).ptr, exact @ weights.T
+        head.launch_draws(given, temperatures)
+        found = head.shortlists()
+        head.launch_draws(given, temperatures)
+        for row, again, scores, temperature in zip(found, head.shortlists(), logits, temperatures, strict=True):
+            if row is None:  # Without room for so many.
+                assert again is None and (scores >= scores.max() - 2.1).sum() > 100
+                continue
+            slack, best = 2e-5 * np.abs(scores).max() + 1e-7, scores.max()
+            np.testing.assert_allclose(row.scores, scores[row.ids], rtol=0, atol=slack)
+            assert np.all(np.diff(row.scores) <= 0) and len(set(row.ids.tolist())) == len(row.ids)
+            end = row.scores[0] - row.margin * temperature
+            assert set(np.flatnonzero(scores >= end + slack)) <= set(row.ids.tolist()) <= set(np.flatnonzero(scores >= end - slack))
+            assert row.margin * temperature >= min(10 * temperature, 2.0) * (1 - 1e-5) - slack
+            assert (row.ids.tolist(), row.weight, row.error) == (again.ids.tolist(), again.weight, again.error)
+            if temperature >= 0.05:
+                weight, checked = np.exp((scores - best) / temperature).sum(), checked + 1
+                off += abs(weight - row.weight) > row.error + 2 * slack / temperature * weight
+    assert checked > 10 or vocabulary == 30011
+    assert off <= 1
+
+
+def test_a_draw_without_room_reads_the_whole_row(device, monkeypatch):
+    monkeypatch.setattr(module.ScreenedHead, "ROOM", 40)
+    rng = np.random.default_rng(8)
+    raw = _head(rng, 5000)
+    head = device.head(raw)
+    head.launch_draws(device.put(_inputs(rng, dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64), 2)).ptr, [1.0, 1.0])
+    assert head.shortlists() == [None, None]
+    for wrong in ([], [0.0], [float("nan")], [1.0] * 17):
+        with pytest.raises(ValueError):
+            head.launch_draws(0, wrong)
+
+
 @pytest.mark.parametrize("features", (3072, 4096, 1792, 100))
 def test_products_have_the_bits_of_the_full_bf16_head(device, features):
     from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_bf16_f32_out

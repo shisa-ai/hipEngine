@@ -1,9 +1,11 @@
-"""The likeliest token of a few rows from a sketch of the output head. See ``gguf_screened_head.hip``."""
+"""The likeliest tokens of a few rows from a sketch of the output head. See ``gguf_screened_head.hip``."""
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from hipengine.core.build import build_hip
 from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer, copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc)
+from hipengine.kernels.hip_gfx1100.sampling.shortlist import Shortlist
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 
@@ -20,6 +23,10 @@ _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
 SCREENED_HEAD_VARIANT = "two_signs_k2048"
 SCREENED_HEAD_BF16_VARIANT = "two_signs_bf16"
 SCREENED_HEAD_ROWS = 16
+_R = SCREENED_HEAD_ROWS
+_RESULTS = np.dtype([("best", "<u8", _R), ("candidates", "<u4"), ("room", "<u4"), ("left", "<u4", _R),
+                     ("floor", "<f4", _R), ("base", "<f4", _R), ("rest", "<u8", (_R, 3))])
+_NEAR = np.dtype([("token", "<i4"), ("logit", "<f4")])
 
 
 @dataclass(frozen=True)
@@ -88,9 +95,9 @@ class _Owner:
         return sum(buffer.nbytes for buffer in self._buffers)
 
     def _sizes(self, vocabulary: int, rows: int) -> tuple[list[int], int]:
-        """Bytes of the sketch's 4 buffers and of a user's 7, and the tokens that a row may keep."""
+        """Bytes of the sketch's 4 buffers and of a user's 8, and the tokens that a row may keep."""
 
-        sizes = (ctypes.c_int64 * 11)()
+        sizes = (ctypes.c_int64 * 12)()
         kept = self._library.hipengine_gguf_screened_head_bytes(ctypes.c_int64(vocabulary), ctypes.c_int64(rows), sizes)
         return [int(size) for size in sizes], int(kept)
 
@@ -151,6 +158,10 @@ class ScreenedHead(_Owner):
     ROOM = 1 << 19  # Tokens that the first sign may leave in a pass: about 600 per input, and 79,000 at most seen.
     DEVIATIONS = 6.5  # How far a bound lies above its estimate where the result has to be right.
     DRAFT_DEVIATIONS = 1.0  # The same for proposals: 99.9% of the best 16 are found, and the target checks them.
+    # A draw gets every token down to MARGIN temperatures below the best one, but at most REACH below it. Flat rows
+    # have thousands of tokens there. The weight of the others lies below their likely sum by all tests, and REST
+    # standard deviations are added to it.
+    MARGIN, REACH, REST = 10.0, 8.0, 6.0
 
     def __init__(self, sketch: HeadSketch, rows: int) -> None:
         if rows < 1:
@@ -163,16 +174,20 @@ class ScreenedHead(_Owner):
             self._result_bytes = sizes[8]
             sizes[8] *= (self.rows + SCREENED_HEAD_ROWS - 1) // SCREENED_HEAD_ROWS
             (self._queries, self._upper, self._nominees, self._exact, self._results, self._kept,
-             self._logits) = map(self._own, sizes[4:])
+             self._logits, self._drawn) = map(self._own, sizes[4:])
             self._list = self._own(self.ROOM * 4)
+            self._draws = self._own(SCREENED_HEAD_ROWS * 8)
+            self._temperatures: tuple[float, ...] = ()
+            self._draw_count = 0
         except BaseException:
             self.close()
             raise
 
-    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0) -> None:
-        sketch = self.sketch
+    def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0,
+                *, draws: int = 0) -> None:
+        sketch, results = self.sketch, self._drawn.ptr if draws else self._results.ptr + part * self._result_bytes
         self._call("", (x_ptr, *sketch.pointers, self._queries.ptr, self._upper.ptr, self._nominees.ptr,
-                        self._exact.ptr, self._list.ptr, self._kept.ptr, self._results.ptr + part * self._result_bytes, *lists),
+                        self._exact.ptr, self._list.ptr, self._kept.ptr, results, *lists, draws),
                    (self.form.bits, sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
 
     def launch(self, x_ptr: int, rows: int, *, stream: int = 0) -> None:
@@ -196,11 +211,76 @@ class ScreenedHead(_Owner):
             self._launch(x_ptr + first * self._stride, min(most, rows - first), self.DRAFT_DEVIATIONS,
                          (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
 
+    def launch_draws(self, x_ptr: int, temperatures: Sequence[float], *, stream: int = 0) -> None:
+        """Find what a draw at these temperatures needs of each row, for ``shortlists`` to read."""
+
+        rows, wanted = len(temperatures), tuple(float(value) for value in temperatures)
+        if not 1 <= rows <= min(self.rows, SCREENED_HEAD_ROWS):
+            raise ValueError(f"this screened head has room for {min(self.rows, SCREENED_HEAD_ROWS)} draws, got {rows}")
+        if not all(0.0 < value < math.inf for value in wanted):
+            raise ValueError("a draw needs a positive temperature")
+        if wanted != self._temperatures[:rows]:  # The copy waits for the device. A request with more rows next time needs none.
+            self._temperatures = ()
+            filled = wanted + wanted[-1:] * (SCREENED_HEAD_ROWS - rows)
+            draws = np.asarray([(1.0 / max(value, 1e-6), min(self.MARGIN * value, self.REACH)) for value in filled], np.float32)
+            copy_host_array_to_device(self._draws, draws, runtime=self.runtime)
+            self._temperatures = filled
+        self._draw_count = rows
+        self._launch(x_ptr, rows, self.DEVIATIONS, (self._logits.ptr, 0, 0), stream, draws=self._draws.ptr)
+
+    def shortlists(self) -> list[Shortlist | None]:
+        """What the last ``launch_draws`` found. None for a row with more likely tokens than there is room for."""
+
+        rows = self._draw_count
+        near = (self._drawn.nbytes - _RESULTS.itemsize) // _NEAR.itemsize // min(self.rows, SCREENED_HEAD_ROWS)
+        host = np.empty(_RESULTS.itemsize + rows * near * _NEAR.itemsize, np.uint8)
+        copy_device_to_host(host_array_ptr(host), self._drawn, host.nbytes, runtime=self.runtime)
+        found = host[:_RESULTS.itemsize].view(_RESULTS)[0]
+        lists = host[_RESULTS.itemsize:].view(_NEAR).reshape(rows, near)
+        if found["candidates"] > self.ROOM:
+            return [None] * rows
+        return [self._shortlist(found, row, lists[row]) for row in range(rows)]
+
+    def _shortlist(self, found: np.void, row: int, near: np.ndarray) -> Shortlist | None:
+        count, temperature, floor = int(found["left"][row]), self._temperatures[row], found["floor"][row]
+        if not np.isfinite(floor):
+            raise ValueError("the scores of a row are not finite")
+        if not 0 < count <= self._most_kept:  # None at all if the best nominee lies above its own bound.
+            return None
+        if count <= len(near):
+            tokens, logits = near["token"][:count], near["logit"][:count]
+        else:
+            tokens, logits = (self._kept_part(buffer, row, count, kind) for buffer, kind in
+                              ((self._kept, np.int32), (self._logits, np.float32)))
+        order = np.lexsort((tokens, -logits))
+        tokens, logits = tokens[order], logits[order]
+        best = float(logits[0])
+        weight = float(np.exp((logits.astype(np.float64) - best) / temperature).sum())
+        likely, squares, most = (found["rest"][row] * 2.0**-40).tolist()
+        # Nothing is known below the limit but this, and it was weighed beside the best nominee.
+        rest = min(likely + self.REST * math.sqrt(squares), most) * math.exp((float(found["base"][row]) - best) / temperature)
+        listed = slice(int(np.count_nonzero(logits >= floor)))
+        weight += rest / 2
+        return Shortlist(tokens[listed].astype(np.int64), logits[listed].astype(np.float64), weight, temperature,
+                         (best - float(floor)) / temperature, self.sketch.vocabulary, rest / 2 + 1e-5 * weight)
+
+    def _kept_part(self, buffer: DeviceBuffer, row: int, count: int, kind: type) -> np.ndarray:
+        values = np.empty(count, kind)
+        source = DeviceBuffer(buffer.ptr + row * self._most_kept * 4, values.nbytes)
+        copy_device_to_host(host_array_ptr(values), source, values.nbytes, runtime=self.runtime)
+        return values
+
     @property
     def result(self) -> tuple[int, int]:
         """Where the last launch left what ``tokens`` reads."""
 
         return self._results.ptr, self._results.nbytes
+
+    @property
+    def drawn(self) -> tuple[int, int]:
+        """Where the last ``launch_draws`` left what ``shortlists`` reads."""
+
+        return self._drawn.ptr, self._drawn.nbytes
 
     def tokens(self, rows: int) -> np.ndarray | None:
         """What the last ``launch`` found, or None if more tokens could win than there was room for.

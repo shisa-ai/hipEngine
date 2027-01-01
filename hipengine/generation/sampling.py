@@ -1708,20 +1708,32 @@ def select_token(
     )
 
 
+def shortlist_temperature(params: Any) -> float | None:
+    """The temperature for which a list of likely tokens can settle this request's tokens.
+
+    None if the request can raise scores or wants more than its token, and so reads whole rows.
+    """
+
+    if (logprobs_requested(params)
+            or bool(getattr(params, "json_object_close_forcing", False))
+            or any(bias > 0.0 for _, bias in normalize_logit_bias_pairs(getattr(params, "logit_bias", None)))
+            or float(getattr(params, "repetition_penalty", 1.0)) < 1.0
+            or float(getattr(params, "presence_penalty", 0.0)) < 0.0
+            or float(getattr(params, "frequency_penalty", 0.0)) < 0.0):
+        return None
+    temperature = float(getattr(params, "temperature", 0.0))
+    return temperature if temperature > 0.0 else 1.0
+
+
 def _shortlist_applies(shortlist: Any, params: Any, state: RowSamplingState) -> bool:
     """Whether this request can only lower scores, and wants only its token."""
 
-    temperature = float(getattr(params, "temperature", 0.0))
+    temperature = shortlist_temperature(params)
     return (
-        (temperature <= 0.0 or temperature == shortlist.temperature)
+        temperature is not None
+        and (float(getattr(params, "temperature", 0.0)) <= 0.0 or temperature == shortlist.temperature)
         and state.thinking_budget is None
         and not state.has_forced_tokens
-        and not logprobs_requested(params)
-        and not bool(getattr(params, "json_object_close_forcing", False))
-        and all(bias <= 0.0 for _, bias in normalize_logit_bias_pairs(getattr(params, "logit_bias", None)))
-        and float(getattr(params, "repetition_penalty", 1.0)) >= 1.0
-        and float(getattr(params, "presence_penalty", 0.0)) >= 0.0
-        and float(getattr(params, "frequency_penalty", 0.0)) >= 0.0
     )
 
 
@@ -1880,7 +1892,7 @@ class _RestOfList:
 
     def __init__(self, listed: _ProcessedList, shortlist: Any) -> None:
         self._weights, self._all, self._margin = np.exp(listed.scaled), listed.weight, shortlist.margin
-        self._error = 1e-5 * shortlist.weight  # The device adds in FP32.
+        self._error = shortlist.error
         self._lowered = listed.unlisted * math.exp(-shortlist.margin)
         self._seen = 0
 
@@ -1929,15 +1941,15 @@ def _draw_likeliest_first(groups, scaled, rest_of, params, draw: float, token_al
     rest, most = rest_of.at_the_end(best)
     if top_k:
         rest = 0.0, (top_k - ids.size) * most
-    return _certain_draw(ids, shares, rest if token_allowed is None else (0.0, rest[1]), most, draw, **limits)
+    return _certain_draw(ids, shares, rest if token_allowed is None else (0.0, rest[1]), most, draw, **limits, last=True)
 
 
 def _certain_draw(
-    ids, shares, rest: tuple[float, float], most: float, draw: float, *, top_p: float, min_p: float,
+    ids, shares, rest: tuple[float, float], most: float, draw: float, *, top_p: float, min_p: float, last: bool = False,
 ) -> DrawnToken | None:
     """The drawn token, if it is the same for the least and the largest weight that the ``rest`` after ``shares`` can have.
 
-    A token in the rest weighs ``most`` at most.
+    A token in the rest weighs ``most`` at most. Its probability may stay unknown if this is the ``last`` chance to draw.
     """
 
     sums = np.cumsum(shares)
@@ -1948,11 +1960,12 @@ def _certain_draw(
              for total in totals} if top_p < 1.0 else {likely if ends else ids.size + 1}
     if rest[1] == 0.0:
         keeps = {min(*keeps, ids.size)}
-    keep = keeps.pop()
-    if not keeps and keep <= ids.size:
-        kept = float(sums[keep - 1])
-        place = min(int(np.searchsorted(sums[:keep], draw * kept, side="right")), keep - 1)
-        return DrawnToken(int(ids[place]), float(shares[place]) / kept, ids[:keep], shares[:keep] / kept)
+    if max(keeps) <= ids.size and (len(keeps) == 1 or last):  # More tokens that may be drawn can only move the draw to later ones.
+        places = {min(int(np.searchsorted(sums[:keep], draw * float(sums[keep - 1]), side="right")), keep - 1) for keep in keeps}
+        if len(places) == 1:
+            place, keep, kept = places.pop(), min(keeps), float(sums[min(keeps) - 1])
+            known = float(sums[max(keeps) - 1]) - kept <= 1e-3 * kept
+            return DrawnToken(int(ids[place]), float(shares[place]) / kept if known else None, ids[:keep], shares[:keep] / kept)
     if top_p < 1.0 or min_p > 0.0:
         return None
     place, other = (int(np.searchsorted(sums, draw * total, side="right")) for total in totals)

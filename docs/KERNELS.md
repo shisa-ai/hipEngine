@@ -291,7 +291,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
 | `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
 | `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 56 rows, each expert in use read once. |
-| `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K or BF16 output head, 16 rows at a time, with exact products of the few tokens that can win. |
+| `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row, or all likely ones with the weight of the others, from a sketch of a Q6_K or BF16 output head, 16 rows at a time, with exact products of the few tokens that matter. |
 | `quant/gguf_k_wave.h` | Block layouts and small helpers that `qwen4_exp_shared_experts` and `gguf_screened_head` share, and the head's decoder: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
 | `quant/gguf_q8_0_wave_rows.hip` | Decode. Raw Q8_0 matrices times one to eight rows, one output per wave: one matrix (drafters), or up to four that read the same rows in one launch (Qwen4Exp). |
 | `quant/gguf_q8_0_register_tiles.hip` | Prompts on gfx1151, from 96 rows on. FP16 rows times raw Q8_0 matrices to FP32 in tiles of 128 rows by 256 outputs (from Gufo): weight fragments in registers up to K 2,560, both operands in LDS above; a second form runs each output through a four-tap convolution in the same launch. |
@@ -781,9 +781,22 @@ of Qwen4 (on gfx1151) and in 27,008 of NemoChonk (on gfx1100), both with
 than the list holds, the caller runs the whole head. That happens with random tokens
 and at uncertain positions in some languages, such as Thai and Korean.
 
-The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
+`launch_draws` prepares sampling. A row with temperature `T` gets a `Shortlist`: the exact
+logits of all tokens within `10 T` of the best one, but at most 8 below it, what all others
+weigh together, and how wrong that may be. The weight comes from the second sign: the sum of
+`exp(estimate / T + deviation^2 / 2)`, which is right on average, and its own deviation. It lies
+between 0 and that sum plus 6 deviations. `generation/sampling.py` draws from the list, and gives the
+token only if it is the same for every weight that is possible. Otherwise the caller reads the
+whole row, whose input is still on the device. The sums are whole numbers, so they do not
+depend on the order of the additions. Observed on NemoChonk: the token of the whole row at all of 31,104
+positions with five temperatures and four sets of limits, and no weight outside its range. In
+answers the model wrote itself, 0 to 4 of 512 draws needed the whole row at temperatures up to 1,
+and 208 at 1.5.
+
+The Qwen4 batch runner uses the sketch in `production` and `fast` for steps and checks in
 which nobody asks for logits. Sampled requests need them, and so do all others in
-the same pass. NemoChonk's runner uses it in the same way. `strict` always reads the whole head.
+the same pass. NemoChonk's runner uses it for greedy and for sampled requests, but not if one in
+the pass asks for logprobs. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it, and NemoChonk's MTP head its drafts. That head also

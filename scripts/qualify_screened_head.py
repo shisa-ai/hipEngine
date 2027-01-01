@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does the screened output head of Qwen4 or NemoChonk find the token of the whole head on real model states?
+"""Does the screened output head of Qwen4 or NemoChonk find the tokens of the whole head on real model states?
 
 Every text is read by the model, and its rows are judged 16 at a time. For each row the whole head and the
 screen get the same input. Reported for each text:
@@ -13,6 +13,14 @@ screen get the same input. Reported for each text:
 - ``fallbacks``: rows of passes that left more tokens than there is room for. The runner then uses the whole head.
 
 The screen also runs a second time in other company. Its results must have the same bits.
+
+Then every row draws a token, at one of five temperatures and with one of four limits, from the whole row and from
+what the screen has found for a draw:
+
+- ``different``: draws that give another token. ``whole``: the share of draws that had to read the whole row, by
+  temperature.
+- ``outside``: rows that weigh more or less than the screen says is possible, and the largest share of a row
+  (``most_outside``) that was missed that way.
 
     python3 scripts/qualify_screened_head.py --model MODEL --output out.json --text russian=ru.txt
 """
@@ -31,6 +39,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 ROWS = 16
+TEMPERATURES = (0.3, 0.6, 0.8, 1.0, 1.3)
+LIMITS = ({}, {"top_p": 0.95}, {"top_k": 40}, {"min_p": 0.05})
 
 
 def repository_texts() -> dict[str, str]:
@@ -69,6 +79,7 @@ class Judge:
         self.seconds = self._read(seconds, (self.vocabulary, self.signs // 32), np.uint32)
         self.closer = self._read(closer, (self.vocabulary, 4), np.float32)
         self.lists = [malloc(ROWS * 64, runtime=self.runtime) for _ in range(2)]
+        self.draws = 0
 
     def _get(self, copy, address, buffer, shape, dtype):
         out = np.empty(shape, dtype=dtype)
@@ -86,6 +97,31 @@ class Judge:
         if self.screen.tokens(rows) is None:
             return np.zeros(rows, dtype=np.uint64)
         return self._read(self.screen._results, (ROWS,), np.uint64)[:rows]
+
+    def _draw(self, inputs: int, whole_logits: int) -> dict[str, np.ndarray]:
+        """Draw one token from each row, with and without the whole row."""
+
+        from hipengine.core.memory import DeviceBuffer
+        from hipengine.generation.registry import GenerationRequest
+        from hipengine.generation.sampling import RowSamplingState, select_listed_token, select_token
+
+        rows = self._read(DeviceBuffer(whole_logits, ROWS * self.vocabulary * 4), (ROWS, self.vocabulary), np.float32)
+        first, self.draws = self.draws, self.draws + ROWS
+        temperatures = [TEMPERATURES[(first + n) % len(TEMPERATURES)] for n in range(ROWS)]
+        self.screen.launch_draws(inputs, temperatures)
+        out = {"temperature": np.array(temperatures), "draw_whole": np.zeros(ROWS, bool),
+               "draw_different": np.zeros(ROWS, bool), "outside": np.zeros(ROWS)}
+        for n, (near, temperature) in enumerate(zip(self.screen.shortlists(), temperatures, strict=True)):
+            request = GenerationRequest(prompts=((1,),), max_tokens=1, temperature=temperature, ignore_eos=True,
+                                        **{"top_p": 1.0, **LIMITS[(first + n) // 7 % len(LIMITS)]})
+            token, listed = (choose(given, request, RowSamplingState(prompt_tokens=(1,), seed=first + n, row_index=0))
+                             for choose, given in ((select_token, rows[n]), (select_listed_token, near)))
+            out["draw_whole"][n] = listed is None
+            out["draw_different"][n] = listed is not None and listed.token_id != token.token_id
+            if near is not None:
+                weight = float(np.exp((rows[n].astype(np.float64) - near.scores[0]) / temperature).sum())
+                out["outside"][n] = max(0.0, abs(weight - near.weight) - near.error) / weight
+        return out
 
     def __call__(self, whole: np.ndarray, inputs: int, whole_logits: int) -> dict[str, np.ndarray]:
         from hipengine.core.memory import DeviceBuffer
@@ -121,6 +157,7 @@ class Judge:
             "behind": logits[:, 0] - logits[:, 1], "repeats": (apart == best) | (apart == 0) | (best == 0),
             "one": (logits[:, 0] - first_estimate) / (about[:, 2] * length),
             "two": (logits[:, 0] - second_estimate) / (closer[:, 2] * length),
+            **self._draw(inputs, whole_logits),
         }
 
 
@@ -169,6 +206,9 @@ def figures(rows: dict[str, np.ndarray]) -> dict[str, object]:
         "close": int((rows["gap"] < 0.1).sum()), "not_repeated": int((~rows["repeats"]).sum()),
         "deviations": {name: {"mean": round(float(rows[name].mean()), 3), "std": round(float(rows[name].std()), 3),
                               "largest": round(float(rows[name].max()), 2)} for name in ("one", "two")},
+        "draws": {"different": int(rows["draw_different"].sum()),
+                  "whole": {at: round(float(rows["draw_whole"][rows["temperature"] == at].mean()), 3) for at in TEMPERATURES},
+                  "outside": int((rows["outside"] > 0).sum()), "most_outside": float(rows["outside"].max())},
     }
 
 
@@ -228,7 +268,8 @@ def main() -> int:
                 f = report["texts"][name]
                 print(f"{name:18} {f['positions']:6} positions, {f['tokens']:5} tokens, different {f['different']},"
                       f" lost {f['lost']}, fallbacks {f['fallbacks']}, close {f['close']},"
-                      f" largest {f['deviations']['one']['largest']} / {f['deviations']['two']['largest']} deviations", flush=True)
+                      f" largest {f['deviations']['one']['largest']} / {f['deviations']['two']['largest']} deviations;"
+                      f" draws {f['draws']}", flush=True)
     rows = {name: np.concatenate([part[name] for part in everything]) for name in everything[0]}
     report["all"], report["seconds"] = figures(rows), round(time.monotonic() - started)
     normal = [0.0227501, 0.00134990, 3.16712e-5]
@@ -237,7 +278,7 @@ def main() -> int:
         "two": [float((rows["two"] > k).mean()) for k in (2, 3, 4)], "normal": normal}
     print("all", json.dumps(report["all"]))
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
-    return 1 if report["all"]["lost"] or report["all"]["not_repeated"] else 0
+    return 1 if report["all"]["lost"] or report["all"]["not_repeated"] or report["all"]["draws"]["different"] else 0
 
 
 if __name__ == "__main__":

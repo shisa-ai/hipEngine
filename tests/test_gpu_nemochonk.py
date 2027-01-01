@@ -2651,6 +2651,117 @@ def test_greedy_screen_finds_the_token_of_the_full_head(tmp_path: Path, monkeypa
         weights.free()
 
 
+@pytest.mark.parametrize("room", [None, 1])
+def test_draws_give_the_tokens_of_whole_rows(tmp_path: Path, monkeypatch, room):
+    """What stays on the device settles a draw, or is read whole while it is still there."""
+
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.generation.row_scores import RowScores
+    from hipengine.generation.sampling import RowSamplingState, select_token
+    from hipengine.runtime import nemochonk_device
+
+    if room is not None:
+        monkeypatch.setattr(nemochonk_device.ScreenedHead, "ROOM", room)
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    temperatures, lists = (0.05, 0.3, 1.0, 1.5), 0
+    try:
+        for rows in (1, 2, 3, 8, 16):
+            tokens = list(range(3, 3 + rows))
+            runner.reset()
+            logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
+            whole = [np.array(runner.copy_logits_row(logits_ptr, row, rows)) for row in range(rows)]
+            runner.reset()
+            drawn_ptr, _ = runner.forward_device(
+                tokens, all_logits=True, exact_arithmetic=True,
+                temperatures=[temperatures[row % 4] for row in range(rows)])
+            assert runner.argmax_logits(drawn_ptr, rows) == [int(np.argmax(row)) for row in whole]
+            for row in reversed(range(rows)):
+                scores = runner.copy_logits_row(drawn_ptr, row, rows)
+                assert isinstance(scores, RowScores)
+                lists += scores.shortlist is not None
+                for seed in range(20):
+                    request = GenerationRequest(
+                        prompts=((1,),), max_tokens=1, temperature=temperatures[row % 4], ignore_eos=True,
+                        top_p=(1.0, 0.8)[seed % 2], top_k=(0, 0, 5)[seed % 3])
+                    one, other = (select_token(given, request, RowSamplingState(
+                        prompt_tokens=(1,), seed=seed, row_index=0)) for given in (whole[row], scores))
+                    assert one.token_id == other.token_id
+                np.testing.assert_allclose(np.asarray(scores), whole[row], rtol=1e-6, atol=1e-6)
+            runner.reset()
+            with pytest.raises(ValueError, match="temperatures for"):
+                runner.forward_device(tokens, all_logits=True, temperatures=[1.0] * (rows + 1))
+            runner.reset()
+            drawn_ptr, _ = runner.forward_device([5], temperatures=[1.0])
+            late = runner.copy_logits_row(drawn_ptr, 0, 1)
+            runner.forward_device([6], temperatures=[1.0])
+            with pytest.raises(RuntimeError, match="has overwritten"):
+                np.asarray(late)
+        assert (lists > 0) == (room is None)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_sampled_answers_do_not_depend_on_the_sketch(tmp_path: Path, monkeypatch):
+    """Alone, with drafts, and side by side with greedy, penalized and constrained requests."""
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner, NemochonkDeviceWeights
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8, vocab_size=1256))
+    settings = (
+        {"temperature": 0.7}, {"temperature": 0.0}, {"temperature": 1.3, "top_p": 0.8},
+        {"temperature": 0.9, "top_k": 12, "presence_penalty": 0.7}, {"temperature": 1.0, "min_p": 0.1},
+        {"temperature": 0.8, "grammar": {"format": "choice", "value": ["xyxyxyx", "yxyxyxy"]}})
+    requests = [GenerationRequest(**{
+        "prompts": (tuple(range(5 + 3 * n, 17 + 3 * n)),), "max_tokens": 24, "top_p": 1.0, "seed": n,
+        "ignore_eos": "grammar" not in setting, **setting}) for n, setting in enumerate(settings)]
+    passes, drawn = [], NemochonkDeviceRunner._draw_rows
+
+    def draw_rows(self):
+        rows = drawn(self)
+        passes.append((len(rows), sum(row.shortlist is not None for row in rows)))
+        return rows
+
+    monkeypatch.setattr(NemochonkDeviceRunner, "_draw_rows", draw_rows)
+    answers = {}
+    for sketch in (True, False):
+        if not sketch:
+            monkeypatch.setattr(NemochonkDeviceWeights, "head_sketch", lambda self: None)
+        generator = NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK, backend="hip_gfx1151",
+            context_length=256)
+        adapter = SubmitPollTextGenerator(generator, capacity=8, config=EngineLoopConfig(max_active_requests=8))
+        try:
+            passes.clear()
+            found = [[generator.generate_detailed(request)[0].generated_token_ids for request in requests]]
+            found.append([generator.generate_speculative_mtp_detailed(request)[0].generated_token_ids
+                          for request in requests if request.grammar is None])
+            assert (sum(listed for _, listed in passes) > 100) == sketch
+            for submit in (adapter.submit_detailed, adapter.submit_speculative_detailed):
+                passes.clear()
+                submissions = [submit(request) for request in requests
+                               if request.grammar is None or submit == adapter.submit_detailed]
+                for _ in range(4000):
+                    if all(adapter.generation_complete(submission) for submission in submissions):
+                        break
+                    adapter.poll(max_ticks=1)
+                found.append([adapter.take_result(submission)[0].generated_token_ids for submission in submissions])
+                assert (max((rows for rows, _ in passes), default=0) > 4) == sketch
+        finally:
+            adapter.close()
+            generator.close()
+        answers[sketch] = found
+    assert answers[True] == answers[False]
+    assert answers[True][0][:5] == answers[True][1]
+
+
 def test_strict_reads_the_full_head(tmp_path: Path):
     from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
 
