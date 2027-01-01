@@ -23,6 +23,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
 )
 from hipengine.kernels.registry import resolve
 from tests._gguf_synthetic_weights import make_q5_k_weight, make_q6_k_weight
+from tests._quantized_operator import assert_integer_projection, assert_operator_error
 
 QK_K = 256
 Q8_1_BLOCK = 32
@@ -122,7 +123,7 @@ def _selected_pack8_q8_1_cpu(
     rows = int(selected.size)
     num_experts, out_features = qweight.shape[:2]
     lanes_per_x_row = rows // x_rows
-    out = np.zeros((rows, out_features), dtype=np.float32)
+    out = np.zeros((rows, out_features), dtype=np.float64)
     block_bytes = Q5_K_BLOCK_BYTES if quant == "q5" else Q6_K_BLOCK_BYTES
     for row, expert in enumerate(selected.astype(np.int64)):
         assert 0 <= expert < num_experts
@@ -150,24 +151,6 @@ def _selected_pack8_q8_1_cpu(
                     acc += xv * wv
             out[row, out_col] = acc
     return out
-
-
-def _softmax_kl(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
-    ref64 = ref.astype(np.float64)
-    cand64 = cand.astype(np.float64)
-
-    def logsm(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    log_ref = logsm(ref64)
-    log_cand = logsm(cand64)
-    row_kl = np.sum(np.exp(log_ref) * (log_ref - log_cand), axis=-1)
-    return float(np.mean(row_kl)), float(np.max(row_kl))
-
-
-def _top1(ref: np.ndarray, cand: np.ndarray) -> float:
-    return float(np.mean(ref.argmax(axis=-1) == cand.argmax(axis=-1)))
 
 
 def _fixture(quant: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -360,7 +343,7 @@ def test_q5_selected_silu_down_fused_matches_unfused_chain() -> None:
         ("q6", gguf_q6_k_selected_pack8_gemv_bf16_bf16_out, gguf_q6_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out),
     ],
 )
-def test_selected_pack8_dp4a_matches_cpu_q8_1_oracle_and_float_gate(quant, float_wrapper, dp4a_wrapper) -> None:
+def test_selected_pack8_projections_match_their_operands(quant, float_wrapper, dp4a_wrapper) -> None:
     x_bits, selected, qweight = _fixture(quant)
     ref_bits = _run(float_wrapper, x_bits, selected, qweight, prequantized=False)
     got_bits = _run(dp4a_wrapper, x_bits, selected, qweight, prequantized=True)
@@ -369,8 +352,15 @@ def test_selected_pack8_dp4a_matches_cpu_q8_1_oracle_and_float_gate(quant, float
     got = _bf16_to_f32(got_bits)
     np.testing.assert_allclose(got, cpu, rtol=2e-2, atol=2e-2)
 
-    ref = _bf16_to_f32(ref_bits)
-    kl_mean, kl_max = _softmax_kl(ref, got)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(ref, got) >= 0.90
+    assert_integer_projection(got, cpu, bf16=True)
+
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    qtype = GGMLQuantizationType.Q5_K if quant == "q5" else GGMLQuantizationType.Q6_K
+    x = _bf16_to_f32(x_bits).astype(np.float64)
+    stride = selected.size // len(x)
+    exact = np.stack([
+        x[i // stride] @ dequantize_gguf_data(qweight[expert], qtype).astype(np.float64).T
+        for i, expert in enumerate(selected)
+    ])
+    assert_operator_error(_bf16_to_f32(ref_bits), exact, bound=8e-3, bf16=True)

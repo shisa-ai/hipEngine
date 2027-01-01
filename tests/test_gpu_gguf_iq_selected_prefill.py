@@ -4,7 +4,7 @@ The kernels consume the existing compact-MoE ABI.  Scalar grouped kernels use
 ``x[compact_rows, K]`` plus ``expert_start_compact[E+1]`` and must be BF16-bit
 exact to the selected-single fallback.  Compact WMMA kernels additionally use
 ``expert_start_wmma`` and ``tile_expert``; they are checked against the exact
-scalar route under the repository KL/top-1 gate and explicit relative bounds.
+scalar route with elementwise and relative error checks on the projections.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -51,6 +50,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_iq_selected_prefill import (
 )
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf import GGMLQuantizationType
+from tests._quantized_operator import assert_operator_error
 from tests.test_gpu_gguf_iq_gemv import (
     _bf16_u16_to_f32,
     _f32_to_bf16_u16,
@@ -576,7 +576,7 @@ def test_h5j_k1024_candidates_match_retained_bits_and_cpu_oracle(
         np.max(np.abs(actual_f32 - cpu_f32) / np.maximum(np.abs(cpu_f32), 1.0))
     )
     assert max_rel <= 0.05
-    assert evaluate_logits(cpu_f32, actual_f32).passed
+    assert_operator_error(actual_f32, cpu_f32, bound=8e-3)
 
 
 def test_h5j_iq4_wave32_preserves_retained_shared_rounding_boundary(libraries) -> None:
@@ -741,8 +741,7 @@ def test_compact_wmma_dual_passes_scalar_quality_gate(
         np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0))
     )
     assert max_rel <= 0.04
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    assert_operator_error(actual_f32, expected_f32, bound=8e-3)
 
 
 @pytest.mark.parametrize("in_features", [2048, 3072])
@@ -816,8 +815,7 @@ def test_grouped_and_wmma_dual_cover_full_gate_up_shapes(
     )
     max_rel_limit = 0.05 if in_features == 3072 else 0.04
     assert max_rel <= max_rel_limit
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    assert_operator_error(actual_f32, expected_f32, bound=8e-3)
 
 
 @pytest.mark.parametrize("counts", _COUNTS)
@@ -852,5 +850,4 @@ def test_compact_wmma_iq4_down_passes_scalar_quality_gate(
         np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0))
     )
     assert max_rel <= 0.04
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    assert_operator_error(actual_f32, expected_f32, bound=8e-3)

@@ -183,8 +183,8 @@ def test_legacy_vs_decode_divergence_rate_is_bounded_but_nonzero(
     The decode rewrite is *not* a bit-exact drop-in: its per-thread k-sets
     differ from the legacy kernel's, so a small fraction of bf16 outputs land
     one ULP apart. This test bounds that rate; it deliberately does not demand
-    zero, which the design cannot deliver (and the production gate rejects the
-    consequence -- see the module docstring and the campaign worklog entry).
+    zero. See the module docstring for the historical teacher comparison;
+    this test does not decide production quality.
     """
 
     register_gguf_k_gemv_kernels()

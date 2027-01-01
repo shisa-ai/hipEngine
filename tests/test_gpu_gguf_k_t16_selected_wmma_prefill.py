@@ -13,8 +13,8 @@ GGUF expert bytes for the resident tile bytes:
 * tiles[E, out_tiles16, blocks_per_row, tile_bytes]
 * out[compact_rows, out_features]
 
-CPU oracle is the same per-expert ``gguf_quant_gemv(..., Q5_K / Q6_K)``
-chain used by the raw-Q5/Q6 selected fixture, since T16 is bit-lossless.
+T16 is lossless. Compute the CPU product in float64 from each expert's
+original weight bytes and the stored activation.
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     build_gguf_k_t16_selected_prefill,
     gguf_q4_k_t16_selected_expert_major_wmma_comp_bf16_bf16_out,
@@ -70,7 +69,8 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
 )
 from hipengine.kernels.registry import resolve
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from tests._quantized_operator import assert_operator_error
 from hipengine.quant.gguf_q4_k import GGUF_Q4_K_TILE16_BLOCK_BYTES, repack_gguf_q4_k_tile16
 from hipengine.quant.gguf_t16 import (
     GGUF_Q5_K_QMICRO_T16_BLOCK_BYTES,
@@ -410,13 +410,14 @@ def _build_compact_t16_fixture(
     tiles = repack(qweight).tiles
     assert tiles.shape[-1] == tile_bytes
 
-    reference = np.zeros((compact_rows, out_features), dtype=np.float32)
+    reference = np.zeros((compact_rows, out_features), dtype=np.float64)
     for expert, count in enumerate(counts):
         if count == 0:
             continue
         start = int(expert_start_compact[expert])
         stop = start + count
-        reference[start:stop] = gguf_quant_gemv(x_ref[start:stop], qweight[expert], qtype)
+        weights = dequantize_gguf_data(qweight[expert], qtype)
+        reference[start:stop] = x_ref[start:stop].astype(np.float64) @ weights.astype(np.float64).T
 
     return CompactT16Fixture(
         quant=quant,
@@ -595,16 +596,6 @@ def _run_expert_major_comp_gpu(fixture: CompactT16Fixture) -> np.ndarray:
     return _decode_output(host_out, "bf16")
 
 
-def _max_softmax_kl(reference: np.ndarray, candidate: np.ndarray) -> float:
-    ref = reference.astype(np.float64)
-    cand = candidate.astype(np.float64)
-    ref -= ref.max(axis=-1, keepdims=True)
-    cand -= cand.max(axis=-1, keepdims=True)
-    ref_logp = ref - np.log(np.exp(ref).sum(axis=-1, keepdims=True))
-    cand_logp = cand - np.log(np.exp(cand).sum(axis=-1, keepdims=True))
-    return float(np.max(np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1)))
-
-
 _SELECTED_CASES = [
     pytest.param([4, 0, 5], 256, 16, id="empty-middle-out16"),
     pytest.param([16, 17, 31], 256, 32, id="exact-plus-padding-out32"),
@@ -630,8 +621,7 @@ def test_q5_t16_dense_wmma_matches_one_expert_selected_bits_and_quality_gate(
     dense = _run_dense_q5_t16_wmma_gpu(fixture)
 
     np.testing.assert_array_equal(dense, selected)
-    assert _max_softmax_kl(fixture.reference, dense) <= 0.05
-    assert np.mean(fixture.reference.argmax(axis=-1) == dense.argmax(axis=-1)) >= 0.9
+    assert_operator_error(dense, fixture.reference, bound=8e-3, bf16=True)
 
 
 _TOLERANCES = {
@@ -806,11 +796,7 @@ def test_laguna_expert_major_compensated_wmma_matches_cpu_quality_gate(
     )
     actual = _run_expert_major_comp_gpu(fixture)
 
-    assert np.isfinite(actual).all()
-    assert _max_softmax_kl(fixture.reference, actual) <= 0.05
-    assert np.mean(
-        fixture.reference.argmax(axis=-1) == actual.argmax(axis=-1)
-    ) >= 0.9
+    assert_operator_error(actual, fixture.reference, bound=8e-3, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

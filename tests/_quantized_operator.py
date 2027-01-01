@@ -1,0 +1,106 @@
+"""Numerical checks on declared operands, not token distributions."""
+
+import numpy as np
+
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data, unpack_q4_k_scale_min
+from scripts.wmma_output_reference import bf16_output_errors
+
+
+def assert_operator_error(actual, reference, *, bound: float, bf16: bool = False) -> None:
+    """Check the output boundary and include absolute error in failures."""
+    actual = np.asarray(actual, dtype=np.float64)
+    reference = np.asarray(reference, dtype=np.float64)
+    assert actual.size and actual.shape == reference.shape
+    assert np.isfinite(actual).all() and np.isfinite(reference).all()
+    if bf16:
+        errors = bf16_output_errors(actual, reference)
+    else:
+        delta = actual - reference
+        norm = np.linalg.norm(reference)
+        relative = np.linalg.norm(delta) / norm if norm else (np.inf if delta.any() else 0.0)
+        errors = {"relative_l2": float(relative), "max_abs": float(np.max(np.abs(delta)))}
+    assert errors["relative_l2"] <= bound, errors
+
+
+def assert_integer_projection(actual, reference, *, bf16: bool = False) -> None:
+    """EXECUTION-PROFILES §4.1: Q8 activation quantization belongs in the oracle."""
+    assert_operator_error(actual, reference, bound=1e-5, bf16=bf16)
+
+
+def mmq_reference(packed: np.ndarray, weight: np.ndarray, *, quant: str = "q5") -> np.ndarray:
+    """Float64 product from row-major CPU-packed DS4, D4S4, D8S8 or D8R8S8.
+
+    Q4_K and Q5_K multiply the block minimum by the *stored original sum*,
+    not by the sum of the reconstructed activations. Q6_K has no minimum.
+    """
+    rows, blocks, width = packed.shape
+    assert packed.dtype == np.uint8 and width in (144, 160, 192, 352)
+    groups = 4 if width in (144, 160) else 8
+    shape = (rows, blocks * groups)
+
+    def plane(values, scale):
+        q = values.view(np.int8).reshape(*shape, 128 // groups)
+        return q * scale.reshape(shape).astype(np.float64)[..., None]
+
+    if width == 144:
+        ds = packed[..., :16].copy().view(np.float16).reshape(*shape, 2)
+        x, sums = plane(packed[..., 16:], ds[..., 0]), ds[..., 1]
+    elif width == 352:
+        scales, residual_scales, sums = np.split(packed[..., :96].copy().view(np.float32), 3, axis=-1)
+        x = plane(packed[..., 96:224], scales) + plane(packed[..., 224:], residual_scales)
+    else:
+        scales, sums = np.split(packed[..., :-128].copy().view(np.float32), 2, axis=-1)
+        x = plane(packed[..., -128:], scales)
+
+    qtype = GGMLQuantizationType[quant.upper() + "_K"]
+    w = dequantize_gguf_data(weight, qtype).astype(np.float64)
+    product = x.reshape(rows, -1) @ w.T
+    if quant != "q6":
+        raw = weight.reshape(-1, {"q4": 144, "q5": 176}[quant])
+        dmin = raw[:, 2:4].copy().view(np.float16).astype(np.float64)
+        _, mins = unpack_q4_k_scale_min(raw[:, 4:16])
+        minimum = (dmin * mins).reshape(weight.shape[0], -1)
+        # Each minimum spans 32 entries, including both D8 halves.
+        residual = x.sum(axis=-1) - sums.reshape(shape)
+        product += residual.reshape(rows, -1, groups // 4).sum(axis=-1) @ minimum.T
+    return product
+
+
+def source_iq_activations(x, *, planes: int) -> np.ndarray:
+    """Decode the source IQ kernel's one-plane DS4 or residual D4x2 inputs."""
+    assert planes in (1, 2)
+    residual = np.asarray(x, dtype=np.float32).reshape(len(x), -1, 32)
+    total = np.zeros_like(residual, dtype=np.float64)
+    for _ in range(planes):
+        peak = np.max(np.abs(residual), axis=-1, keepdims=True)
+        if planes == 1:
+            inverse = np.divide(127, peak, out=np.zeros_like(peak), where=peak != 0)
+            scaled = residual * inverse
+            scale = np.divide(1, inverse, out=np.zeros_like(peak), where=inverse != 0).astype(np.float16)
+        else:
+            scale = peak / np.float32(127)
+            scaled = np.divide(residual, scale, out=np.zeros_like(residual), where=scale != 0)
+        # roundf breaks ties away from zero. The D4 producer subtracts with fmaf.
+        q = np.copysign(np.floor(np.abs(scaled.astype(np.float64)) + 0.5), scaled)
+        decoded = q * scale
+        total += decoded
+        residual = (residual - decoded).astype(np.float32)
+    return total.reshape(x.shape)
+
+
+def selected_ds4_reference(fixture, *, quant: str) -> np.ndarray:
+    """Compute gate and up from raw weights for each compact expert interval."""
+    from hipengine.quant.gguf_q4_k import pack_q8_1_mmq_ds4_from_bf16
+
+    packed = pack_q8_1_mmq_ds4_from_bf16(fixture.x_host)
+    result = np.empty((fixture.compact_rows, fixture.out_features_a + fixture.out_features_b))
+    for expert in range(fixture.num_experts):
+        start, stop = fixture.expert_start_compact[expert:expert + 2]
+        if start == stop:
+            continue
+        for weights, target in (
+            (fixture.qweight_a, result[:, :fixture.out_features_a]),
+            (fixture.qweight_b, result[:, fixture.out_features_a:]),
+        ):
+            target[start:stop] = mmq_reference(packed[start:stop], weights[expert], quant=quant)
+    return result

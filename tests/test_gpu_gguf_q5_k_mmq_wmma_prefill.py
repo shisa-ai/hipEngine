@@ -2,7 +2,8 @@
 
 The broad tile keeps llama.cpp's K-major DS4 records.  The C8 tile instead
 uses K-major D4S4-FP32 records to preserve the retained raw-Q5 metadata while
-changing only MMQ dataflow.  The retained raw-Q5 path remains the oracle.
+changing only MMQ dataflow. Compare against CPU-packed activations and
+an independent float64 product, including the stored activation sums.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -23,9 +23,9 @@ from hipengine.core.memory import (
     malloc,
     memory_stats,
 )
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv
 from hipengine.kernels.hip_gfx1100.quant import gguf_k_mmq_prefill as mmq
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from tests._quantized_operator import assert_integer_projection, mmq_reference
 from tests.test_gpu_gguf_k_gemv import make_q5_k_weight
 
 _Q8_BLOCK = 128
@@ -94,12 +94,13 @@ def _pack_ds4_kmajor_cpu(x_bf16: np.ndarray) -> np.ndarray:
             quants = np.zeros((4, 32), dtype=np.int8)
             for group, group_values in enumerate(values):
                 amax = np.max(np.abs(group_values)).astype(np.float32)
-                scale = np.float32(0.0) if amax == 0 else np.float32(1.0) / np.float32(127.0 / amax)
+                inverse = np.float32(0.0) if amax == 0 else np.float32(127.0) / amax
+                scale = np.float32(0.0) if amax == 0 else np.float32(1.0) / inverse
                 metadata[2 * group] = np.float16(scale)
                 metadata[2 * group + 1] = np.float16(_wave32_sum(group_values))
                 if scale != 0.0:
                     quants[group] = np.clip(
-                        _round_away(group_values * np.float32(1.0 / scale)),
+                        _round_away(group_values * inverse),
                         -128,
                         127,
                     ).astype(np.int8)
@@ -348,7 +349,8 @@ def _run_candidate(
     out = np.empty(
         (rows, out_features), dtype=np.uint16 if output_dtype == "bf16" else np.float32
     )
-    reference = gguf_q5_k_gemv(_bf16_to_f32(x_bf16), qweight)
+    pack = _pack_ds4_kmajor_cpu if consumer == "i128_j128" else _pack_d4s4_f32_kmajor_cpu
+    reference = mmq_reference(pack(x_bf16).swapaxes(0, 1), qweight)
     producer_library = mmq.build_gguf_k_mmq_prefill(load=True)
     consumer_library = (
         producer_library
@@ -436,7 +438,7 @@ def _run_candidate(
     ("rows", "out_features", "output_dtype"),
     [(17, 72, "f32"), (127, 128, "bf16"), (129, 128, "f32")],
 )
-def test_q5_source_mmq_tails_are_finite_and_pass_exact_path_quality(
+def test_q5_source_mmq_tails_match_ds4_oracle(
     rows: int, out_features: int, output_dtype: str
 ) -> None:
     actual, reference = _run_candidate(
@@ -445,28 +447,17 @@ def test_q5_source_mmq_tails_are_finite_and_pass_exact_path_quality(
         out_features=out_features,
         output_dtype=output_dtype,
     )
-    assert np.all(np.isfinite(actual))
-    result = evaluate_logits(reference, actual)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+    assert_integer_projection(actual, reference, bf16=output_dtype == "bf16")
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", [24, 32])
-def test_c8_q5_i64_j32_source_mmq_passes_production_outer_floor(rows: int) -> None:
-    actual, reference = _run_candidate(
-        rows=rows,
-        hidden=256,
-        out_features=128,
-        output_dtype="bf16",
-        consumer="i64_j32",
-    )
-    assert np.all(np.isfinite(actual))
-    result = evaluate_logits(reference, actual)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+def test_c8_q5_i64_j32_source_mmq_matches_d4s4_oracle(rows: int) -> None:
+    args = dict(rows=rows, hidden=256, out_features=128, consumer="i64_j32")
+    actual, reference = _run_candidate(**args, output_dtype="f32")
+    stored, _ = _run_candidate(**args, output_dtype="bf16")
+    assert_integer_projection(actual, reference)
+    np.testing.assert_array_equal(stored, _bf16_to_f32(_bf16_bits(actual)))
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -497,11 +488,7 @@ def test_c8_q5_j16_minitile_outputs_match_j32_owner_bit_exact() -> None:
     assert np.array_equal(default_out, forced_out), (
         "J16 minitile output differs from the J32 owner"
     )
-    assert np.all(np.isfinite(default_out))
-    result = evaluate_logits(reference, default_out)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+    assert_integer_projection(default_out, reference, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -546,8 +533,4 @@ def test_c8_q5_mmq32_pipe_outputs_match_serial_owner_bit_exact() -> None:
     assert np.array_equal(default_out, rollback_out), (
         "serial owner output changed under the rollback env"
     )
-    assert np.all(np.isfinite(default_out))
-    result = evaluate_logits(reference, default_out)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+    assert_integer_projection(default_out, reference, bf16=True)

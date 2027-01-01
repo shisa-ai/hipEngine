@@ -32,6 +32,7 @@ from hipengine.quant.gguf import GGMLQuantizationType
 from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16_qmicro
 from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8, repack_gguf_q5_k_x8, repack_gguf_q6_k_x8
 from tests._gguf_synthetic_weights import make_q4_k_weight, make_q5_k_weight, make_q6_k_weight
+from tests._quantized_operator import assert_integer_projection, assert_operator_error
 
 QK_K = 256
 Q8_1_BLOCK = 32
@@ -141,7 +142,7 @@ def _q8_oracle(
     out_features = int(qweight.shape[1])
     in_features = int(x_f32.shape[1])
     block_bytes = {"q4": Q4_K_BLOCK_BYTES, "q5": Q5_K_BLOCK_BYTES, "q6": Q6_K_BLOCK_BYTES}[quant]
-    out = np.zeros((rows, out_features), dtype=np.float32)
+    out = np.zeros((rows, out_features), dtype=np.float64)
     for row in range(rows):
         expert = int(expert_for_output[row])
         x_row = int(x_row_for_output[row])
@@ -199,24 +200,6 @@ def _exact_oracle(
             qtype,
         )[0]
     return out
-
-
-def _softmax_kl(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
-    ref64 = ref.astype(np.float64)
-    cand64 = cand.astype(np.float64)
-
-    def logsm(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    log_ref = logsm(ref64)
-    log_cand = logsm(cand64)
-    row_kl = np.sum(np.exp(log_ref) * (log_ref - log_cand), axis=-1)
-    return float(np.mean(row_kl)), float(np.max(row_kl))
-
-
-def _top1(ref: np.ndarray, cand: np.ndarray) -> float:
-    return float(np.mean(ref.argmax(axis=-1) == cand.argmax(axis=-1)))
 
 
 def _weights(quant: str, *, out_features: int = 24, in_features: int = 512, experts: int = 4) -> np.ndarray:
@@ -603,10 +586,7 @@ def test_q4_x8_selected_dual_exact_matches_raw_bits_and_cpu_source_gate(
         )
         got = _bf16_to_f32(got_bits)
         np.testing.assert_allclose(got, exact, rtol=1.0e-2, atol=1.0e-3)
-        kl_mean, kl_max = _softmax_kl(exact, got)
-        assert kl_mean <= 0.05
-        assert kl_max <= 0.05
-        assert _top1(exact, got) >= 0.90
+        assert_operator_error(got, exact, bound=8e-3, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -688,14 +668,8 @@ def test_q4_x8_selected_dual_direct_matches_q8_1_oracle_and_cpu_gate() -> None:
     q8_ref_b = _q8_oracle("q4", x_bf16, x_row_for_output, selected, qweight_b)
     np.testing.assert_allclose(got_a, q8_ref_a, rtol=2e-2, atol=2e-2)
     np.testing.assert_allclose(got_b, q8_ref_b, rtol=2e-2, atol=2e-2)
-
-    exact_a = _exact_oracle("q4", x_bf16, x_row_for_output, selected, qweight_a)
-    exact_b = _exact_oracle("q4", x_bf16, x_row_for_output, selected, qweight_b)
-    for exact, got in ((exact_a, got_a), (exact_b, got_b)):
-        kl_mean, kl_max = _softmax_kl(exact, got)
-        assert kl_mean <= 0.05
-        assert kl_max <= 0.10
-        assert _top1(exact, got) >= 0.90
+    assert_integer_projection(got_a, q8_ref_a, bf16=True)
+    assert_integer_projection(got_b, q8_ref_b, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -718,12 +692,7 @@ def test_x8_selected_direct_matches_q8_1_oracle_and_cpu_gate(quant, wrapper) -> 
     got = _bf16_to_f32(_run_direct(wrapper, x_bits, selected, _tiles(quant, qweight)))
     q8_ref = _q8_oracle(quant, _bf16_to_f32(x_bits), x_row_for_output, selected, qweight)
     np.testing.assert_allclose(got, q8_ref, rtol=2e-2, atol=2e-2)
-
-    exact = _exact_oracle(quant, _bf16_to_f32(x_bits), x_row_for_output, selected, qweight)
-    kl_mean, kl_max = _softmax_kl(exact, got)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(exact, got) >= 0.90
+    assert_integer_projection(got, q8_ref, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -756,6 +725,8 @@ def test_x8_selected_direct_f32_out_matches_q8_1_oracle_without_bf16_store(quant
     )
     q8_ref = _q8_oracle(quant, _bf16_to_f32(x_bits), x_row_for_output, selected, qweight)
     np.testing.assert_allclose(got, q8_ref, rtol=2e-2, atol=2e-2)
+    assert_integer_projection(got, q8_ref)
+    np.testing.assert_array_equal(_bf16_bits(got), _bf16_bits(got_bf16))
     assert float(np.max(np.abs(got - got_bf16))) > 0.0
 
 
@@ -779,9 +750,4 @@ def test_x8_selected_compact_matches_q8_1_oracle_and_cpu_gate(quant, wrapper) ->
     got = _bf16_to_f32(_run_compact(wrapper, x_bits, expert_start, _tiles(quant, qweight)))
     q8_ref = _q8_oracle(quant, _bf16_to_f32(x_bits), x_row_for_output, expert_for_output, qweight)
     np.testing.assert_allclose(got, q8_ref, rtol=2e-2, atol=2e-2)
-
-    exact = _exact_oracle(quant, _bf16_to_f32(x_bits), x_row_for_output, expert_for_output, qweight)
-    kl_mean, kl_max = _softmax_kl(exact, got)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(exact, got) >= 0.90
+    assert_integer_projection(got, q8_ref, bf16=True)

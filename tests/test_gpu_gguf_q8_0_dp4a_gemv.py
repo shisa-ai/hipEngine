@@ -3,8 +3,7 @@
 The dense Q8_0 attention projections are the top GPU cost of the GGUF MTP
 verifier. ``gguf_q8_0_dp4a_gemv_bf16_bf16_out`` quantizes the bf16 activation to
 q8_1 and does the int8 dot (v_dot4) against raw Q8_0 weights. This test pins it
-against (1) a q8_1-aware NumPy oracle (kernel wiring, tight) and (2) the
-full-precision Q8_0 GEMV via the KL<=0.05 / top1>=0.90 quality gate.
+against a float64 CPU product with the same Q8_1 activation quantization.
 """
 
 from __future__ import annotations
@@ -14,9 +13,8 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
-from hipengine.quant.gguf import GGMLQuantizationType
 from tests._gguf_synthetic_weights import make_q8_0_weight
+from tests._quantized_operator import assert_integer_projection
 
 _Q8_1_BLOCK = 32
 _Q8_0_RAW_BYTES = 34
@@ -53,9 +51,11 @@ def _quantize_q8_1_cpu(x: np.ndarray):
         for b in range(blocks):
             chunk = x[r, b * _Q8_1_BLOCK : (b + 1) * _Q8_1_BLOCK].astype(np.float32)
             amax = float(np.max(np.abs(chunk)))
-            scale = 0.0 if amax == 0.0 else amax / 127.0
+            scale = np.float32(amax / 127.0)
             d[r, b] = np.float16(scale).astype(np.float32)
-            q[r, b] = 0 if amax == 0.0 else np.clip(np.round(chunk / scale), -128, 127).astype(np.int8)
+            # The producer uses roundf, not ties-to-even.
+            scaled = chunk / scale if scale else np.zeros_like(chunk)
+            q[r, b] = np.copysign(np.floor(np.abs(scaled.astype(np.float64)) + 0.5), scaled).astype(np.int8)
     return q, d
 
 
@@ -65,7 +65,7 @@ def _q8_0_q8_1_oracle(x_bf16: np.ndarray, weight: np.ndarray) -> np.ndarray:
     out_features = weight.shape[0]
     blocks = in_features // _Q8_1_BLOCK
     q8, d8 = _quantize_q8_1_cpu(x_bf16)
-    out = np.zeros((rows, out_features), dtype=np.float32)
+    out = np.zeros((rows, out_features), dtype=np.float64)
     for c in range(out_features):
         row_bytes = weight[c]
         for b in range(blocks):
@@ -73,20 +73,11 @@ def _q8_0_q8_1_oracle(x_bf16: np.ndarray, weight: np.ndarray) -> np.ndarray:
             wd = blk[0:2].view(np.float16).astype(np.float32)[0]
             wq = blk[2:34].view(np.int8).astype(np.int32)
             dots = (q8[:, b, :].astype(np.int32) * wq[None, :]).sum(axis=1)  # [rows]
-            out[:, c] += d8[:, b] * float(wd) * dots.astype(np.float32)
+            out[:, c] += d8[:, b].astype(np.float64) * float(wd) * dots
     return out
 
 
-def _softmax_kl(ref: np.ndarray, cand: np.ndarray) -> np.ndarray:
-    def logsm(z):
-        z = z.astype(np.float64)
-        s = z - z.max(axis=-1, keepdims=True)
-        return s - np.log(np.exp(s).sum(axis=-1, keepdims=True))
-    lr, lc = logsm(ref), logsm(cand)
-    return np.sum(np.exp(lr) * (lr - lc), axis=-1)
-
-
-def test_q8_0_dp4a_gemv_matches_q8_1_oracle_and_quality_gate() -> None:
+def test_q8_0_dp4a_gemv_matches_q8_1_oracle() -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -139,20 +130,15 @@ def test_q8_0_dp4a_gemv_matches_q8_1_oracle_and_quality_gate() -> None:
         for b in reversed(bufs):
             free(b)
 
-    # (1) kernel wiring: matches the q8_1-aware oracle (bf16-output tolerance).
+    # Also bound the total error before rounding the reference for storage.
     ref_q8 = _q8_0_q8_1_oracle(x_bf16, weight)
     rel_l2 = float(np.linalg.norm(out_dev - ref_q8) / (np.linalg.norm(ref_q8) + 1e-8))
     assert rel_l2 <= 2e-2, f"kernel vs q8_1 oracle rel_l2={rel_l2}"
 
-    # (2) quality gate vs full-precision Q8_0 GEMV.
-    ref_full = gguf_quant_gemv(x_bf16, weight, GGMLQuantizationType.Q8_0)
-    kl = _softmax_kl(ref_full, out_dev)
-    assert float(np.mean(kl)) <= 0.05, f"KL={float(np.mean(kl))}"
-    top1 = float(np.mean(np.argmax(ref_full, axis=-1) == np.argmax(out_dev, axis=-1)))
-    assert top1 >= 0.90, f"top1={top1}"
+    assert_integer_projection(out_dev, ref_q8, bf16=True)
 
 
-def test_q8_0_dp4a_single_rowtile_matches_q8_1_oracle_and_quality_gate() -> None:
+def test_q8_0_dp4a_single_rowtile_matches_q8_1_oracle() -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -209,14 +195,10 @@ def test_q8_0_dp4a_single_rowtile_matches_q8_1_oracle_and_quality_gate() -> None
     rel_l2 = float(np.linalg.norm(out_dev - ref_q8) / (np.linalg.norm(ref_q8) + 1e-8))
     assert rel_l2 <= 2e-2, f"rowtile kernel vs q8_1 oracle rel_l2={rel_l2}"
 
-    ref_full = gguf_quant_gemv(x_bf16, weight, GGMLQuantizationType.Q8_0)
-    kl = _softmax_kl(ref_full, out_dev)
-    assert float(np.mean(kl)) <= 0.05, f"KL={float(np.mean(kl))}"
-    top1 = float(np.mean(np.argmax(ref_full, axis=-1) == np.argmax(out_dev, axis=-1)))
-    assert top1 >= 0.90, f"top1={top1}"
+    assert_integer_projection(out_dev, ref_q8, bf16=True)
 
 
-def test_q8_0_dp4a_f32_quantizer_single_rowtile_matches_q8_1_oracle_and_quality_gate() -> None:
+def test_q8_0_dp4a_f32_quantizer_single_rowtile_matches_q8_1_oracle() -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -270,11 +252,7 @@ def test_q8_0_dp4a_f32_quantizer_single_rowtile_matches_q8_1_oracle_and_quality_
     rel_l2 = float(np.linalg.norm(out_dev - ref_q8) / (np.linalg.norm(ref_q8) + 1e-8))
     assert rel_l2 <= 5e-4, f"f32 rowtile kernel vs q8_1 oracle rel_l2={rel_l2}"
 
-    ref_full = gguf_quant_gemv(x, weight, GGMLQuantizationType.Q8_0)
-    kl = _softmax_kl(ref_full, out_dev)
-    assert float(np.mean(kl)) <= 0.05, f"KL={float(np.mean(kl))}"
-    top1 = float(np.mean(np.argmax(ref_full, axis=-1) == np.argmax(out_dev, axis=-1)))
-    assert top1 >= 0.90, f"top1={top1}"
+    assert_integer_projection(out_dev, ref_q8)
 
 
 def test_q8_0_dp4a_f32_quantizer_dual_split_float_output_matches_q8_1_oracle() -> None:
@@ -347,9 +325,11 @@ def test_q8_0_dp4a_f32_quantizer_dual_split_float_output_matches_q8_1_oracle() -
     rel_l2_b = float(np.linalg.norm(out_b_dev - ref_b_q8) / (np.linalg.norm(ref_b_q8) + 1e-8))
     assert rel_l2_a <= 5e-4, f"f32 dual A kernel vs q8_1 oracle rel_l2={rel_l2_a}"
     assert rel_l2_b <= 5e-4, f"f32 dual B kernel vs q8_1 oracle rel_l2={rel_l2_b}"
+    assert_integer_projection(out_a_dev, ref_a_q8)
+    assert_integer_projection(out_b_dev, ref_b_q8)
 
 
-def test_q8_0_dp4a_dual_split_rowtile_matches_q8_1_oracle_and_quality_gate() -> None:
+def test_q8_0_dp4a_dual_split_rowtile_matches_q8_1_oracle() -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -424,17 +404,11 @@ def test_q8_0_dp4a_dual_split_rowtile_matches_q8_1_oracle_and_quality_gate() -> 
     assert rel_l2_a <= 2e-2, f"pair A kernel vs q8_1 oracle rel_l2={rel_l2_a}"
     assert rel_l2_b <= 2e-2, f"pair B kernel vs q8_1 oracle rel_l2={rel_l2_b}"
 
-    ref_a_full = gguf_quant_gemv(x_bf16, weight_a, GGMLQuantizationType.Q8_0)
-    ref_b_full = gguf_quant_gemv(x_bf16, weight_b, GGMLQuantizationType.Q8_0)
-    ref_full = np.concatenate([ref_a_full, ref_b_full], axis=1)
-    out_dev = np.concatenate([out_a_dev, out_b_dev], axis=1)
-    kl = _softmax_kl(ref_full, out_dev)
-    assert float(np.mean(kl)) <= 0.05, f"KL={float(np.mean(kl))}"
-    top1 = float(np.mean(np.argmax(ref_full, axis=-1) == np.argmax(out_dev, axis=-1)))
-    assert top1 >= 0.90, f"top1={top1}"
+    assert_integer_projection(out_a_dev, ref_a_q8, bf16=True)
+    assert_integer_projection(out_b_dev, ref_b_q8, bf16=True)
 
 
-def test_q8_0_dp4a_triple_split_rowtile_matches_q8_1_oracle_and_quality_gate() -> None:
+def test_q8_0_dp4a_triple_split_rowtile_matches_q8_1_oracle() -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -521,15 +495,9 @@ def test_q8_0_dp4a_triple_split_rowtile_matches_q8_1_oracle_and_quality_gate() -
     assert rel_l2_b <= 2e-2, f"triple B kernel vs q8_1 oracle rel_l2={rel_l2_b}"
     assert rel_l2_c <= 2e-2, f"triple C kernel vs q8_1 oracle rel_l2={rel_l2_c}"
 
-    ref_a_full = gguf_quant_gemv(x_bf16, weight_a, GGMLQuantizationType.Q8_0)
-    ref_b_full = gguf_quant_gemv(x_bf16, weight_b, GGMLQuantizationType.Q8_0)
-    ref_c_full = gguf_quant_gemv(x_bf16, weight_c, GGMLQuantizationType.Q8_0)
-    ref_full = np.concatenate([ref_a_full, ref_b_full, ref_c_full], axis=1)
-    out_dev = np.concatenate([out_a_dev, out_b_dev, out_c_dev], axis=1)
-    kl = _softmax_kl(ref_full, out_dev)
-    assert float(np.mean(kl)) <= 0.05, f"KL={float(np.mean(kl))}"
-    top1 = float(np.mean(np.argmax(ref_full, axis=-1) == np.argmax(out_dev, axis=-1)))
-    assert top1 >= 0.90, f"top1={top1}"
+    assert_integer_projection(out_a_dev, ref_a_q8, bf16=True)
+    assert_integer_projection(out_b_dev, ref_b_q8, bf16=True)
+    assert_integer_projection(out_c_dev, ref_c_q8, bf16=True)
 
 
 def test_q8_0_dp4a_f32_quantizer_triple_split_float_output_matches_q8_1_oracle() -> None:
@@ -613,3 +581,6 @@ def test_q8_0_dp4a_f32_quantizer_triple_split_float_output_matches_q8_1_oracle()
     assert rel_l2_a <= 5e-4, f"f32 triple A kernel vs q8_1 oracle rel_l2={rel_l2_a}"
     assert rel_l2_b <= 5e-4, f"f32 triple B kernel vs q8_1 oracle rel_l2={rel_l2_b}"
     assert rel_l2_c <= 5e-4, f"f32 triple C kernel vs q8_1 oracle rel_l2={rel_l2_c}"
+    assert_integer_projection(out_a_dev, ref_a_q8)
+    assert_integer_projection(out_b_dev, ref_b_q8)
+    assert_integer_projection(out_c_dev, ref_c_q8)

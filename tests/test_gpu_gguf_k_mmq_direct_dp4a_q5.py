@@ -2,10 +2,10 @@
 
 C8-P2 residual candidate (iteration 38): the same raw d4s4 weight/activation
 formats as the retained raw mmq32 owner, but no LDS staging and no per-k
-barriers (direct u32 record loads, dp4a partials, exact-integer min
+barriers (direct u32 record loads, dp4a partials, stored-sum minimum
 correction). Arithmetic class is integer dp4a decode with a changed f32
 accumulation order (T2 vs the raw owner). Contract mirrors the registered
-mmq32 test: CPU q8-oracle agreement, exact-outer KL/top-1 floor, parity
+mmq32 test: CPU Q8 oracle agreement, byte-exact packing, parity
 against the raw owner, and run-to-run determinism.
 """
 from __future__ import annotations
@@ -21,7 +21,6 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.core.hip import get_hip_runtime
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_mmq_prefill import (
     build_gguf_k_mmq_prefill,
     gguf_q5_k_mmq32_direct_dp4a_q8_1_d4s4_f32_bf16_bf16_out,
@@ -29,21 +28,16 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_mmq_prefill import (
     gguf_q5_k_mmq32_q8_1_d4s4_f32_bf16_f32_out,
     gguf_q8_1_d4s4_f32_quantize_bf16,
 )
-from tests.test_gpu_gguf_k_mmq_prefill import (
-    _bf16_bits,
-    _bf16_to_f32,
-    _pack_cpu,
-    _quality,
-    _unpack_cpu,
-)
+from tests._quantized_operator import assert_integer_projection, mmq_reference
+from tests.test_gpu_gguf_k_mmq_prefill import _bf16_bits, _pack_cpu
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_grouped_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_k_gemv import make_q5_k_weight
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", (8, 24, 32))
-def test_q5_direct_dp4a_oracle_outer_floor_and_parity(rows: int) -> None:
-    """Candidate passes the q8-oracle gate, outer floor, and raw parity."""
+def test_q5_direct_dp4a_oracle_and_parity(rows: int) -> None:
+    """Check the packed operand, CPU product and raw owner separately."""
     hidden, out_features = 512, 48
     rng = np.random.default_rng(20260729 + rows)
     x_bf16 = _bf16_bits(
@@ -102,19 +96,16 @@ def test_q5_direct_dp4a_oracle_outer_floor_and_parity(rows: int) -> None:
         for buffer in reversed(buffers):
             free(buffer, runtime=runtime)
 
-    reconstructed = _unpack_cpu(_pack_cpu(x_bf16))
-    q8_reference = gguf_q5_k_gemv(reconstructed, qweight)
+    expected = _pack_cpu(x_bf16)
+    np.testing.assert_array_equal(packed, expected)
+    q8_reference = mmq_reference(expected, qweight)
+    assert_integer_projection(out_f32, q8_reference)
     np.testing.assert_allclose(out_f32, q8_reference, rtol=2e-2, atol=1e-2)
 
     # Parity vs the retained raw owner: both accumulate exact-integer dp4a
     # terms in f32; only the summation order differs.
     scale = np.maximum(np.abs(raw_f32).max(), 1e-6)
     np.testing.assert_allclose(out_f32, raw_f32, rtol=1e-4, atol=scale * 1e-5)
-
-    exact_reference = gguf_q5_k_gemv(_bf16_to_f32(x_bf16), qweight)
-    max_kl, top1 = _quality(out_f32, exact_reference)
-    assert max_kl <= 0.05
-    assert top1 >= 0.9
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
