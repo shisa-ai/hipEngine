@@ -2392,12 +2392,12 @@ exactly.
 
 | Platform / format | Workload | Prefill | Decode | Evidence |
 | --- | --- | ---: | ---: | --- |
-| W7900 / `UD-Q2_K_XL` | 4096 prompt, prefill only | **440.893 tok/s** | — | [`H8B production`](results/2026-08-03-gfx1100-laguna-q2-xl-scoped-activation-pack-reuse-production.json) |
+| W7900 / `UD-Q2_K_XL` | 512 prompt, 4096 context, prefill only | **440.893 tok/s** | — | [`H8B production`](results/2026-08-03-gfx1100-laguna-q2-xl-scoped-activation-pack-reuse-production.json) |
 | Radeon 8060S / `Q4_K_M` | 512/128 | **654.249 tok/s** | **23.221 tok/s** | [`prefill production`](results/2026-07-27-gfx1151-laguna-attention-packed-query-producer-candidate.json), [`decode production`](results/2026-08-01-gfx1151-laguna-registry-resolution-cache-retained.json) |
 
-The W7900 Laguna decode campaign and rejected H7/H8 ladders are implementation
-history, not scoreboard content; follow the production artifact, changelog, and
-[`docs/archive/LAGUNA-PARITY-STATUS.md`](../docs/archive/LAGUNA-PARITY-STATUS.md).
+The [August 2026 Laguna report](../docs/archive/LAGUNA-PARITY-STATUS.md)
+records the W7900 comparison protocol and historical decisions. For retests
+see the [optimization campaign](../docs/campaigns/OPTIMIZATION-FREEDOM.md).
 
 Explicit gfx1151 Laguna DFlash remains non-default and uses the tile1 target
 verifier. The attempted tile4 transfer was trajectory-identical to tile1 but
@@ -2586,7 +2586,7 @@ per row to the single-row head, so the replay matrix is expected to be unchanged
 session-level validation is in the greedy session gate below.
 
 Both routes replay the first case bit-for-bit after all 18 cases have run on the same runtime, and
-both stay inside the broad floor (mean KL ≤ 0.05, top-1 ≥ 90%). The batched route selects its
+both met the historical drift targets (mean KL ≤ 0.05, top-1 ≥ 90%). The batched route selects its
 hipBLASLt algorithm by measured index rather than by hipBLASLt's own first entry
 (`scripts/hipblaslt_algo_scan.py`); that choice took its pooled mean KL from 2.11e-3 to 1.16e-3, its
 worst case's max KL from 9.10e-2 (`abc-nocfg-L128-s5678`, 5 rows) to 7.10e-3, and its prefill total

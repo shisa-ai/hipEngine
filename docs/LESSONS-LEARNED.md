@@ -319,7 +319,7 @@ Ordered by measured impact:
 | 6 | Grouped-GQA contiguous V-loop attention producer | 32K attention microbench `~0.268 -> 0.216267 ms` (`~19%` latency cut); 128K `~0.95-0.96 -> 0.775317 ms` (`~18-19%`). E2E decode: 32K/128 `94.795 -> 100.433` (`+5.638`, `+5.94%`); 128K/128 `52.712 -> 63.084` (`+10.372`, `+19.68%`). 4K/128 prefill only moved `2296.162 -> 2299.089` (`+0.13%`). | Long-context decode still had address/producer waste. Reuse contiguous physical block strides in the V loop, but keep token-offset writes if graph/scalar validation expects them. |
 | 7 | Grouped combine/scatter collapse | Pack-wise dequant baseline `2617.186 -> 2672.604` mean after grouped atomic scatter and token-major non-atomic combine: `+55.418` tok/s, `+2.12%`; peak rose modestly to `21.671 GiB`. | Launch collapse and token-major combine are useful, but after the large W4 dequant win they are polish-scale. Keep them structural and stop when deltas fall into the 1% range. |
 | 8 | AWQ pair-pack dequant follow-up | `2672.604 -> 2692.658` mean prefill tok/s: `+20.054` tok/s, `+0.75%`; decode `~113.79 -> 114.056`; peak unchanged at `21.671 GiB`. | After the one-pack dequant rewrite, mapping one thread to two adjacent packs is still a clean W4-layout keep, but it is polish-scale. |
-| 9 | Micro cleanup below the launch-storm line | Token-index precompute `+1.21%`; token scratch reuse, in-place scaling, direct buffers, 2D grid, thread tuning, and native-dtype output were each `~0.2-0.5%`. | Small wins are worth keeping when correct and memory-neutral, but they are not a substitute for Path B/A or W4 tile work. Pivot after repeated sub-1% keeps. |
+| 9 | Micro cleanup below the launch-storm line | Token-index precompute `+1.21%`; token scratch reuse, in-place scaling, direct buffers, 2D grid, thread tuning, and native-dtype output were each `~0.2-0.5%`. | Small wins are worth keeping when correct and memory-neutral, but they are not a substitute for Path B/A or W4 tile work. Compare cumulative gains against the original control. |
 
 ### WMMA GEMM: from "negative result" to mandatory correctness fix
 
@@ -630,14 +630,13 @@ grinding wrapper/view/thread-count changes.
 
 Future MOE2 loops should be bulk-first:
 
-- choose a named lane that can move headline rows by several percent or change
-  the bottleneck class: grouped-GQA producer, Path B persistent MoE dispatch,
-  Path A fused W4 MoE GEMM, or W4 pack8 arithmetic/layout;
-- allow micro-optimizations only when they unblock, de-risk, or clean up one of
-  those lanes;
-- pivot after three consecutive non-improving micro attempts, or when retained
-  keeps fall into the `~1%` range while larger lanes remain open;
-- keep exactness, route sanity, decode floor, and compact memory as hard gates.
+- prioritize recoverable time in the grouped-GQA producer, Path B persistent
+  MoE dispatch, Path A fused W4 MoE GEMM or W4 pack8 arithmetic/layout;
+- compare cheap or cumulative wins with the cost and upside of larger changes;
+- reassess when the budget expires or the predicted effect stays inside measured
+  noise. Use [the pivot rule](OPTIMIZATION.md#2-ceiling-and-pivot), not a count
+  of attempts or a minimum gain;
+- check promised exactness, actual routing, decode performance and memory.
 
 ---
 

@@ -731,10 +731,10 @@ Use three independent layers of evidence:
   and cached-step boundaries. Apply the precision-class operator gate and
   measure recognition errors on held-out pages. Compare continuous vision
   features against their reference and report downstream drift.
-  Production promotion requires the complete mean/p95/p99/max KL, category
-  top-1, determinism/isolation, BF16-relative and task gates in
-  [EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md). Calibrate the OCR task envelope
-  before candidate tuning. Non-bit-identical candidates get production review.
+  For promotion, require finite outputs, repeatability, ownership and isolation,
+  and the held-out OCR checks below under [§4](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+  Freeze metrics, slices and any justified tolerances before tuning. KL, top-1
+  agreement and BF16-relative drift help locate errors; they do not judge OCR.
 - **OCR quality:** a frozen multi-page corpus plus held-outs covering English,
   Japanese/mixed scripts, dense small text, scans, multi-column reading order,
   tables with spans, math, and blank pages. Report CER/WER where appropriate,

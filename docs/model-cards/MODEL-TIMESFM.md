@@ -62,12 +62,18 @@ production decoder converts them to FP16 on device at init.
 | Bench + correctness guard | `scripts/timesfm_gpu_bench.py` |
 | Tests | `tests/test_unit_timesfm_model_contract.py`, `tests/test_live_timesfm_cpu_reference.py`, `tests/test_gpu_timesfm_gpu_decode.py` |
 
+**Forecast quality.** Before tuning, freeze held-out series, forecast origins,
+horizons and metrics. Compare with the reference on the same future windows.
+Require no regression in point error by series group and horizon, and check
+quantile coverage. Apply [§4](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for promotion. The fixtures below test implementation fidelity, not forecast skill.
+
 **Precision modes:**
 
 - **`fp16` (production default):** FP16 storage and WMMA/rocBLAS FP16
   matrix cores with FP32 accumulation. Exact control/ownership semantics;
-  gate: strict-teacher KL/top-1 plus a max-error budget of 2% of signal
-  scale against the torch oracle (measured ≤ 0.86%).
+  fixture max-error budget of 2% of signal scale against the torch oracle
+  (measured ≤ 0.86%).
 - **`fp32` (strict):** FP32 SGEMM path with strict parity to the oracle
   fixture (atol 5e-4). Used by `--check` as the exactness contract and as
   the rollback path.

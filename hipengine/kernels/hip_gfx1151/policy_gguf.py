@@ -1118,10 +1118,9 @@ del _quant, _variant, _shapes
 #
 # These two tables mirror gfx1100's exactly, and
 # tests/test_unit_gfx1151_iq_dense_policy_parity.py holds them there. The pins
-# below are not an optimization knob: they are the per-artifact admission
-# gfx1100's tokenized category suite required, and because the owner kernels are
-# shared the requirement transfers by construction. Do not drop a pin to gain a
-# route.
+# preserve an earlier arithmetic choice. The old gfx1100 drift readings do not
+# establish a quality loss on either backend. Retest each under the current
+# operator and model checks before changing defaults (docs/REFACTOR.md R0540).
 GGUF_IQ_DENSE_DECODE_POLICY = {
     quant: {"variant": "local32_gemv_bf16_bf16_out"}
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
