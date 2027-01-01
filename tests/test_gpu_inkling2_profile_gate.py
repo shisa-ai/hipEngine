@@ -43,11 +43,12 @@ def test_profile_gate_screen_runs_every_section(tmp_path, candidate):
         "--candidate", candidate, "--limit", "2", "--repeat-runs", "3", "--json", str(output),
     ]
     completed = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=1800)
-    # A limited screen reports through the normal exit code and never passes.
-    assert completed.returncode == 1, completed.stdout[-2000:] + completed.stderr[-3000:]
+    # Neither a limited nor a complete diagnostic screen grants promotion.
+    assert completed.returncode == 3, completed.stdout[-2000:] + completed.stderr[-3000:]
     artifact = json.loads(output.read_text(encoding="utf-8"))
     assert artifact["kind"] == "hipengine_execution_profile_inkling2_gguf_gate"
-    assert artifact["status"] == "failed_or_screen_only" and not artifact["measurement_valid"]
+    assert artifact["status"] == "screen" and not artifact["measurement_valid"]
+    assert artifact["diagnostic_only"] and not artifact["promotion_qualified"]
     assert artifact["candidate"]["candidate_owner"]["routes"] == {
         "device_routes": candidate != "fast",
         "resident_decode": candidate != "fast",
@@ -64,6 +65,6 @@ def test_profile_gate_screen_runs_every_section(tmp_path, candidate):
     }
     assert artifact["isolation"]["bit_identical_requests"] == 2
     assert artifact["public_route"]["generated_tokens"] > 0
-    assert artifact["decision"] == {"passed": False}
+    assert artifact["decision"] == {"passed": False, "screen_passed": True}
     worker = json.loads((output.parent / f"{output.stem}.isolation" / "worker.json").read_text())
     assert worker["route"] == artifact["candidate"]["candidate_owner"]
