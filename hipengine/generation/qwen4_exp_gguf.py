@@ -55,6 +55,7 @@ from hipengine.generation.registry import (
     TokenLogprob,
     register_text_generator,
 )
+from hipengine.kernels.backends import backend_package_capability
 from hipengine.loading.gguf import GGUFReader, discover_gguf_files
 from hipengine.loading.qwen4_exp_gguf import build_qwen4_exp_gguf_tensor_map
 from hipengine.loading.qwen4_exp_materialize import (
@@ -1499,11 +1500,12 @@ class Qwen4ExpResidentServingRunner(
     def _check_rows(self, slots: int) -> int:
         """Rows of a shared check of drafts, 0 if there will be none.
 
-        A lone slot drafts on the runner that read its prompt, whose cache it uses.
+        A lone slot uses them too where the backend says so. Elsewhere it drafts on the runner that read its prompt.
         """
 
         generator = self.generator
-        if slots == 1 or generator._speculative_provider is None:
+        if generator._speculative_provider is None or (slots == 1 and not backend_package_capability(
+                generator.backend, "QWEN4_LONE_SLOT_SHARES_CHECKS", False)):
             return 0
         if check_kernels(generator.backend, generator.runner.config) is None:
             return 0

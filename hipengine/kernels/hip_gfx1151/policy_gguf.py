@@ -1687,6 +1687,10 @@ GGUF_SHORT_C1_SPLIT_ATTN_POLICIES = {
 }
 
 
+# A server for one Qwen4 request checks its drafts in the shared pass, which screens the output head and notes the
+# recurrent updates. On hip_gfx1100 a lone slot has a pace of its own, and the prices of the shared pass are of this GPU.
+QWEN4_LONE_SLOT_SHARES_CHECKS = True
+
 __all__ = [
     "GGUF_AOTRITON_HEAD_MAJOR_KV",
     "GGUF_AOTRITON_PREFILL",

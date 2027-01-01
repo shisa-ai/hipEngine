@@ -522,9 +522,10 @@ def test_failed_import_releases_the_slot_and_fails_closed(batch_env, monkeypatch
 
 
 def test_a_lone_drafting_row_never_holds_a_batch_slot(batch_env, monkeypatch) -> None:
-    """An MTP row stays on its request-owned c1 runner and draft at width 1."""
+    """Where the backend keeps a lone slot's drafts out of the shared pass, its row stays on its own runner and draft."""
 
     _patch_extra_runners(monkeypatch)
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.backend_package_capability", lambda *args: False)
     generator = make_generator()
     native = generator.create_resident_model_runner(capacity=1)
     provider = FakeMTPProvider()
@@ -544,6 +545,22 @@ def test_a_lone_drafting_row_never_holds_a_batch_slot(batch_env, monkeypatch) ->
         assert native._ar_batch.runner.step_calls == []
         assert native._ar_batch.runner.import_calls == []
         assert native._row(1).draft is draft
+    finally:
+        native.close()
+
+
+@pytest.mark.parametrize("shares", [True, False])
+def test_a_lone_slot_checks_drafts_in_the_shared_pass_where_the_backend_says_so(monkeypatch, shares) -> None:
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.backend_package_capability",
+                        lambda backend, name, default: shares if name == "QWEN4_LONE_SLOT_SHARES_CHECKS" else default)
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.check_kernels", lambda *args: ("kernels",))
+    generator = make_generator()
+    native = generator.create_resident_model_runner(capacity=1)
+    generator._speculative_provider = FakeMTPProvider()
+    try:
+        assert bool(native._check_rows(1)) is shares and native._check_rows(2)
+        generator._speculative_provider = None
+        assert not native._check_rows(1) and not native._check_rows(2)
     finally:
         native.close()
 
