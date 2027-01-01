@@ -38,6 +38,7 @@ from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.generation.speculative_controls import ControlSupport, requested_controls
+from hipengine.generation.token_steps import TokenSteps, run_steps, stream_steps
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -357,9 +358,7 @@ class MuseGlimmerDFlashTextProvider:
         return getattr(self.target, name, None)
 
     # -- cycle -------------------------------------------------------------
-    def _generate_row(
-        self, request: GenerationRequest, prompt_ids: tuple[int, ...]
-    ) -> GenerationOutput:
+    def _row_steps(self, request: GenerationRequest, prompt_ids: tuple[int, ...]) -> TokenSteps:
         session = self.target._ensure_session()
         drafter = self._ensure_drafter()
         dcfg = self._dcfg
@@ -445,7 +444,8 @@ class MuseGlimmerDFlashTextProvider:
             generated.append(first)
             self.counters.committed += 1
             pending_root = last_committed = first
-            _stop_check(first)
+            if not _stop_check(first):
+                yield generated
         while finish_reason != "stop" and len(generated) < request.max_tokens:
             raise_if_generation_stop_requested(request)
             cycle_start = time.perf_counter()
@@ -573,6 +573,7 @@ class MuseGlimmerDFlashTextProvider:
             self.counters.accepted += min(accepted, len(generated) - start)
             if finish_reason == "stop":
                 break
+            yield generated
 
         # A block can verify past EOS or max_tokens. Do not expose those
         # accepted but unreturned rows to prefix reuse or snapshots.
@@ -624,13 +625,13 @@ class MuseGlimmerDFlashTextProvider:
         }
 
     # -- provider protocol -------------------------------------------------
-    def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:
+    def _request_steps(self, request: GenerationRequest) -> TokenSteps:
         prompt_ids = self._prepare_request(request)
         if request.max_tokens == 0:
-            return [GenerationOutput(
+            return GenerationOutput(
                 text="", generated_token_ids=(), prompt_tokens=len(prompt_ids),
                 finish_details=FinishDetails(reason="length", length_limit=0, sampler_mode="greedy"),
-            )]
+            )
         with self.target._lock:
             self.target._require_open()
             self.target._validate_prompt_length(len(prompt_ids), request.max_tokens)
@@ -641,7 +642,7 @@ class MuseGlimmerDFlashTextProvider:
             if variant:
                 with session.uniform_verification(variant):
                     try:
-                        return [self._generate_row(request, prompt_ids)]
+                        return (yield from self._row_steps(request, prompt_ids))
                     except BaseException:
                         self._drafter_tokens = self._drafter_tokens[:0]
                         if self._drafter is not None:
@@ -649,16 +650,13 @@ class MuseGlimmerDFlashTextProvider:
                         if not getattr(session, '_decode_poisoned', False):
                             session.reset()
                         raise
-            return [self._generate_row(request, prompt_ids)]
+            return (yield from self._row_steps(request, prompt_ids))
+
+    def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:
+        return [run_steps(self._request_steps(request))]
 
     def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:
-        output = self.generate_detailed(request)[0]
-        yield GenerationStreamChunk(
-            text=output.text,
-            finish_details=output.finish_details,
-            telemetry=output.telemetry,
-            generated_token_ids=output.generated_token_ids,
-        )
+        yield from stream_steps(self._request_steps(request), self.target.tokenizer)
 
 
 def make_muse_glimmer_dflash_text_provider(

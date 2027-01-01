@@ -14,7 +14,7 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -42,6 +42,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
+from hipengine.generation.token_steps import TokenSteps, run_steps, stream_steps
 from hipengine.kernels.backends import resolve_backend
 from hipengine.kvcache.prefix_store import prefix_cache_diagnostics
 from hipengine.kvcache.prompt_reuse import PromptReuse
@@ -485,10 +486,22 @@ class MuseGlimmerGGUFGenerator:
             outputs: list[GenerationOutput] = []
             for row_index in range(len(request.prompts)):
                 raise_if_generation_stop_requested(request)
-                outputs.append(
-                    self._generate_row(session, request, row_index, prompt_ids[row_index])
-                )
+                outputs.append(run_steps(self._row_steps(session, request, row_index, prompt_ids[row_index])))
             return tuple(outputs)
+
+    def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:
+        """One answer while it is written. Runs, as ``generate_detailed``, on the thread that drives it."""
+
+        if len(request.prompts) != 1:
+            raise ValueError("Muse Glimmer streams one prompt per request")
+        self._validate_request(request)
+        with self._lock:
+            self._require_open()
+            prompt_ids = self._prompt_ids(request, 0)
+            self._validate_prompt_length(len(prompt_ids), request.max_tokens)
+            session = self._ensure_session()
+            raise_if_generation_stop_requested(request)
+            yield from stream_steps(self._row_steps(session, request, 0, prompt_ids), self.tokenizer)
 
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
@@ -508,13 +521,13 @@ class MuseGlimmerGGUFGenerator:
                 f"tokens exceeds the {self.context_length}-token context"
             )
 
-    def _generate_row(
+    def _row_steps(
         self,
         session: MuseGlimmerResidentSession,
         request: GenerationRequest,
         row_index: int,
         prompt_ids: Sequence[int],
-    ) -> GenerationOutput:
+    ) -> TokenSteps:
         started = time.perf_counter()
         images = prompt_images(request.prompts[row_index])
         with nullcontext() if images is None else session.image_input(ImageRows(
@@ -557,6 +570,7 @@ class MuseGlimmerGGUFGenerator:
                 break
             if step + 1 >= request.max_tokens:
                 break
+            yield generated
             row_logits = np.asarray(session.decode_step(
                 token_id, remaining_steps=request.max_tokens - step - 1), dtype=np.float32)
 

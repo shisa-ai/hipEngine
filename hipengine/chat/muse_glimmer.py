@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +33,7 @@ from typing import Any
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from hipengine.chat.errors import ChatRequestError
+from hipengine.chat.message_stream import MessageStream, Opened
 
 MUSE_GLIMMER_CONTRACT = "muse_glimmer"
 
@@ -74,6 +75,8 @@ _PARAMETER_RE = re.compile(
 )
 # One assistant message head: optional recipient plus the message marker.
 _MESSAGE_HEAD_RE = re.compile(r"^(?:\s*to=([^\s<]+))?\s*<\|message\|>")
+# What may still become such a head.
+_UNFINISHED_HEAD_RE = re.compile(r"^\s*(?:t|to|to=[^\s<]*\s*)?(?:<(?:\|(?:m(?:e(?:s(?:s(?:a(?:g(?:e(?:\|)?)?)?)?)?)?)?)?)?)?$")
 
 
 @dataclass(frozen=True)
@@ -526,16 +529,45 @@ def _parameter_value(raw: str, schema: Mapping[str, Any]) -> Any:
         return raw
 
 
+class MuseGlimmerToolStream(MessageStream):
+    """Reasoning, answer text and ATEM calls while the model writes its messages."""
+
+    ends = (_EOM, _EOT)
+
+    def __init__(self, functions: Iterable[str]) -> None:
+        super().__init__()
+        self._schemas = dict(functions) if isinstance(functions, Mapping) else dict.fromkeys(functions, {})
+
+    def open_header(self, text: str) -> Opened | None:
+        # The prompt ends with the marker of the first message.
+        marker = f"{_START}assistant"
+        if marker.startswith(text):
+            return None
+        begin = len(marker) if text.startswith(marker) else 0
+        head = _MESSAGE_HEAD_RE.match(text[begin:])
+        if head is None:
+            return None if _UNFINISHED_HEAD_RE.match(text[begin:]) else Opened(0, None)
+        recipient = head.group(1) or "user"
+        field = {"self": "reasoning_content", "user": "content", "commentary": "content"}.get(recipient, "tool")
+        return Opened(begin + head.end(), field, recipient)
+
+    def read_call(self, header: str, body: str) -> MuseGlimmerParsedToolCall | None:
+        call = MuseGlimmerToolParser()._parse_tool_body(header, body, self._schemas)
+        return call if call is not None and call.name in self._schemas else None
+
+
 class MuseGlimmerToolParser:
     """Parse Muse Glimmer ATEM tool calls out of one assistant turn."""
 
     name = MUSE_GLIMMER_CONTRACT
+    # Even plain replies need this parser once complete. ``tool_stream`` sends them live before that.
     buffer_chat_stream = True
+    tool_stream = MuseGlimmerToolStream
     capabilities = {
         "parser": MUSE_GLIMMER_CONTRACT,
         "format": "atem_xml",
         "strict_malformed_blocks_rejected": True,
-        "streaming_validation": "buffer_then_emit_json_argument_fragments",
+        "streaming_validation": "live_text_whole_calls",
     }
 
     def parse(
@@ -664,6 +696,7 @@ __all__ = [
     "MuseGlimmerReasoningParser",
     "MuseChatRequestError",
     "MuseGlimmerToolParser",
+    "MuseGlimmerToolStream",
     "muse_reasoning_effort",
     "render_muse_glimmer_chat",
     "render_muse_glimmer_template",

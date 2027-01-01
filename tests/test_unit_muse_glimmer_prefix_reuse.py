@@ -523,6 +523,12 @@ def test_a_streamed_draft_reply_reports_its_reuse() -> None:
     provider = object.__new__(MuseGlimmerDFlashTextProvider)
     telemetry = prefix_cache_telemetry(
         mode="radix", prompt_tokens=9, generated_tokens=1, reused_tokens=8, execution_path="x")
-    provider.generate_detailed = lambda request: [GenerationOutput(text="a", telemetry=telemetry)]
+    provider.target = SimpleNamespace(tokenizer=None)
+
+    def steps(request):
+        yield from ()
+        return GenerationOutput(text="a", telemetry=telemetry)
+
+    provider._request_steps = steps
     (chunk,) = provider.stream_detailed(None)
     assert chunk.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 8

@@ -25,6 +25,7 @@ from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationRequest
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.generation.speculative_controls import ControlSupport
+from hipengine.generation.token_steps import TokenSteps
 from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -92,7 +93,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
             **self.controls.as_capabilities(),
         }
 
-    def _generate_row(self, request: GenerationRequest, prompt_ids: tuple[int, ...]) -> GenerationOutput:
+    def _row_steps(self, request: GenerationRequest, prompt_ids: tuple[int, ...]) -> TokenSteps:
         session = self.target._ensure_session()
         adapter = self._ensure_adapter(session)
         mask, before, launches = adapter.mask_token_id, replace(self.counters), session.verify_launches.copy()
@@ -124,6 +125,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
         self.last_prefill_seconds = decode_started - started
 
         while generated[-1] not in stop_ids and len(generated) < request.max_tokens:
+            yield generated
             raise_if_generation_stop_requested(request)
             self.counters.target_forwards += 1
             if session.max_context - session.history.size < _BLOCK:

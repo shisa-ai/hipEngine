@@ -40,7 +40,7 @@ from hipengine.server.chat_output import (
     _xml_parameter_is_string_typed,
 )
 from hipengine.server.chat_prompt import _reasoning_initially_open_for_prompt
-from hipengine.server.chat_result_policy import tool_function
+from hipengine.server.chat_result_policy import tool_function, tool_parameters_schema
 from hipengine.server.config import _LOGGER, _model_chat_protocol_target
 from hipengine.server.continuations import _session_cache_action
 from hipengine.server.engine_calls import (
@@ -331,14 +331,17 @@ class _LiveText:
 def _live_call_stream(
     request: ChatCompletionRequest, constraint: ToolCallConstraintSpec | None, parser: Any,
 ) -> Any | None:
-    """What reads calls out of unfinished output: the model's own stream, else the XML one."""
+    """What reads calls out of unfinished output: the model's own stream, else the XML one.
+
+    The model's stream gets the declared functions by name, each with the schemas of its parameters.
+    """
 
     model_stream = getattr(parser, "tool_stream", None)
     if callable(model_stream):
-        return model_stream(
-            name for tool in request.tools or ()
+        return model_stream({
+            name: dict((tool_parameters_schema(tool) or {}).get("properties") or {}) for tool in request.tools or ()
             if isinstance(name := tool_function(tool).get("name"), str) and name
-        )
+        })
     if constraint is None or constraint.envelope != "xml":
         return None
     return XMLToolStream(
@@ -370,6 +373,8 @@ async def live_chat_events(
     # Some protocols frame even ordinary text with recipient markers.
     parse_whole = bool(request.tools) or getattr(parser, "buffer_chat_stream", False)
     calls = _live_call_stream(request, live.admitted.sampling.tool_call_constraint, parser)
+    if reasoning_initially_open and getattr(calls, "reads_reasoning", False):
+        calls = None  # Its first message has begun in the prompt.
     tools = None if calls is None or not parse_whole else _LiveToolCalls(calls, stream, accounting)
     text_deltas = _LiveText(request, splitter, stream, accounting)
     markers = getattr(parser, "live_text_until", ())
