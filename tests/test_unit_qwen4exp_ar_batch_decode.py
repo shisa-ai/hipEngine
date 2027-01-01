@@ -133,6 +133,30 @@ def test_external_runner_keeps_the_request_owned_c1_step(monkeypatch) -> None:
         native.close()
 
 
+def test_the_first_token_is_announced_before_its_step_and_sampled_once(batch_env, monkeypatch) -> None:
+    generator, native = _native(monkeypatch)
+    try:
+        sampled, sample = [], native.generator._controlled_token
+        monkeypatch.setattr(native.generator, "_controlled_token", lambda *args: sampled.append(1) or sample(*args))
+        _prefill(native, 1, (1, 2))
+        _prefill(native, 2, (3, 4), max_tokens=1)
+        steps = _batch(native)["steps"]
+        announced = native.announce_first_tokens((1, 2))
+        # The second request ends with its first token, which no step delays.
+        assert [item.request_id for item in announced] == [1] and not announced[0].finished
+        assert _batch(native)["steps"] == steps and len(sampled) == 2
+        assert native.announce_first_tokens((1, 2)) == (), "one announcement per request"
+        first, last = _decode(native, (1, 2))
+        assert (first.token_id, first.finished, last.finished) == (announced[0].token_id, False, True)
+        assert announced[0].stream_chunk.text and len(sampled) == 2
+        assert first == announced[0], "a stream that ignores the announcement misses nothing"
+        second, = _decode(native, (1,))
+        assert len(sampled) == 3 and native._row(1).generated_ids == [first.token_id, second.token_id]
+        assert native.announce_first_tokens((1,)) == ()
+    finally:
+        native.close()
+
+
 def test_one_shared_step_per_tick_replaces_n_c1_steps(batch_env, monkeypatch) -> None:
     """Two rows advance in one 2-row call, and no c1 runner is stepped."""
 

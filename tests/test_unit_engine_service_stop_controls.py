@@ -39,7 +39,7 @@ def test_stop_filter_sees_finish_before_speculative_terminal_metadata_is_removed
         return True
     state = SimpleNamespace(
         terminal=False, request=request, token_ids=[], pending_stop_chunks=[],
-        execution_mode=mode, service_request_id=7, collector=SimpleNamespace(publish=publish),
+        execution_mode=mode, service_request_id=7, collector=SimpleNamespace(publish=publish), first_token=None,
     )
     service = object.__new__(EngineService)
     service._canonical_token_events = True
@@ -63,3 +63,32 @@ def test_stop_filter_sees_finish_before_speculative_terminal_metadata_is_removed
         assert all(chunk.generated_token_ids is None for chunk in chunks)
     else:
         assert chunks[-1].finish_details == finish
+
+
+@pytest.mark.parametrize('held', [False, True])
+def test_an_announced_first_token_is_published_once(held):
+    request = GenerationRequest(prompts=('x',), temperature=0.0, top_p=1.0, ignore_eos=False, max_tokens=4,
+                                stop_token_sequences=((1, 9),) if held else ())
+    published = []
+    state = SimpleNamespace(
+        terminal=False, request=request, token_ids=[], pending_stop_chunks=[], execution_mode='ar', service_request_id=7,
+        collector=SimpleNamespace(publish=lambda event: published.append(event) or True), first_token=None)
+    service = object.__new__(EngineService)
+    service._canonical_token_events = True
+    service._states_by_backend_id = {7: state}
+    service._notify_output = lambda: None
+
+    def route(kind, token):
+        service._route_events((EngineLoopEvent(kind=kind, request_id=7, request_ids=(7,), token_id=token,
+                                               stream_chunk=GenerationStreamChunk(text=f'<{token}>')),))
+        return ''.join(event.stream_chunk.text for event in published if event.kind is OutputKind.CHUNK)
+
+    assert route('first_token', 1) == ('' if held else '<1>')  # What may become a stop still waits.
+    assert state.token_ids == [1]
+    assert route('token', 1) == ('' if held else '<1>')
+    assert route('token', 2) == '<1><2>'
+    assert state.token_ids == [1, 2] and state.first_token is None
+    assert route('token', 2) == '<1><2><2>'
+    route('first_token', 5)
+    with pytest.raises(RuntimeError, match='another first token'):
+        route('token', 6)

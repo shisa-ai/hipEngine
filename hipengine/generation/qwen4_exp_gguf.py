@@ -1192,6 +1192,9 @@ class _Qwen4ExpServingRow:
     cache_owner: Qwen4ExpGGUFResidentModelRunner | None = None
     prefill_tokens_seen: int = 0
     next_result: Any | None = None
+    # Sampled when the prompt ended, with what was announced of it. The first round takes both.
+    first_token: int | None = None
+    announced: GeneratedToken | None = None
     generated_ids: list[int] = field(default_factory=list)
     emitted_text: str = ""
     text_stream: GeneratedTextStream | None = None
@@ -1971,9 +1974,7 @@ class Qwen4ExpResidentServingRunner(
             ):
                 raise RuntimeError("Qwen4Exp native row is not prefilled")
             if row.mixed_mtp:
-                token = self.generator._controlled_token(
-                    row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
-                )
+                token = self._next_token(row)
                 row.generated_ids.append(token)
                 generated.append(self._published_token(row, token, self._finish(row)))
                 continue
@@ -1987,9 +1988,7 @@ class Qwen4ExpResidentServingRunner(
                     self._published_token(row, progress.token_ids[0], self._finish(row))
                 )
                 continue
-            token = self.generator._controlled_token(
-                row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
-            )
+            token = self._next_token(row)
             row.generated_ids.append(token)
             finish = self._finish(row)
             if finish is None and self._ar_batch_owns(row):
@@ -2049,7 +2048,39 @@ class Qwen4ExpResidentServingRunner(
                 generated[index] = self._published_token(row, token, None)
         return tuple(item for item in generated if item is not None)
 
+    def _next_token(self, row) -> int:
+        token, row.first_token = row.first_token, None
+        return token if token is not None else self.generator._controlled_token(
+            row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
+        )
+
+    def announce_first_tokens(self, request_ids) -> tuple[GeneratedToken, ...]:
+        """Sample the first token of plain requests whose prompt just ended, and return those that end nothing.
+
+        A plain round samples, steps and then publishes, so without this a first token waits for a step that it does not
+        need. A drafted request publishes its first token alone in any case, and a finishing one needs no step.
+        """
+
+        announced = []
+        for request_id in request_ids:
+            row = self._rows.get(int(request_id))
+            if (row is None or row.next_result is None or row.generated_ids or row.first_token is not None
+                    or row.mtp_budget or row.mixed_mtp or int(row.request.max_tokens) <= 0
+                    or not (row.runner is not None or self._ar_batch_owns(row))
+                    or self.request_cancel_reason(request_id) is not None):
+                continue
+            token = row.first_token = self._next_token(row)
+            row.generated_ids.append(token)
+            if self._finish(row) is None:
+                row.announced = self._published_token(row, token, None)
+                announced.append(row.announced)
+            row.generated_ids.pop()
+        return tuple(announced)
+
     def _published_token(self, row, token, finish):
+        announced, row.announced = row.announced, None
+        if announced is not None:
+            return announced  # Its text has left the row's stream.
         visible = self._visible_ids(row, finish)
         delta = self._stream_text_delta(row, visible, final=finish is not None)
         return GeneratedToken(

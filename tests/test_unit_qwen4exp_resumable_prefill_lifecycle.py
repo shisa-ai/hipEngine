@@ -165,6 +165,13 @@ def _state(driver, request_id):
     return driver._loop.scheduler.active_batch.requests[request_id]
 
 
+def _round(driver):
+    """One whole round: a prompt that announces its first token ends a tick before the decode step."""
+
+    events = tuple(driver._loop.tick())
+    return (*events, *driver._loop.tick()) if any(event.kind == "first_token" for event in events) else events
+
+
 def _tokens(events, request_id):
     return [event.token_id for event in events if event.kind == "token"
             and event.request_id == request_id]
@@ -196,12 +203,12 @@ def test_incomplete_segment_holds_prompt_accounting_and_the_decode_turn(monkeypa
 
         # Round 1 completes the peer's one-chunk prompt and decodes it, so the
         # next round has a due decode row and takes the resumable path.
-        events = list(driver._loop.tick())
+        events = list(_round(driver))
         row = native._rows[arrival_id]
         runner = row.runner
         assert runner is not None
 
-        events.extend(driver._loop.tick())
+        events.extend(_round(driver))
         assert runner._pending_prefill_append is not None, (
             "the resumable path did not suspend the arrival's first chunk"
         )
@@ -224,7 +231,7 @@ def test_incomplete_segment_holds_prompt_accounting_and_the_decode_turn(monkeypa
 
         # The next round resumes the identical chunk and completes it without
         # publishing a prompt token early or a second time.
-        events = driver._loop.tick()
+        events = _round(driver)
         assert runner.resume_calls == [(11, 12, 13, 14)] * 2
         assert row.prefill_tokens_seen == 4
         assert _state(driver, arrival_id).next_prompt_index == 4
@@ -248,12 +255,12 @@ def test_completing_segment_commits_its_chunk_and_publishes_once(monkeypatch):
         arrival = driver.submit_detailed(_request(prompt, max_tokens=2))
         arrival_id = arrival.request_ids[0]
 
-        driver._loop.tick()
+        _round(driver)
         row = native._rows[arrival_id]
         runner = row.runner
         published = []
         for _ in range(6):
-            published.extend(driver._loop.tick())
+            published.extend(_round(driver))
             if driver.generation_complete(arrival):
                 break
         assert driver.generation_complete(arrival)
@@ -287,13 +294,13 @@ def test_decode_drain_resumes_the_suspended_chunk_before_the_wider_tail(monkeypa
         arrival = driver.submit_detailed(_request(prompt, max_tokens=2))
         arrival_id = arrival.request_ids[0]
 
-        driver._loop.tick()
+        _round(driver)
         row = native._rows[arrival_id]
         runner = row.runner
 
         # While the peer is still due, the operator's decode-time prefill share
         # caps the chunk at 4 tokens and the segment suspends inside it.
-        driver._loop.tick()
+        _round(driver)
         suspended = _prefill_slices(native)[-1]
         assert runner._pending_prefill_append is not None
         assert runner.resume_calls == [prompt[:4]]
@@ -318,7 +325,7 @@ def test_decode_drain_resumes_the_suspended_chunk_before_the_wider_tail(monkeypa
         # 4-token chunk is resumed as the identical work, then the tail of the
         # wider chunk runs; the leftover budget starts no second chunk.
         before = len(_prefill_slices(native))
-        driver._loop.tick()
+        _round(driver)
         slices = _prefill_slices(native)
         assert len(slices) - before == 1, (
             "the round spent its leftover prefill budget on another chunk"
@@ -363,8 +370,8 @@ def test_cancelled_suspended_prefill_closes_its_context_before_runner_reuse(monk
         peer_id = peer.request_ids[0]
 
         events = []
-        events.extend(driver._loop.tick())
-        events.extend(driver._loop.tick())
+        events.extend(_round(driver))
+        events.extend(_round(driver))
         row = native._rows[victim_id]
         runner = row.runner
         assert runner._pending_prefill_append is not None
@@ -387,7 +394,7 @@ def test_cancelled_suspended_prefill_closes_its_context_before_runner_reuse(monk
         late_id = late.request_ids[0]
         late_runner = None
         for _ in range(10):
-            events.extend(driver._loop.tick())
+            events.extend(_round(driver))
             late_row = native._rows.get(late_id)
             if late_row is not None and late_row.runner is not None:
                 late_runner = late_row.runner
@@ -426,17 +433,17 @@ def test_failed_segment_cannot_publish_prompt_progress(monkeypatch):
         arrival = driver.submit_detailed(_request(prompt, max_tokens=2))
         arrival_id = arrival.request_ids[0]
 
-        driver._loop.tick()
-        driver._loop.tick()
+        _round(driver)
+        _round(driver)
         row = native._rows[arrival_id]
         runner = row.runner
         assert runner._pending_prefill_append is not None
-        driver._loop.tick()
+        _round(driver)
         assert runner._pending_prefill_append is not None, (
             "the simulated failure fired before the chunk was still suspended"
         )
         with pytest.raises(GenerationExecutionFailed) as failed:
-            driver._loop.tick()
+            _round(driver)
         assert failed.value.phase == "prefill"
         assert failed.value.request_ids == (arrival_id,)
         # The runner closed the failed segment and committed no prompt token.
@@ -500,7 +507,7 @@ def test_prefill_budget_and_order_survive_suspensions(monkeypatch):
         ids = [submission.request_ids[0] for submission in submissions]
         owners = {request_id: None for request_id in ids}
         for _ in range(40):
-            driver._loop.tick()
+            _round(driver)
             for request_id in ids:
                 row = native._rows.get(request_id)
                 if row is None:

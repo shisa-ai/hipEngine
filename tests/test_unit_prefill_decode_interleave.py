@@ -68,3 +68,45 @@ def test_legacy_prefill_runner_keeps_one_decode_per_round():
     runner.calls.clear()
     loop.tick()
     assert runner.calls == [('prefill', (arrival,)), ('decode', (peer, arrival))]
+
+
+def test_an_announced_first_token_leaves_before_the_decode_step_that_the_round_owes():
+    class Announcing(_Runner):
+        def announce_first_tokens(self, request_ids):
+            self.calls.append(('announce', request_ids))
+            return tuple(GeneratedToken(request_id, 100) for request_id in request_ids)
+
+        def prefill_batch_resumable(self, work, *, commit):
+            self.calls.append(('segment', work.request_ids))
+            return ()
+
+    runner = Announcing()
+    loop = _loop(runner)
+    peer = loop.submit((1,), max_new_tokens=5)
+    first = loop.tick()
+    assert [(event.request_id, event.token_id) for event in first if event.kind == 'first_token'] == [(peer, 100)]
+    assert runner.calls == [('prefill', (peer,)), ('announce', (peer,))]
+    loop.tick()
+    runner.calls.clear()
+    # The next round runs no other prompt before that step, so the requests that are answering wait for one prompt only.
+    arrivals = [loop.submit((token, token), max_new_tokens=2) for token in (2, 3)]
+    for _ in range(4):
+        loop.tick()
+    assert [call for call in runner.calls if call[0] != 'announce'] == [
+        ('segment', (arrivals[0],)), ('decode', (peer, arrivals[0])),
+        ('segment', (arrivals[1],)), ('decode', (peer, *arrivals)),
+    ]
+
+
+def test_a_cancelled_prompt_announces_nothing():
+    class Announcing(_Runner):
+        def announce_first_tokens(self, request_ids):
+            raise AssertionError('nothing is ready')
+
+        def request_cancel_reason(self, request_id):
+            return 'cancel' if self.calls else None
+
+    runner = Announcing()
+    loop = _loop(runner)
+    loop.submit((1,), max_new_tokens=5)
+    assert not [event for event in loop.tick() if event.kind == 'first_token']
