@@ -252,9 +252,9 @@ def _quantize_mxfp4(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     )
     flat = normalized.reshape(-1)
     codes = np.empty(flat.shape[0], dtype=np.uint8)
-    for index in range(flat.shape[0]):
-        code = int(np.argmin(np.abs(candidates - flat[index])))
-        codes[index] = code
+    for start in range(0, flat.shape[0], 1 << 16):
+        part = flat[start:start + (1 << 16), None]
+        codes[start:start + (1 << 16)] = np.argmin(np.abs(candidates - part), axis=1)
     codes = codes.reshape(rows, blocks, 32)
     packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).astype(np.uint8)
     packed = packed.reshape(rows, cols // 2)

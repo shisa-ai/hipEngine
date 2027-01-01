@@ -165,12 +165,16 @@ class HipRuntime:
             result = self.library.hipFree(ctypes.c_void_p(ptr))
         self.check(result)
 
-    def host_malloc(self, nbytes: int) -> int:
-        """Allocate page-locked host storage for asynchronous transfers."""
+    def host_malloc(self, nbytes: int, *, coherent: bool = False) -> int:
+        """Allocate page-locked host storage for asynchronous transfers.
+
+        ``coherent`` lets a running kernel and the CPU see each other's writes.
+        """
         if nbytes <= 0:
             raise ValueError("nbytes must be positive")
         ptr = ctypes.c_void_p()
-        self.check(self.library.hipHostMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)))
+        self.check(self.library.hipHostMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes),
+                                               ctypes.c_uint(0x40000000 if coherent else 0)))
         self._pinned_ranges[int(ptr.value)] = nbytes
         return int(ptr.value)
 

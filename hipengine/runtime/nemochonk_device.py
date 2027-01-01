@@ -198,27 +198,22 @@ def _run_sorted_experts(runner, block, tokens, top_k, latent, expert_hidden) -> 
     max_chunks = max(
         1, spec.num_experts + (pairs + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS - 1) // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
     )
-    parts = weights.residency.sorted_banks(weights, block, ws, pairs, glue)
-    for (w1, s1, _, _), experts in parts:
+    for (w1, s1, w2, s2), experts in weights.residency.sorted_banks(weights, block, ws, pairs, glue):
         chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
         if exact:
             glue.sorted_mxfp4_relu2(
                 ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks,
                 ws["pair_hidden"], latent, expert_hidden, spec.activation_clamp_scale,
             )
-        else:
-            glue.sorted_mxfp4_panel_relu2(
-                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks, ws["moe_activation"],
-                ws["pair_hidden"], latent, expert_hidden, pairs, max_chunks,
-            )
-    for (_, _, w2, s2), experts in parts:
-        chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
-        if exact:
             glue.sorted_mxfp4_accum(
                 ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
                 ws["pair_accum"], expert_hidden, latent,
             )
         else:
+            glue.sorted_mxfp4_panel_relu2(
+                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks, ws["moe_activation"],
+                ws["pair_hidden"], latent, expert_hidden, pairs, max_chunks,
+            )
             glue.sorted_mxfp4_panel_accum(
                 ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
                 ws["pair_accum"], expert_hidden, latent, pairs, max_chunks,
@@ -3470,6 +3465,9 @@ class NemochonkDeviceRunner:
             self.ws["router_logits"], tokens, spec.hidden_size, spec.num_experts,
         )
         self._pick_experts(self.glue, block, tokens)
+        if not in_order:
+            weights.residency.prepare_block(
+                block, self.ws["router_ids"], tokens * spec.num_experts_per_tok, self.glue)
         if not in_order or block not in weights.residency.caches:
             return None
         return weights.residency.banks(
@@ -3512,7 +3510,9 @@ class NemochonkDeviceRunner:
         gemv(ws["shortcut_normed"], down, ws["routed_in"], hidden, latent)
         gemv(ws["shortcut_normed"], gate, ws["router_logits"], hidden, spec.num_experts, True)
         self._pick_experts(glue, block, tokens)
-        w1, s1, w2, s2 = weights.residency.banks(weights, block, ws["router_ids"], tokens * top_k, glue)
+        shared = weights.residency.share(block, ws, tokens, glue)
+        w1, s1, w2, s2 = shared.bank if shared else weights.residency.banks(
+            weights, block, ws["router_ids"], tokens * top_k, glue)
         if tokens >= 3:
             _run_mxfp4_dedup_small(glue, ws, w1, s1, w2, s2, tokens, top_k, latent, inner,
                                    spec.activation_clamp_scale)
@@ -3523,8 +3523,12 @@ class NemochonkDeviceRunner:
                                      tokens, top_k, latent, inner, spec.activation_clamp_scale)
             glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
                                      accum, tokens, top_k, inner, latent)
-        _reduce_moe_output(glue, ws, accum, weights.ptr(f"b{block}.routed_norm"), tokens, top_k, latent,
-                           spec.rms_norm_eps)
+        norm = weights.ptr(f"b{block}.routed_norm")
+        if shared:
+            glue.join_experts(accum, ws["router_ids"], shared.mail, norm, ws["routed_latent_norm"],
+                              tokens, top_k, latent, shared.sequence, spec.rms_norm_eps)
+        else:
+            _reduce_moe_output(glue, ws, accum, norm, tokens, top_k, latent, spec.rms_norm_eps)
         gemv(ws["routed_latent_norm"], up, ws["routed_update"], latent, hidden)
         self.runtime.event_record(done, glue.stream)
         return True
@@ -3855,6 +3859,8 @@ class NemochonkDeviceRunner:
             self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
+        if tokens > self.GROUPED_MAX_TOKENS:
+            w.residency.begin_prompt(self.glue)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if images is not None:
             _write_image_rows(self, images, start_pos, tokens)
@@ -4533,6 +4539,8 @@ class NemochonkDeviceRunner:
         else:
             all_ids = np.concatenate([item[1] for item in parsed])
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
+        if total_tokens > self.GROUPED_MAX_TOKENS:
+            w.residency.begin_prompt(self.glue)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
         for segment, (_slot, _ids, start_pos, rows, row_offset) in zip(segments, parsed, strict=True):
             if segment.images is not None:

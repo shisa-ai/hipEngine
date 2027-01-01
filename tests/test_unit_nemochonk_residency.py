@@ -218,7 +218,7 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     ws = dict(router_ids=100, router_weights=200, grouped_hidden=300,
               grouped_accum=400, routed_in=500)
     calls = []
-    glue = SimpleNamespace(stream=0, promote_experts=lambda *a: calls.append(('copy', a[0], a[6], a[8])),
+    glue = SimpleNamespace(stream=0, promote_experts=lambda *a, **_: calls.append(('copy', a[0], a[6], a[8])),
                            mxfp4_grouped_relu2=lambda *a: calls.append(('up', *a)),
                            mxfp4_grouped_accum=lambda *a: calls.append(('down', *a)))
     weights = SimpleNamespace(residency=tier)
@@ -247,7 +247,7 @@ def test_failed_promotion_disables_the_shared_pool():
     tier.caches = {3: (0, src), 4: (8, src)}
     weights = SimpleNamespace(ptr=lambda key: 42)
 
-    def fail(*args):
+    def fail(*args, **_):
         raise RuntimeError('copy launch failed')
 
     glue = SimpleNamespace(stream=0, promote_experts=fail)
@@ -264,10 +264,10 @@ def test_sorted_batches_cover_pooled_and_host_experts():
     weights = SimpleNamespace(ptr=lambda key: 42)
     calls = []
     glue = SimpleNamespace(stream=0, split_chunks=lambda *a: calls.append(a))
-    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((42,) * 4, 10),)
+    assert list(tier.sorted_banks(weights, 4, ws, 7, glue)) == [((42,) * 4, 10)]
     tier.caches, tier.state, tier.pool = {4: (8, (1, 2, 3, 4))}, 100, (5, 6, 7, 8)
     tier._pool_valid = True
-    assert tier.sorted_banks(weights, 4, ws, 7, glue) == (((5, 6, 7, 8), 12), ((42,) * 4, 13))
+    assert list(tier.sorted_banks(weights, 4, ws, 7, glue)) == [((5, 6, 7, 8), 12), ((42,) * 4, 13)]
     assert calls == [(10, 11, 100 + 4 * 9, 12, 13, 7)]
 
 
@@ -376,7 +376,7 @@ def test_demotion_does_not_revive_an_invalidated_promotion_pool():
     tier.experts = 2
     tier._next_cache_base = 2
 
-    def fail(*args):
+    def fail(*args, **_):
         raise RuntimeError('copy launch failed')
 
     glue = SimpleNamespace(stream=0, promote_experts=fail)

@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import ctypes
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
 
 from hipengine.core.runtime import MemcpyKind
+from hipengine.kernels.host_x86.mxfp4_experts import (
+    MAIL_TOKENS, HostExperts, flip_down, mail_bytes, supports_experts,
+)
 
 # Experts one promotion can hold at once (NEMO_POOL_PAIRS in nemochonk.hip).
 MAX_POOL_PAIRS = 256
+# A prompt streams the experts it misses through borrowed slots, in parts that
+# are copied and read in turn.
+STAGE_BATCH = 64
+STAGE_PARTS = 4
+# Small batches leave missing experts to the CPU, and a block gives at most
+# PROMOTE_MOST of them a slot each time it runs. An expert's heat grows by one
+# with each use and keeps HEAT_KEEP of itself from pass to pass. It takes the
+# slot of a colder one if it exceeds PROMOTE_MARGIN times that heat plus
+# PROMOTE_FLOOR.
+PROMOTE_MOST = 2
+HEAT_KEEP = 0.97
+PROMOTE_MARGIN = 1.1
+PROMOTE_FLOOR = 1.5
 # Host memory left for the page cache, the process and everything else.
 _HOST_MARGIN = 8 << 30
 
@@ -72,6 +94,56 @@ def plan_runtime(*, context: int, slots: int, target_page: int, draft_page: int,
     return RuntimePlan(reserve, target, draft)
 
 
+@dataclass
+class _StagedPrompt:
+    """Copies of one prompt batch."""
+
+    lookup: np.ndarray  # slot + 1 of every expert, 0 for those to copy
+    ring: np.ndarray  # slots that carry them
+    parts: list[tuple[int, ...]] = field(default_factory=list)  # source bank of each part, in order
+    by_block: dict[int, range] = field(default_factory=dict)
+    sent: int = 0
+    read: int = 0
+
+
+@dataclass(frozen=True)
+class _CpuShare:
+    """What ties a block's GPU kernels to the experts the CPU computes for it."""
+
+    bank: tuple[int, ...]
+    mail: int
+    sequence: int
+
+
+class _CpuExperts:
+    """The CPU's side of the pool: its threads, and one mailbox for each block."""
+
+    def __init__(self, residency: ExpertResidency, blocks: list[int], spec, activation: np.ndarray) -> None:
+        runtime = self.runtime = residency.runtime
+        latent, top_k = spec.expert_latent_dim, spec.num_experts_per_tok
+        self.latent, self.top_k = latent, top_k
+        self.index = {block: i for i, block in enumerate(blocks)}
+        self.stride = -(-mail_bytes(latent, top_k) // 4096) * 4096
+        size = self.stride * len(blocks)
+        self.host, self.device = residency.mapped_both(size, coherent=True)
+        ctypes.memset(self.host, 0, size)
+        # A kernel that waited in vain sets the third word of its mail.
+        self.failed = np.ndarray((len(blocks),), np.uint32, (ctypes.c_char * size).from_address(self.host),
+                                 offset=8, strides=(self.stride,))
+        self.engine = HostExperts(latent=latent, hidden=spec.expert_hidden_dim, top_k=top_k, activation=activation)
+        # Per block: its copies are chosen, and have landed.
+        self.events = [(runtime.event_create(), runtime.event_create()) for _ in blocks]
+        self.sequence = 0
+        self.last_copy: int | None = None
+        self.copied: set[int] = set()
+
+    def close(self) -> None:
+        self.engine.close()
+        for pair in self.events:
+            for event in pair:
+                self.runtime.event_destroy(event)
+
+
 class ExpertResidency:
     """Whole banks on the device, plus one pool of slots shared by the spilled ones."""
 
@@ -93,11 +165,21 @@ class ExpertResidency:
         self._all_blocks: list[int] = []
         self.experts = 0
         self._next_cache_base = 0
+        self._stage_batch = 0
+        self._stage_tables = 0
+        # Copy stream with its launcher, and two events per part: copied, read.
+        self._stage_link: tuple[Any, list[int], list[int]] | None = None
+        self._staged: _StagedPrompt | None = None
+        # While set, second matrices in host memory lie in the CPU's column layout.
+        self.cpu: _CpuExperts | None = None
+        self._cpu_copies = 0
+        self._host_of: dict[int, int] = {}
 
     @staticmethod
     def _state_bytes(keys: int, slots: int) -> int:
-        # Clock, lookup, owner and last use of each slot, misses of one batch.
-        return 4 * (1 + keys + 2 * slots + MAX_POOL_PAIRS)
+        # Clock, lookup, owner and last use of each slot, misses of one batch,
+        # heat of each expert and when it was last brought up to date.
+        return 4 * (1 + 3 * keys + 2 * slots + MAX_POOL_PAIRS)
 
     def plan(self, blocks: list[int], *, bank_bytes: int, budget: int,
              experts: int = 0, top_k: int = 1, host_budget: int | None = None) -> None:
@@ -152,7 +234,193 @@ class ExpertResidency:
         for i, block in enumerate(sorted(self.cold)):
             self.caches[block] = i * experts, self.original(weights, block)
         self._next_cache_base = len(self.cold) * experts
+        self._stage_batch = min(STAGE_BATCH, slots // (4 * STAGE_PARTS))
+        if self._stage_batch >= 8:
+            self._stage_tables = weights.allocator.alloc(
+                len(self._all_blocks or self.cold) * -(-experts // self._stage_batch) * self._stage_row * 4)
         self._pool_valid = True
+        self._attach_cpu(weights)
+
+    def _attach_cpu(self, weights) -> None:
+        """Let the CPU compute experts that are not in the pool."""
+        spec = weights.spec
+        latent, hidden = spec.expert_latent_dim, spec.expert_hidden_dim
+        if not self._stage_tables or not supports_experts(latent, hidden, spec.num_experts_per_tok):
+            return
+        from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+
+        activation = np.empty(1 << 16, np.uint16)
+        table = weights.allocator.alloc(activation.nbytes)
+        NemochonkGlue(weights.target_arch, runtime=self.runtime).init_moe_activation(
+            table, float(spec.activation_clamp_scale))
+        self.runtime.memcpy(activation.ctypes.data, table, activation.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        weights.allocator.free(table)
+        blocks = self._all_blocks or sorted(self.cold)
+        self._cpu_copies = weights.allocator.alloc(len(blocks) * 2 * PROMOTE_MOST * 4)
+        self._shape = self.experts, latent, hidden
+        for _, source in self.caches.values():
+            self._flip(source, pack=True)
+        self.cpu = _CpuExperts(self, blocks, spec, activation)
+
+    def _flip(self, bank: tuple[int, ...], *, pack: bool) -> None:
+        flip_down(self._host_of[bank[2]], *self._shape, pack=pack)
+
+    def _invalidate(self) -> None:
+        """Stop using the pool. Kernels read the banks in host memory again."""
+        self._pool_valid = False
+        if self.cpu is not None:
+            self.runtime.device_synchronize()
+            self.cpu.close()
+            self.cpu = None
+            for _, source in self.caches.values():
+                self._flip(source, pack=False)
+        self.caches.clear()
+
+    def share(self, block: int, ws, tokens: int, glue) -> _CpuShare | None:
+        """Split a small batch's experts between the pool and the CPU.
+
+        ``router_ids`` become slots, or -1 for an expert whose sums the CPU
+        writes. The kernels skip those, and ``join_experts`` adds them up.
+        Returns None if this batch has to bring its experts into the pool.
+        """
+        cpu, cache = self.cpu, self.caches.get(block)
+        if cpu is None or cache is None or tokens > MAIL_TOKENS:
+            return None
+        if cpu.failed.any():
+            raise RuntimeError("the CPU did not deliver an expert in time, so the last output is wrong")
+        self.finish_prompt()
+        runtime, (base, source) = self.runtime, cache
+        link = self._link(glue)
+        index = cpu.index[block]
+        chosen, landed = cpu.events[index]
+        if block in cpu.copied:
+            runtime.stream_wait_event(glue.stream, landed)
+        cpu.sequence += 1
+        mail, copies = index * cpu.stride, self._cpu_copies + index * 2 * PROMOTE_MOST * 4
+        try:
+            glue.split_routes(
+                ws["router_ids"], ws["router_weights"], ws["routed_in"], self.state, cpu.device + mail, copies,
+                keys=self.keys, slots=self.slots, pairs=tokens * cpu.top_k, tokens=tokens, width=cpu.latent,
+                experts=self.experts, base=base, most=PROMOTE_MOST, sequence=cpu.sequence,
+                cooling=-math.log(HEAT_KEEP) / len(self.caches), margin=PROMOTE_MARGIN, floor=PROMOTE_FLOOR,
+            )
+            cpu.engine.submit(cpu.host + mail, tuple(self._host_of[part] for part in source), cpu.sequence, tokens)
+            runtime.event_record(chosen, glue.stream)
+            runtime.stream_wait_event(link.stream, chosen)
+            link.copy_experts(copies, copies + PROMOTE_MOST * 4, source, self.pool[0], self.slots,
+                              PROMOTE_MOST, self.vectors, columns=True)
+            runtime.event_record(landed, link.stream)
+        except BaseException:
+            self._invalidate()
+            raise
+        cpu.copied.add(block)
+        cpu.last_copy = landed
+        return _CpuShare(self.pool, cpu.device + mail, cpu.sequence)
+
+    def _settle(self, glue) -> None:
+        """Let the copies ``share`` started land before something else uses the pool."""
+        if self.cpu is not None and self.cpu.copied:
+            self.runtime.stream_wait_event(glue.stream, self.cpu.last_copy)
+            glue.settle_lookup(self.state, self.keys)
+            self.cpu.copied.clear()
+
+    def _link(self, glue):
+        """Kernel launcher on the stream that copies experts beside the computation."""
+        if self._stage_link is None:
+            create = self.runtime.event_create
+            self._stage_link = (
+                type(glue)(glue.target_arch, stream=self.runtime.stream_create(), library=glue.library,
+                           runtime=self.runtime),
+                [create() for _ in range(STAGE_PARTS)], [create() for _ in range(STAGE_PARTS)])
+        return self._stage_link[0]
+
+    @property
+    def _stage_row(self) -> int:
+        # Slot + 1 of each expert, then the slots and the experts to copy.
+        return self.experts + 2 * self._stage_batch
+
+    def begin_prompt(self, glue) -> None:
+        """Get ready to copy the experts that each block of a large batch misses.
+
+        Reading mapped weights inside the expert kernels sends them over the
+        link once per chunk of rows and holds waves while it does. Here every
+        missing expert crosses once, beside the computation. The coldest slots
+        of the pool carry them and are empty afterwards.
+        """
+        self.finish_prompt()
+        if not self._pool_valid or not self._stage_tables:
+            return
+        self._settle(glue)
+        keys, slots, count = self.keys, self.slots, STAGE_PARTS * self._stage_batch
+        state = np.empty(self._state_bytes(keys, slots) // 4, np.int32)
+        self.runtime.stream_synchronize(glue.stream)
+        self.runtime.memcpy(state.ctypes.data, self.state, state.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        lookup, owner, stamp = np.split(state[1:1 + keys + 2 * slots], (keys, keys + slots))
+        heat, heated = np.split(state[1 + keys + 2 * slots + MAX_POOL_PAIRS:], 2)
+        age = (state[0] - stamp).astype(np.uint32).astype(np.float64)
+        warmth = np.zeros(slots)
+        if self.cpu is not None:
+            passes = (state[0] - heated).astype(np.uint32) / len(self.caches)
+            warmth = (heat.view(np.float32) * HEAT_KEEP ** passes)[owner - 1]
+        ring = np.lexsort((-age, warmth, owner > 0))[:count].astype(np.int32)
+        held = owner[ring]
+        lookup[held[held > 0] - 1] = 0
+        owner[ring] = 0
+        stamp[ring] = 0
+        # The slots have no owner before anything overwrites them.
+        self.runtime.memcpy(self.state, state.ctypes.data, 4 * (1 + keys + 2 * slots), MemcpyKind.HOST_TO_DEVICE)
+        self._link(glue)
+        self._staged = _StagedPrompt(lookup, ring)
+
+    def prepare_block(self, block: int, ids: int, pairs: int, glue) -> None:
+        """Start copying what ``block`` of a prompt misses, now that its routes are known."""
+        plan = self._staged
+        if plan is None or block in plan.by_block or block not in self.caches:
+            return
+        routes = np.empty(pairs, np.int32)
+        self.runtime.stream_synchronize(glue.stream)
+        self.runtime.memcpy(routes.ctypes.data, ids, routes.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        used = np.unique(routes)
+        experts, batch = self.experts, self._stage_batch
+        base, source = self.caches[block]
+        missing = used[plan.lookup[base + used] == 0]
+        first, rows = len(plan.parts), []
+        for start in range(0, len(missing), batch):
+            part = missing[start:start + batch]
+            at = (first + len(rows)) % STAGE_PARTS * batch
+            slots = plan.ring[at:at + len(part)]
+            row = np.full(self._stage_row, -1, np.int32)
+            row[:experts] = 0
+            row[part] = slots + 1
+            row[experts:experts + len(part)] = slots
+            row[experts + batch:experts + batch + len(part)] = part
+            rows.append(row)
+        plan.parts += [source] * len(rows)
+        plan.by_block[block] = range(first, len(plan.parts))
+        if rows:
+            table = np.stack(rows)
+            self.runtime.memcpy(self._stage_tables + first * self._stage_row * 4, table.ctypes.data, table.nbytes,
+                                MemcpyKind.HOST_TO_DEVICE)
+            self._send_parts()
+
+    def _send_parts(self) -> None:
+        """Queue every copy whose slots have a reader queued before it."""
+        plan, (link, copied, read) = self._staged, self._stage_link
+        while plan.sent < min(len(plan.parts), plan.read + STAGE_PARTS):
+            part, turn = plan.sent, plan.sent % STAGE_PARTS
+            plan.sent += 1
+            if part >= STAGE_PARTS:
+                self.runtime.stream_wait_event(link.stream, read[turn])
+            row = self._stage_tables + part * self._stage_row * 4 + self.experts * 4
+            link.copy_experts(row, row + self._stage_batch * 4, plan.parts[part], self.pool[0],
+                              self.slots, self._stage_batch, self.vectors, columns=self.cpu is not None)
+            self.runtime.event_record(copied[turn], link.stream)
+
+    def finish_prompt(self) -> None:
+        """Forget a prompt's plan. Copies nobody read must land before their slots are used again."""
+        plan, self._staged = self._staged, None
+        if plan is not None and plan.read < plan.sent:
+            self.runtime.stream_synchronize(self._stage_link[0].stream)
 
     @staticmethod
     def original(weights, block):
@@ -167,39 +435,62 @@ class ExpertResidency:
         cache = self.caches.get(block)
         if not self._pool_valid or cache is None or pairs > self.limit:
             return self.original(weights, block)
+        self.finish_prompt()
+        self._settle(glue)
         base, source = cache
         # One stream uses the pool at a time: a caller off stream zero orders
         # itself against it. Never expose remapped IDs without the matching
         # copy or reuse potentially partial metadata.
         try:
             glue.promote_experts(ids, self.state, source, self.pool[0], self.keys, self.slots,
-                                 pairs, self.vectors, base)
+                                 pairs, self.vectors, base, columns=self.cpu is not None)
         except BaseException:
-            self._pool_valid = False
-            self.caches.clear()
+            self._invalidate()
             raise
         return self.pool
 
-    def sorted_banks(self, weights, block, ws, max_chunks, glue):
-        """(bank, chunk experts) pairs that together cover a batch sorted by expert."""
-        original = self.original(weights, block), ws['chunk_expert']
+    def sorted_banks(self, weights, block, ws, max_chunks, glue) -> Iterator[tuple[tuple[int, ...], int]]:
+        """Yield (bank, chunk experts) that together cover a batch sorted by expert.
+
+        Launch everything that reads a bank before asking for the next one.
+        """
         cache = self.caches.get(block)
-        if not self._pool_valid or cache is None or glue.stream:
-            return (original,)
+        if not self._pool_valid or cache is None:
+            yield self.original(weights, block), ws['chunk_expert']
+            return
+        plan = self._staged
+        staged = None if plan is None else plan.by_block.get(block)
         glue.split_chunks(ws['chunk_expert'], ws['chunk_count'], self.state + 4 * (1 + cache[0]),
                           ws['chunk_pooled'], ws['chunk_host'], max_chunks)
-        return (self.pool, ws['chunk_pooled']), (original[0], ws['chunk_host'])
+        yield self.pool, ws['chunk_pooled']
+        if staged is None:
+            if self.cpu is not None:
+                raise RuntimeError(f"block {block} of a prompt has no plan for its missing experts")
+            yield self.original(weights, block), ws['chunk_host']
+            return
+        _, copied, read = self._stage_link
+        for part in staged:
+            glue.split_chunks(ws['chunk_expert'], ws['chunk_count'],
+                              self._stage_tables + part * self._stage_row * 4,
+                              ws['chunk_pooled'], ws['chunk_host'], max_chunks)
+            self.runtime.stream_wait_event(glue.stream, copied[part % STAGE_PARTS])
+            yield self.pool, ws['chunk_pooled']
+            self.runtime.event_record(read[part % STAGE_PARTS], glue.stream)
+            plan.read = part + 1
+            self._send_parts()
 
     @property
     def mapped_bytes(self) -> int:
         return self._owner_bytes
 
-    def mapped_both(self, size: int) -> tuple[int, int]:
+    def mapped_both(self, size: int, *, coherent: bool = False) -> tuple[int, int]:
         """Pin ``size`` bytes of host memory and return (host, device) pointers."""
-        host = self.runtime.host_malloc(size)
+        host = self.runtime.host_malloc(size, coherent=True) if coherent else self.runtime.host_malloc(size)
         self._owners.append(host)
         self._owner_bytes += int(size)
-        return host, self.runtime.host_get_device_pointer(host)
+        device = self.runtime.host_get_device_pointer(host)
+        self._host_of[device] = host
+        return host, device
 
     def mapped(self, size: int) -> int:
         return self.mapped_both(size)[1]
@@ -258,7 +549,10 @@ class ExpertResidency:
         if self._pool_valid and self.pool and self.slots:
             base = self._next_cache_base
             self._next_cache_base += self.experts
-            self.caches[block] = (base, tuple(device for _host, device in placed))
+            bank = tuple(device for _host, device in placed)
+            if self.cpu is not None:
+                self._flip(bank, pack=True)
+            self.caches[block] = base, bank
         failures = []
         for source in sources:
             try:
@@ -276,7 +570,19 @@ class ExpertResidency:
     def close(self) -> None:
         if self._owners:
             self.runtime.stream_synchronize(0)
+        if self.cpu is not None:
+            self.runtime.device_synchronize()
+            self.cpu.close()
+            self.cpu = None
         self._pool_valid = False
+        self._staged = None
+        if self._stage_link is not None:
+            link, copied, read = self._stage_link
+            self._stage_link = None
+            self.runtime.stream_synchronize(link.stream)
+            for event in copied + read:
+                self.runtime.event_destroy(event)
+            self.runtime.stream_destroy(link.stream)
         self.caches.clear()
         self._hot_blocks.clear()
         while self._owners:

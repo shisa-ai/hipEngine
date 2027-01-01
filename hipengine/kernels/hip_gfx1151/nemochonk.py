@@ -413,11 +413,37 @@ class NemochonkGlue:
             (table, float(clamp_scale)),
         )
 
-    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base):
+    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base, columns=False):
         self._call(
             "hipengine_nemo_promote",
-            (_V,) * 7 + (_I,) * 5,
-            (ids, state, *source, dest, keys, slots, pairs, vectors, base),
+            (_V,) * 7 + (_I,) * 6,
+            (ids, state, *source, dest, keys, slots, pairs, vectors, base, int(columns)),
+        )
+
+    def copy_experts(self, slots_ptr, experts_ptr, source, dest, slots, pairs, vectors, columns=False):
+        self._call(
+            "hipengine_nemo_copy_experts",
+            (_V,) * 7 + (_I,) * 4,
+            (slots_ptr, experts_ptr, *source, dest, slots, pairs, vectors, int(columns)),
+        )
+
+    def split_routes(self, ids, weights, latent, state, mail, copies, *, keys, slots, pairs, tokens, width,
+                     experts, base, most, sequence, cooling, margin, floor):
+        self._call(
+            "hipengine_nemo_split_routes",
+            (_V,) * 6 + (_I,) * 9 + (_F,) * 3,
+            (ids, weights, latent, state, mail, copies, keys, slots, pairs, tokens, width, experts, base, most,
+             sequence, cooling, margin, floor),
+        )
+
+    def settle_lookup(self, state, keys):
+        self._call("hipengine_nemo_settle_lookup", (_V, _I), (state, keys))
+
+    def join_experts(self, accum, ids, mail, weight, out, tokens, top_k, width, sequence, eps):
+        self._call(
+            "hipengine_nemo_join_experts",
+            (_V,) * 5 + (_I,) * 4 + (_F,),
+            (accum, ids, mail, weight, out, tokens, top_k, width, sequence, eps),
         )
 
     def split_chunks(self, chunk_expert, chunk_count, lookup, pooled, host, max_chunks):

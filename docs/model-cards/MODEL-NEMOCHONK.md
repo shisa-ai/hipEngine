@@ -637,7 +637,14 @@ elementwise/normalization glue.
   expert banks exceed the device budget, the loader keeps the trunk, shared
   experts, draft head and early routed layers on the GPU. Later banks use
   pinned system RAM and share one pool of GPU slots for recently used
-  experts. Prompts read pooled experts from the GPU and the rest from RAM.
+  experts. Batches of up to eight tokens leave the other experts to the CPU
+  (AVX2), which gives the same bits as the GPU, while the hottest of them move
+  into the pool in the background. Larger batches copy each missing expert they
+  use into the pool once, beside the computation. Limited to 12 GiB of experts
+  on a W7900 with a PCIe 4.0 x8 link and a Ryzen 9 5950X (24 of 28 banks in
+  RAM, the shape of a 24 GB card), four chat prompts decode at 71.6 tok/s, and
+  at 81.6 to 87.1 tok/s with MTP. With every missing expert copied first it was
+  48.8 and 44.3. An 8192-token prompt reads at 2768 tok/s, before 1587.
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for

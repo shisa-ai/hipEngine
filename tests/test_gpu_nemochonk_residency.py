@@ -206,3 +206,71 @@ def test_mapped_experts_match_resident(tmp_path, monkeypatch, params, branched):
     for cached in (False, True):
         for got, reference in zip(forward(True, cached), expected, strict=True):
             np.testing.assert_array_equal(got, reference)
+
+
+@pytest.mark.parametrize('cpu', [False, True])
+def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu):
+    """The same bits wherever an expert runs: resident, pooled, on the CPU, or streamed ahead of a prompt."""
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.kernels.host_x86.mxfp4_experts import supports_experts
+    from hipengine.loading.nemochonk import load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime import nemochonk_residency as residency
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner, NemochonkDeviceWeights
+
+    arch = hip_target_arch_for_backend(resolve_backend('auto'))
+    if arch not in ('gfx1100', 'gfx1151'):
+        pytest.skip('requires a supported Radeon')
+    path, _, _ = write_tiny_nemochonk_checkpoint(tmp_path / 'model', params=tiny_params(
+        pattern='ME*EME', num_experts=128, experts_per_tok=10, dim=256, expert_latent_dim=128, expert_hidden_dim=256))
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    if not cpu:
+        monkeypatch.setattr(residency, 'supports_experts', lambda *_: False)
+    elif not supports_experts(128, 256, spec.num_experts_per_tok):
+        pytest.skip('requires AVX2')
+    sent, ran = [], []
+
+    def forward(spill):
+        weights = NemochonkDeviceWeights(spec, index, target_arch=arch, use_w8_trunk=True, use_lowp_trunk=True)
+        tier = weights.residency
+        try:
+            assert bool(tier._stage_tables) == spill and bool(tier.cpu) == (spill and cpu)
+            runner = NemochonkDeviceRunner(spec, weights, context_length=256)
+            try:
+                results = []
+                for step, (rows, start) in enumerate((
+                        (1, 1), (80, 2), (2, 3), (200, 1), (20, 4), (200, 7), *((1, i) for i in range(9)), (65, 2),
+                        *((n, 5 * n) for n in range(1, 9)), (100, 3), (1, 1))):
+                    runner.reset()
+                    results.append(runner.forward(list(range(start, start + rows))).copy())
+                    if tier._staged:
+                        sent.append(tier._staged.sent)
+                    if spill and step == 12:
+                        assert tier.demote(weights, tier.next_hot_block())
+                    if spill and step == 20:
+                        ran.append(tier.cpu and tier.cpu.engine.stats())
+                        tier._invalidate()
+                return results
+            finally:
+                runner.close()
+        finally:
+            weights.free()
+
+    expected = forward(False)
+    plan = residency.ExpertResidency.plan
+
+    def spill_all(self, blocks, *, budget, bank_bytes, host_budget, **kwargs):
+        plan(self, blocks, bank_bytes=bank_bytes, budget=int(bank_bytes * 2.4), host_budget=2 * bank_bytes, **kwargs)
+        assert self.next_hot_block() is not None and self.cold
+
+    monkeypatch.setattr(residency.ExpertResidency, 'plan', spill_all)
+    for got, reference in zip(forward(True), expected, strict=True):
+        np.testing.assert_array_equal(got, reference)
+    assert max(sent) > 2 * residency.STAGE_PARTS  # the slots went around
+    if cpu:
+        assert ran[0]['experts'] > 50 and not ran[0]['failures']

@@ -4387,6 +4387,7 @@ __global__ void nemochonk_mxfp4_grouped_relu2_1row_kernel(
   const int t = blockIdx.z;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
+  if (expert < 0) return;  // computed on the CPU
   float acc = 0.0f;
   if (row < n) {
     acc = mxfp4_lane_row_dot_packed(
@@ -4551,6 +4552,7 @@ __global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_relu2_kernel(
   const int c = blockIdx.y;
   if (c >= pairs) return;
   const int expert = selected[c];
+  if (expert < 0) return;  // computed on the CPU
   // Rows sharing an expert run in groups of kDedupRows; the first pair of
   // each group owns it.
   int rank = 0;
@@ -4578,6 +4580,7 @@ __global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_accum_kernel(
   const int c = blockIdx.y;
   if (c >= pairs) return;
   const int expert = selected[c];
+  if (expert < 0) return;  // computed on the CPU
   // Rows sharing an expert run in groups of kDedupRows; the first pair of
   // each group owns it.
   int rank = 0;
@@ -4610,6 +4613,7 @@ __global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(
   const int t = blockIdx.z;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
+  if (expert < 0) return;  // computed on the CPU
   float acc = 0.0f;
   if (row < n) {
     acc = mxfp4_lane_row_dot_packed(
@@ -5613,7 +5617,8 @@ extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
 // Every spilled bank shares one pool of slots. Cache metadata and copies are
 // ordered with the expert readers on the same stream.
 //   state: clock, lookup[keys] (slot + 1), owner[slots] (key + 1), stamp[slots],
-//          misses[NEMO_POOL_PAIRS]
+//          misses[NEMO_POOL_PAIRS], heat[keys] (FP32), heated[keys] (clock)
+// A lookup below zero names a slot whose weights are still on their way.
 // A thread proposes the least recently used slot among those congruent to its
 // index, and the oldest proposals are evicted. Slots this batch uses are never
 // proposed. With pairs <= min(NEMO_POOL_PAIRS, slots) enough threads always
@@ -5703,42 +5708,276 @@ __global__ void nemo_split_chunks_kernel(const int* chunk_expert, const int* chu
 // and take their slots from work running beside the copy.
 constexpr int kNemoCopyGroups = 4;
 
+// `columns`: the second matrices lie in the order of the CPU's kernels,
+// [strip][part of 128 rows][column][64 bytes]. Row 64 m + 8 j + i of a part is
+// nibble j of 32-bit word i of half m (kernels/host_x86/mxfp4_experts.cpp).
+// The slots keep [strip][row][16 bytes].
 __global__ void nemo_promote_experts(const int* ids, const int* misses,
     const uint4* w1, const uint4* s1, const uint4* w2, const uint4* s2,
-    uint4* dest, int slots, int vectors, int pairs) {
+    uint4* dest, int slots, int vectors, int pairs, int columns) {
+  __shared__ uint32_t block[2][512];
   const int scales = vectors / 16;
   const int64_t plane = static_cast<int64_t>(vectors + scales) * slots;
   const int64_t weights = static_cast<int64_t>(vectors) * slots;
+  const int half = threadIdx.x >> 7, r = threadIdx.x & 127;
   for (int pair = 0; pair < pairs; ++pair) {
     const int src = misses[pair];
     if (src < 0) continue;
     const int dst = ids[pair];
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
+    for (int g = blockIdx.x * 256; g < vectors; g += gridDim.x * 256) {
+      const int i = g + threadIdx.x;
+      if (i >= vectors) break;  // never with columns
       const int64_t from = static_cast<int64_t>(src) * vectors + i;
       const int64_t to = static_cast<int64_t>(dst) * vectors + i;
+      const uint4 second = w2[from];
       dest[to] = w1[from];
-      dest[plane + to] = w2[from];
       if (i < scales) {
         dest[weights + dst * scales + i] = s1[src * scales + i];
         dest[plane + weights + dst * scales + i] = s2[src * scales + i];
       }
+      if (!columns) {
+        dest[plane + to] = second;
+        continue;
+      }
+      __builtin_memcpy(&block[half][r * 4], &second, 16);
+      __syncthreads();
+      const int word = (r >> 6) * 8 + (r & 7), shift = (r >> 3 & 7) * 4;
+      uint32_t out[4] = {};
+#pragma unroll
+      for (int c = 0; c < 32; ++c) out[c >> 3] |= (block[half][c * 16 + word] >> shift & 15u) << ((c & 7) * 4);
+      dest[plane + to] = make_uint4(out[0], out[1], out[2], out[3]);
+      __syncthreads();
     }
   }
 }
 
 extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
     const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
-    int keys, int slots, int pairs, int vectors, int base, hipStream_t stream) {
+    int keys, int slots, int pairs, int vectors, int base, int columns, hipStream_t stream) {
   const int words = (slots + 31) / 32;
   if (!ids || !state || !w1 || !s1 || !w2 || !s2 || !dest || pairs < 1 ||
       pairs > slots || pairs > NEMO_POOL_PAIRS || base < 0 || base >= keys ||
-      words > 4096 || vectors <= 0 || vectors % 16) return hipErrorInvalidValue;
+      words > 4096 || vectors <= 0 || vectors % (columns ? 256 : 16)) return hipErrorInvalidValue;
   nemo_route_pool<<<1, NEMO_POOL_PAIRS, words * sizeof(uint32_t), stream>>>(
       ids, state, keys, slots, pairs, base);
   hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
   nemo_promote_experts<<<kNemoCopyGroups, 256, 0, stream>>>(
-      ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors, pairs);
+      ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors, pairs, columns);
+  return hipGetLastError();
+}
+
+// Mailbox of one block, in coherent host memory. Layout shared with
+// kernels/host_x86/mxfp4_experts.cpp: then BF16 latent rows, then FP32 sums.
+constexpr int kNemoMailTokens = 8, kNemoMailPairs = kNemoMailTokens * 16;
+struct NemoMail {
+  uint32_t ready, answered, failed, unused[13];
+  int expert[kNemoMailPairs];
+  float weight[kNemoMailPairs];
+};
+
+// Send a small batch's experts to where their weights are. Those with a slot
+// get it in `ids`, the others -1 and a place in the mail. Up to `most` of the
+// hottest missing ones are given the slots of colder experts: `copies` lists
+// slots, then experts, for a copy beside the next blocks. Until this block
+// runs again they count as missing.
+__global__ void __launch_bounds__(256) nemo_split_routes(
+    int* ids, const float* route_weight, const uint16_t* latent, int* state, NemoMail* mail, int* copies,
+    int keys, int slots, int pairs, int tokens, int width, int experts, int base, int most,
+    uint32_t sequence, float cooling, float margin, float floor) {
+  __shared__ int id[256], slot[256], miss[256], victim[256];
+  __shared__ float warm[256], cold[256];
+  extern __shared__ uint32_t used[];
+  const int t = threadIdx.x;
+  const uint32_t clock = static_cast<uint32_t>(state[0]) + 1;
+  int* lookup = state + 1;
+  int* owner = lookup + keys;
+  uint32_t* stamp = reinterpret_cast<uint32_t*>(owner + slots);
+  float* heat = reinterpret_cast<float*>(owner + 2 * slots + NEMO_POOL_PAIRS);
+  uint32_t* heated = reinterpret_cast<uint32_t*>(heat + keys);
+  auto warmth = [&](int key) {
+    return heat[key] * __expf(-cooling * static_cast<float>(clock - heated[key]));
+  };
+  // The copies of this block's last turn have landed.
+  for (int i = t; i < experts; i += 256) {
+    const int l = lookup[base + i];
+    if (l < 0) lookup[base + i] = -l;
+  }
+  for (int i = t; i < (slots + 31) / 32; i += 256) used[i] = 0;
+  id[t] = t < pairs ? ids[t] : -1;
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __syncthreads();
+  int first = t;
+  for (int j = 0; j < t && t < pairs; ++j) {
+    if (id[j] == id[t]) { first = j; break; }
+  }
+  const bool leads = t < pairs && first == t;
+  const int found = leads ? lookup[base + id[t]] : 0;
+  float mine = -1.0f;
+  if (leads) {
+    const int key = base + id[t];
+    mine = warmth(key) + 1.0f;
+    heat[key] = mine;
+    heated[key] = clock;
+  }
+  if (found > 0) {
+    stamp[found - 1] = clock;
+    atomicOr(&used[(found - 1) >> 5], 1u << ((found - 1) & 31));
+  }
+  slot[t] = found;
+  miss[t] = leads && found <= 0;
+  warm[t] = miss[t] ? mine : -1.0f;
+  __syncthreads();
+  if (most > 0) {
+    // Each thread offers its coldest slot, and the coldest offers are taken.
+    float least = INFINITY;
+    int candidate = -1;
+    for (int i = t; i < slots; i += 256) {
+      if ((used[i >> 5] >> (i & 31)) & 1u) continue;
+      const int key = owner[i] - 1;
+      if (key >= 0 && lookup[key] < 0) continue;  // still being filled
+      const float h = key < 0 ? -1.0f : warmth(key);
+      if (h < least) { least = h; candidate = i; }
+    }
+    cold[t] = least;
+    victim[t] = candidate;
+    __syncthreads();
+    int wanted = 0, offered = 0;
+    for (int j = 0; j < 256; ++j) {
+      wanted += warm[j] > warm[t] || (warm[j] == warm[t] && j < t);
+      offered += cold[j] < cold[t] || (cold[j] == cold[t] && j < t);
+    }
+    __shared__ int by_cold[16], by_warm[16];
+    if (wanted < most) by_warm[wanted] = miss[t] ? t : -1;
+    if (offered < most) by_cold[offered] = candidate < 0 ? -1 : t;
+    __syncthreads();
+    if (t < most) {
+      const int w = by_warm[t], c = by_cold[t];
+      int to = -1, from = -1;
+      if (w >= 0 && c >= 0 && (cold[c] < 0.0f || warm[w] > margin * cold[c] + floor)) {
+        const int key = base + id[w];
+        to = victim[c];
+        from = id[w];
+        if (owner[to]) lookup[owner[to] - 1] = 0;
+        owner[to] = key + 1;
+        stamp[to] = clock;
+        lookup[key] = -(to + 1);
+      }
+      copies[t] = to;
+      copies[most + t] = from;
+    }
+  }
+  if (t < pairs) {
+    const int at = slot[first] > 0 ? slot[first] - 1 : -1;
+    ids[t] = at;
+    mail->expert[t] = at < 0 ? id[t] : -1;
+    mail->weight[t] = route_weight[t];
+  }
+  const uint4* rows = reinterpret_cast<const uint4*>(latent);
+  uint4* to = reinterpret_cast<uint4*>(mail + 1);
+  for (int i = t; i < tokens * width / 8; i += 256) to[i] = rows[i];
+  // Every wave's own writes have to arrive before the number that announces them.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __syncthreads();
+  if (t == 0) {
+    state[0] = static_cast<int>(clock);
+    __atomic_store_n(&mail->ready, sequence, __ATOMIC_RELEASE);
+  }
+}
+
+// The copies of every block have landed: readers that do not know about them may follow.
+__global__ void nemo_settle_lookup(int* state, int keys) {
+  for (int i = blockIdx.x * 256 + threadIdx.x; i < keys; i += gridDim.x * 256)
+    if (state[1 + i] < 0) state[1 + i] = -state[1 + i];
+}
+
+// nemochonk_grouped_reduce_rms_norm_bf16_kernel for sums that come from both
+// processors, added in the same order.
+__global__ void __launch_bounds__(256) nemo_join_experts(
+    const float* accum, const int* ids, NemoMail* mail, const float* weight, uint16_t* out,
+    int top_k, int width, uint32_t sequence, float eps) {
+  __shared__ float partial[33];
+  const int token = blockIdx.x, t = threadIdx.x;
+  ids += token * top_k;
+  const int64_t base = static_cast<int64_t>(token) * top_k * width;
+  bool waits = false;
+  for (int s = 0; s < top_k; ++s) waits |= ids[s] < 0;
+  float here[4][16];
+  int n = 0;
+  for (int d = t; d < width; d += 256, ++n)
+#pragma unroll
+    for (int s = 0; s < 16; ++s) here[n][s] = s < top_k && ids[s] >= 0 ? accum[base + static_cast<int64_t>(s) * width + d] : 0.0f;
+  if (waits) {
+    if (t == 0) {
+      // An answer takes well under a millisecond. Give up before the driver would.
+      const auto start = wall_clock64();
+      while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
+        if (wall_clock64() - start > 150000000ll) {  // 1.5 s at 100 MHz
+          __atomic_store_n(&mail->failed, 1u, __ATOMIC_RELEASE);
+          break;
+        }
+      }
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const float* sums = reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(mail + 1) + static_cast<int64_t>(kNemoMailTokens) * width * 2) + base;
+    n = 0;
+    for (int d = t; d < width; d += 256, ++n)
+      for (int s = 0; s < top_k; ++s)
+        if (ids[s] < 0) here[n][s] = sums[static_cast<int64_t>(s) * width + d];
+  }
+  float vals[4], squares = 0.0f;
+  n = 0;
+  for (int d = t; d < width; d += 256, ++n) {
+    float sum = 0.0f;
+    for (int s = 0; s < top_k; ++s) sum += here[n][s];
+    vals[n] = bf16_round(sum);
+  }
+  n = 0;
+  for (int d = t; d < width; d += 256, ++n) squares += vals[n] * vals[n];
+  const float inv = rsqrtf(block_sum(squares, partial) / static_cast<float>(width) + eps);
+  n = 0;
+  for (int d = t; d < width; d += 256, ++n)
+    out[static_cast<int64_t>(token) * width + d] = f32_to_bf16(vals[n] * inv * weight[d]);
+}
+
+extern "C" int hipengine_nemo_split_routes(int* ids, const float* weights, const uint16_t* latent,
+    int* state, void* mail, int* copies, int keys, int slots, int pairs, int tokens, int width,
+    int experts, int base, int most, int sequence, float cooling, float margin, float floor, hipStream_t stream) {
+  const int words = (slots + 31) / 32;
+  if (!ids || !weights || !latent || !state || !mail || !copies || slots < 1 || pairs < 1 || pairs > kNemoMailPairs ||
+      tokens < 1 || tokens > kNemoMailTokens || width % 8 || experts < 1 || base < 0 || base + experts > keys ||
+      most < 0 || most > 16 || words > 4096) return hipErrorInvalidValue;
+  nemo_split_routes<<<1, 256, words * sizeof(uint32_t), stream>>>(
+      ids, weights, latent, state, static_cast<NemoMail*>(mail), copies, keys, slots, pairs, tokens, width,
+      experts, base, most, static_cast<uint32_t>(sequence), cooling, margin, floor);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_settle_lookup(int* state, int keys, hipStream_t stream) {
+  if (!state || keys < 1) return hipErrorInvalidValue;
+  nemo_settle_lookup<<<(keys + 255) / 256, 256, 0, stream>>>(state, keys);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_join_experts(const float* accum, const int* ids, void* mail,
+    const float* weight, uint16_t* out, int tokens, int top_k, int width, int sequence, float eps, hipStream_t stream) {
+  if (!accum || !ids || !mail || !weight || !out || tokens < 1 || tokens > kNemoMailTokens ||
+      top_k < 1 || top_k > 16 || width < 1 || width > 1024) return hipErrorInvalidValue;
+  nemo_join_experts<<<tokens, 256, 0, stream>>>(accum, ids, static_cast<NemoMail*>(mail), weight, out,
+      top_k, width, static_cast<uint32_t>(sequence), eps);
+  return hipGetLastError();
+}
+
+// Copy experts src[i] of a bank into slots dst[i], both below zero to skip.
+extern "C" int hipengine_nemo_copy_experts(const int* dst, const int* src, const uint4* w1,
+    const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
+    int slots, int pairs, int vectors, int columns, hipStream_t stream) {
+  if (!dst || !src || !w1 || !s1 || !w2 || !s2 || !dest || slots < 1 || pairs < 1 ||
+      pairs > slots || vectors <= 0 || vectors % (columns ? 256 : 16)) return hipErrorInvalidValue;
+  nemo_promote_experts<<<kNemoCopyGroups, 256, 0, stream>>>(
+      dst, src, w1, s1, w2, s2, dest, slots, vectors, pairs, columns);
   return hipGetLastError();
 }
 
