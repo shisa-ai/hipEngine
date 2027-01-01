@@ -7,7 +7,13 @@ import ctypes
 import numpy as np
 import pytest
 
-from tests._quantized_operator import assert_operator_error, quantized_rows, selected_product
+from tests._quantized_operator import (
+    assert_integer_projection,
+    assert_operator_error,
+    quantized_rows,
+    selected_product,
+    selected_q5_accumulators,
+)
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.core.specdec2_scope import (
     physical_exact_rowtiles_session,
@@ -3528,7 +3534,7 @@ def test_q6_t16_direct_pairreuse_matches_production_bits(t16_selected_library) -
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_t16_q4_direct_dual_q8_1_dp4a_matches_float_path_quality_gate(t16_selected_library) -> None:
+def test_t16_q4_direct_dual_dp4a_matches_quantized_inputs(t16_selected_library) -> None:
     x_rows, top_k = 4, 8
     rows = x_rows * top_k
     selected = (np.arange(rows, dtype=np.int64) * 5) % 4
@@ -3566,9 +3572,10 @@ def test_t16_q4_direct_dual_q8_1_dp4a_matches_float_path_quality_gate(t16_select
     inputs = _bf16_u16_to_f32(x_bf16)
     packed = quantized_rows(inputs, storage='q8_1', planes=1)
     for bank, ref_bits, dp4a_bits in ((qa, ref_a_bits, dp4a_a_bits), (qb, ref_b_bits, dp4a_b_bits)):
-        for operand, bits in ((inputs, ref_bits), (packed, dp4a_bits)):
-            expected = selected_product(operand, bank, selected, GGMLQuantizationType.Q4_K)
-            assert_operator_error(_bf16_u16_to_f32(bits), expected, bound=8e-3, bf16=True)
+        expected = selected_product(inputs, bank, selected, GGMLQuantizationType.Q4_K)
+        assert_operator_error(_bf16_u16_to_f32(ref_bits), expected, bound=8e-3, bf16=True)
+        quantized = selected_product(packed, bank, selected, GGMLQuantizationType.Q4_K)
+        assert_integer_projection(_bf16_u16_to_f32(dp4a_bits), quantized, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -3916,7 +3923,7 @@ def test_qmicro_q4_dense_dual_q8_1x2_interleaved_activations_bit_exact(
     ],
 )
 @pytest.mark.parametrize("threads", [32, 64, 128])
-def test_t16_qk_direct_selected_down_q8_1_dp4a_matches_float_path_quality_gate(
+def test_t16_q5_direct_selected_down_dp4a_matches_accumulator_store(
     name, builder, repack, fn_float, fn_dp4a, t16_selected_library, monkeypatch, threads
 ) -> None:
     x_rows, top_k = 4, 8
@@ -3946,9 +3953,17 @@ def test_t16_qk_direct_selected_down_q8_1_dp4a_matches_float_path_quality_gate(
 
     inputs = _bf16_u16_to_f32(x_bf16)
     packed = quantized_rows(inputs, storage='q8_1', planes=1)
-    for operand, bits in ((inputs, ref_bits), (packed, dp4a_bits)):
-        expected = selected_product(operand, qw, selected, GGMLQuantizationType[name])
-        assert_operator_error(_bf16_u16_to_f32(bits), expected, bound=8e-3, bf16=True)
+    expected = selected_product(inputs, qw, selected, GGMLQuantizationType[name])
+    assert_operator_error(_bf16_u16_to_f32(ref_bits), expected, bound=8e-3, bf16=True)
+
+    # A valid FP32 sum can straddle a BF16 midpoint. Check integer accuracy
+    # before the store, then require one consistent rounding schedule throughout.
+    exact = selected_product(packed, qw, selected, GGMLQuantizationType[name])
+    fused, split = selected_q5_accumulators(packed, qw, selected, threads=threads)
+    for accumulator in (fused, split):
+        assert_integer_projection(accumulator, exact)
+    if not np.array_equal(dp4a_bits, _f32_to_bf16_u16(fused)):
+        np.testing.assert_array_equal(dp4a_bits, _f32_to_bf16_u16(split))
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

@@ -115,6 +115,36 @@ def selected_product(x, weights, selected, quant, *, f16: bool = False) -> np.nd
     return out
 
 
+def selected_q5_accumulators(x, weights, selected, *, threads: int) -> tuple[np.ndarray, np.ndarray]:
+    """Model the T16 Q5 DP4A fixture's FP32 reduction before its only store.
+
+    The synthetic weights use binary scales. Each four-value dot is exact
+    in float64, including the stored Q8_1 scale. The compiler may contract
+    the scale multiply and lane accumulation. Return both whole schedules;
+    callers check each against the independent float64 matrix product.
+    """
+    assert threads in (32, 64, 128) and x.shape[1] == 512
+    selected = np.asarray(selected).reshape(-1)
+    assert len(selected) and len(selected) % len(x) == 0
+    assert np.all((selected >= 0) & (selected < len(weights)))
+    rows = np.repeat(np.arange(len(x)), len(selected) // len(x))
+    out = np.empty((2, len(selected), weights.shape[1]), dtype=np.float32)
+    for expert in np.unique(selected):
+        w = dequantize_gguf_data(weights[expert], GGMLQuantizationType.Q5_K).astype(np.float64)
+        for row in np.unique(rows[selected == expert]):
+            terms = (w * x[row]).reshape(len(w), -1, threads, 4).sum(axis=-1)
+            keep = (selected == expert) & (rows == row)
+            for index, dots in enumerate((terms, terms.astype(np.float32))):
+                lanes = np.zeros((len(w), threads), dtype=np.float32)
+                for group in dots.transpose(1, 0, 2):
+                    lanes += group
+                waves = lanes.reshape(len(w), -1, 32)
+                for offset in (16, 8, 4, 2, 1):
+                    waves[..., :offset] += waves[..., offset:2 * offset]
+                out[index, keep] = np.add.accumulate(waves[..., 0], axis=-1)[:, -1]
+    return out[0], out[1]
+
+
 def selected_ds4_reference(fixture, *, quant: str) -> np.ndarray:
     """Compute gate and up from raw weights for each compact expert interval."""
     from hipengine.quant.gguf_q4_k import pack_q8_1_mmq_ds4_from_bf16

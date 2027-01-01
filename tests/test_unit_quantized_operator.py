@@ -60,6 +60,27 @@ def test_selected_product_preserves_lane_order_and_expands_shared_inputs(f16):
         selected_product(x, raw, [1, 0, 1], qtype)
 
 
+@pytest.mark.parametrize('threads', [32, 64, 128])
+def test_selected_q5_accumulation_can_land_on_a_bf16_midpoint(threads):
+    from tests._quantized_operator import quantized_rows, selected_product, selected_q5_accumulators
+
+    # The first input and column 388 of the synthetic T16 down projection.
+    bits = np.random.default_rng(20260629).normal(0, 0.1, (1, 512)).astype(np.float32).view(np.uint32)
+    x = ((bits + 0x7FFF + ((bits >> 16) & 1)) & np.uint32(0xFFFF0000)).view(np.float32)
+    packed = quantized_rows(x, storage='q8_1', planes=1)
+    weights = make_q5_k_weight(389, 512)[-2:].reshape(2, 1, -1)
+    selected = np.array([1, 0])
+    exact = selected_product(packed, weights, selected, GGMLQuantizationType.Q5_K)
+    fused, split = selected_q5_accumulators(packed, weights, selected, threads=threads)
+    for accumulator in (fused, split):
+        assert_integer_projection(accumulator, exact)
+    if threads == 64:
+        assert fused[0, 0] == -15.46875 < exact[0, 0]
+        assert_integer_projection([[-15.5]], fused[:1], bf16=True)
+        with pytest.raises(AssertionError):
+            assert_integer_projection([[-15.5]], exact[:1], bf16=True)
+
+
 def test_projection_measures_math_instead_of_token_rank():
     reference = np.array([[1.0, 1.000001]], dtype=np.float64)
     assert_integer_projection(reference[:, ::-1], reference)
