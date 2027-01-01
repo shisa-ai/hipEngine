@@ -59,6 +59,45 @@ default. Measure `fast` explicitly, qualify a combined plan at the end of the
 batch, then confirm default dispatch. Shipping first and rolling back on a
 failed quality check would expose users to an unverified change.
 
+## Retest queue
+
+Start Laguna S 2.1 `UD-Q2_K_XL` on the W7900 with a fresh production trace.
+The [H8B packet](../../benchmarks/results/2026-08-03-gfx1100-laguna-q2-xl-scoped-activation-pack-reuse-production.json)
+measured **440.893 tok/s** on a fixed **512-token prompt**, not 4,096 input
+tokens. Context capacity was 4,096. Match the recorded input IDs, one HIP queue,
+BF16 KV and warmed resident weights. Exclude setup from both arms, record
+actual dispatch and time to first token, and recheck the public path.
+The older `laguna_prefill_profile.py` labels its input Q4_K_M, so do not use
+that label for the W7900 file. The [matched trace](../archive/LAGUNA-PARITY-STATUS.md#remaining-leverage-ranked)
+gives the starting order below. Rerank if today's trace differs.
+
+| Candidate and July packet | July natural-prompt prefill, control → candidate (tok/s) | August H8B excess kernel time vs llama.cpp | First check |
+| --- | ---: | ---: | --- |
+| [H1 Q5_K × Q8_1 matrix multiply](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-q5-k-source-mmq-rejected.json) | 151.252 → 203.862 | 172.115 ms | Include activation packing and reuse across all eight roles. Test the declared activation quantization against the matching reference. |
+| [H3 IQ3/IQ4 selected down](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-iq3-iq4-source-mmq-rejected.json) | 152.276 → 181.556 | 119.303 ms | Include the actual routed experts. Isolate IQ3 by leaving IQ4 exact. |
+| [H2 full-tile attention](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-source-flash-attention-rejected.json) | 152.087 → 156.219 | 93.837 ms | Use the finite whole-tile implementation, not the nonfinite stream trial. Check global and sliding-window layers with live KV spans. |
+| [H4 Q6_K F16 + rocBLAS](../../benchmarks/results/2026-07-30-gfx1100-laguna-q2-xl-q6-k-f16-rocblas-rejected.json) | 151.784 → 158.205 | 58.652 ms | Include dequantization, all six shapes, workspace peak and release. |
+
+These were wins against **July** controls, not against H8B. The August column
+is a component gap, not projected savings. The [old runtime paths were removed](LAGUNA-prefill.md#L3237).
+Check which primitives still exist before restoring any wiring. Test candidates
+separately. Before promotion, verify operator accuracy, gold-text likelihood,
+long history, task answers, repeatability and ownership on the actual plan.
+Do not infer quality from the old 576-row comparisons or sum the gains.
+
+Other candidates to check against today's selected routes:
+
+- **Qwen4Exp on gfx1151:** the [layer-2 grouped Q5_K trial](../../worklog/entries/20260831T060658.393488Z-lhl-qwen4exp-p1-layer2-reopened-535dc2.md)
+  won all 20 p512 pairs. The [old transition KL miss](../../worklog/entries/20260831T065604.250278Z-lhl-qwen4exp-layer2-profile-rejected-e7b66c.md)
+  warrants a model check, not a ban. Confirm this is not already the selected implementation.
+- **Glimmer on W7900:** test any surviving draft projection changes as a group
+  against the current incumbent. The [follow-up](#follow-up-review-and-checks)
+  rules out counting overlapping schedules as independent savings.
+- **Hy4 Flash on the ZBook:** first revisit [key-side projection](#where-a-different-decision-was-possible)
+  including expansion and memory. Keep known wrong-answer cases in the evaluation.
+- **Dense IQ and EVIE:** use the [route checks](#route-checks) and labeled
+  retrieval comparison below. Neither has an established production gain here.
+
 ## Other sources of friction
 
 | Finding at the audit revision | Decision and verification |
