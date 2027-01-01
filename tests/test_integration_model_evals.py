@@ -117,6 +117,31 @@ def test_disjoint_task_retest(service, tmp_path):
                              '--retest-reference', paths[3]]) == 2
 
 
+def test_final_frozen_task_sample(service, tmp_path):
+    paths = []
+    source = TASKS['math'].files[0].read_text().splitlines()
+    for i, prefix in enumerate(('', 'retest-', 'final-')):
+        sample = tmp_path / f'sample-{i}.jsonl'
+        sample.write_text('\n'.join(source[i * 2:i * 2 + 2]) + '\n')
+        for arm in ('candidate', 'reference'):
+            service.answer = _answer_correctly if i or arm == 'reference' else lambda body: (200, {}, 'length')
+            output = tmp_path / f'{arm}-{i}'
+            paths.extend([f'--{prefix}{arm}', str(output)])
+            assert model_evals.main(['run', '--model', 'fake', '--tasks', 'math', '--items', str(sample),
+                                     '--base-url', f'http://127.0.0.1:{service.server_port}/v1',
+                                     '--output', str(output)]) == 0
+    result = tmp_path / 'comparison.json'
+    assert model_evals.main(['compare', *paths[:8]]) == 3
+    assert model_evals.main(['compare', *paths[:-2]]) == 2
+    assert model_evals.main(['compare', *paths, '--output', str(result)]) == 1
+    assert json.loads(result.read_text())['tasks']['math']['items'] == 6
+    run = tmp_path / 'candidate-2' / 'run.json'
+    meta = json.loads(run.read_text())
+    meta['settings']['concurrency'] += 1
+    run.write_text(json.dumps(meta))
+    assert model_evals.main(['compare', *paths]) == 2
+
+
 def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path):
     failing = {item.messages[0]["content"] for item in runner.spaced(TASKS["math"].load(), 4)[:2]}
     service.answer = lambda body: ((500, {}, "") if body["messages"][0]["content"] in failing

@@ -295,13 +295,37 @@ def test_comparison_limit_on_both_sides(items, lost, passed):
     assert result["decision"] == ("pass" if passed else "unclear")
 
 
+def _arms(start, loss):
+    return tuple([_record(start + i, i >= n, request=str(start + i)) for i in range(40)]
+                 for n in (loss, -loss))
+
+
+@pytest.mark.parametrize("third,decision", [(-4, "pass"), (-1, "pass"), (0, "fail"), (2, "fail")])
+def test_final_sample_decides_on_all_items(third, decision):
+    result = report.compare(*_arms(0, 3), retest=_arms(40, 0), final=_arms(80, third))
+    math = result['tasks']['math']
+    assert math['net_loss'] == 3 + third and math['allowed_loss'] == 2
+    assert result['decision'] == decision and result['passed'] == (decision == 'pass')
+    assert len(math['samples']) == 3 and result['paired']['paired']['n'] == 120
+
+
+@pytest.mark.parametrize('second', [None, 2, -3])
+def test_final_sample_cannot_skip_retest_or_reopen_a_decision(second):
+    with pytest.raises(EvalError, match='unclear'):
+        report.compare(*_arms(0, 3), retest=_arms(40, second) if second is not None else None,
+                       final=_arms(80, -4))
+
+
+@pytest.mark.parametrize('start', [0, 40])
+def test_final_sample_must_be_independent_of_both_sets(start):
+    with pytest.raises(EvalError, match='disjoint'):
+        report.compare(*_arms(0, 3), retest=_arms(40, 0), final=_arms(start, -3))
+
+
 @pytest.mark.parametrize("first,second,decision", [(2, 2, "fail"), (2, -1, "pass"), (3, 0, "unclear"),
                                                    (0, 2, "unclear"), (2, 1, "unclear")])
 def test_compare_additional_items_counts_both_samples(first, second, decision):
-    def arms(start, loss):
-        return tuple([{**_record(start + i, i >= n), "request_sha256": str(start + i)} for i in range(40)]
-                     for n in (loss, -loss))
-    result = report.compare(*arms(0, first), retest=arms(40, second))
+    result = report.compare(*_arms(0, first), retest=_arms(40, second))
     assert result["tasks"]["math"]["net_loss"] == first + second
     assert result["decision"] == decision and result["passed"] == (decision == "pass")
     assert result["paired"]["paired"]["n"] == 80

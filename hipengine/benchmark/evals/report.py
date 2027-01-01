@@ -80,31 +80,44 @@ def _loss(rows: list[dict]) -> dict:
     return {'items': len(rows), 'net_loss': loss, 'allowed_loss': allowed_loss(len(rows))}
 
 
-def compare(candidate: Records, reference: Records, *, retest: tuple[Records, Records] | None = None) -> dict[str, Any]:
-    """One new sample may confirm a task loss. Never discard the first sample."""
+def _task_decision(samples: list[dict]) -> dict:
+    items = sum(s['items'] for s in samples)
+    loss = sum(s['net_loss'] for s in samples)
+    limit = allowed_loss(items)
+    decision = 'pass'
+    if loss > limit:
+        replicated = len(samples) == 2 and all(s['net_loss'] > s['allowed_loss'] for s in samples)
+        decision = 'fail' if replicated or len(samples) == 3 else 'unclear'
+    return {'items': items, 'net_loss': loss, 'allowed_loss': limit, 'samples': samples,
+            'decision': decision, 'passed': decision == 'pass'}
+
+
+def compare(candidate: Records, reference: Records, *, retest: tuple[Records, Records] | None = None,
+            final: tuple[Records, Records] | None = None) -> dict[str, Any]:
+    """Pool all paired items. Only an unresolved retest can take a final sample."""
 
     first = _pairs(candidate, reference)
     extra = _pairs(*retest) if retest is not None else []
-    if {r['task'] for r in extra} - {r['task'] for r in first}:
+    last = _pairs(*final) if final is not None else []
+    if {r['task'] for r in extra + last} - {r['task'] for r in first}:
         raise EvalError('retest contains a task absent from the first run')
     for field in ('id', 'request'):
         seen = {row[field] for row in first}
-        for row in extra:
+        for row in extra + last:
             if row[field] in seen:
                 raise EvalError('retest requires disjoint item IDs and requests')
             seen.add(row[field])
-    rows = first + extra
+    rows = first + extra + last
     paired = compare_task_eval(rows, group_by='task')
     tasks = {}
     for name in paired['by_category']:
         samples = [_loss(group) for sample in (first, extra)
                    if (group := [row for row in sample if row['task'] == name])]
-        pooled = _loss([row for row in rows if row['task'] == name])
-        decision = 'pass'
-        if pooled['net_loss'] > pooled['allowed_loss']:
-            repeated = len(samples) == 2 and all(s['net_loss'] > s['allowed_loss'] for s in samples)
-            decision = 'fail' if repeated else 'unclear'
-        tasks[name] = {**pooled, 'samples': samples, 'decision': decision, 'passed': decision == 'pass'}
+        if final_rows := [row for row in last if row['task'] == name]:
+            if len(samples) != 2 or _task_decision(samples)['decision'] != 'unclear':
+                raise EvalError(f'{name}: final sample requires an unclear two-sample result')
+            samples.append(_loss(final_rows))
+        tasks[name] = _task_decision(samples)
     decisions = {task['decision'] for task in tasks.values()}
     decision = next(d for d in ('fail', 'unclear', 'pass') if d in decisions)
     return {"kind": KIND + "_comparison", "schema_version": SCHEMA_VERSION,

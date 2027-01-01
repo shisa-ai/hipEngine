@@ -122,7 +122,20 @@ uv run python scripts/model_evals.py compare --candidate "$R-production" --refer
 The two arms need the same items, prompts and caps. The additional items
 must have new IDs and requests. The comparison counts both samples. A loss
 above the allowance on both sets fails (exit 1); a pooled loss within the
-allowance passes (exit 0). A pooled miss without replication stays unclear.
+allowance passes (exit 0). Only a pooled miss without replication stays unclear.
+
+For that task only, freeze a third representative JSONL sample with new IDs
+and requests. Record its source and hash before scoring either arm. Repeat
+the two `run` commands with the final file and new output directories, then:
+
+```bash
+uv run python scripts/model_evals.py compare --candidate "$R-production" --reference "$R-strict" \
+  --retest-candidate "$R-more-production" --retest-reference "$R-more-strict" \
+  --final-candidate "$R-final-production" --final-reference "$R-final-strict"
+```
+
+The pooled loss over all three sets decides the task: pass within the pooled
+allowance, fail above it. Do not take a fourth sample or reopen a settled task.
 Use the per-task results when retesting several tasks separately. An invalid
 comparison exits 2. Comparing limited runs gives `screen` (exit 3, `passed: false`)
 even with no losses. Limited runs cannot adjudicate a retest.

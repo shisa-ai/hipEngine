@@ -8,7 +8,7 @@
 
 ``run`` continues an interrupted run in the same directory. ``score`` judges
 stored replies again. ``show`` puts any number of runs side by side. Exit status:
-0 passed or complete, 1 repeated loss or missing replies, 2 cannot run or
+0 passed or complete, 1 confirmed or final pooled loss or missing replies, 2 cannot run or
 compare, 3 unclear (needs independent evidence). Limited runs are screens.
 """
 
@@ -112,6 +112,10 @@ def _compare(args: argparse.Namespace) -> int:
         raise EvalError('provide both retest arms')
     if args.retest_candidate:
         arms.update(retest_candidate=args.retest_candidate, retest_reference=args.retest_reference)
+    if args.final_candidate or args.final_reference:
+        if not (args.retest_candidate and args.final_candidate and args.final_reference):
+            raise EvalError('provide both retest arms and both final arms')
+        arms.update(final_candidate=args.final_candidate, final_reference=args.final_reference)
     runs = {name: json.loads((path / 'run.json').read_text(encoding='utf-8')) for name, path in arms.items()}
     records = {name: runner.load_records(path) for name, path in arms.items()}
     screen = any(run['settings']['limit'] for run in runs.values())
@@ -122,19 +126,21 @@ def _compare(args: argparse.Namespace) -> int:
             raise EvalError(f'{name} is incomplete; finish the run')
         if name.endswith('candidate') and run['data_sha256'] != runs[name.replace('candidate', 'reference')]['data_sha256']:
             raise EvalError('different task data in the two arms')
-    retest = None
-    if args.retest_candidate:
+    def sample(stage):
+        if stage + '_candidate' not in runs:
+            return None
         if screen:
             raise EvalError('cannot adjudicate a limited run')
         for name in ('candidate', 'reference'):
-            first, second = runs[name], runs['retest_' + name]
+            first, current = runs[name], runs[f'{stage}_{name}']
             for key, value in first['settings'].items():
-                if key != 'tasks' and value != second['settings'][key]:
-                    raise EvalError(f'{name} retest changed {key}')
-            if first['server'] != second['server']:
-                raise EvalError(f'{name} retest changed server identity')
-        retest = records['retest_candidate'], records['retest_reference']
-    result = report.compare(records['candidate'], records['reference'], retest=retest)
+                if key != 'tasks' and value != current['settings'][key]:
+                    raise EvalError(f'{name} {stage} changed {key}')
+            if first['server'] != current['server']:
+                raise EvalError(f'{name} {stage} changed server identity')
+        return records[stage + '_candidate'], records[stage + '_reference']
+
+    result = report.compare(records['candidate'], records['reference'], retest=sample('retest'), final=sample('final'))
     result.update(runs=runs, screen_only=screen)
     result["speed"] = {name: speed.measure(records[name], runner.load_power(path))
                        for name, path in arms.items()}
@@ -226,6 +232,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare.add_argument("--reference", type=Path, required=True)
     compare.add_argument('--retest-candidate', type=Path, help='candidate on additional disjoint items')
     compare.add_argument('--retest-reference', type=Path, help='reference on the same additional items')
+    compare.add_argument('--final-candidate', type=Path, help='candidate on a third frozen set after an unclear retest')
+    compare.add_argument('--final-reference', type=Path, help='reference on that same final set')
     compare.add_argument("--output", type=Path, help="write the full comparison as JSON")
     compare.set_defaults(action=_compare)
     show = commands.add_parser("show", help="put runs side by side: passed items and cost")

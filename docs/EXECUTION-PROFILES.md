@@ -148,9 +148,11 @@ A larger loss is `unclear`: inspect the changed answers and freeze one additiona
 representative set of unseen items before scoring either arm. Keep the same
 settings and task mix within that task. Pool both sets. Pass within the pooled
 allowance; fail if the loss exceeds the allowance on both independent sets.
-A pooled miss without replication remains pending, not a pass. Do not rerun
-identical greedy requests as independent evidence, discard items or keep
-sampling until green. See [task evals](reference/MODEL-EVALS.md) for commands.
+Only a pooled miss without replication stays `unclear`. For that task, freeze
+a third independent set before scoring either arm. Pool all three samples:
+pass within the pooled allowance, fail above it. That decision is final.
+Do not reuse requests, discard items or sample until green. See
+[task evals](reference/MODEL-EVALS.md) for commands.
 
 **Other outputs.** Apply the checks that match the product. Do not require
 text likelihood from a model that produces no text. Before comparing, freeze

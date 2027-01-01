@@ -89,7 +89,9 @@ nor the 33 single-experiment-only commits among 1,026 non-merge commits in
 - **Task losses.** The [task comparator](../reference/MODEL-EVALS.md) now
   returns `unclear` on a first loss beyond the allowance. Inspect the replies,
   freeze an independent sample and count both. A repeated loss outside the
-  pooled allowance fails. An unresolved result cannot promote the plan.
+  pooled allowance fails. If the combined loss exceeds the allowance but the
+  second sample does not confirm it, freeze a third independent sample. The
+  pooled result over all three decides. Unclear results cannot promote a plan.
   Matching llama.cpp on the same file supports review, not an automatic pass.
 - **Controls.** The regression checker now separates host and GPU and checks
   compiler provenance before comparing or merging measurements. A busy ZBook
