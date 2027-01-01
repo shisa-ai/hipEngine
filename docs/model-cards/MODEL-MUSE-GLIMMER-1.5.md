@@ -89,7 +89,7 @@ profiles to use. The INT8 notes above apply: output can differ from ordinary
 decode. gfx1100 `production` has no INT8 checks for sampled requests, so SoloSpec
 does not draft those there.
 
-**Use DFlash2 for greedy speed and SoloSpec to save memory.** Measured on 2026-12-31 on a
+**Use DFlash2 for speed and SoloSpec to save memory.** Measured on 2026-12-31 on a
 Radeon 8060S laptop (gfx1151) with `UD-Q4_K_XL`, ten chat prompts from
 `mtpbench-code-general-ja.jsonl`, greedy, one request at a time, in one session.
 Memory is the process's GPU memory after the run at a 2,048-token context.
@@ -99,16 +99,20 @@ Memory is the process's GPU memory after the run at a 2,048-token context.
 | none | `fast` | 32 | 12.7 | 1 | 16.21 GiB |
 | SoloSpec | `fast` | 256 | 27.7 | 2.28 | 14.94 GiB |
 | DFlash2 | `fast` | 256 | 46.8 | 4.43 | 16.47 GiB |
-| DFlash2 | `production` | 128 | 23.6 | 3.94 | 18.22 GiB |
+| DFlash2, exact checks | `production` then | 128 | 23.6 | 3.94 | 18.22 GiB |
 
 SoloSpec and DFlash2 wrote the same tokens in `fast` on all ten prompts. The run
 without a drafter needs more memory than SoloSpec because its weights use a
 larger layout that is faster for single tokens.
 
-Sampled requests turn this around. At temperature 0.7 and top-p 0.95, over 128
-tokens in `fast`, SoloSpec made 27.4 tok/s and DFlash2 21.3, because DFlash2
-checks sampled drafts exactly. SoloSpec's INT8 logits have not been through a
-quality comparison for sampled output.
+Sampled requests rank the same way. At temperature 0.7 and top-p 0.95 SoloSpec made
+27.4 tok/s over 128 tokens. DFlash2 made 47.2 over 96 on 2027-01-01, in another
+session, once it checked sampled drafts with INT8 too.
+
+Checked rows give the same logits as INT8 passes of one row, which
+`tests/test_live_muse_glimmer_solospec.py` compares bit for bit. SoloSpec therefore
+relies on the [gate](#gfx1151-production-gate) of that verifier. It has not run the
+task battery itself.
 
 The opening of an answer is the easiest part to draft, so short outputs flatter
 SoloSpec: over the first 32 tokens it kept about 4 per pass, after 64 about 2.3.

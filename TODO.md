@@ -11,10 +11,9 @@ Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `doc
 Long pieces of work that need no other one, mostly on the zbook (gfx1151), in this order. Each has its own
 branch and worktree, its own measurements and its own end. Only one of them uses a machine's GPU at a time.
 
-1. [ ] **Glimmer SoloSpec** (`glimmer-solospec`) — runs in the `fast` profile through `LLM` and the server. On gfx1151 it makes 27.7 tok/s against 12.7 plain and 46.8 with DFlash2, in 1.5 GiB less memory than DFlash2. See the [model card](docs/model-cards/MODEL-MUSE-GLIMMER-1.5.md#solospec-drafting-without-a-draft-model).
-   - Sampled requests are the exception: 27.4 tok/s against 21.3, since DFlash2 checks sampled drafts exactly even in `fast`. INT8 checks for sampled DFlash2 drafts may be the larger win; that needs a quality comparison first.
-   - Left: decide whether to merge it as the low-memory option, and measure it on gfx1100, where `production` has the INT8 verifier too.
-   - Only an adapter that drafts better can close the gap to DFlash2. Tuning this one cannot.
+1. [ ] **Glimmer SoloSpec on gfx1100** — it runs wherever a profile has the INT8 verifier and is the low-memory option on gfx1151: 27.7 tok/s against 46.8 with DFlash2, in 1.5 GiB less memory. See the [model card](docs/model-cards/MODEL-MUSE-GLIMMER-1.5.md#solospec-drafting-without-a-draft-model).
+   - Left: measure it on gfx1100. Only an adapter that drafts better can close the gap to DFlash2; tuning this one cannot.
+   - Done when: the model card has gfx1100 rates and memory beside those of DFlash2.
 2. [ ] **Maple long context** (`maple-optimization`) — long prompts and decode on gfx1151. Prompts run at 753 tok/s at 512 tokens, 102 at 1,024 and 62 at 4,096; rows past the 512-token sliding window run one at a time. Decode is 153.8 tok/s after short prompts and 51.2 after 512 tokens. Deepgrove sped up its own MLX decode on 2026-09-17, worth reading first. See [MAPLE.md](docs/campaigns/MAPLE.md).
    - First: decide on the branch's two unmerged decode commits (`86500d2bb`, `d9f00efaa`).
    - Then: prefill whole blocks past the sliding window, long-context decode, expert dispatch.
