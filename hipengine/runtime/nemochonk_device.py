@@ -119,16 +119,12 @@ NEMO_DEDUP_MOE_MAX_TOKENS = 8
 _OFFLOAD_PROMPT_TOKENS = 8192
 
 
-def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidden, clamp):
+def _stage_grouped_experts(weights, block, ws, glue, tokens):
     """Run grouped routes beside the CPU, or oversized ones in cache-sized slices on the owning stream."""
-    tier = weights.residency
+    tier, spec = weights.residency, weights.spec
+    latent, hidden, top_k = spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
     if tier.split_batch(block, ws, glue):
-        w1, s1, w2, s2 = tier.pool
-        glue.mxfp4_grouped_relu2(ws['routed_in'], w1, s1, ws['router_ids'], ws['grouped_hidden'],
-                                tokens, top_k, latent, hidden, clamp)
-        glue.mxfp4_grouped_accum(ws['grouped_hidden'], w2, s2, ws['router_ids'], ws['router_weights'],
-                                ws['grouped_accum'], tokens, top_k, hidden, latent)
-        tier.add_sums(ws['grouped_accum'], glue)
+        tier.add_sums(_run_grouped_experts(glue, ws, tier.pool, tokens, spec), glue)
         return True
     if block not in tier.caches or glue.stream or tokens * top_k <= tier.limit:
         return False
@@ -144,53 +140,22 @@ def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidd
         # before the next promotion can evict any of their weights.
         w1, s1, w2, s2 = tier.banks(weights, block, ids, count * top_k, glue)
         glue.mxfp4_grouped_relu2(ws['routed_in'] + start * latent * 2, w1, s1, ids,
-                                mid, count, top_k, latent, hidden, clamp)
+                                mid, count, top_k, latent, hidden, spec.activation_clamp_scale)
         glue.mxfp4_grouped_accum(mid, w2, s2, ids, ws['router_weights'] + pair * 4,
                                 ws['grouped_accum'] + pair * latent * 4,
                                 count, top_k, hidden, latent)
     return True
 
 
-def _run_mxfp4_dedup_small(
-    glue: Any,
-    ws: dict[str, int],
-    bank_w1: int,
-    bank_s1: int,
-    bank_w2: int,
-    bank_s2: int,
-    tokens: int,
-    top_k: int,
-    latent: int,
-    expert_hidden: int,
-    clamp_scale: float,
-) -> None:
-    """Group small verification batches by expert and reuse decoded weights."""
-
-    pairs = tokens * top_k
-    glue.mxfp4_dedup_relu2(
-        ws["routed_in"],
-        bank_w1,
-        bank_s1,
-        ws["router_ids"],
-        ws["pair_hidden"],
-        pairs,
-        top_k,
-        latent,
-        expert_hidden,
-        clamp_scale,
-    )
-    glue.mxfp4_grouped_accum(
-        ws["pair_hidden"],
-        bank_w2,
-        bank_s2,
-        ws["router_ids"],
-        ws["router_weights"],
-        ws["pair_accum"],
-        tokens,
-        top_k,
-        expert_hidden,
-        latent,
-    )
+def _run_grouped_experts(glue, ws, bank, tokens: int, spec) -> int:
+    """Run a small batch's experts in routing order. Returns where their weighted outputs are."""
+    w1, s1, w2, s2 = bank
+    latent, hidden, top_k = spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
+    glue.mxfp4_grouped_relu2(ws["routed_in"], w1, s1, ws["router_ids"], ws["grouped_hidden"],
+                             tokens, top_k, latent, hidden, spec.activation_clamp_scale)
+    glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
+                             ws["grouped_accum"], tokens, top_k, hidden, latent)
+    return ws["grouped_accum"]
 
 
 def _run_sorted_experts(runner, block, tokens, top_k, latent, expert_hidden) -> None:
@@ -3523,27 +3488,16 @@ class NemochonkDeviceRunner:
             nemochonk_lowp_gemv(x, codes, scales, out, tokens, inputs, outputs, bits=bits, out_f32=f32,
                                 stream=glue.stream, runtime=self.runtime, library=library)
 
-        hidden, latent, inner, top_k = (
-            spec.hidden_size, spec.expert_latent_dim, spec.expert_hidden_dim, spec.num_experts_per_tok
-        )
+        hidden, latent, top_k = spec.hidden_size, spec.expert_latent_dim, spec.num_experts_per_tok
         self.runtime.event_record(ready, 0)
         self.runtime.stream_wait_event(glue.stream, ready)
         gemv(ws["shortcut_normed"], down, ws["routed_in"], hidden, latent)
         gemv(ws["shortcut_normed"], gate, ws["router_logits"], hidden, spec.num_experts, True)
         self._pick_experts(glue, block, tokens)
         shared = weights.residency.share(block, ws, tokens, glue)
-        w1, s1, w2, s2 = shared.bank if shared else weights.residency.banks(
+        bank = shared.bank if shared else weights.residency.banks(
             weights, block, ws["router_ids"], tokens * top_k, glue)
-        if tokens >= 3:
-            _run_mxfp4_dedup_small(glue, ws, w1, s1, w2, s2, tokens, top_k, latent, inner,
-                                   spec.activation_clamp_scale)
-            accum = ws["pair_accum"]
-        else:
-            accum = ws["grouped_accum"]
-            glue.mxfp4_grouped_relu2(ws["routed_in"], w1, s1, ws["router_ids"], ws["grouped_hidden"],
-                                     tokens, top_k, latent, inner, spec.activation_clamp_scale)
-            glue.mxfp4_grouped_accum(ws["grouped_hidden"], w2, s2, ws["router_ids"], ws["router_weights"],
-                                     accum, tokens, top_k, inner, latent)
+        accum = _run_grouped_experts(glue, ws, bank, tokens, spec)
         norm = weights.ptr(f"b{block}.routed_norm")
         if shared:
             glue.join_experts(accum, ws["router_ids"], shared.mail, shared.failed, norm, ws["routed_latent_norm"],
@@ -4222,53 +4176,13 @@ class NemochonkDeviceRunner:
                     moe_accum_ptr = self.ws["pair_accum"]
                     packed = w.packed_experts(b, self.ws, tokens, self.glue)
                     if in_order and not packed:
-                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                        bank = pool or w.residency.original(w, b)
                     if packed:
                         pass
-                    elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                        _run_mxfp4_dedup_small(
-                            self.glue,
-                            self.ws,
-                            bank_w1,
-                            bank_s1,
-                            bank_w2,
-                            bank_s2,
-                            tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                    elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(
-                        w, b, self.ws, self.glue, tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                    ):
+                    elif NEMO_DEDUP_MOE_MAX_TOKENS < tokens <= self.GROUPED_MAX_TOKENS and _stage_grouped_experts(w, b, self.ws, self.glue, tokens):
                         moe_accum_ptr = self.ws["grouped_accum"]
                     elif tokens <= self.GROUPED_MAX_TOKENS:
-                        self.glue.mxfp4_grouped_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["router_ids"],
-                            self.ws["grouped_hidden"],
-                            tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_grouped_accum(
-                            self.ws["grouped_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["router_ids"],
-                            self.ws["router_weights"],
-                            self.ws["grouped_accum"],
-                            tokens,
-                            top_k,
-                            expert_hidden,
-                            latent,
-                        )
-                        moe_accum_ptr = self.ws["grouped_accum"]
+                        moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, tokens, spec)
                     else:
                         _run_sorted_experts(self, b, tokens, top_k, latent, expert_hidden)
                     _reduce_moe_output(
@@ -4539,7 +4453,7 @@ class NemochonkDeviceRunner:
         # Larger verification batches reuse expert weights better through
         # the sorted path; its per-pair accumulation is bitwise equal.
         use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS and not (
-            self._exact_arithmetic and total_tokens >= 8
+            self._exact_arithmetic and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS
         )
         if total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS:
             w.residency.begin_batch(total_tokens, use_grouped_moe, self.glue)
@@ -4672,7 +4586,7 @@ class NemochonkDeviceRunner:
             b = block.index
             branched = block.is_moe and self._start_routed_branch(b, total_tokens)
             if block.is_moe and not branched:
-                in_order = use_grouped_moe or 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS
+                in_order = use_grouped_moe
                 pool = self._route_experts(b, total_tokens, in_order)
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
@@ -4898,53 +4812,13 @@ class NemochonkDeviceRunner:
                     moe_accum_ptr = self.ws["pair_accum"]
                     packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
                     if in_order and not packed:
-                        bank_w1, bank_s1, bank_w2, bank_s2 = pool or w.residency.original(w, b)
+                        bank = pool or w.residency.original(w, b)
                     if packed:
                         pass
-                    elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                        _run_mxfp4_dedup_small(
-                            self.glue,
-                            self.ws,
-                            bank_w1,
-                            bank_s1,
-                            bank_w2,
-                            bank_s2,
-                            total_tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                    elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(
-                        w, b, self.ws, self.glue, total_tokens, top_k, latent, expert_hidden, spec.activation_clamp_scale
-                    ):
+                    elif use_grouped_moe and total_tokens > NEMO_DEDUP_MOE_MAX_TOKENS and _stage_grouped_experts(w, b, self.ws, self.glue, total_tokens):
                         moe_accum_ptr = self.ws["grouped_accum"]
                     elif use_grouped_moe:
-                        self.glue.mxfp4_grouped_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["router_ids"],
-                            self.ws["grouped_hidden"],
-                            total_tokens,
-                            top_k,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_grouped_accum(
-                            self.ws["grouped_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["router_ids"],
-                            self.ws["router_weights"],
-                            self.ws["grouped_accum"],
-                            total_tokens,
-                            top_k,
-                            expert_hidden,
-                            latent,
-                        )
-                        moe_accum_ptr = self.ws["grouped_accum"]
+                        moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, total_tokens, spec)
                     else:
                         _run_sorted_experts(self, b, total_tokens, top_k, latent, expert_hidden)
                     _reduce_moe_output(
@@ -6205,10 +6079,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr("mtp.expert_w1")
-                bank_s1 = w.ptr("mtp.expert_w1_scale")
-                bank_w2 = w.ptr("mtp.expert_w2")
-                bank_s2 = w.ptr("mtp.expert_w2_scale")
+                bank = tuple(w.ptr(f"mtp.expert_{name}") for name in ("w1", "w1_scale", "w2", "w2_scale"))
                 bias_ptr = (
                     w.ptr("mtp.router_bias")
                     if spec.use_load_balancing_bias
@@ -6228,46 +6099,8 @@ class NemochonkMTPDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                    _run_mxfp4_dedup_small(
-                        self.glue,
-                        self.ws,
-                        bank_w1,
-                        bank_s1,
-                        bank_w2,
-                        bank_s2,
-                        total_tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                elif total_tokens <= self.GROUPED_MAX_TOKENS:
-                    self.glue.mxfp4_grouped_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["router_ids"],
-                        self.ws["grouped_hidden"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                    self.glue.mxfp4_grouped_accum(
-                        self.ws["grouped_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        self.ws["grouped_accum"],
-                        total_tokens,
-                        top_k,
-                        expert_hidden,
-                        latent,
-                    )
-                    moe_accum_ptr = self.ws["grouped_accum"]
+                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                    moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, total_tokens, spec)
                 else:
                     pairs = total_tokens * top_k
                     self.glue.sort_pairs_by_expert(
@@ -6298,8 +6131,7 @@ class NemochonkMTPDeviceRunner:
                     )
                     self.glue.sorted_mxfp4_panel_relu2(
                         self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
+                        *bank[:2],
                         self.ws["sorted_tokens"],
                         self.ws["chunk_expert"],
                         self.ws["chunk_start"],
@@ -6314,8 +6146,7 @@ class NemochonkMTPDeviceRunner:
                     )
                     self.glue.sorted_mxfp4_panel_accum(
                         self.ws["pair_hidden"],
-                        bank_w2,
-                        bank_s2,
+                        *bank[2:],
                         self.ws["sorted_orig"],
                         self.ws["sorted_weights"],
                         self.ws["chunk_expert"],
@@ -6622,10 +6453,7 @@ class NemochonkMTPDeviceRunner:
             )
             top_k = spec.num_experts_per_tok
             expert_hidden = spec.expert_hidden_dim
-            bank_w1 = w.ptr("mtp.expert_w1")
-            bank_s1 = w.ptr("mtp.expert_w1_scale")
-            bank_w2 = w.ptr("mtp.expert_w2")
-            bank_s2 = w.ptr("mtp.expert_w2_scale")
+            bank = tuple(w.ptr(f"mtp.expert_{name}") for name in ("w1", "w1_scale", "w2", "w2_scale"))
             bias_ptr = (
                 w.ptr("mtp.router_bias")
                 if spec.use_load_balancing_bias
@@ -6645,46 +6473,8 @@ class NemochonkMTPDeviceRunner:
                 spec.routed_scale,
             )
             moe_accum_ptr = self.ws["pair_accum"]
-            if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
-                _run_mxfp4_dedup_small(
-                    self.glue,
-                    self.ws,
-                    bank_w1,
-                    bank_s1,
-                    bank_w2,
-                    bank_s2,
-                    tokens,
-                    top_k,
-                    latent,
-                    expert_hidden,
-                    spec.activation_clamp_scale,
-                )
-            elif tokens <= self.GROUPED_MAX_TOKENS:
-                self.glue.mxfp4_grouped_relu2(
-                    self.ws["routed_in"],
-                    bank_w1,
-                    bank_s1,
-                    self.ws["router_ids"],
-                    self.ws["grouped_hidden"],
-                    tokens,
-                    top_k,
-                    latent,
-                    expert_hidden,
-                    spec.activation_clamp_scale,
-                )
-                self.glue.mxfp4_grouped_accum(
-                    self.ws["grouped_hidden"],
-                    bank_w2,
-                    bank_s2,
-                    self.ws["router_ids"],
-                    self.ws["router_weights"],
-                    self.ws["grouped_accum"],
-                    tokens,
-                    top_k,
-                    expert_hidden,
-                    latent,
-                )
-                moe_accum_ptr = self.ws["grouped_accum"]
+            if tokens <= self.GROUPED_MAX_TOKENS:
+                moe_accum_ptr = _run_grouped_experts(self.glue, self.ws, bank, tokens, spec)
             else:
                 pairs = tokens * top_k
                 self.glue.sort_pairs_by_expert(
@@ -6715,8 +6505,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 self.glue.sorted_mxfp4_panel_relu2(
                     self.ws["routed_in"],
-                    bank_w1,
-                    bank_s1,
+                    *bank[:2],
                     self.ws["sorted_tokens"],
                     self.ws["chunk_expert"],
                     self.ws["chunk_start"],
@@ -6731,8 +6520,7 @@ class NemochonkMTPDeviceRunner:
                 )
                 self.glue.sorted_mxfp4_panel_accum(
                     self.ws["pair_hidden"],
-                    bank_w2,
-                    bank_s2,
+                    *bank[2:],
                     self.ws["sorted_orig"],
                     self.ws["sorted_weights"],
                     self.ws["chunk_expert"],

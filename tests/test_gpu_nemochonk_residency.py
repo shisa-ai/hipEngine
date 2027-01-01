@@ -200,6 +200,38 @@ def device():
     alloc.free_all()
 
 
+@pytest.mark.parametrize('k, n', [(32, 32), (160, 288), (768, 4096)])
+@pytest.mark.parametrize('tokens, top_k', [(1, 10), (2, 64), (3, 10), (8, 10), (12, 10), (13, 10), (40, 3)])
+def test_first_matrix_gives_the_same_bits_alone_and_shared(device, k, n, tokens, top_k):
+    """Pairs with one expert may run together. Each must still give what it gives alone."""
+    rng, experts, clamp = np.random.default_rng(k + tokens), 9, 10.0
+    codes = rng.integers(0, 256, (experts, k // 32, n, 16), np.uint8)
+    units = rng.integers(118, 124, (experts, k // 32, n), np.uint8)
+    units[:, 0, ::7] = 0
+    x = (rng.normal(size=(tokens, k)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    ids = rng.integers(-1, experts, (tokens, top_k)).astype(np.int32)  # -1: computed elsewhere
+    nibble = np.stack([codes & 15, codes >> 4], axis=-1).reshape(*codes.shape[:3], 32)
+    value = np.array([0, .5, 1, 1.5, 2, 3, 4, 6])[nibble & 7] * np.where(nibble & 8, -1, 1)
+    weight = value * np.exp2(units.astype(np.float64) - 127)[..., None]
+    inputs = (x.astype(np.uint32) << 16).view(np.float32).astype(np.float64).reshape(tokens, k // 32, 32)
+    bank = device.put(codes), device.put(units)
+    out = device.alloc(tokens * top_k * n * 2)
+
+    def run(at, count):
+        device.put(np.full((count * top_k, n), 7, np.uint16), out)
+        device.glue.mxfp4_grouped_relu2(device.put(x[at:at + count]), *bank, device.put(ids[at:at + count]),
+                                        out, count, top_k, k, n, clamp)
+        return device.get(out, (count, top_k, n), np.uint16)
+
+    together = run(0, tokens)
+    assert np.array_equal(together, np.concatenate([run(t, 1) for t in range(tokens)]))
+    assert np.all(together[ids < 0] == 7)
+    for t, pair in np.argwhere(ids >= 0):
+        want = np.maximum(clamp * np.tanh(np.einsum('snc,sc->n', weight[ids[t, pair]], inputs[t]) / clamp), 0) ** 2
+        got = (together[t, pair].astype(np.uint32) << 16).view(np.float32)
+        np.testing.assert_allclose(got, want, rtol=.03, atol=1e-3)
+
+
 @pytest.mark.parametrize('experts, top_k', [(5, 5), (32, 32), (300, 1), (512, 10), (512, 13), (1000, 12), (1024, 32)])
 @pytest.mark.parametrize('softmax, bias_on_logits', [(False, True), (False, False), (True, True)])
 def test_router_takes_the_best_experts(device, experts, top_k, softmax, bias_on_logits):

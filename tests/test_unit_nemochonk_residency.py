@@ -319,8 +319,9 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
     glue = SimpleNamespace(stream=0, promote_experts=lambda *a, **_: calls.append(('copy', a[0], a[6], a[8])),
                            mxfp4_grouped_relu2=lambda *a: calls.append(('up', *a)),
                            mxfp4_grouped_accum=lambda *a: calls.append(('down', *a)))
-    weights = SimpleNamespace(residency=tier)
-    assert _stage_grouped_experts(weights, 3, ws, glue, rows, 2, 32, 64, 7.) == (rows > 10)
+    spec = SimpleNamespace(expert_latent_dim=32, expert_hidden_dim=64, num_experts_per_tok=2, activation_clamp_scale=7.)
+    weights = SimpleNamespace(residency=tier, spec=spec)
+    assert _stage_grouped_experts(weights, 3, ws, glue, rows) == (rows > 10)
     expected = []
     if rows > 10:
         for start in range(0, rows, 10):
@@ -332,7 +333,7 @@ def test_grouped_slices_finish_both_projections_before_reusing_slots(rows):
                               count, 2, 64, 32)])
     assert calls == expected
     glue.stream = 1
-    assert not _stage_grouped_experts(weights, 3, ws, glue, rows, 2, 32, 64, 7.)
+    assert not _stage_grouped_experts(weights, 3, ws, glue, rows)
     assert calls == expected
 
 

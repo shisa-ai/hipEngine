@@ -1,7 +1,7 @@
 // MXFP4 expert pairs on an x86 host with AVX2, for experts that are not in VRAM.
 //
-// The sums run in the order of the small-row GPU kernels (mxfp4_lane_row_dot_packed
-// in hip_gfx1151/nemochonk.hip): four chains of FP32 FMAs for each output row, BF16
+// The sums run in the order of the small-batch GPU kernels (nemo_up_strips and
+// nemochonk_mxfp4_accum_kernel in hip_gfx1151/nemochonk.hip): four chains of FP32 FMAs for each output row, BF16
 // rounding after each matrix and the same activation table. So an expert gives
 // the same bits on either processor, and the cache never changes an answer.
 //
