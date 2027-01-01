@@ -370,6 +370,9 @@ GGUF_DENSE_Q5_T16_SSM_OUT = True
 # recurrent-QKV, and full-attention-V roles through the operation-complete
 # direct/rowtile/WMMA T16 family. Q4_K_M has no Q5 tensors at these shapes.
 GGUF_DENSE_Q5_T16_H5120 = True
+# Dense Q8_0 weights stay as they are in the file. The kernels that all models share (``runtime.gguf_q8_raw``) read them
+# at 220 GB/s in a decode step, where the packed rows gave about 165, and take half the time for a prompt.
+GGUF_DENSE_Q8_0_RAW = True
 # D08-P6 admits the same sole-resident family independently for the exact
 # Qwen3.5-0.8B K2,048/N1,024 recurrent-output role.
 GGUF_DENSE_Q5_T16_SSM_OUT_08B = True
@@ -1713,6 +1716,7 @@ __all__ = [
     "GGUF_DENSE_Q4_T16",
     "GGUF_DENSE_Q4_T16_ATTN_Q_08B",
     "GGUF_DENSE_Q5_T16_H5120",
+    "GGUF_DENSE_Q8_0_RAW",
     "GGUF_DENSE_Q5_T16_QKV",
     "GGUF_DENSE_Q5_T16_SSM_OUT",
     "GGUF_DENSE_Q5_T16_SSM_OUT_08B",

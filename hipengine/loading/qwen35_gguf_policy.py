@@ -224,6 +224,8 @@ def resolve_gguf_dense_flags(
         ),
         "dense_q5_t16_qkv": bool(capability_reader(backend, "GGUF_DENSE_Q5_T16_QKV", False)),
         "dense_q5_t16_h5120": bool(capability_reader(backend, "GGUF_DENSE_Q5_T16_H5120", False)),
+        # A plan whose kernels read raw rows asks for them (``GGUF_DENSE_Q8_0_RAW``).
+        "dense_q8_raw": False,
         "dense_q6_qmicro_planar": bool(
             capability_reader(backend, "GGUF_DENSE_Q6_T16_QMICRO_PLANAR", False)
         ),

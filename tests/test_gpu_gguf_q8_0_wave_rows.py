@@ -110,13 +110,57 @@ def test_what_it_cannot_do_is_refused_before_a_launch():
         with pytest.raises(ValueError):
             wave.gguf_q8_0_wave_rows(1, 1, 1, rows, width, features)
     with pytest.raises(ValueError):
-        wave.gguf_q8_0_wave_rows(1, 1, 1, 2, 256, 8, form="f32_bf16")
+        wave.gguf_q8_0_wave_rows(1, 1, 1, 2, 256, 8, form="f16_bf16")
     for parts in ([], [(1, 1, 8, False)] * 5, [(1, 1, 0, False)]):
         with pytest.raises(ValueError):
             wave.gguf_q8_0_wave_set(1, parts, rows=2, in_features=256)
+    with pytest.raises(ValueError, match="no set"):
+        wave.gguf_q8_0_wave_set(1, [(1, 1, 8, False)], rows=2, in_features=256, form="f32_bf16")
+
+
+@pytest.mark.parametrize("rows", (1, 3, 8))
+def test_a_set_from_bf16_to_bf16_has_the_bits_of_its_products_alone(rows):
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime, buffers, rng = get_hip_runtime(), [], np.random.default_rng(rows)
+
+    def put(array):
+        array = np.ascontiguousarray(array)
+        buffers.append(malloc(array.nbytes, runtime=runtime))
+        copy_host_to_device(buffers[-1], host_array_ptr(array), array.nbytes, runtime=runtime)
+        return buffers[-1]
+
+    def get(buffer, count):
+        out = np.empty(count, np.uint16)
+        copy_device_to_host(host_array_ptr(out), buffer, out.nbytes, runtime=runtime)
+        return out
+
+    width, sizes = 512, (48, 16, 32)
+    try:
+        x = put((rng.normal(0, 1, (rows, width)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16))
+        weights = []
+        for size in sizes:
+            raw = rng.integers(0, 256, (size, width // 32, 34), dtype=np.uint8)
+            raw[..., :2] = rng.uniform(1e-3, 1e-2, (size, width // 32)).astype(np.float16)[..., None].view(np.uint8)
+            weights.append(put(raw))
+        alone, together = ([put(np.full(rows * size + GUARD, 7, np.uint16)) for size in sizes] for _ in range(2))
+        for weight, out, size in zip(weights, alone, sizes, strict=True):
+            wave.gguf_q8_0_wave_rows(x.ptr, weight.ptr, out.ptr, rows, width, size, form="bf16_bf16", runtime=runtime)
+        wave.gguf_q8_0_wave_set(
+            x.ptr, [(weight.ptr, out.ptr, size, False) for weight, out, size in zip(weights, together, sizes, strict=True)],
+            rows=rows, in_features=width, form="bf16_bf16", runtime=runtime)
+        runtime.device_synchronize()
+        for left, right, size in zip(alone, together, sizes, strict=True):
+            left, right = get(left, rows * size + GUARD), get(right, rows * size + GUARD)
+            assert (right[rows * size:] == 7).all() and right[:rows * size].any()
+            np.testing.assert_array_equal(left, right)
+    finally:
+        for buffer in buffers:
+            free(buffer, runtime=runtime)
 
 
 def test_every_form_is_registered_for_gfx1151():
     assert resolve(backend="hip_gfx1151", layer="linear_set", quant="gguf_q8_0", variant=wave.SET_VARIANT)
+    assert resolve(backend="hip_gfx1151", layer="linear_set", quant="gguf_q8_0", variant=wave.BF16_SET_VARIANT)
     for form in wave.FORMS:
         assert resolve(backend="hip_gfx1151", layer="linear", quant="gguf_q8_0", variant=wave.variant(form))

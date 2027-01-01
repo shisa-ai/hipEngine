@@ -13,8 +13,9 @@ chain, and no rowtile.
 The ``production`` profile is the incumbent measured package route: the
 cooperative persistent F32 router, direct c2 with the package-floor (rows >= 4)
 Q8T16 rowtile policy, and the strict selection as the rollback key for every
-scope. Eight-row verification reuses Q8 weights across rows without changing
-how each dot product is summed. The cooperative router is a fused ``router_topk_split_shared`` kernel
+scope. Dense Q8_0 weights are read as they are in the file, by the kernels of
+``runtime.gguf_q8_raw``: up to eight rows with a wave for each output feature,
+40 rows and more in tiles on the matrix units. The cooperative router is a fused ``router_topk_split_shared`` kernel
 that replaces the base ``router_logits`` chain, so the manifest records the
 ``router_logits`` family selection for both profiles and binds the fused route
 through the evidence artifact and the cold-path binder.
@@ -123,20 +124,19 @@ def _pack8_selection(*, production: bool) -> VariantSelection:
     )
 
 
-def _verify_selections(*, production: bool) -> tuple[VariantSelection, ...]:
-    """Full eight-row Q8 tiles and the per-row kernels with the same summation order."""
-    from hipengine.kernels.backends import backend_package_capability
+def _q8_selections(*, production: bool) -> tuple[VariantSelection, ...]:
+    """Dense Q8_0 products: the kernels that all models share (``runtime.gguf_q8_raw``), or the exact ones."""
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_register_tiles as tiles
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_wave_rows as wave
 
-    tiles = backend_package_capability(QWEN36_GGUF_BACKEND, "GGUF_Q8_T16_VERIFY_ROWTILE8")
-    selections = []
-    for arity, shape in (("dual", (2048, 8192, 4096)), ("triple", (2048, 8192, 512, 512))):
-        reference = f"t16_{arity}_gemv_decode_bf16_bf16_out"
-        selections.append(_selection(
-            layer="linear", scope=f"verify_rows8_{arity}", registry_quant="gguf_q8_0_t16_v1",
-            selected_variant=tiles[shape] if production else reference,
-            strict_fallback_variant=reference,
+    return tuple(
+        _selection(
+            layer="linear", scope=scope, registry_quant="gguf_q8_0", selected_variant=shared if production else exact,
+            strict_fallback_variant=exact)
+        for scope, shared, exact in (
+            ("q8_0_rows_1_to_8", wave.variant("bf16_bf16"), "pack8_gemv_bf16_bf16_out"),
+            ("q8_0_rows_from_40", tiles.REGISTER_TILES_VARIANT, "prefill_bf16_bf16_out"),
         ))
-    return tuple(selections)
 
 
 def _strict_selections() -> tuple[VariantSelection, ...]:
@@ -144,7 +144,7 @@ def _strict_selections() -> tuple[VariantSelection, ...]:
 
     return (
         _pack8_selection(production=False),
-        *_verify_selections(production=False),
+        *_q8_selections(production=False),
         _selection(
             layer="router_logits",
             scope="c1_router",
@@ -186,7 +186,7 @@ def _production_selections() -> tuple[VariantSelection, ...]:
     gdn_strict = strict[("linear_attn_chain_conv_decode", "gdn_chain")]
     return (
         _pack8_selection(production=True),
-        *_verify_selections(production=True),
+        *_q8_selections(production=True),
         _selection(
             layer=router_strict.layer,
             scope=router_strict.scope,

@@ -458,6 +458,18 @@ def _gguf_serving_width_dense_flag_overrides(capacity_bound: int | None) -> dict
         return {}
     return {"dense_q5_raw_mmq_ssm_out": False, "dense_q5_qmicro_planar_ssm_out": False}
 
+
+def _gguf_raw_q8_dense_flag_overrides(backend: str, owner: Any) -> dict[str, bool]:
+    """Keep dense Q8_0 weights as they are in the file where the GPU has the shared kernels and a plan that runs them.
+
+    Without a plan nobody runs those, and long prompts are then faster from packed rows.
+    """
+
+    if owner is None or not backend_package_capability(backend, "GGUF_DENSE_Q8_0_RAW", False):
+        return {}
+    return {"dense_q8_raw": True}
+
+
 # A retained prefix snapshot holds one full hybrid Conv/GDN state clone (~64 MiB
 # for a 35B-A3B checkpoint, 159 MB for 27B) plus its KV pages. Retained boundaries
 # are the cross-request working set: a conversation's next turn can only match a
@@ -2488,9 +2500,10 @@ class Qwen35GGUFBringupGenerator:
                     self.model_path, backend=self.backend,
                     execution_routes=(("eager", "native_rows", "native_graph")
                                       if getattr(self, "native_batch_decode", False) else ("eager",)),
-                    dense_flag_overrides=_gguf_serving_width_dense_flag_overrides(
-                        getattr(self, "_serving_capacity_bound", None)
-                    ),
+                    dense_flag_overrides={
+                        **_gguf_serving_width_dense_flag_overrides(getattr(self, "_serving_capacity_bound", None)),
+                        **_gguf_raw_q8_dense_flag_overrides(self.backend, getattr(self, "launch_decision_owner", None)),
+                    },
                     token_embedding_placement="auto",
                     **self._target_short_attention_session_kwargs(),
                     target_fp16_recurrent_state=getattr(

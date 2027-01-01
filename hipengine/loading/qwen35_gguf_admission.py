@@ -1689,6 +1689,7 @@ class Qwen35GGUFPlanContract:
     dense_q5_t16_ssm_out_08b: bool
     dense_q5_t16_qkv: bool
     dense_q5_t16_h5120: bool
+    dense_q8_raw: bool
     dense_q6_qmicro_planar: bool
     dense_q6_qmicro_planar_excluded_slots: tuple[str, ...]
     backend: str = ""
@@ -1843,6 +1844,7 @@ class Qwen35GGUFPlanContract:
             "dense_q5_t16_ssm_out_08b": self.dense_q5_t16_ssm_out_08b,
             "dense_q5_t16_qkv": self.dense_q5_t16_qkv,
             "dense_q5_t16_h5120": self.dense_q5_t16_h5120,
+            "dense_q8_raw": self.dense_q8_raw,
             "dense_q6_qmicro_planar": self.dense_q6_qmicro_planar,
             "dense_q6_qmicro_planar_excluded_slots": list(
                 self.dense_q6_qmicro_planar_excluded_slots
@@ -2173,6 +2175,7 @@ def preflight_qwen35_gguf_artifact(
     dense_q5_t16_ssm_out_08b: bool = False,
     dense_q5_t16_qkv: bool = False,
     dense_q5_t16_h5120: bool = False,
+    dense_q8_raw: bool = False,
     dense_q6_qmicro_planar: bool = False,
     dense_q6_qmicro_planar_excluded_slots: Iterable[str] = (),
 ) -> Qwen35GGUFAdmissionReport:
@@ -2323,6 +2326,7 @@ def preflight_qwen35_gguf_artifact(
         dense_q5_t16_ssm_out_08b=bool(dense_q5_t16_ssm_out_08b),
         dense_q5_t16_qkv=bool(dense_q5_t16_qkv),
         dense_q5_t16_h5120=bool(dense_q5_t16_h5120),
+        dense_q8_raw=bool(dense_q8_raw),
         dense_q6_qmicro_planar=bool(dense_q6_qmicro_planar),
         dense_q6_qmicro_planar_excluded_slots=tuple(
             str(slot) for slot in dense_q6_qmicro_planar_excluded_slots
@@ -2699,6 +2703,7 @@ def preflight_qwen35_gguf_artifact(
             dense_q5_t16_ssm_out_08b=bool(dense_q5_t16_ssm_out_08b),
             dense_q5_t16_qkv=bool(dense_q5_t16_qkv),
             dense_q5_t16_h5120=bool(dense_q5_t16_h5120),
+            dense_q8_raw=bool(dense_q8_raw),
             dense_q6_qmicro_planar=bool(dense_q6_qmicro_planar),
             dense_q6_qmicro_planar_excluded_slots=tuple(
                 str(slot) for slot in dense_q6_qmicro_planar_excluded_slots

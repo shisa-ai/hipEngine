@@ -98,7 +98,7 @@ __global__ __launch_bounds__(32) void q8_0_wave_selected(
 constexpr int kMostParts = 4;
 struct Part {
   const void* weight;
-  float* out;
+  void* out;
   int features;
   int dense;
 };
@@ -106,7 +106,7 @@ struct Parts {
   Part part[kMostParts];
 };
 
-template <class In, int R>
+template <class In, class Out, int R>
 __global__ __launch_bounds__(32) void q8_0_wave_set(
     const typename In::type* __restrict__ x, Parts parts, int width) {
   using four = typename In::type __attribute__((ext_vector_type(4)));
@@ -114,9 +114,9 @@ __global__ __launch_bounds__(32) void q8_0_wave_set(
   while (feature >= parts.part[p].features) feature -= parts.part[p++].features;
   const Part part = parts.part[p];
   if (!part.dense) {
-    feature_products<In, F32, R>(
+    feature_products<In, Out, R>(
         x, static_cast<const uint8_t*>(part.weight) + static_cast<int64_t>(feature) * (width / kBlock * kBlockBytes),
-        part.out + feature, width, part.features);
+        static_cast<typename Out::type*>(part.out) + feature, width, part.features);
     return;
   }
   const float* row = static_cast<const float*>(part.weight) + static_cast<int64_t>(feature) * width;
@@ -137,7 +137,8 @@ __global__ __launch_bounds__(32) void q8_0_wave_set(
     float total = sum[r];
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1) total += __shfl_down(total, offset, 32);
-    if (threadIdx.x == 0) part.out[static_cast<int64_t>(r) * part.features + feature] = total;
+    if (threadIdx.x == 0)
+      put(static_cast<typename Out::type*>(part.out) + static_cast<int64_t>(r) * part.features + feature, total);
   }
 }
 
@@ -156,7 +157,7 @@ int launch(const void* x, const void* w, void* y, int rows, int width, int featu
   return hipGetLastError();
 }
 
-template <class In>
+template <class In, class Out>
 int launch_set(const void* x, const Parts& parts, int rows, int width, hipStream_t stream) {
   int features = 0;
   for (const Part& part : parts.part) {
@@ -166,7 +167,7 @@ int launch_set(const void* x, const Parts& parts, int rows, int width, hipStream
   if (!x || rows < 1 || rows > 8 || width <= 0 || width % 256 || !features) return hipErrorInvalidValue;
 #define ROWS(R)                                                                              \
   case R:                                                                                    \
-    q8_0_wave_set<In, R><<<features, 32, 0, stream>>>(                                       \
+    q8_0_wave_set<In, Out, R><<<features, 32, 0, stream>>>(                                       \
         static_cast<const typename In::type*>(x), parts, width);                             \
     break;
   switch (rows) { ROWS(1) ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8) }
@@ -185,6 +186,7 @@ int launch_set(const void* x, const Parts& parts, int rows, int width, hipStream
 ENTRY(f32_f32, F32, F32)
 ENTRY(f16_f32, F16, F32)
 ENTRY(bf16_f32, BF16, F32)
+ENTRY(f32_bf16, F32, BF16)
 ENTRY(bf16_bf16, BF16, BF16)
 
 extern "C" int hipengine_gguf_q8_0_wave_selected(
@@ -201,10 +203,15 @@ extern "C" int hipengine_gguf_q8_0_wave_selected(
 
 // ``weights``, ``outs``, ``features`` and ``dense`` have an entry for each of up to four matrices.
 extern "C" int hipengine_gguf_q8_0_wave_set(
-    const void* x, const void* const* weights, float* const* outs, const int* features, const int* dense, int count,
-    int rows, int width, int f16, hipStream_t stream) {
+    const void* x, const void* const* weights, void* const* outs, const int* features, const int* dense, int count,
+    int rows, int width, int form, hipStream_t stream) {  // 0 and 1 are FP32 and FP16 rows to FP32, 2 is BF16 to BF16.
   if (count < 1 || count > kMostParts) return hipErrorInvalidValue;
   Parts parts{};
   for (int i = 0; i < count; ++i) parts.part[i] = {weights[i], outs[i], features[i], dense[i]};
-  return f16 ? launch_set<F16>(x, parts, rows, width, stream) : launch_set<F32>(x, parts, rows, width, stream);
+  switch (form) {
+    case 0: return launch_set<F32, F32>(x, parts, rows, width, stream);
+    case 1: return launch_set<F16, F32>(x, parts, rows, width, stream);
+    case 2: return launch_set<BF16, BF16>(x, parts, rows, width, stream);
+    default: return hipErrorInvalidValue;
+  }
 }

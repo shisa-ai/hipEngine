@@ -217,6 +217,7 @@ def test_resolve_flags_match_pinned_backend_capabilities():
         # down/recurrent-QKV/full-attention-V roles route T16; without it the
         # raw-K coltile owner dominated the 512-token prefill budget.
         "dense_q5_t16_h5120": True,
+        "dense_q8_raw": False,
         "dense_q6_qmicro_planar": True,
         "dense_q6_qmicro_planar_excluded_slots": (),
     }
@@ -232,6 +233,7 @@ def test_resolve_flags_match_pinned_backend_capabilities():
         "dense_q5_t16_ssm_out_08b": True,
         "dense_q5_t16_qkv": True,
         "dense_q5_t16_h5120": True,
+        "dense_q8_raw": False,
         "dense_q6_qmicro_planar": True,
         "dense_q6_qmicro_planar_excluded_slots": ("attn_qkv",),
     }

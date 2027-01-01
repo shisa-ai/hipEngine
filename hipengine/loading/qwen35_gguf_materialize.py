@@ -400,6 +400,7 @@ def plan_qwen35_gguf_materialization(
     dense_q5_t16_ssm_out_08b: bool = False,
     dense_q5_t16_qkv: bool = False,
     dense_q5_t16_h5120: bool = False,
+    dense_q8_raw: bool = False,
     dense_q6_qmicro_planar: bool = False,
     dense_q6_qmicro_planar_excluded_slots: Iterable[str] = (),
 ) -> Qwen35GGUFMaterializationPlan:
@@ -470,6 +471,7 @@ def plan_qwen35_gguf_materialization(
             dense_q5_t16_ssm_out_08b=bool(dense_q5_t16_ssm_out_08b),
             dense_q5_t16_qkv=bool(dense_q5_t16_qkv),
             dense_q5_t16_h5120=bool(dense_q5_t16_h5120),
+            dense_q8_raw=bool(dense_q8_raw),
             dense_q6_qmicro_planar=bool(dense_q6_qmicro_planar),
             dense_q6_qmicro_planar_excluded_slots=q6_planar_excluded,
         )
@@ -491,6 +493,7 @@ def plan_qwen35_gguf_materialization(
             dense_q5_t16_ssm_out_08b=bool(dense_q5_t16_ssm_out_08b),
             dense_q5_t16_qkv=bool(dense_q5_t16_qkv),
             dense_q5_t16_h5120=bool(dense_q5_t16_h5120),
+            dense_q8_raw=bool(dense_q8_raw),
             dense_q6_qmicro_planar=bool(dense_q6_qmicro_planar),
             dense_q6_qmicro_planar_excluded_slots=q6_planar_excluded,
             slot_filter=allowed_slots,
@@ -1080,6 +1083,7 @@ def _plan_layer(
     dense_q5_t16_ssm_out_08b: bool = False,
     dense_q5_t16_qkv: bool = False,
     dense_q5_t16_h5120: bool = False,
+    dense_q8_raw: bool = False,
     dense_q6_qmicro_planar: bool = False,
     dense_q6_qmicro_planar_excluded_slots: frozenset[str] = frozenset(),
     slot_filter: frozenset[str] | None = None,
@@ -1103,6 +1107,7 @@ def _plan_layer(
             dense_q5_t16_ssm_out_08b=dense_q5_t16_ssm_out_08b,
             dense_q5_t16_qkv=dense_q5_t16_qkv,
             dense_q5_t16_h5120=dense_q5_t16_h5120,
+            dense_q8_raw=dense_q8_raw,
             dense_q6_qmicro_planar=dense_q6_qmicro_planar,
             dense_q6_qmicro_planar_excluded_slots=(
                 dense_q6_qmicro_planar_excluded_slots
@@ -1248,6 +1253,7 @@ def plan_qwen35_gguf_weight_spec(
     dense_q5_t16_ssm_out_08b: bool = False,
     dense_q5_t16_qkv: bool = False,
     dense_q5_t16_h5120: bool = False,
+    dense_q8_raw: bool = False,
     dense_q6_qmicro_planar: bool = False,
     dense_q6_qmicro_planar_excluded_slots: Iterable[str] = (),
 ) -> Qwen35GGUFWeightSpec:
@@ -1273,6 +1279,7 @@ def plan_qwen35_gguf_weight_spec(
         dense_q5_t16_ssm_out_08b=bool(dense_q5_t16_ssm_out_08b),
         dense_q5_t16_qkv=bool(dense_q5_t16_qkv),
         dense_q5_t16_h5120=bool(dense_q5_t16_h5120),
+        dense_q8_raw=bool(dense_q8_raw),
         dense_q6_qmicro_planar=bool(dense_q6_qmicro_planar),
         dense_q6_qmicro_planar_excluded_slots=frozenset(
             str(slot) for slot in dense_q6_qmicro_planar_excluded_slots
@@ -1296,6 +1303,7 @@ def _spec_for_tensor(
     dense_q5_t16_ssm_out_08b: bool = False,
     dense_q5_t16_qkv: bool = False,
     dense_q5_t16_h5120: bool = False,
+    dense_q8_raw: bool = False,
     dense_q6_qmicro_planar: bool = False,
     dense_q6_qmicro_planar_excluded_slots: frozenset[str] = frozenset(),
 ) -> Qwen35GGUFWeightSpec:
@@ -1566,7 +1574,9 @@ def _spec_for_tensor(
             allocation_names=("raw",),
             sidecar_layouts=_sidecar_layouts_for_tensor(slot_path, tensor),
         )
-    if qtype == GGMLQuantizationType.Q8_0 and decode_repack and slot_path.startswith("layers.") and len(tensor.shape) == 2:
+    # ``dense_q8_raw``: the GPU has the kernels of ``runtime.gguf_q8_raw``, which read the rows as they are in the file.
+    if (qtype == GGMLQuantizationType.Q8_0 and decode_repack and not dense_q8_raw and slot_path.startswith("layers.")
+            and len(tensor.shape) == 2):
         allocation_names = ("tiles",)
         if gguf_q8_0_raw_sidecar_enabled() and (
             gguf_q8_0_raw_sidecar_all_enabled() or _is_linear_attention_q8_pair_tensor(slot_path, tensor)

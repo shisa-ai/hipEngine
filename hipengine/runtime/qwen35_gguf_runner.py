@@ -30887,6 +30887,9 @@ class Qwen35GGUFResidentSession:
         self._t16_f16_rocblas_prefill_library = None
         graph_lifetime_of(self).close_decode_graphs()
         self.close_decode_graph_submission_contexts()
+        owner = getattr(self, "launch_decision_owner", None)
+        if owner is not None:
+            owner.close()  # No graph refers to its rows any more.
         if self.runner is not None and self.runner.__dict__.get("_dms_decode_owner") is self:
             self.runner.__dict__.pop("_dms_decode_owner", None)
         dms_backend = self._dms_backend

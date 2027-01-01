@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
+from hipengine.runtime.gguf_q8_raw import launch_raw_q8_0, takes_raw_q8_0
 from hipengine.runtime.gguf_launch_policy import (
     capability_allows_dense_f32_pair,
     capability_variant,
@@ -5822,6 +5823,11 @@ def launch_gguf_linear(
     """
 
     spans = _source_f16_slab_spans.get()
+    if (spans is None and threads == 0 and registered_variant is None
+            and launch_raw_q8_0(((weight, out_ptr, out_features),), x_ptr, rows=rows, width=in_features,
+                                activation=activation_dtype, output=output_dtype, backend=backend, stream=stream,
+                                runtime=runtime, record=_record_gguf_linear_dispatch)):
+        return
     if spans is None:
         _launch_gguf_linear_impl(
             weight,
@@ -8414,6 +8420,11 @@ def launch_gguf_linear_pair(
         int(out_features) if out_features_b is None else int(out_features_b)
     )
     spans = _source_f16_slab_spans.get()
+    if (spans is None and threads == 0
+            and launch_raw_q8_0(((weight_a, out_a_ptr, out_features), (weight_b, out_b_ptr, resolved_out_features_b)), x_ptr,
+                                rows=rows, width=in_features, activation=activation_dtype, output=output_dtype,
+                                backend=backend, stream=stream, runtime=runtime, record=_record_gguf_linear_dispatch)):
+        return True
     if spans is None:
         return _launch_gguf_linear_pair_impl(
             weight_a,
@@ -11776,6 +11787,13 @@ def launch_gguf_linear_triple(
 ) -> bool:
     """Launch a supported same-input triple of GGUF projections."""
 
+    if threads == 0 and launch_raw_q8_0(
+            ((weight_a, out_a_ptr, out_features),
+             (weight_b, out_b_ptr, out_features if out_features_b is None else out_features_b),
+             (weight_c, out_c_ptr, out_features if out_features_c is None else out_features_c)), x_ptr, rows=rows,
+            width=in_features, activation=GGUF_ACTIVATION_BF16, output=GGUF_OUTPUT_BF16, backend=backend, stream=stream,
+            runtime=runtime, record=_record_gguf_linear_dispatch):
+        return True
     plan = _resolve_gguf_linear_triple_plan(
         weight_a,
         weight_b,
@@ -12055,6 +12073,13 @@ def launch_gguf_linear_pair_concat(
     decode so the two Q8_0 projections share one T16 kernel launch family.
     """
 
+    if threads == 0 and takes_raw_q8_0((weight_a, weight_b), rows=rows, width=in_features, backend=backend):
+        # One row of both outputs is one piece. Of several rows each output is, so the caller asks for the pair instead.
+        half = int(out_features)
+        return rows == 1 and launch_raw_q8_0(
+            ((weight_a, out_ptr, half), (weight_b, out_ptr + half * DType.BF16.itemsize, half)), x_ptr, rows=rows,
+            width=in_features, activation=GGUF_ACTIVATION_BF16, output=GGUF_OUTPUT_BF16, backend=backend, stream=stream,
+            runtime=runtime, record=_record_gguf_linear_dispatch)
     plan = _resolve_gguf_linear_pair_concat_plan(
         weight_a,
         weight_b,

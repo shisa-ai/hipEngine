@@ -44,6 +44,7 @@ def test_resolve_flags_defaults_with_empty_capabilities():
         "dense_q5_t16_ssm_out_08b": False,
         "dense_q5_t16_qkv": False,
         "dense_q5_t16_h5120": False,
+        "dense_q8_raw": False,
         "dense_q6_qmicro_planar": False,
         "dense_q6_qmicro_planar_excluded_slots": (),
     }
