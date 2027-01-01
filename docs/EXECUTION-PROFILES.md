@@ -113,8 +113,12 @@ accumulator, form the independent float64 product, then apply the declared
 final conversion (FP32, then BF16 round-to-nearest, ties-to-even) **to the
 reference only**. Apply the operand-class bound to that comparison. Also
 report relative L2 and max-abs against the unrounded product to expose total
-error. Do not round intermediate sums, change the class to BF16 for an F16
-multiply, or round the candidate again. Keep an independent check of the
+error. A bound below half a BF16 step (2^-9), such as `1e-5`, is finer than the
+stored value can show: a correct sum next to a rounding boundary may be stored
+one step away from the reference. There, measure how far the unrounded
+reference lies from the nearest sum that rounds to the stored value
+(`tests/_quantized_operator.py`). Do not round intermediate sums, change the
+class to BF16 for an F16 multiply, or round the candidate again. Keep an independent check of the
 unrounded accumulator when the operator exposes it.
 
 Require finite outputs and report max-abs error. Cover the declared shape

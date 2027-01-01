@@ -76,9 +76,11 @@ def test_selected_q5_accumulation_can_land_on_a_bf16_midpoint(threads):
         assert_integer_projection(accumulator, exact)
     if threads == 64:
         assert fused[0, 0] == -15.46875 < exact[0, 0]
-        assert_integer_projection([[-15.5]], fused[:1], bf16=True)
-        with pytest.raises(AssertionError):
-            assert_integer_projection([[-15.5]], exact[:1], bf16=True)
+        # The sum is stored one step away from the rounded reference, and both are right.
+        for reference in (fused[:1], exact[:1]):
+            assert_integer_projection([[-15.5]], reference, bf16=True)
+            with pytest.raises(AssertionError):
+                assert_integer_projection([[-15.5625]], reference, bf16=True)
 
 
 def test_projection_measures_math_instead_of_token_rank():

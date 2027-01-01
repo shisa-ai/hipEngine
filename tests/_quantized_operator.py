@@ -6,6 +6,27 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data, unp
 from scripts.wmma_output_reference import bf16_output_errors
 
 
+# A correct sum may lie on the other side of a rounding boundary than the reference. One such value differs by a whole
+# step of BF16, 0.4 to 0.8%, so finer bounds are checked against all sums that round to the stored value.
+_BF16_STEP = 2.0**-8
+
+
+def bf16_rounding_distance(stored, reference) -> np.ndarray:
+    """How far each float64 ``reference`` lies from the nearest sum that is stored as the BF16 value ``stored``."""
+
+    bits = np.asarray(stored, dtype=np.float32).view(np.uint32)
+    assert not (bits & 0xFFFF).any(), "these are not stored BF16 values"
+    size = (bits & 0x7FFFFFFF) >> 16
+
+    def value(steps):
+        return np.copysign((np.abs(steps).astype(np.uint32) << 16).view(np.float32).astype(np.float64), steps)
+
+    steps = size.astype(np.int64)
+    here, below, above = (value(steps + offset) for offset in (0, -1, 1))
+    along = np.where(bits >> 31, -1.0, 1.0) * np.asarray(reference, dtype=np.float64)
+    return np.maximum(np.maximum((below + here) / 2 - along, along - (here + above) / 2), 0.0)
+
+
 def assert_operator_error(actual, reference, *, bound: float, bf16: bool = False) -> None:
     """Check the output boundary and include absolute error in failures."""
     actual = np.asarray(actual, dtype=np.float64)
@@ -14,6 +35,10 @@ def assert_operator_error(actual, reference, *, bound: float, bf16: bool = False
     assert np.isfinite(actual).all() and np.isfinite(reference).all()
     if bf16:
         errors = bf16_output_errors(actual, reference)
+        if bound < _BF16_STEP / 2:
+            distance, norm = np.linalg.norm(bf16_rounding_distance(actual, reference)), np.linalg.norm(reference)
+            errors["relative_l2_to_stored"] = errors["relative_l2"]
+            errors["relative_l2"] = float(distance / norm if norm else (np.inf if distance else 0.0))
     else:
         delta = actual - reference
         norm = np.linalg.norm(reference)
