@@ -171,6 +171,11 @@ def test_strided_gate_matches_copied_gate_and_writes_its_f16_image():
         qwen4_exp_qsa_gate_context_strided_f32(
             ctx.ptr, qp.ptr, strided.ptr, zeros.size, head_dim,
             output_f16_ptr=image.ptr)
+        width = q_heads * head_dim
+        padded = dev.put(np.full((rows, width + 64), 7, np.float16))
+        qwen4_exp_qsa_gate_context_strided_f32(
+            ctx.ptr, qp.ptr, strided.ptr, zeros.size, head_dim,
+            output_f16_ptr=padded.ptr, f16_width=width, f16_pad=64)
         # Without a gate buffer the split kernel still writes query and key.
         query2 = dev.put(zeros)
         qwen4_exp_qsa_split_norm_rope_rows_f32(
@@ -179,9 +184,11 @@ def test_strided_gate_matches_copied_gate_and_writes_its_f16_image():
         want = dev.get(copied, zeros)
         got = dev.get(strided, zeros)
         half = dev.get(image, np.zeros((rows, q_heads, head_dim), np.float16))
+        spread = dev.get(padded, np.zeros((rows, width + 64), np.float16))
         q1, q2 = dev.get(query, zeros), dev.get(query2, zeros)
     finally:
         dev.close()
     assert np.array_equal(want.view(np.uint32), got.view(np.uint32))
     assert np.array_equal(half.view(np.uint16), want.astype(np.float16).view(np.uint16))
+    assert np.array_equal(spread[:, :width].reshape(half.shape), half) and (spread[:, width:] == 7).all()
     assert np.array_equal(q1.view(np.uint32), q2.view(np.uint32))

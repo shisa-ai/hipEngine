@@ -263,12 +263,13 @@ from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR_VARIANT
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
+    ROW_PAD,
     declare_f16_mirror,
-    invalidate_f16_mirror, lookup_f16_mirror,
+    invalidate_f16_mirror, lookup_f16_mirror, lookup_f16_rows,
 )
 from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_register_tiles as register_tiles
 from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
-from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16_rows
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
     IQ_EXPERT_GATE_UP_VARIANT,
     IQ_EXPERT_GEMV_VARIANT,
@@ -440,25 +441,25 @@ def _register_tiles(weight, layer, variant, rows, k, n):
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
-def _f16_rows(x, count, *, stream, runtime) -> int:
-    """The FP16 image of ``count`` FP32 values: the producer's, or one in the staging area. 0 if neither is there."""
-    half = lookup_f16_mirror(x, count)
-    if half:
+def _f16_rows(x, rows, width, *, stream, runtime) -> tuple[int, int]:
+    """The FP16 image of FP32 rows and its stride: the producer's, or one in the staging area. Zeros without either."""
+    half = lookup_f16_rows(x, rows, width)
+    if half[0]:
         return half
-    stage = wide_f16_activation_workspace()
-    if stage is None or stage.nbytes < count * 2:
-        return 0
+    stage, stride = wide_f16_activation_workspace(), width + ROW_PAD
+    if stage is None or stage.nbytes < rows * stride * 2:
+        return 0, 0
     _invalidate_wide_f16_pair()
-    f32_to_f16(x, stage.ptr, count, stream=stream, runtime=runtime)
-    return stage.ptr
+    f32_to_f16_rows(x, stage.ptr, rows, width, stride, stream=stream, runtime=runtime)
+    return stage.ptr, stride
 
 
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
     tiles = (_register_tiles(weight, 'linear', register_tiles.REGISTER_TILES_VARIANT, rows, k, n)
              if activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32 else None)
-    half = _f16_rows(x, rows * k, stream=stream, runtime=runtime) if tiles is not None else 0
+    half, stride = _f16_rows(x, rows, k, stream=stream, runtime=runtime) if tiles is not None else (0, 0)
     if half:
-        tiles(half, weight.allocation('raw').tensor.ptr, y, rows, k, n, stream=stream, runtime=runtime)
+        tiles(half, weight.allocation('raw').tensor.ptr, y, rows, k, n, x_stride=stride, stream=stream, runtime=runtime)
         _record_gguf_linear_dispatch(backend=weight.backend, layer='linear', quant=weight.spec.quant_key,
             variant=register_tiles.REGISTER_TILES_VARIANT, abi='raw', rows=rows, in_features=k, out_features=n,
             activation_dtype=activation_dtype, output_dtype=output_dtype)
@@ -4145,7 +4146,10 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
         # The gated context's F16 image goes to the wide-route workspace and
         # is declared, so the output projection skips its own conversion.
         workspace = wide_f16_activation_workspace()
-        if workspace is not None and workspace.nbytes >= output_count * q_width * 2:
+        # Only the register tiles read padded rows.
+        pad = 0 if _register_tiles(weights.projections["attn_output"], "linear", register_tiles.REGISTER_TILES_VARIANT,
+                                   output_count, q_width, hidden) is None else ROW_PAD
+        if workspace is not None and workspace.nbytes >= output_count * (q_width + pad) * 2:
             _invalidate_wide_f16_pair()
             gated_f16 = workspace.ptr
         context_ptr = scratch.context.ptr + output_start * q_width * DType.FP32.itemsize
@@ -4160,11 +4164,13 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             output_count * q_width,
             head_dim,
             output_f16_ptr=gated_f16,
+            f16_width=q_width,
+            f16_pad=pad,
             stream=stream,
             runtime=active_runtime,
         )
         if gated_f16:
-            declare_f16_mirror(gated_ptr, output_count * q_width, gated_f16)
+            declare_f16_mirror(gated_ptr, output_count * q_width, gated_f16, width=q_width, stride=q_width + pad)
         _prefill_projection(
             weights.projections["attn_output"],
             gated_ptr,
@@ -11641,11 +11647,13 @@ def run_qwen4_exp_gdn_token_mixer(
                                     qkv_width)
                     if (gdn_exact_bulk_conv and conv_kernel == 4 and hidden <= register_tiles.WIDEST_REGISTER_K
                         and not state_rows_capture) else None)
-        half = _f16_rows(mixed_ptr, rows * hidden, stream=stream, runtime=active_runtime) if convolve is not None else 0
+        half, stride = (_f16_rows(mixed_ptr, rows, hidden, stream=stream, runtime=active_runtime)
+                        if convolve is not None else (0, 0))
         if half:
             convolve(
                 half, weights["attn_qkv"].allocation("raw").tensor.ptr, conv_weight_ptr, conv_state_ptr,
-                scratch.qkv.ptr, scratch.conv.ptr, rows, hidden, qkv_width, stream=stream, runtime=active_runtime,
+                scratch.qkv.ptr, scratch.conv.ptr, rows, hidden, qkv_width, x_stride=stride, stream=stream,
+                runtime=active_runtime,
             )
             convolved = True
             _prefill_projection(
@@ -11763,7 +11771,7 @@ def run_qwen4_exp_gdn_token_mixer(
                 # next launch, and the only reader of ``core``) finds it in
                 # place of its own conversion.
                 core_image_kwargs = {}
-                core_count = rows * num_v_heads * head_dim
+                core_count, core_f32, core_stride = rows * core_width, scratch.core.ptr, 0
                 image_workspace = wide_f16_activation_workspace()
                 if (
                     getattr(tile16, "publishes_f16_image", False)
@@ -11798,6 +11806,13 @@ def run_qwen4_exp_gdn_token_mixer(
                     # The arithmetic of the row-split owner, with the output stage in the same launch.
                     tile16 = resolve(backend=per_head.backend, layer=per_head.layer, quant=per_head.quant,
                                      variant=per_head.variant)
+                    stride = core_width + ROW_PAD
+                    if ('core_f16_ptr' in core_image_kwargs and image_workspace.nbytes >= rows * stride * 2
+                            and _register_tiles(weights['ssm_out'], 'linear', register_tiles.REGISTER_TILES_VARIANT,
+                                                rows, core_width, hidden) is not None):
+                        # The register tiles of the output projection read padded half(core) and nothing else does.
+                        core_f32, core_stride = 0, stride
+                        core_image_kwargs['f16_stride'] = stride
                 elif (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
                         and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
                         and loom_gdn.supports(rows, num_k_heads, num_v_heads, head_dim)):
@@ -11843,7 +11858,7 @@ def run_qwen4_exp_gdn_token_mixer(
                 )
                 if 'core_f16_ptr' in core_image_kwargs:
                     declare_f16_mirror(
-                        scratch.core.ptr, core_count, image_workspace.ptr
+                        scratch.core.ptr, core_count, image_workspace.ptr, width=core_width, stride=core_stride,
                     )
             else:
                 qwen4_exp_gdn_prefill_columnwarps_f32(
@@ -11855,7 +11870,7 @@ def run_qwen4_exp_gdn_token_mixer(
                     a_ptr,
                     norm_weight_ptr,
                     recurrent_state_ptr,
-                    scratch.core.ptr,
+                    core_f32,
                     rows,
                     num_k_heads,
                     num_v_heads,

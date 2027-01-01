@@ -29,7 +29,7 @@ from hipengine.kernels.backends import (
     backend_package_capability,
     load_backend_kernel_package,
 )
-from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror
+from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror, lookup_f16_rows
 from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     register_dense_f16_gemm_kernels,
 )
@@ -912,7 +912,7 @@ def wide_f16_activation_pair(
     if (not wide_f16_pair_enabled()
             or workspace is None or not wide_f16_activation_enabled()
             or workspace.nbytes < count * 2
-            or lookup_f16_mirror(source_ptr, count)):
+            or lookup_f16_rows(source_ptr, rows, in_features)[0]):
         yield None
         return
     consumers = []

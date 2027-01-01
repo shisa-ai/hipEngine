@@ -155,7 +155,7 @@ def test_a_declared_f16_image_gives_the_same_bits(
     from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
         declare_f16_mirror, invalidate_f16_mirror,
     )
-    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16_rows
 
     rng = np.random.default_rng(rows + out_features)
     x = (rng.standard_normal((rows, in_features)) * 0.5).astype(np.float32)
@@ -165,24 +165,25 @@ def test_a_declared_f16_image_gives_the_same_bits(
             else dense_f16_gemm_f32_bf16w_f32_out)
     runtime = get_hip_runtime()
     xd = malloc(x.nbytes, runtime=runtime)
-    hd = malloc(x.nbytes // 2, runtime=runtime)
+    hd = malloc(rows * (in_features + 64) * 2, runtime=runtime)
     wd = malloc(w_host.nbytes, runtime=runtime)
     od = malloc(rows * out_features * 4, runtime=runtime)
     try:
         copy_host_to_device(xd, host_array_ptr(x), runtime=runtime)
         copy_host_to_device(wd, host_array_ptr(w_host), runtime=runtime)
-        f32_to_f16(xd.ptr, hd.ptr, rows * in_features, runtime=runtime)
         results = []
-        for mirrored in (False, True):
+        for stride in (0, in_features, in_features + 64):  # No image, packed rows, padded rows.
             invalidate_f16_mirror()
-            if mirrored:
-                declare_f16_mirror(xd.ptr, rows * in_features, hd.ptr)
+            if stride:
+                f32_to_f16_rows(xd.ptr, hd.ptr, rows, in_features, stride, runtime=runtime)
+                declare_f16_mirror(xd.ptr, rows * in_features, hd.ptr, width=in_features, stride=stride)
             host = np.zeros(rows * out_features, np.float32)
             gemm(xd.ptr, wd.ptr, od.ptr, rows, in_features, out_features, runtime=runtime)
             runtime.device_synchronize()
             copy_device_to_host(host_array_ptr(host), od, runtime=runtime)
             results.append(host)
-        np.testing.assert_array_equal(results[1].view(np.uint32), results[0].view(np.uint32))
+        for got in results[1:]:
+            np.testing.assert_array_equal(got.view(np.uint32), results[0].view(np.uint32))
     finally:
         invalidate_f16_mirror()
         for buf in (xd, hd, wd, od):

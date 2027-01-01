@@ -14,7 +14,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror
+from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_rows
 from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
@@ -109,13 +109,14 @@ def _make(weight_dtype: str):
         active = runtime or get_hip_runtime()
         # A declared F16 image of this exact activation buffer replaces the
         # in-kernel conversion; the kernel then stages the same F16 bytes.
-        launch_symbol = symbol
+        launch_symbol, stride = symbol, ()
         if in_features % 64 == 0 and weight_dtype in _F16_ACT_SYMBOLS:
-            mirror_ptr = lookup_f16_mirror(x_ptr, rows * in_features)
+            mirror_ptr, x_stride = lookup_f16_rows(x_ptr, rows, in_features)
             if mirror_ptr:
                 x_ptr, launch_symbol = mirror_ptr, _F16_ACT_SYMBOLS[weight_dtype]
+                stride = (ctypes.c_int64(x_stride),)
         fn = getattr(lib, launch_symbol)
-        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * (3 + len(stride)) + [ctypes.c_void_p]
         fn.restype = ctypes.c_int
         err = fn(
             ctypes.c_void_p(x_ptr),
@@ -124,6 +125,7 @@ def _make(weight_dtype: str):
             ctypes.c_int64(rows),
             ctypes.c_int64(in_features),
             ctypes.c_int64(out_features),
+            *stride,
             ctypes.c_void_p(stream),
         )
         if err != HIP_SUCCESS:

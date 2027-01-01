@@ -287,6 +287,16 @@ def f32_to_f16(
         runtime.check(int(err))
 
 
+def f32_to_f16_rows(x_ptr: int, out_ptr: int, rows: int, width: int, stride: int, *, stream: int = 0,
+                    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None) -> None:
+    """:func:`f32_to_f16` for rows of ``width`` values that the output starts ``stride`` halves apart."""
+
+    fn = (library or build_gguf_q8_0_dense_wide(load=True)).hipengine_gguf_q8_0_f32_to_f16_rows
+    fn.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    (runtime or get_hip_runtime()).check(int(fn(x_ptr, out_ptr, rows, width, stride, stream)))
+
+
 def qwen4_exp_gr_up_mean_f16in_f32_out(
     x_ptr: int,
     qweight_ptr: int,
@@ -553,6 +563,7 @@ __all__ = [
     "build_gguf_q8_0_dense_wide",
     "dense_wide_streamk_slots_needed",
     "f32_to_f16",
+    "f32_to_f16_rows",
     "gguf_q8_0_dense_split64x128_f32_f32_out",
     "gguf_q8_0_dense_wide256_bf16in_f32_f32_out",
     "gguf_q8_0_dense_wide256_f16in_f32_f32_out",

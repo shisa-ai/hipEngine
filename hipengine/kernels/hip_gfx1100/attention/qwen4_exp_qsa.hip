@@ -343,7 +343,9 @@ __global__ void qsa_gate_context_strided_f32_kernel(
     float* __restrict__ output,
     _Float16* __restrict__ output_f16,
     int64_t elements,
-    int64_t head_dim) {
+    int64_t head_dim,
+    int64_t f16_width,
+    int64_t f16_pad) {
   const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index < elements) {
     const int64_t head_row = index / head_dim;
@@ -351,7 +353,8 @@ __global__ void qsa_gate_context_strided_f32_kernel(
     const float gate = q_projected[head_row * 2 * head_dim + head_dim + dimension];
     const float value = context[index] / (1.0f + __expf(-gate));
     output[index] = value;
-    if (output_f16 != nullptr) output_f16[index] = static_cast<_Float16>(value);
+    if (output_f16 != nullptr)
+      output_f16[index + (f16_pad != 0 ? index / f16_width * f16_pad : 0)] = static_cast<_Float16>(value);
   }
 }
 
@@ -3408,9 +3411,11 @@ extern "C" int hipengine_qwen4_exp_qsa_gate_context_strided_f32(
     void* output_f16,
     int64_t elements,
     int64_t head_dim,
+    int64_t f16_width,
+    int64_t f16_pad,
     hipStream_t stream) {
   if (!context || !q_projected || !output || elements <= 0 || head_dim <= 0 ||
-      elements % head_dim != 0) {
+      elements % head_dim != 0 || f16_pad < 0 || (f16_pad != 0 && f16_width <= 0)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   constexpr int threads = 256;
@@ -3419,6 +3424,6 @@ extern "C" int hipengine_qwen4_exp_qsa_gate_context_strided_f32(
       dim3(static_cast<uint32_t>((elements + threads - 1) / threads)), dim3(threads),
       0, stream, static_cast<const float*>(context),
       static_cast<const float*>(q_projected), static_cast<float*>(output),
-      static_cast<_Float16*>(output_f16), elements, head_dim);
+      static_cast<_Float16*>(output_f16), elements, head_dim, f16_width, f16_pad);
   return static_cast<int>(hipGetLastError());
 }

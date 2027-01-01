@@ -101,6 +101,36 @@ def test_the_convolution_is_the_same_in_pieces_and_leaves_its_history(device, k,
         np.testing.assert_array_equal(after, kept[0][1])
 
 
+@pytest.mark.parametrize("k,m", [(2048, 4096), (4096, 2048)])
+def test_padded_rows_give_the_same_bits(device, k, m):
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16_rows
+
+    rng = np.random.default_rng(k + 2 * m)
+    raw, _ = _weight(rng, m, k)
+    values = rng.normal(0, 1, (163, k)).astype(np.float32)
+    w, x, wide = device.put(raw), device.put(values.astype(np.float16)), device.put(values)
+    blank = np.full((164, k + 64), 7, np.float16)
+    padded = device.put(blank)
+    f32_to_f16_rows(wide.ptr, padded.ptr, 163, k, k + 64, runtime=device.runtime)
+    got = device.get(padded, blank)
+    np.testing.assert_array_equal(got[:163, :k], values.astype(np.float16))
+    assert (got[:, k:] == 7).all() and (got[163] == 7).all(), "wrote into the padding"
+    empty, results = np.zeros((163, m), np.float32), []
+    for source, stride in ((x, 0), (padded, k + 64)):
+        out = device.put(empty)
+        tiles.gguf_q8_0_register_tiles(source.ptr, w.ptr, out.ptr, 163, k, m, x_stride=stride, runtime=device.runtime)
+        results.append([device.get(out, empty)])
+        if k <= tiles.WIDEST_REGISTER_K:
+            taps, state, out = device.put(np.ones((m, 4), np.float32)), device.put(np.zeros((m, 4), np.float32)), device.put(empty)
+            tiles.gguf_q8_0_register_tiles_convolve(
+                source.ptr, w.ptr, taps.ptr, state.ptr, device.put(empty).ptr, out.ptr, 163, k, m, x_stride=stride,
+                runtime=device.runtime)
+            results[-1].append(device.get(out, empty))
+    for packed, spread in zip(*results, strict=True):
+        assert packed.any()
+        np.testing.assert_array_equal(packed, spread)
+
+
 def test_other_shapes_are_refused():
     assert tiles.supports(96, 2048, 8192) and not tiles.supports(95, 2048, 8192)
     assert not tiles.supports(96, 2048, 256) and not tiles.supports(96, 2048, 8200) and not tiles.supports(96, 32, 512)

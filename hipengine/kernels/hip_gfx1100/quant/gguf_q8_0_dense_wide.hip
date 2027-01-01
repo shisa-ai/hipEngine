@@ -1294,6 +1294,17 @@ __global__ void q8_0_f32_to_f16_kernel(const float* __restrict__ x,
   }
 }
 
+// The same values with rows of ``stride`` halves. A group converts 1,024 neighbouring values in vectors of four.
+__global__ void q8_0_f32_to_f16_rows_kernel(const float* __restrict__ x, half_t* __restrict__ out, int rows,
+                                            int width, int stride) {
+  typedef half_t half4 __attribute__((ext_vector_type(4)));
+  const int first = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) * 4, row = blockIdx.y;
+  if (first >= width) return;
+  const float4 v = *reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * width + first);
+  *reinterpret_cast<half4*>(out + static_cast<size_t>(row) * stride + first) = half4{
+      static_cast<half_t>(v.x), static_cast<half_t>(v.y), static_cast<half_t>(v.z), static_cast<half_t>(v.w)};
+}
+
 }  // namespace
 
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
@@ -1444,6 +1455,17 @@ extern "C" int hipengine_gguf_q8_0_f32_to_f16(const void* x,
                      dim3(static_cast<unsigned int>(blocks)), dim3(256), 0,
                      stream, static_cast<const float*>(x),
                      static_cast<half_t*>(out), n);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_f32_to_f16_rows(const void* x, void* out, int rows, int width, int stride,
+                                                   hipStream_t stream) {
+  if (!x || !out || rows <= 0 || width <= 0 || width % 4 || stride < width || stride % 4 ||
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15))
+    return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(q8_0_f32_to_f16_rows_kernel, dim3(static_cast<unsigned int>(width / 4 + 255) / 256, rows),
+                     dim3(256), 0, stream, static_cast<const float*>(x), static_cast<half_t*>(out), rows, width,
+                     stride);
   return static_cast<int>(hipGetLastError());
 }
 

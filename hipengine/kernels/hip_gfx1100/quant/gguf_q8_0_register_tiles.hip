@@ -118,11 +118,12 @@ __device__ __forceinline__ Tile tile_of(unsigned tokens) {
 
 struct Product {
   const uint8_t* w;
-  const _Float16* x;  // [rows][k]
+  const _Float16* x;  // [rows][x_stride], of which k count.
   float* y;           // [rows][m]
   int rows;
   int m;              // A multiple of 256.
   int k;              // A multiple of 64.
+  int x_stride;       // Halves from one row of x to the next.
   unsigned row_group;  // Row tiles of a token tile that run back to back.
   unsigned group_tokens;
   // With a convolution: its taps [m][4] and output [rows][m]. y then gets only the rows that are read again.
@@ -237,7 +238,7 @@ __device__ __forceinline__ void register_tile(const Product& g, int t0, int r0, 
   for (int p = 0; p < kUnits; ++p) {
     const int unit = tid + p * kThreads;
     const int token = unit / kChunks, chunk = unit % kChunks;
-    x_offset[p] = static_cast<unsigned>(((t0 + min(token, count - 1)) * static_cast<size_t>(g.k) + chunk * 8) * 2);
+    x_offset[p] = static_cast<unsigned>(((t0 + min(token, count - 1)) * static_cast<size_t>(g.x_stride) + chunk * 8) * 2);
     // Neighbouring tokens' chunks are permuted across the LDS banks.
     x_slot[p] = token * kChunks + (chunk ^ (token & 7));
   }
@@ -393,7 +394,7 @@ __global__ void convolution_history_kernel(const float* raw, float* history, int
 // there a group's rows span so much memory that three groups per WGP outrun the address translation.
 __global__ __launch_bounds__(kThreads) void gguf_q8_0_staged_tiles_kernel(
     const uint8_t* __restrict__ w, const _Float16* __restrict__ x, float* __restrict__ y, int rows, int m, int k,
-    unsigned tokens) {
+    int x_stride, unsigned tokens) {
   constexpr int BM = 256, BN = kTileTokens;
   constexpr int BK = 1;          // Blocks of 32 per stage.
   constexpr int WM = 4, WN = 2;  // Row groups times token groups of the waves.
@@ -424,7 +425,7 @@ __global__ __launch_bounds__(kThreads) void gguf_q8_0_staged_tiles_kernel(
   for (int p = 0; p < kBPer; ++p) {
     const int index = p * 256 + tid;
     const int t = t0 + index / BK;
-    b_ptr[p] = index < kBUnits && t < rows ? x + static_cast<size_t>(t) * k : nullptr;
+    b_ptr[p] = index < kBUnits && t < rows ? x + static_cast<size_t>(t) * x_stride : nullptr;
   }
   Words4 a_codes[kAPer][2];
   uint32_t a_d[kAPer];
@@ -537,20 +538,20 @@ __global__ __launch_bounds__(kThreads) void gguf_q8_0_staged_tiles_kernel(
   }
 }
 
-bool valid(const void* x, const void* w, const void* y, int rows, int m, int k) {
-  return x && w && y && rows > 0 && m > 0 && m % 256 == 0 && k > 0 && k % 64 == 0 &&
+bool valid(const void* x, const void* w, const void* y, int rows, int m, int k, int x_stride) {
+  return x && w && y && rows > 0 && m > 0 && m % 256 == 0 && k > 0 && k % 64 == 0 && x_stride >= k && x_stride % 8 == 0 &&
          (reinterpret_cast<uintptr_t>(x) & 15) == 0;
 }
 
 }  // namespace
 
 extern "C" int hipengine_gguf_q8_0_register_tiles(const void* x, const void* w, void* y, int rows, int k, int m,
-                                                  hipStream_t stream) {
+                                                  int x_stride, hipStream_t stream) {
   // An offset of 32 bits reaches every row's first block.
-  if (!valid(x, w, y, rows, m, k) || static_cast<size_t>(m) * (k / 32) * kBlockBytes >> 32 ||
-      static_cast<size_t>(rows) * k * 2 >> 32)
+  if (!valid(x, w, y, rows, m, k, x_stride) || static_cast<size_t>(m) * (k / 32) * kBlockBytes >> 32 ||
+      static_cast<size_t>(rows) * x_stride * 2 >> 32)
     return hipErrorInvalidValue;
-  const Product g{static_cast<const uint8_t*>(w), static_cast<const _Float16*>(x), static_cast<float*>(y), rows, m, k,
+  const Product g{static_cast<const uint8_t*>(w), static_cast<const _Float16*>(x), static_cast<float*>(y), rows, m, k, x_stride,
                   m % 512 == 0 ? 2u : 1u, group_tokens(rows, m, k), nullptr, nullptr};
   gguf_q8_0_register_tiles_kernel<false><<<dim3((rows + kTileTokens - 1) / kTileTokens, m / 256), kThreads, 0,
                                          stream>>>(g);
@@ -559,13 +560,13 @@ extern "C" int hipengine_gguf_q8_0_register_tiles(const void* x, const void* w, 
 
 extern "C" int hipengine_gguf_q8_0_register_tiles_convolve(
     const void* x, const void* w, const void* taps, void* history, void* raw, void* convolved, int rows, int k,
-    int m, hipStream_t stream) {
-  if (!valid(x, w, raw, rows, m, k) || rows < 4 || !taps || !history || !convolved ||
+    int m, int x_stride, hipStream_t stream) {
+  if (!valid(x, w, raw, rows, m, k, x_stride) || rows < 4 || !taps || !history || !convolved ||
       ((reinterpret_cast<uintptr_t>(taps) | reinterpret_cast<uintptr_t>(history)) & 15) || static_cast<size_t>(m) * (k / 32) * kBlockBytes >> 32 ||
-      static_cast<size_t>(rows) * k * 2 >> 32)
+      static_cast<size_t>(rows) * x_stride * 2 >> 32)
     return hipErrorInvalidValue;
   const Product g{static_cast<const uint8_t*>(w), static_cast<const _Float16*>(x), static_cast<float*>(raw), rows, m,
-                  k, m % 512 == 0 ? 2u : 1u, group_tokens(rows, m, k), static_cast<const float*>(taps),
+                  k, x_stride, m % 512 == 0 ? 2u : 1u, group_tokens(rows, m, k), static_cast<const float*>(taps),
                   static_cast<float*>(convolved)};
   const int tiles = (rows + kTileTokens - 1) / kTileTokens;
   gguf_q8_0_register_tiles_kernel<true><<<dim3(tiles, m / 256), kThreads, 0, stream>>>(g);
@@ -578,10 +579,10 @@ extern "C" int hipengine_gguf_q8_0_register_tiles_convolve(
 }
 
 extern "C" int hipengine_gguf_q8_0_staged_tiles(const void* x, const void* w, void* y, int rows, int k, int m,
-                                                hipStream_t stream) {
-  if (!valid(x, w, y, rows, m, k)) return hipErrorInvalidValue;
+                                                int x_stride, hipStream_t stream) {
+  if (!valid(x, w, y, rows, m, k, x_stride)) return hipErrorInvalidValue;
   gguf_q8_0_staged_tiles_kernel<<<dim3((rows + kTileTokens - 1) / kTileTokens, m / 256), kThreads, 0, stream>>>(
       static_cast<const uint8_t*>(w), static_cast<const _Float16*>(x), static_cast<float*>(y), rows, m, k,
-      group_tokens(rows, m, k));
+      x_stride, group_tokens(rows, m, k));
   return hipGetLastError();
 }

@@ -182,7 +182,8 @@ __global__ void dense_f16_gemm_staged_kernel(
     float* __restrict__ out,
     int rows,
     int in_features,
-    int out_features) {
+    int out_features,
+    int x_stride) {
   constexpr int BK = 64;
   constexpr int STRIDE = BK + 8;
   constexpr int WAVES_N = 8 / WAVES_M;
@@ -223,7 +224,7 @@ __global__ void dense_f16_gemm_staged_kernel(
       const int row = row0 + idx / (BK / 4);
       const int k = k0 + (idx % (BK / 4)) * 4;
       if (row < rows) {
-        breg[i] = stage4(x + static_cast<size_t>(row) * in_features + k);
+        breg[i] = stage4(x + static_cast<size_t>(row) * x_stride + k);
       } else {
         breg[i] = halfx4_t{0, 0, 0, 0};
       }
@@ -346,7 +347,8 @@ int launch_staged(const float* x, const WeightT* weight, float* out,
       dim3(static_cast<unsigned int>((out_features + BM - 1) / BM),
            static_cast<unsigned int>((rows + BN - 1) / BN)),
       dim3(256), 0, stream, x, weight, out, static_cast<int>(rows),
-      static_cast<int>(in_features), static_cast<int>(out_features));
+      static_cast<int>(in_features), static_cast<int>(out_features),
+      static_cast<int>(in_features));
   return static_cast<int>(hipGetLastError());
 }
 
@@ -738,7 +740,8 @@ extern "C" int hipengine_dense_f16_gemm_f16_f16w_f32_out(
            static_cast<unsigned int>((rows + BN - 1) / BN)),                   \
       dim3(256), 0, stream, static_cast<const half_t*>(x),                     \
       static_cast<const half_t*>(weight), out, static_cast<int>(rows),         \
-      static_cast<int>(in_features), static_cast<int>(out_features))
+      static_cast<int>(in_features), static_cast<int>(out_features),           \
+      static_cast<int>(in_features))
   if (tile == 2) {
     HIPENGINE_F16_F16_LAUNCH(128, 256, 2);
   } else if (tile == 3) {
@@ -767,11 +770,13 @@ extern "C" int hipengine_dense_f16_gemm_f32_f16w_f32_out(
 // F16 activations (an image of the FP32 buffer, half(value) per element) with
 // FP32 or BF16 weights: the staged 128x128 kernel without the activation
 // conversion, so the products are those of the FP32-activation entry points.
+// The rows of the image are x_stride halves apart.
 template <typename WeightT>
 int launch_f16_act(const void* x, const WeightT* weight, float* out,
                    int64_t rows, int64_t in_features, int64_t out_features,
-                   hipStream_t stream) {
+                   int64_t x_stride, hipStream_t stream) {
   if (!x || !weight || !out || rows <= 0 || in_features <= 0 ||
+      x_stride < in_features || (x_stride % 4) != 0 || x_stride > INT32_MAX ||
       out_features <= 0 || (in_features % 64) != 0 || rows > INT32_MAX ||
       in_features > INT32_MAX || out_features > INT32_MAX) {
     return static_cast<int>(hipErrorInvalidValue);
@@ -782,22 +787,24 @@ int launch_f16_act(const void* x, const WeightT* weight, float* out,
            static_cast<unsigned int>((rows + 127) / 128)),
       dim3(256), 0, stream, static_cast<const half_t*>(x), weight, out,
       static_cast<int>(rows), static_cast<int>(in_features),
-      static_cast<int>(out_features));
+      static_cast<int>(out_features), static_cast<int>(x_stride));
   return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_dense_f16_gemm_f16_f32w_f32_out(
     const void* x, const float* weight, float* out, int64_t rows,
-    int64_t in_features, int64_t out_features, hipStream_t stream) {
+    int64_t in_features, int64_t out_features, int64_t x_stride,
+    hipStream_t stream) {
   return launch_f16_act<float>(x, weight, out, rows, in_features, out_features,
-                               stream);
+                               x_stride, stream);
 }
 
 extern "C" int hipengine_dense_f16_gemm_f16_bf16w_f32_out(
     const void* x, const uint16_t* weight, float* out, int64_t rows,
-    int64_t in_features, int64_t out_features, hipStream_t stream) {
+    int64_t in_features, int64_t out_features, int64_t x_stride,
+    hipStream_t stream) {
   return launch_f16_act<uint16_t>(x, weight, out, rows, in_features,
-                                  out_features, stream);
+                                  out_features, x_stride, stream);
 }
 
 // Measurement and parity entry points: the same GEMM on a named tile.

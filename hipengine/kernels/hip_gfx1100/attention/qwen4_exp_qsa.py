@@ -480,13 +480,16 @@ def qwen4_exp_qsa_gate_context_strided_f32(
     head_dim: int,
     *,
     output_f16_ptr: int = 0,
+    f16_width: int = 0,
+    f16_pad: int = 0,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """:func:`qwen4_exp_qsa_gate_context_f32` with the gate read from the q
     projection (``[row][head][2 * head_dim]``, gate second); optionally also
-    writes the output's F16 image."""
+    writes the output's F16 image, with ``f16_pad`` unwritten values after
+    every ``f16_width``."""
 
     if elements <= 0 or head_dim <= 0 or elements % head_dim:
         raise ValueError("elements must be a positive multiple of head_dim")
@@ -496,12 +499,12 @@ def qwen4_exp_qsa_gate_context_strided_f32(
         library,
         "hipengine_qwen4_exp_qsa_gate_context_strided_f32",
         (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-         ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p),
+         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p),
         ctypes.c_int,
     )
     _check_launch(runtime, fn(
         context_ptr, q_projected_ptr, output_ptr, output_f16_ptr or None,
-        elements, head_dim, stream))
+        elements, head_dim, f16_width, f16_pad, stream))
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_f32(
