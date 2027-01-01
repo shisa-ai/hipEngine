@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate strict-teacher execution-profile captures into one JSON artifact."""
+"""Screen strict-teacher captures. Drift is diagnostic; this does not qualify a plan."""
 
 from __future__ import annotations
 
@@ -133,7 +133,7 @@ def main() -> int:
     _write_json_atomic(output, artifact)
     decision = artifact["decision"]
     print(
-        f"execution_profile={artifact['execution_profile']} status={decision['status']} "
+        f"execution_profile={artifact['execution_profile']} screen={decision['status']} "
         f"automatic={str(decision['eligible_for_automatic_admission']).lower()} "
         f"artifact={output}"
     )

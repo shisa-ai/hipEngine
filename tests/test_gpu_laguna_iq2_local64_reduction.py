@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -375,6 +375,4 @@ def test_local64_reduction_passes_independent_iq2_cpu_gate(hip_context) -> None:
     np.testing.assert_array_equal(candidate, control)
     reference = _cpu_reference(x_bits, selected, gate, up)
     candidate_f32 = bf16_to_float32(candidate)
-    quality = evaluate_logits(reference, candidate_f32)
-    assert quality.kl_max <= 0.05
-    assert quality.top1_agreement >= 0.90
+    assert_operator_error(candidate_f32, reference, bound=8e-3, bf16=True)

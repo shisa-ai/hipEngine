@@ -45,15 +45,13 @@ def test_transport_policy(monkeypatch, slots, injected, override, expected):
 def test_capture_budget_is_per_mode_and_policy(remaining, expected):
     owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4', min_capture_steps=96)
     assert owner.can_run(False, (), remaining) is expected
-    owner.entries[False, (), 0] = Mock()
+    owner.entries[False, ()] = Mock()
     assert owner.can_run(False, (), 1)
     assert not owner.can_run(False, ('changed',), 1)
     assert not owner.can_run(True, (), 1)
     assert owner.can_run(True, (), remaining) is expected
-    # A short context is recorded for every slot at once, a long one for each.
-    assert owner.can_run(False, (), 1, 5)
-    owner.entries[True, (), 5] = Mock()
-    assert owner.can_run(True, (), 1, 5) and not owner.can_run(True, (), 1, 4)
+    owner.entries[True, ()] = Mock()
+    assert owner.can_run(True, (), 1)
 
 
 @pytest.mark.parametrize('position,end,sparse,expected', [
@@ -94,7 +92,7 @@ def test_only_a_kind_of_check_that_comes_often_is_recorded(monkeypatch):
     often = [owner.pays(True, 'five rows') for _ in range(replay.VERIFY_CAPTURE_CHECKS)]
     assert often == [False] * (replay.VERIFY_CAPTURE_CHECKS - 1) + [True]
     assert not owner.pays(True, 'two rows') and not owner.pays(False, 'five rows')
-    owner.entries[False, 'two rows', 0] = Mock()  # Recorded before: replayed from the first check.
+    owner.entries[False, 'two rows'] = Mock()  # Recorded before: replayed from the first check.
     assert owner.pays(False, 'two rows')
 
 
@@ -114,7 +112,7 @@ def test_each_slot_has_its_own_cursors(monkeypatch):
     owner.run([ix], 14, True, (), capture, slot=1)
     owner.run([ix], 15, True, (), capture, slot=1)
     assert len(captured) == 1 and ix.cursor_host == [2, 16] and ix.pooled_count_host == [0, 4]
-    assert set(owner.entries) == {(True, (), 1)}
+    assert set(owner.entries) == {(True, ())}
 
 
 def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypatch):
@@ -176,6 +174,16 @@ def test_replay_publishes_cursors_once_and_retires_children_first(monkeypatch):
     assert events == ['child', 'context']
     rt.graph_destroy.assert_called_once_with(12)
     rt.stream_destroy.assert_called_once_with(7)
+
+
+def test_every_shape_is_recorded_at_once_before_the_first_request():
+    owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4', min_capture_steps=96)
+    assert not owner.can_run(True, (), 5) and not owner.often('two')
+    with owner.at_once():
+        assert owner.can_run(True, (), 0) and owner.often('two') and owner.often('three')
+        owner.refused.add('four')
+        assert not owner.often('four')
+    assert not owner.can_run(True, (), 5) and not owner.often('two')
 
 
 def test_only_a_shape_of_several_rows_that_comes_often_is_recorded():

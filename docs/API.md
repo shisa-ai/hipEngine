@@ -593,6 +593,10 @@ matching `Muse-Glimmer-1.5-30B-INT4-assistant` directory as `draft_model`
 and set `speculative_provider="dflash"` on `hipengine.LLM`. Use BF16 KV.
 The packed path does not accept a vision projector.
 
+A SoloSpec adapter drafts without a second model. Pass its GGUF as
+`--draft-model`. See the
+[model card](model-cards/MODEL-MUSE-GLIMMER-1.5.md#solospec-drafting-without-a-draft-model).
+
 Muse Glimmer 30B ships a block-diffusion drafter (DFlash) as a separate
 `dflash-*.gguf` sidecar beside the target artifact. DFlash drafts candidate
 tokens and verifies them against the target, so its greedy output is identical

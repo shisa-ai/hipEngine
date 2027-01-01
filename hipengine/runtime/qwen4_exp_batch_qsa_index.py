@@ -546,6 +546,16 @@ class Qwen4ExpBatchQsaIndexState:
         self.pooled_count_host[parsed] = min(int(self.pooled_count_host[parsed]), cursor // self.compression_ratio)
         self.active = None
 
+    def stand_at(self, slot: int, cursor: int) -> None:
+        """Count ``cursor`` keys in an empty ``slot``, which holds zeros. Only for steps whose answer nobody reads."""
+
+        parsed = self._require_slot(slot)
+        if int(self.cursor_host[parsed]) or not 0 < cursor <= self.complete_blocks * self.compression_ratio:
+            raise ValueError(f"slot {parsed} cannot be put at {cursor}")
+        self.cursor_host[parsed] = cursor
+        self.pooled_count_host[parsed] = cursor // self.compression_ratio
+        self.active = None
+
     def validate_rows(
         self, slot_ids: Sequence[int], *, chains: bool = False
     ) -> Qwen4ExpBatchQsaIndexRowPlan:
@@ -1003,8 +1013,8 @@ class Qwen4ExpBatchQsaIndexState:
         """The selection of every active row, short contexts included, with launches that do not depend on the rows.
 
         Slots and positions come from device tables, so a recording of the launches fits any requests. A row
-        with no more complete blocks than the budget gets all of its positions. ``pool_backlog`` comes before,
-        and ``scored_blocks`` covers the longest row.
+        with no more complete blocks than the budget gets all of its positions. ``pool_backlog`` comes before.
+        ``scored_blocks`` covers the longest row that the recording is for. A shorter one costs no more for it.
         """
 
         self._require_open()

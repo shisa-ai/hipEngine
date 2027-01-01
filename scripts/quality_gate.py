@@ -47,18 +47,21 @@ Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
         --model /models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL \\
         --output /tmp/qwen4-35b-quality-gate.json
 
-Exit status: 0 pass, 1 fail, 2 usage or capability error.
+Exit status: 0 pass, 1 fail, 2 usage or capability error, 3 incomplete screen.
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import multiprocessing
 import platform
 from pathlib import Path
 import subprocess
@@ -74,7 +77,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 KIND = "hipengine_model_quality_gate"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+MIN_REPEATS = 3
+EXIT_STATUS = {"passed": 0, "failed": 1, "screen": 3}
 DEFAULT_GOLD = tuple(ROOT / "benchmarks" / "prompts" / f"quality-gate-{name}.jsonl"
                      for name in ("gold-v1", "mixed-extra-v1", "general-extra-v1"))
 DEFAULT_RETRIEVAL = ROOT / "benchmarks" / "prompts" / "qwen4exp-long-retrieval-v1.jsonl"
@@ -255,7 +260,7 @@ def read_change(mean: float, margin: float | None, limit: float) -> str:
 
 def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str, Any],
              candidate_repeats: Sequence[Mapping[str, Trajectory]],
-             reference: Mapping[str, Trajectory]) -> dict[str, Any]:
+             reference: Mapping[str, Trajectory], limited: bool = False) -> dict[str, Any]:
     """Compare the candidate's first repeat with the reference on every item.
 
     ``items`` carry ``id``, ``category``, ``gold_ids`` and optionally ``extra``. The verdict follows
@@ -265,6 +270,17 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
     if not candidate_repeats:
         raise GateError("no candidate run")
     candidate = candidate_repeats[0]
+    lengths = {str(item['id']): len(item['gold_ids']) for item in items}
+    required = {str(item['id']) for item in items if not item.get('extra')}
+    if not required or len(lengths) != len(items) or not all(lengths.values()):
+        raise GateError('invalid item coverage: need unique IDs and nonempty gold and repeat sets')
+    for index, run in enumerate((reference, *candidate_repeats)):
+        expected = lengths.keys() if index < 2 else required
+        if not expected <= run.keys() <= lengths.keys():
+            raise GateError(f'arm {index}: incomplete or unexpected item coverage')
+        for pid, t in run.items():
+            if not (len(t.nll) == len(t.argmax) == len(t.row_sha256) == lengths[pid]):
+                raise GateError(f'arm {index}, {pid}: incomplete token coverage')
     per_item = []
     by_category: dict[str, list[tuple[float, int, bool]]] = {}  # Mean, tokens and extra of each text.
     agree = rows = 0
@@ -272,8 +288,6 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
     for item in items:
         pid = str(item["id"])
         ref, cand = reference[pid], candidate[pid]
-        if len(ref.nll) != len(cand.nll):
-            raise GateError(f"{pid}: arms scored different token counts")
         delta = [c - r for c, r in zip(cand.nll, ref.nll)]
         by_category.setdefault(str(item["category"]), []).append((_mean(delta), len(delta), bool(item.get("extra"))))
         agree += sum(int(a == b) for a, b in zip(ref.argmax, cand.argmax))
@@ -342,11 +356,17 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "gold_nll_mean": mean_delta <= MAX_MEAN_DELTA_NLL,
         "gold_nll_categories": not failing_categories,
         "retrieval": retrieval["candidate_correct"] >= retrieval["reference_correct"],
-        "determinism": not mismatched,
+        "determinism": False if mismatched else (True if len(candidate_repeats) >= MIN_REPEATS else None),
         "finite": finite,
     }
+    status = 'passed'
+    if any(value is False for value in checks.values()):
+        status = 'failed'
+    elif limited or checks['determinism'] is None:
+        status = 'screen'
     return {
-        "passed": all(checks.values()),
+        "status": status,
+        "passed": status == 'passed',
         "checks": checks,
         "limits": {"mean_delta_nll_max": MAX_MEAN_DELTA_NLL,
                    "category_delta_nll_max": MAX_CATEGORY_DELTA_NLL},
@@ -357,7 +377,7 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "categories": details,
         "failing_categories": failing_categories,
         "retrieval": retrieval,
-        "determinism": {"repeats": len(candidate_repeats), "texts": len(candidate_repeats[-1]), "mismatches": mismatched},
+        "determinism": {"repeats": len(candidate_repeats), "texts": len(required), "mismatches": mismatched},
         "gold_tokens": rows,
         "diagnostics": {"top1_agreement": agree / rows if rows else None},
         "position_buckets": position_summary["buckets"],
@@ -615,36 +635,92 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    gold = load_gold(*args.gold)
-    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)
-    if args.limit is not None:
-        gold = gold[: args.limit]
-        retrieval = retrieval[: args.limit]
-    started = time.time()
+def isolated_arm(worker: Callable[..., Any], *args: Any) -> Any:
+    """Do not inherit HIP state or leak a binder's settings into the next arm."""
+    try:
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn')) as pool:
+            return pool.submit(worker, *args).result()
+    except BrokenProcessPool as exc:
+        raise GateError(f'{worker.__name__} exited without a complete capture') from exc
 
+
+@contextmanager
+def iq_pin_probe(scope, identity, *, candidate):
+    """In an isolated worker only, test removal of a legacy dense-IQ slot override."""
+    if not scope:
+        yield
+        return
+    from collections import Counter
+    from unittest.mock import patch
+    from hipengine.runtime import gguf_linear as gl
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession as Session
+
+    decode = scope == 'decode'
+    method = '_iq_dense_decode_strict_slots' if decode else '_iq_dense_mmq_strict_slots'
+    quant = 'gguf_iq3_s' if decode else 'gguf_q3_k'
+    slots = getattr(Session, method)
+    record = gl._record_gguf_linear_dispatch
+    pins, owners = set(), Counter()
+
+    def select(session):
+        current = slots(session)
+        pins.update(current)
+        return () if candidate else current
+
+    def observe(**kw):
+        if kw['quant'] == quant and (kw['rows'] == 1 if decode else kw['rows'] >= 8):
+            owners[kw['variant']] += 1
+        return record(**kw)
+
+    with patch.object(Session, method, select), patch.object(gl, '_record_gguf_linear_dispatch', observe):
+        yield
+    expected = ('local32_gemv_bf16_bf16_out' if decode else
+                'dense_wmma_w4a16_prefill_coop_bf16_bf16_out')
+    if not pins or not owners or (candidate and expected not in owners):
+        raise GateError(f'no {scope} pin or {quant} launch witness: {dict(owners)}')
+    identity['iq_pin_probe'] = dict(scope=scope, unpin=candidate, pins=sorted(pins), owners=dict(owners))
+
+
+def _reference_arm(args, gold, retrieval):
     generator, reference_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.reference,
         max_sequence_length=args.max_sequence_length)
     try:
         items, spans = encode_items(generator, gold, retrieval)
-        reference = run_arm(generator, items, label=args.reference)
+        with iq_pin_probe(args.probe_iq_unpin, reference_identity, candidate=False):
+            reference = run_arm(generator, items, label=args.reference)
+        return reference_identity, items, spans, reference
     finally:
         _close(generator)
 
+
+def _candidate_arm(args, items):
     generator, candidate_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.candidate,
         max_sequence_length=args.max_sequence_length, kv_storage=args.candidate_kv_storage)
     try:
-        candidate_repeats = [
-            run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
-            for index in range(args.repeats)
-        ]
+        with iq_pin_probe(args.probe_iq_unpin, candidate_identity, candidate=True):
+            candidate_repeats = [
+                run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
+                for index in range(args.repeats)
+            ]
+        return candidate_identity, candidate_repeats
     finally:
         _close(generator)
 
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    gold = load_gold(*args.gold)[:args.limit]
+    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)[:args.limit]
+    started = time.time()
+    reference_identity, items, spans, reference = isolated_arm(_reference_arm, args, gold, retrieval)
+    candidate_identity, candidate_repeats = isolated_arm(_candidate_arm, args, items)
+    if args.probe_iq_unpin:
+        before, after = (arm['iq_pin_probe'] for arm in (reference_identity, candidate_identity))
+        if before['pins'] != after['pins'] or before['owners'].keys() == after['owners'].keys():
+            raise GateError('unpin needs matching original slots and distinct observed owners')
     verdict = evaluate(items, retrieval_spans=spans, candidate_repeats=candidate_repeats,
-                       reference=reference)
+                       reference=reference, limited=args.limit is not None or bool(args.probe_iq_unpin))
     return {
         "kind": KIND,
         "schema_version": SCHEMA_VERSION,
@@ -660,8 +736,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "reference": reference_identity,
         "candidate": candidate_identity,
-        "identical_plans": reference_identity["manifest_sha256"]
-        == candidate_identity["manifest_sha256"],
+        'candidate_iq_override': args.probe_iq_unpin,
+        'identical_plans': not args.probe_iq_unpin and (
+            reference_identity['manifest_sha256'] == candidate_identity['manifest_sha256']),
         "elapsed_seconds": round(time.time() - started, 1),
         # A --limit run is a smoke test of the harness, never a gate result.
         "limit": args.limit,
@@ -678,6 +755,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="profile under test (default: production)")
     parser.add_argument("--reference", default="strict",
                         help="reference profile (default: strict)")
+    parser.add_argument('--probe-iq-unpin', choices=('decode', 'prefill'),
+                        help='diagnostic only: remove legacy dense-IQ slots in the candidate worker; never qualifies')
     parser.add_argument("--candidate-kv-storage", default=None,
                         help="K/V storage of the candidate, for a model that offers more than one")
     parser.add_argument("--gold", type=Path, nargs="+", default=DEFAULT_GOLD,
@@ -686,12 +765,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-retrieval", action="store_true",
                         help="skip the long retrieval suite (models without long context)")
     parser.add_argument("--repeats", type=int, default=3,
-                        help="candidate repeats for the determinism check (default: 3)")
+                        help="candidate repeats (default: 3; fewer only screen, exit 3 if clean)")
     parser.add_argument("--max-sequence-length", type=int, default=20480)
     parser.add_argument("--limit", type=int, default=None,
                         help="first N items of each corpus (smoke runs; not a gate result)")
     parser.add_argument("--output", type=Path, default=None, help="write the JSON report here")
     args = parser.parse_args(argv)
+    if args.probe_iq_unpin and (args.candidate != 'production' or args.candidate_kv_storage
+                               or args.reference not in ('strict', 'production')):
+        parser.error('--probe-iq-unpin compares a production base with strict or production at unchanged KV')
+    if args.limit is not None and args.limit < 1:
+        parser.error('--limit must be at least 1')
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
     return args
@@ -719,8 +803,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
-    checks = ", ".join(f"{name}={'ok' if ok else 'FAIL'}" for name, ok in report["checks"].items())
-    print(f"{'PASS' if report['passed'] else 'FAIL'}: ΔNLL {report['delta_nll_mean']:+.5f} "
+    labels = {True: 'ok', False: 'FAIL', None: 'not established'}
+    checks = ", ".join(f"{name}={labels[ok]}" for name, ok in report["checks"].items())
+    print(f"{report['status'].upper()}: ΔNLL {report['delta_nll_mean']:+.5f} "
           f"nats/token over {report['gold_tokens']} tokens "
           f"(ppl x{report['perplexity_ratio']:.4f}); {checks}")
     print("\n".join(change_lines(report)))
@@ -734,11 +819,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  retrieval correct: reference {report['retrieval']['reference_correct']}, "
           f"candidate {report['retrieval']['candidate_correct']}; "
           f"top-1 agreement {report['diagnostics']['top1_agreement']:.4f} (diagnostic)")
+    if args.probe_iq_unpin:
+        print(f'  candidate {args.probe_iq_unpin} slots overridden; not a production result')
     if report["identical_plans"]:
         print("  note: candidate and reference resolved to the same plan")
     if args.limit is not None:
         print("  note: --limit run; not a gate result")
-    return 0 if report["passed"] else 1
+    return EXIT_STATUS[report['status']]
 
 
 if __name__ == "__main__":

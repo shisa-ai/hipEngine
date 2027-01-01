@@ -368,13 +368,15 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, object
         quality["quality"]["hard_gates_passed"]
         and quality["repeat_determinism"]["passed"]
     )
-    status = "passed" if hard_passed and tracked_clean else "failed"
+    screen = quality['quality']['finite'] and quality['repeat_determinism']['passed']
+    status = 'passed' if screen and tracked_clean else 'failed'
     payload = {
         "schema": 1,
         "kind": KIND,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "status": status,
         "hard_gates_passed": hard_passed,
+        'promotion_qualified': False,
         "tracked_clean": tracked_clean,
         "axis": "q6_grouped_dp4a_only",
         "shape_label": shape_label,

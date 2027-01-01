@@ -139,7 +139,7 @@ __device__ __forceinline__ void apply_update(Keys (&s)[2][2], const Keys& k, con
 __global__ void __launch_bounds__(kWaves * 32) gdn_heads_prefill_kernel(
     const float* conv, const float* gate, const float* alpha, const float* beta_logits, const float* dt_bias,
     const float* a, const float* norm_weight, float* state, float* out, _Float16* out_half, int n_tokens, int k_heads,
-    int v_heads) {
+    int v_heads, int half_stride) {
   constexpr int kKeysPerLane = 32;
   constexpr int kVec = kKeysPerLane / 4;
   constexpr int kLanesPerRow = kDim / kKeysPerLane;
@@ -259,11 +259,12 @@ __global__ void __launch_bounds__(kWaves * 32) gdn_heads_prefill_kernel(
     const float total = wave_sum(materialize(ss));
     const float scale = rsqrtf(__builtin_fmaf(total, 1.0f / static_cast<float>(kDim), 1.0e-6f));
     const size_t base = static_cast<size_t>(t) * core_width + h * kDim + lane;
+    const size_t half_base = static_cast<size_t>(t) * half_stride + h * kDim + lane;
 #pragma unroll
     for (int r = 0; r < kPerLane; ++r) {
       const float value = materialize(materialize(materialize(v[r] * scale) * nw[r]) * sigmoid(zv[r]));
       if (out != nullptr) out[base + r * 32] = value;
-      if (out_half != nullptr) out_half[base + r * 32] = static_cast<_Float16>(value);
+      if (out_half != nullptr) out_half[half_base + r * 32] = static_cast<_Float16>(value);
     }
   };
   // Only LDS needs ordering at the window barriers; __syncthreads would also drain the loads still in flight.
@@ -390,15 +391,15 @@ __global__ void __launch_bounds__(kWaves * 32) gdn_heads_prefill_kernel(
 extern "C" int hipengine_qwen4_exp_gdn_heads_prefill(
     const void* conv, const void* gate, const void* alpha, const void* beta_logits, const void* dt_bias,
     const void* a, const void* norm_weight, void* state, void* out, void* out_half, int tokens, int k_heads,
-    int v_heads, hipStream_t stream) {
+    int v_heads, int half_stride, hipStream_t stream) {
   if (!conv || !gate || !alpha || !beta_logits || !dt_bias || !a || !norm_weight || !state || (!out && !out_half) ||
-      tokens < 1 || k_heads < 1 || v_heads < 1 || (reinterpret_cast<uintptr_t>(conv) & 15) ||
+      tokens < 1 || k_heads < 1 || v_heads < 1 || (out_half && half_stride < v_heads * kDim) || (reinterpret_cast<uintptr_t>(conv) & 15) ||
       (reinterpret_cast<uintptr_t>(gate) & 15))
     return hipErrorInvalidValue;
   gdn_heads_prefill_kernel<<<v_heads, kWaves * 32, 0, stream>>>(
       static_cast<const float*>(conv), static_cast<const float*>(gate), static_cast<const float*>(alpha),
       static_cast<const float*>(beta_logits), static_cast<const float*>(dt_bias), static_cast<const float*>(a),
       static_cast<const float*>(norm_weight), static_cast<float*>(state), static_cast<float*>(out),
-      static_cast<_Float16*>(out_half), tokens, k_heads, v_heads);
+      static_cast<_Float16*>(out_half), tokens, k_heads, v_heads, half_stride);
   return hipGetLastError();
 }

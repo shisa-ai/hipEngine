@@ -30,7 +30,7 @@ def test_laguna_f16_decode_q8_full_gate_modes_isolate_qkv_roles() -> None:
     assert not _mode_owns("gate", "q")
 
 
-def test_laguna_f16_decode_q8_full_gate_metrics_enforce_max_kl_and_top1() -> None:
+def test_laguna_f16_decode_q8_full_gate_reports_legacy_max_kl_and_top1() -> None:
     logits = np.asarray([0.0, 2.0, -1.0], dtype=np.float32)
     assert _kl_divergence(logits, logits) == 0.0
     records = [
@@ -41,7 +41,7 @@ def test_laguna_f16_decode_q8_full_gate_metrics_enforce_max_kl_and_top1() -> Non
 
     assert summary["maximum_kl"] == 0.051
     assert summary["top1_agreement"] == 1.0
-    assert summary["passed"] is False
+    assert summary["legacy_passed"] is False and "passed" not in summary
 
 
 def test_laguna_f16_decode_q8_full_gate_scopes_are_structural() -> None:

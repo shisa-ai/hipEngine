@@ -175,6 +175,7 @@ class _ChildState:
     backend_request_id: int | None = None
     token_ids: list[int] = field(default_factory=list)
     pending_stop_chunks: list[tuple[int, GenerationStreamChunk]] = field(default_factory=list)
+    first_token: int | None = None  # Already passed on, before the round that returns it.
     terminal: bool = False
     execution_mode: str = "ar"
 
@@ -1543,7 +1544,7 @@ class EngineService:
                 continue
             if (
                 (not self._canonical_token_events and event.kind != "speculative_token")
-                or event.kind not in {"token", "speculative_token"}
+                or event.kind not in {"first_token", "token", "speculative_token"}
                 or event.request_id is None
                 or event.token_id is None
                 or event.stream_chunk is None
@@ -1556,6 +1557,13 @@ class EngineService:
             if state is None or state.terminal:
                 continue
             token_id = int(event.token_id)
+            if event.kind == "first_token":
+                state.first_token = token_id
+            elif state.first_token is not None:
+                if token_id != state.first_token:
+                    raise RuntimeError("a round returned another first token than the prompt announced")
+                state.first_token = None
+                continue
             accepted = state.collector.publish(
                 EngineOutput(
                     kind=OutputKind.TOKEN,

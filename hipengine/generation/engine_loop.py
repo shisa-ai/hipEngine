@@ -450,6 +450,11 @@ class EngineLoopRunner(Protocol):
     ``prefill``/``decode`` pair remains an explicit serial bridge for simple
     host fakes and non-native generators.
 
+    A native runner may also implement ``announce_first_tokens(request_ids)``.
+    It is called when prompts end and returns the tokens that are settled then,
+    with their text, as ``GeneratedToken`` items. The next decode round returns
+    the same tokens again.
+
     A native runner may also implement two optional request-lifetime hooks.
     ``bind_request_lifetime(request_ids, request)`` receives the original
     generation request after ``register_batch``, including the deadline and
@@ -2454,6 +2459,7 @@ class ResidentEngineLoop:
         self._consecutive_prefill_chunks = 0
         self._cold_prefill_cohort_request_ids: frozenset[int] = frozenset()
         self._rounds = 0
+        self._round_owes_decode = False  # The last round returned before its decode step.
         self._round_prefill_tokens = 0
         self._round_decode_rows = 0
         self._recent_prefill_slices: deque[dict[str, Any]] = deque(maxlen=64)
@@ -2513,6 +2519,7 @@ class ResidentEngineLoop:
         self._last_work_kind = None
         self._consecutive_prefill_chunks = 0
         self._cold_prefill_cohort_request_ids = frozenset()
+        self._round_owes_decode = False
         self._round_prefill_tokens = 0
         self._round_decode_rows = 0
         self._recent_prefill_slices.clear()
@@ -3046,9 +3053,14 @@ class ResidentEngineLoop:
         )
 
     def _run_token_budget_round(self) -> tuple[EngineLoopEvent, ...]:
-        """Run fair prefill quanta and one decode step for every due row."""
+        """Run fair prefill quanta and one decode step for every due row.
+
+        When a prompt ends with a first token to announce, the round returns before its decode step, which the next
+        call owes.
+        """
 
         events: list[EngineLoopEvent] = []
+        owes_decode, self._round_owes_decode = self._round_owes_decode, False
         prefill_budget = self.round_prefill_token_budget
         decode_rows = sum(
             request.remaining_prefill == 0 and request.remaining_decode > 0 and not request.finished
@@ -3067,7 +3079,7 @@ class ResidentEngineLoop:
             if callable(flat) and decode_rows > 0
             else None
         )
-        while prefill_budget > 0 and self.scheduler.has_prefill_work():
+        while prefill_budget > 0 and not owes_decode and self.scheduler.has_prefill_work():
             ready = getattr(self.runner, "prefill_activation_ready", None)
             work = self.scheduler.next_waiting_prefill_work(
                 chunk_size=min(self.prefill_chunk_size, prefill_budget),
@@ -3125,6 +3137,9 @@ class ResidentEngineLoop:
             if not multiple_prefills:
                 break
 
+        if any(event.kind == "first_token" for event in events):
+            self._round_owes_decode = True
+            return tuple(events)
         same_round_decode = bool(
             getattr(self.runner, "supports_prefill_decode_same_round", False)
         )
@@ -3241,16 +3256,35 @@ class ResidentEngineLoop:
         self.scheduler.record_work_duration(work, time.perf_counter() - start)
         self._last_work_kind = work.kind
         self._consecutive_prefill_chunks += 1
+        # Prompt work is the first point where a native runner can observe
+        # a deadline/cancel that arrived while the prompt chunk ran.
+        ended = self._probe_request_lifetime(work.request_ids)
         return (
             EngineLoopEvent(
                 kind="work",
                 request_ids=work.request_ids,
                 work_kind=work.kind,
             ),
-            # Prompt work is the first point where a native runner can observe
-            # a deadline/cancel that arrived while the prompt chunk ran.
-            *self._probe_request_lifetime(work.request_ids),
+            *ended,
+            *self._first_tokens(work.request_ids),
         )
+
+    def _first_tokens(self, request_ids: Sequence[int]) -> tuple[EngineLoopEvent, ...]:
+        """The first tokens that the finished prompts among these have settled, before the step that follows them.
+
+        A decode round still returns each of them as its token. A stream that showed one here skips it there.
+        """
+
+        announce = getattr(self.runner, "announce_first_tokens", None)
+        if not callable(announce):
+            return ()
+        active = self.scheduler.active_batch.requests
+        ready = tuple(int(rid) for rid in request_ids if rid in active and active[rid].remaining_prefill == 0
+                      and active[rid].remaining_decode > 0 and not active[rid].finished)
+        return tuple(
+            EngineLoopEvent(kind="first_token", request_id=int(token.request_id), request_ids=(int(token.request_id),),
+                            token_id=int(token.token_id), stream_chunk=token.stream_chunk)
+            for token in (announce(ready) if ready else ()))
 
     def _run_decode(self, work: WorkItem) -> tuple[EngineLoopEvent, ...]:
         """Serve every due row once, in the groups the planner chose."""

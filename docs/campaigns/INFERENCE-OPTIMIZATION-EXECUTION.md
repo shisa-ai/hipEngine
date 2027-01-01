@@ -21,7 +21,8 @@ Triage source: `INFERENCE-OPTIMIZATION-TRIAGE.json` (894 rows). Loop:
   locally available affected model and record the models exercised.
 - Kept changes need the operator gate (kernel changes), targeted tests,
   `LLM.generate()`/`hipengine serve` route confirmation, and the model-quality
-  gate on promotion. Rejections get one row in `benchmarks/EXPERIMENTS.md`.
+  gate on promotion. Record each concluded mechanism or sweep in
+  [`benchmarks/experiments/`](../../benchmarks/experiments/README.md).
 - Mark `- [x]` when the item has a recorded resolution (implemented/tested/
   kept, or rejected with evidence). Mark `- [~]` when blocked or partial and
   include the missing capability and the command/artifact that clears it.

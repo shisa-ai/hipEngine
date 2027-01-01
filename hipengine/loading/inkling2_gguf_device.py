@@ -976,7 +976,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                         and layer.down.weight.shape[2] == 1152 and layer.down.weight.shape[1] == 2304
                         and layer.gate_up.weight.shape[1] == 2304 and layer.gate_up.weight.shape[2] == 2304)
             # Every bank runs the selected F32 kernels from device routes. The Q8-dot chain
-            # moved individual logits by up to four nats and failed the section 2.11 envelope.
+            # moved individual logits by up to four nats in the archived §2.11 screen.
+            # This is historical drift, not a veto on testing Q8 against today's graph.
             selected = (gate_q in self._selected_launches and down_q in self._selected_launches
                         and self._activation is not None)
             ok = shape_ok and selected

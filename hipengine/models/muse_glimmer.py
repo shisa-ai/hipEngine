@@ -53,6 +53,18 @@ class MuseGlimmerGGUFModel:
         directory = path.parent
         heads = tuple(sorted(directory.glob("dflash-*.gguf")))
         return heads[0] if len(heads) == 1 else None
+
+    def speculative_provider_for(self, draft_model: str) -> str:
+        """The provider that runs this draft file, by what the file is."""
+
+        from hipengine.loading.gguf import load_gguf_index
+
+        try:
+            adapter = load_gguf_index(draft_model).metadata.get("general.type") == "adapter"
+        except (OSError, ValueError):
+            adapter = False  # The provider names what is wrong with the file.
+        return "solospec" if adapter else str(self.speculative_mtp_provider)
+
     weight_name_templates: tuple[str, ...] = (
         "token_embd.weight",
         "output_norm.weight",

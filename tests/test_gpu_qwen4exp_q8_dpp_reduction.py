@@ -180,14 +180,8 @@ def test_dpp_matches_the_shuffle_tree_bit_exactly(rows: int, k: int, n: int) -> 
             expected = x @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
             np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
 
-            def log_softmax(a):
-                a = a.astype(np.float64)
-                a -= a.max(-1, keepdims=True)
-                return a - np.log(np.exp(a).sum(-1, keepdims=True))
-
-            p, q = log_softmax(expected), log_softmax(actual)
-            assert np.max(np.sum(np.exp(p) * (p - q), axis=-1)) <= 0.05
-            assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(actual, expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)

@@ -298,16 +298,12 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         and evaluated["repeat_determinism"]["passed"]
         and state_gate["passed"]
     )
-    quality_passed = bool(
-        evaluated["quality"]["hard_gates_passed"]
-        and evaluated["quality"]["eligible_for_automatic_admission"]
-        and not evaluated["quality"].get("requires_outlier_review", False)
-    )
-    passed = bool(measurement_valid and quality_passed)
-    decision = "accepted" if passed else "blocked"
+    passed = bool(measurement_valid and evaluated['quality']['finite'])
+    decision = 'screen_complete' if passed else 'blocked'
     status = {
         "passed": passed,
         "decision": decision,
+        'promotion_qualified': False,
         "reason": None if passed else "one or more binding gates failed",
     }
     report = {

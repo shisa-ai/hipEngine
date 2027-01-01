@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.hip_gfx1100.quant.gguf_q3_k_gemv import (
     build_gguf_q3_k_gemv,
@@ -227,7 +227,7 @@ def test_q3_k_selected_gpu_matches_independent_cpu_dequant_oracle(q3_library, x_
     expected_f32 = _bf16_to_f32(expected)
     max_rel = float(np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0)))
     assert max_rel <= 0.02
-    assert evaluate_logits(expected_f32, actual_f32).passed
+    assert_operator_error(actual_f32, expected_f32, bound=8e-3)
 
 
 def test_q3_k_selected_real_blk40_row_matches_cpu_oracle(q3_library) -> None:

@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from scripts.wmma_output_reference import F16_BOUND
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.memory import (
@@ -141,7 +142,7 @@ def _attention_reference(
     rows, _, head_dim = query.shape
     num_kv_heads = logical_key.shape[1]
     group = num_q_heads // num_kv_heads
-    out = np.empty_like(query)
+    out = np.empty(query.shape, dtype=np.float64)
     for row in range(rows):
         query_position = row
         visible = np.flatnonzero(
@@ -159,17 +160,17 @@ def _attention_reference(
                 "d,td->t",
                 query[row, head],
                 logical_key[visible, kv_head],
-                dtype=np.float32,
+                dtype=np.float64,
             )
-            scores *= np.float32(head_dim**-0.5)
+            scores *= head_dim**-0.5
             scores -= np.max(scores)
-            weights = np.exp(scores, dtype=np.float32)
-            weights /= np.sum(weights, dtype=np.float32)
+            weights = np.exp(scores)
+            weights /= np.sum(weights)
             out[row, head] = np.einsum(
                 "t,td->d",
                 weights,
                 logical_value[visible, kv_head],
-                dtype=np.float32,
+                dtype=np.float64,
             )
     return out
 
@@ -233,7 +234,7 @@ def test_laguna_source_flash_attention_tails_and_spans_pass_quality(
         num_q_heads=num_q_heads,
         sliding_window=sliding_window,
     )
-    actual = np.empty_like(expected)
+    actual = np.empty(expected.shape, dtype=np.float32)
     allocations = []
 
     def upload(values: np.ndarray):
@@ -321,26 +322,4 @@ def test_laguna_source_flash_attention_tails_and_spans_pass_quality(
         "nonfinite": int(np.count_nonzero(~np.isfinite(actual))),
         "indices": np.argwhere(~np.isfinite(actual))[:16].tolist(),
     }
-    result = evaluate_logits(
-        expected.reshape(rows, -1), actual.reshape(rows, -1)
-    )
-    if result.top1_agreement < 0.90:
-        print(
-            "nearest",
-            np.argmin(
-                np.abs(actual[0, 0, :, None] - expected[0, 0, None, :]),
-                axis=1,
-            ).tolist(),
-        )
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, {
-        "result": result,
-        "row0_nearest_expected_dim": np.argmin(
-            np.abs(
-                actual[0, 0, :, None] - expected[0, 0, None, :]
-            ),
-            axis=1,
-        )[:64].tolist(),
-        "max_abs": float(np.max(np.abs(actual - expected))),
-    }
-    assert result.passed, result
+    assert_operator_error(actual, expected, bound=F16_BOUND)

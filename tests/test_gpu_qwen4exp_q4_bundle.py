@@ -71,13 +71,8 @@ def test_bundle_exact(rows, experts, k, n, parent_name, candidate_name):
                 cpu = _q4_k_reference_per_expert(xref,weights,counts)
                 values = bf16_to_float32(actual)
                 np.testing.assert_allclose(values,cpu,rtol=0.02,atol=0.002)
-                def log_softmax(x):
-                    x = x.astype(np.float64)
-                    x -= x.max(axis=-1, keepdims=True)
-                    return x - np.log(np.exp(x).sum(axis=-1, keepdims=True))
-                lp, lq = log_softmax(cpu), log_softmax(values)
-                assert np.max(np.sum(np.exp(lp) * (lp-lq), axis=-1)) <= 0.05
-                assert np.mean(cpu.argmax(-1) == values.argmax(-1)) >= 0.90
+                from tests._quantized_operator import assert_operator_error
+                assert_operator_error(values, cpu, bound=8e-3, bf16=True)
     finally:
         for p in reversed(allocations):
             free(p,runtime=runtime)

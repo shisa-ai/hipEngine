@@ -16,12 +16,28 @@ from scripts.qwen4exp_layer2_profile_gate import (
     BATCH_NORMATIVE_FREE_TOKENS,
     BATCH_NORMATIVE_REPEAT_RUNS,
     BATCH_NORMATIVE_TEACHER_ROWS,
+    _screen_checks,
     batch_admission_decision,
     batch_admission_eligibility,
 )
 
 NAMED_PROMPTS = tuple(f"prompt_{index:02d}" for index in range(18))
 BOUND_MANIFEST = {"bound": True, "missing": [], "identities": []}
+
+
+def test_screen_drift_never_waives_exactness_or_repeat_checks():
+    quality = {'quality': {'finite': True, 'hard_gates_passed': False},
+               'strict_logits_sha256': 'a', 'candidate_logits_sha256': 'b',
+               'repeat_determinism': {'passed': True}}
+    task = {'candidate_repeat_exact': True, 'status': 'requires_review'}
+    assert _screen_checks(quality, task, exact=False) == (True, True)
+    assert _screen_checks(quality, task, exact=True) == (False, False)
+    quality['quality']['finite'] = False
+    assert _screen_checks(quality, task, exact=False) == (False, True)
+    quality['quality']['finite'] = True
+    quality['repeat_determinism']['passed'] = False
+    task['candidate_repeat_exact'] = False
+    assert _screen_checks(quality, task, exact=False) == (False, False)
 
 
 def eligibility_kwargs(**overrides):

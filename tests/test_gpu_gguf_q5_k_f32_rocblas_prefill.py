@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -18,7 +18,6 @@ from hipengine.core.memory import (
     memory_stats,
 )
 from hipengine.core.rocblas import Rocblas
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv
 from hipengine.kernels.hip_gfx1100.convert.cast import build_cast
 from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as q5_raw
 from hipengine.kernels.hip_gfx1100.quant import gguf_q5_k_f32_rocblas_prefill as q5_f32
@@ -566,7 +565,8 @@ def _run_candidate(
     x = rng.normal(0.0, 0.2, size=(rows, in_features)).astype(np.float32)
     x_bf16 = _bf16_bits(x)
     qweight = make_q5_k_weight(out_features, in_features)
-    reference = gguf_q5_k_gemv(_bf16_to_f32(x_bf16), qweight)
+    weights = dequantize_gguf_data(qweight, GGMLQuantizationType.Q5_K)
+    reference = _bf16_to_f32(x_bf16).astype(np.float64) @ weights.astype(np.float64).T
     host_dtype = np.uint16 if output_dtype == "bf16" else np.float32
     actual_raw = np.empty((rows, out_features), dtype=host_dtype)
     x_f32_host = np.empty((rows, in_features), dtype=np.float32)
@@ -850,7 +850,4 @@ def test_q5_f32_rocblas_outputs_are_finite_and_pass_exact_path_quality(
     expected_x_f32 = _bf16_to_f32(_bf16_bits(x))
     np.testing.assert_array_equal(x_f32.view(np.uint32), expected_x_f32.view(np.uint32))
     assert np.all(np.isfinite(actual))
-    result = evaluate_logits(reference, actual)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+    assert_operator_error(actual, reference, bound=1e-5, bf16=output_dtype == 'bf16')

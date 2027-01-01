@@ -162,11 +162,9 @@ and record upstream file/commit provenance. Add HIP-availability guards to GPU
 tests and verify new kernels with a prebuilt-cache `rocprofv3` trace.
 
 [EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md) governs promotion: exact control
-and ownership, calibrated mean/p95/p99/max KL and category top-1 where logits
-apply, determinism, isolation, BF16-relative and task-quality gates. Continuous
-features need their own calibrated error measures plus downstream task checks.
-The KL ≤ 0.05 / top-1 ≥ 90% outer smoke floor alone is insufficient. Assess
-non-bit-identical candidates under production gates before rejecting them.
+and ownership, operator accuracy, determinism, isolation and task quality.
+Validate continuous features against their reference and check recognition
+errors by language and document type. Logit drift is diagnostic.
 
 Benchmark matched artifacts, inputs, settings and workloads on the same physical
 host. Record model/quant, shape, host identity, hardware, exact commands, result

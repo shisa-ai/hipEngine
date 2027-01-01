@@ -136,7 +136,7 @@ def test_the_read_finishes_beside_other_work(one_launch, rows, tmp_path, monkeyp
         def read(stream):
             runner.run_qwen4_exp_gr_read(
                 following.ptr, norm.ptr, down, up, inject, scratch, rows=rows, branches=BRANCHES, hidden=HIDDEN, low_rank=RANK,
-                pending_write=(source.ptr, block.ptr, logits.ptr, False), stream=stream, runtime=runtime)
+                pending_write=runner.ResidualWrite(source.ptr, block.ptr, logits.ptr), stream=stream, runtime=runtime)
 
         def everything(stream):
             with few_rows(one_launch):
@@ -153,5 +153,39 @@ def test_the_read_finishes_beside_other_work(one_launch, rows, tmp_path, monkeyp
     finally:
         if scratch is not None:
             scratch.close()
+        for buffer in buffers:
+            free(buffer, runtime=runtime)
+
+
+@pytest.mark.parametrize("hidden,experts,rows", [(2048, 256, 1), (2048, 256, 8), (2560, 512, 3)])
+def test_the_router_finishes_beside_other_work(hidden, experts, rows, tmp_path):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.moe.qwen4_exp_router import COUNTER_BYTES, qwen4_exp_router
+
+    runtime, rng, buffers = get_hip_runtime(), np.random.default_rng(rows), []
+
+    def put(array):
+        buffers.append(malloc(array.nbytes, runtime=runtime))
+        copy_host_to_device(buffers[-1], host_array_ptr(array), runtime=runtime)
+        return buffers[-1].ptr
+
+    try:
+        x, weight = (put(rng.normal(size=shape).astype(np.float32)) for shape in ((rows, hidden), (experts, hidden)))
+        outs = [put(np.zeros(n, np.uint8)) for n in (rows * experts * 4, rows * 64, rows * 32, rows * hidden * 2, COUNTER_BYTES)]
+
+        def route(stream):
+            for _ in range(20):
+                qwen4_exp_router(x, 0, weight, *outs, rows=rows, hidden=hidden, experts=experts, top_k=8,
+                                 weight_bf16=False, stream=stream, runtime=runtime)
+
+        route(0)
+        runtime.device_synchronize()
+        with occupied(runtime, tmp_path, lambda to: runtime.memset_async(outs[0], 0, 64, to)) as (stream, finished, holds):
+            route(stream)
+            finishes = done(finished)
+            assert holds(), "the other work ended, so this shows nothing"
+        assert finishes, "the router waits for work that has nothing to do with it"
+    finally:
         for buffer in buffers:
             free(buffer, runtime=runtime)

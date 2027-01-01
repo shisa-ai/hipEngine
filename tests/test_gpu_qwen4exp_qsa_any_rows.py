@@ -17,6 +17,42 @@ STRIDE = BUDGET * RATIO + RATIO - 1
 
 
 @pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("groups", [1, 3, 256, 1024])
+def test_any_number_of_workgroups_scores_each_context_to_its_end(groups):
+    """From one turn of eight blocks to several per workgroup, and nothing beyond a row's own context."""
+
+    runtime, buffers, rng, blocks = get_hip_runtime(), [], np.random.default_rng(7), 5_000
+
+    def up(array):
+        buffers.append(malloc(array.nbytes, runtime=runtime))
+        copy_host_array_to_device(buffers[-1], np.ascontiguousarray(array), array.nbytes, runtime=runtime)
+        return buffers[-1]
+
+    try:
+        rows = [(0, 3), (1, 4 * 2_049 - 1), (0, 4 * 2_056 + 2), (1, 4 * 5_000 - 1), (0, 1)]  # (slot, position)
+        keys = up(rng.normal(size=(2 * blocks, DIM)).astype(np.float32))
+        queries = up(rng.normal(size=(len(rows), 4, DIM)).astype(np.float32))
+        slots, positions = (up(np.array(column, dtype=np.int64)) for column in zip(*rows, strict=True))
+        scores = up(np.full((len(rows), blocks), np.nan, np.float32))
+        qwen4_exp_qsa_score_slots_h4_d128_f32(queries.ptr, keys.ptr, scores.ptr, positions.ptr, slots.ptr, len(rows),
+                                              blocks, blocks, RATIO, groups=groups, runtime=runtime)
+        got = np.empty((len(rows), blocks), np.float32)
+        copy_device_to_host(host_array_ptr(got), scores, got.nbytes, runtime=runtime)
+        for row, (slot, position) in enumerate(rows):
+            live = (position + 1) // RATIO
+            assert np.isnan(got[row, live:]).all()
+            if live:
+                alone, out = up(np.zeros(live, np.float32)), np.empty(live, np.float32)
+                qwen4_exp_qsa_score_f32(queries.ptr + row * 4 * DIM * 4, keys.ptr + slot * blocks * DIM * 4, alone.ptr, 1,
+                                        live, 4, DIM, runtime=runtime)
+                copy_device_to_host(host_array_ptr(out), alone, out.nbytes, runtime=runtime)
+                assert np.array_equal(got[row, :live], out)
+    finally:
+        for buffer in buffers:
+            free(buffer, runtime=runtime)
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
 @pytest.mark.parametrize("rows", [
     # (slot, position): short, at the limit, just past it, long, and a chain that completes several blocks.
     [(0, 0), (3, 2), (1, 34), (4, 35), (2, 200)],

@@ -2,12 +2,12 @@
 
 Embeddings and packed metadata are published before replay. The captured
 kernels only reference runner-owned allocations, never a request's host data.
-The slot of the request comes from those tables, except for its index keys:
-once attention is sparse, a recording holds for one slot.
+The slot and the length of the context come from those tables as well.
 """
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 from hipengine.core.pm4.errors import Pm4InspectionError
@@ -22,9 +22,10 @@ AR_CAPTURE = ContextVar('qwen4_ar_capture', default=False)
 VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=0)
 # Recording a check costs as much as 10 to 15 replays save. The rare widths, at the end of an answer, seldom get there.
 VERIFY_CAPTURE_CHECKS = 8
-# A step of several rows saves less, and comes in more shapes. Each recording takes 0.15 s on gfx1151.
-ROWS_CAPTURE_STEPS = 24
-MOST_ROWS_RECORDINGS = 32
+# A step of several rows comes in more shapes. Recording one costs 32 ms more than running it on a Radeon 8060S, and each
+# replay saves 1.8 ms. So 16 unrecorded ones have lost about as much.
+ROWS_CAPTURE_STEPS = 16
+MOST_ROWS_RECORDINGS = 64
 # The uses of a shape fade: after so many steps of several rows they count half.
 ROWS_MEMORY = 2048
 # Whether the launches are being recorded, for a transport that may only hold kernels.
@@ -130,11 +131,12 @@ class CannotRecord(RuntimeError):
 
 
 class StepReplay:
-    """One persistent transport context with one generation per attention mode, and per slot in sparse mode."""
+    """One persistent transport context with one generation per attention mode and policy."""
 
     def __init__(self, runtime, backend: str, transport: str, *, min_capture_steps: int = 0):
         self.runtime = runtime
         self.min_capture_steps = min_capture_steps
+        self._at_once = False
         self.options = dict(runtime=runtime, backend=backend, gfx_arch=backend.removeprefix('hip_'),
                             transport=transport)
         self.context = None
@@ -149,14 +151,14 @@ class StepReplay:
         self.tap_key = None
 
     @staticmethod
-    def _key(sparse, policy, slot: int) -> tuple:
-        return sparse, policy, slot if sparse else 0
+    def _key(sparse, policy) -> tuple:
+        return sparse, policy
 
-    def can_run(self, sparse, policy, remaining: int, slot: int = 0) -> bool:
-        return remaining >= self.min_capture_steps or self._key(sparse, policy, slot) in self.entries
+    def can_run(self, sparse, policy, remaining: int) -> bool:
+        return self._at_once or remaining >= self.min_capture_steps or self._key(sparse, policy) in self.entries
 
     def run(self, indices, position, sparse, policy, execute, *, slot: int = 0):
-        key = self._key(sparse, policy, slot)
+        key = self._key(sparse, policy)
         output, recorded = self._play(key, execute, indices, single=bool(indices))
         if recorded:
             return output
@@ -168,6 +170,16 @@ class StepReplay:
                 ix.reuse_attention_positions_after_append()
                 ix.pooled_count_host[slot] = (position + 1) // ix.compression_ratio
         return output
+
+    @contextmanager
+    def at_once(self):
+        """Record every shape that runs inside, as before the first request."""
+
+        self._at_once = True
+        try:
+            yield
+        finally:
+            self._at_once = False
 
     def often(self, key) -> bool:
         """Whether a step of several rows of this shape is recorded, or comes often enough to be.
@@ -185,7 +197,7 @@ class StepReplay:
             return False
         if key in self.entries:
             return True
-        return self.checks[key] >= ROWS_CAPTURE_STEPS and (
+        return self._at_once or self.checks[key] >= ROWS_CAPTURE_STEPS and (
             len(self.recorded_rows) < MOST_ROWS_RECORDINGS or self.checks[key] > 2 * self.checks[self._rarest()])
 
     def _rarest(self):
@@ -260,7 +272,7 @@ class StepReplay:
 
     def pays(self, sparse, policy) -> bool:
         """Whether this kind of draft check is there to replay, or comes often enough to record it."""
-        key = self._key(sparse, policy, 0)
+        key = self._key(sparse, policy)
         self.checks[key] += 1
         return key in self.entries or self.checks[key] >= VERIFY_CAPTURE_CHECKS
 

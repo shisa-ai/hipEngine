@@ -1,10 +1,8 @@
-"""Teacher-forced probe for routing Q3_K over W4A16 (the mean-gate candidate).
+"""Reproduce a historical Q3_K prefill comparison on gfx1100.
 
-Incumbent = the shipped four-quant W4A16 policy; candidate = the same policy
-plus gguf_q3_k (K_M carries no IQ2_S/IQ2_XS, so the delta is Q3_K alone).
-The zbook measured the candidate at mean 0.001061 (6.1% over the calibrated
-1e-3); this probe re-establishes the pair on this host with the same
-teacher-forced method as the local32 decode probe.
+Compare the old four-quant policy with the same policy plus gguf_q3_k.
+If the session pins Q3_K, use quality_gate.py --probe-iq-unpin prefill
+instead. The comparison here cannot qualify a production change.
 """
 from __future__ import annotations
 
@@ -38,6 +36,8 @@ def main() -> None:
     from hipengine.benchmark.correctness import evaluate_logits
     from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
     import hipengine.kernels.hip_gfx1100 as be
+    from hipengine.runtime.gguf_linear import clear_gguf_linear_dispatch_cache, record_gguf_linear_dispatch
+    original_policy = be.GGUF_IQ_DENSE_PREFILL_POLICY
 
     compiler_version = (Path(args.compiler_version_file).read_text()
                         if args.compiler_version_file else None)
@@ -102,11 +102,16 @@ def main() -> None:
 
     def run(policy, forced_tokens=None):
         be.GGUF_IQ_DENSE_PREFILL_POLICY = policy
+        clear_gguf_linear_dispatch_cache()
         logits_rows = []
         tokens = []
-        first = session.prefill(prompt, use_bulk=True, bulk_attention_mode="bulk",
-                                 return_logits=True)
-        logits_rows.append(np.asarray(first.logits, dtype=np.float32).reshape(-1))
+        with record_gguf_linear_dispatch() as records:
+            first = session.prefill(prompt, use_bulk=True, bulk_attention_mode='bulk', return_logits=True)
+        candidate_owner = cand_policy['gguf_q3_k']['variant']
+        owners = {r['key']['variant'] for r in records if r['key']['quant'] == 'gguf_q3_k'}
+        if not owners or (candidate_owner in owners) != ('gguf_q3_k' in policy):
+            raise RuntimeError(f'Q3_K arm not observed: {owners}; try quality_gate.py --probe-iq-unpin prefill')
+        logits_rows.append(np.asarray(first.logits, dtype=np.float32).reshape(-1).copy())
         tokens.append(int(first.token_id))
         cur = first
         for i in range(n):
@@ -129,7 +134,8 @@ def main() -> None:
             session.reset()
             cand_logits, _ = run(cand_policy, forced_tokens=ref_tokens[:-1])
     finally:
-        be.GGUF_IQ_DENSE_PREFILL_POLICY = base_policy
+        be.GGUF_IQ_DENSE_PREFILL_POLICY = original_policy
+        clear_gguf_linear_dispatch_cache()
 
     # All positions count: the route changes prefill AND every decode position's
     # teacher-forced context through the changed prefill hidden states.
@@ -140,9 +146,7 @@ def main() -> None:
     label = "all-strict ref" if strict_arm else "4-quant incumbent"
     print(f"KL vs {label}:  mean={metrics.kl_mean:.4e}  max={metrics.kl_max:.4e}")
     print(f"top1 agreement: {top1:.4f}  finite: {finite}")
-    # Complete section-6.1 screen: calibrated mean, absolute per-position
-    # ceiling, top-1, and finite candidate logits all bind. (The zbook's
-    # recorded 7-quant arm delta was +0.000234 mean, 0.000827 -> 0.001061.)
+    # Keep the old comparison reproducible; it does not assess model quality.
     gate = (
         metrics.kl_mean <= 1e-3
         and metrics.kl_max <= 5e-2
@@ -150,7 +154,7 @@ def main() -> None:
         and finite
     )
     print(
-        "PROBE GATE (mean<=1e-3 & max<=5e-2 & top1>=0.99 & finite): "
+        "HISTORICAL SCREEN (mean<=1e-3 & max<=5e-2 & top1>=0.99 & finite): "
         f"{'PASS' if gate else 'FAIL'}"
     )
     if args.json is not None:
@@ -158,8 +162,10 @@ def main() -> None:
             "positions": int(ref_logits.shape[0]),
             "kl_mean": metrics.kl_mean, "kl_max": metrics.kl_max,
             "top1_agreement": top1, "candidate_finite": finite,
-            "probe_gate_pass": gate,
+            'legacy_probe_gate_pass': gate, 'promotion_qualified': False,
         }, indent=2) + "\n")
+    if not finite or not np.isfinite(ref_logits).all():
+        raise SystemExit('invalid capture: non-finite logits')
 
 
 if __name__ == "__main__":

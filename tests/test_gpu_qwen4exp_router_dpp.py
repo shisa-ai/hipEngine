@@ -87,10 +87,7 @@ def test_router_dpp_parent_bits_and_selection(library, tokens, k, experts, mode)
     if mode == "random":
         reference = linear(x, weight).astype(np.float64)
         logits = outputs[1].astype(np.float64)
-        def logsoftmax(v):
-            v = v - v.max(axis=1, keepdims=True)
-            return v - np.log(np.exp(v).sum(axis=1, keepdims=True))
-        ref_logp, candidate_logp = logsoftmax(reference), logsoftmax(logits)
-        kl = np.sum(np.exp(ref_logp) * (ref_logp - candidate_logp), axis=1)
-        assert float(kl.max()) <= .05
-        assert float(np.mean(reference.argmax(axis=1) == logits.argmax(axis=1))) >= .9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(logits, reference, bound=1e-5)
+        chosen = reference[np.arange(len(logits)), logits.argmax(axis=1)]
+        np.testing.assert_allclose(chosen, reference.max(axis=1), rtol=1e-5, atol=1e-5)

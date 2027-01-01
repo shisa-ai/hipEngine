@@ -47,6 +47,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _sha256_bytes,
     _sha256_json,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -775,7 +776,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         backend=args.backend,
     )
     suite_correctness = _correctness(pairs)
-    correctness_passed = bool(oracle_gate.get("pass") and suite_correctness["pass"] and recovered)
+    correctness_passed = bool(oracle_gate.get("capture_valid") and suite_correctness["pass"] and recovered)
     full_metrics = _aggregate_scope(pairs)
     train_pairs = [row for row in pairs if row["split"] == "train"]
     heldout_pairs = [row for row in pairs if row["split"] == "heldout"]
@@ -807,7 +808,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         decision_reason = "same-session exact/finite/state/oracle correctness gate failed"
     elif not promotion["pass"]:
         decision_reason = (
-            "correctness retained, but DFlash failed promotion checks: "
+            "paired checks passed, but DFlash missed timing criteria: "
             + ", ".join(promotion["failed_checks"])
         )
     else:
@@ -815,11 +816,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "exact full-suite DFlash decode exceeded true AR by >1.10x without "
             "heldout/category decode regression"
         )
-    status = (
-        "accepted"
-        if promotion["pass"]
-        else ("diagnostic_retained" if correctness_passed else "rejected_correctness")
-    )
+    screen = _timing_screen(correctness_passed)
     models = SpeculativeBenchmarkModels(
         target_name="poolside/Laguna-S-2.1-GGUF",
         target_path=str(args.model.resolve()),
@@ -835,7 +832,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         summary="Laguna DFlash B4 economics against true same-process target AR",
         rows=pairs,
         models=models,
-        status=status,
+        status=screen["status"],
         timestamp=datetime.now(timezone.utc).isoformat(),
         hardware={
             "gpu": provenance["device_name"],
@@ -873,7 +870,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "target_swa_prefill_variant": target_swa_prefill_variant,
             "sampling": "greedy argmax fixed horizon after stop",
             "same_session_ar_required": True,
-            "speed_promotion_gate": (
+            "speed_screen": (
                 ">1.10x full-suite true AR, exact/finite/state correctness, and "
                 "no heldout/category decode regression"
             ),
@@ -896,9 +893,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     artifact.update(
         {
             "kind": "hipengine_laguna_dflash_category_economics",
-            "pass": correctness_passed,
-            "performance_claim": bool(promotion["pass"]),
-            "performance_claim_scope": (
+            **screen,
+            "timing_scope": (
                 f"Laguna S 2.1 {args.quant_label} + matched DFlash BF16 B4, c=1, canonical "
                 f"{len(prompts)}-prompt four-category train+heldout suite, fixed 32-token horizon"
             ),
@@ -928,7 +924,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "same_session_suite": suite_correctness,
                 "tracked_returned_to_baseline": recovered,
             },
-            "promotion_gate": promotion,
+            "timing_gate": promotion,
             "splits": split_metrics,
             "categories": category_metrics,
             "prompt_runs": pairs,
@@ -951,7 +947,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             },
         }
     )
-    artifact["decision"]["promotion_rule"] = promotion["policy"]
+    artifact["decision"]["promotion_rule"] = "Timing screen only; no independent target qualification."
     return artifact
 
 

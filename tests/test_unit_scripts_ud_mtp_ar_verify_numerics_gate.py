@@ -71,6 +71,8 @@ def _run(rows, *, budget=1, category="code", kl=None, top1=None):
             "fallback_reason": None,
             "target_top1": [],
             "ar_top1": [],
+            "teacher_sha256": "teacher",
+            "verifier_sha256": "verifier",
             "target_top1_matches_ar": True,
             "max_abs_diff": 0.0,
             "finite": True,
@@ -94,7 +96,7 @@ def test_pool_aggregates_scope_and_budget_and_flags_p99_outliers() -> None:
     assert pooled["rows_above_p99"] and pooled["rows_above_p99"][0]["kl"] == 1.0
 
 
-def test_screen_binds_every_section_61_threshold() -> None:
+def test_screen_reproduces_historical_thresholds() -> None:
     clean = _pool([_run([0, 0], kl=[0.0, 0.0])])
     assert _screen(clean)["passed"] is True
 
@@ -157,13 +159,16 @@ def test_cli_returns_success_only_for_passing_repeated_gate(monkeypatch, tmp_pat
     assert "passed=True" in capsys.readouterr().out
 
 
-def test_cli_fails_and_writes_report_for_numerical_failure(monkeypatch, tmp_path, capsys):
-    failed = _run([0, 0], kl=[0.1, 0.1])
-    status, payload = _invoke_gate(monkeypatch, tmp_path, [failed, failed])
-    assert status == 1
-    assert payload["passed"] is False
-    assert payload["checks"]["numerical_envelope"] is False
-    assert "passed=False" in capsys.readouterr().out
+def test_cli_reports_repeatable_drift_without_rejecting_it(monkeypatch, tmp_path):
+    drift = _run([0, 0], kl=[0.1, 0.1])
+    status, payload = _invoke_gate(monkeypatch, tmp_path, [drift, drift])
+    assert status == 0 and payload['passed']
+    assert not payload['legacy_envelope_passed'] and not payload['promotion_qualified']
+
+
+def test_one_run_does_not_prove_repeatability(monkeypatch, tmp_path):
+    status, payload = _invoke_gate(monkeypatch, tmp_path, [_run([0, 0])])
+    assert status == 3 and not payload['passed'] and payload['deterministic'] is None
 
 
 def test_cli_checks_later_repeats_not_just_the_first(monkeypatch, tmp_path):
@@ -172,7 +177,16 @@ def test_cli_checks_later_repeats_not_just_the_first(monkeypatch, tmp_path):
     )
     assert status == 1
     assert payload["runs"][0]["screen"]["passed"] is True
-    assert payload["checks"]["numerical_envelope"] is False
+    assert payload['legacy_envelope_passed'] is False
+
+
+@pytest.mark.parametrize('field', ['teacher_sha256', 'verifier_sha256', 'target_top1'])
+def test_equal_drift_cannot_mask_changed_repeat(monkeypatch, tmp_path, field):
+    first = _run([0, 0])
+    second = deepcopy(first)
+    second['cases'][0][field] = [1] if field == 'target_top1' else 'different'
+    status, payload = _invoke_gate(monkeypatch, tmp_path, [first, second])
+    assert status == 1 and not payload['deterministic']
 
 
 def test_cli_fails_nondeterminism_even_with_passing_numerics(monkeypatch, tmp_path):

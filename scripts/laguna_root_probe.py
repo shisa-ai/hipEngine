@@ -97,14 +97,15 @@ def _raw_q6_logits(
     """Compute a full raw-Q6_K CPU-reference LM head with bounded host RSS."""
 
     hidden = bf16_to_float32(np.asarray(hidden_bf16_bits, dtype=np.uint16)).reshape(-1)
-    logits = np.empty(raw_weight.shape[0], dtype=np.float32)
+    hidden = hidden.astype(np.float64)
+    logits = np.empty(raw_weight.shape[0], dtype=np.float64)
     for start in range(0, raw_weight.shape[0], chunk_rows):
         end = min(start + chunk_rows, raw_weight.shape[0])
         dense = dequantize_gguf_data(
             np.ascontiguousarray(raw_weight[start:end]),
             GGMLQuantizationType.Q6_K,
-        ).astype(np.float32, copy=False)
-        logits[start:end] = np.matmul(dense, hidden).astype(np.float32, copy=False)
+        ).astype(np.float64)
+        logits[start:end] = np.matmul(dense, hidden)
     return logits
 
 
@@ -255,8 +256,13 @@ def run_laguna_root_probe(
         norm_abs = float(np.max(np.abs(bf16_to_float32(norm_bits) - bf16_to_float32(cpu_norm_bits))))
         kl = _kl_divergence(cpu_logits, gpu_logits)
         top1_agreement = float(cpu_argmax == gpu_argmax)
-        finite = bool(np.all(np.isfinite(gpu_logits)))
-        passed = embedding_abs == 0.0 and norm_abs == 0.0 and finite and kl <= 0.05 and top1_agreement >= 0.9
+        finite = bool(np.isfinite(cpu_logits).all() and np.isfinite(gpu_logits).all())
+        error = float(np.linalg.norm(gpu_logits - cpu_logits) / max(np.linalg.norm(cpu_logits), 1e-12))
+        bound = 8e-3  # BF16 activation, FP32 accumulation
+        argmax_exact = (gpu_argmax == int(np.argmax(gpu_logits))
+                        and gpu_argmax_value == float(gpu_logits[gpu_argmax]))
+        passed = (embedding_abs == 0.0 and norm_abs == 0.0 and finite
+                  and error <= bound and argmax_exact)
         return {
             "schema": 1,
             "model": str(model_path),
@@ -268,6 +274,10 @@ def run_laguna_root_probe(
             "output_norm_max_abs": norm_abs,
             "logits_max_abs": float(np.max(np.abs(cpu_logits - gpu_logits))),
             "logits_mean_abs": float(np.mean(np.abs(cpu_logits - gpu_logits))),
+            "relative_l2": error,
+            "operator_bound": bound,
+            "argmax_exact": argmax_exact,
+            "promotion_qualified": False,
             "kl_divergence": kl,
             "cpu_top1": cpu_argmax,
             "gpu_top1": gpu_argmax,

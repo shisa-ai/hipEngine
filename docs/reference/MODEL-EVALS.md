@@ -104,10 +104,41 @@ takes about 10 to 30 minutes for a 35B MoE.
 
 ## Read the result
 
-`compare` fails a task that loses more items than the limit in
-[EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md) section 4.2: one item, or 2%
-if that is more. Gains offset losses. It refuses runs with different items,
-prompts or caps.
+`compare` reports `pass`, `unclear` or `fail` per task under
+[EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md) §4.2. Gains offset losses
+within a task. The first net loss above one item or 2%, whichever is larger,
+is `unclear` (exit 3), not a failed model and not clearance to promote.
+Read the lost and gained replies. For each unclear task freeze one fresh,
+representative JSONL file in that task's usual format. Record its source and
+hash before scoring. For example, on the corresponding server for each arm:
+
+```bash
+uv run python scripts/model_evals.py run --tasks math --items "$EXTRA" --base-url "$URL" --model "$MODEL" --output "$R-more-production"
+uv run python scripts/model_evals.py run --tasks math --items "$EXTRA" --base-url "$URL" --model "$MODEL" --output "$R-more-strict"
+uv run python scripts/model_evals.py compare --candidate "$R-production" --reference "$R-strict" \
+  --retest-candidate "$R-more-production" --retest-reference "$R-more-strict"
+```
+
+The two arms need the same items, prompts and caps. The additional items
+must have new IDs and requests. The comparison counts both samples. A loss
+above the allowance on both sets fails (exit 1); a pooled loss within the
+allowance passes (exit 0). Only a pooled miss without replication stays unclear.
+
+For that task only, freeze a third representative JSONL sample with new IDs
+and requests. Record its source and hash before scoring either arm. Repeat
+the two `run` commands with the final file and new output directories, then:
+
+```bash
+uv run python scripts/model_evals.py compare --candidate "$R-production" --reference "$R-strict" \
+  --retest-candidate "$R-more-production" --retest-reference "$R-more-strict" \
+  --final-candidate "$R-final-production" --final-reference "$R-final-strict"
+```
+
+The pooled loss over all three sets decides the task: pass within the pooled
+allowance, fail above it. Do not take a fourth sample or reopen a settled task.
+Use the per-task results when retesting several tasks separately. An invalid
+comparison exits 2. Comparing limited runs gives `screen` (exit 3, `passed: false`)
+even with no losses. Limited runs cannot adjudicate a retest.
 
 `run`, `score` and `compare` also print what the run cost: time, input and
 output tokens, the share of them that came from the prefix cache and from

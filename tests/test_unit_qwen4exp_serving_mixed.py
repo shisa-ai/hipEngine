@@ -103,13 +103,16 @@ def test_a_request_that_joins_does_not_split_the_pass_of_the_others(serving):
     assert groups() == [((1, 2, 3), True)]
 
 
-def test_a_lone_slot_drafts_on_the_runner_that_read_the_prompt(serving):
+@pytest.mark.parametrize("shares", [True, False])
+def test_a_lone_slot_drafts_in_the_shared_pass_or_on_the_runner_that_read_the_prompt(serving, monkeypatch, shares):
+    monkeypatch.setattr("hipengine.generation.qwen4_exp_gguf.backend_package_capability",
+                        lambda backend, name, default: shares if name == "QWEN4_LONE_SLOT_SHARES_CHECKS" else default)
     native = serving(1)
-    assert not native._ar_batch.checks_drafts
+    assert native._ar_batch.checks_drafts is shares
     _register(native, 1, (1, 2))
     native.register_speculative_request(1, 2)
     native.reserve_admission(SimpleNamespace(request_id=1))
-    assert not native._row(1).mixed_mtp and not native._ar_batch.owns(1)
+    assert native._row(1).mixed_mtp is shares and native._ar_batch.owns(1) is shares
 
 
 def test_a_backend_without_the_kernels_keeps_drafts_out_of_the_batch(serving, monkeypatch):

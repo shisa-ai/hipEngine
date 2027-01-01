@@ -468,6 +468,18 @@ def test_verdict_passes_a_perfect_comparison() -> None:
     assert passed, failures
 
 
+def test_valid_screen_is_distinct_from_historical_envelope() -> None:
+    from scripts.surya_numerical_gate import screen
+
+    comparison = ArmComparison(arm='a', teacher='t', scopes=[_report(top1_agreement=0.8)])
+    result = screen(comparison)
+    assert result['passed'] and not result['legacy_passed'] and result['legacy_failures']
+    comparison.scopes.append(_report(finite=False))
+    assert not screen(comparison)['passed']
+    comparison.scopes.clear()
+    assert not screen(comparison)['passed']
+
+
 def test_verdict_applies_the_per_scope_top1_bar() -> None:
     comparison = ArmComparison(
         arm="a", teacher="t",

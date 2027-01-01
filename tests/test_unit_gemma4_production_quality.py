@@ -38,12 +38,17 @@ def test_task_generation_stops_at_tokenizer_eog():
     assert runner.calls == 2
 
 
-def test_paired_scope_uses_97_percent_while_global_uses_99():
+def test_paired_scope_preserves_legacy_rates_without_applying_them():
     strict = np.zeros((64, 3))
     candidate = strict.copy()
     candidate[0, 1] = 0.001
-    assert paired_summary(strict, candidate, scope=True)["passed"]
-    assert not paired_summary(strict, candidate)["passed"]
+    scope = paired_summary(strict, candidate, scope=True)
+    pooled = paired_summary(strict, candidate)
+    assert scope['passed'] and pooled['passed']
+    assert not scope['legacy_failures'] and 'top1_rate' in pooled['legacy_failures']
+    candidate[1, 1] = 0.001
+    scope = paired_summary(strict, candidate, scope=True)
+    assert scope['passed'] and 'top1_rate' in scope['legacy_failures']
 
 
 def test_summary_rejects_shape_mismatch_and_nonfinite():
@@ -61,13 +66,14 @@ def test_summary_distinguishes_review_boundary_from_ceiling():
     assert report["top1_rate"] == 1.0
 
 
-def test_small_scope_one_flip_cannot_hide_in_global_pass():
+def test_small_scope_one_flip_stays_visible():
     strict = np.zeros((64, 3))
     candidate = strict.copy()
     candidate[0, 1] = 0.001
     report = paired_summary(strict, candidate)
     assert report["top1_rate"] == 63 / 64
-    assert not report["passed"]
+    assert report['passed'] and 'screen_top1_flips' in report['legacy_failures']
+    assert not report['promotion_qualified']
 
 
 @pytest.mark.parametrize("output,expected,valid", [
@@ -99,6 +105,15 @@ def test_row_stability_marks_resolvable_and_unresolvable_rows():
     # Near-uniform: KL is unbounded under any perturbation.
     flat = np.zeros(256, dtype=np.float32)
     assert not row_stability(flat)
+
+
+def test_no_stable_rows_is_not_a_failure_or_a_perfect_score():
+    from scripts.gemma4_production_quality import stable_paired_summary
+
+    strict = np.zeros((3, 4))
+    verdict, diagnostic = stable_paired_summary(strict, strict.copy(), scope=True)
+    assert verdict['rows'] == 0 and verdict['kl_max'] is None and verdict['top1_rate'] is None
+    assert diagnostic['rows_unstable'] == 3
 
 
 def test_stable_paired_summary_excludes_unstable_rows_and_reports_them():

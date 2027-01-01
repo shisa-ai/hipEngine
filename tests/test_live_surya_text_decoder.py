@@ -18,9 +18,8 @@ CHECKPOINT_GLOBS = [
     "~/.cache/huggingface/hub/models--datalab-to--surya-ocr-2/snapshots/*/model.safetensors",
 ]
 
-# Gates: the outer smoke/safety floor from AGENTS.md (KL <= 0.05, top-1
-# >= 90%) plus tighter absolute gates set from measured values (recorded
-# in the unit worklog entry).
+# Reproduce these fixed oracle rows, including the expected greedy token.
+# KL describes drift; the absolute tolerances below are fixture checks.
 #
 # Known, documented numeric difference: the torch prefill computes the
 # GDN recurrent state with the chunked delta-rule kernel (fla-style WY
@@ -32,8 +31,6 @@ CHECKPOINT_GLOBS = [
 # step logits inherit that state difference (measured max|d| 0.24-0.42,
 # top-1 still exact). The state SELF-consistency (prefill vs threaded
 # step) is exact and is the binding state contract here.
-KL_GATE = 0.05
-TOP1_GATE = 0.90
 LOGITS_PREFILL_GATE = 1e-3    # measured 2.6e-5
 LOGITS_STEP_GATE = 0.5        # measured 0.24-0.42 (state factorization)
 KV_GATE = 1e-3                # measured 7.6e-6
@@ -114,8 +111,7 @@ def test_text_prefill_logits_match_oracle(
     maxdiff = float(np.abs(logits[0] - ref).max())
     top1_ref = int(np.argmax(ref))
     top1 = int(np.argmax(logits[0]))
-    assert kl <= KL_GATE, f"KL {kl:.3e}"
-    assert maxdiff <= LOGITS_PREFILL_GATE, f"max|d| {maxdiff:.3e}"
+    assert maxdiff <= LOGITS_PREFILL_GATE, f"max|d| {maxdiff:.3e}, KL {kl:.3e}"
     assert top1 == top1_ref, f"top-1 {top1} != oracle {top1_ref}"
     assert np.isfinite(logits).all()
 
@@ -131,8 +127,7 @@ def test_cached_decode_steps_match_oracle(
         ref = text_oracle[f"logits_step{i}"]
         kl = _kl(ref, logits[0])
         maxdiff = float(np.abs(logits[0] - ref).max())
-        assert kl <= KL_GATE, f"step {i}: KL {kl:.3e}"
-        assert maxdiff <= LOGITS_STEP_GATE, f"step {i}: max|d| {maxdiff:.3e}"
+        assert maxdiff <= LOGITS_STEP_GATE, f"step {i}: max|d| {maxdiff:.3e}, KL {kl:.3e}"
         assert int(np.argmax(logits[0])) == int(np.argmax(ref)), f"step {i} top-1"
 
 
@@ -229,7 +224,8 @@ def test_image_case_text_side_matches_oracle(
     logits = hidden[:, -1] @ emb.T
     ref = oracle["logits_first"]
     kl = _kl(ref, logits[0])
-    assert kl <= KL_GATE, f"KL {kl:.3e}"
+    np.testing.assert_allclose(logits[0].reshape(-1), ref.reshape(-1), atol=LOGITS_PREFILL_GATE,
+                               rtol=0, equal_nan=False, err_msg=f'KL {kl:.3e}')
     assert int(np.argmax(logits[0])) == int(np.argmax(ref))
 
 

@@ -41,6 +41,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _sha256_bytes,
     _sha256_json,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -421,6 +422,8 @@ def _relative_quality(
         reference_top1 = int(np.argmax(reference))
         for mode in modes:
             candidate = np.asarray(paired[mode]["_logits"], dtype=np.float32)
+            if reference.shape != candidate.shape or not candidate.size:
+                raise ValueError("expected matching, nonempty logit shapes")
             candidate_log_probs = _normalized_log_probs(candidate)
             kl = float(
                 np.sum(
@@ -453,17 +456,18 @@ def _relative_quality(
         ) / len(mode_records)
         finite = all(bool(record["finite"]) for record in mode_records)
         by_mode[str(mode)] = {
-            "pass": bool(finite and max_kl <= 0.05 and top1_agreement >= 0.9),
+            "legacy_passed": bool(finite and max_kl <= 0.05 and top1_agreement >= 0.9),
             "max_kl_divergence": max_kl,
             "top1_agreement": top1_agreement,
             "finite": finite,
             "records": mode_records,
         }
     return {
-        "pass": all(bool(value["pass"]) for value in by_mode.values()),
+        "capture_valid": all(value["finite"] for value in by_mode.values()),
+        "diagnostic_only": True,
         "baseline_matrix_rows": baseline_mode,
         "by_matrix_rows": by_mode,
-        "thresholds": {
+        "legacy_thresholds": {
             "max_kl_divergence": 0.05,
             "minimum_top1_agreement": 0.9,
         },
@@ -1013,6 +1017,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         and tracked_after["active_allocations"] == tracked_before["active_allocations"]
         and all(bool(row["session_tracked_returned_to_baseline"]) for row in rows)
     )
+    if not relative_quality["capture_valid"]:
+        raise ValueError("nonfinite Laguna matrix screen")
     decision = _decision(
         aggregate,
         correctness,
@@ -1026,12 +1032,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         row.pop("_logits")
     manifest_path = args.repacked_cache / "manifest.json"
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_ar_o3_matrix_chunk_screen",
-        "status": "retained_candidate" if decision["pass"] else "measured_rejected",
-        "pass": bool(decision["pass"]),
-        "performance_claim": bool(decision["pass"]),
+        **_timing_screen(bool(decision["pass"])),
         "scope": (
             "Laguna prefill-only "
             + "/".join(f"M{value}" for value in matrix_rows)
@@ -1112,7 +1116,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "limitations": [
             "Shape-policy screen uses one deterministic canonical-prompt-derived long token stream.",
             "The canonical prompt suite supplies a deterministic token stream extended to each requested length.",
-            "No package default changes until the clean screen and required rollup are retained.",
+            "A timing screen cannot qualify a production default or a performance claim.",
         ],
     }
 

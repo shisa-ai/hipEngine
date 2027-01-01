@@ -14,6 +14,20 @@ _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 
 
+def test_maple_native_replay_reports_exact_output_and_rejects_invalid_logits():
+    import numpy as np
+    import pytest
+
+    ref = np.array([2., 3.])
+    assert _MODULE._logits_exact(ref, ref)
+    assert not _MODULE._logits_exact(ref, ref + 1.)
+    assert not _MODULE._logits_exact(ref, ref[:1])
+    assert not _MODULE._logits_exact(ref + np.inf, ref + np.inf)
+    for bad in (ref + np.inf, ref[:1]):
+        with pytest.raises(ValueError, match="finite"):
+            _MODULE._kl_divergence(ref, bad)
+
+
 def test_maple_prefill_harness_uses_backend_runner_capability(monkeypatch) -> None:
     class CudaRunner:
         pass

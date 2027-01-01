@@ -80,17 +80,11 @@ def test_exact_and_cpu(rows, k, n):
             actual = _download(outputs[1], (rows, n), np.float32, runtime)
             np.testing.assert_array_equal(actual.view(np.uint32), parent.view(np.uint32))
         if n <= 32:
-            expected = x @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
+            expected = x.astype(np.float64) @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
             np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
 
-            def log_softmax(a):
-                a = a.astype(np.float64)
-                a -= a.max(-1, keepdims=True)
-                return a - np.log(np.exp(a).sum(-1, keepdims=True))
-
-            p, q = log_softmax(expected), log_softmax(actual)
-            assert np.max(np.sum(np.exp(p) * (p - q), axis=-1)) <= 0.05
-            assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(actual, expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)

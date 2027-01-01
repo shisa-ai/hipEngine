@@ -1,9 +1,8 @@
 """Numerical RED gate for the HIP DMS compact decode attention kernel
 (C2-7 U4).
 
-Gate per the campaign plan: KL <= 0.05 and top-1 >= 90% vs
-``compact_attention_reference`` (the same contract the paged decode
-kernels carry), plus bit-exact structural cases (live=1 -> the single V
+Compare the attention output directly with ``compact_attention_reference``.
+Keep bit-exact structural cases (live=1 -> the single V
 row, live=0 -> zeros) that pin GQA mapping and dense-extent indexing.
 The slot buffers carry NaN canary bits past each head's live count, so
 any out-of-extent read corrupts the output. GPU cases skip cleanly on
@@ -276,28 +275,11 @@ def _oracle(
     return compact_attention_reference(q, k_rows, v_rows, live, scale=scale)
 
 
-def _kl_top1(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
-    """Max softmax-KL and top-1 agreement, rows flattened to (q_heads*dim).
-
-    Top-1 is tie-tolerant: the candidate's chosen value must be at least
-    the reference top value minus a fp32-rounding epsilon, so an exact
-    tie in the reference (common with bf16-quantized data) cannot flip
-    the count on a 1-ulp rounding difference.
-    """
-    ref64 = ref.reshape(ref.shape[0], -1).astype(np.float64)
-    cand64 = cand.reshape(cand.shape[0], -1).astype(np.float64)
-
-    def logsm(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    log_ref = logsm(ref64)
-    log_cand = logsm(cand64)
-    kl = float(np.max(np.sum(np.exp(log_ref) * (log_ref - log_cand), axis=-1)))
-    top = ref64.max(axis=-1)
-    eps = 1e-5 * np.maximum(1.0, np.abs(top))
-    top1 = float(np.mean(cand64.max(axis=-1) >= top - eps))
-    return kl, top1
+def _assert_attention(actual: np.ndarray, reference: np.ndarray) -> None:
+    from tests._quantized_operator import assert_operator_error
+    assert actual.shape == reference.shape and actual.size
+    for row, expected in zip(actual, reference, strict=True):
+        assert_operator_error(row, expected, bound=1e-5)
 
 
 def _gate_case(
@@ -323,9 +305,7 @@ def _gate_case(
     dev1 = _device_run(q, k_bits, v_bits, base, live_arr, dim, scale, score_capacity)
     assert np.isfinite(dev1).all(), f"NaN/Inf output (pad read?): {dev1}"
     ref = _oracle(q, k_bits, v_bits, base, live_arr, dim, scale)
-    kl, top1 = _kl_top1(ref, dev1)
-    assert kl <= 0.05, f"max softmax KL {kl:.6f} > 0.05"
-    assert top1 >= 0.9, f"top-1 agreement {top1:.3f} < 0.9"
+    _assert_attention(dev1, ref)
     # Determinism: a second launch is bit-identical.
     dev2 = _device_run(q, k_bits, v_bits, base, live_arr, dim, scale, score_capacity)
     np.testing.assert_array_equal(dev1, dev2, err_msg="non-deterministic output")
@@ -371,7 +351,7 @@ def _bf16_roundtrip(bits: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
-def test_dms_compact_attn_decode_kl_top1_gate_small() -> None:
+def test_dms_compact_attn_decode_matches_cpu_small() -> None:
     _gate_case(
         rows=4,
         kv_heads=2,
@@ -383,7 +363,7 @@ def test_dms_compact_attn_decode_kl_top1_gate_small() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
-def test_dms_compact_attn_decode_kl_top1_gate_production_shape() -> None:
+def test_dms_compact_attn_decode_matches_cpu_production_shape() -> None:
     # Geometry near the production Qwen3.5-0.8B decode shape (4 KV heads,
     # group 2, D128) with variable extents up to the window+2 capacity.
     _gate_case(
@@ -431,9 +411,7 @@ def test_dms_compact_attn_decode_splitk_group6_production_digest_and_gate() -> N
         int(live.max()),
     )
     want = _oracle(q, k_bits, v_bits, base, live, dim, float(dim**-0.5))
-    kl, top1 = _kl_top1(want, got)
-    assert kl <= 0.05
-    assert top1 >= 0.9
+    _assert_attention(got, want)
     # Generic gfx1151 now shares this fixture result with gfx1100. Full-model
     # G0, not this digest, motivated the gfx1151 producer rollback.
     expected_digest = "61378947cd7451b4d4912e98f767bffe7bf1961a13b09f84a04d606ae4f5f923"
@@ -462,7 +440,5 @@ def test_dms_compact_attn_decode_splitk_crosses_multiple_256_row_tiles() -> None
     )
     want = _oracle(q, k_bits, v_bits, base, live, dim, scale)
     assert np.isfinite(got).all()
-    kl, top1 = _kl_top1(want, got)
-    assert kl <= 0.05
-    assert top1 >= 0.9
+    _assert_attention(got, want)
     np.testing.assert_array_equal(got, repeat)

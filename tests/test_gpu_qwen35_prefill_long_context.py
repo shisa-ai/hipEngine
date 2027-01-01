@@ -180,14 +180,8 @@ def test_global_scores_parent_parity_and_cpu_reference(context, hip_test_target_
         # CPU oracle rounds its attention result before the sigmoid gate;
         # native fuses that boundary. Allow those two BF16 rounding errors.
         np.testing.assert_allclose(output, reference, rtol=0.015, atol=2e-5)
-        def probabilities(x):
-            x = x.reshape(rows, -1).astype(np.float64)
-            e = np.exp(x - x.max(axis=1, keepdims=True))
-            return e / e.sum(axis=1, keepdims=True)
-        teacher, candidate = probabilities(reference), probabilities(output)
-        kl = np.sum(teacher * np.log(teacher / candidate), axis=1)
-        assert np.max(kl) <= 0.05
-        assert np.mean(teacher.argmax(axis=1) == candidate.argmax(axis=1)) >= 0.9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(output, reference, bound=8e-3, bf16=True)
     finally:
         for buf in reversed(bufs):
             free(buf, runtime=runtime)

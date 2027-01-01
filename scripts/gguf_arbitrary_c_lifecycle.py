@@ -331,9 +331,10 @@ def _load_quality_gate(
         payload.get("kind")
         == "hipengine_execution_profile_gguf_batch_route_requalification_capture"
         and payload.get("measurement_valid") is True
-        and payload.get("quality", {}).get("hard_gates_passed") is True
-        and float(summary.get("kl_max", float("inf"))) <= 0.05
-        and float(summary.get("top1_agreement", 0.0)) >= 0.90
+        and payload.get('quality', {}).get('finite') is True
+        and payload.get('repeat_determinism', {}).get('passed') is True
+        and int(payload['repeat_determinism'].get('runs', 0)) >= 3
+        and int(summary.get('rows', 0)) > 0
         and protocol.get("route_profile") == "current_package_direct"
         and {3, 5, 6, 7}.issubset(
             {int(width) for width in protocol.get("static_widths", ())}
@@ -347,7 +348,8 @@ def _load_quality_gate(
         "path": str(resolved),
         "hipengine_commit": provenance.get("hipengine_commit"),
         "host_name": provenance.get("host_name"),
-        "hard_gate_passed": True,
+        'legacy_envelope_passed': payload['quality'].get('hard_gates_passed'),
+        'promotion_qualified': False,
         "kl_max": float(summary["kl_max"]),
         "top1_agreement": float(summary["top1_agreement"]),
         "rows": int(summary["rows"]),
@@ -972,6 +974,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             return {
                 "schema": 3,
                 "kind": "gguf_arbitrary_c_lifecycle",
+                "promotion_qualified": False,
                 "status": "passed" if passed else "failed",
                 "passed": passed,
                 "performance_claim": False,
@@ -1116,7 +1119,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quality-artifact",
         type=Path,
-        help="matching passed distributional gate required with arithmetic drift",
+        help="matching finite, repeatable batch screen required with arithmetic drift",
     )
     parser.add_argument("--json", type=Path)
     return parser

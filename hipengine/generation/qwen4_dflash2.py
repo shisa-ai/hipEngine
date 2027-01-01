@@ -22,7 +22,7 @@ from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.speculative.dflash2_batch import DFlash2BlockBatch
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
-from hipengine.speculative.draft_vocab import common_tokens
+from hipengine.speculative.draft_vocab import common_to_all, common_tokens
 
 
 # What a cycle costs before its first verified row, in units of one more row.
@@ -88,6 +88,7 @@ class Qwen4DFlash2Draft:
     _prefill_workspace = None
     BLOCKS = 8  # Most blocks in a pass.
     batch = screen = None
+    reads_hidden = False  # Nothing of the target but the taps.
 
     @property
     def block_cost(self):
@@ -229,13 +230,14 @@ class Qwen4DFlash2Draft:
                                       HipMemcpyKind.DEVICE_TO_DEVICE, stream)
         self.captured[layer] = rows
 
-    def _append(self, rows):
+    def _append(self, rows, first=0):
+        """Read ``rows`` rows of the tap scratch, from row ``first`` on."""
         from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
         from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
             dflash_rmsnorm_bf16,
         )
         m = self.model
-        dspine_concat_taps([self.buffers[i].ptr for i in self.layers], self.concat.ptr,
+        dspine_concat_taps([self.buffers[i].ptr + first * 2048 * 4 for i in self.layers], self.concat.ptr,
                            rows, 2048, runtime=self.runtime)
         m.product(self.concat.ptr, 'fc.weight', self.fc.ptr, rows, 2048 * len(self.layers), 2048)
         dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), self.concat.ptr, rows, 2048,
@@ -265,22 +267,29 @@ class Qwen4DFlash2Draft:
 
     def prime_prompt_device_chunk(
         self, tokens, buffer, *, previous_hidden, check_cancelled,
-        total_prompt_tokens: int | None = None,
+        stands_at: int | None = None,
     ):
+        """Read a piece of the prompt, without the rows that the window does not reach from ``stands_at``.
+
+        That is the next position where the context is used or stored: the end of the prompt, or of this piece.
+        """
         check_cancelled()
-        end = self.position + len(tokens)
+        start, end = self.position, self.position + len(tokens)
         window = int(getattr(self.model, "sliding_window", 0) or 0)
-        if (
-            total_prompt_tokens is not None
-            and window > 0
-            and int(total_prompt_tokens) - end > window
-        ):
-            # This prefill chunk falls entirely before the drafter's sliding
-            # window; discard its captured taps and advance the absolute cursor.
-            self.captured.clear()
-            self.model.skip_to(end)
-        else:
+        out = 0  # Rows at the beginning of the piece that are left out.
+        if stands_at is not None and window > 0 and not self.held:
+            out = min(len(tokens), max(0, int(stands_at) - window - start))
+        if not out:
             self.trim(end)
+        else:
+            counts = {self.captured.get(layer, 0) for layer in self.layers}
+            if counts != {len(tokens)} or end > self.max_sequence_length:
+                raise RuntimeError('invalid DFlash2 capture for a piece of the prompt')
+            self.captured.clear()
+            self.model.skip_to(start + out)
+            if end > start + out:
+                self._append(end - start - out, out)
+                self.model.ctx_len = end
         # The MTP adapter expects a non-null seed. This draft uses only mixed taps.
         return np.empty(0, np.float32)
 
@@ -301,10 +310,10 @@ class Qwen4DFlash2Draft:
 
         A block has all of them, so a policy only decides whether they may be left out.
         """
-        return self.propose_together([self], [start_token], [most], [policy])[0]
+        return self.propose_together([self], [start_token], [hidden], [most], [policy])[0]
 
     @staticmethod
-    def propose_together(drafts, starts, mosts, policies):
+    def propose_together(drafts, starts, hidden, mosts, policies):
         """``propose_likely`` for several requests, in as few passes of the drafter as they fit into."""
         first, results = drafts[0]._first, []
         blocks = 1 if first.batch is None else first.BLOCKS
@@ -333,7 +342,8 @@ class Qwen4DFlash2Draft:
 
         def shortlist(hidden, rows, ids, values):
             bf16_to_f32(hidden, self.wide.ptr, rows * 2048, runtime=self.runtime)
-            self.screen.shortlist(self.wide.ptr, rows, ids, values)
+            self.screen.shortlist(self.wide.ptr, rows, ids, values,
+                                  vocabulary=common_to_all(draft.scored_tokens for draft in drafts))
 
         return self.batch.propose([draft.model for draft in drafts], starts, embed=embed, shortlist=shortlist)
 

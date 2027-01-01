@@ -136,7 +136,7 @@ def test_several_requests_draft_in_as_few_passes_as_they_fit_into():
 
     first._blocks = blocks
     starts, mosts = list(range(10, 100, 10)), [1, 2, 3, 4, 5, 6, 7, 1, 2]
-    answers = Qwen4DFlash2Draft.propose_together(others, starts, mosts, [None] * 8 + [object()])
+    answers = Qwen4DFlash2Draft.propose_together(others, starts, [None] * 9, mosts, [None] * 8 + [object()])
     assert passes == [(tuple(others[:8]), tuple(starts[:8])), ((others[8],), (90,))]
     assert [tokens for tokens, _, _ in answers] == [
         tuple(start + i for i in range(1, most + 1)) for start, most in zip(starts, mosts)]
@@ -168,6 +168,13 @@ def test_scores_that_are_not_finite_do_not_choose():
     scores = _scores(*[0.5] * 7)
     scores[2, 3] = np.nan
     assert chain_length(scores, 7) == 7
+
+
+def test_a_pass_for_several_requests_scores_what_suits_all():
+    from hipengine.speculative.draft_vocab import common_to_all
+
+    assert common_to_all([COMMON_TOKENS, COMMON_TOKENS]) == COMMON_TOKENS
+    assert common_to_all([COMMON_TOKENS, None]) is None and common_to_all([None]) is None and common_to_all([]) is None
 
 
 def test_a_draft_scores_the_common_tokens_unless_the_text_uses_others():

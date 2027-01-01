@@ -180,14 +180,14 @@ def test_layer_forwards_the_scope_to_the_mixer(monkeypatch, scope):
     def gr_read(*args, **kwargs):
         return SimpleNamespace(normalized=None, gate=None,
                                mixed=SimpleNamespace(ptr=11),
-                               inject_logits=SimpleNamespace(ptr=12))
+                               inject_logits=SimpleNamespace(ptr=12), write_held=False, halves_only=False)
 
     def mixer(*args, **kwargs):
         seen.append(kwargs.get("gdn_peer_prefill_layers", "absent"))
         return SimpleNamespace(ptr=13)
 
     def moe(*args, **kwargs):
-        return SimpleNamespace(output=SimpleNamespace(ptr=14))
+        return SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None)
 
     monkeypatch.setattr(runner, "run_qwen4_exp_gr_read", gr_read)
     monkeypatch.setattr(runner, "run_qwen4_exp_gdn_token_mixer", mixer)

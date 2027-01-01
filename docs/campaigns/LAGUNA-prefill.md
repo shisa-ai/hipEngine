@@ -8,11 +8,11 @@ Last updated: 2026-08-03
 
 ## Tabled W7900 / gfx1100 UD-Q2_K_XL prefill port
 
-**Implementation is tabled at H8B production after H8Q's physical rejection.**
-No H8R target is selected. Any resumption must begin with the largest measured
-Q5/IQ-down/attention gaps and pass the high-leverage admission policy in the
-canonical [Laguna parity status report](../archive/LAGUNA-PARITY-STATUS.md); do not resume
-the adjacent H8 micro-target ladder.
+**This campaign stopped at H8B production after the H8Q measurements.**
+The [August parity report](../archive/LAGUNA-PARITY-STATUS.md) and the decisions
+below describe those builds. Their stop rules, retry bans and strict-relative
+drift thresholds do not govern new work. See the [retest queue](OPTIMIZATION-FREEDOM.md)
+and apply [current optimization policy](../OPTIMIZATION.md).
 
 Historical status: **WPF-H1 through WPF-H5B changed-arithmetic runtimes are rejected;
 exact H5M source-qualified qrow4, H5L weight-major Q5, H5I ordered-Q6, H5J

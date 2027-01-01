@@ -5,8 +5,8 @@ and removes per-row validity control for complete four-row groups. Neither chang
 touches the Q8 scale decode, the ascending per-lane K FMA order, the DPP wave
 reduction, the four-wave publication or the F32 output, so the sibling must be
 bit-identical to the generic DPP parent wherever it is admitted. Tail rows and
-unsupported shapes keep the parent. The narrow shapes also carry the
-CPU-reference outer floor.
+unsupported shapes keep the parent. Independent CPU products check FP32
+accuracy even when both schedules agree.
 """
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import free
 from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as q8
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
-from tests.test_gpu_qwen4_exp_pf3_moe_schedules import _alloc, _download, _upload
+from tests._quantized_operator import assert_operator_error
+from tests.test_gpu_qwen4_exp_pf3_moe_schedules import _download, _upload
 
 PARENT = "gguf_q8_0_gemv_coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out"
 SIBLING = "gguf_q8_0_gemv_coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
@@ -189,23 +190,16 @@ def test_tail_rows_are_refused_by_the_sibling_and_kept_by_the_parent(rows, k, n)
 
 
 @pytest.mark.parametrize("rows,k,n", [(4, 32, 8), (12, 96, 24), (20, 2560, 32)])
-def test_narrow_shapes_pass_the_cpu_reference_floor(rows, k, n) -> None:
+def test_narrow_shapes_match_cpu_reference(rows, k, n) -> None:
     runtime = get_hip_runtime()
     x, raw = _make_operands(rows, k, n, seed=20261006)
     allocations = []
     try:
         actual = _run(getattr(q8, SIBLING), x, raw, rows, k, n, runtime, allocations)
-        expected = x @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
+        weight = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+        expected = x.astype(np.float64) @ weight.astype(np.float64).T
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-
-        def log_softmax(a):
-            a = a.astype(np.float64)
-            a -= a.max(-1, keepdims=True)
-            return a - np.log(np.exp(a).sum(-1, keepdims=True))
-
-        p, q = log_softmax(expected), log_softmax(actual)
-        assert np.max(np.sum(np.exp(p) * (p - q), axis=-1)) <= 0.05
-        assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+        assert_operator_error(actual, expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)
@@ -243,12 +237,9 @@ def test_fixed_q8_shape_matches_checked_tile_and_cpu(rows, k, kind):
         parent = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
                       x, raw, rows, k, n, runtime, allocations)
         np.testing.assert_array_equal(actual.view('u4'), parent.view('u4'))
-        expected = x @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
-        for a, b in zip(expected[:32].astype(np.float64), actual[:32].astype(np.float64), strict=True):
-            a -= np.logaddexp.reduce(a)
-            b -= np.logaddexp.reduce(b)
-            assert np.sum(np.exp(a) * (a - b)) <= 0.05
-        assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+        weight = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+        expected = x.astype(np.float64) @ weight.astype(np.float64).T
+        assert_operator_error(actual, expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)
@@ -274,13 +265,9 @@ def test_group4_q8_matches_checked_tile_and_cpu(rows):
                       x, raw, rows, k, n, runtime, allocations)
         np.testing.assert_array_equal(actual.view('u4'), parent.view('u4'))
         sample = np.linspace(0, rows - 1, 17, dtype=int)
-        expected = x[sample] @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
-        actual = actual[sample]
-        p, q = expected.astype(np.float64), actual.astype(np.float64)
-        p -= np.logaddexp.reduce(p, axis=1, keepdims=True)
-        q -= np.logaddexp.reduce(q, axis=1, keepdims=True)
-        assert np.max(np.sum(np.exp(p) * (p - q), axis=1)) <= 0.05
-        assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+        weight = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+        expected = x[sample].astype(np.float64) @ weight.astype(np.float64).T
+        assert_operator_error(actual[sample], expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)
@@ -309,12 +296,9 @@ def test_block_stage_q8_matches_checked_tile_and_cpu(rows, n, kind):
                       x, raw, rows, k, n, runtime, allocations)
         np.testing.assert_array_equal(actual.view('u4'), parent.view('u4'))
         sample = np.linspace(0, rows - 1, 17, dtype=int)
-        expected = x[sample] @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
-        p, q = expected.astype(np.float64), actual[sample].astype(np.float64)
-        p -= np.logaddexp.reduce(p, axis=1, keepdims=True)
-        q -= np.logaddexp.reduce(q, axis=1, keepdims=True)
-        assert np.max(np.sum(np.exp(p) * (p - q), axis=1)) <= 0.05
-        assert np.mean(expected.argmax(-1) == actual[sample].argmax(-1)) >= 0.9
+        weight = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+        expected = x[sample].astype(np.float64) @ weight.astype(np.float64).T
+        assert_operator_error(actual[sample], expected, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)

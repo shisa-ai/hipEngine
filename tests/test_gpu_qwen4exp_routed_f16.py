@@ -3,8 +3,8 @@
 The kernels read raw GGUF Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 expert tensors, decode to
 F16 once per macro tile of grouped rows, and accumulate in F32. They change
 arithmetic relative to the exact grouped owners, so the oracle is the F32 CPU
-reference on fixture inputs: the outer safety floor plus a relative-error
-bound tight enough to catch any layout or tiling defect.
+reference on fixture inputs. Test projection error directly: these expert
+outputs are not token logits.
 """
 
 import ctypes
@@ -178,18 +178,10 @@ def _assert_close(actual: np.ndarray, reference: np.ndarray) -> None:
     # BF16 output rounding alone is about 2e-3 relative; F16 weight decode
     # adds less. A mis-tiled or mis-decoded block is O(1).
     assert error <= 6e-3
-    # Outer safety floor on unit-variance logits: raw expert outputs are not
-    # logits, and an unscaled softmax over them is a one-hot tie detector.
-    scale = reference.astype(np.float64).std(axis=-1, keepdims=True) + 1e-12
-    ref = reference.astype(np.float64) / scale
-    cand = actual.astype(np.float64) / scale
-    ref_logp = ref - ref.max(axis=-1, keepdims=True)
-    cand_logp = cand - cand.max(axis=-1, keepdims=True)
-    ref_logp -= np.log(np.exp(ref_logp).sum(axis=-1, keepdims=True))
-    cand_logp -= np.log(np.exp(cand_logp).sum(axis=-1, keepdims=True))
-    kl = np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1)
-    assert float(kl.max()) <= 0.05
-    assert np.mean(reference.argmax(axis=-1) == actual.argmax(axis=-1)) >= 0.9
+    # Check each row as well: a large expert must not hide a misrouted small one.
+    from hipengine.benchmark.noise_probe import relative_l2
+
+    assert np.max(relative_l2(reference, actual)) <= 6e-3
 
 
 @pytest.mark.parametrize('lanes', [1, 8, 16, 24, 31, 32])

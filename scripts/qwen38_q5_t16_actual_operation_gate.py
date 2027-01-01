@@ -5,7 +5,7 @@ This is a correctness/ownership gate, not a performance benchmark.  It rotates
 four immutable K6144/N5120 Q5_K recurrent-output planes (more than 64 MiB of
 source data) through the exact c1, verifier-row, tail, and bulk consumers.  The
 one-expert selected producers are the bit-exact physical oracle; an actual-Q5
-CPU oracle supplies the project KL/top-1 quality gate at M16.
+CPU oracle checks the WMMA relative L2 bound at M16. KL/top-1 are diagnostic.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_selected_wmma_prefill_compact_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_bf16_bf16_out,
 )
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
+from scripts.qwen38_wmma_reference import compare_wmma
 from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     build_gguf_t16_selected_gemv,
     gguf_q5_k_t16_gemv_decode_bf16_bf16_out,
@@ -266,31 +266,8 @@ def _run_gate(
             free(buffer, runtime=runtime)
 
 
-def _softmax_kl(reference: np.ndarray, candidate: np.ndarray) -> np.ndarray:
-    ref = np.asarray(reference, dtype=np.float64)
-    cand = np.asarray(candidate, dtype=np.float64)
-    ref -= ref.max(axis=-1, keepdims=True)
-    cand -= cand.max(axis=-1, keepdims=True)
-    ref_logp = ref - np.log(np.exp(ref).sum(axis=-1, keepdims=True))
-    cand_logp = cand - np.log(np.exp(cand).sum(axis=-1, keepdims=True))
-    return np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1)
-
-
 def _quality_gate(weight: UploadedQ5, x: np.ndarray, candidate: np.ndarray) -> dict[str, object]:
-    reference = gguf_quant_gemv(
-        _bf16_f32(x), weight.raw, GGMLQuantizationType.Q5_K
-    )
-    actual = _bf16_f32(candidate)
-    kl = _softmax_kl(reference, actual)
-    top1 = reference.argmax(axis=-1) == actual.argmax(axis=-1)
-    return {
-        "rows": int(x.shape[0]),
-        "max_kl": float(kl.max()),
-        "top1_matches": int(top1.sum()),
-        "top1_total": int(top1.size),
-        "max_abs": float(np.max(np.abs(reference - actual))),
-        "finite": bool(np.isfinite(actual).all()),
-    }
+    return compare_wmma(_bf16_f32(x), weight.raw, GGMLQuantizationType.Q5_K, _bf16_f32(candidate))
 
 
 def _validate_full_model_smoke(path: Path) -> dict[str, object]:
@@ -402,16 +379,17 @@ def main() -> int:
     top1_matches = sum(int(result["top1_matches"]) for result in quality_rows)
     top1_total = sum(int(result["top1_total"]) for result in quality_rows)
     top1 = top1_matches / top1_total
-    quality_passed = max_kl <= 0.05 and top1 >= 0.9
+    operator_passed = len(quality_rows) == len(layers) and all(r["operator_passed"] for r in quality_rows)
     smoke = _validate_full_model_smoke(args.full_model_smoke)
     teardown = final_current == initial_current
-    passed = exact and finite and quality_passed and smoke["passed"] and teardown
+    passed = exact and finite and operator_passed and smoke["passed"] and teardown
 
     artifact = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "qwen38_q5_t16_actual_operation_gate",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "status": "exact_quality_gated" if passed else "failed",
+        "status": "exact_operation_passed" if passed else "failed",
+        "promotion_qualified": False,
         "performance_claim": False,
         "model": str(args.model.resolve()),
         "model_size_bytes": args.model.stat().st_size,
@@ -443,9 +421,7 @@ def main() -> int:
                 "top1_matches": top1_matches,
                 "top1_total": top1_total,
                 "top1_agreement": top1,
-                "project_max_kl": 0.05,
-                "project_min_top1": 0.9,
-                "passed": quality_passed,
+                "operator_passed": operator_passed,
             },
             "full_model_projection_handoff": smoke,
         },

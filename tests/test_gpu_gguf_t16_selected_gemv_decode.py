@@ -7,7 +7,13 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import (
+    assert_integer_projection,
+    assert_operator_error,
+    quantized_rows,
+    selected_product,
+    selected_q5_accumulators,
+)
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.core.specdec2_scope import (
     physical_exact_rowtiles_session,
@@ -250,22 +256,14 @@ def _expected_direct_single(
     return out
 
 
-def _softmax_kl(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
-    ref64 = ref.astype(np.float64)
-    cand64 = cand.astype(np.float64)
-
-    def logsm(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    log_ref = logsm(ref64)
-    log_cand = logsm(cand64)
-    row_kl = np.sum(np.exp(log_ref) * (log_ref - log_cand), axis=-1)
-    return float(np.mean(row_kl)), float(np.max(row_kl))
-
-
-def _top1(ref: np.ndarray, cand: np.ndarray) -> float:
-    return float(np.mean(ref.argmax(axis=-1) == cand.argmax(axis=-1)))
+def _silu_product(x, qa, qb, selected):
+    # The fused path stores the gate and up values in BF16 before applying SiLU.
+    gate, up = (
+        _bf16_u16_to_f32(_f32_to_bf16_u16(selected_product(x, bank, selected, GGMLQuantizationType.Q4_K)))
+        for bank in (qa, qb)
+    )
+    with np.errstate(over='ignore'):
+        return gate / (1.0 + np.exp(-gate)) * up
 
 
 def _run_dual(fn, x_dev, expert_start, ta, tb, out_features_a, out_features_b, out_dtype, library) -> np.ndarray:
@@ -998,13 +996,9 @@ def test_q4_t16_dense_rowtiles_match_pack8_production_bits(
         expected_single,
         **_TOL,
     )
-    quality = evaluate_logits(
-        expected_single, _bf16_u16_to_f32(single_col4),
-        kl_threshold=0.05, top1_threshold=0.90,
-    )
-    record_property("cpu_reference_kl_max", quality.kl_max)
-    record_property("cpu_reference_top1", quality.top1_agreement)
-    assert quality.passed
+    decoded = _bf16_u16_to_f32(single_col4)
+    record_property('max_abs_error', float(np.max(np.abs(decoded - expected_single))))
+    assert_operator_error(decoded, expected_single, bound=8e-3, bf16=True)
 
 
 @pytest.mark.parametrize('rows, columns', [(3, 1040), (4, 1040), (5, 1024), (7, 256), (8, 2048)])
@@ -1257,13 +1251,9 @@ def test_q4_t16_dense_down_residual_is_bit_exact(
         _bf16_u16_to_f32(_f32_to_bf16_u16(cpu_projection))
         + _bf16_u16_to_f32(residual)
     )
-    quality = evaluate_logits(
-        cpu_composite, _bf16_u16_to_f32(candidate),
-        kl_threshold=0.05, top1_threshold=0.90,
-    )
-    record_property("cpu_reference_kl_max", quality.kl_max)
-    record_property("cpu_reference_top1", quality.top1_agreement)
-    assert quality.passed
+    decoded = _bf16_u16_to_f32(candidate)
+    record_property('max_abs_error', float(np.max(np.abs(decoded - cpu_composite))))
+    assert_operator_error(decoded, cpu_composite, bound=8e-3, bf16=True)
 
 
 def test_q4_t16_dense_c1_down_residual_is_bit_exact(
@@ -1347,11 +1337,7 @@ def test_q5_t16_dense_c1_down_residual_is_bit_exact(
         _bf16_u16_to_f32(_f32_to_bf16_u16(cpu_projection))
         + _bf16_u16_to_f32(residual)
     )
-    quality = evaluate_logits(
-        cpu_composite, _bf16_u16_to_f32(candidate),
-        kl_threshold=0.05, top1_threshold=0.90,
-    )
-    assert quality.passed
+    assert_operator_error(_bf16_u16_to_f32(candidate), cpu_composite, bound=8e-3, bf16=True)
 
 
 def test_q5_t16_down_residual_rejects_multibatch_rows(
@@ -3548,7 +3534,7 @@ def test_q6_t16_direct_pairreuse_matches_production_bits(t16_selected_library) -
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_t16_q4_direct_dual_q8_1_dp4a_matches_float_path_quality_gate(t16_selected_library) -> None:
+def test_t16_q4_direct_dual_dp4a_matches_quantized_inputs(t16_selected_library) -> None:
     x_rows, top_k = 4, 8
     rows = x_rows * top_k
     selected = (np.arange(rows, dtype=np.int64) * 5) % 4
@@ -3583,13 +3569,13 @@ def test_t16_q4_direct_dual_q8_1_dp4a_matches_float_path_quality_gate(t16_select
         build_gguf_q4_k_gemv(load=True),
     )
 
-    for ref_bits, dp4a_bits in ((ref_a_bits, dp4a_a_bits), (ref_b_bits, dp4a_b_bits)):
-        ref = _bf16_u16_to_f32(ref_bits)
-        dp4a = _bf16_u16_to_f32(dp4a_bits)
-        kl_mean, kl_max = _softmax_kl(ref, dp4a)
-        assert kl_mean <= 0.05
-        assert kl_max <= 0.10
-        assert _top1(ref, dp4a) >= 0.90
+    inputs = _bf16_u16_to_f32(x_bf16)
+    packed = quantized_rows(inputs, storage='q8_1', planes=1)
+    for bank, ref_bits, dp4a_bits in ((qa, ref_a_bits, dp4a_a_bits), (qb, ref_b_bits, dp4a_b_bits)):
+        expected = selected_product(inputs, bank, selected, GGMLQuantizationType.Q4_K)
+        assert_operator_error(_bf16_u16_to_f32(ref_bits), expected, bound=8e-3, bf16=True)
+        quantized = selected_product(packed, bank, selected, GGMLQuantizationType.Q4_K)
+        assert_integer_projection(_bf16_u16_to_f32(dp4a_bits), quantized, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -3692,10 +3678,10 @@ def test_t16_q4_direct_dual_silu_q8_1x2_dp4a_repairs_quality(
     reference = _bf16_u16_to_f32(reference_bits)
     one_plane = _bf16_u16_to_f32(one_plane_bits)
     two_plane = _bf16_u16_to_f32(two_plane_bits)
-    kl_mean, kl_max = _softmax_kl(reference, two_plane)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(reference, two_plane) >= 0.90
+    for planes, actual in ((1, one_plane), (2, two_plane)):
+        packed = quantized_rows(_bf16_u16_to_f32(x_bf16), storage='q8_1', planes=planes)
+        expected = _silu_product(packed, qa, qb, selected)
+        assert_operator_error(actual, expected, bound=8e-3, bf16=True)
     assert np.mean(np.abs(two_plane - reference)) < np.mean(
         np.abs(one_plane - reference)
     )
@@ -3937,7 +3923,7 @@ def test_qmicro_q4_dense_dual_q8_1x2_interleaved_activations_bit_exact(
     ],
 )
 @pytest.mark.parametrize("threads", [32, 64, 128])
-def test_t16_qk_direct_selected_down_q8_1_dp4a_matches_float_path_quality_gate(
+def test_t16_q5_direct_selected_down_dp4a_matches_accumulator_store(
     name, builder, repack, fn_float, fn_dp4a, t16_selected_library, monkeypatch, threads
 ) -> None:
     x_rows, top_k = 4, 8
@@ -3965,12 +3951,19 @@ def test_t16_qk_direct_selected_down_q8_1_dp4a_matches_float_path_quality_gate(
         build_gguf_q4_k_gemv(load=True),
     )
 
-    ref = _bf16_u16_to_f32(ref_bits)
-    dp4a = _bf16_u16_to_f32(dp4a_bits)
-    kl_mean, kl_max = _softmax_kl(ref, dp4a)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(ref, dp4a) >= 0.90
+    inputs = _bf16_u16_to_f32(x_bf16)
+    packed = quantized_rows(inputs, storage='q8_1', planes=1)
+    expected = selected_product(inputs, qw, selected, GGMLQuantizationType[name])
+    assert_operator_error(_bf16_u16_to_f32(ref_bits), expected, bound=8e-3, bf16=True)
+
+    # A valid FP32 sum can straddle a BF16 midpoint. Check integer accuracy
+    # before the store, then require one consistent rounding schedule throughout.
+    exact = selected_product(packed, qw, selected, GGMLQuantizationType[name])
+    fused, split = selected_q5_accumulators(packed, qw, selected, threads=threads)
+    for accumulator in (fused, split):
+        assert_integer_projection(accumulator, exact)
+    if not np.array_equal(dp4a_bits, _f32_to_bf16_u16(fused)):
+        np.testing.assert_array_equal(dp4a_bits, _f32_to_bf16_u16(split))
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -4001,12 +3994,9 @@ def test_q4_t16_selected_chunk8_matches_direct_quality_gate(
         t16_selected_library,
     )
 
-    ref = _bf16_u16_to_f32(ref_bits)
-    cand = _bf16_u16_to_f32(cand_bits)
-    kl_mean, kl_max = _softmax_kl(ref, cand)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(ref, cand) >= 0.90
+    expected = selected_product(_bf16_u16_to_f32(x_bf16), qw, selected, GGMLQuantizationType.Q4_K)
+    for bits in (ref_bits, cand_bits):
+        assert_operator_error(_bf16_u16_to_f32(bits), expected, bound=8e-3, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -4036,12 +4026,9 @@ def test_q6_t16_selected_chunk8_matches_direct_quality_gate(
         t16_selected_library,
     )
 
-    ref = _bf16_u16_to_f32(ref_bits)
-    cand = _bf16_u16_to_f32(cand_bits)
-    kl_mean, kl_max = _softmax_kl(ref, cand)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(ref, cand) >= 0.90
+    expected = selected_product(_bf16_u16_to_f32(x_bf16), qw, selected, GGMLQuantizationType.Q6_K)
+    for bits in (ref_bits, cand_bits):
+        assert_operator_error(_bf16_u16_to_f32(bits), expected, bound=8e-3, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -4075,12 +4062,9 @@ def test_q4_t16_selected_dual_silu_chunk8_matches_tile8_quality_gate(
         t16_selected_library,
     )
 
-    ref = _bf16_u16_to_f32(ref_bits)
-    cand = _bf16_u16_to_f32(cand_bits)
-    kl_mean, kl_max = _softmax_kl(ref, cand)
-    assert kl_mean <= 0.05
-    assert kl_max <= 0.10
-    assert _top1(ref, cand) >= 0.90
+    expected = _silu_product(_bf16_u16_to_f32(x_bf16), qa, qb, selected)
+    for bits in (ref_bits, cand_bits):
+        assert_operator_error(_bf16_u16_to_f32(bits), expected, bound=8e-3, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

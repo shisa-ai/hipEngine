@@ -38,7 +38,7 @@ from hipengine.loading.qwen4_exp_mtp_materialize import (
     materialize_qwen4_exp_mtp_weights,
     plan_qwen4_exp_mtp_residency,
 )
-from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
+from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner, follow_target_plan
 from hipengine.speculative.accounting import (
     record_autoregressive_step,
     record_speculative_outputs,
@@ -61,9 +61,11 @@ _DEFAULT_CANDIDATE_BUDGET = 4
 _K0_STEP_REASON = "scheduler_k0"
 
 
-# How deep a request drafts at the default depth. The head is surer than it is right: of the chains that it gives
-# 0.85, about half are right, and one more draft with its row is worth its time from about there.
-CHAIN_POLICY = ChainPolicy(draft_on=0.8, check=0.6)
+# How deep a request drafts at the default depth. Of the chains that the head gives 0.45, a third are right, and of
+# those it gives 0.75, 60% (708 chains of 24 prompts in code, English and Japanese, 2027-01-01). With these limits
+# they yield the most tokens per second where a draft takes 1 to 1.5 ms and a row 3. The optimum is flat. Chains that
+# are this sure at five drafts are often right to the end: with up to seven one request is 4.5% faster in code.
+CHAIN_POLICY = ChainPolicy(max_drafts=COPIED_DRAFTS, draft_on=0.75, check=0.45)
 
 
 @dataclass(frozen=True)
@@ -146,17 +148,7 @@ class Qwen4ExpMTPTextProvider:
                     backend=target_generator.backend,
                     runtime=target_generator.runner.runtime,
                 )
-                # The draft layer is a c1 H256 QSA decode consumer, so it runs
-                # the target's plan-published ordered decode prerequisite and
-                # its ordered-v2 decision rather than a process-wide switch of
-                # its own.
-                draft_runner.mtp_eh_prefill = bool(getattr(target_generator, 'mtp_eh_prefill', False))
-                draft_runner.qsa_ordered_decode = bool(
-                    getattr(target_generator.runner, "qsa_ordered_decode", False)
-                )
-                draft_runner.qsa_ordered_decode_v2 = bool(
-                    getattr(target_generator.runner, "qsa_ordered_decode_v2", False)
-                )
+                follow_target_plan(draft_runner, target_generator)
             except Exception:
                 self._resident.close()
                 self._resident = None
@@ -368,6 +360,8 @@ class Qwen4ExpMTPTextProvider:
             ) * 1_000.0
             phase_calls[name] = phase_calls.get(name, 0) + 1
 
+        # The target can leave out the last layer's output for a drafter that reads only taps.
+        reads_hidden = getattr(draft_runner, "reads_hidden", True)
         prefill_started = time.perf_counter()
         if prefill_result is None:
             prefill_kwargs = dict(capture_kwargs)
@@ -380,20 +374,20 @@ class Qwen4ExpMTPTextProvider:
                     previous_hidden = draft_runner.prime_prompt_device_chunk(
                         tokens, buffer, previous_hidden=previous_hidden,
                         check_cancelled=lambda: raise_if_generation_deadline_expired(request),
-                        total_prompt_tokens=len(token_ids),
+                        stands_at=len(token_ids),
                     )
                     return previous_hidden
 
                 prefill_kwargs["hidden_seed_consumer"] = consume_hidden
                 draft_primed = True
-            result = target_runner.prefill(token_ids, capture_hidden_seeds=True, **prefill_kwargs)
+            result = target_runner.prefill(token_ids, capture_hidden_seeds=reads_hidden, **prefill_kwargs)
             record_phase("target_and_draft_prefill" if "hidden_seed_consumer" in prefill_kwargs
                          else "target_prefill_hidden_export", prefill_started)
         else:
             # The caller already prefilled this prompt; reuse those hidden rows
             # and the cursor they left behind instead of prefilling twice.
             result = prefill_result
-        if result.hidden_seeds is None or result.hidden_seed is None:
+        if reads_hidden and (result.hidden_seeds is None or result.hidden_seed is None):
             raise RuntimeError("Qwen4Exp target did not expose MTP hidden rows")
         if controlled and not native_sampled and getattr(result, "logits", None) is None:
             raise ValueError("processed Qwen4Exp MTP prefill requires target logits")

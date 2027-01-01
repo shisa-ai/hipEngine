@@ -159,7 +159,7 @@ def test_low_drift_aggregate_is_observational_and_never_admits(tmp_path: Path) -
 
 
 def test_aggregate_reports_both_named_envelopes_as_observations(tmp_path: Path) -> None:
-    # The 2026-08-16 mean/p95 sample exceeds its limits while the binding 2.11
+    # The 2026-08-16 mean/p95 sample exceeds its limits while the archived 2.11
     # sample does not: both are reported by name and neither decides anything.
     rows = [_row(kl=1.0e-4)] * 4 + [_row(kl=9.0e-3)]
     capture = _capture(tmp_path / "code.json", prompt="code", category="code", rows=rows)
@@ -168,7 +168,9 @@ def test_aggregate_reports_both_named_envelopes_as_observations(tmp_path: Path) 
 
     current = result["envelopes"]["current_sparse_moe_policy"]
     legacy = result["envelopes"]["legacy_mean_tail_kl_envelope"]
-    assert current["binding"] is True
+    assert current["binding"] is False
+    assert result['qualification']['binding_envelope'] is None
+    assert result['review']['binding_envelope'] is None
     assert legacy["binding"] is False
     assert current["status"] == "inconclusive"
     assert legacy["status"] == "inconclusive"

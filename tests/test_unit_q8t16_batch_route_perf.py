@@ -44,7 +44,7 @@ def test_validate_quality_artifact_requires_bundled_router_when_requested() -> N
         "status": "complete",
         "measurement_valid": True,
         "protocol": {"complete_prompt_and_heldout_suite": True},
-        "quality": {"hard_gates_passed": True},
+        "quality": {"finite": True, "hard_gates_passed": False},
         "repeat_determinism": {"passed": True},
         "route": {"router_candidate_included": True},
     }
@@ -53,6 +53,9 @@ def test_validate_quality_artifact_requires_bundled_router_when_requested() -> N
     artifact["route"]["router_candidate_included"] = False
     with pytest.raises(PerformanceQualityError, match="router candidate"):
         validate_quality_artifact(artifact, include_router_candidate=True)
+    for bad in ({}, {'finite': False, 'hard_gates_passed': True}):
+        with pytest.raises(PerformanceQualityError):
+            validate_quality_artifact({**artifact, 'quality': bad}, include_router_candidate=True)
 
 
 def _complete_runs() -> list[dict[str, object]]:
@@ -248,7 +251,7 @@ def test_revalidate_generated_id_policy_keeps_mismatch_diagnostic() -> None:
         "binding": False,
         "reason": (
             "production-profile free-running equality is diagnostic; "
-            "strict-teacher full logits are the binding quality comparison"
+            "strict-teacher metrics do not establish production quality"
         ),
         "all_trajectories_exact": False,
     }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare production with strict on strict-generated Gemma continuation history.
 
-The same prompt and strict-generated input tokens reach both arms. Numerical
-thresholds come from gemma4_teacher_forced_gate; this script does not redefine
-them. It also runs one request through LLM.generate and records expert routes.
+The same prompt and strict-generated input tokens reach both arms. Report drift,
+including historical misses, and record public expert routes. This is a screen
+(exit 3), not a quality verdict. Invalid captures and unpaired controls fail.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from scripts.gemma4_control_smoke import (
     _prompt_rows, _prompt_token_ids, _trajectory_with_controls,
     _STRICT_ROUTE_ENV, _PRODUCTION_ROUTE_ENV,
 )
-from scripts.gemma4_teacher_forced_gate import evaluate
+from scripts.gemma4_teacher_forced_gate import drift_screen
 
 
 def main() -> int:
@@ -71,7 +71,7 @@ def main() -> int:
                     route_env=_PRODUCTION_ROUTE_ENV, **kwargs)
                 if controls != paired_controls:
                     raise RuntimeError(f"{row['id']}: unpaired input/control schedule")
-                verdict = evaluate(strict, production)
+                verdict = drift_screen(strict, production)
                 results.append(dict(id=row['id'], category=row['category'],
                                     prompt_tokens=len(tokens), verdict=verdict,
                                     raw_equal=bool(np.array_equal(strict, production))))
@@ -79,8 +79,9 @@ def main() -> int:
                 production_segments.append(production)
                 np.savez(args.output_dir / (row['id'] + '.npz'), strict=strict,
                          production=production, teacher=np.asarray(teacher))
-                print(row['id'], verdict['passed'], verdict['failed'], flush=True)
-        combined = evaluate(np.concatenate(strict_segments), np.concatenate(production_segments))
+                print(row['id'], 'legacy_failures:', verdict['legacy_failures'], flush=True)
+        combined = drift_screen(np.concatenate(strict_segments), np.concatenate(production_segments))
+        valid = combined['capture_valid'] and all(row['verdict']['capture_valid'] for row in results)
         result = dict(kind='gemma4_generated_history_screen', artifact=str(args.model.resolve()),
                       hostname=socket.gethostname(), command=sys.argv,
                       git_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO_ROOT, text=True).strip(),
@@ -91,9 +92,11 @@ def main() -> int:
                       environment={key: value for key, value in os.environ.items()
                                    if key.startswith(('HIPENGINE_', 'ROCR_', 'HIP_VISIBLE'))},
                       resolution=resolution, cases=results, combined=combined,
-                      public_routes=public_routes, diagnostic_only=True)
+                      public_routes=public_routes, diagnostic_only=True, promotion_qualified=False,
+                      status='screen' if valid else 'failed')
         (args.output_dir/'verdict.json').write_text(json.dumps(result, indent=2, default=str)+'\n')
-        return 0 if combined['passed'] and all(row['verdict']['passed'] for row in results) else 1
+        print(result['status'], 'combined legacy_failures:', combined['legacy_failures'])
+        return 3 if valid else 1
     finally:
         llm.close()
 

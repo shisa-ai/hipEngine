@@ -6,7 +6,7 @@ conversion). Arithmetic class is integer dp4a decode (changed vs the
 retained grouped rowtile16-w2 BF16 owner, which remains the registered
 strict fallback until a production-profile L4 campaign). The numerical
 contract mirrors the Q6 grouped dp4a test: plain-q8_1 CPU oracle agreement
-(rtol 2e-2), outer KL/top-1 floor vs the exact reference, and run-to-run
+(including FP32 relative error on the small fixture) and run-to-run
 determinism. The activation producer (gguf_q4_k_quantize_bf16_q8_1,
 36-byte blocks) is the SAME one the retained owner consumes, so a
 production decode pass needs no second quantize launch. The Q4_K minimum
@@ -36,16 +36,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_qmicro_dp4a_grouped import (
     gguf_q4_k_qmicro_q8_1_dp4a_grouped_bf16_bf16_out,
     gguf_q4_k_qmicro_q8_1_dp4a_grouped_bf16_f32_out,
 )
-from hipengine.kernels.cpu_reference import gguf_q4_k_gemv
 from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16_qmicro
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _exact_oracle,
     _q8_oracle,
-    _softmax_kl,
-    _top1,
     _weights,
 )
 
@@ -182,17 +179,10 @@ class TestQ4QMicroDp4aRegistry:
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", [8, 16, 24, 32])
-def test_grouped_dp4a_matches_q8_oracle_with_outer_floor(
+def test_grouped_dp4a_matches_q8_oracle(
     rows: int, dp4a_library, q4_library
 ) -> None:
-    """Plain-q8_1 CPU oracle + outer KL/top-1 floor vs the exact reference.
-
-    Oracle convention matches the Q6 grouped dp4a test: the candidate's
-    exact math (plain q8_1 activations, integer dp4a weight decode, f32
-    scale application) is compared to the CPU plain-q8_1 oracle at rtol
-    2e-2, and both are floored against the exact-weight CPU GEMV over the
-    BF16-reconstructed activations.
-    """
+    """Compare the FP32 accumulator with the plain-Q8_1 CPU oracle."""
     rng = np.random.default_rng(0x6A340100 + rows)
     in_features, out_features = 512, 256
     qweight = _weights(
@@ -215,11 +205,7 @@ def test_grouped_dp4a_matches_q8_oracle_with_outer_floor(
     q8_reference = _q8_oracle("q4", x_f32, x_rows, selected, qweight)
     candidate_f32 = np.asarray(first, dtype=np.float32)
     np.testing.assert_allclose(candidate_f32, q8_reference, rtol=2.0e-2, atol=2.0e-2)
-
-    exact_reference = _exact_oracle("q4", x_f32, x_rows, selected, qweight)
-    _, kl_max = _softmax_kl(exact_reference, candidate_f32)
-    assert kl_max <= 0.05
-    assert _top1(exact_reference, candidate_f32) >= 0.90
+    assert_integer_projection(candidate_f32, q8_reference)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
@@ -251,10 +237,7 @@ def test_grouped_dp4a_matches_cpu_reference_owner_shapes(
     Uses the production single-projection geometry (in 5120, out 10240
     qkv-like and 6144 ffn_down-like) at the grouped rows. The candidate
     must track the plain-q8_1 CPU oracle (its own activation-quantization
-    class) — at this depth the q8 class's own KL vs the exact reference
-    dominates (the oracle and candidate sit equally far from exact), so
-    the KL/top-1 floor vs exact is only asserted at the 512-deep test
-    above, matching the Q6 grouped test's convention.
+    class). The smaller fixture separately checks the FP32 accumulator.
     """
     for index, (in_features, out_features) in enumerate(
         ((5120, 10240), (5120, 6144))

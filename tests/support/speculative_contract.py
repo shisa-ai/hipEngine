@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from importlib import import_module
 from types import SimpleNamespace as NS
@@ -495,6 +495,48 @@ def muse_packed(monkeypatch, tmp_path):
     return _muse("muse_fractional_q4", "FractionalGenerator", "muse_fractional_q4", "FractionalProvider")
 
 
+def muse_solospec(monkeypatch, tmp_path):
+    from hipengine.generation.muse_glimmer_solospec import MuseGlimmerSoloSpecTextProvider
+
+    drafts = Drafts()
+
+    class Session(_MuseSession):
+        draft_adapter = NS(mask_token_id=0, draft_width=12)
+        verify_launches: dict = {}
+
+        def uniform_verification(self, variant):
+            return nullcontext()
+
+        def verify_graph_stats(self, before):
+            return {}
+
+        def prefill(self, ids, *, start, check_stop=None):
+            self.history = np.asarray(ids, dtype=np.int64)
+            return target_scores(self.history)
+
+        def verify_and_draft(self, plan, rows, *, logits):
+            paths = []
+            for token, parent in zip(plan.tokens, plan.parents):
+                paths.append([*(paths[parent] if parent >= 0 else []), token])
+            self.block = paths
+            picks = np.stack([target_scores([*self.history, *path]) for path in paths])
+            ids = np.asarray(drafts.after([*self.history, plan.tokens[0]], rows))
+            return (picks if logits else picks.argmax(axis=1),
+                    np.stack([ids, np.full(rows, ord("a"))], axis=1), np.tile(np.float32([2, 1]), (rows, 1)))
+
+        def commit_path(self, rows):
+            self.history = np.concatenate([self.history, self.block[rows[-1]]]).astype(np.int64)
+
+    session = Session()
+    generator = _bare("muse_glimmer_gguf", "MuseGlimmerGGUFGenerator", tokenizer=Tokenizer(), backend="hip_gfx1151",
+                      _lock=threading.RLock(), _closed=False, max_prompt_tokens=512, context_length=512,
+                      uniform_verify_variant="int8", sampled_verify_variant="int8", _reuse=NS(mode="off"),
+                      _ensure_session=lambda: session, prefix_reuse_start=lambda *_: 0)
+    provider = MuseGlimmerSoloSpecTextProvider(generator, SpeculativeProviderConfig("solospec", "unused", BUDGET))
+    generator._speculative_provider = provider
+    return Case("muse_glimmer_solospec", provider, generator, drafts)
+
+
 # -- Gemma 4 -------------------------------------------------------------------
 
 
@@ -649,6 +691,7 @@ CASES = {
     "Qwen35DSpineTextProvider": dspine,
     "LagunaDFlashTextProvider": laguna,
     "MuseGlimmerDFlashTextProvider": muse,
+    "MuseGlimmerSoloSpecTextProvider": muse_solospec,
     "FractionalProvider": muse_packed,
     "Gemma4MTPTextProvider": gemma4,
     "Inkling2DSparkProvider": inkling2,

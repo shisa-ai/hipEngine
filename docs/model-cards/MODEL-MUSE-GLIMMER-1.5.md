@@ -74,6 +74,56 @@ The rates cover whole requests, prompts included, and are not release benchmarks
 gfx1100 passed the same gate with [greedy requests](../campaigns/GFX1100-GLIMMER-CITRI.md#production-promotion-gate)
 only.
 
+## SoloSpec: drafting without a draft model
+
+With a [SoloSpec](https://nvlabs.github.io/SoloSpec/) adapter the target drafts for
+itself. The adapter is a 224 MiB LoRA that works on mask rows only. Each pass
+holds 16 rows: up to seven check a small tree of earlier drafts, and nine mask
+rows draft the next positions. The checking rows see neither the adapter nor the
+mask rows, so the target alone chooses every token.
+
+Pass the adapter GGUF as `draft_model`. The loader recognizes an adapter by its
+metadata and selects the `solospec` provider. SoloSpec is only worth its rows with
+the INT8 verifier, so `strict` refuses the adapter when loading and names the
+profiles to use. The INT8 notes above apply: output can differ from ordinary
+decode. gfx1100 `production` has no INT8 checks for sampled requests, so SoloSpec
+does not draft those there.
+
+**Use DFlash2 for speed and SoloSpec to save memory.** Measured on 2026-12-31 on a
+Radeon 8060S laptop (gfx1151) with `UD-Q4_K_XL`, ten chat prompts from
+`mtpbench-code-general-ja.jsonl`, greedy, one request at a time, in one session.
+Memory is the process's GPU memory after the run at a 2,048-token context.
+
+| Drafter | Profile | Output | Decode tok/s | Tokens per pass | GPU memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| none | `fast` | 32 | 12.7 | 1 | 16.21 GiB |
+| SoloSpec | `fast` | 256 | 27.7 | 2.28 | 14.94 GiB |
+| DFlash2 | `fast` | 256 | 46.8 | 4.43 | 16.47 GiB |
+| DFlash2, exact checks | `production` then | 128 | 23.6 | 3.94 | 18.22 GiB |
+
+SoloSpec and DFlash2 wrote the same tokens in `fast` on all ten prompts. The run
+without a drafter needs more memory than SoloSpec because its weights use a
+larger layout that is faster for single tokens.
+
+Sampled requests rank the same way. At temperature 0.7 and top-p 0.95 SoloSpec made
+27.4 tok/s over 128 tokens. DFlash2 made 47.2 over 96 on 2027-01-01, in another
+session, once it checked sampled drafts with INT8 too.
+
+Checked rows give the same logits as INT8 passes of one row, which
+`tests/test_live_muse_glimmer_solospec.py` compares bit for bit. SoloSpec therefore
+relies on the [gate](#gfx1151-production-gate) of that verifier. It has not run the
+task battery itself.
+
+The opening of an answer is the easiest part to draft, so short outputs flatter
+SoloSpec: over the first 32 tokens it kept about 4 per pass, after 64 about 2.3.
+Compare drafters only at the same output length. The adapter's drafts limit the
+speed, not the kernels: a pass takes 82 ms against about 75 ms for one plain step.
+
+Look for `muse_glimmer_solospec_uniform_int8` in
+`telemetry.decode_state.execution_path`. Setting `speculative_candidate_budget`
+changes how many tokens a pass checks (6 by default). Every token more is a
+mask row less.
+
 ## Reasoning controls
 
 The embedded template reads `reasoning_effort` (also bound as

@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from tests._quantized_operator import assert_integer_projection, assert_operator_error, source_iq_activations
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -212,7 +213,7 @@ def _run_candidate(
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("quant", ["gguf_iq3_xxs", "gguf_iq4_xs"])
-def test_iq_source_mmq_expert_tails_are_finite_and_pass_exact_quality(
+def test_iq_source_mmq_expert_tails_match_their_cpu_products(
     quant: str,
 ) -> None:
     compact = _compact_meta(_COUNTS)
@@ -243,8 +244,13 @@ def test_iq_source_mmq_expert_tails_are_finite_and_pass_exact_quality(
     )
     exact_f32 = _bf16_u16_to_f32(exact)
     candidate_f32 = _bf16_u16_to_f32(candidate)
-    assert np.all(np.isfinite(candidate_f32))
-    result = evaluate_logits(exact_f32, candidate_f32)
-    assert result.kl_mean <= 0.05, result
-    assert result.top1_agreement >= 0.90, result
-    assert result.passed, result
+    x = _bf16_u16_to_f32(x_bf16)
+    packed_x = source_iq_activations(x, planes=1)
+    qtype = GGMLQuantizationType.IQ3_XXS if quant == "gguf_iq3_xxs" else GGMLQuantizationType.IQ4_XS
+    for expert, count in enumerate(compact.counts):
+        if not count:
+            continue
+        start, stop = compact.expert_start_compact[expert:expert + 2]
+        weights = dequantize_gguf_data(qweight[expert], qtype).astype(np.float64)
+        assert_operator_error(exact_f32[start:stop], x[start:stop] @ weights.T, bound=8e-3, bf16=True)
+        assert_integer_projection(candidate_f32[start:stop], packed_x[start:stop] @ weights.T, bf16=True)

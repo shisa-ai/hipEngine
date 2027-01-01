@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -402,6 +402,4 @@ def test_iq4_composite_passes_independent_cpu_gate(hip_context) -> None:
     )
     np.testing.assert_array_equal(candidate, control)
     reference = _cpu_reference(x_bits, selected, routing, qweight)
-    quality = evaluate_logits(reference, bf16_to_float32(candidate))
-    assert quality.kl_max <= 0.05
-    assert quality.top1_agreement >= 0.90
+    assert_operator_error(bf16_to_float32(candidate), reference, bound=8e-3, bf16=True)

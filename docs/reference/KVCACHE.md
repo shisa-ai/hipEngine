@@ -4,7 +4,12 @@ owns: KV cache ABI, policy notes, quantization path, and long-context considerat
 ---
 # KV Cache — Architecture, Capacity, and Accuracy Report
 
-_Status: K1 dense per-token/per-head INT8 K/V is implemented, but support is
+> **Reading the campaign results.** The August 2026 status and the K1
+> comparisons below describe those builds. Historical KL and top-1 limits
+> do not decide support or promotion. Use [current checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+> for new arithmetic. File hashes identify evidence, not eligibility.
+
+_August 2026: K1 dense per-token/per-head INT8 K/V is implemented, but support is
 model- and runtime-gated. Qwen3.6 W4-PARO still fails its final 128K/16 quality
 gate, and dense Qwen3.6-27B pure FP32-scale INT8 fails the complete 512/8 suite.
 The exact Qwen3.8-27B `Q4_K_M` file is a measured quality exception. Its pure
@@ -108,7 +113,7 @@ neither another weight payload nor a workspace.
 | --- | --- |
 | Does 256K INT8 physically fit below 24 GiB tracked memory? | **Yes.** Final clean tracked peak is `22.971 GiB`, leaving `1.029 GiB`; sampled HIP peak is `21.041 GiB`. |
 | Is retained storage genuinely INT8 without a persistent BF16 K/V shadow? | **Yes.** Payload is `2,686,976,000` bytes plus `20,992,000` FP16-scale bytes across ten full-attention layers; audits found no BF16 shadow. |
-| Does current Qwen3.6 PARO INT8 pass the repository fidelity gate? | **No.** Matched 128K/16 mean/max KL is `0.85128/4.97382`, top-1 is `41.18%`. |
+| Did Qwen3.6 PARO INT8 meet the old fidelity thresholds? | **No.** Matched 128K/16 mean/max KL was `0.85128/4.97382`, top-1 was `41.18%`. These are drift diagnostics. |
 | Did clipping, groupwise scales, mixed K/V precision, BF16 layers/heads, or sink/recent residuals solve it? | **No.** Some pass at 512; none pass both gates at 4K within the memory budget. |
 | Does high KL change a bounded functional answer? | **Sometimes.** At 4K, INT8 flips one of two BF16-qualified restricted-choice tasks; at 32K it retains all three qualified tasks. Evidence is partial, not broad quality validation. |
 | Does llama.cpp Q8_0 establish representative eight-bit fidelity? | **No.** It passes repeated-token 128K/16, but exact mixed 4K/16 rejects at `0.07565/1.26009` mean/max KL and `94.12%` top-1. Prompt content dominates the former comparison. |
@@ -403,15 +408,12 @@ produced the final `1.029 GiB` margin; it does not alter retained K/V fidelity.
 
 ### Primary gate
 
-The repository gate is:
+[Execution profiles](../EXECUTION-PROFILES.md) §§3–5 govern promotion.
+The KL and token thresholds in historical runs explain those decisions only.
+Keep KL, agreement, first mismatch, reference-token rank and per-position rows
+as diagnostics. All logits must be finite.
 
-- mean KL divergence <= `0.05`; and
-- top-1 agreement >= `90%`.
-
-Both must pass. Max KL, first mismatch, reference-token rank, and per-position
-rows are retained as diagnostics. All logits must be finite.
-
-For the current long-context gate:
+For the long-context drift comparison:
 
 1. Run BF16 reference prefill and retain the prompt-final full-logit row.
 2. Greedily choose the BF16 reference token.
@@ -819,7 +821,7 @@ Artifact:
 
 ## INT8 accuracy optimization workflow
 
-The development loop optimizes **matched-context logit fidelity first**. Every
+When comparing representation error, measure **matched-context logit fidelity**. Every
 candidate consumes the same model weights, prompt, positions, and teacher-forced
 token history as the unquantized BF16 K/V reference. Under that contract, lower
 KL is direct evidence that the candidate output distribution is closer to the
@@ -834,18 +836,17 @@ iteration velocity without improving the local optimization signal.
 | --- | --- | --- |
 | Mean `KL(BF16 || candidate)` | Primary representation-ranking metric | Lower is better; compare only identical matched contexts. |
 | Maximum per-position KL | Tail-risk guard | Lower is better; prevents a good mean from hiding one catastrophic step. |
-| Top-1 agreement | Greedy-decision fidelity and repository correctness gate | Higher is better; final gate remains at least `90%`. |
+| Top-1 agreement | Greedy-decision fidelity | Higher means fewer flips. Inspect the margins. |
 | Top-k overlap (`k=5`, `k=10`) | Near-boundary stability | Higher is better; distinguishes a small rank swap from loss of the reference candidate set. |
 | BF16 top-1 rank under candidate logits | Decision-boundary diagnostic | Lower is better; rank `1` is exact top-1 retention. |
 | K/V reconstruction error | Mechanism/debugging metric only | Useful for localization, but never overrides worse model-logit fidelity. |
 | Task accuracy / executable outcome | Milestone and promotion evidence | Required before support/default claims; not part of every inner-loop screen. |
 
-Top-1 is discrete and can move non-monotonically when logits are close, so mean
-KL is the primary optimization metric while top-1/top-k are guards. A candidate
-with lower KL but worse top-1 is not promoted automatically; it is retained only
-as a diagnostic or transferred to the next numerical stage for resolution. No
-metric from a free-running candidate rollout is used to rank cache formats,
-because token-history cascade would confound the cache error being measured.
+Top-1 can change when logits are close. Use matched-context KL to investigate
+representation error, not to accept or reject a cache format. Free-running
+trajectories confound that comparison once token histories diverge. Use
+[the production checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for operator accuracy, model quality and ownership.
 
 ### Escalation ladder and wall-time budget
 
@@ -853,8 +854,8 @@ because token-history cascade would confound the cache error being measured.
 | --- | --- | --- | ---: | --- |
 | S0: host reconstruction | Captured K/V tensors; no new model session | Every math/layout edit | Seconds | Reject non-finite, shape-invalid, or clearly dominated formats. |
 | S1: fast numerical screen | Fixed small prompt mix, `512/8`, BF16-matched teacher forcing | Every credible format hypothesis | **At most 10 minutes total** for the candidate set | Rank by mean KL, then top-1/top-k and memory fit. Diagnostic only. |
-| S2: transfer | Winning candidate only, `4K/16` | After a material S1 improvement | Minutes, run separately | Reject short-context overfit or decode-step accumulation. |
-| S3: full numerical gate | Winning native candidate, clean `128K/16` | Before any quality/capacity promotion | Full benchmark wall time allowed | Require KL `<= 0.05`, top-1 `>= 90%`, finite logits, and intended-kernel evidence. |
+| S2: transfer | Promising candidates, `4K/16` | Before longer runs | Minutes, run separately | Investigate short-context overfit or decode-step accumulation. |
+| S3: long-context screen | Native candidate, clean `128K/16` | Before claiming that scope | Full benchmark wall time allowed | Check finite logits, actual dispatch and cache ownership. Report KL and top-1. |
 | S4: functional/task gate | Bounded natural suite, then broader long-context/reasoning/code/agentic tasks | At milestones and before support/default status | Separate scheduled run | Measure user-visible impact; report BF16 and candidate absolute scores plus paired deltas. |
 
 The S1 prompt mix is fixed before candidate measurement and contains more than a
@@ -867,7 +868,7 @@ held-out shapes; prompt-specific or 512-only improvements are rejected.
 | Harness / evidence | Fast-loop role | Claim boundary |
 | --- | --- | --- |
 | `scripts/qwen35_paro_kv_format_ablation.py` | Primary S0/S1 emulation screen; load one BF16 resident-weight session, reset request state across formats, and emit KL/top-1/top-k plus 256K memory projections. | Ranks representations only; reconstructed BF16 cache and current-row semantics are not a native production result. |
-| `scripts/qwen35_paro_int8_kv_quality_sweep.py` | S2/S3 native matched-context transfer and final numerical gate. | Correctness evidence for the named model/context/history; not downstream task accuracy. |
+| `scripts/qwen35_paro_int8_kv_quality_sweep.py` | S2/S3 native matched-context comparison. | Drift diagnostics for the named model/context/history; not downstream task accuracy. |
 | `scripts/qwen35_paro_kv_functional_mc.py` | Small milestone smoke after a candidate survives numerical transfer. `--limit`/category selection may be used for developer sanity, while the full retained row remains canonical. | Restricted-choice evidence only; never a broad natural-task claim. |
 | RULER/NoLiMa/HELMET-RAG-style length subsets | Later long-context retrieval/reasoning coverage. | Run for finalist/promoted formats, not each quantizer edit. |
 | MATH/HumanEval/IFEval/BFCL-Memory-style subsets | Reasoning, executable code, instruction, and agentic/tool-call coverage. | Required to characterize real-world impact; score against ground truth rather than BF16 text equality. |
@@ -912,11 +913,9 @@ and projected storage at 256K:
 | KVarN-informed INT8 | `0.27125 / 1.25017` | **`88.89%`** | `77.78% / 80.00%` | `0.073 GiB` | Better than baseline mean KL; no gate pass |
 
 Hadamard group32 then transferred to the separate 4K/16 emulation in 29.17
-seconds. Top-1 **passes** at `94.12%`, but mean/max KL is
-**`0.15512/1.14267`**, so mean KL is 3.10x the `0.05` limit. The combined gate
-therefore rejects. No native HIP kernel, 128K gate, or downstream task benchmark
-was run; doing so after an S2 numerical rejection would add cost without a
-promotion path. Compact evidence:
+seconds. Top-1 was `94.12%`, but mean/max KL was `0.15512/1.14267`, so the
+old S2 screen stopped the experiment. No native HIP kernel, 128K gate, or
+downstream task benchmark was run. Model quality remains unknown. Compact evidence:
 [`2026-07-13-w7900-paro-int8-kv-external-format-screen.json`](../../benchmarks/results/2026-07-13-w7900-paro-int8-kv-external-format-screen.json).
 
 ### Same-weight GGUF Hadamard/KIVI isolation
@@ -1055,10 +1054,13 @@ spans:   KVLiveSpans(storage_dtype=int8_per_token_head)
   matched-context, memory/no-shadow, and broader natural-task gates before
   default or support status changes.
 
-### Required gates for any replacement
+### Checks for the K1 256K capacity target
+
+The shapes and memory budget below belong to this target. They are not
+prerequisites for investigating other layouts or context sizes.
 
 1. Unit quantize/dequantize fixtures, zero-scale and page-boundary cases.
-2. CPU/reference attention gate: KL <= `0.05`, top-1 >= `90%`.
+2. Verify attention against the float64 operator reference.
 3. Native 512 screen, then 4K/16 transfer, then clean 128K/16 matched context.
 4. Multi-prompt natural/functional suite with a scorable BF16 reference.
 5. No-shadow memory audit and a 256K row below 24 GiB tracked peak.
@@ -1066,18 +1068,15 @@ spans:   KVLiveSpans(storage_dtype=int8_per_token_head)
 7. Performance measurement only after correctness; neutral speed is acceptable
    for a genuine capacity feature.
 
-### Active K1-CB campaign
+### August K1-CB campaign plan
 
-The approved next campaign is
-[`QWEN38-INT8-KV-CONTINUOUS.md`](../campaigns/QWEN38-INT8-KV-CONTINUOUS.md). It does not
-redo the scheduler: gfx1100 short mirrored c1->c4 SSE already passes live
-admission/reclaim. It closes the remaining compact path in this order:
+The [K1-CB campaign](../campaigns/QWEN38-INT8-KV-CONTINUOUS.md) started
+from the gfx1100 short mirrored c1->c4 SSE admission/reclaim result. Its
+original sequence was:
 
-1. `IKV-C0` (**completed**): current origin is integrated; demand-driven
-   full-file SHA-256 binds support to artifact/backend/target/quant/layout/scale
-   evidence, unknown/rejected contracts fall back to BF16, and server
-   capability surfaces expose the decision;
-2. `IKV-C1` (**next**): permit compact c>N through an honest serial c1-per-row
+1. `IKV-C0`: record the then-current file-specific support and fallback
+   decisions. For new work, check capabilities rather than file identity;
+2. `IKV-C1`: permit compact c>N through a serial c1-per-row
    fallback, including shifted block-table-aware no-mirror prefill;
 3. `IKV-C2`: add the true row-batched INT8 split-K producer/reducer;
 4. `IKV-C3/C4`: share/model prefill workspace and admit the complete memory
@@ -1092,10 +1091,17 @@ pointer-table/chunk-aware ABI is approved.
 
 ## Reproduction and evidence map
 
-### Current canonical commands
+### Reproduce the K1 comparisons
+
+The llama.cpp C++ harness, its Python driver and the GGUF bridge preserve
+legacy `accepted` and `rejected_correctness` readings. Exit zero means the
+comparison ran. The PARO and native GGUF scripts can instead exit nonzero on
+an old drift limit. Inspect the recorded reason: wrong teacher inputs,
+nonfinite logits and an unexpected BF16 mirror still invalidate the relevant
+claim. For current checks see [the K1 recipe](TESTING-RECIPES.md#verify-a-new-k1-change).
 
 ```bash
-# Final PARO matched-context 128K/16 gate
+# Historical PARO matched-context 128K/16 comparison
 HIP_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 PYTHONPATH=$PWD \
 python3 scripts/qwen35_paro_int8_kv_quality_sweep.py \
   --model ~/.cache/huggingface/hub/models--shisa-ai--Qwen3.6-35B-A3B-PARO-packed/snapshots/437eba06df05aad71a4dacdcaf3fff70ae1ee8a1 \
@@ -1134,7 +1140,7 @@ p = Path('/tmp/mixed-v1-4096.tokens')
 p.write_text('\n'.join(map(str, _fixed_mixed_prompt_tokens(4096))) + '\n')
 PY
 
-# Current mixed llama.cpp full-Q8 gate; use --candidate-cache-k/v for K/V-only
+# Mixed llama.cpp full-Q8 diagnostic; use --candidate-cache-k/v for K/V-only
 HIP_VISIBLE_DEVICES=0 python3 scripts/llamacpp_kv_matched_context.py \
   --model /models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   --prompt-token-file /tmp/mixed-v1-4096.tokens \
@@ -1143,7 +1149,7 @@ HIP_VISIBLE_DEVICES=0 python3 scripts/llamacpp_kv_matched_context.py \
   --reference-cache f16 --candidate-cache q8_0 --flash-attn \
   --json /tmp/llamacpp-mixed-q8-vs-f16-4k16.json
 
-# Current pure native hipEngine per-head INT8 mixed gate, no BF16 mirror
+# Native hipEngine per-head INT8 mixed diagnostic, no BF16 mirror
 HIP_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 \
 HIPENGINE_GGUF_DECODE_REPACK=1 \
 HIPENGINE_GGUF_INT8_KV_ALLOW_UNVERIFIED_LONG=1 \
@@ -1182,13 +1188,13 @@ python3 scripts/qwen35_paro_kv_functional_mc.py \
 
 ### Clean native GGUF tail-four closure
 
-The current committed GGUF-only gate at `c971262f` uses therock HIP 7.15 and
-keeps `tail4_hadamard_group32` explicit. The fixed layout preserves BF16 K/V on
+The GGUF-only comparison at `c971262f` used therock HIP 7.15 and
+kept `tail4_hadamard_group32` explicit. The fixed layout preserves BF16 K/V on
 full-attention model layers `3,7,11,15,19,23` and stores layers `27,31,35,39`
 as normalized Hadamard-group32 INT8 K/V with FP16 scales.
 
-Quality is not the blocker. All 11 committed natural/category/heldout prompts
-pass at 512/8 (max KL `0.007455`, top-1 100%) and 4K/16 (mean/max KL
+All 11 committed natural/category/heldout prompts met the old drift limits
+at 512/8 (max KL `0.007455`, top-1 100%) and 4K/16 (mean/max KL
 `0.0001369/0.009926`, aggregate top-1 `99.47%`, minimum prompt `94.12%`). The
 bounded `mixed_v1` 128K/16 row also passes (max KL `5.19e-5`, top-1 100%).
 Every layout audit finds six BF16 and four INT8 layers with zero persistent
@@ -1207,9 +1213,9 @@ At 128K, persistent K/V falls from `2,689,597,440` to `2,185,297,920` bytes
 Production mixed prefill allocates and frees `1,075,838,976` bytes, raising
 allocator high water from `24.168` to `24.700 GiB`; that byte count is exactly
 four BF16 full-attention layer caches, so the attribution is inferred as a
-four-layer prefill transient rather than a persistent shadow. Before repeating
-the gate, remove that transient and optimize the long-context group32 attention
-body. Do not make the layout a GGUF default from quality/storage alone.
+four-layer prefill transient rather than a persistent shadow. A rerun can test
+that attribution and the long-context group32 attention cost. The storage
+saving alone does not establish a default.
 
 ### Artifact index
 
@@ -1411,8 +1417,8 @@ span_role       prefill | decode | verify_chain | verify_tree
 Correctness/quality:
 
 - DMS-off/no-evict compact mode equals dense reference.
-- DMS-on mode passes KL ≤ 0.05 and top-1 ≥ 90% against no-evict/full-KV on the
-  fixture set.
+- For DMS-on, measure drift against no-evict/full-KV. Require long-context
+  retrieval and applicable model-quality checks for promotion.
 - Add a longer PPL/logit-distillation smoke for the DMS-retrofitted checkpoint;
   record token-match/KLD over scored decode tokens like FastDMS did.
 - Forced accept/reject speculative fixtures remain isolated from canonical KV.

@@ -286,8 +286,8 @@ Kernel shape guidance:
 2. **Standalone HIP kernel tests**
    - Tiny synthetic fixtures for Q4 selected dual, Q5/Q6 selected, Q8 single,
      and Q8 dual.
-   - Compare against `kernels/cpu_reference` with KL <= 0.05 and top-1 >= 90%,
-     plus stricter numeric max-abs where current tests already use it.
+   - Pass the [operator gate](../EXECUTION-PROFILES.md) against the float64
+     reference. Preserve exact repacking and existing max-abs contracts.
 
 3. **Runtime materialization**
    - Add T16 layout constants to `qwen35_gguf_materialize.py`.

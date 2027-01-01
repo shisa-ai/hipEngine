@@ -31,11 +31,11 @@ def _qualification(path: Path, artifact: str) -> DMSCodecQualification:
     payload = json.loads(path.read_text(encoding="utf-8"))
     return DMSCodecQualification(
         codec="int8_per_token_head",
-        artifact_fingerprint=str(payload.get("artifact_fingerprint", artifact)),
+        artifact_fingerprint=payload.get("artifact_fingerprint", artifact),
         kl_divergence=float(payload["kl_divergence"]),
         top1_agreement=float(payload["top1_agreement"]),
-        no_dense_shadow=bool(payload["no_dense_shadow"]),
-        evidence_source=str(payload["evidence_source"]),
+        no_dense_shadow=payload["no_dense_shadow"],
+        evidence_source=payload["evidence_source"],
     )
 
 

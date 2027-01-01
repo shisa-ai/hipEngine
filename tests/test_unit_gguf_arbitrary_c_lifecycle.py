@@ -307,11 +307,13 @@ def test_gguf_arbitrary_c_lifecycle_requires_explicit_arithmetic_drift_policy(
             {
                 "kind": "hipengine_execution_profile_gguf_batch_route_requalification_capture",
                 "measurement_valid": True,
+                "repeat_determinism": {"passed": True, "runs": 3},
                 "quality": {
-                    "hard_gates_passed": True,
+                    "finite": True,
+                    "hard_gates_passed": False,
                     "summary": {
-                        "kl_max": 0.0,
-                        "top1_agreement": 1.0,
+                        "kl_max": 0.1,
+                        "top1_agreement": 0.85,
                         "rows": 1950,
                     },
                 },
@@ -332,7 +334,14 @@ def test_gguf_arbitrary_c_lifecycle_requires_explicit_arithmetic_drift_policy(
     )
     gate = _load_quality_gate(artifact, model=model, backend="hip_gfx1151")
     assert gate["rows"] == 1950
-    assert gate["hard_gate_passed"] is True
+    assert gate['legacy_envelope_passed'] is False
+    for missing in ('repeat_determinism', 'quality'):
+        broken = json.loads(artifact.read_text())
+        broken.pop(missing)
+        other = tmp_path / 'incomplete.json'
+        other.write_text(json.dumps(broken))
+        with pytest.raises(ValueError):
+            _load_quality_gate(other, model=model, backend='hip_gfx1151')
 
     payload = json.loads(artifact.read_text(encoding="utf-8"))
     payload["protocol"] = {"route_profile": "q8t16_candidate", "static_widths": [4, 8]}

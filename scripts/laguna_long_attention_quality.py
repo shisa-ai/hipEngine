@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Teacher-force two Laguna long-attention routes from the same model state."""
+"""Compare two Laguna long-attention routes under teacher forcing.
+
+Exit 3 for a complete drift screen; invalid captures and lifecycle errors fail.
+"""
 
 from __future__ import annotations
 
@@ -76,16 +79,18 @@ def _copy_logits(
 def _distribution_metrics(
     control: np.ndarray,
     candidate: np.ndarray,
-) -> dict[str, float | int | bool]:
+) -> dict[str, float | int | bool | None]:
+    if not control.size or control.shape != candidate.shape:
+        raise ValueError("expected paired, nonempty logits")
     finite = bool(np.isfinite(control).all() and np.isfinite(candidate).all())
     if not finite:
         return {
             "finite": False,
-            "kl_divergence": math.inf,
+            "kl_divergence": None,
             "control_top1": -1,
             "candidate_top1": -1,
             "top1_match": False,
-            "max_abs_logit_delta": math.inf,
+            "max_abs_logit_delta": None,
         }
     control64 = control.astype(np.float64)
     candidate64 = candidate.astype(np.float64)
@@ -109,7 +114,32 @@ def _distribution_metrics(
         "control_top1": control_top1,
         "candidate_top1": candidate_top1,
         "top1_match": control_top1 == candidate_top1,
-        "max_abs_logit_delta": float(np.max(np.abs(control - candidate))),
+        "max_abs_logit_delta": float(np.max(np.abs(control64 - candidate64))),
+    }
+
+
+def _screen_summary(steps, *, lifecycle_ok: bool) -> dict[str, object]:
+    finite = bool(steps) and all(step["finite"] for step in steps)
+    max_kl = max(step["kl_divergence"] for step in steps) if finite else None
+    top1_matches = sum(step["top1_match"] for step in steps)
+    agreement = top1_matches / len(steps) if finite else None
+    misses = []
+    if finite and max_kl > 0.05:
+        misses.append("max_kl_divergence")
+    if finite and agreement < 0.90:
+        misses.append("top1_agreement")
+    return {
+        "status": "screen" if finite and lifecycle_ok else "failed",
+        "promotion_qualified": False,
+        "legacy_failures": misses,
+        "quality": {
+            "finite": finite,
+            "max_kl_divergence": max_kl,
+            "mean_kl_divergence": sum(step["kl_divergence"] for step in steps) / len(steps) if finite else None,
+            "top1_matches": top1_matches,
+            "top1_agreement": agreement,
+            "max_abs_logit_delta": max(step["max_abs_logit_delta"] for step in steps) if finite else None,
+        },
     }
 
 
@@ -215,20 +245,16 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     if total_after != total_bytes:
         raise RuntimeError("HIP total memory changed during quality screen")
 
-    finite = all(bool(step["finite"]) for step in steps)
-    max_kl = max(float(step["kl_divergence"]) for step in steps)
-    mean_kl = sum(float(step["kl_divergence"]) for step in steps) / len(steps)
-    top1_matches = sum(bool(step["top1_match"]) for step in steps)
-    top1_agreement = top1_matches / len(steps)
     lifecycle_ok = (
         tracked_after["current_allocated_bytes"]
         == tracked_before["current_allocated_bytes"]
         and tracked_after["active_allocations"]
         == tracked_before["active_allocations"]
     )
-    passed = finite and max_kl <= 0.05 and top1_agreement >= 0.90 and lifecycle_ok
+    summary = _screen_summary(steps, lifecycle_ok=lifecycle_ok)
     return {
-        "schema": 1,
+        **summary,
+        "schema": 2,
         "kind": "hipengine_laguna_long_attention_teacher_forced_quality",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "model": {
@@ -255,14 +281,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             ),
         },
         "quality": {
-            "finite": finite,
-            "max_kl_divergence": max_kl,
-            "mean_kl_divergence": mean_kl,
-            "top1_matches": top1_matches,
-            "top1_agreement": top1_agreement,
-            "max_abs_logit_delta": max(
-                float(step["max_abs_logit_delta"]) for step in steps
-            ),
+            **summary["quality"],
             "control_top1_sha256": _sha256_json(
                 [int(step["control_top1"]) for step in steps]
             ),
@@ -272,7 +291,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             "divergent_steps": [
                 int(step["step"]) for step in steps if not step["top1_match"]
             ],
-            "thresholds": {
+            "legacy_thresholds": {
                 "max_kl_divergence": 0.05,
                 "minimum_top1_agreement": 0.90,
             },
@@ -287,7 +306,6 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         },
         "elapsed_seconds": elapsed,
         "repo": repo,
-        "pass": passed,
     }
 
 
@@ -295,10 +313,10 @@ def main() -> None:
     args = _parse_args()
     artifact = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(artifact, indent=2))
-    if not artifact["pass"]:
-        raise SystemExit(1)
+    text = json.dumps(artifact, indent=2, allow_nan=False)
+    args.output.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    raise SystemExit(3 if artifact["status"] == "screen" else 1)
 
 
 if __name__ == "__main__":

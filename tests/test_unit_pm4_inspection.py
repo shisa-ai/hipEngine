@@ -299,6 +299,18 @@ def test_packs_explicit_and_allowlisted_hidden_kernargs_exactly() -> None:
         )
 
 
+def test_launches_of_one_kernel_keep_their_own_values_and_shapes() -> None:
+    kernel = parse_amdgpu_kernels(_hsaco())["test_kernel.kd"]
+    values = [(5).to_bytes(8, "little"), (6).to_bytes(4, "little")]
+    small, large = (LaunchContext((groups, 1, 1), (256, 1, 1), 0) for groups in (3, 900))
+    first = pack_kernargs(kernel, values, small)
+    assert pack_kernargs(kernel, values, large)[16:20] == (900).to_bytes(4, "little")
+    assert pack_kernargs(kernel, [(9).to_bytes(8, "little"), values[1]], small)[:8] == (9).to_bytes(8, "little")
+    assert pack_kernargs(kernel, values, small) == first and first[16:20] == (3).to_bytes(4, "little")
+    with pytest.raises(Pm4InspectionError, match="size 4 does not match"):
+        pack_kernargs(kernel, [bytes(4), values[1]], small)
+
+
 def test_topological_order_is_deterministic_and_rejects_invalid_graphs() -> None:
     assert topological_order((30, 10, 20), ((10, 30), (20, 30))) == (10, 20, 30)
     assert topological_order((30, 10, 20), ()) == (10, 20, 30)

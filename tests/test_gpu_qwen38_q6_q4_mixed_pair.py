@@ -99,12 +99,6 @@ def _bf16_to_f32(values: np.ndarray) -> np.ndarray:
     return (bits.astype(np.uint32) << 16).view(np.float32).reshape(bits.shape).copy()
 
 
-def _softmax(values: np.ndarray) -> np.ndarray:
-    shifted = values.astype(np.float64) - np.max(values)
-    probs = np.exp(shifted)
-    return probs / np.sum(probs)
-
-
 def _upload(runtime, buffers, value: np.ndarray):
     array = np.ascontiguousarray(value)
     buffer = malloc(array.nbytes, runtime=runtime)
@@ -226,7 +220,7 @@ def test_q6_q4_mixed_grid_wrapper_rejects_unscreened_geometry() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-def test_q6_q4_mixed_grid_is_bit_exact_and_passes_cpu_kl_top1() -> None:
+def test_q6_q4_mixed_grid_is_bit_exact_and_matches_cpu() -> None:
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
@@ -313,8 +307,5 @@ def test_q6_q4_mixed_grid_is_bit_exact_and_passes_cpu_kl_top1() -> None:
     gpu_logits = np.concatenate(
         (_bf16_to_f32(actual_q6), _bf16_to_f32(actual_q4)), axis=1
     )[0]
-    cpu_probs = _softmax(cpu_logits)
-    gpu_probs = _softmax(gpu_logits)
-    kl = float(np.sum(cpu_probs * np.log(cpu_probs / gpu_probs)))
-    assert kl <= 0.05
-    assert int(np.argmax(cpu_logits)) == int(np.argmax(gpu_logits))
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(gpu_logits, cpu_logits, bound=8e-3, bf16=True)

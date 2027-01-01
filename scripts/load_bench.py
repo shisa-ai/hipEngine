@@ -7,6 +7,7 @@ Three patterns:
   a window. This is what a busy server delivers. The window opens when each of the first N, whose answers
   have different lengths, has ended. A faster server gets further in the same order of prompts.
 - ``wave`` sends N at once and waits for all. Batches shrink at its end, and prompts are read together.
+  ``all_answering_tokens_per_second`` is the speed while all N get text, without prompts or the end.
 - ``agent`` replays a recorded coding session N times side by side, each turn with the whole history.
 
 Prompts come from ``benchmarks/prompts/load-v1.json``. Each one starts with its number, so no two are
@@ -200,9 +201,14 @@ def summary(results: list[dict[str, Any]], *, start: float, end: float) -> dict[
     # The longest time without new text in each answer, as while the server reads the prompt of another request.
     gaps = [[b[0] - a[0] for a, b in zip(r["marks"], r["marks"][1:])] for r in results if len(r["marks"]) > 1]
     drafts = [r["accepted_drafts"] or 0 for r in results]
+    # While every answer of a wave gets text: no prompt is read then, and the batch is whole.
+    marked = [r["marks"] for r in results if r["marks"]]
+    begun, over = max((m[0][0] for m in marked), default=0.0), min((m[-1][0] for m in marked), default=0.0)
     tokens = sum(r["tokens"] for r in results)
     return {
         "tokens_per_second": round(sum(delivered(r, start, end) for r in results) / (end - start), 2),
+        "all_answering_tokens_per_second": round(sum(delivered(r, begun, over) for r in results) / (over - begun), 2)
+        if over - begun > 0.25 else None,
         "seconds": round(end - start, 2), "requests": len(results),
         "first_token_s": spread(first, p90=0.9),
         "tokens_per_second_each": round(statistics.median(each), 2) if each else None,
@@ -396,8 +402,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="Model name in requests. Default: the first that the server lists.")
     parser.add_argument("--arm", action="append", metavar="NAME=JSON", help="Fields for every request of this arm.")
     parser.add_argument("--pattern", choices=("steady", "wave", "agent"), default="steady")
-    parser.add_argument("--kinds", default="prose,code,edit,mixed", help=f"Of {', '.join(KINDS)} and mixed.")
-    parser.add_argument("--requests", default="1,2,4,8", help="Requests in flight.")
+    parser.add_argument("--kinds", default="prose,code,edit,doc,mixed",
+                        help=f"Of {', '.join(KINDS)} and mixed. Only doc has prompts of more than 2,048 tokens.")
+    parser.add_argument("--requests", default="1,2,4,8,16", help="Requests in flight.")
     parser.add_argument("--seconds", type=float, default=12.0, help="Window of a steady cell, at least 3 s per request.")
     parser.add_argument("--tokens", type=int, default=192, help="Longest answer.")
     parser.add_argument("--turns", type=int, default=8, help="Turns of the agent session.")
@@ -449,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
                      "first": round(r["marks"][0][0] - start, 3) if r["marks"] else None, "end": round(r["end"] - start, 3),
                      "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest()[:16]} for r in results]})
                 print(f"{args.engine} {name:10} {kind:7} x{width:<3} {figures['tokens_per_second']:7.1f} tok/s"
+                      f"  all answering {figures['all_answering_tokens_per_second'] or 0:6.1f}"
                       f"  each {figures['tokens_per_second_each'] or 0:6.1f}  first token {figures['first_token_s']['median']:6.2f} s"
                       f" (worst {figures['first_token_s']['worst']:.2f})"
                       f"  pause {(figures['longest_pause_s'] or {}).get('median', 0):.2f} s  drafts {figures['drafted_share']:.0%}"

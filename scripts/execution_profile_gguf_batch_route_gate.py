@@ -964,7 +964,9 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         and int(args.repeat_runs) >= 3
     )
     deterministic = bool(evaluated["repeat_determinism"]["passed"])
-    measurement_valid = bool(complete_matrix and deterministic and not provenance.get("dirty"))
+    measurement_valid = bool(
+        complete_matrix and deterministic and evaluated['quality']['finite'] and not provenance.get('dirty')
+    )
     historical = json.loads(args.historical_source.read_text(encoding="utf-8"))
     current_direct = route_profile == ROUTE_PROFILE_CURRENT_DIRECT
     candidate_environment = (

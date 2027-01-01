@@ -15,6 +15,8 @@ def test_dflash2_owner_reuse(hip_test_target_arch, monkeypatch):
     with closing(LLM(target, backend=f'hip_{hip_test_target_arch}', kv_storage='bf16', max_sequence_length=512,
                      max_active_requests=1, prefix_cache='off', draft_model=sidecar,
                      speculative_provider='qwen4_exp_dflash2')) as llm:
+        # On gfx1151 a lone slot checks its drafts in the shared pass.
+        shared = hip_test_target_arch == 'gfx1151'
         prompt = 'Continue the list of numbers: 1, 2, 3, 4, 5, 6,'
         params = SamplingParams(max_tokens=97, temperature=0, ignore_eos=True, speculative_mtp=True)
 
@@ -23,19 +25,24 @@ def test_dflash2_owner_reuse(hip_test_target_arch, monkeypatch):
             last = chunks[-1]
             diag = last.telemetry.diagnostics
             assert diag['speculative_provider'] == 'qwen4_exp_dflash2'
-            assert diag['target_hidden_handoff'] == 'device_hc_mixed'
             assert len(last.generated_token_ids) == params.max_tokens
-            assert sum(len(c['candidates']) for c in diag['cycles']) == diag['proposed_draft_tokens']
-            assert sum(c['accepted'] for c in diag['cycles']) == diag['accepted_draft_tokens'] > 0
+            if shared:
+                assert diag['execution_path'] == 'qwen4exp_shared_mtp_ar_target'
+                assert diag['proposed_draft_tokens'] >= diag['accepted_draft_tokens'] > 0
+            else:
+                assert diag['target_hidden_handoff'] == 'device_hc_mixed'
+                assert sum(len(c['candidates']) for c in diag['cycles']) == diag['proposed_draft_tokens']
+                assert sum(c['accepted'] for c in diag['cycles']) == diag['accepted_draft_tokens'] > 0
             return last.generated_token_ids, ''.join(chunk.text for chunk in chunks)
 
-        monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
+        if not shared:  # The shared pass takes its transport when it is built.
+            monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
         first = run()
         monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'pm4')
         assert run() == first
-        replay = llm._get_text_generator().runner._verify_replay
-        # gfx1151 replays checks only where attention is sparse, far beyond this prompt.
-        assert replay.replays > 0 or hip_test_target_arch == 'gfx1151'
+        generator = llm._get_text_generator()
+        replay = generator._resident_model_runner._ar_batch.runner._step_replay if shared else generator.runner._verify_replay
+        assert replay.replays > 0
         with closing(llm.stream_speculative_mtp_detailed('Explain solar energy.', params)) as stream:
             for _ in range(5):
                 next(stream)
@@ -66,6 +73,11 @@ def test_dflash2_copies_repeated_text(hip_test_target_arch, monkeypatch):
                 output, = llm.generate_detailed([prompt], SamplingParams(
                     temperature=temperature, seed=3, max_tokens=128, ignore_eos=True, speculative_mtp=speculative))
                 answers.append(output.generated_token_ids)
-                assert not speculative or temperature or len(copied) >= 8 and max(copied) == 8
+                if speculative and not temperature:
+                    if hip_test_target_arch == 'gfx1151':  # The shared pass, where a copy has up to 31 tokens.
+                        copies = output.telemetry.diagnostics['prompt_lookup']
+                        assert copies['hit_cycles'] >= 2 and copies['accepted_tokens'] >= 48, copies
+                    else:
+                        assert len(copied) >= 8 and max(copied) == 8
             assert answers[0] == answers[1]
             assert temperature or answers[0] == answers[2]

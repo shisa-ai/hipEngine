@@ -23,6 +23,7 @@ _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
 SCREENED_HEAD_VARIANT = "two_signs_k2048"
 SCREENED_HEAD_BF16_VARIANT = "two_signs_bf16"
 SCREENED_HEAD_ROWS = 16
+SHORTLIST = 16  # Tokens that ``ScreenedHead.shortlist`` lists for a row.
 _R = SCREENED_HEAD_ROWS
 _RESULTS = np.dtype([("best", "<u8", _R), ("candidates", "<u4"), ("room", "<u4"), ("left", "<u4", _R),
                      ("floor", "<f4", _R), ("base", "<f4", _R), ("rest", "<u8", (_R, 3))])
@@ -184,11 +185,11 @@ class ScreenedHead(_Owner):
             raise
 
     def _launch(self, x_ptr: int, rows: int, deviations: float, lists: tuple[int, int, int], stream: int, part: int = 0,
-                *, draws: int = 0) -> None:
+                *, draws: int = 0, vocabulary: int | None = None) -> None:
         sketch, results = self.sketch, self._drawn.ptr if draws else self._results.ptr + part * self._result_bytes
         self._call("", (x_ptr, *sketch.pointers, self._queries.ptr, self._upper.ptr, self._nominees.ptr,
                         self._exact.ptr, self._list.ptr, self._kept.ptr, results, *lists, draws),
-                   (self.form.bits, sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
+                   (self.form.bits, vocabulary or sketch.vocabulary, rows, self.ROOM, round(100 * deviations)), stream)
 
     def launch(self, x_ptr: int, rows: int, *, stream: int = 0) -> None:
         """Find the likeliest token after each of ``rows`` inputs of the head, for ``tokens`` to read."""
@@ -199,17 +200,21 @@ class ScreenedHead(_Owner):
             self._launch(x_ptr + first * self._stride, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
                          (0, 0, 0), stream, part)
 
-    def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0) -> None:
+    def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0,
+                  vocabulary: int | None = None) -> None:
         """Write the 16 likeliest tokens after each input, best first, as ``int32`` and their FP32 logits.
 
         They are proposals, which may lack a token now and then. Any number of rows runs
-        in parts.
+        in parts. With ``vocabulary`` only so many first tokens are looked at, in groups of 32.
         """
+
+        if vocabulary is not None and (not SHORTLIST <= vocabulary <= self.sketch.vocabulary or vocabulary % 32):
+            raise ValueError(f"no shortlist of the first {vocabulary} of {self.sketch.vocabulary} tokens")
 
         most = min(self.rows, SCREENED_HEAD_ROWS)
         for first in range(0, rows, most):
             self._launch(x_ptr + first * self._stride, min(most, rows - first), self.DRAFT_DEVIATIONS,
-                         (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
+                         (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream, vocabulary=vocabulary)
 
     def launch_draws(self, x_ptr: int, temperatures: Sequence[float], *, stream: int = 0) -> None:
         """Find what a draw at these temperatures needs of each row, for ``shortlists`` to read."""

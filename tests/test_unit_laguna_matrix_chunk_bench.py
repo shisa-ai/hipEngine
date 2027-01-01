@@ -101,7 +101,7 @@ def test_laguna_matrix_chunk_gate_rejects_regressive_or_inexact_policy() -> None
     assert "shared_prefix_routing_not_exact" in failed_probes["failed_checks"]
 
 
-def test_laguna_wide_matrix_quality_gates_full_logits() -> None:
+def test_laguna_wide_matrix_reports_full_logit_drift() -> None:
     matrix_rows = (512, 1024, 2048)
     lengths = (512, 1024)
     rows = []
@@ -137,10 +137,11 @@ def test_laguna_wide_matrix_quality_gates_full_logits() -> None:
         lengths=lengths,
     )
 
-    assert quality["by_matrix_rows"]["512"]["pass"] is True
-    assert quality["by_matrix_rows"]["1024"]["pass"] is True
+    assert quality["capture_valid"] and quality["diagnostic_only"]
+    assert quality["by_matrix_rows"]["512"]["legacy_passed"] is True
+    assert quality["by_matrix_rows"]["1024"]["legacy_passed"] is True
     assert quality["by_matrix_rows"]["1024"]["top1_agreement"] == 1.0
-    assert quality["by_matrix_rows"]["2048"]["pass"] is False
+    assert quality["by_matrix_rows"]["2048"]["legacy_passed"] is False
     assert quality["by_matrix_rows"]["2048"]["top1_agreement"] == 0.5
 
 

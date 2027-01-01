@@ -327,6 +327,7 @@ class Qwen4ExpResidentWeights:
     runtime: Any | None = None
     closed: bool = False
     head_sketch: Any | None = None  # Made from the output head by its first user (runtime.qwen4_exp_head).
+    draft_screen: Any | None = None  # The same.
 
     def weight(self, slot_path: str) -> Any:
         if self.closed:
@@ -351,9 +352,10 @@ class Qwen4ExpResidentWeights:
     def close(self) -> None:
         if self.closed:
             return
-        if self.head_sketch is not None:
-            self.head_sketch.close()
-            self.head_sketch = None
+        for name in ("draft_screen", "head_sketch"):
+            if getattr(self, name) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
         self.ple_staging.close()
         self.ple_table.close()
         for allocation in reversed(tuple(self.device_weights.values())):

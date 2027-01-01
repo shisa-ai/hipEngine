@@ -3,8 +3,8 @@
 
 The correctness phase compares serial and native prefill over the complete
 code/general-English/general-Japanese/mixed prompt suite plus heldouts. It checks
-byte-exact hidden/KV/span state, full-logit KL/top-1 at the prefill seed, and
-subsequent decode positions. The performance phase measures repeated native and
+byte-exact hidden/KV/span state and continuation token identity. Full-logit
+identity, KL and top-1 are diagnostics. The performance phase measures repeated native and
 serial rows at fixed 128/320/512 shapes derived from those natural prompts and
 records exact tracked lifecycle.
 """
@@ -106,7 +106,14 @@ def _tokenizer(checkpoint) -> MapleTokenizer:
     )
 
 
+def _logits_exact(reference: np.ndarray, candidate: np.ndarray) -> bool:
+    return bool(reference.size and np.isfinite(reference).all() and np.array_equal(reference, candidate))
+
+
 def _kl_divergence(reference: np.ndarray, candidate: np.ndarray) -> float:
+    if (not reference.size or reference.shape != candidate.shape
+            or not np.isfinite(reference).all() or not np.isfinite(candidate).all()):
+        raise ValueError("expected paired finite Maple logits")
     ref = reference.astype(np.float64, copy=False)
     cand = candidate.astype(np.float64, copy=False)
     ref_log_z = float(np.max(ref)) + math.log(float(np.exp(ref - np.max(ref)).sum()))
@@ -275,6 +282,7 @@ def _quality_gate(
             position_rows = [
                 {
                     "position": len(tokens) - 1,
+                    "logits_exact": _logits_exact(serial_logits, native_logits),
                     "kl": _kl_divergence(serial_logits, native_logits),
                     "serial_top1": int(np.argmax(serial_logits)),
                     "native_top1": int(np.argmax(native_logits)),
@@ -291,6 +299,7 @@ def _quality_gate(
                 position_rows.append(
                     {
                         "position": len(tokens) + offset,
+                        "logits_exact": _logits_exact(serial_logits, native_logits),
                         "kl": _kl_divergence(serial_logits, native_logits),
                         "serial_top1": int(np.argmax(serial_logits)),
                         "native_top1": int(np.argmax(native_logits)),
@@ -326,8 +335,7 @@ def _quality_gate(
         len(rows) == 18
         and all(category_counts[category] > 0 for category in REQUIRED_CATEGORIES)
         and all(heldout_counts[category] > 0 for category in REQUIRED_CATEGORIES)
-        and max_kl <= 0.05
-        and top1_agreement >= 0.90
+        and all(math.isfinite(position["kl"]) for position in positions)
         and token_matches == len(positions)
         and state_matches == len(rows)
     )
@@ -642,6 +650,7 @@ def main() -> int:
             "qualified_protocol": protocol_qualified,
         },
         "correctness": quality,
+        "promotion_qualified": False,
         "performance": {"native_prefill": rows},
         "memory": {
             "resident_tracked": resident,

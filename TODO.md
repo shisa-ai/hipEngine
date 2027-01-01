@@ -14,7 +14,27 @@ Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `doc
 ## Top priority
 
 1. [ ] **inference-optimization pass on gfx1100** — work through https://github.com/lhl/inference-optimization against hipEngine on gfx1100; evaluate/land applicable techniques.
-2. [ ] **SoloSpec implementation** — Glimmer 1.5 (Muse Glimmer) speculative decoding with a small (~250 MB) FP16 LoRA adapter instead of a full draft model. Reference: llama.cpp PR [#35316](https://github.com/ggml-org/llama.cpp/pull/35316) (draft), LoRA [JohnUser/glimmer-solo-lora-gguf](https://huggingface.co/JohnUser/glimmer-solo-lora-gguf), paper https://nvlabs.github.io/SoloSpec/. PR reports ~+60% decode (53.5 → 85.8 tok/s aggregate, best depth 4-5) at 224 MiB vs 2,822 MiB for DFlash2 Q8.
+
+## Independent campaigns for v0.15.0
+
+Long pieces of work that need no other one, mostly on the zbook (gfx1151), in this order. Each has its own
+branch and worktree, its own measurements and its own end. Only one of them uses a machine's GPU at a time.
+
+1. [ ] **Glimmer SoloSpec on gfx1100** — it runs wherever a profile has the INT8 verifier and is the low-memory option on gfx1151: 27.7 tok/s against 46.8 with DFlash2, in 1.5 GiB less memory. See the [model card](docs/model-cards/MODEL-MUSE-GLIMMER-1.5.md#solospec-drafting-without-a-draft-model).
+   - Left: measure it on gfx1100. Only an adapter that drafts better can close the gap to DFlash2; tuning this one cannot.
+   - Done when: the model card has gfx1100 rates and memory beside those of DFlash2.
+2. [ ] **Maple long context** (`maple-optimization`) — long prompts and decode on gfx1151. Prompts run at 753 tok/s at 512 tokens, 102 at 1,024 and 62 at 4,096; rows past the 512-token sliding window run one at a time. Decode is 153.8 tok/s after short prompts and 51.2 after 512 tokens. Deepgrove sped up its own MLX decode on 2026-09-17, worth reading first. See [MAPLE.md](docs/campaigns/MAPLE.md).
+   - First: decide on the branch's two unmerged decode commits (`86500d2bb`, `d9f00efaa`).
+   - Then: prefill whole blocks past the sliding window, long-context decode, expert dispatch.
+   - Done when: 1,024 to 16K prompts hold most of the 512-token speed, and the quality gate passes at 16K.
+3. [ ] **Laguna S 2.1, current file** — load the current [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF) first. Poolside replaced the file on 2026-07-27 and the loader accepts only the older upload (`e08e1fe855`): 267 tensors have types it refuses, Q8_0 in attention, shared experts, embedding and head, and BF16 in the experts of eight layers. Then measure and tune the new file. See [LAGUNA.md](docs/campaigns/LAGUNA.md).
+   - Done when: old and new files both load, the new one matches llama.cpp's answers, and prefill, decode and DFlash have been tuned on it.
+4. [ ] **Prefix cache in agentic use** — replay transcripts and run closed-loop coding tasks with the cache off and on, plain and with MTP. Radix is the default. The tasks and earlier results are in [AGENTIC-OPT.md](docs/campaigns/AGENTIC-OPT.md), which is closed.
+   - Measure: time per task, time to first token on later turns, reused and recomputed tokens, peak memory, evictions, right tool calls, draft acceptance after a restore.
+   - Done when: the matrix is filled in and its largest loss is fixed or explained.
+5. [ ] **Qwen4-35B prompts under 257 tokens** — on gfx1151 a prompt of 192 tokens takes 0.37 s and one of 384 takes 0.23 s. The wide routes seem to start at 257 rows; find which steps stay on the slow ones. Likely helps short follow-up turns.
+   - Done when: no shorter prompt takes longer than a 384-token one.
+6. [ ] **Longer quality runs** — more texts, longer contexts and more model families, overnight. Includes a decision: whether `quality-gate-long-history-v1.jsonl` joins the default run. Without it the gate hardly tests prompt kernels that start at 128 tokens or more: with and without Loom, 46 of 52 Qwen4 texts scored exactly the same. It doubles the run time.
 
 ## After the 2026 year-end release
 
@@ -38,9 +58,6 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 
 ## After v0.13.0
 
-- [ ] **Laguna S 2.1 pass** — load the current [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF) first. Poolside replaced the file on 2026-07-27 and the loader accepts only the older upload (`e08e1fe855`): 267 tensors have types it refuses, Q8_0 in attention, shared experts, embedding and head, and BF16 in the experts of eight layers. Then measure and tune the new file. See [LAGUNA.md](docs/campaigns/LAGUNA.md).
-- [ ] **Maple-Preview pass** — long prompts and decode on gfx1151. Prompts run at 753 tok/s at 512 tokens, 102 at 1,024 and 62 at 4,096; rows past the 512-token sliding window run one at a time. Decode is 153.8 tok/s after short prompts and 51.2 after 512 tokens. Deepgrove sped up its own MLX decode on 2026-09-17, worth reading first. See [MAPLE.md](docs/campaigns/MAPLE.md).
-- [ ] **Long prompts in the quality gate** — decide whether `quality-gate-long-history-v1.jsonl` joins the default run. Without it the gate hardly tests prompt kernels that start at 128 tokens or more: with and without Loom, 46 of 52 Qwen4 texts scored exactly the same. It doubles the run time.
 - [ ] **NemoChonk Nano's loss in Japanese** — production is 0.011 ± 0.007 nats/token worse than `strict` on the quality gate's Japanese texts. Small, within the limit of 0.02, but more than rounding. Find which FP16 or fused route causes it. See [MODEL-NEMOCHONK.md](docs/model-cards/MODEL-NEMOCHONK.md).
 
 ## v0.12.1 follow-up
@@ -52,7 +69,6 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 - [ ] **GPU tier leaks state between tests** — five tests fail in a shared process and pass alone.
 - [ ] **Retest on gfx1100** — v0.12.0 ran on gfx1151 only; include the 24 GB capacity gate.
 - [ ] **Live tests that need missing models** — PARO, DMS serving, the 35B Q3 cases, Qwen3.8-27B UD, Gemma 4 MTP GGUF.
-- [ ] **SoloSpec entry above** — `origin/solospec` closed for Qwen3.8-27B on gfx1151: 10.2 tok/s, against 12.9 plain and 29.0 with MTP. Glimmer, which the entry is about, was not tried. Try it or remove the entry.
 
 ## Models
 
@@ -69,7 +85,6 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 - [ ] **Inkling 2 Mini DFlash2 draft acceptance** — check `hipengine/loading/dflash.py` and `hipengine/speculative/dflash2_*` against the four llama.cpp#33073 requirements (embedding RMS-norm, visit-based `target_layer_ids`, softcap order, unpadded vocab selector). See [INKLING2-MINI-GGUF-EXECUTION.md](docs/campaigns/INKLING2-MINI-GGUF-EXECUTION.md).
 - [ ] **VibeVoice-ASR** — production qualification (gfx1100 unverified, quality/listening gates). See [MODEL-VIBEVOICE-ASR.md](docs/model-cards/MODEL-VIBEVOICE-ASR.md).
 - [ ] **VibeVoice TTS** — remaining qualification (held-out voices, Chinese, long turns, batching). See [MODEL-VIBEVOICE-TTS.md](docs/model-cards/MODEL-VIBEVOICE-TTS.md).
-- [ ] **Prefix caching** — agentic transcript-replay + closed-loop A/B matrix (AR/MTP × cache off/on) under [AGENTIC-OPT.md](docs/campaigns/AGENTIC-OPT.md); radix is default.
 - [ ] **Qwen3.8-Flash-Next serving follow-up** — in progress. See [QWEN38FN-SERVING-FOLLOWUP.md](docs/campaigns/QWEN38FN-SERVING-FOLLOWUP.md).
 
 ## Machines

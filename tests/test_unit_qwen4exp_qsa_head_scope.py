@@ -157,7 +157,7 @@ def _layer_stubs(monkeypatch: pytest.MonkeyPatch, recorded: dict[str, object]):
 
     def gr_read(*args, **kwargs):
         return SimpleNamespace(
-            mixed=SimpleNamespace(ptr=21), inject_logits=SimpleNamespace(ptr=22)
+            mixed=SimpleNamespace(ptr=21), inject_logits=SimpleNamespace(ptr=22), write_held=False, halves_only=False
         )
 
     def mixer(*args, **kwargs):
@@ -172,7 +172,7 @@ def _layer_stubs(monkeypatch: pytest.MonkeyPatch, recorded: dict[str, object]):
     )
     monkeypatch.setattr(
         runner_module, "run_qwen4_exp_moe",
-        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=41)),
+        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=41), experts=None),
     )
     monkeypatch.setattr(
         runner_module, "qwen4_exp_gr_write_bf16_bf16", lambda *a, **k: None

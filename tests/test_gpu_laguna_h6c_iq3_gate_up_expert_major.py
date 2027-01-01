@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -419,7 +419,7 @@ def test_h6c_complete_reordered_rowbatch4_tails_match_route_major_and_cpu(
         np.max(np.abs(sampled_f32 - cpu_f32) / np.maximum(np.abs(cpu_f32), 1.0))
     )
     assert max_rel <= 0.05
-    assert evaluate_logits(cpu_f32, sampled_f32).passed
+    assert_operator_error(sampled_f32, cpu_f32, bound=8e-3)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

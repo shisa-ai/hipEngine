@@ -53,8 +53,8 @@ def _grid_dimensions(context: LaunchContext) -> int:
     return 1
 
 
-def _hidden_value(kind: str, context: LaunchContext) -> int:
-    values = {
+def _hidden_values(context: LaunchContext) -> dict[str, int]:
+    return {
         "hidden_block_count_x": context.grid_blocks[0],
         "hidden_block_count_y": context.grid_blocks[1],
         "hidden_block_count_z": context.grid_blocks[2],
@@ -64,11 +64,56 @@ def _hidden_value(kind: str, context: LaunchContext) -> int:
         "hidden_dynamic_lds_size": context.dynamic_shared_bytes,
         "hidden_grid_dims": _grid_dimensions(context),
     }
-    if kind in values:
-        return values[kind]
-    if kind in _ZERO_HIDDEN_KINDS:
-        return 0
-    raise Pm4InspectionError(f"unsupported hidden kernarg value kind {kind!r}")
+
+
+class _Layout:
+    """Where the arguments of one kernel go. A graph has several launches of most of its kernels."""
+
+    __slots__ = ("size", "explicit", "explicit_end", "hidden", "filled")
+
+    def __init__(self, metadata: AmdgpuKernelMetadata) -> None:
+        if any(field.offset + field.size > metadata.kernarg_size for field in metadata.args):
+            raise Pm4InspectionError("kernarg field exceeds the declared segment")
+        self.size = metadata.kernarg_size
+        self.explicit = tuple((field.offset, field.size) for field in metadata.args
+                              if not field.value_kind.startswith("hidden_"))
+        self.explicit_end = max((offset + size for offset, size in self.explicit), default=0)
+        self.hidden = tuple((field.offset, field.size, field.value_kind) for field in metadata.args
+                            if field.value_kind.startswith("hidden_"))
+        self.filled: dict[LaunchContext, bytes] = {}
+
+    def with_hidden(self, context: LaunchContext) -> bytes:
+        """A segment that has its hidden fields, and zeros elsewhere."""
+
+        segment = self.filled.get(context)
+        if segment is not None:
+            return segment
+        packed, values = bytearray(self.size), _hidden_values(context)
+        for offset, size, kind in self.hidden:
+            value = values.get(kind, 0 if kind in _ZERO_HIDDEN_KINDS else None)
+            if value is None:
+                raise Pm4InspectionError(f"unsupported hidden kernarg value kind {kind!r}")
+            try:
+                packed[offset:offset + size] = value.to_bytes(size, "little", signed=False)
+            except OverflowError as exc:
+                raise Pm4InspectionError(f"hidden kernarg {kind!r} does not fit {size} bytes") from exc
+        if len(self.filled) >= 64:  # A kernel has few shapes. This only bounds the memory.
+            self.filled.clear()
+        segment = self.filled[context] = bytes(packed)
+        return segment
+
+
+# By identity, as comparing a kernel's metadata takes longer than packing it. The metadata is kept, so no other gets its id.
+_LAYOUTS: dict[int, tuple[AmdgpuKernelMetadata, _Layout]] = {}
+
+
+def _layout(metadata: AmdgpuKernelMetadata) -> _Layout:
+    known = _LAYOUTS.get(id(metadata))
+    if known is None:
+        if len(_LAYOUTS) >= 2048:
+            _LAYOUTS.clear()
+        known = _LAYOUTS[id(metadata)] = metadata, _Layout(metadata)
+    return known[1]
 
 
 def pack_kernargs(
@@ -78,36 +123,19 @@ def pack_kernargs(
 ) -> bytes:
     """Pack explicit values and allowlisted hidden fields into one segment."""
 
-    explicit_fields = [field for field in metadata.args if not field.value_kind.startswith("hidden_")]
-    if len(explicit_values) != len(explicit_fields):
+    layout = _layout(metadata)
+    if len(explicit_values) != len(layout.explicit):
         raise Pm4InspectionError(
             "explicit argument count does not match AMDGPU metadata "
-            f"({len(explicit_values)} != {len(explicit_fields)})"
+            f"({len(explicit_values)} != {len(layout.explicit)})"
         )
-
-    packed = bytearray(metadata.kernarg_size)
-    explicit_index = 0
-    for field in metadata.args:
-        end = field.offset + field.size
-        if end > len(packed):
-            raise Pm4InspectionError("kernarg field exceeds the declared segment")
-        if field.value_kind.startswith("hidden_"):
-            value = _hidden_value(field.value_kind, context)
-            try:
-                encoded = value.to_bytes(field.size, "little", signed=False)
-            except OverflowError as exc:
-                raise Pm4InspectionError(
-                    f"hidden kernarg {field.value_kind!r} does not fit {field.size} bytes"
-                ) from exc
-        else:
-            encoded = bytes(explicit_values[explicit_index])
-            explicit_index += 1
-            if len(encoded) != field.size:
-                raise Pm4InspectionError(
-                    f"explicit argument {explicit_index - 1} size {len(encoded)} "
-                    f"does not match metadata size {field.size}"
-                )
-        packed[field.offset:end] = encoded
+    packed = bytearray(layout.with_hidden(context))
+    for index, ((offset, size), value) in enumerate(zip(layout.explicit, explicit_values)):
+        if len(value) != size:
+            raise Pm4InspectionError(
+                f"explicit argument {index} size {len(value)} does not match metadata size {size}"
+            )
+        packed[offset:offset + size] = value
     return bytes(packed)
 
 
@@ -148,16 +176,13 @@ def _copy_extra_buffer(
         return ctypes.string_at(buffer_address, size)
     # Module launches pack only the explicit arguments; the hidden tail is
     # supplied from the launch geometry when the kernel is lowered.
-    explicit_fields = [
-        field for field in metadata.args if not field.value_kind.startswith("hidden_")
-    ]
-    explicit_end = max((field.offset + field.size for field in explicit_fields), default=0)
-    if size != explicit_end:
+    layout = _layout(metadata)
+    if size != layout.explicit_end:
         raise Pm4InspectionError(
             f"HIP packed kernarg size {size} does not match metadata size {metadata.kernarg_size}"
         )
     data = ctypes.string_at(buffer_address, size)
-    explicit_values = [data[field.offset:field.offset + field.size] for field in explicit_fields]
+    explicit_values = [data[offset:offset + width] for offset, width in layout.explicit]
     return pack_kernargs(metadata, explicit_values, context)
 
 
@@ -173,13 +198,13 @@ def pack_kernel_node_params(
     if packed_extra is not None:
         return packed_extra
 
-    explicit_fields = [field for field in metadata.args if not field.value_kind.startswith("hidden_")]
-    if explicit_fields and not bool(kernel_params):
+    explicit = _layout(metadata).explicit
+    if explicit and not bool(kernel_params):
         raise Pm4InspectionError("HIP kernel node has no explicit argument pointer array")
     explicit_values: list[bytes] = []
-    for index, field in enumerate(explicit_fields):
+    for index, (_, size) in enumerate(explicit):
         address = _pointer_value(kernel_params[index])
         if not address:
             raise Pm4InspectionError(f"HIP kernel argument {index} has a null value pointer")
-        explicit_values.append(ctypes.string_at(address, field.size))
+        explicit_values.append(ctypes.string_at(address, size))
     return pack_kernargs(metadata, explicit_values, context)

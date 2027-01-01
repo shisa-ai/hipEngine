@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # ruff: noqa: E402
-"""GGUF BF16-vs-INT8 KV correctness gate for Qwen3.6-35B-A3B.
+"""Reproduce the Qwen3.6-35B-A3B GGUF BF16-vs-INT8 KV comparison.
+
+Exit status includes historical KL/top-1 limits. Inspect row errors: a drift
+miss alone does not invalidate a capture or establish a memory failure.
 
 This compares the resident GGUF BF16 full-attention KV path with the explicit
 ``int8_per_token_head`` path on the same prompt and teacher-forced token

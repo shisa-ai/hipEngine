@@ -65,12 +65,21 @@ def test_gate_logit_and_state_checks_fail_closed() -> None:
 
     assert same == {
         "shape_match": True,
+        "exact": True,
         "max_abs": 0.0,
         "kl": 0.0,
         "top1_match": True,
     }
     assert changed["kl"] > 0.0
     assert changed["top1_match"] is False
+    assert not changed["exact"]
+    # This particular layout comparison promises identity. A constant
+    # shift preserves KL and top-1 but is not the same logit buffer.
+    ref = np.array([1., 2.])
+    shifted = gate._logit_metrics(ref + 1, ref)
+    assert shifted["kl"] == 0 and shifted["top1_match"] and not shifted["exact"]
+    for invalid in (np.array([1.]), np.array([np.nan, 2.]), np.array([1., np.inf])):
+        assert not gate._logit_metrics(invalid, ref)["exact"]
     assert gate._state_mismatches(
         [{"position": 3, "linear": [], "kv": []}],
         [{"position": 4, "linear": [], "kv": []}],

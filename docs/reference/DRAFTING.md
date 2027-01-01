@@ -22,9 +22,11 @@ another lookup or another depth rule.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
   one that takes the product below `check` is not checked. The thresholds belong
-  to a drafter: drafters are surer than they are right. Of the chains that the
-  Qwen4 head gave 0.85, about half were right. Choose them by paired runs, not as
-  if they were the odds.
+  to a drafter and to how it estimates: drafters are surer than they are right,
+  and the best scores of vocabulary blocks overstate that more than the 16 best
+  tokens do. Of the chains that the Qwen4 head gives 0.75, 60% are right. Choose
+  them by paired runs, not as if they were the odds, and again when a draft or a
+  check gets cheaper.
 
 The target's own law selects every token, so neither changes what is sampled.
 
@@ -35,7 +37,7 @@ The target's own law selects every token, so neither changes what is sampled.
 | Both | Room for the deepest check: the request's reserve, KV rows, captures and the declared `max_candidate_count` must hold `COPIED_DRAFTS + 1` rows. |
 | Copies | A way to read accepted tokens that it did not draft, with **the target's** hidden rows of that check (`read_checked_tokens`). A drafter without state of its own needs nothing. |
 | Copies | A call to `observe(accepted)` after every check of a copy. |
-| Depth | The probability of its best token. `top_probability` takes it from the block maxima that the argmax leaves behind, without another pass over the vocabulary. |
+| Depth | The probability of its best token. `top_probability` takes it from the scores of its rivals: the 16 likeliest tokens of a screened head (`runtime/qwen4_exp_head.draft_screen`), or the block maxima that the argmax leaves behind. Neither needs another pass over the vocabulary. |
 
 An explicit depth is a bound for both. They go beyond it only where nobody chose
 one (`speculative_candidate_budget_is_default`).
@@ -68,7 +70,10 @@ that do not. The same file has what that takes:
   one pass, `price` gives the cost of a draft by the number that would draft.
 
 [`qwen4_exp_request_drafts.py`](../../hipengine/generation/qwen4_exp_request_drafts.py)
-puts them together for one request. What it needs from a drafter beyond the table
+puts them together for one request. A drafter with `propose_together` answers for all
+requests that draft in a cycle at once. For chains, such as the Qwen4 MTP head, each of its passes
+drafts one token for every request that goes on
+([`qwen4_exp_mtp_slots.py`](../../hipengine/runtime/qwen4_exp_mtp_slots.py)). What it needs from a drafter beyond the table
 above is `propose_likely`, which returns the drafts, their chances and what they cost.
 
 Qwen4 reserves one row for each request that needs a target step. An ordinary
@@ -98,11 +103,12 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | NemoChonk MTP | up to 7 | probability, up to 5; several requests share [one check](../MTP-SERVING.md#nemochonk--mistral-large-5-model-owned-sequential-drafter) |
 | Qwen3.8-27B MTP | up to 5 with one configured slot, 7 with more | 3, extended to 5 by probability |
 | Qwen3.6-35B-A3B MTP | up to 7 | 2 |
-| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.8, 0.6), up to 5; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
+| Qwen4-35B, Qwen3.8 Flash-Next MTP | up to 7, after 24 matching tokens | probability (0.75, 0.45), up to 7; several requests share a check of up to 64 rows, where a copy has up to 31 tokens. On Qwen4-35B they also draft in one pass |
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |
 | Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` use 15 with INT8 checks when the block allows it. Sampled requests on gfx1100 `production` keep the exact path. An explicit budget fixes the depth on both. |
+| Muse Glimmer SoloSpec | up to 11 in a wider check; up to 6 after a short match, and only if it starts with the drafts' first token | six tokens as a tree, by the adapted model's probabilities. An explicit budget changes the six and keeps copies within it. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
 | PARO MTP | only when the copy fills the planned depth; the target still checks at most four rows including the root | fixed, up to 3 |

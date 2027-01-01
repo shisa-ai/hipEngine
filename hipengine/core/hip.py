@@ -419,7 +419,9 @@ class HipRuntime:
                             ctypes.byref(graph), None, None))
         if status.value != 1 or not graph.value:
             raise RuntimeError("the stream is not capturing")
-        return len(self.graph_nodes(int(graph.value)))
+        count = ctypes.c_size_t()
+        self.check(self._inspection_function("hipGraphGetNodes")(graph, None, ctypes.byref(count)))
+        return int(count.value)
 
     def graph_instantiate(self, graph: int) -> int:
         graph_exec = ctypes.c_void_p()

@@ -7,17 +7,16 @@ screens changes the sample, not the protocol, so this matrix is observational at
 every sample size.
 
 Envelopes. Both named envelopes from the captures are reported over the pooled
-rows: ``current_sparse_moe_policy`` (``docs/EXECUTION-PROFILES.md`` 2.11), binding
-for this sparse top-k MoE model class, and the 2026-08-16
+rows: ``current_sparse_moe_policy`` (historical name for archived §2.11)
+and the 2026-08-16
 ``legacy_mean_tail_kl_envelope``, whose thresholds are unchanged so saved
 historical rejections stay readable. Each metric is an observed sample comparison
 carrying ``observed``, ``limit``, ``sample_within_limit`` and
 ``decides_policy: false``.
 
 Policy. ``policy_decision`` is always ``inconclusive``. Nothing here admits a
-profile, decides a rate gate, or claims qualification
-(``docs/EXECUTION-PROFILES.md`` 6.4 rules 1-4), and a pooled row count never
-establishes the full protocol: the protocol is 12 cases x 129 transitions under a
+profile, decides a rate gate, or claims qualification. A pooled row count never
+establishes the archived protocol of 12 cases x 129 transitions under a
 declared prompt suite, not a row total, so ``full_protocol_reached`` is always
 false and ``qualification.automatic_admission`` is always false.
 
@@ -35,7 +34,7 @@ capture hash, schema, attestation and qualification record is retained under
 Compatibility. ``checks`` keeps the flat boolean view (``finite``, ``mean_kl``,
 ``p95_kl``, ``p99_kl``, ``max_kl``, ``top1``, ``per_scope``,
 ``task_decision_proxy``) that ``mtp_paro_verifier_repeat_review`` reads. Its KL and
-``top1`` entries restate the 2026-08-16 mean/tail limits, not the binding 2.11
+``top1`` entries restate the 2026-08-16 mean/tail limits, not the archived 2.11
 ones, so they are kept only as that consumer's input: each value is an observed
 comparison on this sample, not a gate, and no admission follows from it.
 """
@@ -58,7 +57,7 @@ from scripts.mtp_paro_verifier_numerics import (
     _summary,
 )
 
-_BINDING_ENVELOPE = "current_sparse_moe_policy"
+_SPARSE_ENVELOPE = "current_sparse_moe_policy"
 _LEGACY_ENVELOPE = "legacy_mean_tail_kl_envelope"
 
 
@@ -120,7 +119,7 @@ def _source_execution_failures(source: Mapping[str, Any]) -> list[str]:
 
 
 def _sample_scope(*, prompts: int, rows: int) -> dict[str, Any]:
-    """What this pooled sample can and cannot decide (6.4)."""
+    """Explain the recorded scope of the historical comparison."""
 
     return {
         "prompts": int(prompts),
@@ -130,7 +129,7 @@ def _sample_scope(*, prompts: int, rows: int) -> dict[str, Any]:
         "control_scopes": [],
         "screen_to_full_ratio_interval": None,
         "continuous_gate_policy": (
-            "docs/EXECUTION-PROFILES.md 6.4 rules 1-3: median and p90 KL are "
+            "Retired protocol 6.4 rules 1-3: median and p90 KL are "
             "reported as observed sample values. Reading a pooled sample against a "
             "full-protocol limit needs a control scope with a known full-gate "
             "verdict in the same batch and a screen-to-full ratio interval; this "
@@ -138,7 +137,7 @@ def _sample_scope(*, prompts: int, rows: int) -> dict[str, Any]:
             "correction is applied."
         ),
         "rate_gate_policy": (
-            "docs/EXECUTION-PROFILES.md 6.4 rule 1: top-1 agreement and the "
+            "Retired protocol 6.4 rule 1: top-1 agreement and the "
             "flip-damage rate are rate gates. They are reported as counts with "
             "intervals and never as a pass/fail, at any row count."
         ),
@@ -167,7 +166,7 @@ def _qualification(
         "full_qualification": False,
         "policy_decision": "inconclusive",
         "automatic_admission": False,
-        "binding_envelope": _BINDING_ENVELOPE,
+        "binding_envelope": None,
         "scope": "b1_target_verifier_teacher_forced_review_matrix",
         "prompts": int(prompts),
         "rows": int(rows),
@@ -189,7 +188,7 @@ def _qualification(
             "serial-AR equality: the strict teacher here is a B1 verifier trajectory",
             (
                 "rate-gate decisions, which no reduced sample decides "
-                "(EXECUTION-PROFILES 6.4 rule 1)"
+                "(retired protocol 6.4 rule 1)"
             ),
         ],
         "full_qualification_requires": [
@@ -202,7 +201,7 @@ def _qualification(
             (
                 "the declared full protocol across the prompt suite, whose top-1 "
                 "and flip-damage rate gates a pooled screen cannot decide "
-                "(EXECUTION-PROFILES 6.4)"
+                "(retired protocol 6.4)"
             ),
             "B2/B3 captures through the public adapter",
         ],
@@ -219,7 +218,7 @@ def _checks(
     """The flat boolean view ``mtp_paro_verifier_repeat_review`` reads.
 
     The KL and top-1 entries compare the pooled sample against the 2026-08-16
-    mean/tail limits (``_THRESHOLDS``), not the binding 2.11 limits, because that
+    mean/tail limits (``_THRESHOLDS``), not the archived 2.11 limits, because that
     consumer indexes these keys by name. It is a view of this sample, not a gate:
     ``policy_decision`` stays ``inconclusive`` and nothing is admitted from it.
     """
@@ -331,10 +330,10 @@ def aggregate(paths: Sequence[Path]) -> dict[str, Any]:
     status = "failed" if (execution_failures or aggregation_failures) else "inconclusive"
 
     envelopes = {
-        _BINDING_ENVELOPE: _current_policy_envelope(rows),
+        _SPARSE_ENVELOPE: _current_policy_envelope(rows),
         _LEGACY_ENVELOPE: _legacy_envelope(summary, scopes=scopes),
     }
-    current = envelopes[_BINDING_ENVELOPE]
+    current = envelopes[_SPARSE_ENVELOPE]
     legacy = envelopes[_LEGACY_ENVELOPE]
     checks = _checks(
         summary,
@@ -404,7 +403,7 @@ def aggregate(paths: Sequence[Path]) -> dict[str, Any]:
         "scopes": scopes,
         "scope_failures": scope_failures,
         "scope_failures_note": (
-            "Binding scopes whose pooled sample top-1 missed the 6.1 floor. This "
+            "Scopes whose pooled sample top-1 missed the retired 6.1 floor. This "
             "is an observation on this sample, not a rate-gate decision."
         ),
         "envelopes": envelopes,
@@ -417,16 +416,13 @@ def aggregate(paths: Sequence[Path]) -> dict[str, Any]:
             ),
             "note": (
                 "Both envelopes are reported as observed sample comparisons and "
-                "neither decides admission or a rate gate. Where the 2026-08-16 "
-                "mean/tail sample exceeds a limit the binding 2.11 sample does not, "
-                "2.11 is the applicable envelope for this sparse top-k MoE model "
-                "class; the legacy numbers stay reported so saved rejections remain "
-                "readable."
+                "neither decides admission or a rate gate. Both sets of thresholds "
+                "are historical, including the one named current_sparse_moe_policy."
             ),
         },
         "checks": checks,
         "review": {
-            "binding_envelope": _BINDING_ENVELOPE,
+            "binding_envelope": None,
             "policy_decision": "inconclusive",
             "current_sample_limits_exceeded": current["sample_limits_exceeded"],
             "legacy_sample_limits_exceeded": legacy["sample_limits_exceeded"],

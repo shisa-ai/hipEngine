@@ -305,7 +305,8 @@ class _BlockDraft(FakeDraft):
     block_cost = 2.0
 
     @classmethod
-    def propose_together(cls, drafts, starts, mosts, policies):
+    def propose_together(cls, drafts, starts, hidden, mosts, policies):
+        assert len(hidden) == len(drafts)
         cls.passes.append((list(starts), list(mosts)))
         return [(tuple(start + 1 + i for i in range(most)), (0.5,) * most, 0.7) for start, most in zip(starts, mosts)]
 

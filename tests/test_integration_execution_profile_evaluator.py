@@ -604,7 +604,27 @@ def test_repeat_and_request_invariance_checks_are_logical_request_aligned() -> N
     assert self_comparison["comparisons"][0]["distinct_scenario"] is False
 
 
-def test_execution_profile_artifact_requires_all_production_gates() -> None:
+@pytest.mark.parametrize('arithmetic,expected', [('T0', 'failed'), ('T2', 'passed')])
+def test_teacher_screen_retains_exact_contract_only_when_declared(arithmetic, expected):
+    changed = _logits().copy()
+    changed[0, 1] += 8.0
+    isolation, controls = _alternate_capture(profile='production', scenario_id='neighbor', run_id='isolation')
+    artifact = build_execution_profile_artifact(
+        variant_manifest=_manifest('production'), strict_manifest=_manifest('strict'),
+        arithmetic_class=arithmetic, strict_capture=_capture(profile='strict', logits=changed),
+        candidate_capture=_capture(profile='production'), expected_controls=_controls(),
+        strict_expected_controls=_controls(),
+        repeat_captures=(_capture(profile='production', repeat_index=1),),
+        isolation_captures=(isolation,), comparison_expected_controls={'neighbor': controls},
+        task_results={'task': {'passed': True}},
+    )
+    assert not artifact['quality']['hard_gates_passed']
+    assert artifact['decision']['status'] == expected
+    assert not artifact['decision']['eligible_for_automatic_admission']
+    assert validate_execution_profile_artifact(artifact) == artifact
+
+
+def test_execution_profile_screen_requires_controls_and_tasks_but_never_admits() -> None:
     strict_expected = tuple(
         replace(control, graph_bucket=f"strict-{control.graph_bucket}")
         for control in _controls()
@@ -639,14 +659,25 @@ def test_execution_profile_artifact_requires_all_production_gates() -> None:
     assert artifact["execution_profile"] == "production"
     assert artifact["generated_id_equality"]["binding"] is False
     assert artifact["control_semantics"]["passed"] is True
-    assert artifact["quality"]["eligible_for_automatic_admission"] is True
+    assert artifact['schema_version'] == 2
+    assert artifact['quality']['eligible_for_automatic_admission'] is False
     assert artifact["decision"] == {
         "status": "passed",
-        "eligible_for_automatic_admission": True,
+        "eligible_for_automatic_admission": False,
         "binding_gates_passed": True,
     }
     assert validate_execution_profile_artifact(artifact) == artifact
     forged = json.loads(json.dumps(artifact))
+    forged['quality']['finite'] = False
+    with pytest.raises(ValueError, match='inconsistent with gate sections'):
+        validate_execution_profile_artifact(forged)
+    forged = json.loads(json.dumps(artifact))
+    forged['decision']['eligible_for_automatic_admission'] = True
+    with pytest.raises(ValueError, match='inconsistent with gate sections'):
+        validate_execution_profile_artifact(forged)
+    forged['schema_version'] = 1
+    forged['quality']['eligible_for_automatic_admission'] = True
+    assert validate_execution_profile_artifact(forged) == forged
     forged["quality"]["hard_gates_passed"] = False
     with pytest.raises(ValueError, match="inconsistent with gate sections"):
         validate_execution_profile_artifact(forged)

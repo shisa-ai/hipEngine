@@ -47,12 +47,6 @@ def _sigmoid(value: np.ndarray) -> np.ndarray:
     return np.float32(1.0) / (np.float32(1.0) + np.exp(-source))
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=-1, keepdims=True)
-    exp = np.exp(shifted)
-    return exp / np.sum(exp, axis=-1, keepdims=True)
-
-
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
 @pytest.mark.parametrize(
     ("rows", "live_counts"),
@@ -359,16 +353,5 @@ def _run_attention_gate(
     candidate = np.stack(candidate_rows)
     oracle = np.stack(oracle_rows)
     np.testing.assert_allclose(candidate, oracle, rtol=0.02, atol=0.004)
-    projection_rng = np.random.default_rng(0x38C2F17)
-    projection = projection_rng.normal(0.0, 0.02, size=(q_width, 257)).astype(np.float32)
-    candidate_logits = candidate @ projection
-    oracle_logits = oracle @ projection
-    candidate_probs = _softmax(candidate_logits)
-    oracle_probs = _softmax(oracle_logits)
-    kl = np.sum(
-        oracle_probs * np.log(np.maximum(oracle_probs, 1e-20) / np.maximum(candidate_probs, 1e-20)),
-        axis=-1,
-    )
-    top1 = np.mean(np.argmax(candidate_logits, axis=-1) == np.argmax(oracle_logits, axis=-1))
-    assert float(np.max(kl)) <= 0.05
-    assert float(top1) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(candidate, oracle, bound=8e-3)

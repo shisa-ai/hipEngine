@@ -58,6 +58,7 @@ PROVIDERS = (
     ("qwen35_gguf_dspine", "Qwen35DSpineTextProvider"),
     ("laguna_dflash", "LagunaDFlashTextProvider"),
     ("muse_glimmer_dflash", "MuseGlimmerDFlashTextProvider"),
+    ("muse_glimmer_solospec", "MuseGlimmerSoloSpecTextProvider"),
     ("muse_fractional_q4", "FractionalProvider"),
     ("gemma4_mtp", "Gemma4MTPTextProvider"),
     ("inkling2_dspark", "Inkling2DSparkProvider"),

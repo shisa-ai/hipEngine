@@ -82,12 +82,10 @@ The remaining work is not all “tuning,” however. Keep these scopes distinct:
   boundaries, and explicit gfx1151 deferral. Evidence:
   [`gfx1100 completion audit`](../../benchmarks/results/2026-08-22-gfx1100-core-main-merge-complete.json).
 
-Open optional or backend-specific capabilities stay default-off, explicit, or
-fail-closed. They do not justify withholding the working common architecture
-from integration. Current local `main` has no `origin/main` divergence or
-tracked dirt; it can be fast-forward pushed after the normal remote/CI review.
-Do not rewrite the closure history merely to separate later gfx1151 commits:
-the commit order already records gfx1100 closure before the independent pass.
+At closure, several optional routes still had unmet preconditions. Enable
+working capabilities by default wherever supported. Name the concrete blocker
+and clearing check for any disabled path. A missing benchmark is not a blocker.
+Apply [execution profiles](../EXECUTION-PROFILES.md) to arithmetic changes.
 
 ### Merge boundary and post-merge handoff
 

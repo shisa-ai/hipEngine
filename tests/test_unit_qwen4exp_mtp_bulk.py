@@ -154,13 +154,13 @@ def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch, mat
     from hipengine.runtime import qwen4_exp_mtp_prefill as module
 
     workspace = object.__new__(module.Qwen4ExpMTPPrefillWorkspace)
-    workspace.closed, workspace.rows, workspace.runtime = False, 64, object()
+    workspace.closed, workspace.rows, workspace.runtime, workspace.wide = False, 64, object(), None
     workspace.buffers = {name: NS(ptr=128) for name in (
         'tokens', 'hidden', 'indices', 'embedding', 'normalized', 'fused', 'residual')}
     workspace.gr = object()
     weight = NS(spec=NS(quant_key='test'), allocation=lambda _: NS(tensor=NS(ptr=1)))
     gr = NS(norm_weight_ptr=1, down=weight, up=weight, inject=weight)
-    workspace.owner = NS(mtp_eh_prefill=matrix,
+    workspace.owner = NS(mtp_eh_prefill=matrix, prompt_target=None,
                          config=NS(hidden_size=4, residual_width=16, residual_branch_count=4,
                                    residual_low_rank=2, vocab_size=10, attention_rms_epsilon=1e-6),
                          position=0, index=NS(count=0), max_sequence_length=64, backend='test',
@@ -190,12 +190,81 @@ def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch, mat
         assert kwargs['reference_rows'] == 4
 
 
+def test_drafts_of_several_requests_share_one_prompt_workspace(monkeypatch):
+    from types import SimpleNamespace as NS
+    from hipengine.runtime import qwen4_exp_mtp, qwen4_exp_mtp_prefill
+
+    made, closed = [], []
+    monkeypatch.setattr(qwen4_exp_mtp_prefill, "Qwen4ExpMTPPrefillWorkspace",
+                        lambda owner: made.append(owner) or NS(close=lambda: closed.append(owner)))
+
+    def draft(lender):
+        one = object.__new__(qwen4_exp_mtp.Qwen4ExpGGUFMTPDraftRunner)
+        one._lender, one._prefill_workspace, one.closed = lender, None, False
+        return one
+
+    first = draft(None)
+    second, third = draft(first), draft(first)
+    assert second._prompt_workspace() is third._prompt_workspace() is first._prompt_workspace()
+    assert all(one._prompt_workspace().owner is one for one in (third, second, first))
+    assert made == [first]
+    second.close()
+    assert not closed and first._prompt_workspace() is third._prompt_workspace()
+    first.close()
+    assert closed == [first]
+
+
+@pytest.mark.parametrize("rows,wide", [(39, False), (40, True), (512, True)])
+def test_a_long_tile_runs_in_the_kernels_of_the_target_s_prompts(monkeypatch, rows, wide):
+    import contextlib
+    from types import SimpleNamespace as NS
+    from hipengine.runtime import qwen4_exp_mtp_prefill as module
+
+    calls, noop = [], lambda *args, **kwargs: None
+    workspace = object.__new__(module.Qwen4ExpMTPPrefillWorkspace)
+    workspace.closed, workspace.rows, workspace.runtime, workspace.append_calls = False, 1024, object(), 0
+    workspace.buffers = {name: NS(ptr=at) for at, name in enumerate((
+        'tokens', 'hidden', 'indices', 'embedding', 'normalized', 'fused', 'residual', 'projected'), 1)}
+    workspace.gr = workspace.qsa = workspace.metadata = None
+    workspace.wide = lambda x, w, y, *shape, **kw: calls.append(("wide", x, y, *shape))
+    weight = NS(spec=NS(quant_key='test'), allocation=lambda _: NS(tensor=NS(ptr=77)))
+    target = NS(gr_wide=True)
+    config = NS(hidden_size=4, residual_width=16, residual_branch_count=4, residual_low_rank=2, vocab_size=10,
+                attention_rms_epsilon=1e-6, attention_head_count=1, attention_kv_head_count=1, attention_key_length=2,
+                rope_dimension_count=2, rope_freq_base=1.0, indexer_head_count=1, indexer_key_length=2)
+    owner = NS(mtp_eh_prefill=True, prompt_target=target, config=config, position=0, index=NS(count=0), attention=None,
+               max_sequence_length=2048, backend='test', resident=NS(weight=lambda _: weight),
+               binding=NS(attention_gr=NS(norm_weight_ptr=1, down=weight, up=weight), mixer=None))
+    workspace.owner = owner
+    monkeypatch.setattr(module, 'resolve', lambda **kwargs: noop)
+    for name in ('copy_host_array_to_device', 'gguf_rmsnorm_bf16_f32_weight', 'qwen4_exp_gather_bf16_lanes',
+                 'bf16_to_fp16', 'f32_to_bf16'):
+        monkeypatch.setattr(module, name, noop)
+    monkeypatch.setattr(module, 'launch_gguf_linear', lambda *a, **kw: calls.append(("matrix", a[3])))
+
+    @contextlib.contextmanager
+    def kernels(whose, count):
+        assert whose is target and count == rows
+        calls.append("in")
+        yield
+        calls.append("out")
+
+    monkeypatch.setattr(module, 'prompt_piece_kernels', kernels)
+    monkeypatch.setattr(module, 'run_qwen4_exp_gr_read', lambda *a, **kw: calls.append(
+        ("mixer", kw['decode_rows'], kw['gr_wide'])) or NS(mixed=NS(ptr=5)))
+    monkeypatch.setattr(module, 'run_qwen4_exp_qsa_prefill_token_mixer', lambda *a, **kw: calls.append(
+        ("kv", kw['cache_only'], kw['prefill_cache_only'])))
+    workspace.append([1] * rows, np.zeros((rows, 16)))
+    assert calls == ([("wide", 6, 8, rows * 4, 8, 4), "in", ("mixer", False, True), ("kv", True, True), "out"] if wide
+                     else [("matrix", rows * 4), ("mixer", True, False), ("kv", True, False)])
+
+
 def test_workspace_allocation_failure_releases_owned_buffers(monkeypatch):
     from types import SimpleNamespace as NS
     from hipengine.core.memory import DeviceBuffer
     from hipengine.runtime import qwen4_exp_mtp_prefill as module
     allocated, freed, closed = [], [], []
-    owner = NS(runtime=object(), max_sequence_length=128, config=NS(
+    owner = NS(runtime=object(), max_sequence_length=128, prompt_target=None, config=NS(
         hidden_size=4, residual_branch_count=2, residual_width=8, residual_low_rank=2,
         attention_head_count=2, attention_kv_head_count=1, attention_key_length=2,
         indexer_head_count=1, indexer_key_length=2))
@@ -218,7 +287,8 @@ def test_workspace_allocation_failure_releases_owned_buffers(monkeypatch):
     assert closed == ["gr"]
 
 
-def test_public_submission_consumes_device_rows_once(monkeypatch):
+@pytest.mark.parametrize("reads_hidden", [True, False])
+def test_public_submission_consumes_device_rows_once(monkeypatch, reads_hidden):
     from types import SimpleNamespace as NS
     from tests.test_unit_qwen4exp_mtp_submission import _driver, _request, _finish
 
@@ -226,15 +296,18 @@ def test_public_submission_consumes_device_rows_once(monkeypatch):
     select_request_owned_c1(monkeypatch)
     driver, target, draft = _driver()
     draft._prefill_workspace = NS(append_calls=0)
-    original = target.prefill_append
+    draft.reads_hidden = reads_hidden
+    original, calls, stands = target.prefill_append, [], []
 
-    def consume(tokens, buffer, **kw):
+    def consume(tokens, buffer, *, stands_at, **kw):
+        stands.append(stands_at)
         draft.prime_prompt_chunk(tokens, None, **kw)
         draft._prefill_workspace.append_calls += 1
         return target._hidden(tokens[-1])
 
     def prefill(tokens, **kw):
-        result = original(tokens, **kw)
+        calls.append((kw["capture_hidden_seeds"], kw["final_chunk"]))
+        result = original(tokens, **{**kw, "capture_hidden_seeds": True})
         seed = kw["hidden_seed_consumer"](tokens, NS(ptr=100, nbytes=len(tokens) * 4))
         result.hidden_seeds, result.hidden_seed = seed[None, :], seed
         return result
@@ -245,6 +318,10 @@ def test_public_submission_consumes_device_rows_once(monkeypatch):
         submission = driver.submit_speculative_detailed(_request())
         output, _ = _finish(driver, submission)
         assert [tokens for tokens, _ in draft.chunks] == [(1, 2), (3, 4)]
+        # Nothing of this prompt is stored, so the context is used at its end only.
+        assert stands == [4, 4]
+        # A drafter that reads taps leaves the target free to skip the last layer's output before the end.
+        assert calls == ([(True, True)] * 2 if reads_hidden else [(False, False), (False, True)])
         assert output.telemetry.diagnostics["mtp_prefill"] == {"device_hidden_rows": 4, "cache_tiles": 2}
     finally:
         driver.close()

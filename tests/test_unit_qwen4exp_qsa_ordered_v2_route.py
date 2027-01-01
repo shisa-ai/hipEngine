@@ -294,14 +294,14 @@ def _layer_weights():
 def _gr_read(*args, **kwargs):
     return SimpleNamespace(normalized=None, gate=None,
                            mixed=SimpleNamespace(ptr=11),
-                           inject_logits=SimpleNamespace(ptr=12))
+                           inject_logits=SimpleNamespace(ptr=12), write_held=False, halves_only=False)
 
 
 def _stub_common(monkeypatch):
     monkeypatch.setattr(runner, "run_qwen4_exp_gr_read", _gr_read)
     monkeypatch.setattr(
         runner, "run_qwen4_exp_moe",
-        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14)))
+        lambda *a, **k: SimpleNamespace(output=SimpleNamespace(ptr=14), experts=None))
     monkeypatch.setattr(runner, "_qwen4_exp_gr_pending_write", lambda *a, **k: None)
     monkeypatch.setattr(runner, "qwen4_exp_gr_write_bf16_f32", lambda *a, **k: None)
     monkeypatch.setattr(runner, "qwen4_exp_gr_write_bf16_bf16", lambda *a, **k: None)

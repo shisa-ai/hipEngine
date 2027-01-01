@@ -16,7 +16,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 REGISTER_TILES_VARIANT = "f16_register_tiles_f32_out"
 CONVOLVE_VARIANT = "f16_register_tiles_convolve_f32_out"
-LEAST_ROWS = 96
+LEAST_ROWS = 40  # Below it the kernels that read each weight block once are faster. 64 tokens: 84 against 96 ms.
 WIDEST_REGISTER_K = 2560
 _P, _I = ctypes.c_void_p, ctypes.c_int
 
@@ -33,23 +33,26 @@ def supports(rows: int, in_features: int, out_features: int) -> bool:
 
 def gguf_q8_0_register_tiles(
     x_ptr: int, weight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int, *,
-    stream: int = 0, library=None, runtime=None,
+    x_stride: int = 0, stream: int = 0, library=None, runtime=None,
 ) -> None:
-    """``out[rows, out_features] = x @ weight.T`` for FP16 rows and a raw Q8_0 weight of ``out_features`` rows."""
+    """``out[rows, out_features] = x @ weight.T`` for FP16 rows and a raw Q8_0 weight of ``out_features`` rows.
+
+    The rows of ``x`` are ``x_stride`` values apart, by default as many as they have.
+    """
 
     if not supports(rows, in_features, out_features):
         raise ValueError(f"no register tiles for {rows} rows of {in_features} to {out_features}")
     launch_census.record_launch("gguf_q8_0", REGISTER_TILES_VARIANT, rows, in_features, out_features)
     name = "register" if in_features <= WIDEST_REGISTER_K else "staged"
     fn = signed_kernel_fn(library or _library(), f"hipengine_gguf_q8_0_{name}_tiles",
-                          (_P,) * 3 + (_I,) * 3 + (_P,), _I)
+                          (_P,) * 3 + (_I,) * 4 + (_P,), _I)
     (runtime or get_hip_runtime()).check(int(fn(
-        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, stream)))
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, x_stride or in_features, stream)))
 
 
 def gguf_q8_0_register_tiles_convolve(
     x_ptr: int, weight_ptr: int, taps_ptr: int, history_ptr: int, raw_ptr: int, out_ptr: int, rows: int,
-    in_features: int, out_features: int, *, stream: int = 0, library=None, runtime=None,
+    in_features: int, out_features: int, *, x_stride: int = 0, stream: int = 0, library=None, runtime=None,
 ) -> None:
     """The product, then each output feature's four-tap convolution over the rows and its SiLU, to ``out``.
 
@@ -62,9 +65,10 @@ def gguf_q8_0_register_tiles_convolve(
         raise ValueError(f"no register tiles for {rows} rows of {in_features} to {out_features}")
     launch_census.record_launch("gguf_q8_0", CONVOLVE_VARIANT, rows, in_features, out_features)
     fn = signed_kernel_fn(library or _library(), "hipengine_gguf_q8_0_register_tiles_convolve",
-                          (_P,) * 6 + (_I,) * 3 + (_P,), _I)
+                          (_P,) * 6 + (_I,) * 4 + (_P,), _I)
     (runtime or get_hip_runtime()).check(int(fn(
-        x_ptr, weight_ptr, taps_ptr, history_ptr, raw_ptr, out_ptr, rows, in_features, out_features, stream)))
+        x_ptr, weight_ptr, taps_ptr, history_ptr, raw_ptr, out_ptr, rows, in_features, out_features,
+        x_stride or in_features, stream)))
 
 
 def register_gguf_q8_0_register_tiles(*, replace: bool = True) -> None:

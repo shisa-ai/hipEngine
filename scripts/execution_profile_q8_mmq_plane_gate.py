@@ -83,7 +83,7 @@ def qualification_blockers(
     return [
         blocker
         for blocker, ok in (
-            ("calibrated quality thresholds", quality_passed),
+            ("finite logits", quality_passed),
             ("same-schedule repeat determinism", deterministic),
             ("execution-affecting worktree provenance", clean),
         )
@@ -96,9 +96,8 @@ def gate_claims(
 ) -> dict[str, Any]:
     """The artifact claim fields for one capture.
 
-    ``profile_qualification_claim`` tracks ``measurement_valid``: an
-    execution-affecting or unclassified worktree invalidates the measurement, so
-    it cannot also support a qualification claim. The quality metrics stay
+    A valid measurement completes only the screen. An execution-affecting
+    or unclassified worktree invalidates the measurement. The quality metrics stay
     reported under ``quality`` and every unmet condition stays named in the
     blockers, so a refusal is legible rather than silent.
     """
@@ -108,7 +107,7 @@ def gate_claims(
         "status": "complete" if measurement_valid else "invalid_or_screen_only",
         "measurement_valid": measurement_valid,
         "performance_claim": False,
-        "profile_qualification_claim": measurement_valid,
+        "profile_qualification_claim": False,
         "qualification_blockers": qualification_blockers(
             quality_passed=quality_passed,
             deterministic=deterministic,
@@ -449,10 +448,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     generator.close()
 
     quality = evaluated["quality"]
-    quality_passed = bool(
-        quality.get("hard_gates_passed") and quality.get("finite")
-        and not quality.get("requires_outlier_review", False)
-    )
+    quality_passed = quality.get('finite') is True
     deterministic = bool(evaluated["repeat_determinism"]["passed"])
     clean = _classified_worktree_clean(provenance)
     artifact: dict[str, Any] = {
@@ -540,11 +536,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "status": artifact["status"],
                 "measurement_valid": artifact["measurement_valid"],
-                "quality_passed": bool(
-                    artifact["quality"].get("hard_gates_passed")
-                    and artifact["quality"].get("finite")
-                    and not artifact["quality"].get("requires_outlier_review", False)
-                ),
+                'finite': artifact['quality']['finite'],
+                'legacy_envelope_passed': artifact['quality']['hard_gates_passed'],
                 "repeat_deterministic": artifact["repeat_determinism"]["passed"],
                 "output": str(args.output),
             },

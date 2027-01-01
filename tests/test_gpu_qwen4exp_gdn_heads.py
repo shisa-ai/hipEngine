@@ -35,10 +35,11 @@ def _operands(rng, rows, v_heads):
     return [part.astype(np.float32) for part in host], rng.normal(0, 0.01, (v_heads, DIM, DIM)).astype(np.float32)
 
 
-def _run(host, state, pieces, *, full=True, half=True):
+def _run(host, state, pieces, *, full=True, half=True, pad=0):
     runtime, rows, v_heads = get_hip_runtime(), len(host[0]), host[2].shape[1]
     width, guard = v_heads * DIM, 64
-    out, small = np.full(rows * width + guard, 7, np.float32), np.full(rows * width + guard, 7, np.float16)
+    stride = width + pad
+    out, small = np.full(rows * width + guard, 7, np.float32), np.full(rows * stride + guard, 7, np.float16)
     arrays = [*host, state, out, small]
     buffers = [malloc(array.nbytes, runtime=runtime) for array in arrays]
     try:
@@ -49,8 +50,8 @@ def _run(host, state, pieces, *, full=True, half=True):
             moving = [buffer.ptr + first * array[0].nbytes for buffer, array in zip(buffers[:4], host[:4], strict=True)]
             qwen4_exp_gdn_heads_prefill(
                 *moving, *(buffer.ptr for buffer in buffers[4:8]), buffers[8].ptr + first * width * 4 if full else 0,
-                count, K_HEADS, v_heads, DIM, DIM, core_f16_ptr=buffers[9].ptr + first * width * 2 if half else 0,
-                runtime=runtime)
+                count, K_HEADS, v_heads, DIM, DIM, core_f16_ptr=buffers[9].ptr + first * stride * 2 if half else 0,
+                f16_stride=stride, runtime=runtime)
             first += count
         assert first == rows
         runtime.device_synchronize()
@@ -58,7 +59,9 @@ def _run(host, state, pieces, *, full=True, half=True):
         for array, buffer in zip(got, buffers[7:], strict=True):
             copy_device_to_host(host_array_ptr(array), buffer, runtime=runtime)
         assert (got[1][-guard:] == 7).all() and (got[2][-guard:] == 7).all(), "wrote past the rows"
-        return got[1][:-guard].reshape(rows, width), got[2][:-guard].reshape(rows, width), got[0]
+        small = got[2][:-guard].reshape(rows, stride)
+        assert (small[:, width:] == 7).all(), "wrote into the padding"
+        return got[1][:-guard].reshape(rows, width), small[:, :width], got[0]
     finally:
         for buffer in buffers:
             free(buffer, runtime=runtime)
@@ -85,7 +88,7 @@ def test_either_output_may_be_left_out():
     only_out, untouched, state_out = _run(host, state, [21], half=False)
     np.testing.assert_array_equal(only_out, out)
     assert (untouched == 7).all()
-    untouched, only_half, state_half = _run(host, state, [21], full=False)
+    untouched, only_half, state_half = _run(host, state, [8, 13], full=False, pad=64)
     np.testing.assert_array_equal(only_half, half)
     assert (untouched == 7).all()
     np.testing.assert_array_equal(state_out, after)

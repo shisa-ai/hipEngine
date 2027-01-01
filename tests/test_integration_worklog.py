@@ -267,7 +267,7 @@ def test_default_render_excludes_legacy_and_full_render_includes_it(tmp_path: Pa
         ),
         (lambda text: text.replace("schema: 1", "schema: 2"), "unsupported schema"),
         (
-            lambda text: text.replace("2026", "not-a-year", 1),
+            lambda text: re.sub(r"(?m)^timestamp: \d{4}-", "timestamp: not-a-year-", text, count=1),
             "timestamp",
         ),
         (lambda text: text.replace("base_commit: ", "base_commit: bad", 1), "base_commit"),

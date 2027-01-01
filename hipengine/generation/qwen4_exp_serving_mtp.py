@@ -14,7 +14,7 @@ from hipengine.generation.qwen4_exp_mtp import CHAIN_POLICY
 from hipengine.generation.qwen4_exp_request_drafts import LONGEST_COPY, RequestDrafts
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
-from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
+from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner, follow_target_plan
 from hipengine.speculative import (
     AcceptResult, ProviderAttachment, ProviderCatchupMode, SpecCycleResult,
     SpecCycleStage, SpecCycleTransaction, SpecTransactionMode, SpeculativeCapability,
@@ -42,6 +42,13 @@ class Qwen4ExpServingMTP:
         if not self._all_drafts:
             self._all_drafts.append(provider.draft)
             self._available_drafts.append(provider.draft)
+            share = getattr(provider.draft, "share_slots", None)
+            if callable(share):
+                try:
+                    share(self.capacity)
+                except Exception as error:
+                    if not is_out_of_memory(error):
+                        raise
         # One for every request that may run. A request in the batch keeps its draft until it ends.
         while len(self._all_drafts) < self.capacity:
             try:
@@ -58,11 +65,23 @@ class Qwen4ExpServingMTP:
                 checkpoint = target.begin_device_transaction(reuse_snapshot=True)
                 target.commit_device_transaction(checkpoint)
                 self._mtp_snapshot_ready.add(id(target))
-                # A recording belongs to one runner and one draft. Only a lone slot
-                # always pairs the same two.
-                record = getattr(provider, "record_widths", None)
-                if callable(record) and len(self._all_runners) == len(self._all_drafts) == 1:
-                    record(target, self._all_drafts[0])
+
+    def _record_passes(self):
+        """Record what every request runs, before the first one comes."""
+
+        provider, batch = self.generator._speculative_provider, self._ar_batch
+        drafts = self._all_drafts
+        if batch is not None:
+            most = getattr(provider, "max_drafts", 0) if batch.checks_drafts else 0
+            record = getattr(batch.runner, "record_lone_request", None)
+            if callable(record):
+                record(range(1, most + 2) if most else (), taps=getattr(drafts[0], "taps", None) or () if drafts else ())
+        if provider is not None and not (batch is not None and batch.checks_drafts):
+            # Here a recording belongs to one runner and one draft. Only a lone slot
+            # always pairs the same two.
+            record = getattr(provider, "record_widths", None)
+            if callable(record) and len(self._all_runners) == len(drafts) == 1:
+                record(self._all_runners[0], drafts[0])
 
     def _new_draft(self, provider):
         if callable(getattr(provider, 'new_draft', None)):
@@ -70,18 +89,9 @@ class Qwen4ExpServingMTP:
         draft = Qwen4ExpGGUFMTPDraftRunner(
             provider._resident, target_config=self.generator.runner.config,
             max_sequence_length=self.generator.runner.max_sequence_length,
-            backend=self.generator.backend, runtime=self.generator.runner.runtime,
+            backend=self.generator.backend, runtime=self.generator.runner.runtime, lender=provider.draft,
         )
-        # Mirror the target runner's plan-published ordered decode
-        # prerequisite and ordered-v2 decision; the draft is a c1 H256
-        # decode consumer of the same plan.
-        draft.mtp_eh_prefill = bool(getattr(self.generator, 'mtp_eh_prefill', False))
-        draft.qsa_ordered_decode = bool(
-            getattr(self.generator.runner, "qsa_ordered_decode", False)
-        )
-        draft.qsa_ordered_decode_v2 = bool(
-            getattr(self.generator.runner, "qsa_ordered_decode_v2", False)
-        )
+        follow_target_plan(draft, self.generator)
         return draft
 
     def bind_request_lifetime(self, request_ids, original_request):
@@ -273,11 +283,11 @@ class Qwen4ExpServingMTP:
             if callable(begin):
                 begin(row.draft)
 
-    def _consume_mtp_hidden(self, row, tokens, buffer):
+    def _consume_mtp_hidden(self, row, tokens, buffer, *, stands_at=None):
         before = getattr(row.draft._prefill_workspace, "append_calls", 0)
         row.previous_hidden = row.draft.prime_prompt_device_chunk(
             tokens, buffer, previous_hidden=row.previous_hidden,
-            check_cancelled=lambda: self._check_request_live(row),
+            check_cancelled=lambda: self._check_request_live(row), stands_at=stands_at,
         )
         row.mtp_prefill_device_rows += len(tokens)
         row.mtp_prefill_cache_tiles += getattr(row.draft._prefill_workspace, "append_calls", 0) - before

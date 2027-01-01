@@ -231,17 +231,6 @@ def test_compact_wave32_is_field_bit_exact_and_passes_cpu_gate(
         routed_scaling_factor=_SCALE,
     )
     np.testing.assert_array_equal(actual[2], cpu.selected_experts[0])
-    top1_agreement = float(actual[2][0] == cpu.selected_experts[0, 0])
-    candidate_distribution = actual[0].astype(np.float64)
-    cpu_distribution = cpu.routing_scores[0].astype(np.float64)
-    candidate_distribution /= candidate_distribution.sum()
-    cpu_distribution /= cpu_distribution.sum()
-    nonzero = candidate_distribution > 0.0
-    kl = float(
-        np.sum(
-            candidate_distribution[nonzero]
-            * np.log(candidate_distribution[nonzero] / cpu_distribution[nonzero])
-        )
-    )
-    assert kl <= 0.05
-    assert top1_agreement >= 0.90
+    # Normalizing both sides would hide errors in the scale of the scores.
+    assert np.isfinite(actual[0]).all()
+    np.testing.assert_allclose(actual[0], cpu.routing_scores[0], rtol=1e-5, atol=1e-7)

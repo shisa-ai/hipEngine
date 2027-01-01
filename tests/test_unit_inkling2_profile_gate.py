@@ -65,7 +65,7 @@ def _compare(requests, teacher, candidate, trajectories, **overrides):
     return expected, actual, compare_control_records(expected, actual, **overrides.get("compare", {}))
 
 
-def test_section_211_verdict_passes_at_rounding_scale_and_bounds_each_bar():
+def test_archived_diagnostics_report_global_and_category_misses():
     rows = 400
     kl = np.full(rows, 1e-5)
     kl[-12:] = 0.2  # 3% of rows over the damage line: allowed globally
@@ -73,16 +73,18 @@ def test_section_211_verdict_passes_at_rounding_scale_and_bounds_each_bar():
     top1[-12:] = False
     categories = ["x"] * 300 + ["y"] * 100
     verdict = gate.section_211_verdict(kl, top1, categories)
-    assert verdict["global"]["passed"] and verdict["global"]["flip_damage_rate"] == pytest.approx(0.03)
+    assert not verdict['global']['legacy_failures']
+    assert verdict['global']['flip_damage_rate'] == pytest.approx(0.03)
     assert verdict["global"]["top1_agreement"] == pytest.approx(0.97)
     # The same damaged rows all sit in the 100-row category: its p90, its 12% damage rate and
-    # its 88% top-1 are all over the category bars, so the packet still fails.
-    assert not verdict["passed"] and verdict["failed_categories"] == ["y"]
-    assert verdict["by_category"]["y"]["failed"] == ["kl_p90", "flip_damage_rate", "top1_rate"]
-    assert verdict["by_category"]["x"]["passed"]
+    # its 88% top-1 missed the archived category bars, not a current gate.
+    assert verdict['diagnostic_only'] and 'passed' not in verdict
+    assert verdict['legacy_failed_categories'] == ['y']
+    assert verdict['by_category']['y']['legacy_failures'] == ['kl_p90', 'flip_damage_rate', 'top1_rate']
+    assert not verdict['by_category']['x']['legacy_failures']
     # Spread over two 200-row categories the same rows stay inside every category bar.
     spread = gate.section_211_verdict(kl, top1, ["x"] * 200 + ["y"] * 200)
-    assert spread["global"]["flip_damage_rate"] == pytest.approx(0.03) and spread["passed"]
+    assert spread['global']['flip_damage_rate'] == pytest.approx(0.03) and not spread['legacy_failed_categories']
 
 
 @pytest.mark.parametrize(
@@ -94,9 +96,28 @@ def test_section_211_verdict_passes_at_rounding_scale_and_bounds_each_bar():
         (np.full(100, 1e-6), np.r_[np.ones(95, dtype=bool), np.zeros(5, dtype=bool)], ["top1_rate"]),
     ],
 )
-def test_section_211_verdict_fails_the_bar_it_exceeds(kl, top1, failed):
-    verdict = gate.section_211_verdict(kl, top1, ["c"] * 100)
-    assert verdict["global"]["failed"] == failed and not verdict["passed"]
+def test_drift_never_changes_screen_exit_or_qualifies(kl, top1, failed, monkeypatch, tmp_path):
+    verdict = gate.section_211_verdict(kl, top1, ['c'] * 100)
+    assert verdict['global']['legacy_failures'] == failed
+    ok = {'passed': True}
+    result = gate.profile_screen(verdict, ok, ok, ok, ok, ok, ok)
+    assert result['diagnostic_only'] and result['capture_valid']
+    assert not result['promotion_qualified'] and 'quality_section_2_11' not in result['gates']
+    # The archived category limits were looser than global for top-1 and damage.
+    expected = ['c'] if failed[0] in ('kl_median', 'kl_p90') else []
+    assert result['quality']['section_2_11']['legacy_failed_categories'] == expected
+    result.update(measurement_valid=True, task_quality=dict(strict_correct=1, candidate_correct=1,
+                                                           cases=1, regressed_cases=[]))
+    monkeypatch.setattr(gate, 'run', lambda *a, **kw: result)
+    assert gate.main(['unused', '--candidate', 'fast', '--json', str(tmp_path / 'screen.json')]) == 3
+
+
+@pytest.mark.parametrize('broken', range(6))
+def test_inkling_screen_still_fails_broken_checks(broken):
+    diagnostic = gate.section_211_verdict([0.0], [True], ['code'])
+    result = gate.profile_screen(diagnostic, *[{'passed': i != broken} for i in range(6)])
+    assert result['status'] == 'failed' and not result['decision']['passed']
+    assert not result['promotion_qualified']
 
 
 def test_section_211_verdict_rejects_misaligned_or_nonfinite_input():

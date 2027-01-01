@@ -39,7 +39,8 @@ benchmark report do that.
 The page has been reviewed by the lead line by line. Treat it as finished, not
 as a draft to improve.
 
-Edit `README.md` only when the lead asks for a specific README change. Not as a
+Outside the two routine scopes below, edit `README.md` only on a specific
+request from the lead. Never as a
 side effect of a refactor, a doc sync, or a test fix. Do not reword prose you
 find awkward. If something on the page looks wrong, say so in one line in your
 report and leave the file alone.
@@ -156,7 +157,8 @@ Never hand-edit the block in `README.md`.
 
 ## Self-check before committing a README change
 
-1. Did the lead ask for this specific change? If not, revert it.
+1. Is the change within a specific lead request or the assigned routine scope
+   in Rule 0? Remove any edits of yours outside that scope.
 2. Does each new line pass the stranger test?
 3. Is every number in a table, with no provenance attached?
 4. Does each caveat change a reader's decision?

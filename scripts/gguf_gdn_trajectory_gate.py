@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Gate a GGUF GDN prefill candidate on natural trajectories and decode wall."""
+"""Reproduce the historical GGUF GDN trajectory and decode comparison.
+
+The verdict combines exact tokens, old logit limits and decode time. Inspect
+those separately; a drift miss is not a production quality decision.
+"""
 
 from __future__ import annotations
 

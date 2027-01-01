@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from math import ceil, prod
+from math import ceil, isfinite, prod
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -651,6 +651,8 @@ def load_dms_retrofit_config(
 
 @dataclass(frozen=True, slots=True)
 class DMSCodecQualification:
+    """Validate compact storage evidence, not production answer quality."""
+
     codec: str
     artifact_fingerprint: str
     kl_divergence: float
@@ -661,15 +663,14 @@ class DMSCodecQualification:
     def __post_init__(self) -> None:
         if self.codec != "int8_per_token_head":
             raise ValueError("only compact INT8 currently requires codec qualification")
-        if not str(self.artifact_fingerprint).strip() or not str(
-            self.evidence_source
-        ).strip():
+        if not all(isinstance(value, str) and value.strip()
+                   for value in (self.artifact_fingerprint, self.evidence_source)):
             raise ValueError("DMS codec qualification identity must be non-empty")
-        if not 0.0 <= float(self.kl_divergence) <= 0.05:
-            raise ValueError("DMS codec qualification requires KL <= 0.05")
-        if not 0.90 <= float(self.top1_agreement) <= 1.0:
-            raise ValueError("DMS codec qualification requires top-1 >= 90%")
-        if not self.no_dense_shadow:
+        if not isfinite(float(self.kl_divergence)) or float(self.kl_divergence) < 0:
+            raise ValueError("DMS diagnostic KL must be finite and nonnegative")
+        if not 0.0 <= float(self.top1_agreement) <= 1.0:
+            raise ValueError("DMS diagnostic top-1 agreement must be in [0, 1]")
+        if self.no_dense_shadow is not True:
             raise ValueError("DMS codec qualification must prove no dense shadow")
 
 

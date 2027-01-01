@@ -75,7 +75,7 @@ def validate_quality_artifact(
         not isinstance(protocol, Mapping)
         or protocol.get("complete_prompt_and_heldout_suite") is not True
         or not isinstance(quality, Mapping)
-        or quality.get("hard_gates_passed") is not True
+        or quality.get('finite') is not True
         or not isinstance(repeats, Mapping)
         or repeats.get("passed") is not True
         or not isinstance(route, Mapping)
@@ -208,7 +208,7 @@ def revalidate_generated_id_policy(
         "binding": False,
         "reason": (
             "production-profile free-running equality is diagnostic; "
-            "strict-teacher full logits are the binding quality comparison"
+            "strict-teacher metrics do not establish production quality"
         ),
         "all_trajectories_exact": all(
             value["all_trajectories_exact"] for value in summary.values()
@@ -465,7 +465,7 @@ def _run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
             "binding": False,
             "reason": (
                 "production-profile free-running equality is diagnostic; "
-                "strict-teacher full logits are the binding quality comparison"
+                "strict-teacher metrics do not establish production quality"
             ),
             "all_trajectories_exact": all(
                 value["all_trajectories_exact"] for value in summary.values()

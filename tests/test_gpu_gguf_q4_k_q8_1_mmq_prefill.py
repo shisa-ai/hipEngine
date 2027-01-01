@@ -24,8 +24,7 @@ Activations are packed by the existing gguf_q8_1_mmq_ds4_pack_bf16 (one
 residual pass: per-32 fp16 scale = maxabs/127 and fp16 sum = raw f32 sum;
 the -dmin*min correction consumes the raw sum because x = scale*q8 exactly
 up to quantization error). Both classes are additionally checked against a
-CPU DS4+MMQ oracle and the outer KL <= 0.05 / top-1 >= 0.90 floor versus
-the exact-weight reference.
+float64 CPU DS4+MMQ oracle, including the stored sum correction.
 """
 from __future__ import annotations
 
@@ -52,13 +51,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_q8_1_mmq_prefill import (
     gguf_q4_k_q8_1_wmma32_ctl_dense_bf16_f32_out,
     gguf_q4_k_q8_1_wmma32_vdr_dense_bf16_f32_out,
 )
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _exact_oracle,
-    _softmax_kl,
-    _top1,
     _weights,
 )
 
@@ -278,21 +275,23 @@ def test_ctl_vdr_bit_identical_per_class(
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize(
-    "in_features,out_features,rows",
+    "in_features,out_features,rows,seed",
     [
-        (512, 256, 16),
-        (1024, 512, 33),
+        (512, 256, 16, 0x6A342100 + 512 + 16),
+        (1024, 512, 33, 0x6A342100 + 1024 + 33),
+        (512, 256, 16, 0x6A342577),
     ],
 )
 def test_arms_match_ds4_cpu_oracle(
     in_features: int,
     out_features: int,
     rows: int,
+    seed: int,
     mmq_library,
     pack_library,
 ) -> None:
     """All four arms track the CPU DS4-pack + MMQ reference."""
-    rng = np.random.default_rng(0x6A342100 + in_features + rows)
+    rng = np.random.default_rng(seed)
     qweight = _weights(
         "q4", out_features=out_features, in_features=in_features, experts=1
     )
@@ -312,34 +311,7 @@ def test_arms_match_ds4_cpu_oracle(
         np.testing.assert_allclose(
             candidate, reference, rtol=2.0e-3, atol=atol, err_msg=name
         )
-
-
-@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_arms_pass_outer_floor_versus_exact_reference(
-    mmq_library, pack_library
-) -> None:
-    rng = np.random.default_rng(0x6A342577)
-    in_features, out_features, rows = 512, 256, 16
-    qweight = _weights(
-        "q4", out_features=out_features, in_features=in_features, experts=1
-    )
-    x_bits = _bf16_bits(
-        rng.normal(0.0, 0.1, size=(rows, in_features)).astype(np.float32)
-        + 0.002
-    )
-    arms = _run_arms(x_bits, qweight[0], mmq_library, pack_library)
-    x_f32 = _bf16_to_f32(x_bits)
-    exact_reference = _exact_oracle(
-        "q4",
-        x_f32,
-        np.arange(rows, dtype=np.int64),
-        np.zeros(rows, dtype=np.int64),
-        qweight,
-    )
-    for name, candidate in arms.items():
-        _, kl_max = _softmax_kl(exact_reference, candidate)
-        assert kl_max <= 0.05, name
-        assert _top1(exact_reference, candidate) >= 0.90, name
+        assert_integer_projection(candidate, reference)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

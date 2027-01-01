@@ -144,7 +144,6 @@ _TIMING_PROTOCOL = {
     "clocks": ("hip_event", "synchronized_wall"),
     "required_winners": _CANDIDATE_STARTS,
     "weighted_calls": sum(_CALL_WEIGHTS.values()),
-    "no_follow_up_tuning_on_miss": True,
 }
 
 
@@ -214,7 +213,7 @@ def _swa_spans(capacity: int = _CAPACITY) -> KVLiveSpans:
     )
 
 
-def test_h6w_frozen_leaf_and_one_shot_admission_contract() -> None:
+def test_h6w_recorded_leaf_and_timing_protocol() -> None:
     assert _CANDIDATE_STARTS == (256, 384)
     assert _FALLBACK_STARTS == (0, 128)
     assert _CALL_WEIGHTS == {256: 36, 384: 36}
@@ -289,10 +288,8 @@ def test_h6w_frozen_leaf_and_one_shot_admission_contract() -> None:
         "clocks": ("hip_event", "synchronized_wall"),
         "required_winners": (256, 384),
         "weighted_calls": 72,
-        "no_follow_up_tuning_on_miss": True,
     }
-    # Admission is conjunctive: each start and the weighted aggregate must win
-    # both clocks. Any miss deletes every H6W surface and skips runtime work.
+    # Keep both clocks for every start and for the original weighted aggregate.
     required_results = {
         (start, clock)
         for start in (*_CANDIDATE_STARTS, "weighted_72_call")

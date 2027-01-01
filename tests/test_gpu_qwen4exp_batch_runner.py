@@ -1390,12 +1390,15 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         worst = 0.0
         for turn in range(6):
             before = [_live_state(checked, slot) for slot in range(3)]
+            captured = checked.graph_stats["capture"]
             # Slot 0 has a single row, which advances in the pass. Only drafts can be taken back.
             checked.check([(slot, owners[0][slot], [5] * widths[slot]) for slot in order if widths[slot] > 1])
             checked.discard_check()
             result = checked.check(
                 [(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]]) for slot in order],
                 capture_logits=True, capture_hidden=True)
+            # The width of a check changes nearly every time, so capturing graphs for it only costs time.
+            assert checked.graph_stats["capture"] == captured
             after = [_live_state(checked, slot) for slot in range(3)]
             assert after[1:] == before[1:] and after[0] != before[0]
             assert result.hidden.shape == (8, checked.config.residual_width) and np.isfinite(result.hidden).all()
@@ -1416,6 +1419,7 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         tokens = [texts[slot][at[slot]] for slot in range(3)]
         left = checked.step(tokens, slots=[0, 1, 2], owners=owners[0])
         right = stepped.step(tokens, slots=[0, 1, 2], owners=owners[1])
+        assert (checked.graph_stats["capture"] > 0) == graph_segments
         after = _max_abs(left.logits, right.logits)
         print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
         assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL
@@ -1531,6 +1535,39 @@ def test_recorded_steps_and_checks_do_what_unrecorded_ones_do(two_qsa_model, mon
         for batch in (replayed, eager):
             for buffer in taken[id(batch)].values():
                 free(buffer, runtime=batch.runtime)
+            batch.close()
+
+
+def test_what_a_lone_request_runs_is_recorded_beforehand(two_qsa_model, monkeypatch) -> None:
+    """Checks in any slot replay from the first on, with the bits of an unrecorded runner."""
+
+    from hipengine.runtime import qwen4_exp_step_replay as replay_module
+
+    # This small model lacks the scratch of ordered attention, without which a plain step is not recorded.
+    monkeypatch.setattr(replay_module.StepReplay, "can_run", lambda *args: False)
+    batches = [_batch(two_qsa_model, slots=2, check_rows=4) for _ in range(2)]
+    recorded, eager = batches
+    replay = recorded._step_replay = replay_module.StepReplay(recorded.runtime, recorded.backend, "pm4")
+    try:
+        empty = [_live_state(eager, slot) for slot in range(2)]
+        recorded.record_lone_request(range(1, 4))
+        made = replay.captures
+        assert made >= 3 and recorded.free_slots == (0, 1)
+        assert [_live_state(recorded, slot) for slot in range(2)] == empty
+        for slot in (1, 0):
+            owners = [batch.admit(slot) for batch in batches]
+            for rows in (1, 3, 2):
+                outs = []
+                for batch, owner in zip(batches, owners, strict=True):
+                    out = batch.check([(slot, owner, [5 + rows + at for at in range(rows)])], capture_logits=True)
+                    batch.commit_check([1])
+                    outs.append(out.logits)
+                assert np.array_equal(*outs)
+            for batch, owner in zip(batches, owners, strict=True):
+                batch.release(slot, owner)
+        assert replay.captures == made
+    finally:
+        for batch in batches:
             batch.close()
 
 

@@ -27,6 +27,6 @@ def test_laguna_real_root_probe_matches_raw_cpu_reference() -> None:
     assert result["embedding_max_abs"] == 0.0
     assert result["output_norm_max_abs"] == 0.0
     assert result["finite_logits"] is True
-    assert result["kl_divergence"] <= 0.05
-    assert result["top1_agreement"] >= 0.9
+    assert result["relative_l2"] <= result["operator_bound"] == 8e-3
+    assert result["argmax_exact"]
     assert result["cpu_top1"] == result["gpu_top1"] == 81364

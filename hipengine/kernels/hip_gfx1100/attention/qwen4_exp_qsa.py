@@ -480,28 +480,33 @@ def qwen4_exp_qsa_gate_context_strided_f32(
     head_dim: int,
     *,
     output_f16_ptr: int = 0,
+    f16_width: int = 0,
+    f16_pad: int = 0,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """:func:`qwen4_exp_qsa_gate_context_f32` with the gate read from the q
     projection (``[row][head][2 * head_dim]``, gate second); optionally also
-    writes the output's F16 image."""
+    writes the output's F16 image, with ``f16_pad`` unwritten values after
+    every ``f16_width``, or only that, without ``output``."""
 
     if elements <= 0 or head_dim <= 0 or elements % head_dim:
         raise ValueError("elements must be a positive multiple of head_dim")
+    if head_dim % 4 or f16_width % 4 or f16_pad % 4:
+        raise ValueError("heads, rows and padding come in fours")
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library,
         "hipengine_qwen4_exp_qsa_gate_context_strided_f32",
         (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-         ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p),
+         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p),
         ctypes.c_int,
     )
     _check_launch(runtime, fn(
-        context_ptr, q_projected_ptr, output_ptr, output_f16_ptr or None,
-        elements, head_dim, stream))
+        context_ptr, q_projected_ptr, output_ptr or None, output_f16_ptr or None,
+        elements, head_dim, f16_width, f16_pad, stream))
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_f32(
@@ -1268,24 +1273,32 @@ def qwen4_exp_qsa_pool_rows_f32(
         rows, blocks, ratio, index_dim, rotary_dim, float(theta), float(eps), stream))
 
 
+# Workgroups of a row, each with eight blocks at a time. On a Radeon 8060S 128 to 512 take the same time up to 4,096
+# blocks, and with 8,192 a context of 65,536 takes half as long again. Workgroups that find nothing to do cost nothing
+# up to about 2,048 a row.
+SCORE_GROUPS = 256
+
+
 def qwen4_exp_qsa_score_slots_h4_d128_f32(
     queries_ptr: int, pooled_keys_ptr: int, scores_ptr: int, positions_ptr: int, slots_ptr: int,
-    rows: int, blocks: int, slot_blocks: int, ratio: int, *,
+    rows: int, blocks: int, slot_blocks: int, ratio: int, *, groups: int = SCORE_GROUPS,
     stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
     """Score each row's four queries of 128 against the complete blocks of its slot, at most ``blocks`` of them.
 
     ``scores`` has ``slot_blocks`` places per row. The scores have the bits of ``qwen4_exp_qsa_score_f32``.
+    A row reads its own context only, whatever ``blocks`` allows, in at most ``groups`` workgroups.
     """
 
-    if min(rows, blocks, ratio) <= 0 or blocks > slot_blocks:
+    if min(rows, blocks, ratio, groups) <= 0 or blocks > slot_blocks:
         raise ValueError("rows, blocks and ratio must be positive, and blocks within those of a slot")
     library = library or build_qwen4_exp_qsa(load=True)
     fn = signed_kernel_fn(
         library, "hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32",
-        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+        (ctypes.c_void_p,) * 5 + (ctypes.c_int64,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
     _check_launch(runtime or get_hip_runtime(), fn(
-        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, stream))
+        queries_ptr, pooled_keys_ptr, scores_ptr, positions_ptr, slots_ptr, rows, blocks, slot_blocks, ratio, groups,
+        stream))
 
 
 def qwen4_exp_qsa_score_f32(

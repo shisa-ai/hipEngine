@@ -83,11 +83,26 @@ def test_compare_accepts_dense_hf_output_without_hidden_checkpoints(
         oracle_description="dense HF fixture",
     )
 
-    assert result["passed"] is True
+    assert result["status"] == "screen" and not result["promotion_qualified"]
+    assert not result["legacy_failures"] and "passed" not in result
     assert result["max_kl"] == pytest.approx(0.0, abs=1e-15)
     assert result["top1_agreement"] == 1.0
     assert result["oracle_revision"] == _MODULE._HF_REVISION
     assert "hidden_labels" not in result
+
+
+def test_compare_reports_large_drift_but_rejects_invalid_captures(tmp_path):
+    hip = tmp_path / "hip.npz"
+    oracle = tmp_path / "ref.npz"
+    np.savez(oracle, logits=[[99., 0.]], top_ids=[0], elapsed_ms=[1.])
+    np.savez(hip, logits=[[0., 99.]], top_ids=[1], elapsed_ms=[1.])
+    result = _MODULE.compare(hip, oracle, (1,), oracle_description="fixture")
+    assert result["status"] == "screen" and not result["promotion_qualified"]
+    assert set(result["legacy_failures"]) == {"max_kl", "top1_agreement"}
+    for logits in ([[0., np.inf]], [[0.]], [[99., 0.]]):
+        np.savez(hip, logits=logits, top_ids=[1], elapsed_ms=[1.])
+        with pytest.raises(ValueError):
+            _MODULE.compare(hip, oracle, (1,), oracle_description="fixture")
 
 
 def test_hf_flash_attention_shim_matches_bottom_right_causal_gqa_window() -> None:

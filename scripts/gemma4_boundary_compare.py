@@ -17,13 +17,12 @@ arms therefore match at absolute position ``s`` as ``A[s - P_a]`` against
 ``B[s - P_b]``, over the positions both arms scored, i.e.
 ``s in [max(P_a, P_b), len(ids) - 2]``.
 
-Both arms are judged with the gate's own ``evaluate``, so the KL arithmetic,
-nearest-rank percentiles, thresholds and top-1 accounting are the same code
-that gates promotion -- this script contributes alignment only.
+Use the shared drift diagnostics for matched rows. The old thresholds describe
+these arms; this command reports comparisons and cannot grant promotion.
 
 Limit: two hipEngine arms agree-or-not; they cannot catch a wrong mask both
 arms share. That is V2's job (an independent oracle), and V5's own Why column
-says so. A passing run here establishes cross-path consistency, not correctness.
+says so. A successful exit only means the report was produced.
 
 Usage::
 
@@ -51,7 +50,7 @@ from scripts.gemma4_teacher_forced_gate import (  # noqa: E402
     THRESHOLDS,
     _provenance,
     capture_chain,
-    evaluate,
+    drift_screen,
     observe_decode_routes,
     route_summary,
     save_capture,
@@ -81,7 +80,8 @@ def align(a: np.ndarray, b: np.ndarray, pa: int, pb: int) -> tuple[np.ndarray, n
 
 def compare_dir(out_dir: Path, lengths: Sequence[int], prefills: Sequence[int]) -> dict[str, Any]:
     """Judge every non-zero-prefill arm against the tokenwise arm."""
-    report: dict[str, Any] = {"thresholds": dict(THRESHOLDS), "lengths": []}
+    report: dict[str, Any] = {"thresholds": dict(THRESHOLDS), "lengths": [],
+                              "diagnostic_only": True, "promotion_qualified": False}
     for length in lengths:
         base_path = arm_path(out_dir, length, 0)
         if not base_path.exists():
@@ -110,7 +110,7 @@ def compare_dir(out_dir: Path, lengths: Sequence[int], prefills: Sequence[int]) 
                 )
                 continue
             b_slice, c_slice = align(base, cand, 0, prefill)
-            verdict = evaluate(b_slice, c_slice)
+            verdict = drift_screen(b_slice, c_slice)
             verdict["matched_position_range"] = [
                 max(0, prefill), int(base_ids.shape[0]) - 2
             ]
@@ -204,7 +204,7 @@ def print_summary(report: dict[str, Any]) -> None:
                 f"    prefill={arm['prefill']:>5}: rows={v['rows']:>5} "
                 f"kl_mean={v['kl_mean']:.3e} kl_p95={v['kl_p95']:.3e} "
                 f"kl_max={v['kl_max']:.3e} top1={v['top1_rate']:.6f} "
-                f"flips={v['top1_flips']} passed={v['passed']}"
+                f"flips={v['top1_flips']} screen legacy_failures={v['legacy_failures']}"
             )
             print(
                 f"                   pos={v['matched_position_range']} "

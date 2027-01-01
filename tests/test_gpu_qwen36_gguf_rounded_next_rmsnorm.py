@@ -274,30 +274,8 @@ def test_rounded_add_rmsnorm_is_bit_exact_to_add_then_rmsnorm(rows: int) -> None
     np.testing.assert_array_equal(candidate_residual, cpu_residual_bits)
     cpu_norm = rmsnorm(bf16_to_float32(cpu_residual_bits), weight, eps=_EPS)
     gpu_norm = bf16_to_float32(candidate_norm)
-    head_rng = np.random.default_rng(0x3642C0 + rows)
-    head = head_rng.normal(
-        0.0,
-        1.0 / np.sqrt(hidden),
-        size=(64, hidden),
-    ).astype(np.float32)
-    cpu_logits = (cpu_norm @ head.T).astype(np.float64)
-    gpu_logits = (gpu_norm @ head.T).astype(np.float64)
-    cpu_top1 = np.argmax(cpu_logits, axis=-1)
-    gpu_top1 = np.argmax(gpu_logits, axis=-1)
-    cpu_logits -= np.max(cpu_logits, axis=-1, keepdims=True)
-    gpu_logits -= np.max(gpu_logits, axis=-1, keepdims=True)
-    cpu_prob = np.exp(cpu_logits)
-    gpu_prob = np.exp(gpu_logits)
-    cpu_prob /= np.sum(cpu_prob, axis=-1, keepdims=True)
-    gpu_prob /= np.sum(gpu_prob, axis=-1, keepdims=True)
-    row_kl = np.sum(
-        cpu_prob
-        * (np.log(cpu_prob + 1.0e-300) - np.log(gpu_prob + 1.0e-300)),
-        axis=-1,
-    )
-    top1 = np.mean(cpu_top1 == gpu_top1)
-    assert float(np.max(row_kl)) <= 0.05
-    assert float(top1) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(gpu_norm, cpu_norm, bound=8e-3, bf16=True)
 
 
 def test_dense_runner_uses_projection_then_rounded_next_rmsnorm(

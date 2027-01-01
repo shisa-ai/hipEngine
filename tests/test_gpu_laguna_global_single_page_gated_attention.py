@@ -15,7 +15,7 @@ from hipengine.kvcache import KVLiveSpans
 from tests.test_gpu_laguna_global_single_page_attention import (
     _function_block,
     _ordered_attention_reference,
-    _quality,
+    _assert_context,
 )
 
 _SOURCE = Path("hipengine/kernels/hip_gfx1100/attention/laguna_kv_attention.hip")
@@ -403,10 +403,7 @@ def test_gated_single_page_matches_unfused_chain_and_cpu() -> None:
                 query_position=int(row_positions[0]),
                 num_kv_heads=num_kv_heads,
             )
-            kl, agreement = _quality(candidate_context, expected)
-            assert np.isfinite(candidate_context).all()
-            assert kl <= 0.05
-            assert agreement >= 0.90
+            _assert_context(candidate_context, expected)
 
         context_sentinel = np.full_like(query, np.float32(-123.25))
         gated_sentinel = np.full(query.shape, np.uint16(0xA5A5), dtype=np.uint16)

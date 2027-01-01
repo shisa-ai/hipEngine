@@ -60,8 +60,5 @@ def test_original_expert_projection_against_cpu(nvfp4, columns):
     unit_roundoff = np.finfo(np.float32).eps / 2
     gamma = (operations * unit_roundoff) / (1 - operations * unit_roundoff)
     assert np.all(np.abs(out - ref) <= gamma * abs_products)
-    assert np.argmax(out) == np.argmax(ref)
-    rp = np.exp(ref - np.max(ref)); rp /= rp.sum()
-    gp = out.astype(np.float64); gp = np.exp(gp - np.max(gp)); gp /= gp.sum()
-    valid = rp > 0
-    assert np.sum(rp[valid] * (np.log(rp[valid]) - np.log(gp[valid]))) <= 0.05
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(out, ref, bound=1e-5)

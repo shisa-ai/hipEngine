@@ -4,6 +4,10 @@ owns: The live Qwen3.8-Flash-Next optimization ledger: open rows, measured gains
 ---
 # Qwen3.8-Flash-Next (Qwen4Exp) optimization ledger
 
+The dated verdicts here describe the evidence and rules at the time. Use
+[the current checks](EXECUTION-PROFILES.md) for new decisions. A miss on a
+retired drift threshold alone leaves model quality untested.
+
 **October 20 execution order:** the
 [Gufo optimization campaign](campaigns/QWEN38FN-GUFO-OPTIMIZATION.md) compares
 the October 18 Gufo publication with the October 19 topline and October 20
@@ -21,7 +25,7 @@ with one-plane DP4A. The historical DE-1/DP-9 throughput and bandwidth rows do
 not describe this default. Other production optimizations stay enabled.
 A two-plane residual-activation prototype was not pursued after its bounded
 long-context screen; no prototype code remains. The complete short composition
-still misses the top-1 floor, so numerical/task closure stays open.
+missed the old top-1 threshold. That result does not answer the task question.
 [Repair evidence](../benchmarks/results/20261022-qwen38fn-q4-decode-repair.json).
 
 **Prefill checkpoint, 2026-10-06:** structural substitutions continue to produce

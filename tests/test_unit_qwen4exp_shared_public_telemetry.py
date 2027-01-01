@@ -121,8 +121,7 @@ def test_terminal_single_token_publication_preserves_mixed_telemetry(
     mixed_mtp, widths, expected,
 ):
     from hipengine.generation.qwen4_exp_gguf import Qwen4ExpResidentServingRunner
-    row = SimpleNamespace(
-        request_id=7, generated_ids=[11, 12], token_logprobs=[],
+    row = SimpleNamespace(announced=None, request_id=7, generated_ids=[11, 12], token_logprobs=[],
         mixed_mtp=mixed_mtp, mixed_widths=widths,
     )
     finish = SimpleNamespace(reason='length')

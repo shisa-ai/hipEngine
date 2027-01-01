@@ -5,9 +5,10 @@ This module owns the campaign gate arithmetic defined in
 pure: numpy plus the standard library, no model, GPU, capture, or sidecar
 dependency, and no knowledge of any candidate implementation.  The evaluator
 score is ``KL(dense teacher || candidate)`` over the full vocabulary; a
-candidate mode supplies logits and this module decides pass/fail.
+candidate mode supplies logits. ``passed`` reproduces the historical campaign
+only. ``capture_valid`` checks coverage and finiteness; neither grants promotion.
 
-Frozen thresholds (do not retune to rescue a failed candidate):
+Historical thresholds (preserved to reproduce old results):
 
 - **G0** integrity/control — compact no-evict versus dense on the same
   evaluated rows: max KL <= 0.001 and 100% top-1, prefill and decode, plus
@@ -138,12 +139,13 @@ def summarize_rows(rows: SequenceType[dict[str, Any]]) -> dict[str, Any]:
             "finite_logits": False,
         }
     kls = np.asarray([float(row["kl"]) for row in rows], dtype=np.float64)
-    finite = all(bool(row.get("finite_candidate_logits")) for row in rows)
+    finite_kl = bool(np.isfinite(kls).all())
+    finite = finite_kl and all(bool(row.get("finite_candidate_logits")) for row in rows)
     return {
         "rows": len(rows),
         "mean_kl": float(np.mean(kls)),
-        "p95_kl": float(np.quantile(kls, 0.95)),
-        "p99_kl": float(np.quantile(kls, 0.99)),
+        "p95_kl": float(np.quantile(kls, 0.95)) if finite_kl else float("inf"),
+        "p99_kl": float(np.quantile(kls, 0.99)) if finite_kl else float("inf"),
         "max_kl": float(np.max(kls)),
         "top1_agreement": float(np.mean([bool(row.get("top1_agrees")) for row in rows])),
         "finite_logits": finite,
@@ -529,6 +531,11 @@ def evaluate_gate(
     return {
         "gate": gate,
         "gate_name": GATE_THRESHOLDS[gate]["name"],
+        "historical_only": True,
+        "promotion_qualified": False,
+        "capture_valid": bool(evaluated_categories) and not any(
+            failure["check"] in {"row_coverage", "finite_logits"} for failure in failures
+        ),
         "passed": not failures,
         "checks": checks,
         "failures": failures,

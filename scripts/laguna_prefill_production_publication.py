@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Publish selector-unset Laguna production prefill evidence.
+"""Reproduce the historical selector-unset Laguna prefill publication only.
 
-The matrix-chunk screen predates Laguna's quality-admitted approximate prefill
-arithmetic.  Its cross-policy byte-equality gate must still reject M512 versus
-M128, but that rejection does not invalidate a selector-unset M512 timing run.
-This postprocessor binds that timing evidence to the complete category quality
-gate and the current gfx1151 package defaults without rerunning the GPU workload.
+The schema-1 comparison below preserves its original criteria, including a
+specific rejected matrix run. It cannot qualify new screens, promote a route
+or publish a current performance claim. Exit 3 indicates a reproduction.
 """
 
 from __future__ import annotations
@@ -166,6 +164,8 @@ def summarize_publication(
 
     failed: list[str] = []
 
+    if quality.get("schema", 1) != 1:
+        failed.append("unexpected_quality_artifact_schema")
     if quality.get("kind") != "hipengine_laguna_prefill_prefill_350_category":
         failed.append("unexpected_quality_artifact_kind")
     if quality.get("status") != "retained_category_gate":
@@ -337,9 +337,11 @@ def summarize_publication(
     return {
         "schema": 1,
         "kind": "hipengine_laguna_prefill_production_publication",
-        "status": "retained_production_default" if passed else "rejected",
+        "status": "historical_reproduction" if passed else "rejected",
+        "historical_only": True,
+        "promotion_qualified": False,
         "pass": passed,
-        "performance_claim": passed,
+        "performance_claim": False,
         "performance_claim_scope": (
             "selector-unset production Laguna-S 2.1 Q4_K_M prefill on gfx1151"
         ),
@@ -496,7 +498,7 @@ def main() -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
     print(json.dumps(artifact, indent=2, sort_keys=True))
-    return 0 if artifact["pass"] else 1
+    return 3 if artifact["pass"] else 1
 
 
 if __name__ == "__main__":

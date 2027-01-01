@@ -134,7 +134,7 @@ from hipengine.runtime.qwen4_exp_batch_updates import RecurrentUpdates
 from hipengine.runtime.qwen4_exp_head import head_sketch
 from hipengine.runtime.qwen4_exp_kv import kv_token_bytes, require_kv_storage
 from hipengine.runtime.qwen4_exp_runner import (
-    ExpertGridPolicy, resolve_expert_grid_policy,
+    ResidualWrite, ExpertGridPolicy, resolve_expert_grid_policy,
     _qwen4_exp_q8_tile_scope,
     _resolve_production_moe_prefill_enabled,
     _resolve_q4_dp4a_decode,
@@ -169,10 +169,6 @@ from hipengine.runtime.qwen4_exp_runner import (
 
 #: Paged KV block size, matching the c1 runner and the production page table.
 QWEN4_EXP_BATCH_BLOCK_SIZE = 256
-
-
-# A recorded pass with long contexts scores as many blocks each time: these at least, or twice as many, and so on.
-LEAST_SCORED_BLOCKS = 1024
 
 
 @dataclass(frozen=True)
@@ -304,8 +300,8 @@ def run_qwen4_exp_batch_gdn_layer(
     residual_ptr: int,
     weights: Qwen4ExpGDNLayerDeviceWeights,
     *,
-    pending_write: tuple[int, int, int, bool] | None = None,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    pending_write: ResidualWrite | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -579,7 +575,7 @@ def _run_layer_ffn(
     weights: object,
     scratch: object,
     *,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -650,7 +646,7 @@ def _run_layer_ffn(
 
     attention_inject = scratch.attention_gr.inject_logits
     # The read launches this write, in one kernel with its norm where there is one for the shape.
-    pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
+    pending_write = ResidualWrite(residual_ptr, mixer_output_ptr, attention_inject.ptr)
     ffn_read = run_qwen4_exp_gr_read(
         scratch.after_attention.ptr,
         weights.ffn_gr.norm_weight_ptr,
@@ -710,8 +706,8 @@ def _run_layer_ffn(
         q5k_iu8_exact_enabled=q5k_iu8_exact_enabled,
     )
     if defer_write is not None:
-        defer_write.append((scratch.after_attention.ptr, moe_output.output.ptr,
-                            ffn_read.inject_logits.ptr, True))
+        defer_write.append(ResidualWrite(scratch.after_attention.ptr, moe_output.output.ptr,
+                                         ffn_read.inject_logits.ptr, block_bf16=True))
         return
     qwen4_exp_gr_write_bf16_bf16(
         scratch.after_attention.ptr,
@@ -730,8 +726,8 @@ def run_qwen4_exp_batch_qsa_layer(
     residual_ptr: int,
     weights: Qwen4ExpQSALayerDeviceWeights,
     *,
-    pending_write: tuple[int, int, int, bool] | None = None,
-    defer_write: list[tuple[int, int, int, bool]] | None = None,
+    pending_write: ResidualWrite | None = None,
+    defer_write: list[ResidualWrite] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -1554,6 +1550,17 @@ class Qwen4ExpGGUFBatchRunner:
         """Positions ``slot``'s assigned blocks hold (0 when not admitted)."""
 
         return self._slot_blocks[self._require_slot(slot)] * self.block_size
+
+    @property
+    def _segments(self) -> MoeGraphCache | None:
+        """The layer graphs for passes that are not recorded, where no recordings take over.
+
+        To capture them takes 50 to 150 ms at the first pass of each width with Qwen4-35B, where a pass from them is no
+        faster than its single launches and widths that come often are recorded whole. Plain steps of Flash-Next, which
+        has no recordings, are 3 to 9% faster with them.
+        """
+
+        return self._graphs if getattr(self, "_step_replay", None) is None else None
 
     @property
     def graph_stats(self) -> dict[str, int]:
@@ -2461,20 +2468,34 @@ class Qwen4ExpGGUFBatchRunner:
             mode = capture_mode(self.index_states, position, slot)
             if mode is not None:
                 policy = self._replay_policy(rows)
+                # The selection for any rows finds the slot in a table. Otherwise the recording is for this slot.
+                tabled = mode and all(index.selects_any_rows for index in self.index_states)
+                if mode and not tabled:
+                    policy += (slot,)
                 # Pool capacity is page-rounded and can overstate the request budget.
                 remaining = capture_span(position, self._admissions[slot].requested_end, mode,
                                          self.index_states[0].dense_equivalent_limit)
-                if not replay.can_run(mode, policy, remaining, slot):
+                if not replay.can_run(mode, policy, remaining):
                     mode = None
         if mode is None:
             key = None if replay is None else self._rows_replay_key(plan)
             if key is not None and replay.often(key):
                 self._replay_rows(plan, key, replay)
             else:
-                self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
+                # A check has another width nearly every time, and to capture its graphs takes longer than several checks.
+                checking = bool(plan.requests)
+                self._execute_layers(rows, 0, None if checking else self._segments, checking=checking)
         else:
-            replay.run(self.index_states, position, mode, policy,
-                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True), slot=slot)
+            def execute(stream: int) -> int:
+                if tabled:
+                    self.selection.scored_blocks = self.index_states[0].complete_blocks
+                    self.selection.row_slots_ptr = step_metadata.row_slots.ptr
+                try:
+                    return self._execute_layers(rows, stream, None, chain_residuals=True)
+                finally:
+                    self.selection.scored_blocks = 0
+
+            replay.run(self.index_states, position, mode, policy, execute, slot=slot)
         if self.updates is not None and not plan.requests:
             for slot in plan.slots:
                 self.updates.keep(slot, 1)
@@ -2488,7 +2509,7 @@ class Qwen4ExpGGUFBatchRunner:
         """What the launches of this step depend on, or None if it cannot be recorded.
 
         Slots and positions only come from tables. With every request in the range of dense attention there is no
-        selection. Otherwise all rows go through it, and the number of blocks to score grows by powers of two.
+        selection. Otherwise all rows go through it, and each scores its own context.
         """
 
         if (self._graphs is None or not self._graphs.enabled or self.kv_storage != "bf16"
@@ -2496,13 +2517,9 @@ class Qwen4ExpGGUFBatchRunner:
             return None
         longest, scored = int(plan.positions.max()), 0
         if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
-            index = self.index_states[0]
             if not self._selects_any_rows():
                 return None
-            scored = LEAST_SCORED_BLOCKS
-            while scored < (longest + 1) // index.compression_ratio:
-                scored *= 2
-            scored = min(scored, index.complete_blocks)
+            scored = self.index_states[0].complete_blocks
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
                 self._replay_policy(plan.rows), scored)
 
@@ -2528,7 +2545,7 @@ class Qwen4ExpGGUFBatchRunner:
                 sparse_counts=None, sparse_positions=None, runtime=self.runtime)
         first = max(self._ple_layers, default=0)
         before = [(index.cursor_host.copy(), index.pooled_count_host.copy()) for index in self.index_states]
-        start = self._execute_layers(rows, 0, self._graphs, checking=checking, stop=first)
+        start = self._execute_layers(rows, 0, self._segments, checking=checking, stop=first)
         if first in self._ple_layers:
             start = self._run_ple_stage(first, start, rows, 0, self._check if checking else None)
         taps, width = self._taps, int(self.config.hidden_size) * DType.FP32.itemsize
@@ -2552,7 +2569,7 @@ class Qwen4ExpGGUFBatchRunner:
         except CannotRecord:
             for index, (cursors, pooled) in zip(self.index_states, before, strict=True):
                 index.cursor_host[:], index.pooled_count_host[:] = cursors, pooled
-            self._execute_layers(rows, 0, self._graphs, checking=checking, first=first, start=start)
+            self._execute_layers(rows, 0, self._segments, checking=checking, first=first, start=start)
             return
         if not recorded:
             for index in self.index_states:
@@ -3046,6 +3063,38 @@ class Qwen4ExpGGUFBatchRunner:
         except BaseException:
             self._poisoned.update(request.slot for request in plan.requests)
             raise
+
+    def record_lone_request(self, rows: Sequence[int] = (), *, taps: Iterable[int] = ()) -> None:
+        """Record what a request alone runs: plain steps, and checks of ``rows`` rows with these ``taps`` layers.
+
+        With a short and with a long context, in any slot, greedy and sampled, as a draw needs the scores of the whole
+        head. Without this its first answers run unrecorded, or wait for the recordings. Shapes are all that counts,
+        so an empty slot is put where it is needed.
+        """
+
+        replay, rows = self._step_replay, tuple(rows)
+        if replay is None or self._graphs is None or not self._graphs.enabled:
+            return
+        sink = dict.fromkeys(taps, lambda ptr, count, stream: None)
+        limit = min((index.dense_equivalent_limit for index in self.index_states), default=self.max_positions)
+        for start in (1, limit + 16):
+            end = start + 6 + max(rows, default=1)
+            if end > self.max_positions:
+                return
+            owner = self.admit(0, positions=end)
+            try:
+                self._admissions[0].position = start
+                for index in self.index_states:
+                    index.stand_at(0, start)
+                with replay.at_once():
+                    for draws in (False, [1.0]):
+                        for count in rows:
+                            self.check([(0, owner, [0] * count)], taps=[sink], capture_logits=draws)
+                            self.commit_check([1]) if count == 1 else self.discard_check()
+                        for _ in range(2):  # Only a second step finds the tables of its slot in place, as a replay does.
+                            self.step([0], slots=[0], owners=[owner], capture_logits=draws)
+            finally:
+                self.release(0, owner)
 
     def discard_check(self) -> None:
         """Forget the last check, if there is one: every request with drafts stands where it stood before.

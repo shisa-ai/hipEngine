@@ -64,7 +64,7 @@ host during load).
 | CPU reference + oracle | `hipengine/kernels/cpu_reference/evie.py` |
 | Torch oracle fixture generator | `scripts/evie_oracle_torch.py` |
 | Bench | `scripts/evie_hip_bench.py` |
-| Tests | `tests/test_live_evie_model_contract.py`, `tests/test_live_evie_cpu_reference.py`, `tests/test_live_evie_gpu_runtime.py` (strict), `tests/test_live_evie_gpu_runtime_fp16.py` (production manifest gate) |
+| Tests | `tests/test_live_evie_model_contract.py`, `tests/test_live_evie_cpu_reference.py`, `tests/test_live_evie_gpu_runtime.py` (strict), `tests/test_live_evie_gpu_runtime_fp16.py` (fp16 fixture checks) |
 
 **Precision modes:**
 
@@ -81,23 +81,14 @@ host during load).
   `in_proj_qkv` was retracted after clean re-verification (the observed
   drift was a stale-edit artifact, not numerics).
 
-  **Profile classification: T1** (local implementation drift — fp16
-  intermediates with unchanged algorithm; `docs/EXECUTION-PROFILES.md`
-  sec 5); the strict fp32 path remains the reference mode. This is
-  fixture-gated evidence,
-  not a registered production-profile certification: no resolved EVIE
-  variant manifest exists in `docs/EXECUTION-PROFILES.md` and the
-  retrieval-ranking qualification remains open. The committed fixture
-  gate is `tests/test_live_evie_gpu_runtime_fp16.py`: per-token embedding
+  The strict fp32 path remains the reference. This is fixture evidence,
+  not a registered production-profile certification. The live fp16 test
+  checks finite, normalized embeddings, MaxSim against float64 on those
+  embeddings and three identical repeats. It records per-token embedding
   cosine versus the fp32 oracle (query mean/min
   `0.9999986/0.9999884`, document mean/min `0.9999500/0.9985462`),
-  MaxSim delta `6.2e-4`, and sec-6.4 determinism (three identical
-  fixed-seed repeats, single model resident). The bounds are the
-  recorded manifest less a tiny cross-build slack — not independent
-  quality thresholds — and any future path that shifts parity beyond
-  them must re-run the full profile adjudication. The
-  ranking-preservation leg of the gate needs a real multi-page corpus
-  (see the quant evaluation below) and remains open.
+  and MaxSim delta `6.2e-4`. These readings diagnose rounding. Retrieval
+  qualification on a labeled corpus remains open.
 
 **fp16 on gfx1100.** rocBLAS selects different fp16 GEMM kernels per
 architecture, so fp16 rounds differently on gfx1100 than on gfx1151, where
@@ -116,8 +107,8 @@ Query embeddings match gfx1151 to the printed digits; the drift is in the
 document path, through the 27-layer vision tower. The one changed MaxSim
 selection is the oracle's own closest tie (top-2 margin 0.00108, the
 smallest of the 17 tokens). fp16 is accepted on gfx1100 for MaxSim, and
-`tests/test_live_evie_gpu_runtime_fp16.py` holds each architecture to its
-recorded envelope. The single-document fixture cannot show whether a 0.12%
+`tests/test_live_evie_gpu_runtime_fp16.py` reports deviations from each
+architecture's recorded envelope. The single-document fixture cannot show whether a 0.12%
 MaxSim error reorders documents, so the ranking leg above is still open.
 Measurements:
 [`2026-10-23-xtx-evie-4p5b-gfx1100-numerics.json`](../../benchmarks/results/2026-10-23-xtx-evie-4p5b-gfx1100-numerics.json),
@@ -227,15 +218,22 @@ same custom-kernel campaign — no viable middle ground. After the
 cluster8 promotion (step 11) the non-recurrent GEMM share of a page is
 even smaller, so both blockers hold with more margin.
 
-**Accuracy-gate design for any future quant path** (recorded for reuse):
-the metric is retrieval, not distributional KL. Gate on (a) per-token
-embedding cosine vs the strict fp32 teacher, (b) MaxSim delta on the
-oracle fixture, and (c) ranking preservation: encode N pages × M queries
-under both precisions, compare the MaxSim matrices by top-1 agreement,
-recall@k, and Kendall tau. (a) and (b) run today from the committed
-fixture; (c) needs a real multi-page corpus with per-page queries (e.g.
-ViDoRe), which is not in-tree — synthetic bench pages make rankings
-degenerate and are not a valid (c).
+**Retrieval gate for changed arithmetic.** Freeze real pages, queries,
+relevance labels, distractors and slices before scoring. Encode the same
+inputs in separate fp32 and candidate runs. Save one row per query with
+the MaxSim scores by page ID. Record corpus, model and arm identities
+alongside the file. Example of the format, not qualification evidence:
+
+```json
+{"query":"q1","group":"charts","relevant":["p2"],"reference":{"p1":3.1,"p2":5.4},"candidate":{"p1":3.2,"p2":5.3}}
+```
+
+Run `uv run python scripts/evie_retrieval.py scores.jsonl`. Require no drop
+in correct top results or mean reciprocal rank overall or in any declared
+group. Tied distractors rank first. Two different relevant pages can both be
+correct. Inspect lost queries. This checks the supplied scores, not provenance
+or operator correctness. The single-page fixture and synthetic speed inputs
+cannot substitute for a labeled multi-page corpus, which is not in-tree.
 
 ## Remaining work (future)
 

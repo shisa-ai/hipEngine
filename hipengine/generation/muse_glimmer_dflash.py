@@ -145,6 +145,7 @@ class MuseGlimmerDFlashTextProvider:
     """DFlash owner for one Muse Glimmer target generator."""
 
     provider_name = "dflash"
+    label = "Muse Glimmer DFlash"
     _finish_controls = ("ignore_eos", "eos_token_id", "stop_token_ids")
     controls = ControlSupport(_finish_controls + (
         "temperature", "seed", "row_seeds", "top_p", "top_k", "min_p", "logit_bias",
@@ -153,7 +154,7 @@ class MuseGlimmerDFlashTextProvider:
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         if str(config.provider) != self.provider_name:
-            raise ValueError("Muse Glimmer DFlash provider config must select dflash")
+            raise ValueError(f"{self.label} provider config must select {self.provider_name}")
         self.target = target_generator
         self.config = config
         self.draft_model = Path(config.draft_model).expanduser().resolve()
@@ -337,10 +338,10 @@ class MuseGlimmerDFlashTextProvider:
     # -- request validation ------------------------------------------------
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
         if len(request.prompts) != 1:
-            raise ValueError("Muse Glimmer DFlash serves one prompt per request")
-        self.controls.require(request, provider="Muse Glimmer DFlash")
+            raise ValueError(f"{self.label} serves one prompt per request")
+        self.controls.require(request, provider=self.label)
         if prompt_images(request.prompts[0]) is not None:
-            raise NotImplementedError("Muse Glimmer DFlash does not draft prompts with images")
+            raise NotImplementedError(f"{self.label} does not draft prompts with images")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")

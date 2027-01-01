@@ -102,21 +102,9 @@ def test_global_logits_preserve_strict_output_and_cpu_oracle(
             assert np.isnan(f32(long)[~live_rows]).all()
         actual_rows = f32(long)[live_rows].reshape(-1, head_dim).astype(np.float64)
         expected_rows = reference[live_rows].reshape(-1, head_dim).astype(np.float64)
-        def probabilities(rows):
-            exp = np.exp(rows - rows.max(axis=1, keepdims=True))
-            return exp / exp.sum(axis=1, keepdims=True)
-        teacher, candidate = probabilities(expected_rows), probabilities(actual_rows)
-        kl = np.sum(teacher * np.log(teacher / candidate), axis=1)
-        assert float(kl.max()) <= .05
-        top_reference = expected_rows
-        if dtype == "bf16":
-            # CPU oracle at the declared BF16 output boundary: RNE ties select
-            # the same first index as the device output, not an unrounded F32
-            # winner hidden inside that tie.
-            bits = reference[live_rows].copy().view(np.uint32)
-            rounded = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
-            top_reference = f32(rounded).reshape(-1, head_dim)
-        assert np.mean(actual_rows.argmax(axis=1) == top_reference.argmax(axis=1)) >= .9
+        from tests._quantized_operator import assert_operator_error
+        bf16 = dtype == "bf16"
+        assert_operator_error(actual_rows, expected_rows, bound=8e-3 if bf16 else 1e-5, bf16=bf16)
     finally:
         for buf in buffers:
             free(buf)
@@ -423,9 +411,8 @@ def test_decode_variant_selection_is_by_geometry(attention_library, head_dim, ex
 # multiplies is the same f32 value the single-kernel path uses (there is no
 # per-slice max and no second expf), so the only perturbation is the order of an
 # f32 sum. Its contract is therefore agreement to float precision rather than
-# the bit-equality the rest of this file asserts, and whether that perturbation
-# stays inside the production kl_max bar is decided by the campaign gate, not
-# here.
+# the bit-equality the rest of this file asserts. Model quality is checked
+# separately on gold texts and tasks.
 
 
 def _split_ab(library, *, dtype, num_heads, num_kv_heads, head_dim, keys, mask_mode,

@@ -73,25 +73,61 @@ def test_dflash2_skip_to_advances_absolute_cursor():
         d.skip_to(101)
 
 
-def test_qwen4_dflash2_prompt_chunk_skips_before_window():
+def _prompt_draft(window=4):
+    """A DFlash2 draft whose context only remembers the positions that it has read."""
+
     draft = object.__new__(Qwen4DFlash2Draft)
-    draft.model = SimpleNamespace(
-        sliding_window=4, ctx_len=0, _kv_start=0,
-        skip_to=lambda position: setattr(draft.model, "ctx_len", position) or setattr(draft.model, "_kv_start", position),
-    )
-    draft.captured, draft.held = {0: 2}, 0
-    calls = []
-    draft.trim = lambda end: calls.append(end)
-    out = draft.prime_prompt_device_chunk(
-        (1, 2, 3, 4), None, previous_hidden=None, check_cancelled=lambda: None,
-        total_prompt_tokens=20,
-    )
-    assert out.size == 0
-    assert draft.captured == {}
-    assert draft.model.ctx_len == 4 and draft.model._kv_start == 4
-    assert calls == []
-    draft.prime_prompt_device_chunk(
-        (1, 2), None, previous_hidden=None, check_cancelled=lambda: None,
-        total_prompt_tokens=None,
-    )
-    assert calls == [6]
+    model = draft.model = SimpleNamespace(sliding_window=window, ctx_len=0, start=0, rows=[])
+
+    def skip_to(position):
+        model.ctx_len = model.start = position
+        model.rows.clear()
+
+    def append(rows, first=0):
+        draft.read.append((first, rows))
+        model.rows.extend(range(model.ctx_len, model.ctx_len + rows))
+
+    model.skip_to, draft._append = skip_to, append
+    draft.layers, draft.captured, draft.held, draft.read = (0, 1), {}, 0, []
+    draft.max_sequence_length, draft.capacity = 64, 64
+    return draft
+
+
+def _read(draft, pieces, stands_at):
+    for piece in pieces:
+        draft.captured = dict.fromkeys(draft.layers, piece)
+        out = draft.prime_prompt_device_chunk(
+            (1,) * piece, None, previous_hidden=None, check_cancelled=lambda: None,
+            stands_at=stands_at if stands_at is not None else draft.position + piece)
+        assert out.size == 0 and draft.captured == {}
+
+
+def test_qwen4_dflash2_reads_only_what_its_window_reaches_from_the_end_of_the_prompt():
+    draft = _prompt_draft()
+    _read(draft, (4, 4, 6, 2), stands_at=16)
+    # The first two pieces lie before the window, and the third ends in it: only its last two rows are read.
+    assert draft.read == [(4, 2), (0, 2)]
+    assert draft.model.rows == [12, 13, 14, 15] and draft.position == 16
+    # A prompt within the window, and one longer by a single token.
+    for length, rows in ((3, [0, 1, 2]), (4, [0, 1, 2, 3]), (5, [1, 2, 3, 4])):
+        draft = _prompt_draft()
+        _read(draft, (length,), stands_at=length)
+        assert draft.model.rows == rows and draft.position == length
+
+
+def test_qwen4_dflash2_has_a_whole_window_wherever_its_state_may_be_stored():
+    draft = _prompt_draft()
+    for piece in (6, 1, 2, 9, 3):  # Each piece ends where the prompt could be stored.
+        _read(draft, (piece,), stands_at=None)
+        end = draft.position
+        assert draft.model.rows[-4:] == list(range(end - 4, end))
+
+
+def test_qwen4_dflash2_without_a_place_to_stand_reads_everything():
+    draft = _prompt_draft()
+    draft.captured = {0: 6, 1: 6}
+    draft.prime_prompt_device_chunk((1,) * 6, None, previous_hidden=None, check_cancelled=lambda: None)
+    assert draft.model.rows == [0, 1, 2, 3, 4, 5]
+    draft.captured = {0: 3, 1: 2}  # A layer without all rows of the piece.
+    with pytest.raises(RuntimeError, match="capture"):
+        draft.prime_prompt_device_chunk((1,) * 6, None, previous_hidden=None, check_cancelled=lambda: None, stands_at=12)

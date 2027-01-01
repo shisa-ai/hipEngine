@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Qualify the real Qwen3.6-27B Dense physical C2 MTP target numerically.
+"""Reproduce the historical Qwen3.6-27B Dense physical C2 MTP comparison.
+
+The numerical verdict preserves the old teacher-drift limits. It is not a
+current production qualification. Inspect repeat and isolation failures separately.
 
 The candidate logits come from the actual request-major C2 packed verifier.  A
 correctness-only wrapper reads candidate IDs before target execution and copies

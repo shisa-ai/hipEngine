@@ -7,12 +7,12 @@ the result with a stored per-GPU baseline.  A metric that exceeds tolerance is
 re-measured once (best of two again); only a metric that is still over
 tolerance is reported as a regression and exits non-zero.
 
-Baselines live in ``benchmarks/perf-baselines/<gpu-slug>.json`` and are keyed
-by GPU architecture plus device name; serving metrics also carry the model and
+Baselines live in ``benchmarks/perf-baselines/<host>/<gpu-slug>.json`` and are keyed
+by host, GPU architecture and device name; serving metrics also carry the model and
 quantization in their key.  A saved baseline records the active ``hipcc`` and
 compiler versions; a check refuses to compare against a baseline recorded under
-a different toolchain.  Refresh a baseline after an accepted win or a toolchain
-upgrade with ``--save``.  Metrics whose model files are absent are skipped, not
+a different toolchain. After a toolchain upgrade measure a fresh baseline
+with ``--save --baseline NEW_PATH``.  Metrics whose model files are absent are skipped, not
 failed.
 
 Usage::
@@ -46,6 +46,7 @@ from hipengine.benchmark.perf_baseline import (  # noqa: E402
     E2E_TOLERANCE,
     KERNEL_TOLERANCE,
     PerfBaselineError,
+    check_baseline_identity,
     default_baseline_path,
     gpu_identity,
     load_baseline,
@@ -55,6 +56,7 @@ from hipengine.benchmark.perf_baseline import (  # noqa: E402
     select_best,
     slugify,
     toolchain_mismatch,
+    validate_toolchain,
 )
 
 KERNEL_GROUP_NAMES = (
@@ -696,12 +698,10 @@ def _check_toolchain(
     current: Mapping[str, str] | None,
 ) -> None:
     recorded = baseline.get("toolchain")
-    if recorded is None:
-        return
     if current is None:
         raise PerfBaselineError(
             f"baseline {baseline_path} records a toolchain but `hipcc --version` "
-            "could not be read; set PATH to the HIP compiler or refresh with --save"
+            "could not be read; set PATH to the HIP compiler"
         )
     mismatch = toolchain_mismatch(recorded, current)
     if mismatch:
@@ -711,7 +711,7 @@ def _check_toolchain(
         )
         raise PerfBaselineError(
             f"baseline {baseline_path} was measured with a different toolchain "
-            f"({changes}); refresh it with --save under this toolchain"
+            f"({changes}); measure with --save --baseline NEW_PATH under this toolchain"
         )
 
 
@@ -754,7 +754,7 @@ def _print_report(report: Mapping[str, Any]) -> None:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--baseline", type=Path, default=None,
-                        help="baseline JSON path (default: benchmarks/perf-baselines/<gpu-slug>.json)")
+                        help="baseline JSON path (default: benchmarks/perf-baselines/<host>/<gpu-slug>.json)")
     parser.add_argument("--save", action="store_true",
                         help="merge current measurements into the baseline instead of comparing")
     parser.add_argument("--only", default="",
@@ -795,10 +795,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         baseline_path = (
             args.baseline if args.baseline is not None else default_baseline_path(gpu)
         )
-        _check_gpu_idle(args)
         toolchain = _toolchain()
-        if not args.save and baseline_path.exists():
-            _check_toolchain(baseline_path, load_baseline(baseline_path), toolchain)
+        if baseline_path.exists():
+            baseline = load_baseline(baseline_path)
+            check_baseline_identity(baseline, gpu)
+            _check_toolchain(baseline_path, baseline, toolchain)
+        elif not args.save:
+            raise PerfBaselineError(f'no baseline at {baseline_path}; measure a trusted control with --save')
+        else:
+            validate_toolchain(toolchain)
+        _check_gpu_idle(args)
 
         from hipengine.core.hip import get_hip_runtime
 
@@ -870,6 +876,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 report = {
                     "schema": "hipengine.perf_regression_save.v1",
+                    'host': baseline['host'],
                     "gpu": gpu,
                     "baseline_path": str(baseline_path),
                     "measured_groups": selected,
@@ -882,17 +889,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"wrote baseline {baseline_path} ({len(baseline['metrics'])} metrics)")
                 return 0
 
-            if not baseline_path.exists():
-                raise PerfBaselineError(
-                    f"no baseline at {baseline_path}; create it with "
-                    f"`python3 scripts/perf_regression_check.py --save`"
-                )
-            baseline = load_baseline(baseline_path)
-            if baseline["gpu"]["arch"] != gpu["arch"]:
-                raise PerfBaselineError(
-                    f"baseline {baseline_path} is for {baseline['gpu']['arch']!r}, "
-                    f"this GPU is {gpu['arch']!r}"
-                )
             report = run_regression_check(
                 baseline["metrics"],
                 measure,

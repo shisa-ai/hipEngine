@@ -155,7 +155,7 @@ def test_a_declared_f16_image_gives_the_same_bits(
     from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
         declare_f16_mirror, invalidate_f16_mirror,
     )
-    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16_rows
 
     rng = np.random.default_rng(rows + out_features)
     x = (rng.standard_normal((rows, in_features)) * 0.5).astype(np.float32)
@@ -165,28 +165,74 @@ def test_a_declared_f16_image_gives_the_same_bits(
             else dense_f16_gemm_f32_bf16w_f32_out)
     runtime = get_hip_runtime()
     xd = malloc(x.nbytes, runtime=runtime)
-    hd = malloc(x.nbytes // 2, runtime=runtime)
+    hd = malloc(rows * (in_features + 64) * 2, runtime=runtime)
     wd = malloc(w_host.nbytes, runtime=runtime)
     od = malloc(rows * out_features * 4, runtime=runtime)
     try:
         copy_host_to_device(xd, host_array_ptr(x), runtime=runtime)
         copy_host_to_device(wd, host_array_ptr(w_host), runtime=runtime)
-        f32_to_f16(xd.ptr, hd.ptr, rows * in_features, runtime=runtime)
         results = []
-        for mirrored in (False, True):
+        for stride in (0, in_features, in_features + 64):  # No image, packed rows, padded rows.
             invalidate_f16_mirror()
-            if mirrored:
-                declare_f16_mirror(xd.ptr, rows * in_features, hd.ptr)
+            if stride:
+                f32_to_f16_rows(xd.ptr, hd.ptr, rows, in_features, stride, runtime=runtime)
+                declare_f16_mirror(xd.ptr, rows * in_features, hd.ptr, width=in_features, stride=stride)
             host = np.zeros(rows * out_features, np.float32)
             gemm(xd.ptr, wd.ptr, od.ptr, rows, in_features, out_features, runtime=runtime)
             runtime.device_synchronize()
             copy_device_to_host(host_array_ptr(host), od, runtime=runtime)
             results.append(host)
-        np.testing.assert_array_equal(results[1].view(np.uint32), results[0].view(np.uint32))
+        for got in results[1:]:
+            np.testing.assert_array_equal(got.view(np.uint32), results[0].view(np.uint32))
     finally:
         invalidate_f16_mirror()
         for buf in (xd, hd, wd, od):
             free(buf, runtime=runtime)
+
+
+@pytest.mark.parametrize("rows,in_features,out_features", [(1, 2048, 32), (300, 2048, 32), (513, 2560, 48)])
+def test_a_pair_gives_the_bits_of_two_products(rows, in_features, out_features) -> None:
+    from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import dense_f16_gemm_pair
+    from hipengine.kernels.hip_gfx1100.linear.f16_mirror import declare_f16_mirror, invalidate_f16_mirror
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f16_rows_to_f32, f32_to_f16_rows
+
+    rng, stride, guard = np.random.default_rng(rows), in_features + 64, 64
+    x = rng.standard_normal((rows, in_features)).astype(np.float32)
+    weights = [(rng.standard_normal((out_features, in_features)) * 0.05).astype(np.float32) for _ in range(2)]
+    runtime = get_hip_runtime()
+    xd, hd = malloc(x.nbytes, runtime=runtime), malloc(rows * stride * 2, runtime=runtime)
+    wd = [malloc(w.nbytes, runtime=runtime) for w in weights]
+    od = [malloc((rows * out_features + guard) * 4, runtime=runtime) for _ in range(4)]
+
+    def get(buffer, count):
+        host = np.zeros(count, np.float32)
+        copy_device_to_host(host_array_ptr(host), buffer, host.nbytes, runtime=runtime)
+        return host
+
+    try:
+        for buffer, host in zip((xd, *wd), (x, *weights), strict=True):
+            copy_host_to_device(buffer, host_array_ptr(host), runtime=runtime)
+        for buffer in od:
+            runtime.memset(buffer.ptr, 0, buffer.nbytes)
+        f32_to_f16_rows(xd.ptr, hd.ptr, rows, in_features, stride, runtime=runtime)
+        declare_f16_mirror(xd.ptr, rows * in_features, hd.ptr, width=in_features, stride=stride)
+        for w, out in zip(wd, od, strict=False):
+            dense_f16_gemm_f32_f32w_f32_out(xd.ptr, w.ptr, out.ptr, rows, in_features, out_features, runtime=runtime)
+        dense_f16_gemm_pair(hd.ptr, *(w.ptr for w in wd), *(out.ptr for out in od[2:]), rows, in_features,
+                            out_features, stride, runtime=runtime)
+        f16_rows_to_f32(hd.ptr, xd.ptr, rows, in_features, stride, runtime=runtime)
+        runtime.device_synchronize()
+        got = [get(out, rows * out_features + guard) for out in od]
+        for alone, paired, w in zip(got[:2], got[2:], weights, strict=True):
+            np.testing.assert_array_equal(paired, alone)
+            exact = x.astype(np.float64) @ w.T.astype(np.float64)
+            assert np.linalg.norm(paired[:-guard].reshape(exact.shape) - exact) < 2e-3 * np.linalg.norm(exact)
+            assert not paired[-guard:].any(), "wrote past the rows"
+        np.testing.assert_array_equal(get(xd, x.size).reshape(x.shape), x.astype(np.float16).astype(np.float32))
+    finally:
+        invalidate_f16_mirror()
+        for buffer in (xd, hd, *wd, *od):
+            free(buffer, runtime=runtime)
 
 
 @pytest.mark.parametrize(

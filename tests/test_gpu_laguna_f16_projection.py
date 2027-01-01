@@ -17,6 +17,8 @@ from hipengine.kernels.registry import resolve
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.quant.gguf import bf16_to_float32
 from hipengine.runtime.f16_weight_linear import f16_prefill_strategy
+from scripts.wmma_output_reference import F16_BOUND
+from tests._quantized_operator import assert_operator_error
 
 
 def _hip_available() -> bool:
@@ -1270,7 +1272,7 @@ def test_laguna_f16_projection_wmma_passes_cpu_quality_gate(rows: int) -> None:
     weight = rng.normal(
         0.0, 0.05, size=(out_features, in_features)
     ).astype(np.float16)
-    expected = x_round @ weight.astype(np.float32).T
+    expected = x_round.astype(np.float16).astype(np.float64) @ weight.astype(np.float64).T
     runtime = get_hip_runtime()
     library = build_laguna_f16_projection_prefill(load=True)
     allocations = []
@@ -1307,19 +1309,9 @@ def test_laguna_f16_projection_wmma_passes_cpu_quality_gate(rows: int) -> None:
             free(allocation, runtime=runtime)
 
     np.testing.assert_allclose(actual_f32, expected, rtol=3e-4, atol=3e-4)
-    np.testing.assert_array_equal(
-        actual_bf16, float_array_to_bf16_bits(actual_f32)
-    )
-    shifted_expected = expected - np.max(expected, axis=1, keepdims=True)
-    shifted_actual = actual_f32 - np.max(actual_f32, axis=1, keepdims=True)
-    p = np.exp(shifted_expected)
-    q = np.exp(shifted_actual)
-    p /= np.sum(p, axis=1, keepdims=True)
-    q /= np.sum(q, axis=1, keepdims=True)
-    kl = np.sum(p * (np.log(p) - np.log(q)), axis=1)
-    top1 = np.mean(np.argmax(expected, axis=1) == np.argmax(actual_f32, axis=1))
-    assert float(np.max(kl)) <= 0.05
-    assert float(top1) >= 0.9
+    np.testing.assert_array_equal(actual_bf16, float_array_to_bf16_bits(actual_f32))
+    assert_operator_error(actual_f32, expected, bound=F16_BOUND)
+    assert_operator_error(bf16_to_float32(actual_bf16), expected, bound=F16_BOUND, bf16=True)
 
 
 @pytest.mark.parametrize("rows", [16, 128, 256, 512])
@@ -1342,7 +1334,7 @@ def test_laguna_f16_projection_compensated_wmma_passes_cpu_quality_gate(
     weight = rng.normal(
         0.0, 0.05, size=(out_features, in_features)
     ).astype(np.float16)
-    expected = x_round @ weight.astype(np.float32).T
+    expected = x_round.astype(np.float16).astype(np.float64) @ weight.astype(np.float64).T
     f32_kernel = projection.laguna_f16w_wmma_comp_bf16_f32_out
     bf16_kernel = projection.laguna_f16w_wmma_comp_bf16_bf16_out
     runtime = get_hip_runtime()
@@ -1382,16 +1374,8 @@ def test_laguna_f16_projection_compensated_wmma_passes_cpu_quality_gate(
 
     np.testing.assert_allclose(actual_f32, expected, rtol=3e-4, atol=3e-4)
     np.testing.assert_array_equal(actual_bf16, float_array_to_bf16_bits(actual_f32))
-    shifted_expected = expected - np.max(expected, axis=1, keepdims=True)
-    shifted_actual = actual_f32 - np.max(actual_f32, axis=1, keepdims=True)
-    p = np.exp(shifted_expected)
-    q = np.exp(shifted_actual)
-    p /= np.sum(p, axis=1, keepdims=True)
-    q /= np.sum(q, axis=1, keepdims=True)
-    kl = np.sum(p * (np.log(p) - np.log(q)), axis=1)
-    top1 = np.mean(np.argmax(expected, axis=1) == np.argmax(actual_f32, axis=1))
-    assert float(np.max(kl)) <= 0.05
-    assert float(top1) >= 0.9
+    assert_operator_error(actual_f32, expected, bound=F16_BOUND)
+    assert_operator_error(bf16_to_float32(actual_bf16), expected, bound=F16_BOUND, bf16=True)
 
 
 @pytest.mark.parametrize("variant", ["wmma", "wmma_comp"])

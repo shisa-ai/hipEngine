@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Run the final Qwen3.5-0.8B current-vs-X2-control semantic packet."""
+"""Reproduce the August 2026 Qwen3.5-0.8B X2-control comparison.
+
+The decision and exit code belong to that historical campaign. Inspect state,
+repeat and graph failures separately from the old teacher-drift limits.
+"""
 
 from __future__ import annotations
 

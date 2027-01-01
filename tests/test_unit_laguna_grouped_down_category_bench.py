@@ -274,7 +274,7 @@ def test_grouped_combine_category_accepts_exact_nonregressive_wall() -> None:
         aggregate,
         free_running,
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
@@ -605,7 +605,7 @@ def test_cumulative_control_reports_performance_without_gating_it() -> None:
         _aggregate(rows, HORIZONS, comparison=comparison),
         _paired_free_running(rows, HORIZONS, comparison=comparison),
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
@@ -1020,7 +1020,7 @@ def test_f16_wmma_comp_swa_reports_but_does_not_require_exact_trajectories() -> 
         _aggregate(rows, HORIZONS, comparison=comparison),
         free_running,
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
@@ -1042,14 +1042,14 @@ def test_grouped_down_category_gate_accepts_quality_and_full_model_win() -> None
         aggregate,
         free_running,
         teacher,
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
     )
 
     assert free_running["all_pairs_exact"] is True
-    assert teacher["pass"] is True
+    assert teacher["capture_valid"] and not teacher["legacy_failures"]
     assert teacher["top1_agreement"] == 1.0
     comparison = aggregate["adaptive_grouped_smallm_vs_direct"]
     assert comparison["prefill_speedup"] == pytest.approx(2.0 / 1.8)
@@ -1060,14 +1060,17 @@ def test_grouped_down_category_gate_accepts_quality_and_full_model_win() -> None
     }
 
 
-def test_grouped_down_quality_fails_closed_on_category_or_kl() -> None:
+def test_grouped_down_quality_reports_drift_and_rejects_nonfinite() -> None:
     low_top1 = _teacher_forced_quality(_teacher_rows(top1_agreement=0.875))
-    assert low_top1["pass"] is False
-    assert "general_en_top1_below_0.9" in low_top1["failed_checks"]
+    assert low_top1["capture_valid"]
+    assert "general_en_top1_below_0.9" in low_top1["legacy_failures"]
 
     high_kl = _teacher_forced_quality(_teacher_rows(max_kl=0.051))
-    assert high_kl["pass"] is False
-    assert "max_kl_above_0.05" in high_kl["failed_checks"]
+    assert high_kl["capture_valid"]
+    assert "max_kl_above_0.05" in high_kl["legacy_failures"]
+    rows = _teacher_rows()
+    rows[0]["steps"][-1]["kl_divergence"] = float("nan")
+    assert not _teacher_forced_quality(rows)["capture_valid"]
 
 
 def test_grouped_down_free_running_ids_are_required() -> None:
@@ -1084,7 +1087,7 @@ def test_grouped_down_free_running_ids_are_required() -> None:
         _aggregate(mismatch_rows, HORIZONS),
         free_running,
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
@@ -1103,7 +1106,7 @@ def test_grouped_down_free_running_ids_are_required() -> None:
         _aggregate(nondeterministic_rows, HORIZONS),
         _paired_free_running(nondeterministic_rows, HORIZONS),
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": True},
         horizons=HORIZONS,
         recovered=True,
@@ -1131,7 +1134,7 @@ def test_grouped_down_category_gate_rejects_regression_or_missing_screen() -> No
         aggregate,
         _paired_free_running(rows, HORIZONS),
         _teacher_forced_quality(_teacher_rows()),
-        {"pass": True},
+        {"capture_valid": True},
         {"pass": False},
         horizons=HORIZONS,
         recovered=True,

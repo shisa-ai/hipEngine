@@ -343,15 +343,26 @@ __global__ void qsa_gate_context_strided_f32_kernel(
     float* __restrict__ output,
     _Float16* __restrict__ output_f16,
     int64_t elements,
-    int64_t head_dim) {
-  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t head_dim,
+    int64_t f16_width,
+    int64_t f16_pad) {
+  typedef _Float16 half4 __attribute__((ext_vector_type(4)));
+  // Four neighbours per thread. Every length here is a multiple of four, and the counts of rows fit 32 bits.
+  const int64_t index = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
   if (index < elements) {
-    const int64_t head_row = index / head_dim;
+    const int64_t head_row = static_cast<uint32_t>(index >> 2) / static_cast<uint32_t>(head_dim >> 2);
     const int64_t dimension = index - head_row * head_dim;
-    const float gate = q_projected[head_row * 2 * head_dim + head_dim + dimension];
-    const float value = context[index] / (1.0f + __expf(-gate));
-    output[index] = value;
-    if (output_f16 != nullptr) output_f16[index] = static_cast<_Float16>(value);
+    const float4 gate = *reinterpret_cast<const float4*>(q_projected + head_row * 2 * head_dim + head_dim + dimension);
+    const float4 in = *reinterpret_cast<const float4*>(context + index);
+    const float4 value{in.x / (1.0f + __expf(-gate.x)), in.y / (1.0f + __expf(-gate.y)),
+                       in.z / (1.0f + __expf(-gate.z)), in.w / (1.0f + __expf(-gate.w))};
+    if (output != nullptr) *reinterpret_cast<float4*>(output + index) = value;
+    if (output_f16 != nullptr) {
+      const int64_t row = f16_pad != 0 ? static_cast<uint32_t>(index >> 2) / static_cast<uint32_t>(f16_width >> 2) : 0;
+      *reinterpret_cast<half4*>(output_f16 + index + row * f16_pad) =
+          half4{static_cast<_Float16>(value.x), static_cast<_Float16>(value.y), static_cast<_Float16>(value.z),
+                static_cast<_Float16>(value.w)};
+    }
   }
 }
 
@@ -1409,7 +1420,9 @@ __global__ __launch_bounds__(32) void qsa_score_h4_d128_single_query_f32_kernel(
 }
 
 // The single-query kernel for several rows, each against the keys of its own slot. A row scores
-// the blocks that are complete at its position. ``blocks`` only bounds the grid.
+// the blocks that are complete at its position, and nothing else. Its workgroups share them out in
+// turns of eight, so their number does not have to follow the context, and a launch for the largest
+// one costs a short one only the workgroups that find nothing to do.
 __global__ __launch_bounds__(32) void qsa_score_h4_d128_slots_f32_kernel(
     const float* __restrict__ queries,
     const float* __restrict__ pooled_keys,
@@ -1419,31 +1432,34 @@ __global__ __launch_bounds__(32) void qsa_score_h4_d128_slots_f32_kernel(
     int64_t blocks,
     int64_t slot_blocks,
     int64_t ratio) {
+  __shared__ float vals[32];
   const int64_t row = blockIdx.y;
   const int64_t complete = (positions[row] + 1) / ratio;
   const int64_t live = complete < blocks ? complete : blocks;
-  const int64_t first = static_cast<int64_t>(blockIdx.x) * 8;
-  if (first >= live) return;
   const int lane = static_cast<int>(threadIdx.x);
   const int head = lane & 3;
-  const int64_t block = first + (lane >> 2);
-  const bool valid = block < live;
-  float value = 0.0f;
-  if (valid) {
-    const float* __restrict__ q = queries + (row * 4 + head) * 128;
-    const float* __restrict__ k = pooled_keys + (slots[row] * slot_blocks + block) * 128;
-    float dot = 0.0f;
-    for (int dimension = 0; dimension < 128; ++dimension) {
-      dot += q[dimension] * k[dimension];
+  const float* __restrict__ q = queries + (row * 4 + head) * 128;
+  const int64_t slot = slots[row] * slot_blocks;
+  for (int64_t first = static_cast<int64_t>(blockIdx.x) * 8; first < live;
+       first += static_cast<int64_t>(gridDim.x) * 8) {
+    const int64_t block = first + (lane >> 2);
+    const bool valid = block < live;
+    float value = 0.0f;
+    if (valid) {
+      const float* __restrict__ k = pooled_keys + (slot + block) * 128;
+      float dot = 0.0f;
+      for (int dimension = 0; dimension < 128; ++dimension) {
+        dot += q[dimension] * k[dimension];
+      }
+      value = fmaxf(dot, 0.0f);
     }
-    value = fmaxf(dot, 0.0f);
-  }
-  __shared__ float vals[32];
-  vals[lane] = value;
-  __syncwarp();
-  if (valid && head == 0) {
-    const float sum = (vals[lane] + vals[lane + 2]) + (vals[lane + 1] + vals[lane + 3]);
-    scores[row * slot_blocks + block] = sum * rsqrtf(128.0f);
+    vals[lane] = value;
+    __syncwarp();
+    if (valid && head == 0) {
+      const float sum = (vals[lane] + vals[lane + 2]) + (vals[lane + 1] + vals[lane + 3]);
+      scores[row * slot_blocks + block] = sum * rsqrtf(128.0f);
+    }
+    __syncwarp();
   }
 }
 
@@ -3026,14 +3042,15 @@ extern "C" int hipengine_qwen4_exp_qsa_pool_rows_f32(
 extern "C" int hipengine_qwen4_exp_qsa_score_slots_h4_d128_f32(
     const void* queries, const void* pooled_keys, void* scores, const int64_t* positions,
     const int64_t* slots, int64_t rows, int64_t blocks, int64_t slot_blocks, int64_t ratio,
-    hipStream_t stream) {
+    int64_t groups, hipStream_t stream) {
   if (!queries || !pooled_keys || !scores || !positions || !slots || rows <= 0 || blocks <= 0 ||
-      blocks > slot_blocks || ratio <= 0) {
+      blocks > slot_blocks || ratio <= 0 || groups <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  const int64_t turns = (blocks + 7) / 8;
   hipLaunchKernelGGL(
       qsa_score_h4_d128_slots_f32_kernel,
-      dim3(static_cast<uint32_t>((blocks + 7) / 8), static_cast<uint32_t>(rows)), dim3(32), 0, stream,
+      dim3(static_cast<uint32_t>(turns < groups ? turns : groups), static_cast<uint32_t>(rows)), dim3(32), 0, stream,
       static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
       static_cast<float*>(scores), positions, slots, blocks, slot_blocks, ratio);
   return static_cast<int>(hipGetLastError());
@@ -3402,17 +3419,22 @@ extern "C" int hipengine_qwen4_exp_qsa_gate_context_strided_f32(
     void* output_f16,
     int64_t elements,
     int64_t head_dim,
+    int64_t f16_width,
+    int64_t f16_pad,
     hipStream_t stream) {
-  if (!context || !q_projected || !output || elements <= 0 || head_dim <= 0 ||
-      elements % head_dim != 0) {
+  if (!context || !q_projected || (!output && !output_f16) || elements <= 0 || (elements >> 2) > UINT32_MAX ||
+      head_dim <= 0 || head_dim % 4 != 0 || elements % head_dim != 0 || f16_pad < 0 || f16_pad % 4 != 0 ||
+      (f16_pad != 0 && (f16_width <= 0 || f16_width % 4 != 0)) ||
+      ((reinterpret_cast<uintptr_t>(context) | reinterpret_cast<uintptr_t>(q_projected) |
+        reinterpret_cast<uintptr_t>(output)) & 15) != 0 || (reinterpret_cast<uintptr_t>(output_f16) & 7) != 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   constexpr int threads = 256;
   hipLaunchKernelGGL(
       qsa_gate_context_strided_f32_kernel,
-      dim3(static_cast<uint32_t>((elements + threads - 1) / threads)), dim3(threads),
+      dim3(static_cast<uint32_t>((elements / 4 + threads - 1) / threads)), dim3(threads),
       0, stream, static_cast<const float*>(context),
       static_cast<const float*>(q_projected), static_cast<float*>(output),
-      static_cast<_Float16*>(output_f16), elements, head_dim);
+      static_cast<_Float16*>(output_f16), elements, head_dim, f16_width, f16_pad);
   return static_cast<int>(hipGetLastError());
 }

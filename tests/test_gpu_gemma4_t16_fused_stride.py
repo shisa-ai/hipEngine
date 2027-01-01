@@ -71,12 +71,5 @@ def test_fused_stride_matches_split_parent(counts, hidden, gate, up, stream_capt
     np.testing.assert_array_equal(host_out, parent)
     decoded = (host_out.astype(np.uint32) << 16).view(np.float32)
     np.testing.assert_allclose(decoded, fixture.reference, rtol=0.025, atol=0.025)
-    reference = fixture.reference.astype(np.float64)
-    candidate = decoded.astype(np.float64)
-    def probabilities(logits):
-        exp = np.exp(logits - np.max(logits, axis=-1, keepdims=True))
-        return exp / exp.sum(axis=-1, keepdims=True)
-    p, q = probabilities(reference), probabilities(candidate)
-    kl = np.sum(p * np.log(p / q), axis=-1)
-    assert np.max(kl) <= 0.05
-    assert np.mean(np.argmax(reference, axis=-1) == np.argmax(candidate, axis=-1)) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(decoded, fixture.reference, bound=8e-3, bf16=True)

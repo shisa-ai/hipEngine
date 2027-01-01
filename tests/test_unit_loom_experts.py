@@ -12,11 +12,15 @@ def test_preconvert_reuses_down_output_until_gate_finishes(monkeypatch):
     def kernel(name):
         return NS(root=name, launch=lambda args, **kw: events.append((name, tuple(args), kw['stream'])))
     lib = NS(route=kernel('routes'), gates={4: kernel('gate')}, downs={5: kernel('down')},
-             spans=NS(ptr=100), runtime=object())
+             spans=NS(ptr=100), runtime=object(), padded=False)
     monkeypatch.setattr(ex, 'bf16_to_fp16', lambda *args, **kw: events.append(('cast', args, kw['stream'])))
     ex._run(4, 5, 1, 2, 3, 4, 5, 6, 7, 8, 513, library=lib, stream=9)
     assert events == [('routes', (100 + 512 * 12, 2, 3), 9), ('cast', (1, 8, 513 * 2048), 9),
                       ('gate', (8, 3, 4, 5, 7), 9), ('down', (7, 3, 6, 8), 9)]
+    # A padded set takes FP16 rows as they are.
+    lib.padded, events[:] = True, []
+    ex._run(4, 5, 1, 2, 3, 4, 5, 6, 7, 8, 513, library=lib, stream=9)
+    assert events == [('routes', (100 + 512 * 12, 2, 3), 9), ('gate', (1, 3, 4, 5, 7), 9), ('down', (7, 3, 6, 8), 9)]
 
 
 def test_routed_loom_selection(monkeypatch):
@@ -50,3 +54,9 @@ def test_routed_loom_selection(monkeypatch):
         assert not run()
     assert not run()
     assert op.call_count == combine.call_count == 6
+    # The padded set has longer rows, so it asks for more room.
+    weights['expert_down'].spec.layout = rr.LAYOUT_RAW_GGUF
+    with rr._loom_prefill(owner, 4096):
+        assert rr._loom_experts(weights, scratch, 496, 2048, 512, 256, 8, rt, padded=True)
+        assert rr._loom_experts(weights, scratch, 512, 2048, 512, 256, 8, rt)
+        assert rr._loom_experts(weights, scratch, 512, 2048, 512, 256, 8, rt, padded=True) is None

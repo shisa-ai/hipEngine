@@ -29,14 +29,12 @@ def test_depthwise_staged_fallback():
             results.append(result)
         np.testing.assert_array_equal(*results)
         from hipengine.kernels.cpu_reference.vibevoice_asr import vibevoice_causal_conv1d
-        from scripts.quant_quality.metrics import per_row_metrics
+        from tests._quantized_operator import assert_operator_error
         quantized=[(f32_to_bf16_bits(x).astype(np.uint32)<<16).view(np.float32) for x in host]
         prefix,normed,resid,w,b,gamma=quantized
         conv=vibevoice_causal_conv1d(np.concatenate((prefix,normed)).T[None],w[:,None,:],b,groups=c)
         reference=conv[0,:,k-1:].T*gamma+resid
         actual=(results[1].astype(np.uint32)<<16).view(np.float32)
-        metrics=per_row_metrics(reference,actual,np.argmax(reference,axis=1),top_k=5)
-        assert metrics['kl_nats'].max() <= .05
-        assert metrics['top1_equal'].mean() >= .9
+        assert_operator_error(actual, reference, bound=8e-3, bf16=True)
     finally:
         for buf in buffers+outputs: free(buf)

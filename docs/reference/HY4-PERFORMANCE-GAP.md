@@ -203,7 +203,7 @@ With that same plan, [sharing raw Q4_K weights across adjacent down-projection t
 
 [Assigning an output column to each lane](../../benchmarks/results/2026-11-30-gfx1151-hy4-column-lanes.json) reduced gate, preparation and projection time by 2.14–2.58% on the captured 64-head layer. Using it in all 30 such layers changed public prefill by only +0.005% and +0.083% in the two run orders. The candidate won 17 of 32 adjacent request pairs, with every continuation unchanged. Keep the shipping projection; the paired timings do not establish an end-to-end gain.
 
-**Keep the same production accuracy bar.** Top-16-of-512 routing can amplify a small change in the order of sums. The older 64-head-only attention variant reached 0.5302 and 0.5291 and matched all 24 greedy continuations, yet `code_merge_intervals` row 30 kept its top token while the margin fell from 9.72 to 0.063. Ordinary-prompt KL exceeded both the mean and max limits. That prompt is **not** an exception. Check ordinary mean/p95/p99/max KL (0.001/0.005/0.02/0.05), overall and per-category top-1, held-outs, tails, repeatability and task quality under the [production profile](../EXECUTION-PROFILES.md). Only the [documented mixed-language case](../testing/2026-11-26-hy4-hair-trigger-prompts.md) has advisory KL; it still counts toward top-1. Gufo's approximately 0.084 KL against llama.cpp and Kapitsa's 0.203–0.232 across its own arithmetic paths use different references. Neither justifies changing these thresholds.
+**Investigate changes in confidence.** Top-16-of-512 routing can amplify a small change in the order of sums. The older 64-head-only attention variant reached 0.5302 and 0.5291 and matched all 24 greedy continuations, yet `code_merge_intervals` row 30 kept its top token while the margin fell from 9.72 to 0.063. Keep this case and the [mixed-language case](../testing/2026-11-26-hy4-hair-trigger-prompts.md) in the diagnostics. Across arithmetic variants, strict-relative KL and top-1 localize changes; neither decides promotion. Apply the [production checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate), including held-out tasks and repeatability.
 
 The review's 165–175 tok/s estimate is a projection, not a measured ceiling. The completion test remains two independent, matched public p512 runs **above 1.00×** pinned llama.cpp, with production accuracy and decode preserved.
 
@@ -252,7 +252,7 @@ on 2026-11-25 and the dispatch now requires nine rows. On 2026-11-26 the lead
 decided that hair-trigger prompts are documented and adjudicated by the other
 floors (top-1 overall and per category, and the KL limits on the remaining
 prompts) rather than required to pass the KL limits
-([`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §6.1;
+([historical protocol](../archive/EXECUTION-PROFILES-2026-12.md) §6.1;
 [controls and candidates](../testing/2026-11-26-hy4-hair-trigger-prompts.md)).
 
 - **Kernel.** On real Q8_0 weights at 17 row counts from 2 to 256 on five

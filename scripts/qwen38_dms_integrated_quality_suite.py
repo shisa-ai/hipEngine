@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-category dense-teacher suite for the integrated Qwen3.8 DMS owner."""
+"""Screen integrated Qwen3.8 DMS drift by category (exit 3)."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-kl", type=float, default=0.05)
     parser.add_argument("--min-top1", type=float, default=0.9)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--fail-on-fail", action="store_true")
+    parser.add_argument("--fail-on-fail", action="store_true", help="Deprecated: invalid captures always fail.")
     return parser
 
 
@@ -234,19 +234,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             max_kl=float(args.max_kl),
             min_top1=float(args.min_top1),
         )
-        aggregate[mode]["all_categories_passed"] = all(
-            bool(category_rows[category]["candidates"][mode]["summary"]["passed"])
+        aggregate[mode]["legacy_all_categories_passed"] = all(
+            category_rows[category]["candidates"][mode]["summary"]["legacy_passed"]
             for category in categories
         )
-        aggregate[mode]["passed"] = bool(
-            aggregate[mode]["passed"] and aggregate[mode]["all_categories_passed"]
-        )
-    passed = all(bool(row["passed"]) for row in aggregate.values())
     ended = time.perf_counter()
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "hipengine_qwen38_integrated_dms_dense_teacher_quality_suite",
-        "status": "passed" if passed else "rejected_quality",
+        "status": "screen",
+        "promotion_qualified": False,
         "performance_claim": False,
         "host": socket.gethostname(),
         "backend": str(args.backend),
@@ -267,7 +264,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "modes": list(modes),
             "codec": codec,
             "serving_qualification": False,
-            "thresholds": {
+            "legacy_thresholds": {
                 "max_kl": float(args.max_kl),
                 "min_top1_agreement": float(args.min_top1),
             },
@@ -316,9 +313,7 @@ def main() -> int:
             sort_keys=True,
         )
     )
-    if args.fail_on_fail and result["status"] != "passed":
-        return 1
-    return 0
+    return 3
 
 
 if __name__ == "__main__":

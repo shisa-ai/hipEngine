@@ -65,6 +65,7 @@ from hipengine.runtime.gguf_linear import (
 if TYPE_CHECKING:
     from hipengine.core.pm4.transport import GraphSubmission, HipGraphSubmission
     from hipengine.generation.prompt_images import ImageRows
+    from hipengine.speculative.solospec import Proposal
 
 #: Prefill chunk bound for the bring-up scratch sizing. 1024
 #: rows amortize the Q4/Q6 WMMA prefill projections better than 512 on
@@ -517,6 +518,9 @@ class MuseGlimmerResidentSession:
             if buffer is not None:
                 free(buffer, runtime=rt)
                 setattr(self, name, None)
+        if self._draft_adapter is not None:
+            self._draft_adapter.close(runtime=rt)
+            self._draft_adapter = None
         self._prefill_fullgemm_workspace.close()
         if self._scratch is not None:
             self._scratch.close(rt)
@@ -963,7 +967,7 @@ class MuseGlimmerResidentSession:
             if not retain:
                 self.runtime.graph_destroy(graph)
 
-    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False):
+    def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...], *, tree=False, draft_rows=0):
         """Capture block verification by arithmetic and row count; replay
         removes the per-cycle host dispatch bubble (~740 eager launches, ~7 ms).
         Returns an owned submission or None (eager verify remains the fallback).
@@ -977,6 +981,8 @@ class MuseGlimmerResidentSession:
             key += ('uniform_int8',)
         if tree:
             key += ('tree',)
+        if draft_rows:
+            key += ('solospec', int(draft_rows))
         cache = getattr(self, "_verify_graph_exec", None)
         if cache is None:
             cache = self._verify_graph_exec = {}
@@ -1018,11 +1024,11 @@ class MuseGlimmerResidentSession:
             self._exact_multirow = True
             # Warm every kernel on the capture stream outside capture.
             self._vg_stage_inputs(np.zeros(tokens, dtype=np.int64), self._length, tokens)
-            self._verify_graph_body(stream, tokens, key[1], tree=tree)
+            self._verify_graph_body(stream, tokens, key[1], tree=tree, draft_rows=draft_rows)
             rt.stream_synchronize(stream)
             rt.stream_begin_capture(stream, mode=0)
             try:
-                self._verify_graph_body(stream, tokens, key[1], tree=tree)
+                self._verify_graph_body(stream, tokens, key[1], tree=tree, draft_rows=draft_rows)
                 graph = rt.stream_end_capture(stream)
             except BaseException:
                 if rt.stream_is_capturing(stream):
@@ -1061,7 +1067,8 @@ class MuseGlimmerResidentSession:
         host[start:start + tokens] = np.arange(pos, pos + tokens) if positions is None else positions
         copy_host_array_to_device(self._vg_inputs, host, runtime=self.runtime)
 
-    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False) -> None:
+    def _verify_graph_body(self, stream: int, tokens: int, tap_layers: tuple[int, ...], *, tree=False,
+                           draft_rows=0) -> None:
         """Kernel-only verification with graph-stable arguments.
 
         Mirrors the ``exact_multirow`` branch of ``_forward_block`` launch for
@@ -1069,6 +1076,7 @@ class MuseGlimmerResidentSession:
         + fused residual boundaries). IDs, positions, paths and the live key
         end share one ``_vg_inputs`` allocation uploaded
         before replay; tap and logits land in fixed buffers. No host work.
+        The last ``draft_rows`` rows take the SoloSpec adapter.
         """
 
         from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
@@ -1097,6 +1105,8 @@ class MuseGlimmerResidentSession:
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
+            if draft_rows:
+                self._draft_qkv_delta(layer, tokens, draft_rows, kw)
             if layer in tap_index:
                 slot = tap_index[layer]
                 bf16_to_f32(
@@ -1117,7 +1127,14 @@ class MuseGlimmerResidentSession:
                 self.max_context, cfg.sliding_window if is_swa else 0, key_end_dev=self._vg_inputs.ptr,
                 paths_ptr=self._vg_paths_ptr if tree else 0, stream=stream,
             )
+            if draft_rows:
+                self._draft_output_delta(layer, tokens, draft_rows, kw)
             self._verify_ffn(layer, src, dst, tokens, kw)
+        if draft_rows:
+            from hipengine.kernels.hip_gfx1100.speculative.solospec import drop_logit
+
+            drop_logit(self.logits_bf16.ptr, cfg.vocab_size, self._draft_adapter.mask_token_id,
+                       first=tokens - draft_rows, rows=draft_rows, **kw)
         if tree:
             return  # Greedy tree replay applies the logit transform in argmax.
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
@@ -1179,7 +1196,7 @@ class MuseGlimmerResidentSession:
                   np.empty((tokens, cfg.vocab_size), dtype=np.float32))
         copy_device_to_host(logits.ctypes.data, DeviceBuffer(result.ptr, logits.nbytes), runtime=rt)
         tap_host = None
-        if tap_destination is None:
+        if tap_destination is None and n_taps:
             staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
             copy_device_to_host(staging.ctypes.data, DeviceBuffer(self._vg_tap_buf.ptr, staging.nbytes), runtime=rt)
             tap_host = np.ascontiguousarray(staging.transpose(1, 0, 2))
@@ -1300,11 +1317,6 @@ class MuseGlimmerResidentSession:
                 raise ValueError('tree position does not follow its parent')
         self._cross_attn_split_threshold()
         self._ensure_vg_inputs()
-        if not hasattr(self, '_tree_cache'):
-            pointers = np.asarray([b.ptr for pair in self._kv for b in pair], dtype=np.uintp)
-            cache = self._scratch.alloc(pointers.nbytes, rt)
-            copy_host_array_to_device(cache, pointers, runtime=rt)
-            self._tree_cache = cache
         self._vg_paths_host[:paths.size] = paths.ravel()
         if tap_destination.nbytes < n * len(tap_layers) * self.config.n_embd * 2:
             raise ValueError('draft tap destination is too small')
@@ -1327,7 +1339,7 @@ class MuseGlimmerResidentSession:
         if leaf + 1 != len(path):
             try:
                 muse_glimmer_compact_path(
-                    self._tree_cache.ptr, tap_destination.ptr, self._vg_paths_ptr + leaf * paths.strides[0],
+                    self._tree_caches(), tap_destination.ptr, self._vg_paths_ptr + leaf * paths.strides[0],
                     start, len(self._kv) * 2, self.config.kv_dim, self.config.n_embd * len(tap_layers),
                     stream=self._vg_stream, runtime=rt,
                 )
@@ -1338,6 +1350,158 @@ class MuseGlimmerResidentSession:
         self._record_history(ids[path], start)
         self._length = start + len(path)
         return result
+
+    # -- SoloSpec: the target drafts its own next block --------------------
+    _draft_adapter: Any = None
+
+    @property
+    def draft_adapter(self) -> Any:
+        return self._draft_adapter
+
+    def attach_draft_adapter(self, adapter: Any) -> None:
+        """Own a SoloSpec adapter. Captured graphs read it until the session closes."""
+        self._require_open()
+        if self._draft_adapter is not None:
+            raise RuntimeError('a draft adapter is already attached')
+        self._solo_h = self._scratch.alloc(self._MAX_VERIFY_ROWS * 3 * adapter.rank * 4, self.runtime)
+        self._draft_adapter = adapter
+
+    def _draft_delta(self, a, segments, hidden, tokens, rows, kw) -> None:
+        from hipengine.kernels.hip_gfx1100.speculative.solospec import lora_down, lora_up
+
+        adapter, first, h = self._draft_adapter, tokens - rows, self._solo_h.ptr
+        lora_down(self._int8_verify.work, a, h, block_rows=tokens, first=first, rows=rows, hidden=hidden,
+                  rank=len(segments) * adapter.rank, **kw)
+        lora_up(h, segments, first=first, rows=rows, rank=adapter.rank, scale=adapter.scale, **kw)
+
+    def _draft_qkv_delta(self, layer, tokens, rows, kw) -> None:
+        """Adapt Q, K and V while the workspace still holds their shared input."""
+        cfg, factors = self.config, self._draft_adapter.layers[layer]
+        outputs = ((self.q_bf16.ptr, cfg.qkv_dim), (self.k_bf16.ptr, cfg.kv_dim), (self.v_bf16.ptr, cfg.kv_dim))
+        self._draft_delta(factors.qkv_a, [(b, *out) for b, out in zip(factors.qkv_b, outputs)],
+                          cfg.n_embd, tokens, rows, kw)
+
+    def _draft_output_delta(self, layer, tokens, rows, kw) -> None:
+        cfg, factors = self.config, self._draft_adapter.layers[layer]
+        self._draft_delta(factors.out_a, [(factors.out_b, self.attn_proj.ptr, cfg.n_embd)],
+                          cfg.qkv_dim, tokens, rows, kw)
+
+    def can_draft_packed(self, rows: int) -> bool:
+        """Every adapted projection must read the shared INT8 workspace."""
+        cfg = self.config
+        return (self._draft_adapter is not None and self._images is None
+                and rows <= min(self._MAX_VERIFY_ROWS, self.prefill_chunk)
+                and not getattr(self, '_verify_graph_failed', False)
+                and all(self.loaded.weight(f'blk.{i}.{name}.weight').spec.uniform_t16
+                        for i in range(cfg.n_layers)
+                        for name in ('attn_q', 'attn_k', 'attn_v', 'attn_gate', 'attn_output')))
+
+    _SOLO_TOP_K = 8
+
+    def verify_and_draft(self, proposal: Proposal, draft_rows: int, *,
+                         logits: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Check a proposal tree and draft the positions after its root in one pass.
+
+        Returns the target's choice after each proposal row (with ``logits``, its
+        FP32 logits there), then the adapted model's top-k ids and logits for
+        positions 1..``draft_rows`` after the root. Nothing is committed: call
+        :meth:`commit_path` with the rows to keep. Draft rows see the likeliest
+        chain and each other, as in training, never the alternatives.
+        """
+        self._require_open()
+        checked, start = len(proposal.tokens), self._length
+        n = checked + draft_rows
+        if self._int8_verify is None or not self.can_draft_packed(n):
+            raise NotImplementedError('SoloSpec needs INT8 verification and uniform Q4_K attention projections')
+        if draft_rows < 1 or start + n > self.max_context:
+            raise ValueError('the packed block needs draft rows and room in the cache')
+        self._cross_attn_split_threshold()
+        self._ensure_vg_inputs()
+        paths = np.zeros((n, n + 1), dtype=np.int32)
+        for row, parent in enumerate(proposal.parents):
+            if parent >= 0:
+                paths[row] = paths[parent]
+            paths[row, 0] += 1
+            paths[row, paths[row, 0]] = row
+        seen = np.r_[:proposal.chain, checked:n]
+        paths[checked:, 0] = seen.size
+        paths[checked:, 1:1 + seen.size] = seen
+        self._vg_paths_host[:paths.size] = paths.ravel()
+        positions = start + np.r_[proposal.depths(), 1:1 + draft_rows]
+        ids = np.r_[np.asarray(proposal.tokens, dtype=np.int64),
+                    np.full(draft_rows, self._draft_adapter.mask_token_id)]
+        with self._dense_iq_context():
+            graph = self._ensure_verify_graph(n, (), tree=True, draft_rows=draft_rows)
+        if graph is None:
+            raise RuntimeError(f'SoloSpec needs a captured graph: {self._verify_graph_fallback}')
+        try:
+            picks, _ = self._verify_with_taps_graph(graph, ids, (), greedy=True, positions=positions)
+            if logits:
+                picks = np.empty((checked, self.config.vocab_size), dtype=np.float32)
+                self._solo_logits(0, checked)
+                self.runtime.stream_synchronize(self._vg_stream)
+                copy_device_to_host(picks.ctypes.data, DeviceBuffer(self._vg_logits_buf.ptr, picks.nbytes),
+                                    runtime=self.runtime)
+            top_ids, top_logits = self._draft_top_k(checked, draft_rows)
+        except BaseException:
+            self._decode_poisoned = True
+            raise
+        self._solo_block = ids[:checked], paths[:checked]
+        return picks[:checked], top_ids, top_logits
+
+    def _solo_logits(self, first: int, rows: int) -> None:
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+
+        cfg = self.config
+        bf16_to_f32_logits(self.logits_bf16.ptr + first * cfg.vocab_size * 2, self._vg_logits_buf.ptr,
+                           rows * cfg.vocab_size, float(cfg.logit_scale),
+                           float(cfg.final_logit_softcapping or 0.0), stream=self._vg_stream, runtime=self.runtime)
+
+    def _draft_top_k(self, first: int, rows: int) -> tuple[np.ndarray, np.ndarray]:
+        from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
+
+        cfg, rt, k, stream = self.config, self.runtime, self._SOLO_TOP_K, self._vg_stream
+        if not hasattr(self, '_solo_top'):
+            self._solo_top = self._scratch.alloc(self._MAX_VERIFY_ROWS * k * 8, rt)
+        size = rows * k * 4
+        self._solo_logits(first, rows)
+        dflash2_top16_rows(self._vg_logits_buf.ptr, self._solo_top.ptr, self._solo_top.ptr + size,
+                           rows, cfg.vocab_size, k, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        host = np.empty((2, rows, k), dtype=np.int32)
+        copy_device_to_host(host.ctypes.data, DeviceBuffer(self._solo_top.ptr, host.nbytes), runtime=rt)
+        return host[0], host[1].view(np.float32)
+
+    def commit_path(self, rows: Sequence[int]) -> None:
+        """Keep one root-to-leaf path of the last packed block, closing any gaps in the cache."""
+        ids, paths = self._solo_block
+        leaf = rows[-1]
+        if list(rows) != paths[leaf, 1:1 + paths[leaf, 0]].tolist():
+            raise ValueError('expected a path from the root of the last proposal')
+        if leaf + 1 != len(rows):
+            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                muse_glimmer_compact_path,
+            )
+
+            try:
+                muse_glimmer_compact_path(self._tree_caches(), 0, self._vg_paths_ptr + leaf * paths.strides[0], self._length,
+                                          len(self._kv) * 2, self.config.kv_dim, 0,
+                                          stream=self._vg_stream, runtime=self.runtime)
+                self.runtime.stream_synchronize(self._vg_stream)
+            except BaseException:
+                self._decode_poisoned = True
+                raise
+        self._record_history(ids[list(rows)], self._length)
+        self._length += len(rows)
+
+    def _tree_caches(self) -> int:
+        """Device table of every layer's K and V cache."""
+        if not hasattr(self, '_tree_cache'):
+            pointers = np.asarray([b.ptr for pair in self._kv for b in pair], dtype=np.uintp)
+            cache = self._scratch.alloc(pointers.nbytes, self.runtime)
+            copy_host_array_to_device(cache, pointers, runtime=self.runtime)
+            self._tree_cache = cache
+        return self._tree_cache.ptr
 
     def verify_greedy_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int], *,

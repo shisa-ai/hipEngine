@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from hipengine.quant.gguf import GGMLQuantizationType
+from tests._quantized_operator import assert_integer_projection, quantized_rows, selected_product
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -204,8 +205,12 @@ def test_iq2_xs_mmq32_passes_populated_expert_quality_gate(libraries) -> None:
         np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0))
     )
     assert max_rel <= 0.05
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    quantized = quantized_rows(_bf16_u16_to_f32(x), storage='d4', planes=1)
+    reference = np.concatenate([
+        selected_product(quantized, bank, compact.selected, GGMLQuantizationType.IQ2_XS)
+        for bank in (gate, up)
+    ], axis=1)
+    assert_integer_projection(actual_f32, reference, bf16=True)
 
 
 def test_iq2_xs_mmq32_wrapper_validation() -> None:

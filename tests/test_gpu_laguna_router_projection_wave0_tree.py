@@ -260,12 +260,5 @@ def test_router_projection_wave0_tree_matches_retained_and_cpu_edges() -> None:
         np.testing.assert_array_equal(actual.view(np.uint32), control.view(np.uint32))
         assert np.isfinite(actual).all()
         cpu = bf16_to_float32(hidden_bits).astype(np.float64) @ weight.astype(np.float64).T
-        actual64 = actual.astype(np.float64)
-        actual_prob = np.exp(actual64 - float(np.max(actual64)))
-        cpu_prob = np.exp(cpu - float(np.max(cpu)))
-        actual_prob /= actual_prob.sum()
-        cpu_prob /= cpu_prob.sum()
-        kl = float(np.sum(cpu_prob * np.log(np.maximum(cpu_prob, 1e-300) / np.maximum(actual_prob, 1e-300))))
-        top1 = float(int(np.argmax(actual64)) == int(np.argmax(cpu)))
-        assert kl <= 0.05
-        assert top1 >= 0.90
+        np.testing.assert_allclose(actual, cpu, rtol=1e-5, atol=1e-5)
+        assert actual.argmax() == cpu.argmax()

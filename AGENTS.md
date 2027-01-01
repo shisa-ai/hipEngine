@@ -8,9 +8,11 @@ else is read only when the task needs it.
 **The job:** after a model's initial implementation, focus fully on production
 speed and production quality, and be at least as fast as the best engine on
 the same hardware (llama.cpp, Gufo) with output quality no worse than theirs.
-Process exists to serve that goal. When a rule here seems to block a real
-speed or quality win, say so to the lead instead of working around it with
-smaller changes.
+
+**Be permissive about what we investigate. Be rigorous about what we ship.**
+Explore algorithms, arithmetic, layouts, fusion and scheduling within the
+architecture and correctness contracts. Match evidence to the decision. If a
+rule blocks a speed or quality win, tell the lead what it prevents.
 
 Instruction precedence: platform, system and developer instructions first, then
 this file.
@@ -34,13 +36,16 @@ this file.
 ### History is not instructions
 
 `docs/campaigns/`, `docs/archive/`, `worklog/entries/`, `benchmarks/HISTORY.md`
-and `benchmarks/results/` are history. **Do not read them by default.** Open
+and `benchmarks/results/` are history, as are dated decisions in `docs/PLAN.md`. **Do not read them by default.** Open
 them only when you are working on that specific campaign or model, or when you
 need the reason behind a specific past decision. Nothing in them binds you,
 including gates, thresholds and "keep strict" conclusions. Where they conflict
 with the documents above, the documents above win. Before trying an
 optimization, search `benchmarks/experiments/` and the frozen ledger
-`benchmarks/EXPERIMENTS.md`, not the worklog.
+`benchmarks/EXPERIMENTS.md`, not the worklog. Before resuming a saved search,
+check its source, baseline, metric and guards against the assigned goal and
+current rules. Preserve old results. Refresh stale controls and rebaseline
+under the assigned objective, then report. Ask before changing that objective.
 
 ## Decision authority
 
@@ -62,7 +67,10 @@ directives.
 
 Each of these names a failure that has happened in this repo.
 
-- **Ship it on.** Working code lands enabled on the default path. A flag is a
+- **Ship product capabilities enabled.** This does not select experimental
+  arithmetic for production. Measure qualified speed wins in `fast` explicitly;
+  promote the tested plan after the model and ownership checks (§4–5 of
+  `docs/EXECUTION-PROFILES.md`). A flag is a
   rollback lever, not a hiding place. Default-off needs a named concrete cause
   (observed failure, unmet precondition, resource conflict) written where the
   flag is defined. "Not yet benchmarked" is not a cause.
@@ -90,17 +98,17 @@ Each of these names a failure that has happened in this repo.
 
 - Production quality is judged by the operator gate (kernel vs float64
   reference, within its precision class) and the model-quality gate (gold-text
-  NLL and task battery). `strict` is a debugging and bisection oracle, not the
+  NLL and task battery, or the relevant non-text outcome). `strict` is a debugging and bisection oracle, not the
   bar. Across arithmetic variants, output identity, strict-relative KL and
   top-1 are diagnostics. Require output identity only for strict or explicitly
   exact comparisons. Keep same-schedule determinism and ownership checks. See
   [`docs/EXECUTION-PROFILES.md`](docs/EXECUTION-PROFILES.md) §4.
 - Kernel work follows the loop in [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md):
-  use DUODISCOVER by default. Rank stages by gap, change one mechanism,
-  check each variant against the operator reference and test replay rankings
-  against real runs. Keep or delete on end-to-end A/B, never on a proxy.
-  Do not spend iterations on sub-2% tweaks while a stage is more than 20%
-  behind its comparator.
+  prioritize recoverable request time relative to cost and uncertainty. No
+  minimum gain or fixed number of attempts limits investigation. Allow bounded
+  multi-step experiments in isolation. Measure directly or use DUODISCOVER to
+  check a replay before pruning. Check operator accuracy before ranking and
+  confirm wins end to end on the intended public path.
 - **Measured vs inferred.** When you state a number, say what measured it
   (command, host, model). Label projections as projections. That is the whole
   evidence rule for conversation and commit messages; published benchmark rows
@@ -117,6 +125,8 @@ lead, not a refactor.
 - **Four-axis plugin registry.** Kernels are keyed by
   `(backend, layer, quant, variant)`. Never add `if backend == ...` or
   `if quant == ...` branches in dispatch, engine or model code; register a key.
+  Specialize by supported shapes, layout and hardware capabilities in the
+  registered implementation or its plan owner.
 - **Fused kernels keep an unfused fallback** registered under their primitives.
 - **Kernel bodies take raw device pointers**, never framework tensors. Only host
   launch wrappers convert.
@@ -159,8 +169,9 @@ lead, not a refactor.
   be asked.
 - **Worklog entries** (`python3 scripts/worklog.py new`, committed with the
   unit) are for decisions, blockers, handoffs, and substantial landed units the
-  next session needs. They are not for rejected experiments: those get one new
-  [experiment file](benchmarks/experiments/README.md). Committed entries are immutable.
+  next session needs. Record routine experiment outcomes in one
+  [experiment file](benchmarks/experiments/README.md) per mechanism or sweep
+  instead. Committed worklog entries are immutable.
 - Docs under `docs/` carry front-matter (`status:` and `owns:`). After adding
   or moving one, run `python3 scripts/docs/check_docs.py --write`, then
   `python3 scripts/docs/check_all.py`. No hard-coded home directories in docs:
@@ -171,8 +182,9 @@ lead, not a refactor.
 
 ## README
 
-The root `README.md` is a lead-reviewed public product page. **Do not edit it
-unless the lead asked for a specific change.** Then read
+The root `README.md` is a lead-reviewed public product page. Edit only on
+specific lead request or within Rule 0's fixed scope for an assigned release
+or published benchmark rollup (release line or existing generated cells). Read
 [`docs/HOWTO-README.md`](docs/HOWTO-README.md) in full, touch only the
 requested lines, run its self-check, and run
 `python3 scripts/sync_benchmark_readme.py --check` and
@@ -190,16 +202,18 @@ requested lines, run its self-check, and run
   Types: `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `port`,
   `kernel`.
 - **No bylines:** no `Co-authored-by`, no agent attribution, no generated-by
-  footers, no session URLs. Enforced by `scripts/check_commit_msg.py`
-  (`python3 scripts/install_commit_msg_hook.py`).
+  footers, no session URLs. Install the local guard once per clone with
+  `python3 scripts/install_commit_msg_hook.py`. Git does not clone hooks;
+  `python3 scripts/check_commit_msg.py <message-file>` also works directly.
 - **Rebased hashes:** run `python3 scripts/commit_refs.py install-hooks` once per
   clone. After a rebase or amend it updates the hashes that benchmarks and docs
   cite. Commit those edits before you push.
 - Never commit model weights, compiled `.so`/JIT caches, profiler dumps, raw
   logs, secrets, agent-runner folders (`.claude/`, `.codex/`, `.pi/`,
   `.multiloop/`) or vendored upstream repos.
-- Same-file contention on a high-traffic file (`AGENTS.md`, `docs/PLAN.md`,
-  registries, `hipengine/core/*`): stop and coordinate rather than force it.
+- Coordinate when another writer is working on the same file, especially
+  `AGENTS.md`, `docs/PLAN.md`, kernel/model registries or `hipengine/core/*`.
+  Single-owner edits proceed normally.
 
 ## External reference repos
 

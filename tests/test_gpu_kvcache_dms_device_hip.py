@@ -3,7 +3,7 @@
 Drives the registered ``dms_compact`` HIP kernels through
 ``DMSCompactBackend`` (device payload path) and verifies bit-exact parity
 with the host parent: identical extent metadata, identical slot payloads
-(BF16 bits), device attention within the KL/top-1 gate of
+(BF16 bits), device attention within the numerical tolerance of
 ``compact_attention_reference``, fail-closed overflow with the device
 state untouched, and determinism across backends. Host-reference callers
 select host payloads explicitly; serving requests device storage. GPU cases
@@ -179,18 +179,6 @@ def _live_k_payload(backend: DMSCompactBackend, rid: int, layer: int) -> list[np
     ]
 
 
-def _softmax_kl_max(ref: np.ndarray, cand: np.ndarray) -> float:
-    ref64 = ref.astype(np.float64)
-    cand64 = cand.astype(np.float64)
-
-    def logsm(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    log_ref, log_cand = logsm(ref64), logsm(cand64)
-    return float(np.max(np.sum(np.exp(log_ref) * (log_ref - log_cand), axis=-1)))
-
-
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
 def test_device_pack_append_attention_parity_bit_exact() -> None:
     try:
@@ -279,8 +267,7 @@ def test_device_pack_append_attention_parity_bit_exact() -> None:
                 )[0]
                 diff = float(np.max(np.abs(got - want)))
                 assert diff < 1e-4, f"attention max abs diff {diff}"
-                kl = _softmax_kl_max(want.reshape(1, -1), got.reshape(1, -1))
-                assert kl <= 0.05, f"attention KL {kl}"
+                np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
         # Registered kernel is what the backend used.
         assert (
             resolve(

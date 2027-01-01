@@ -7,7 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -374,15 +374,5 @@ def test_laguna_weighted_top10_is_bit_exact_to_registered_fallback_and_passes_cp
         bf16_to_float32(shared_bits),
         bf16_to_float32(post_bits),
     )
-    routed_result = evaluate_logits(
-        np.asarray(cpu_routed, dtype=np.float32)[None, :],
-        bf16_to_float32(actual_routed)[None, :],
-    )
-    hidden_result = evaluate_logits(
-        np.asarray(cpu_hidden, dtype=np.float32)[None, :],
-        bf16_to_float32(actual_hidden)[None, :],
-    )
-    assert routed_result.kl_mean <= 0.05
-    assert routed_result.top1_agreement >= 0.90
-    assert hidden_result.kl_mean <= 0.05
-    assert hidden_result.top1_agreement >= 0.90
+    assert_operator_error(bf16_to_float32(actual_routed), cpu_routed, bound=8e-3, bf16=True)
+    assert_operator_error(bf16_to_float32(actual_hidden), cpu_hidden, bound=8e-3, bf16=True)

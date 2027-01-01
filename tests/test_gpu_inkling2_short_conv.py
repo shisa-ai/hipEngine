@@ -279,12 +279,8 @@ def test_device_short_convolution_preserves_separate_visit_histories(monkeypatch
             for name, x, t, gpu in zip(("k", "v"), inputs, taps, actual, strict=True):
                 ref = refs[visit].convolve(name, x, t, dynamic=bool(visit))
                 np.testing.assert_allclose(gpu, ref, rtol=1e-6, atol=1e-6)
-                assert np.argmax(gpu) == np.argmax(ref)
-                rp = np.exp(ref.astype(np.float64) - np.max(ref))
-                gp = np.exp(gpu.astype(np.float64) - np.max(gpu))
-                rp /= rp.sum()
-                gp /= gp.sum()
-                assert np.sum(rp * (np.log(rp) - np.log(gp))) <= 0.05
+                from tests._quantized_operator import assert_operator_error
+                assert_operator_error(gpu, ref, bound=1e-5)
         assert len(owner.histories) == 4
     finally:
         owner.close()
