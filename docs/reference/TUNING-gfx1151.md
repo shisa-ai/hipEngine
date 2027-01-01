@@ -4,7 +4,7 @@ owns: gfx1151 performance tuning playbook, baseline refresh protocol, and lane b
 ---
 # gfx1151 / Strix Halo Tuning Plan
 
-Last updated: 2026-09-11
+Inference lessons updated 2027-01-02. The baseline and stack notes date to 2026-09-11.
 
 This is the tuning and validation playbook for native Strix Halo / `gfx1151`
 runs. It exists because gfx1151 is not just a smaller W7900. Strix Halo is an
@@ -14,6 +14,8 @@ kernel evidence is useful lineage, but every promoted gfx1151 default needs a
 same-device correctness and performance gate.
 
 Scope:
+
+- Qwen4 and Qwen3.8-Flash-Next GGUF `UD-Q4_K_XL` prompt processing and serving;
 
 - hipEngine PARO packed decode/prefill on `hip_gfx1151`;
 - hipEngine GGUF `UD-Q4_K_M` / `UD-Q4_K_S` decode/prefill on `hip_gfx1151`;
@@ -30,6 +32,59 @@ Non-goals:
 - Do not use llama.cpp memory counters on this APU as model-footprint evidence;
   the sysfs VRAM aperture is raw-only/noisy. Use hipEngine tracked allocator
   peaks for hipEngine memory.
+
+## Inference lessons from Qwen4 and Flash-Next
+
+Start with the symptom in the serving trace. Even models that share a runner
+can spend their time differently. In the [prompt mixer experiment](../../benchmarks/experiments/2027-01-01-qwen4-prompt-mixer-pawCbVOJEVSo.md)
+on Strix Halo, the combined changes cut 4,096-token prompt time from 1,367 to
+1,018 ms on Qwen4-35B-A3B and from 2,250 to 2,142 ms on Qwen3.8-Flash-Next.
+Both used `UD-Q4_K_XL`. Treat the following as tests to try on another model,
+not as expected gains. The examples below are from Qwen4.
+
+### Prompt processing
+
+- **If a matrix product slows down at a particular width, vary the row stride.**
+  Rows of 2,048 or 4,096 FP16 values place the same columns at the same offset
+  in each 4 KiB page. Test for cache conflicts by padding the physical stride
+  without changing the logical width. [Padding by 32 to 128 FP16 values](../../benchmarks/experiments/2027-01-01-qwen4-row-pad-sR9PQ6x3o3VE.md)
+  worked equally well. Check every reader against packed rows. The prompt
+  timing also includes removing an FP32 copy, so it does not isolate padding.
+- **Trace each intermediate to its next reader.** The mixer could defer a
+  residual write until the next layer summed the expert outputs. Where all
+  readers accepted FP16, it could also skip the FP32 copy. Distinguish a
+  layout-only change from a change to rounding or accumulation order.
+- **If independent work runs in sequence, time it on a second stream.**
+  Overlapping the shared expert with routing and the other experts, then the
+  recurrence gate and coefficients with the main product, took 4,096 tokens
+  from 1,028 to 1,005 ms. [Test short prompts separately](../../benchmarks/experiments/2027-01-01-qwen4-side-queue-C2isFQq0RE6Y.md):
+  the long-prompt kernels helped at 64 rows but lost at 32.
+
+### Decode and serving
+
+- **Time the first pass at each batch width separately from later passes.**
+  Where whole passes could be recorded, [skipping per-layer graph capture](../../benchmarks/experiments/2027-01-01-qwen4-layer-graphs-off-S2QORrxAQ8mk.md)
+  cut the first eight-row pass from 85 to 26 ms. Later passes took 27 and
+  26 ms respectively. A warmed benchmark would miss most of the difference.
+- **For a few rows, check what workgroups wait for.** The [expert router](../../benchmarks/experiments/2027-01-01-qwen4-router-roles-vWHtSL7nRAF3.md)
+  assigns experts by group number. The last group to finish selects the
+  experts for every row. A group that waited for its peers was just as fast
+  in isolation but could hang when other work occupied the GPU.
+- **Measure draft cost and accepted output together.** The [MTP drafter](../../benchmarks/experiments/2027-01-01-qwen4-mtp-draft-time-AFsnJfXcuBv8.md)
+  checked that its output weights matched the target's on sampled rows, then
+  reused the target's shortlist instead of scoring the full vocabulary.
+  That and the small-batch kernel changes cut draft time from 2.1 to 1.1 ms.
+  The target still verifies drafts. Compare answer speed across prompts:
+  cheaper drafts can still lose if the target rejects more of them.
+- **Trace when the first token is ready and when the client gets it.**
+  Plain requests [waited for an extra decode step](../../benchmarks/experiments/2027-01-01-qwen4-first-token-qtvCZ4zJZxeO.md)
+  after sampling. Publishing before that step saved about 18 ms without
+  changing answer throughput. Drafted requests already did this.
+
+When transferring a change, confirm which kernels and replay path actually ran
+through `hipengine serve` or `LLM.generate()`. Compare whole requests at the
+intended concurrency and on both sides of dispatch thresholds. Follow the
+[optimization loop](../OPTIMIZATION.md) for correctness and quality checks.
 
 ## Evidence To Start From
 

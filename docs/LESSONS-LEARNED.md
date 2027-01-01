@@ -5,7 +5,8 @@ owns: Architecture-independent porting, build, and runtime gotchas, plus histori
 # Lessons Learned
 
 This file owns architecture-independent porting, build, and runtime lessons.
-Put architecture-specific guidance in [RDNA3-TUNING-GUIDE.md](RDNA3-TUNING-GUIDE.md).
+For hardware-specific guidance, see the [RDNA3 tuning guide](RDNA3-TUNING-GUIDE.md)
+and [Strix Halo inference lessons](reference/TUNING-gfx1151.md#inference-lessons-from-qwen4-and-flash-next).
 Keep new guidance compact and actionable; implementation history and measurements
 belong in immutable `worklog/entries/` and `benchmarks/results/`. The older case
 studies below remain as references, not instructions to append more history.
