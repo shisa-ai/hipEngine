@@ -2,8 +2,7 @@
 
 M3 acceptance gate: a *real* GPU ``mtp_nextn_layer`` registered under
 ``KernelKey(backend, "mtp_nextn_layer", "w4_gguf", "qwen35_dense_logits")`` whose
-logits match the ``cpu_reference`` oracle on the F32 M3 fixture within
-KL<=0.05 and top-1 agreement >= 90%.
+logits match the ``cpu_reference`` oracle on the F32 M3 fixture.
 
 Why this does not assert ``MissingKernelError``:
   ``hipengine/kernels/registry.py`` ``_candidate_keys`` appends ``cpu_reference``
@@ -18,7 +17,7 @@ Why this does not assert ``MissingKernelError``:
        gate comparison would be a tautology, not a GPU run).
 
   Once a native kernel lands, the key appears and ``resolve`` returns the GPU
-  kernel; the KL/top-1 gate then becomes a real correctness check.  The
+  kernel; the comparison then tests two implementations. The
   eh_proj sub-kernel already follows this pattern (see
   ``test_gpu_mtp_nextn_eh_proj_hip.py``).
 """
@@ -35,9 +34,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = REPO_ROOT / "benchmarks/fixtures/qwen35_gguf_mtp_nextn_cpu_reference_fixture.json"
 
-# Gate thresholds mirror scripts/gguf_mtp_oracle_gate.py defaults.
-MAX_KL = 0.05
-MIN_TOP1 = 0.90
 
 
 def _hip_available() -> bool:
@@ -64,19 +60,6 @@ def fixture() -> dict:
 
 def _f32(value) -> np.ndarray:
     return np.ascontiguousarray(value, dtype=np.float32)
-
-
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=-1, keepdims=True)
-    exp = np.exp(shifted)
-    return exp / np.sum(exp, axis=-1, keepdims=True)
-
-
-def _kl_divergence(p: np.ndarray, q: np.ndarray) -> np.ndarray:
-    eps = np.finfo(np.float32).tiny
-    p_safe = np.clip(p, eps, 1.0)
-    q_safe = np.clip(q, eps, 1.0)
-    return np.sum(p_safe * (np.log(p_safe) - np.log(q_safe)), axis=-1)
 
 
 def _exact_key_registered(backend: str) -> bool:
@@ -153,7 +136,7 @@ def test_hip_mtp_nextn_layer_key_registered(backend):
 
 @pytest.mark.parametrize("backend", ["hip_gfx1100", "hip_gfx1151"])
 def test_hip_mtp_nextn_layer_matches_cpu_reference_gate(backend, fixture):
-    """KL<=0.05 and top-1>=90% vs cpu_reference, on a *native* hip kernel.
+    """Compare F32 logits with the CPU fixture on a native HIP kernel.
 
     Skipped (not failed) while RED: until the exact hip key exists, resolve()
     returns the cpu_reference oracle and the comparison would be a tautology.
@@ -176,17 +159,6 @@ def test_hip_mtp_nextn_layer_matches_cpu_reference_gate(backend, fixture):
 
     assert actual.shape == expected.shape, f"shape {actual.shape} != {expected.shape}"
 
-    kl_values = _kl_divergence(_softmax(expected), _softmax(actual))
-    max_kl = float(np.max(kl_values)) if kl_values.size else 0.0
+    from tests._quantized_operator import assert_operator_error
 
-    expected_top1 = np.argmax(expected, axis=-1)
-    actual_top1 = np.argmax(actual, axis=-1)
-    top1_agreement = float(np.mean(actual_top1 == expected_top1))
-
-    assert max_kl <= MAX_KL, (
-        f"{backend} mtp_nextn_layer max_kl={max_kl} exceeds {MAX_KL} vs cpu_reference"
-    )
-    assert top1_agreement >= MIN_TOP1, (
-        f"{backend} mtp_nextn_layer top1_agreement={top1_agreement} "
-        f"below {MIN_TOP1} vs cpu_reference"
-    )
+    assert_operator_error(actual, expected, bound=1e-5)

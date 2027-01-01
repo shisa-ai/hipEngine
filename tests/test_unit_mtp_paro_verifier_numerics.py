@@ -69,7 +69,7 @@ def _report(rows: list[dict[str, object]], **overrides: object) -> dict[str, obj
     return _numerical_report(rows, **kwargs)  # type: ignore[arg-type]
 
 
-def test_verifier_numerical_summary_reports_binding_tail_and_top1() -> None:
+def test_verifier_numerical_summary_reports_tail_and_top1_diagnostics() -> None:
     result = _summary(
         np.asarray([0.0, 1.0e-3, 2.0e-2, 5.0e-2], dtype=np.float64),
         np.asarray([True, True, False, True], dtype=np.bool_),

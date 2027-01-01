@@ -3,7 +3,7 @@
 These tests pin the CPU-reference selected-expert MoE FFN
 (``gate_up -> silu*mul -> down -> routing-weighted combine``) and the full
 qwen35moe FFN block (``+ Q8_0 shared expert + sigmoid gate + residual``) that
-the B1 fused-FFN megakernel must reproduce within the project KL gate.
+the B1 fused-FFN megakernel checks against at the operator boundary.
 
 Correctness here is established three ways:
   1. an *independent* dense-dequant recomputation (a different code path than the

@@ -471,8 +471,8 @@ def test_layer2_grouped_q5k_candidate_is_absent_after_its_gate_rejected_it() -> 
 
     ``benchmarks/results/2026-08-31-gfx1151-qwen38-flash-next-p1-layer2-grouped-
     profile-rejected.json`` records ``status: rejected_correctness_default_off``
-    with the binding ``prefill_last``/``prefill_to_c1`` mean KL 0.0011791
-    against a 0.001 limit, and its ``next`` is a new exact/T1 Q5_K dataflow -
+    with ``prefill_last``/``prefill_to_c1`` mean KL 0.0011791 against the
+    retired 0.001 limit. Its ``next`` was an exact/T1 Q5_K dataflow -
     now ``HIPENGINE_QWEN4_EXP_Q5_K_IU8_EXACT``. The selector and its candidate
     are removed rather than default-off: a surviving spec would bind a variable
     the runner no longer reads and measure the recovery plan as the candidate.

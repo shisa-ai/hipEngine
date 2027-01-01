@@ -423,9 +423,8 @@ def test_decode_variant_selection_is_by_geometry(attention_library, head_dim, ex
 # multiplies is the same f32 value the single-kernel path uses (there is no
 # per-slice max and no second expf), so the only perturbation is the order of an
 # f32 sum. Its contract is therefore agreement to float precision rather than
-# the bit-equality the rest of this file asserts, and whether that perturbation
-# stays inside the production kl_max bar is decided by the campaign gate, not
-# here.
+# the bit-equality the rest of this file asserts. Model quality is checked
+# separately on gold texts and tasks.
 
 
 def _split_ab(library, *, dtype, num_heads, num_kv_heads, head_dim, keys, mask_mode,
