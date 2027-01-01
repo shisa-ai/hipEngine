@@ -1419,6 +1419,7 @@ def _fake_decode_graph_session(runtime):
     import contextlib
 
     return SimpleNamespace(
+        _logits_from=0,
         backend="hip_gfx1151",
         model_path="/models/example.gguf",
         position=4,
@@ -1601,6 +1602,7 @@ def test_gguf_packed_decode_graph_capture_uploads_owning_inputs_in_order(
         buffers=(),
     )
     owner = SimpleNamespace(
+        _state_storage=lambda: SimpleNamespace(head=SimpleNamespace(source=None)),
         runner=SimpleNamespace(
             backend="hip_gfx1100",
             target_arch="gfx1100",
