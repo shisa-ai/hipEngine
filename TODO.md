@@ -83,6 +83,10 @@ From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are project
 
 ## Open qualification / campaigns
 
+- [ ] **W7900 (gfx1100): qualify screened output heads for Gemma 4 and Inkling 2 Mini.** Keep both production paths enabled pending measurements.
+  - Check kernel correctness against the full head, force fallback and confirm which path ran.
+  - Alternate screened and full-head runs through `hipengine serve` on identical prompts. Record peak device memory, latency and throughput for single and concurrent requests. Check whether screening saves time at W7900 memory bandwidth rather than assuming the Strix Halo gains transfer.
+
 - [ ] **Inkling 2 Mini DFlash2 draft acceptance** — check `hipengine/loading/dflash.py` and `hipengine/speculative/dflash2_*` against the four llama.cpp#33073 requirements (embedding RMS-norm, visit-based `target_layer_ids`, softcap order, unpadded vocab selector). See [INKLING2-MINI-GGUF-EXECUTION.md](docs/campaigns/INKLING2-MINI-GGUF-EXECUTION.md).
 - [ ] **VibeVoice-ASR** — production qualification (gfx1100 unverified, quality/listening gates). See [MODEL-VIBEVOICE-ASR.md](docs/model-cards/MODEL-VIBEVOICE-ASR.md).
 - [ ] **VibeVoice TTS** — remaining qualification (held-out voices, Chinese, long turns, batching). See [MODEL-VIBEVOICE-TTS.md](docs/model-cards/MODEL-VIBEVOICE-TTS.md).
