@@ -1654,7 +1654,6 @@ def _bind(
     production: bool,
     verify_gr_decode_rows: bool = False,
     mtp_adaptive_depth: bool = False,
-    mtp_eh_prefill: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator.loom_q8_enabled = production and find_loom_compiler() is not None
@@ -2048,7 +2047,8 @@ def _bind(
     # The screen leaves out a likeliest token about once in 10^10. Strict is the reference and reads the whole head.
     generator.screened_head = production
     generator.mtp_adaptive_depth = mtp_adaptive_depth
-    generator.mtp_eh_prefill = mtp_eh_prefill
+    # What the draft layer keeps of a prompt only changes drafts, and the target checks those.
+    generator.mtp_eh_prefill = resolved.profile != ExecutionProfile.STRICT
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -2268,7 +2268,7 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
 
 def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
     _bind(generator, resolved, production=True, verify_gr_decode_rows=True,
-          mtp_adaptive_depth=True, mtp_eh_prefill=True)
+          mtp_adaptive_depth=True)
 
 
 def _window_expert_selections(selected: str) -> tuple[VariantSelection, ...]:

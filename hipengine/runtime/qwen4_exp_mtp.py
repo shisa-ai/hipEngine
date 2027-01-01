@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 import time
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -73,6 +73,15 @@ class Qwen4ExpMTPDraftSnapshot:
     position: int
 
 
+def follow_target_plan(draft: Any, generator: Any) -> None:
+    """Give the draft layer what the target's plan says about a layer of its shape."""
+
+    draft.mtp_eh_prefill = bool(getattr(generator, "mtp_eh_prefill", False))
+    draft.qsa_ordered_decode = bool(getattr(generator.runner, "qsa_ordered_decode", False))
+    draft.qsa_ordered_decode_v2 = bool(getattr(generator.runner, "qsa_ordered_decode_v2", False))
+    draft.prompt_target = generator.runner
+
+
 class Qwen4ExpGGUFMTPDraftRunner:
     """One request-owned dense MTP draft with model-capacity admission."""
 
@@ -95,6 +104,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
     qsa_ordered_decode_v2: bool = False
     # Only cache construction may batch the embedding/hidden projection.
     mtp_eh_prefill: bool = False
+    # Whose prompt kernels and staging read this draft's prompts, where the backend has them for long pieces.
+    prompt_target: Any = None
 
     def __init__(
         self,
@@ -104,7 +115,12 @@ class Qwen4ExpGGUFMTPDraftRunner:
         max_sequence_length: int = 1_024,
         backend: str = "hip_gfx1151",
         runtime: HipRuntime | None = None,
+        lender: "Qwen4ExpGGUFMTPDraftRunner | None" = None,
     ) -> None:
+        # Prompts are read one at a time, so the drafts of several requests share the workspace of the first.
+        if lender is not None and lender.max_sequence_length != int(max_sequence_length):
+            raise ValueError("drafts that share a prompt workspace need the same capacity")
+        self._lender = lender
         self.resident = resident
         self.config = target_config
         self.backend = str(backend)
@@ -720,10 +736,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
         while offset + 1 < len(tokens):
             if check_cancelled is not None:
                 check_cancelled()
-            if self._prefill_workspace is None:
-                from hipengine.runtime.qwen4_exp_mtp_prefill import Qwen4ExpMTPPrefillWorkspace
-                self._prefill_workspace = Qwen4ExpMTPPrefillWorkspace(self)
-            workspace = self._prefill_workspace
+            workspace = self._prompt_workspace()
             end = min(len(tokens) - 1, offset + workspace.rows)
             start = self.position
             try:
@@ -756,6 +769,16 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self.forward(tokens[-1], None, run_head=False, hidden_seed_resident=True)
         else:
             self.forward(tokens[-1], previous if len(tokens) == 1 else hidden[-2], run_head=False)
+
+    def _prompt_workspace(self):
+        if self._prefill_workspace is None:
+            if self._lender is not None:
+                self._prefill_workspace = self._lender._prompt_workspace()
+            else:
+                from hipengine.runtime.qwen4_exp_mtp_prefill import Qwen4ExpMTPPrefillWorkspace
+                self._prefill_workspace = Qwen4ExpMTPPrefillWorkspace(self)
+        self._prefill_workspace.owner = self  # It reads for one draft at a time.
+        return self._prefill_workspace
 
     def read_checked_tokens(self, tokens: Sequence[int], target_hidden_rows: np.ndarray,
                             previous_hidden: np.ndarray) -> None:
@@ -950,7 +973,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self._draft_head = None
         workspace = getattr(self, "_prefill_workspace", None)
         if workspace is not None:
-            workspace.close()
+            if getattr(self, "_lender", None) is None:
+                workspace.close()
             self._prefill_workspace = None
         for buffer in reversed(getattr(self, "_buffers", ())):
             free(buffer, runtime=self.runtime)
@@ -971,6 +995,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
 
 
 __all__ = [
+    "follow_target_plan",
     "Qwen4ExpGGUFMTPDraftRunner",
     "Qwen4ExpMTPDraftResult",
     "Qwen4ExpMTPDraftSnapshot",

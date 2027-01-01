@@ -406,6 +406,19 @@ def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
 
 
 @contextlib.contextmanager
+def prompt_piece_kernels(owner, rows: int):
+    """Run a layer that is not the target's, as a draft's, with the kernels and staging of its prompt pieces."""
+
+    invalidate_f16_mirror()
+    try:
+        with (_loom_prefill(owner, rows), q8_dense_wide_policy_session(resolve_q8_dense_wide_policy(owner)),
+              owner._wide_f16_activation_context(), _qwen4_exp_q8_tile_scope(owner)):
+            yield
+    finally:
+        invalidate_f16_mirror()
+
+
+@contextlib.contextmanager
 def _small_piece(owner, rows):
     """Read a short piece with the kernels of a shared pass of so many rows, where the plan has F16 projections anyway."""
     if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:

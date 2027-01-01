@@ -14,7 +14,7 @@ from hipengine.generation.qwen4_exp_mtp import CHAIN_POLICY
 from hipengine.generation.qwen4_exp_request_drafts import LONGEST_COPY, RequestDrafts
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
-from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
+from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner, follow_target_plan
 from hipengine.speculative import (
     AcceptResult, ProviderAttachment, ProviderCatchupMode, SpecCycleResult,
     SpecCycleStage, SpecCycleTransaction, SpecTransactionMode, SpeculativeCapability,
@@ -70,18 +70,9 @@ class Qwen4ExpServingMTP:
         draft = Qwen4ExpGGUFMTPDraftRunner(
             provider._resident, target_config=self.generator.runner.config,
             max_sequence_length=self.generator.runner.max_sequence_length,
-            backend=self.generator.backend, runtime=self.generator.runner.runtime,
+            backend=self.generator.backend, runtime=self.generator.runner.runtime, lender=provider.draft,
         )
-        # Mirror the target runner's plan-published ordered decode
-        # prerequisite and ordered-v2 decision; the draft is a c1 H256
-        # decode consumer of the same plan.
-        draft.mtp_eh_prefill = bool(getattr(self.generator, 'mtp_eh_prefill', False))
-        draft.qsa_ordered_decode = bool(
-            getattr(self.generator.runner, "qsa_ordered_decode", False)
-        )
-        draft.qsa_ordered_decode_v2 = bool(
-            getattr(self.generator.runner, "qsa_ordered_decode_v2", False)
-        )
+        follow_target_plan(draft, self.generator)
         return draft
 
     def bind_request_lifetime(self, request_ids, original_request):

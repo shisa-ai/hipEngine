@@ -38,7 +38,7 @@ from hipengine.loading.qwen4_exp_mtp_materialize import (
     materialize_qwen4_exp_mtp_weights,
     plan_qwen4_exp_mtp_residency,
 )
-from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner
+from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner, follow_target_plan
 from hipengine.speculative.accounting import (
     record_autoregressive_step,
     record_speculative_outputs,
@@ -146,17 +146,7 @@ class Qwen4ExpMTPTextProvider:
                     backend=target_generator.backend,
                     runtime=target_generator.runner.runtime,
                 )
-                # The draft layer is a c1 H256 QSA decode consumer, so it runs
-                # the target's plan-published ordered decode prerequisite and
-                # its ordered-v2 decision rather than a process-wide switch of
-                # its own.
-                draft_runner.mtp_eh_prefill = bool(getattr(target_generator, 'mtp_eh_prefill', False))
-                draft_runner.qsa_ordered_decode = bool(
-                    getattr(target_generator.runner, "qsa_ordered_decode", False)
-                )
-                draft_runner.qsa_ordered_decode_v2 = bool(
-                    getattr(target_generator.runner, "qsa_ordered_decode_v2", False)
-                )
+                follow_target_plan(draft_runner, target_generator)
             except Exception:
                 self._resident.close()
                 self._resident = None
