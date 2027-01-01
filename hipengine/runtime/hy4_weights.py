@@ -14,11 +14,13 @@ from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package
 from hipengine.kernels.cpu_reference.hy4 import sigmoid
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import q8_0_coltile_checked_int32_admissible
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, ScreenedHead
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
 from hipengine.loading.hy4_gguf import Hy4ModelMap
 from hipengine.quant.gguf import GGMLQuantizationType as Q, dequantize_gguf_data, numpy_storage_dtype
 from hipengine.quant.int4_g128 import INT4_G128
+from hipengine.runtime.head_sketch import sketch_of
 
 
 # All three leaves preserve FP32 activations and accumulators. On gfx1151,
@@ -125,6 +127,7 @@ class Hy4Weights:
     """Own the HIP allocations; never map or upload the Engram table."""
 
     prefill_rows = HY4_PREFILL_ROWS
+    head_sketch = head_screen = None  # What finds likely tokens without the whole output head.
 
     def __init__(self, model: Hy4ModelMap, backend: str):
         load_backend_kernel_package(backend)
@@ -794,4 +797,15 @@ class Hy4Weights:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            for held in (self.head_screen, self.head_sketch):
+                if held is not None:
+                    held.close()
             self._owned.close()
+
+    def screen_head(self, backend):
+        """Find likely tokens with a sketch of the output head, where there are kernels for it."""
+        ptr, (vocabulary, features), codec, _ = self._device["output.weight"]
+        sketch = sketch_of(self, ptr, quant=_LINEAR_KEYS[codec][1], features=features, vocabulary=vocabulary,
+                           backend=backend, runtime=self.runtime)
+        if sketch is not None:
+            self.head_screen = ScreenedHead(sketch, SCREENED_HEAD_ROWS, inputs="f32")

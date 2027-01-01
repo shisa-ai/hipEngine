@@ -788,7 +788,9 @@ positions of real text of Qwen4 (on gfx1151) and in 27,008 of NemoChonk (on gfx1
 | Model, real text | Positions | Left to the whole head, passes of 1 / 4 / 16 rows | Wrong among the others |
 | --- | ---: | ---: | ---: |
 | Qwen3.6-35B-A3B | 26,672 | 0 / 0 / 0 | 0 |
+| Qwen3.8-27B | 6,832 | 0 / 0 / 0 | 0 |
 | Inkling 2 Mini | 27,520 | 0 / 0 / 0 | 0 |
+| Hy4.1 Flash | 7,168 | 0 / 0 / 0 | 0 |
 | Qwen3.8-Flash-Next | 27,040 | 8 / 32 / 128 | 0 |
 | Gemma 4 26B-A4B | 27,072 | 316 / 1,168 / 6,624 | 0 |
 
@@ -816,7 +818,9 @@ greedy and need no other score, and Inkling 2 for a greedy request alone. Qwen3.
 caller wants tokens alone, recorded ones included: there `launch_tokens` leaves the tokens on
 the device, and its kernels compute the whole head themselves if the lists overflow. Logits
 that somebody asks for afterwards are computed from the hidden rows. Their MTP drafts take
-the 16 likeliest tokens from it. `strict` always reads the whole head.
+the 16 likeliest tokens from it. Hy4.1 gives it every row whose request a list can settle:
+`winners` are lists of the likeliest token alone for greedy requests, `launch_draws` serves the others,
+and `generation/row_scores.py` computes a whole row when somebody asks for it. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it, and NemoChonk's MTP head its drafts. That head also

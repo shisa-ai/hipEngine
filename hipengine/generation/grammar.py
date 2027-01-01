@@ -624,10 +624,10 @@ class GrammarSession:
             raise ValueError("grammar mask failed: "+self.matcher.get_error())
         return allowed != 0
 
-    def mask_logits(self, logits):
-        """Return a masked copy without consuming a token or advancing state."""
+    def mask_logits(self, logits, allowed=None):
+        """Return a masked copy without consuming a token or advancing state. ``allowed`` is ``allowed_tokens()``, if known."""
         scores = np.asarray(logits,dtype=np.float32).copy()
-        allowed = self.allowed_tokens()
+        allowed = self.allowed_tokens() if allowed is None else allowed
         if len(allowed)!=len(scores):
             raise ValueError("grammar mask failed: "+self.matcher.get_error())
         scores[~allowed] = -np.inf

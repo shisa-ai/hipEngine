@@ -16,6 +16,7 @@ import numpy as np
 
 from hipengine.core.rocblas import get_rocblas
 from hipengine.core.runtime import MemcpyKind
+from hipengine.generation.row_scores import ScreenedRows
 from hipengine.kernels.hip_gfx1151.hy4_glue import (
     FP32_EPS,
     hy4_add,
@@ -235,6 +236,9 @@ class Hy4DeviceSession:
         self._rows_ahead, self._rows_next = None, ()  # Engram rows being read early, and for which tokens.
         self._upload_ptr = self._upload_used = 0
         self._make_room = make_room
+        self.likely_at = None
+        screen = getattr(weights, 'head_screen', None)
+        self._screened = None if screen is None else ScreenedRows(screen, self._whole_row)
         try:
             self._allocate()
         except BaseException:
@@ -750,6 +754,8 @@ class Hy4DeviceSession:
         c, buf = self.cfg, self._buf
         count, pos0 = len(tokens), self.position
         self._history_packed, self._half_streams = None, False
+        if self._screened is not None:
+            self._screened.before_overwriting()
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
         _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
                                        runtime=self.runtime)
@@ -869,17 +875,32 @@ class Hy4DeviceSession:
         return logits
 
     def _output_rows(self, first, rows, pending):
-        c, buf, runtime = self.cfg, self._buf, self.runtime
+        self._output_hidden(first, rows, pending)
+        if self._screened is not None and self.likely_at is not None and rows <= self._screened.most:
+            found = self._screened.rows(self._buf["y"], [self.likely_at] * rows)
+            self._synchronize()
+            return found
+        return self._whole_scores(0, rows)
+
+    def _output_hidden(self, first, rows, pending):
+        """The inputs of the vocabulary projection for so many rows, in ``y``."""
+        c, buf = self.cfg, self._buf
         self._least_rows = _FP16_MIN_ROWS  # The last token of a prompt is projected like every token after it.
         hy4_hc_gate(buf["x"] + first * c.hc * c.hidden * 4, self._joined(pending[0], pending[2], rows, first),
                     buf["post"] + first * c.hc * 4, pending[1], self._c(None, "output_hc_fn.weight"),
                     self._c(None, "output_hc_scale.weight"), self._c(None, "output_hc_base.weight"),
                     self._c(None, "output_norm.weight"), buf["y"], buf["post"], rows, c.hidden, c.hc, 1, c.eps,
-                    c.hc_eps, 0., runtime=runtime)
-        self._dense("output.weight", buf["y"], buf["logits"], rows)
+                    c.hc_eps, 0., runtime=self.runtime)
+
+    def _whole_row(self, row):
+        return self._whole_scores(row, 1)[0]
+
+    def _whole_scores(self, first, rows):
+        """Logits of rows whose inputs are in ``y``."""
+        self._dense("output.weight", self._buf["y"] + first * self.cfg.hidden * 4, self._buf["logits"], rows)
         self._synchronize()
-        logits = np.empty((rows, c.vocab), dtype=np.float32)
-        runtime.memcpy(logits.ctypes.data, buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        logits = np.empty((rows, self.cfg.vocab), dtype=np.float32)
+        self.runtime.memcpy(logits.ctypes.data, self._buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
         return logits
 
     def _engram(self, i, tokens, count, *, prefetched=None):

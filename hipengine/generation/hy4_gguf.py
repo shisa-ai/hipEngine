@@ -217,6 +217,7 @@ class Hy4GGUFGenerator(SessionTextGenerator):
                             self.weights._decode_panel = resolve(
                                 backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
                             self._bind_dense_decode(self.weights)
+                            self.weights.screen_head(self.backend)
                         self.weights._head_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1

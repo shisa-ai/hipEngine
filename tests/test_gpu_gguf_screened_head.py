@@ -194,6 +194,9 @@ def test_the_screen_finds_the_token_of_the_whole_head(device, kind, vocabulary):
         close = best - np.take_along_axis(logits, got[:, None], axis=1)[:, 0] <= 1e-5 * np.abs(logits).max(axis=1)
         assert close.all() and (got == logits.argmax(axis=1)).mean() > 0.9
         assert 1 <= head.left <= head.candidates <= rows * vocabulary
+        for token, row, listed in zip(got, logits, head.winners(rows), strict=True):
+            assert listed.ids.tolist() == [token]
+            np.testing.assert_allclose(listed.scores, row[listed.ids], rtol=0, atol=2e-5 * np.abs(row).max())
         checked += rows
     assert checked == 200
 
@@ -276,6 +279,17 @@ def test_a_draw_without_room_reads_the_whole_row(device, monkeypatch):
     for wrong in ([], [0.0], [float("nan")], [1.0] * 17):
         with pytest.raises(ValueError):
             head.launch_draws(0, wrong)
+
+
+def test_a_row_without_numbers_has_no_winner(device):
+    rng = np.random.default_rng(9)
+    raw = Q6K.head(rng, 5000)
+    inputs = _inputs(rng, Q6K.weights(raw), 2)
+    inputs[0] = np.nan
+    head = device.head(raw, kind=Q6K)
+    head.launch(device.put(inputs).ptr, 2)
+    none, found = head.winners(2)
+    assert none is None and found.ids.tolist() == [int((inputs[1] @ Q6K.weights(raw).T).argmax())]
 
 
 @pytest.mark.parametrize("features", (3072, 4096, 2560, 1792, 100))

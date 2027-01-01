@@ -19,6 +19,8 @@ from hipengine.generation import GenerationOutput, register_text_generator
 from hipengine.generation.session_text import SessionTextGenerator, TextSession
 from hipengine.server import create_app
 from hipengine.server.config import ServerConfig
+from hipengine.generation.row_scores import ScreenedRows
+from hipengine.kernels.hip_gfx1100.sampling.shortlist import Shortlist
 from hipengine.kvcache.prompt_parts import KVRows
 from tests.test_unit_prompt_reuse import WIDTH, Memory, Pool
 
@@ -193,6 +195,84 @@ def test_a_session_that_drafts_by_itself_reports_each_request(made, monkeypatch)
             details = usage["completion_tokens_details"]
             assert usage["completion_tokens"] == 9
             assert (details["accepted_prediction_tokens"], details["rejected_prediction_tokens"]) == (4, 4)
+
+
+class Near:
+    """What a ``ScreenedHead`` finds in the last row of scores. Every fourth row is too flat for a list."""
+
+    rows = 1
+
+    def __init__(self):
+        self.whole, self.passes, self.temperature = None, 0, 0.0
+
+    def launch_draws(self, scores, temperatures):
+        self.whole, self.passes, (self.temperature,) = scores, self.passes + 1, temperatures
+
+    def launch(self, scores, rows):
+        self.launch_draws(scores, [0.0] * rows)
+
+    def shortlists(self):
+        if self.passes % 4 == 0:
+            return [None]
+        wanted, margin = self.temperature or 1.0, 3.0 if self.temperature else 0.0
+        order = np.lexsort((np.arange(VOCAB), -self.whole))
+        ids = order[self.whole[order] >= self.whole.max() - margin * wanted]
+        weight = np.exp((self.whole.astype(np.float64) - self.whole.max()) / wanted).sum()
+        return [Shortlist(ids, self.whole[ids].astype(np.float64), float(weight), wanted, margin, VOCAB, 1e-9)]
+
+    def winners(self, rows):
+        return self.shortlists()
+
+
+@pytest.mark.parametrize("ask,whole_rows", [
+    ({"temperature": 0}, 6), ({"temperature": 0, "suppress_token_ids": (ord("a"),)}, None),
+    ({"temperature": 0.7, "seed": 5}, None), ({"temperature": 1.3, "seed": 6, "top_p": 0.9, "top_k": 20}, None),
+    ({"temperature": 0, "repetition_penalty": 1.3}, None), ({"temperature": 0, "logit_bias": {65: 2.0}}, 24),
+    ({"temperature": 0, "logprobs": True, "top_logprobs": 2}, 24)], ids=str)
+def test_rows_that_stay_on_the_device_give_the_same_tokens(made, monkeypatch, ask, whole_rows):
+    params = SamplingParams(max_tokens=24, **ask)
+    with llm() as one:
+        expected = [one.generate_detailed([prompt], params)[0] for prompt in PROMPTS]
+    read = []
+
+    def whole_row(row):
+        assert row == 0
+        read.append(near.whole)
+        return near.whole
+
+    near = Near()
+    rows = ScreenedRows(near, whole_row)
+    for session in (Paged, Resident):
+        def prefill_chunk(self, ids, *, logits, check, chunk=session.prefill_chunk):
+            rows.before_overwriting()
+            found = chunk(self, ids, logits=logits, check=check)
+            if found is None or self.likely_at is None:
+                read.append(found)
+                return found
+            return rows.rows(found, [self.likely_at])[0]
+
+        monkeypatch.setattr(session, "prefill_chunk", prefill_chunk)
+    with llm() as one:
+        for prompt, output in zip(PROMPTS, expected, strict=True):
+            near.passes = 0
+            read.clear()
+            found = one.generate_detailed([prompt], params)[0]
+            assert (found.text, found.generated_token_ids, found.token_logprobs) == (
+                output.text, output.generated_token_ids, output.token_logprobs)
+            given = len([row for row in read if row is not None])
+            assert given == whole_rows if whole_rows else 6 <= given < 24
+
+
+def test_scores_of_an_older_pass_are_gone():
+    near = Near()
+    rows = ScreenedRows(near, lambda row: near.whole)
+    first, = rows.rows(np.zeros(VOCAB, np.float32), [0.0])
+    second, = rows.rows(np.ones(VOCAB, np.float32), [0.0])
+    assert np.asarray(second).sum() == VOCAB
+    for lost in (first, rows.rows(np.ones(VOCAB, np.float32), [0.0])[0]):
+        rows.before_overwriting()
+        with pytest.raises(RuntimeError, match="overwritten"):
+            np.asarray(lost)
 
 
 def test_a_closed_model_answers_nothing(made):

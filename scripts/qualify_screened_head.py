@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does the screened output head of Qwen3.5 to 4, Gemma 4, Inkling 2 or NemoChonk find the whole head's tokens on real states?
+"""Does the screened output head of Qwen3.5 to 4, Gemma 4, Inkling 2, Hy4.1 or NemoChonk find the whole head's tokens on real states?
 
 Every text is read by the model, and its rows are judged 16 at a time. For each row the whole head and the
 screen get the same input. Reported for each text:
@@ -284,6 +284,34 @@ def read_qwen35(session, judge: Judge, tokens: list[int], positions: int, *, req
     return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
 
 
+def read_hy4(generator, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
+    """Read ``positions`` tokens as so many prompts, 32 at a time, and judge every row."""
+
+    from hipengine.core.memory import free, malloc
+
+    parts, chunk = [], 2 * ROWS
+    each = positions // requests // chunk * chunk
+    logits = malloc(ROWS * judge.vocabulary * 4, runtime=judge.runtime)
+    try:
+        for request in range(requests):
+            with closing(generator._make_session(each, each)) as session:
+                session._buf["logits"] = logits.ptr  # With room for all rows of a pass here.
+
+                def judge_all(count, pending, session=session):
+                    session._screened = None
+                    session._output_hidden(0, count, pending)
+                    for first in range(0, count, ROWS):
+                        whole = session._whole_scores(first, ROWS)
+                        parts.append(judge(whole.argmax(axis=1), session._buf["y"] + first * judge.screen._stride, logits.ptr))
+
+                session._output = judge_all
+                for at in range(request * each, (request + 1) * each, chunk):
+                    session.prefill_chunk(tokens[at:at + chunk])
+    finally:
+        free(logits, runtime=judge.runtime)
+    return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+
+
 @contextmanager
 def opened(model: str, positions: int):
     """The model's tokenizer, its screen, and a function that reads a text and judges its rows."""
@@ -305,7 +333,8 @@ def opened(model: str, positions: int):
                    session.runner.weights.root("lm_head").greedy_head.screen, partial(read_qwen35, session))
         return
     nemochonk = (Path(model) / "params.json").exists()  # Its checkpoints have no config.json.
-    options = {"max_sequence_length": positions + 16} if nemochonk or "inkling" in Path(model).name.lower() else {
+    any_cache = nemochonk or any(name in Path(model).name.lower() for name in ("inkling", "hy4"))
+    options = {"max_sequence_length": positions + 16} if any_cache else {
         "kv_storage": "bf16", "max_sequence_length": 1024, "prefix_cache": "off"}
     with closing(LLM(model, max_active_requests=1, speculative_mtp_serving="off", **options)) as llm:
         llm.generate([(5, 6, 7)], SamplingParams(max_tokens=2, temperature=0))
@@ -319,6 +348,9 @@ def opened(model: str, positions: int):
         if hasattr(getattr(getattr(generator, "model", None), "projection", None), "greedy_head_scores"):  # Inkling 2.
             with closing(ScreenedHead(generator.model.projection.head_sketch, ROWS)) as screen:
                 yield SimpleNamespace(encode=generator.tokenize), screen, partial(read_inkling2, generator.model)
+            return
+        if getattr(getattr(generator, "weights", None), "head_screen", None) is not None:  # Hy4.1.
+            yield SimpleNamespace(encode=generator.tokenize), generator.weights.head_screen, partial(read_hy4, generator)
             return
         if hasattr(generator, "verify_dense_exact"):  # Gemma 4.
             from hipengine.runtime.gemma4 import Gemma4Runner

@@ -129,6 +129,33 @@ def test_public_generation_uses_the_device_route(model, monkeypatch):
         assert gen.tokenize("ab1") == (1, 2, 28)
 
 
+@pytest.mark.parametrize("drafts", [False, True])
+def test_the_sketch_of_the_head_gives_the_same_answers(tmp_path, drafts):
+    from hipengine import LLM, SamplingParams
+
+    checkpoint(tmp_path, config(dfly=drafts))
+    tokenizer_files(tmp_path)
+    asks = [dict(temperature=0), dict(temperature=0, repetition_penalty=1.2), dict(temperature=0.3, seed=3),
+            dict(temperature=1.0, seed=4, top_p=0.9), dict(temperature=0, logprobs=True, top_logprobs=2)]
+    with closing(LLM(str(tmp_path), max_sequence_length=256, prefix_cache="off")) as llm:
+        def answer(**ask):
+            return llm.generate_detailed(["a prompt to go on from"], SamplingParams(max_tokens=24, ignore_eos=True, **ask))[0]
+
+        likeliest = answer(temperature=0).generated_token_ids[0]
+        asks.append(dict(temperature=0, suppress_token_ids=(likeliest,)))
+        found = [answer(**ask) for ask in asks]
+        weights = llm._get_text_generator().weights
+        screen, weights.head_screen = weights.head_screen, None
+        try:
+            whole = [answer(**ask) for ask in asks]
+        finally:
+            weights.head_screen = screen
+        assert screen.left > 0
+        for one, other in zip(found, whole, strict=True):
+            assert one.generated_token_ids == other.generated_token_ids and one.token_logprobs == other.token_logprobs
+        assert likeliest not in found[-1].generated_token_ids
+
+
 def test_streamed_text_matches_the_complete_answer(model):
     from hipengine import LLM, SamplingParams
 

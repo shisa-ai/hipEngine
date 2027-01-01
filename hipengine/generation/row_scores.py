@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any
 import weakref
 
@@ -62,6 +63,38 @@ class DeviceScores:
         self._shortlist.close()
 
 
+class ScreenedRows:
+    """Rows of a pass that only looked for likely tokens with a ``ScreenedHead``. Their inputs stay until the next pass."""
+
+    def __init__(self, screen: Any, read_row: Callable[[int], np.ndarray]) -> None:
+        self.most = screen.rows
+        self._screen, self._read_row = screen, read_row  # What computes the whole scores of one row of the last pass.
+        self._pass = object()
+
+    def rows(self, inputs_ptr: int, temperatures: Sequence[float]) -> list[RowScores]:
+        """Scores after each input, with a list for a draw at that temperature, or its likeliest token if all are 0."""
+
+        held = self._pass = object()
+        if any(temperatures):
+            self._screen.launch_draws(inputs_ptr, temperatures)
+            lists = self._screen.shortlists()
+        else:
+            self._screen.launch(inputs_ptr, len(temperatures))
+            lists = self._screen.winners(len(temperatures))
+
+        def read(row: int) -> np.ndarray:
+            if self._pass is not held:
+                raise RuntimeError("the device has overwritten these scores")
+            return self._read_row(row)
+
+        return [RowScores(found, partial(read, row)) for row, found in enumerate(lists)]
+
+    def before_overwriting(self) -> None:
+        """Nobody can ask for a whole row any more."""
+
+        self._pass = object()
+
+
 def draw_temperatures(rows: Sequence[Any]) -> bool | list[float]:
     """What a shared pass has to know to keep these requests' scores at hand. False if the best tokens are enough."""
 
@@ -70,4 +103,4 @@ def draw_temperatures(rows: Sequence[Any]) -> bool | list[float]:
     return [float(row.request.temperature) or 1.0 for row in rows]
 
 
-__all__ = ["DeviceScores", "RowScores", "draw_temperatures"]
+__all__ = ["DeviceScores", "RowScores", "ScreenedRows", "draw_temperatures"]

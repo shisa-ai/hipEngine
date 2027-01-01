@@ -19,7 +19,8 @@ from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
     DecodeState, FinishDetails, GenerationOutput, GenerationStreamChunk, GenerationTelemetry, TokenLogprob,
 )
-from hipengine.generation.sampling import row_sampling_state, select_token
+from hipengine.generation.row_scores import RowScores
+from hipengine.generation.sampling import greedy_without, row_sampling_state, select_listed_token, select_token, shortlist_temperature
 from hipengine.kvcache.prompt_reuse import PromptReuse
 
 
@@ -30,13 +31,15 @@ class TextSession:
     * ``prefill_chunk(ids, logits, check)``, which reads the next tokens, and returns the logits after the last one if asked,
     * ``step(token)``, which reads one token and returns the logits after it.
 
-    Both advance ``position``. ``other_state`` is only for an architecture that has more than a K/V cache.
+    Logits are one array, or a ``RowScores`` that is used before the next call. Both advance ``position``. ``other_state`` is only for an architecture that has more than a K/V cache.
     """
 
     stays = False  # Whether the next request goes on in this session. Otherwise it is closed at the end.
     prefill_rows = 512  # Tokens of a full prefill step. A prompt can resume where one ends.
     rows = None  # The most tokens of one ``prefill_chunk``, if there is a limit.
     position = 0
+    likely_at = None  # Set before a request: the temperature at which a list of likely tokens settles most of its
+    # draws, 0 if the likeliest token does, None if it takes whole rows.
     held_tokens = (np.empty(0, np.int64), None)  # Those whose rows are still there. Only if it ``stays``.
     stats = None  # If it drafts by itself, running counts: ``drafts`` checked, ``verified_rows``, ``accepted``.
 
@@ -271,6 +274,8 @@ class SessionTextGenerator:
                 if not hasattr(session, "set_media"):
                     raise NotImplementedError(f"{self.family} images need the device session; this request uses the host session")
                 session.set_media(media)
+            session.likely_at = (0.0 if grammar is None and greedy_without(request) is not None
+                                 else shortlist_temperature(request))
             before = dict(getattr(session, "stats", None) or {})
             logits, run = self._prefill_reusing(session, ids, media, check=check)
             state = row_sampling_state(request, ids, row_index=row)
@@ -278,14 +283,25 @@ class SessionTextGenerator:
             logprobs = []
             suppressed = 0
             decode = self.detokenize
+
+            def text_of(token):
+                return decode((token,))
+
             incremental = self._incremental_decoder()
             for i in range(request.max_tokens):
                 raise_if_generation_deadline_expired(request)
-                scores = logits if grammar is None else grammar.mask_logits(logits)
-                sample = select_token(scores, request, state, token_text_for_id=lambda token: decode((token,)))
+                sample = allowed = None
+                if grammar is not None:
+                    allowed = grammar.allowed_tokens()
+                    if isinstance(logits, RowScores):
+                        sample = select_listed_token(logits.shortlist, request, state, token_text_for_id=text_of,
+                                                     allows=allowed.__getitem__)
+                if sample is None:
+                    sample = select_token(logits if grammar is None else grammar.mask_logits(logits, allowed), request,
+                                          state, token_text_for_id=text_of)
                 token = sample.token_id
                 if grammar is not None:
-                    if not np.isfinite(scores[token]):
+                    if not allowed[token]:
                         raise ValueError(f"{self.family} selected a token outside the output grammar")
                     grammar.accept_token(token)
                 piece = incremental.feed((token,))

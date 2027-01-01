@@ -327,6 +327,27 @@ class ScreenedHead(_Owner):
         The caller then needs the full head.
         """
 
+        best = self._best(rows)
+        return None if best is None else (~best[:, 0]).astype(np.int64)
+
+    def winners(self, rows: int) -> list[Shortlist | None]:
+        """The same as lists of one token each, for requests that take the likeliest one. They are good for no draw.
+
+        None for a row without any number.
+        """
+
+        best = self._best(rows)
+        if best is None:
+            return [None] * rows
+        order = best[:, 1]
+        logits = np.where(order & 0x80000000, order & 0x7FFFFFFF, ~order).astype(np.uint32).view(np.float32)
+        return [Shortlist(np.array([token], np.int64), np.array([logit], np.float64), 1.0, 1.0, 0.0,
+                          self.sketch.vocabulary, math.inf) if rank.any() else None
+                for rank, token, logit in zip(best, ~best[:, 0], logits, strict=True)]
+
+    def _best(self, rows: int) -> np.ndarray | None:
+        """The ranks that the last ``launch`` found: for each row ``~token`` and the order of its logit."""
+
         parts = (rows + SCREENED_HEAD_ROWS - 1) // SCREENED_HEAD_ROWS
         words = np.empty((parts, self._result_bytes // 4), dtype=np.uint32)
         copy_device_to_host(host_array_ptr(words), self._results, words.nbytes, runtime=self.runtime)
@@ -335,7 +356,7 @@ class ScreenedHead(_Owner):
         self.left = int(left.sum())
         if self.candidates > self.ROOM or int(left.max()) > self._most_kept:
             return None
-        return (~words[:, :2 * SCREENED_HEAD_ROWS:2].reshape(-1)[:rows]).astype(np.int64)
+        return words[:, :2 * SCREENED_HEAD_ROWS].reshape(-1, 2)[:rows]
 
 
 def register_gguf_screened_head_kernels(*, replace: bool = False) -> None:
