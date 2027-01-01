@@ -368,6 +368,8 @@ class Qwen4ExpMTPTextProvider:
             ) * 1_000.0
             phase_calls[name] = phase_calls.get(name, 0) + 1
 
+        # The target can leave out the last layer's output for a drafter that reads only taps.
+        reads_hidden = getattr(draft_runner, "reads_hidden", True)
         prefill_started = time.perf_counter()
         if prefill_result is None:
             prefill_kwargs = dict(capture_kwargs)
@@ -380,20 +382,20 @@ class Qwen4ExpMTPTextProvider:
                     previous_hidden = draft_runner.prime_prompt_device_chunk(
                         tokens, buffer, previous_hidden=previous_hidden,
                         check_cancelled=lambda: raise_if_generation_deadline_expired(request),
-                        total_prompt_tokens=len(token_ids),
+                        stands_at=len(token_ids),
                     )
                     return previous_hidden
 
                 prefill_kwargs["hidden_seed_consumer"] = consume_hidden
                 draft_primed = True
-            result = target_runner.prefill(token_ids, capture_hidden_seeds=True, **prefill_kwargs)
+            result = target_runner.prefill(token_ids, capture_hidden_seeds=reads_hidden, **prefill_kwargs)
             record_phase("target_and_draft_prefill" if "hidden_seed_consumer" in prefill_kwargs
                          else "target_prefill_hidden_export", prefill_started)
         else:
             # The caller already prefilled this prompt; reuse those hidden rows
             # and the cursor they left behind instead of prefilling twice.
             result = prefill_result
-        if result.hidden_seeds is None or result.hidden_seed is None:
+        if reads_hidden and (result.hidden_seeds is None or result.hidden_seed is None):
             raise RuntimeError("Qwen4Exp target did not expose MTP hidden rows")
         if controlled and not native_sampled and getattr(result, "logits", None) is None:
             raise ValueError("processed Qwen4Exp MTP prefill requires target logits")

@@ -1838,10 +1838,12 @@ class Qwen4ExpResidentServingRunner(
             prefill_kwargs["capture_logits"] = True
         elif native_grammar or native_sampling:
             prefill_kwargs["capture_logits"] = False
+        reads_hidden = row.draft is not None and getattr(row.draft, "reads_hidden", True)
         if row.mtp_budget:
-            prefill_kwargs["capture_hidden_seeds"] = True
+            prefill_kwargs["capture_hidden_seeds"] = reads_hidden
             if callable(getattr(row.draft, "prime_prompt_device_chunk", None)):
-                prefill_kwargs["hidden_seed_consumer"] = lambda tokens, buffer: self._consume_mtp_hidden(row, tokens, buffer)
+                prefill_kwargs["hidden_seed_consumer"] = lambda tokens, buffer: self._consume_mtp_hidden(
+                    row, tokens, buffer, stands_at=stands_at)
         pending = getattr(row.runner, "_pending_prefill_append", None)
         resume = getattr(row.runner, "prefill_append_resumable", None)
         # A suspended append owns its exact token tuple. Otherwise checkpoint
@@ -1852,14 +1854,15 @@ class Qwen4ExpResidentServingRunner(
             pending_tokens = chunk
         else:
             pending_tokens = chunk[:row.prompt_run.take(start, len(chunk))]
+        # A drafter with a window reads what it needs there: where this call ends if that state may be stored.
+        stands_at = (start + len(pending_tokens) if row.prompt_run is not None and row.prompt_run.stores
+                     else len(row.prompt_ids))
         rest = chunk[len(pending_tokens):]
         final_chunk = (
             not rest
             and row.prefill_tokens_seen + len(pending_tokens) == len(row.prompt_ids)
         )
-        if not final_chunk and (
-            row.mtp_budget or row.controlled or row.draft is not None
-        ):
+        if not final_chunk and (row.controlled or reads_hidden):
             final_chunk = True
         prefill_kwargs["final_chunk"] = bool(final_chunk)
         if callable(resume) and (resumable or pending is not None):

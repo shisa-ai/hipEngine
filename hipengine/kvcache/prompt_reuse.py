@@ -157,6 +157,12 @@ class PromptRun:
         return None if self._state is None else self._state.session
 
     @property
+    def stores(self) -> bool:
+        """Whether the state after any call may be stored. A window of the prompt then has to be whole at each."""
+
+        return self._sparse is not None or bool(self._names)
+
+    @property
     def last(self) -> int:
         """Where the last full step of the prompt ends, or 0 if nothing is stored.
 

@@ -273,11 +273,11 @@ class Qwen4ExpServingMTP:
             if callable(begin):
                 begin(row.draft)
 
-    def _consume_mtp_hidden(self, row, tokens, buffer):
+    def _consume_mtp_hidden(self, row, tokens, buffer, *, stands_at=None):
         before = getattr(row.draft._prefill_workspace, "append_calls", 0)
         row.previous_hidden = row.draft.prime_prompt_device_chunk(
             tokens, buffer, previous_hidden=row.previous_hidden,
-            check_cancelled=lambda: self._check_request_live(row),
+            check_cancelled=lambda: self._check_request_live(row), stands_at=stands_at,
         )
         row.mtp_prefill_device_rows += len(tokens)
         row.mtp_prefill_cache_tiles += getattr(row.draft._prefill_workspace, "append_calls", 0) - before

@@ -218,7 +218,8 @@ def test_workspace_allocation_failure_releases_owned_buffers(monkeypatch):
     assert closed == ["gr"]
 
 
-def test_public_submission_consumes_device_rows_once(monkeypatch):
+@pytest.mark.parametrize("reads_hidden", [True, False])
+def test_public_submission_consumes_device_rows_once(monkeypatch, reads_hidden):
     from types import SimpleNamespace as NS
     from tests.test_unit_qwen4exp_mtp_submission import _driver, _request, _finish
 
@@ -226,15 +227,18 @@ def test_public_submission_consumes_device_rows_once(monkeypatch):
     select_request_owned_c1(monkeypatch)
     driver, target, draft = _driver()
     draft._prefill_workspace = NS(append_calls=0)
-    original = target.prefill_append
+    draft.reads_hidden = reads_hidden
+    original, calls, stands = target.prefill_append, [], []
 
-    def consume(tokens, buffer, **kw):
+    def consume(tokens, buffer, *, stands_at, **kw):
+        stands.append(stands_at)
         draft.prime_prompt_chunk(tokens, None, **kw)
         draft._prefill_workspace.append_calls += 1
         return target._hidden(tokens[-1])
 
     def prefill(tokens, **kw):
-        result = original(tokens, **kw)
+        calls.append((kw["capture_hidden_seeds"], kw["final_chunk"]))
+        result = original(tokens, **{**kw, "capture_hidden_seeds": True})
         seed = kw["hidden_seed_consumer"](tokens, NS(ptr=100, nbytes=len(tokens) * 4))
         result.hidden_seeds, result.hidden_seed = seed[None, :], seed
         return result
@@ -245,6 +249,10 @@ def test_public_submission_consumes_device_rows_once(monkeypatch):
         submission = driver.submit_speculative_detailed(_request())
         output, _ = _finish(driver, submission)
         assert [tokens for tokens, _ in draft.chunks] == [(1, 2), (3, 4)]
+        # Nothing of this prompt is stored, so the context is used at its end only.
+        assert stands == [4, 4]
+        # A drafter that reads taps leaves the target free to skip the last layer's output before the end.
+        assert calls == ([(True, True)] * 2 if reads_hidden else [(False, False), (False, True)])
         assert output.telemetry.diagnostics["mtp_prefill"] == {"device_hidden_rows": 4, "cache_tiles": 2}
     finally:
         driver.close()

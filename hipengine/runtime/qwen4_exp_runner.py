@@ -15049,7 +15049,6 @@ class Qwen4ExpGGUFResidentModelRunner:
         layer_types = tuple(getattr(self.config, "layer_types", ()) or ())
         allow_tail_skip = bool(
             not capture_hidden_seeds
-            and hidden_seed_consumer is None
             and bool(layer_types)
             and layer_types[-1] == "qsa"
         )
@@ -15201,6 +15200,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         A hidden consumer synchronously receives each chunk's borrowed BF16
         rows and returns its final host seed. With a consumer, hidden capture
         returns only that final row rather than downloading the entire prompt.
+        Without hidden capture the consumer may read the mixer taps only: the
+        rows it gets lack the last layer's output where nothing else needs it.
         """
         return self._prefill_chunked_impl(
             token_ids,
