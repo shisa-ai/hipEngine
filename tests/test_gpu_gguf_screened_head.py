@@ -9,6 +9,9 @@ from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.hip_gfx1100.quant import gguf_screened_head as module
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from hipengine.quant.gguf_t16 import (
+    repack_gguf_q6_k_tile16, repack_gguf_q6_k_tile16_qmicro_planar, unpack_gguf_q6_k_tile16,
+    unpack_gguf_q6_k_tile16_qmicro_planar)
 
 
 def _hip_available() -> bool:
@@ -64,8 +67,14 @@ class _Blocks:
         self.rows, self.kind = {"gguf_q6_k": (_q6_rows, GGMLQuantizationType.Q6_K),
                                 "gguf_q8_0": (_q8_rows, GGMLQuantizationType.Q8_0)}[quant]
 
-    def head(self, rng, vocabulary):
-        return self.rows(rng, vocabulary, self.features)
+    def fits(self, vocabulary):
+        return vocabulary
+
+    def head(self, rng, vocabulary, same=None):
+        raw = self.rows(rng, vocabulary, self.features)
+        if same:
+            raw[same[0]] = raw[same[1]]
+        return raw
 
     def weights(self, raw):
         return dequantize_gguf_data(raw, self.kind).astype(np.float64)
@@ -75,6 +84,27 @@ class _Blocks:
         return _as_bf16(x) if self.inputs == "bf16" else (x, x.astype(np.float64))
 
 
+class _Tiles(_Blocks):
+    """Q6_K rows in tiles of 16, as the loader of Qwen3.5 and 3.6 packs them."""
+
+    def __init__(self, quant, features, inputs="bf16"):
+        super().__init__("gguf_q6_k", features, inputs)
+        self.quant = quant
+        self.pack, self.unpack = {
+            "gguf_q6_k_t16_v1": (repack_gguf_q6_k_tile16, unpack_gguf_q6_k_tile16),
+            "gguf_q6_k_t16_qmicro_planar_v1": (
+                repack_gguf_q6_k_tile16_qmicro_planar, unpack_gguf_q6_k_tile16_qmicro_planar)}[quant]
+
+    def fits(self, vocabulary):
+        return (vocabulary + 15) // 16 * 16
+
+    def head(self, rng, vocabulary, same=None):
+        return self.pack(super().head(rng, vocabulary, same)[None]).tiles.reshape(vocabulary, -1)
+
+    def weights(self, raw):
+        return super().weights(self.unpack(raw.reshape(1, len(raw) // 16, self.features // 256, -1))[0])
+
+
 class _BF16:
     quant = "bf16"
 
@@ -82,10 +112,16 @@ class _BF16:
         self.features, self.inputs = features, inputs
         self.input_type = np.uint16 if inputs == "bf16" else np.float32
 
-    def head(self, rng, vocabulary):
+    def fits(self, vocabulary):
+        return vocabulary
+
+    def head(self, rng, vocabulary, same=None):
         common = rng.normal(size=self.features)
         rows = rng.normal(size=(vocabulary, self.features)) + 0.15 * common
-        return _as_bf16((rows * rng.uniform(0.01, 0.03, size=(vocabulary, 1))).astype(np.float32))[0]
+        raw = _as_bf16((rows * rng.uniform(0.01, 0.03, size=(vocabulary, 1))).astype(np.float32))[0]
+        if same:
+            raw[same[0]] = raw[same[1]]
+        return raw
 
     @staticmethod
     def weights(raw):
@@ -96,7 +132,8 @@ class _BF16:
 
 Q6K = _Blocks("gguf_q6_k", 2048)
 BLOCKS = (Q6K, _Blocks("gguf_q8_0", 2560), _Blocks("gguf_q6_k", 2048, "bf16"), _Blocks("gguf_q8_0", 2304),
-          _Blocks("gguf_q8_0", 2816, "bf16"), _Blocks("gguf_q6_k", 5120, "bf16"))
+          _Blocks("gguf_q8_0", 2816, "bf16"), _Blocks("gguf_q6_k", 5120, "bf16"), _Tiles("gguf_q6_k_t16_v1", 2048),
+          _Tiles("gguf_q6_k_t16_qmicro_planar_v1", 5120), _Tiles("gguf_q6_k_t16_v1", 2560, "f32"))
 KINDS = pytest.mark.parametrize(
     "kind", (*BLOCKS, _BF16(3072), _BF16(4096), _BF16(2560), _BF16(2400), _BF16(1792), _BF16(100), _BF16(3072, "f32")),
     ids=lambda kind: f"{kind.quant}-{kind.features}-{kind.inputs}")
@@ -143,6 +180,7 @@ def _inputs(rng, weights, count):
 @pytest.mark.parametrize("vocabulary", (5, 4096, 30011))
 def test_the_screen_finds_the_token_of_the_whole_head(device, kind, vocabulary):
     rng = np.random.default_rng(vocabulary)
+    vocabulary = kind.fits(vocabulary)
     raw = kind.head(rng, vocabulary)
     weights = kind.weights(raw)
     head, checked = device.head(raw, kind=kind), 0
@@ -167,6 +205,7 @@ def test_the_screen_finds_the_token_of_the_whole_head(device, kind, vocabulary):
 def test_the_shortlist_has_the_best_sixteen_in_order(device, kind, vocabulary, deviations, share, monkeypatch):
     monkeypatch.setattr(module.ScreenedHead, "DRAFT_DEVIATIONS", deviations)
     rng = np.random.default_rng(vocabulary)
+    vocabulary = kind.fits(vocabulary)
     raw = kind.head(rng, vocabulary)
     weights = kind.weights(raw)
     head, there, wanted = device.head(raw, kind=kind), 0, min(16, vocabulary)
@@ -198,6 +237,7 @@ def test_the_shortlist_has_the_best_sixteen_in_order(device, kind, vocabulary, d
 def test_a_draw_gets_all_likely_tokens_and_the_weight_of_the_rest(device, kind, vocabulary, monkeypatch):
     monkeypatch.setattr(module.ScreenedHead, "REACH", 2.0)  # These heads have many more tokens near the best one.
     rng = np.random.default_rng(vocabulary + 1)
+    vocabulary = kind.fits(vocabulary)
     raw = kind.head(rng, vocabulary)
     weights = kind.weights(raw)
     head, off, checked = device.head(raw, kind=kind), 0, 0
@@ -243,6 +283,7 @@ def test_products_have_the_bits_of_the_full_bf16_head(device, features):
     from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_bf16_f32_out
 
     rng, kind, vocabulary = np.random.default_rng(features), _BF16(features), 3000
+    vocabulary = kind.fits(vocabulary)
     raw = kind.head(rng, vocabulary)
     x = kind.input(_inputs(rng, kind.weights(raw), 16))[0]
     head, given = device.head(raw, kind=kind), device.put(x).ptr
@@ -291,8 +332,7 @@ def test_a_shortlist_of_the_first_tokens_is_that_of_a_head_without_the_others(de
 
 @KINDS
 def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device, kind):
-    raw = kind.head(np.random.default_rng(5), 2000)
-    raw[[1999, 700, 31]] = raw[1200]
+    raw = kind.head(np.random.default_rng(5), 2000, same=([1999, 700, 31], 1200))
     x = kind.input(np.repeat(kind.weights(raw)[1200:1201] * 50, 3, axis=0).astype(np.float32))[0]
     head, x_ptr = device.head(raw, kind=kind), device.put(x).ptr
     for _ in range(5):
@@ -363,3 +403,42 @@ def test_more_rows_than_a_part_give_the_tokens_of_the_whole_head(device, kind, r
         head.launch(buffer.ptr + first * x[0].nbytes, count)
         alone += head.tokens(count).tolist()
     assert tokens.tolist() == alone
+
+
+@KINDS
+@pytest.mark.parametrize("token_type", (np.int32, np.int64))
+@pytest.mark.parametrize("room", (None, 40))
+def test_tokens_on_the_device_are_right_with_and_without_room(device, kind, token_type, room, monkeypatch):
+    """Without room for all that could win, the device computes the whole head itself."""
+
+    if room:
+        monkeypatch.setattr(module.ScreenedHead, "ROOM", room)
+    rng = np.random.default_rng(11)
+    raw = kind.head(rng, 4096)
+    weights = kind.weights(raw)
+    head = device.head(raw, rows=24, kind=kind)
+    x, exact = kind.input(_inputs(rng, weights, 24))
+    x[3] = 0  # Every token is as likely. The first one wins.
+    exact[3] = 0
+    given, logits = device.put(x).ptr, exact @ weights.T
+    for rows in (1, 5, 24):
+        tokens = device.put(np.full(rows + 1, -7, token_type))
+        values = device.put(np.full(rows + 1, -7, np.float32))
+        head.launch_tokens(given, rows, tokens.ptr, token_bytes=token_type().nbytes, values_ptr=values.ptr)
+        device.runtime.device_synchronize()
+        got, products = np.empty(rows + 1, token_type), np.empty(rows + 1, np.float32)
+        for array, buffer in ((got, tokens), (products, values)):
+            copy_device_to_host(host_array_ptr(array), buffer, array.nbytes, runtime=device.runtime)
+        assert got[-1] == -7 and products[-1] == -7
+        found = np.take_along_axis(logits[:rows], got[:-1, None], axis=1)[:, 0]
+        slack = 1e-5 * np.abs(logits[:rows]).max(axis=1) + 1e-7
+        assert (logits[:rows].max(axis=1) - found <= slack).all()
+        assert (np.abs(products[:-1] - found) <= slack).all()
+        assert rows <= 3 or got[3] == 0
+        assert rows < 24 or (head.tokens(rows) is None) == bool(room)  # The equal row alone needs more room.
+
+
+def test_tiles_need_whole_ones(device):
+    kind = _Tiles("gguf_q6_k_t16_v1", 2048)
+    with pytest.raises(ValueError, match="16 rows each"):
+        module.HeadSketch(device.put(kind.head(np.random.default_rng(1), 64)).ptr, quant=kind.quant, vocabulary=60)

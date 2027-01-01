@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from hipengine.core.memory import (
 from hipengine.kernels.hip_gfx1100.sampling.shortlist import Shortlist
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from hipengine.quant.gguf_t16 import unpack_gguf_q6_k_tile16, unpack_gguf_q6_k_tile16_qmicro_planar
 
 _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
 SCREENED_HEAD_BF16_VARIANT = "two_signs_bf16"
@@ -26,8 +27,11 @@ SHORTLIST = 16  # Tokens that ``ScreenedHead.shortlist`` lists for a row.
 _R = SCREENED_HEAD_ROWS
 _RESULTS = np.dtype([("best", "<u8", _R), ("candidates", "<u4"), ("room", "<u4"), ("left", "<u4", _R),
                      ("floor", "<f4", _R), ("base", "<f4", _R), ("rest", "<u8", (_R, 3))])
-_BLOCKS = {  # Quants in blocks: the kernels' number for it, the bytes of 256 weights, and the format.
-    "gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K), "gguf_q8_0": (8, 8 * 34, GGMLQuantizationType.Q8_0)}
+_BLOCKS = {  # Quants in blocks: the kernels' number for it, the bytes of 256 weights, the format, and how tiles are read.
+    "gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K, None), "gguf_q8_0": (8, 8 * 34, GGMLQuantizationType.Q8_0, None),
+    "gguf_q6_k_t16_v1": (6, 210, GGMLQuantizationType.Q6_K, unpack_gguf_q6_k_tile16),
+    "gguf_q6_k_t16_qmicro_planar_v1": (6, 210, GGMLQuantizationType.Q6_K, unpack_gguf_q6_k_tile16_qmicro_planar)}
+_TILES = {None: 0, unpack_gguf_q6_k_tile16: 1, unpack_gguf_q6_k_tile16_qmicro_planar: 2}  # What the build calls them.
 _BLOCK_SIGNS = {2048: 2048, 2304: 2560, 2560: 2560, 2816: 3072, 5120: 5120}  # Of a row with so many weights in blocks.
 _NEAR = np.dtype([("token", "<i4"), ("logit", "<f4")])
 
@@ -42,6 +46,7 @@ class _Format:
     input_bytes: int  # per value: FP32 or BF16
     row_bytes: int
     blocks: GGMLQuantizationType | None = None
+    unpack: Callable[[np.ndarray], np.ndarray] | None = None  # From tiles of 16 rows.
 
     @classmethod
     def of(cls, quant: str, features: int, inputs: str | None = None) -> _Format:
@@ -50,13 +55,15 @@ class _Format:
             raise ValueError(f"no screened head for {inputs} inputs")
         input_bytes = 2 if inputs == "bf16" else 4
         if quant in _BLOCKS and features in _BLOCK_SIGNS:
-            bits, block_bytes, kind = _BLOCKS[quant]
-            return cls(bits, features, _BLOCK_SIGNS[features], input_bytes, features // 256 * block_bytes, kind)
+            bits, block_bytes, kind, unpack = _BLOCKS[quant]
+            return cls(bits, features, _BLOCK_SIGNS[features], input_bytes, features // 256 * block_bytes, kind, unpack)
         if quant == "bf16" and 0 < features <= 4096:
             return cls(16, features, next(signs for signs in (2048, 2560, 4096) if features <= signs), input_bytes, features * 2)
         raise ValueError(f"no screened head for {quant} rows of {features} features")
 
     def values(self, raw: np.ndarray) -> np.ndarray:
+        if self.unpack is not None:
+            raw = self.unpack(raw.reshape(1, len(raw) // 16, self.features // 256, -1))[0]
         if self.blocks is not None:
             return dequantize_gguf_data(raw, self.blocks)
         return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
@@ -79,9 +86,9 @@ def build_gguf_screened_head(*, quant: str = "gguf_q6_k", features: int = 2048, 
                              profile: str = "decode", load: bool = True, **kwargs):
     form = _Format.of(quant, features, inputs)
     flags, name = [k_wave_flag()], "gguf_screened_head.so"
-    if (form.bits, features, form.input_bytes) != (6, 2048, 4):
+    if form != _Format.of("gguf_q6_k", 2048):  # What the source builds without flags.
         flags += [f"-DHEAD_BITS={form.bits}", f"-DHEAD_FEATURES={features}", f"-DHEAD_SIGNS={form.signs}",
-                  f"-DHEAD_INPUT={8 * form.input_bytes}"]
+                  f"-DHEAD_INPUT={8 * form.input_bytes}", f"-DHEAD_TILES={_TILES[form.unpack]}"]
         name = f"screened_head_{quant}_{features}_{'bf16' if form.input_bytes == 2 else 'f32'}.so"
     return build_hip(sources=[_SOURCE], family="gguf_screened_head", profile=profile,
                      output_name=name, extra_flags=flags, load=load, **kwargs)
@@ -132,6 +139,8 @@ class HeadSketch(_Owner):
                  runtime: HipRuntime | None = None) -> None:
         super().__init__(quant, features, runtime)
         self.weights_ptr, self.vocabulary = weights_ptr, int(vocabulary)
+        if self.form.unpack is not None and self.vocabulary % 16:
+            raise ValueError("tiles hold 16 rows each")
         try:
             self._mean = self._own(self.form.signs * 4)
             copy_host_array_to_device(self._mean, self._common_direction(), runtime=self.runtime)
@@ -147,7 +156,7 @@ class HeadSketch(_Owner):
 
         count, row_bytes = min(64, self.vocabulary), self.form.row_bytes
         total = np.zeros(self.form.features, dtype=np.float64)
-        for first in np.linspace(0, self.vocabulary - count, 64, dtype=np.int64).tolist():
+        for first in (np.linspace(0, (self.vocabulary - count) // 16, 64, dtype=np.int64) * 16).tolist():
             raw = np.empty((count, row_bytes), dtype=np.uint8)
             copy_device_to_host(host_array_ptr(raw), DeviceBuffer(self.weights_ptr + first * row_bytes, raw.nbytes),
                                 raw.nbytes, runtime=self.runtime)
@@ -209,6 +218,21 @@ class ScreenedHead(_Owner):
         for part, first in enumerate(range(0, rows, SCREENED_HEAD_ROWS)):
             self._launch(x_ptr + first * self._stride, min(SCREENED_HEAD_ROWS, rows - first), self.DEVIATIONS,
                          (0, 0, 0), stream, part)
+
+    def launch_tokens(self, x_ptr: int, rows: int, tokens_ptr: int, *, token_bytes: int = 4, values_ptr: int = 0,
+                      stream: int = 0) -> None:
+        """Write the likeliest token after each input on the device, for a next step that the host does not wait for.
+
+        Where the lists have no room for all tokens that could win, these launches compute the whole head.
+        """
+
+        self.launch(x_ptr, rows, stream=stream)
+        for part, first in enumerate(range(0, rows, SCREENED_HEAD_ROWS)):
+            count = min(SCREENED_HEAD_ROWS, rows - first)
+            self._call("_tokens", (x_ptr + first * self._stride, self.sketch.weights_ptr,
+                                   self._results.ptr + part * self._result_bytes, tokens_ptr + first * token_bytes,
+                                   values_ptr and values_ptr + first * 4),
+                       (self.form.bits, self.sketch.vocabulary, count, token_bytes), stream)
 
     def shortlist(self, x_ptr: int, rows: int, ids_ptr: int, values_ptr: int, *, stream: int = 0,
                   vocabulary: int | None = None) -> None:

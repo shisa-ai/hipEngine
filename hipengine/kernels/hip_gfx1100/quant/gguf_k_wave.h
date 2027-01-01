@@ -88,6 +88,39 @@ __device__ __forceinline__ void Decode(const uint8_t* block, int lane, float (&w
   }
 }
 
+// The same for one column of a tile, in which 16 Q6_K rows lie interleaved: their scales, 16 rows of 16 signed factors, and
+// then the codes. Those are 8 bytes of low nibbles for each position and 4 of high bits for each after them, or,
+// "planar", records of 12 bytes for four positions of four rows.
+constexpr int kTile = 16;
+
+template <bool Planar>
+__device__ __forceinline__ int TileCode(const uint8_t* tile, int k, int row) {
+  const uint8_t* codes = tile + 32 + 256;
+  unsigned low, high;
+  if constexpr (Planar) {
+    const uint8_t* record = codes + ((k / 32 * 4 + row / 4) * 8 + k % 32 / 4) * 12 + k % 4;
+    low = record[(row & 2) * 2];
+    high = record[8];
+  } else {
+    low = codes[k * 8 + row / 2];
+    high = codes[256 * 8 + k * 4 + row / 4];
+  }
+  return static_cast<int>((low >> ((row & 1) * 4) & 15u) | (high >> ((row & 3) * 2) & 3u) << 4) - 32;
+}
+
+template <bool Planar>
+__device__ __forceinline__ void DecodeTileRow(const uint8_t* tile, int row, int lane, float (&w)[8]) {
+  uint16_t bits;
+  __builtin_memcpy(&bits, tile + row * 2, 2);
+  const float d = FromF16(bits);
+#pragma unroll
+  for (int s = 0; s < 8; ++s) {
+    const int k = s * 32 + lane;
+    const int scale = static_cast<int8_t>(tile[32 + k / 16 * 16 + row]);
+    w[s] = d * static_cast<float>(scale * TileCode<Planar>(tile, k, row));
+  }
+}
+
 template <unsigned Dpp>
 __device__ __forceinline__ float Moved(float value) {
   return __builtin_bit_cast(

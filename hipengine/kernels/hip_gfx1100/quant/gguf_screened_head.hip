@@ -25,7 +25,7 @@
 // if lower logits are at least as frequent as higher ones, and surely no more than its bound.
 //
 // The build chooses the head: Q6_K or Q8_0 rows in blocks of 256 weights, with FP32 or BF16 inputs, or BF16 rows of up
-// to 4096 with either. Shorter rows than K are turned with zeros after them.
+// to 4096 with either. Shorter rows than K are turned with zeros after them. Q6_K rows may also lie in tiles of 16.
 //
 // A screen of the head by bounds, then one of sign bits, is an idea of gufo (MIT License,
 // Copyright (c) 2026 gufo contributors, qwen4exp_mmq/head_sketch.hpp at 7906f0e).
@@ -47,6 +47,10 @@ using namespace gguf_wave;
 #define HEAD_SIGNS 2048
 #define HEAD_INPUT 32
 #endif
+#ifndef HEAD_TILES
+#define HEAD_TILES 0  // 1 for tiles of 16 rows, 2 for those with planar codes.
+#endif
+constexpr int kTiles = HEAD_TILES;
 constexpr int kBits = HEAD_BITS, kFeatures = HEAD_FEATURES;
 constexpr int K = HEAD_SIGNS;  // Signs per row.
 constexpr bool kParts = K != 2048 && K != 4096;  // No Hadamard matrix is that large, but K / 512 smaller ones are.
@@ -57,7 +61,9 @@ constexpr int kEach = K / kTurn;  // Values per thread of such a group.
 static_assert(K % 512 == 0 && K >= 2048 && K <= 5120 && kFeatures > 0 && kFeatures <= K);
 static_assert(kBits == 16 ? kFeatures <= 4096
                           : (kBits == 6 || kBits == 8) && kEach == 8 && kFeatures % kBlock == 0);
+static_assert(kTiles == 0 || kBits == 6);
 using Input = std::conditional_t<HEAD_INPUT == 16, uint16_t, float>;
+constexpr int kBlocks = kFeatures / kBlock;  // Of a row in blocks.
 constexpr int kPlanes = 6;       // Bits per value of the turned input.
 constexpr int kMostRows = 16;
 constexpr int kNominees = 64;    // Per input row.
@@ -207,12 +213,22 @@ __device__ __forceinline__ T BlockSum(T value, T* shared) {
   return sum;
 }
 
+// A lane's weights of a block of a row.
+template <int Q>
+__device__ __forceinline__ void RowBlock(const uint8_t* weights, int64_t row, int block, int lane, float (&w)[8]) {
+  if constexpr (kTiles != 0) {
+    DecodeTileRow<kTiles == 2>(weights + (row / kTile * kBlocks + block) * (kTile * kBlockBytes<6>), row % kTile, lane, w);
+  } else {
+    Decode<Q>(weights + (row * kBlocks + block) * kBlockBytes<Q>, lane, w);
+  }
+}
+
 // One thread's weights of a row: number s belongs to position 32 (block kEach + s) + lane.
 template <int Q>
 __device__ __forceinline__ void OneRow(const uint8_t* weights, int row, int block, int lane, float (&w)[kEach]) {
   if constexpr (Q != 16) {
-    if (block < kFeatures / kBlock) {
-      Decode<Q>(weights + (static_cast<int64_t>(row) * (kFeatures / kBlock) + block) * kBlockBytes<Q>, lane, w);
+    if (block < kBlocks) {
+      RowBlock<Q>(weights, row, block, lane, w);
     } else {
       for (float& value : w) value = 0.0f;
     }
@@ -447,11 +463,10 @@ template <int Q>
 __device__ __forceinline__ float Exact(const uint8_t* weights, const Input* x, int row, int lane) {
   if constexpr (Q != 16) {
     float acc[1][4] = {}, total[1];
-    const uint8_t* w = weights + static_cast<int64_t>(row) * (kFeatures / kBlock) * kBlockBytes<Q>;
 #pragma unroll 2
-    for (int b = 0; b < kFeatures / kBlock; ++b) {
+    for (int b = 0; b < kBlocks; ++b) {
       float weight[8];
-      Decode<Q>(w + b * kBlockBytes<Q>, lane, weight);
+      RowBlock<Q>(weights, row, b, lane, weight);
 #pragma unroll
       for (int s = 0; s < 8; ++s) acc[0][s & 3] += Value(x[b * kBlock + s * 32 + lane]) * weight[s];
     }
@@ -659,6 +674,69 @@ __global__ __launch_bounds__(32) void exact_kernel(
   }
 }
 
+// Where the lists of a row had no room for all that could win, the products of all rows. What is best already came from
+// the same products, so it stays. Otherwise the waves end at once.
+__global__ __launch_bounds__(32) void whole_kernel(
+    const uint8_t* __restrict__ weights, const Input* __restrict__ x, Results* __restrict__ results, int rows,
+    int vocabulary) {
+  const int lane = threadIdx.x;
+  const bool all = results->candidates > results->room;
+#pragma unroll 1
+  for (int n = 0; n < rows; ++n) {
+    if (!all && results->left[n] <= static_cast<uint32_t>(kKept)) continue;
+    const Input* input = x + n * kFeatures;
+    if constexpr (kTiles != 0) {
+#pragma unroll 1
+      for (int tile = blockIdx.x; tile < vocabulary / kTile; tile += gridDim.x) {
+        const uint8_t* from = weights + static_cast<int64_t>(tile) * kBlocks * (kTile * kBlockBytes<6>);
+        float acc[kTile][4] = {}, total[kTile];
+#pragma unroll 1
+        for (int b = 0; b < kBlocks; ++b, from += kTile * kBlockBytes<6>) {
+#pragma unroll
+          for (int s = 0; s < 8; ++s) {
+            const int k = s * 32 + lane;
+            const float value = Value(input[b * kBlock + k]);
+#pragma unroll
+            for (int row = 0; row < kTile; ++row) {
+              uint16_t bits;
+              __builtin_memcpy(&bits, from + row * 2, 2);
+              const int scale = static_cast<int8_t>(from[32 + k / 16 * 16 + row]);
+              acc[row][s & 3] += value * (FromF16(bits) * static_cast<float>(scale * TileCode<kTiles == 2>(from, k, row)));
+            }
+          }
+        }
+        Reduce<kTile>(acc, total);
+        if (lane != 0) continue;
+        unsigned long long best = 0;
+#pragma unroll
+        for (int row = 0; row < kTile; ++row) {
+          const unsigned long long rank = Rank(total[row], tile * kTile + row);
+          best = rank > best && total[row] == total[row] ? rank : best;
+        }
+        atomicMax(&results->best[n], best);
+      }
+    } else {
+#pragma unroll 1
+      for (int row = blockIdx.x; row < vocabulary; row += gridDim.x) {
+        const float logit = Exact<kBits>(weights, input, row, lane);
+        if (lane == 0 && logit == logit) atomicMax(&results->best[n], Rank(logit, row));
+      }
+    }
+  }
+}
+
+// The likeliest token of each row, and its logit. Token 0 for a row without any number.
+template <typename Token>
+__global__ __launch_bounds__(32) void token_kernel(
+    const Results* __restrict__ results, Token* __restrict__ tokens, float* __restrict__ values, int rows) {
+  const int n = threadIdx.x;
+  if (n >= rows) return;
+  const unsigned long long best = results->best[n];
+  const uint32_t order = best >> 32;
+  tokens[n] = best ? static_cast<Token>(~static_cast<uint32_t>(best)) : 0;
+  if (values != nullptr) values[n] = __builtin_bit_cast(float, order & 0x80000000u ? order & 0x7FFFFFFFu : ~order);
+}
+
 // The best 16 of each list in order, the lower token first among equals.
 __global__ __launch_bounds__(256) void shortlist_kernel(
     const uint32_t* __restrict__ kept, const float* __restrict__ logits, const Results* __restrict__ results,
@@ -792,5 +870,24 @@ extern "C" int hipengine_gguf_screened_head(
                      n);
   if (ids)
     hipLaunchKernelGGL(shortlist_kernel, dim3(n), dim3(256), 0, stream, kept, logits, out, ids, values);
+  return static_cast<int>(hipGetLastError());
+}
+
+// What the last pass has found, for the device: a token of 4 or 8 bytes for each row, and its logit if wanted.
+extern "C" int hipengine_gguf_screened_head_tokens(
+    const void* input, const void* weights, void* results, void* tokens, float* values, int64_t bits, int64_t vocabulary,
+    int64_t rows, int64_t token_bytes, hipStream_t stream) {
+  if (bits != kBits || vocabulary <= 0 || vocabulary >= 1 << 28 || rows < 1 || rows > kMostRows || !tokens ||
+      (token_bytes != 4 && token_bytes != 8))
+    return static_cast<int>(hipErrorInvalidValue);
+  auto* out = static_cast<Results*>(results);
+  const int n = static_cast<int>(rows);
+  hipLaunchKernelGGL(whole_kernel, dim3(kExactWaves), dim3(32), 0, stream, static_cast<const uint8_t*>(weights),
+                     static_cast<const Input*>(input), out, n, static_cast<int>(vocabulary));
+  if (token_bytes == 4) {
+    hipLaunchKernelGGL(token_kernel<int32_t>, dim3(1), dim3(32), 0, stream, out, static_cast<int32_t*>(tokens), values, n);
+  } else {
+    hipLaunchKernelGGL(token_kernel<int64_t>, dim3(1), dim3(32), 0, stream, out, static_cast<int64_t*>(tokens), values, n);
+  }
   return static_cast<int>(hipGetLastError());
 }
