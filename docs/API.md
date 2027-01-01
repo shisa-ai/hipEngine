@@ -673,9 +673,9 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 
 | Target | What to pass | Request limits |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2`) | Use the target's own chat template. For [images](#images-and-videos-with-qwen4-35b-and-flash-next), its own `mmproj` with `--vision-model`. |
 | [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` and `gfx1100` | The drafter serves up to four active requests at a time; wider batches use the ordinary batch. |
-| [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
+| [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | [Images in any message](#images-in-a-conversation), not audio. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |
 
@@ -777,7 +777,7 @@ while decoding by an output grammar.
 | `POST /v1/hipengine/fit_context` | Built in | Reports prompt tokens, effective max tokens, max allowed/recommended `max_tokens`, required/overflow context, and clear/truncation policy using the same admission arithmetic as generation, including optional app-local `session.id` transcript prefixes plus `session.context_overflow_policy` for chat. Chat diagnostics include the same thinking-budget close-token metadata as `count_tokens`. |
 | `POST /v1/audio/songs` | Built in for a song model | Lyrics plus a style prompt to one song, on the model's own pipeline (`LLM.generate_song()`). Returns `audio/wav` (48 kHz stereo PCM), or a JSON provenance document with `response_format: "json"`. One request runs at a time; a second concurrent request is refused with a retryable 429. Only a model whose plugin declares the `song` surface serves it; a text model answers 501. |
 | `POST /v1/completions` | Built in | Text prompt(s), one token-ID row, or token-ID rows to `LLM.generate()`. Exact-token prompts support live SSE for one row and buffered SSE for multiple rows; they do not support `echo`, continuations, or sessions. For a single prompt with `n=1` and `echo=false`, `stream=true` uses token/chunk SSE from `LLM.stream()` when available; multi-prompt, `n>1`, and echo streaming fall back to buffered SSE. |
-| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. Hy4.1 Flash, Muse Glimmer and NemoChonk Nano also read [images in any message](#images-in-a-conversation), with streaming and tools. With Qwen4Exp `--vision-model`, one multipart user message may include bounded base64 `image/png` `image_url` parts and uses the model-owned multimodal path (`n=1`, non-streaming, no tools/session/continuation). Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
+| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. Hy4.1 Flash, Muse Glimmer, NemoChonk, Gemma 4, Qwen4-35B and Flash-Next also read [images in any message](#images-in-a-conversation), with streaming and tools. Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
 
 ### Decode telemetry
 
@@ -967,8 +967,9 @@ agent conversation, which repeats the earlier turns) prefills only the rest.
 Reuse resumes at the 1,024-token prefill-chunk boundary at or below the end of
 the shared prefix, so at most 1,023 cached tokens are recomputed, and the
 result is bit-identical to a fresh prefill when the reused rows were
-themselves prefilled. Rows written during decode are reused too; they hold the
-same tokens with decode arithmetic. Images are matched by their content.
+themselves prefilled. Rows written during ordinary decode are reused too; they
+hold the same tokens with decode arithmetic. Rows written while checking drafts
+in INT8 are not, so the next turn reads that answer again. Images are matched by their content.
 
 Before another prompt overwrites the resident cache, its full chunks are copied
 to a store, and they come back when a later prompt needs them. Conversations
@@ -1060,9 +1061,9 @@ ignore comments. A buffered response cannot do this; stream long requests.
 
 ### Images in a conversation
 
-Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano and Flash read images
-in any message, as many as fit the context. Such requests are ordinary chat
-requests: streaming, tools, structured output, `n`, logprobs and sessions work as
+Hy4.1 Flash, NemoChonk Nano and Flash, and with `--vision-model` Qwen4-35B, Flash-Next,
+Muse Glimmer and Gemma 4 read images in any message, as many as fit the context. Such
+requests are ordinary chat requests: streaming, tools, structured output, `n`, logprobs and sessions work as
 they do for text. An agent can return a screenshot after a tool call and send the
 whole conversation again on each turn.
 
@@ -1082,32 +1083,40 @@ whole conversation again on each turn.
 - **Reuse:** stored prompt prefixes match images by content, and an image inside a
   reused prefix is not encoded again. The rows of recent images, up to 512 MiB in
   host memory, serve an image that the end of a stored prefix cuts.
-- **Time:** a new image is encoded once. On `gfx1151` a 1280x800 screenshot takes
-  0.3 s on Hy4.1 Flash and about 10 s on Muse Glimmer and NemoChonk Nano, whose
-  encoders do not use matrix instructions yet; a 2000x2000 one takes 2.3 s and
-  35 to 40 s.
-- **Drafting:** a request that names a draft provider or sets
-  `speculative_mtp: true` is refused with an image. Without that, an image prompt
-  uses ordinary decoding; Hy4.1 keeps its built-in drafter.
+- **Time:** a new image is encoded once. On `gfx1151` that takes 0.4 s at 1024x1024 on
+  Qwen4-35B, 0.3 s at 1280x800 on Hy4.1 Flash, 0.7 s at 896x896 on NemoChonk and 0.2 s
+  on Gemma 4, which reads every image at about 280 tokens. The
+  encoder of Muse Glimmer does not use matrix instructions yet and takes about 10 s at
+  1280x800.
+- **Drafting:** Qwen4-35B, Flash-Next, NemoChonk, Hy4.1 and Gemma 4 draft for prompts with
+  images as for others. On Muse Glimmer such a prompt uses ordinary decoding, and a request that
+  asks for drafts is refused.
 - **Continuation handles** are not offered for a prompt with images.
 
 `GET /v1/hipengine/capabilities` reports this under `features.multimodal`. Other
 vision models take the images of a single user message, as below.
 
-### Qwen4Exp bounded multimodal chat
+<a id="qwen4exp-bounded-multimodal-chat"></a>
+### Images and videos with Qwen4-35B and Flash-Next
 
-Start the server with the separate mmproj artifact:
+Start the server with the vision file of the same model:
 
 ```bash
 hipengine serve --model /path/to/UD-Q4_K_XL \
-  --backend hip_gfx1151 --vision-model /path/to/Qwen3.8-Flash-Next-BF16.gguf
+  --backend hip_gfx1151 --vision-model /path/to/mmproj-BF16.gguf
 ```
 
-A non-streaming `n=1` chat request may contain `text` and `image_url` parts.
-The image URL must be an inline base64 `data:image/png` payload; remote URL
-fetching is rejected. Current Qwen4Exp HTTP scope is <=1K, one user message,
-8-bit non-interlaced RGB/RGBA PNG, and no tools/session/continuation. Library
-calls additionally support multiple images and temporal frame arrays.
+[Images in a conversation](#images-in-a-conversation) says what a request may contain. An
+image takes one token per 32x32 pixels. It keeps its shape and is read at 64 to 2,048
+tokens: smaller ones are enlarged to about 256x256 pixels, and larger ones than full HD
+(1920x1080) shrink to about 2 megapixels. The file of another model is refused at load.
+
+A `video_frames` part holds a list of images of one size as `frames`, which are read in
+pairs: each pair takes the tokens of one image. `LLM.generate_multimodal_detailed` takes
+RGB arrays, or `{"items": [{"type": "image" | "video", "data": ...}]}`.
+
+The first image loads the encoder, 1.9 GB with its buffers. If less than four times that is
+free, its weights stay in host memory and each image takes longer.
 
 ### Chat completion
 

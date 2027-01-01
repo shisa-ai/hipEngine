@@ -298,26 +298,12 @@ capacity is a single physical machine and does not transfer.
 
 ## PS11 multimodal scope
 
-The image route is one bounded transport: a base64 PNG data URL in a single
-user message, blocking, `n=1`, no tools, continuation, session, grammar, or
-logprobs, with an 8 MiB payload bound, a 1024-pixel side bound, and a 1K request
-token limit. `features.multimodal` in `/v1/hipengine/capabilities` publishes
-that scope, so a client can read the refusals instead of discovering them.
-
-[17 live checks](../benchmarks/results/2026-10-18-zbook-qwen4exp-http-multimodal.json)
-cover both halves: a 64x64 solid red PNG is read correctly with the BF16 mmproj
-sidecar, text keeps serving, and JPEG, remote URL, `stream`, `n>1`, tools, and an
-oversized payload are each refused with a named reason. A server without
-`--vision-model` refuses an image part with `unsupported_content_type`.
-
-Fixed while qualifying: a multimodal answer used to return the raw generated
-text, so a think block reached `content`, `reasoning_content` was absent,
-`stop` was ignored, `finish_details` was missing, and `prompt_tokens` counted
-the unrendered user text. Multimodal answers now follow the text response
-contract and report `generated_token_ids`.
-
-Video frames are parsed but not requalified in this pass; do not advertise video
-serving from this evidence.
+Images and videos are part of ordinary chat requests since 2026-12-31, with streaming, tools,
+`n`, structured output, sampling, several turns, stored prefixes and drafts. See
+[the API](API.md#images-and-videos-with-qwen4-35b-and-flash-next). This was checked over HTTP
+with Qwen4-35B, which shares the encoder and the serving code. The machine of that day had no
+vision file of Flash-Next, so its answers to images were last checked on 2026-10-18, over the
+earlier route ([17 live checks](../benchmarks/results/2026-10-18-zbook-qwen4exp-http-multimodal.json)).
 
 ## Baseline feature grid (before PS1/PS3/PS5 fixes)
 
@@ -398,8 +384,7 @@ verification work; candidate rows must not be called concurrent requests.
 - Native 262K allocation admission is not 262K inference qualification. This
   audit establishes one approximately 30K AR retrieval case, not broad
   long-context task quality or repeatability.
-- Image/video paths require the mmproj sidecar and retain a 1K request limit.
-  They were not requalified in this text-serving audit.
+- Images and videos require the mmproj sidecar. They were not part of this text-serving audit.
 - gfx1100, other quantizations, prefix-cache reuse, and dynamic cancellation
   under every shape remain outside this packet. Do not transfer gfx1151
   evidence or rates to another physical machine.

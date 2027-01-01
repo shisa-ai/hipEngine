@@ -18,12 +18,15 @@ def _model():
         "HIPENGINE_TEST_PARO_MTP_MODEL", "/models/hipengine/Qwen3.6-35B-A3B-PARO-packed-MTP-BF16"))
     if not model.is_dir():
         pytest.skip("packed PARO model is unavailable")
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        if not (model / name).exists():
+            pytest.skip(f"packed PARO model is incomplete: missing {name}")
     return model
 
 
 # First, because the shared session below keeps a second copy of the model loaded.
 @pytest.mark.parametrize("policy", ["protect_decode", "fair"])  # Of LLM.generate() and of serve.
-def test_a_lone_request_records_its_steps_until_another_prompt_is_read(policy, monkeypatch):
+def test_a_lone_request_records_its_steps_until_another_prompt_is_read(policy, monkeypatch, hip_test_target_arch):
     from hipengine import LLM, SamplingParams
     from hipengine.generation.qwen35_paro import Qwen35ParoResidentModelRunner as Runner
 
@@ -40,7 +43,9 @@ def test_a_lone_request_records_its_steps_until_another_prompt_is_read(policy, m
         return steps[-1]
 
     with_other = False
-    llm = LLM(str(_model()), max_sequence_length=1024)  # With room for several requests, as by default.
+    # Two slots suffice for the concurrent one-token prompt. The default of
+    # eight does not fit beside the model in the 24 GB of a W7900.
+    llm = LLM(str(_model()), max_active_requests=2 if hip_test_target_arch == "gfx1100" else 8, max_sequence_length=1024)
     try:
         monkeypatch.setattr(Runner, "_try_greedy_graph", lambda self, row, position: False)
         eager = llm.generate_detailed([prompt], params)[0].generated_token_ids

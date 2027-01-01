@@ -1000,7 +1000,8 @@ GGUF_IQ_DENSE_PREFILL_POLICY = {
         "variant": _IQ_DENSE_W4A16_VARIANT,
     }
     for quant in ("gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs")
+                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs",
+                 "gguf_iq2_xxs", "gguf_iq1_m")
 }
 # Share IQ4_XS weight expansion across waves without changing accumulation order.
 GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
@@ -1124,7 +1125,7 @@ del _quant, _variant, _shapes
 GGUF_IQ_DENSE_DECODE_POLICY = {
     quant: {"variant": "local32_gemv_bf16_bf16_out"}
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-                  "gguf_iq2_s", "gguf_iq2_xs")
+                  "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m")
 }
 # Verifier sibling at rows 2-6. Each row's output is bit-identical to the
 # rows==1 owner's output for that row, so it adds no arithmetic of its own; it
@@ -1136,7 +1137,7 @@ GGUF_IQ_DENSE_VERIFY_POLICY = {
         "variant": "local32_rows_gemv_bf16_bf16_out",
     }
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-                  "gguf_iq2_s", "gguf_iq2_xs")
+                  "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m")
 }
 # Per-artifact decode strict pins, keyed by (file_type, artifact preset). The
 # decode pins keep UD-Q4_K_M's IQ3_S population (0.82 ms/token, 4 launches) on

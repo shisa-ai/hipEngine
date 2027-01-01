@@ -1,0 +1,110 @@
+"""Products of long pieces with raw Q8_0 matrices, plain and with the convolution of a recurrence layer."""
+import numpy as np
+import pytest
+
+from hipengine.core.hip import get_hip_runtime
+from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_register_tiles as tiles
+from tests.test_gpu_dflash2_native_forward import _has_gpu
+
+pytestmark = pytest.mark.skipif(not _has_gpu(), reason="HIP runtime not available")
+
+
+class _Device:
+    def __init__(self):
+        self.runtime, self.buffers = get_hip_runtime(), []
+
+    def put(self, array):
+        array = np.ascontiguousarray(array)
+        self.buffers.append(malloc(array.nbytes, runtime=self.runtime))
+        copy_host_to_device(self.buffers[-1], host_array_ptr(array), array.nbytes, runtime=self.runtime)
+        return self.buffers[-1]
+
+    def get(self, buffer, like):
+        self.runtime.device_synchronize()
+        out = np.empty_like(like)
+        copy_device_to_host(host_array_ptr(out), buffer, out.nbytes, runtime=self.runtime)
+        return out
+
+
+@pytest.fixture
+def device():
+    owner = _Device()
+    yield owner
+    for buffer in owner.buffers:
+        free(buffer, runtime=owner.runtime)
+
+
+def _weight(rng, m, k):
+    codes = rng.integers(-128, 128, (m, k // 32, 32), dtype=np.int8)
+    scale = rng.uniform(1e-4, 4e-4, (m, k // 32)).astype(np.float16)
+    raw = np.empty((m, k // 32, 34), np.uint8)
+    raw[..., :2] = scale[..., None].view(np.uint8)
+    raw[..., 2:] = codes.view(np.uint8)
+    return raw, (codes * scale[..., None].astype(np.float64)).reshape(m, k)
+
+
+@pytest.mark.parametrize("k,m", [(2048, 4096), (2560, 768), (512, 2048), (4096, 2048), (6144, 2560)])
+def test_products_match_float64_at_every_kind_of_tile(device, k, m):
+    rng = np.random.default_rng(k + m)
+    raw, weight = _weight(rng, m, k)
+    w = device.put(raw)
+    x = rng.normal(0, 1, (900, k)).astype(np.float16)
+    expected = x.astype(np.float64) @ weight.T
+    x_ptr = device.put(x).ptr
+    before = np.full((900 + 1, m), 7, np.float32)
+    whole = None
+    # The last tile has 96, 97, 1, 33, 65 and 4 tokens.
+    for rows in (96, 97, 129, 161, 321, 900):
+        out = device.put(before)
+        tiles.gguf_q8_0_register_tiles(x_ptr, w.ptr, out.ptr, rows, k, m, runtime=device.runtime)
+        got = device.get(out, before)
+        assert (got[rows:] == 7).all(), "wrote past the rows"
+        error = np.linalg.norm(got[:rows] - expected[:rows], axis=1) / np.linalg.norm(expected[:rows], axis=1)
+        assert error.max() < 4e-4, (rows, error.argmax())
+        # A row does not depend on how many there are.
+        whole = got if whole is None else whole
+        np.testing.assert_array_equal(got[:96], whole[:96])
+
+
+@pytest.mark.parametrize("k,m", [(2048, 8192), (2560, 1024)])
+def test_the_convolution_is_the_same_in_pieces_and_leaves_its_history(device, k, m):
+    rng = np.random.default_rng(k * 3 + m)
+    raw, weight = _weight(rng, m, k)
+    w, taps = device.put(raw), rng.normal(0, 0.5, (m, 4)).astype(np.float32)
+    x = rng.normal(0, 1, (480, k)).astype(np.float16)
+    history = rng.normal(0, 0.5, (m, 4)).astype(np.float32)
+    product = x.astype(np.float64) @ weight.T
+    line = np.concatenate([history.T[1:], product])
+    mixed = sum(line[i:i + 480] * taps.T[i] for i in range(4))
+    expected = mixed / (1 + np.exp(-mixed))
+    x_ptr, taps_ptr, kept = device.put(x).ptr, device.put(taps).ptr, []
+    for pieces in ((480,), (96, 384), (129, 131, 220), (258, 222)):
+        state, scratch = device.put(history), device.put(np.zeros((480, m), np.float32))
+        out = device.put(np.full((481, m), 7, np.float32))
+        first = 0
+        for rows in pieces:
+            tiles.gguf_q8_0_register_tiles_convolve(
+                x_ptr + first * k * 2, w.ptr, taps_ptr, state.ptr, scratch.ptr, out.ptr + first * m * 4, rows, k, m,
+                runtime=device.runtime)
+            device.runtime.device_synchronize()
+            first += rows
+        got = device.get(out, np.empty((481, m), np.float32))
+        assert (got[480:] == 7).all(), "wrote past the rows"
+        error = np.linalg.norm(got[:480] - expected, axis=1) / np.linalg.norm(expected, axis=1)
+        assert error.max() < 5e-4, (pieces, error.argmax())
+        after = device.get(state, history)
+        assert np.linalg.norm(after - product[-4:].T) < 4e-4 * np.linalg.norm(product[-4:])
+        kept.append((got, after))
+    for got, after in kept[1:]:
+        np.testing.assert_array_equal(got, kept[0][0])
+        np.testing.assert_array_equal(after, kept[0][1])
+
+
+def test_other_shapes_are_refused():
+    assert tiles.supports(96, 2048, 8192) and not tiles.supports(95, 2048, 8192)
+    assert not tiles.supports(96, 2048, 256) and not tiles.supports(96, 2048, 8200) and not tiles.supports(96, 32, 512)
+    with pytest.raises(ValueError, match="no register tiles"):
+        tiles.gguf_q8_0_register_tiles(1, 1, 1, 95, 2048, 8192)
+    with pytest.raises(ValueError, match="no register tiles"):
+        tiles.gguf_q8_0_register_tiles_convolve(1, 1, 1, 1, 1, 1, 96, 4096, 2048)

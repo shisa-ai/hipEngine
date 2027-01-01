@@ -126,6 +126,12 @@ def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(tiles.tiles)
 
 
+# Up to so many rows, products with the Q8_0 copies in launches of eight rows are faster than one with the tiles for
+# many rows. A whole pass on a Radeon 8060S: 3.8 ms instead of 4.6 for two blocks, 5.9 instead of 6.7 for four, and no
+# difference for eight.
+NARROW_ROWS = 32
+
+
 class DFlash2NativeDrafter:
     """Device-resident DFlash2 drafter forward + selector for one request.
 
@@ -490,10 +496,12 @@ class DFlash2NativeDrafter:
         """
 
         owner = self._lender or self
-        narrow = owner._narrow.get(name) if rows <= 8 else None
+        narrow = owner._narrow.get(name) if rows <= NARROW_ROWS else None
         if narrow is not None:
-            owner._narrow_products["bf16_f32" if f32 else "bf16_bf16"](
-                x_ptr, narrow, out_ptr, rows, in_features, out_features, runtime=self.runtime)
+            launch = owner._narrow_products["bf16_f32" if f32 else "bf16_bf16"]
+            for first in range(0, rows, 8):
+                launch(x_ptr + first * in_features * 2, narrow, out_ptr + first * out_features * (4 if f32 else 2),
+                       min(8, rows - first), in_features, out_features, runtime=self.runtime)
             return
         dense = dflash_dense_bf16_to_f32_wmma if f32 else dflash_dense_bf16_to_bf16_wmma
         dense(x_ptr, self._w(name), out_ptr, rows, in_features, out_features, library=self._lib1, runtime=self.runtime)
@@ -509,7 +517,7 @@ class DFlash2NativeDrafter:
         WMMA dense kernel. The draft only proposes; the exact target verify keeps
         committed IDs == true AR regardless of drafter precision.
         """
-        if rows <= 8 and name in getattr(self, "_narrow", ()):
+        if rows <= NARROW_ROWS and name in getattr(self, "_narrow", ()):
             self.product(x_ptr, name, out_ptr, rows, in_features, out_features)
             return
         if name in getattr(self, '_raw_q8', ()):

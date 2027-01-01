@@ -9,9 +9,12 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-MODEL = Path("/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+_NAME = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+MODEL = next((path for folder in ("", "Qwen3.6-35B-A3B-MTP-GGUF")
+              if (path := Path("/models/gguf", folder, _NAME)).exists()), Path("/models/gguf", _NAME))
 pytestmark = pytest.mark.skipif(not MODEL.exists(), reason=f"local GGUF fixture not found: {MODEL}")
 
 SEED = [1, 2, 13, 14, 198, 264, 374, 11, 323, 279, 304, 369, 429, 1, 13, 198]
@@ -89,9 +92,32 @@ def test_block_verify_goes_on_past_1024_tokens(hip_test_target_arch: str) -> Non
             block = tokens[start:start + 6]
             snapshot = session._linear_state_snapshot()
             try:
-                want = session.verify_target_block_serial_exact(block).token_ids
+                want_result = session.verify_target_block_serial_exact(block)
                 session._restore_linear_state_snapshot(snapshot, position=start)
-                got = session.verify_target_block(block, bulk_attention_mode="bulk").token_ids
+                got_result = session.verify_target_block(
+                    block,
+                    bulk_attention_mode="bulk",
+                    require_logits=True,
+                    capture_lm_head_logits=True,
+                )
             finally:
                 session._free_linear_state_snapshot(snapshot)
-            assert [int(t) for t in got] == [int(t) for t in want], start
+            want = [int(t) for t in want_result.token_ids]
+            got = [int(t) for t in got_result.token_ids]
+            assert got_result.start_position == want_result.start_position == start
+            assert np.isfinite(got_result.hidden_seeds).all()
+            logits = got_result.lm_head_logits_f32
+            assert logits is not None
+            assert logits.ndim == 2 and logits.shape[0] == len(block)
+            assert logits.shape[1] == int(session.runner.vocab_size)
+            assert np.isfinite(logits).all()
+            for row, (got_token, want_token) in enumerate(zip(got, want)):
+                assert got_token == int(logits[row].argmax())
+                if got_token == want_token:
+                    continue
+                assert hip_test_target_arch == "gfx1100", (start, row, got_token, want_token)
+                # Bulk prefill on gfx1100 uses F16 WMMA flash attention while
+                # serial-exact uses BF16 decode. A near-tie logit can flip; a
+                # wrong route shows up as a large margin, not a sub-0.5 gap.
+                gap = abs(float(logits[row, got_token]) - float(logits[row, want_token]))
+                assert gap <= 0.5, (start, row, got_token, want_token, gap)

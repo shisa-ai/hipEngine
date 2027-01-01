@@ -156,12 +156,22 @@ def test_ordinary_requests_are_unchanged(llm, generator):
     assert llm.generate([PROMPT], params)
 
 
-def test_production_names_what_is_missing(hip_test_target_arch):
-    from hipengine import LLM
+def test_production_drafts_and_strict_names_what_is_missing(hip_test_target_arch):
+    from hipengine import LLM, SamplingParams
 
-    if hip_test_target_arch == "gfx1100":
-        pytest.skip("production has the INT8 verifier on this GPU")
-    with closing(LLM(str(TARGET), backend=f"hip_{hip_test_target_arch}", execution_profile="production",
-                     draft_model=str(ADAPTER), max_sequence_length=CONTEXT)) as llm:
-        with pytest.raises(Exception, match="INT8 verifier.*execution_profile='fast'"):
-            llm._get_text_generator()
+    def load(profile):
+        return closing(LLM(str(TARGET), backend=f"hip_{hip_test_target_arch}", execution_profile=profile,
+                           draft_model=str(ADAPTER), max_sequence_length=CONTEXT))
+
+    with load("production") as llm:
+        for params in (SamplingParams(temperature=0, max_tokens=24),
+                       SamplingParams(temperature=0.7, top_p=0.95, seed=1, max_tokens=24)):
+            if params.temperature and hip_test_target_arch == "gfx1100":
+                with pytest.raises(NotImplementedError, match="SoloSpec does not implement: temperature"):
+                    llm.generate_speculative_detailed([PROMPT], params)
+                continue
+            out, = llm.generate_speculative_detailed([PROMPT], params)
+            assert out.telemetry.decode_state.execution_path == "muse_glimmer_solospec_uniform_int8"
+            assert out.telemetry.diagnostics["specdec2_mtp2"]["accepted_draft_tokens"] > 0
+    with load("strict") as llm, pytest.raises(Exception, match="INT8 verifier.*execution_profile='production'"):
+        llm._get_text_generator()

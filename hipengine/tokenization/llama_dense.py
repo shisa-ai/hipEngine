@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import ClassVar, TYPE_CHECKING
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
@@ -44,6 +44,9 @@ def _compile_chat_template(source: str):
 @dataclass(frozen=True)
 class LlamaDenseTokenizer:
     """HF ``tokenizer.json`` encoder bound to a validated decoder vocabulary."""
+
+    #: Using it changes nothing in it, so a server may while the engine is busy.
+    thread_safe: ClassVar[bool] = True
 
     encoder: Tokenizer
     vocab_size: int

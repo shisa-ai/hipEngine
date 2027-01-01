@@ -9,7 +9,7 @@
     "q4_UD-IQ3_XXS-mtp.json",
     "/models/gguf/Qwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
   ],
-  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "commit": "1cd290564e2a35491c5214677988a18d18d59515",
   "family": "qwen4",
   "host": "gfx1100",
   "id": "2026-12-31-gfx1100-release-q4_UD-IQ3_XXS-mtp",
@@ -33,22 +33,22 @@
   "release": "unreleased",
   "results": {
     "decode_tok_s": {
-      "max": 151.05285913232785,
-      "median": 143.36546093173502,
-      "min": 135.02163856196688,
-      "relative_stdev": 0.04368043713944197
+      "max": 142.12321113932208,
+      "median": 132.08267151748908,
+      "min": 127.0618245307568,
+      "relative_stdev": 0.04305000640580918
     },
     "prefill_tok_s": {
-      "max": 2795.1159584993375,
-      "median": 2751.484739067141,
-      "min": 2722.327444662654,
-      "relative_stdev": 0.007015245459289841
+      "max": 2797.8032917186156,
+      "median": 2752.2798997705177,
+      "min": 2726.3249329040273,
+      "relative_stdev": 0.00726435646915299
     },
     "wall_s": {
-      "max": 1.1311728559667245,
-      "median": 1.0797403629985638,
-      "min": 1.0337601419887505,
-      "relative_stdev": 0.03621169069369025
+      "max": 1.1931045720120892,
+      "median": 1.1544946909998544,
+      "min": 1.0878823160310276,
+      "relative_stdev": 0.0343045322635409
     }
   },
   "review_paths": [

@@ -639,11 +639,14 @@ def is_qwen4_dflash2(info) -> bool:
 
 def discover_qwen4_exp_mtp_sidecar(
     model_path: str | Path, *, accept: Callable[[Any], bool] = _is_mtp_head, folders: tuple[str, ...] = ("mtp",),
+    largest: bool = False,
 ) -> Path | None:
     """Find the MTP head GGUF that ships beside a Qwen4Exp target artifact.
 
     ``accept`` decides from a file's header, so it can look for another kind of
     file in the same places. ``folders`` are what the names of nearby folders mention.
+    ``largest`` takes the largest valid file of a directory, not the first: of the same
+    weights in several formats the most precise one.
 
     The target GGUF omits the NextN block, so the head is a separate file.
     Candidates are searched nearest first: the target's own directory and its
@@ -694,6 +697,8 @@ def discover_qwen4_exp_mtp_sidecar(
         for directory in directories:
             try:
                 files = sorted(directory.glob("*.gguf")) if directory.is_dir() else []
+                if largest:
+                    files.sort(key=lambda path: -path.stat().st_size)
             except OSError:
                 continue
             for candidate in files:

@@ -204,6 +204,39 @@ def test_compact_layout_requires_attached_integer_draft(monkeypatch, draft, fast
     assert bool(owner.uniform_verify_variant) == fast and not owner.verify_fallback
 
 
+@pytest.mark.parametrize('ggml, quant, type_size', [
+    ('IQ3_S', 'gguf_iq3_s', 110),
+    ('IQ3_XXS', 'gguf_iq3_xxs', 98),
+    ('IQ2_S', 'gguf_iq2_s', 82),
+    ('IQ2_XS', 'gguf_iq2_xs', 74),
+    ('IQ4_XS', 'gguf_iq4_xs', 136),
+    ('IQ4_NL', 'gguf_iq4_nl', 18),
+    ('Q3_K', 'gguf_q3_k', 110),
+    ('IQ2_XXS', 'gguf_iq2_xxs', 66),
+    ('IQ1_M', 'gguf_iq1_m', 56),
+])
+def test_iq_raw_upload_is_row_permuted_byte_gather(monkeypatch, ggml, quant, type_size):
+    """Ora GGUF IQ types upload raw; the Q/K row permutation is a byte gather."""
+    from hipengine.loading import muse_glimmer_gguf as loader
+
+    raw = np.arange(4 * 2 * type_size, dtype=np.uint8).reshape(4, 2 * type_size)
+    perm = np.array([3, 1, 0, 2])
+    uploads = []
+
+    def upload(name, data, *args, **kwargs):
+        uploads.append(np.array(data, copy=True))
+        return object()
+
+    monkeypatch.setattr(loader, 'load_host_array_to_device_as_dtype', upload)
+    weight, allocations = loader.upload_glimmer_tensor(
+        'proj', raw, ggml, backend='hip_gfx1100', runtime=object(), row_perm=perm,
+    )
+    assert weight.spec.layout == loader.LAYOUT_RAW_GGUF
+    assert weight.spec.quant_key == quant
+    assert set(allocations) == {'raw'}
+    np.testing.assert_array_equal(uploads[0], raw[perm])
+
+
 @pytest.mark.parametrize('compact, mixed, wide', [
     (True, False, False), (True, True, False), (False, False, False), (True, False, True),
 ])

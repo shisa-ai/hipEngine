@@ -102,13 +102,20 @@ and [Glimmer copies](../campaigns/GFX1100-GLIMMER-CITRI.md#integrate-the-shared-
 | Qwen4-35B DFlash2 | up to 7 | selector's scores and the cost of a check on each GPU; several requests share a check of up to 64 rows, where a copy has up to 31 tokens |
 | Qwen3.8-27B DFlash2 | up to 7 | selector's probability, at least 0.25; several requests share a check and its rows go to the likeliest drafts of all |
 | Gemma 4 MTP | up to 7, after 24 matching tokens, also in packed requests | probability (0.85, 0.7), up to 5 |
-| Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` greedy use 15 when the block allows it. An explicit budget fixes the depth on both. |
+| Muse Glimmer DFlash | up to 15 | adapts to acceptance on the exact path; `production` and `fast` use 15 with INT8 checks when the block allows it. Sampled requests on gfx1100 `production` keep the exact path. An explicit budget fixes the depth on both. |
 | Muse Glimmer SoloSpec | up to 11 in a wider check; up to 6 after a short match, and only if it starts with the drafts' first token | six tokens as a tree, by the adapted model's probabilities. An explicit budget changes the six and keeps copies within it. |
 | Laguna DFlash | up to 7 | 4 |
 | Inkling DSpark | serial text verification only, up to the configured depth; a copy saves the draft but not the target step | fixed |
 | PARO MTP | only when the copy fills the planned depth; the target still checks at most four rows including the root | fixed, up to 3 |
 
 The measurements are in `benchmarks/experiments/2026-12-29-*`.
+
+## Comparing with another engine
+
+Measure both engines with and without drafts, on the same prompts and in turns, and look at the gain of each:
+`scripts/load_bench.py` for every engine, then `scripts/drafting_gain.py` over the results. The speed with drafts alone
+does not say whether the target or the drafting is behind. The last such table is that of
+[Qwen4-35B beside Gufo](../../benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/README.md).
 
 ## What went wrong before
 

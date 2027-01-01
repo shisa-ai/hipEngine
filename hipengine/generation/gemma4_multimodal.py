@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 
-import numpy as np
+from hipengine.generation.prompt_images import place_images
+from hipengine.loading.gemma4_image import gemma4_vision_resize_target
 
 IMAGE_MARKER = '<|image|>'
 IMAGE_BEGIN = '<|image>'
@@ -28,58 +30,48 @@ def gemma4_media_images(media):
     return (media,)
 
 
-def gemma4_image_prompt(prompt, counts, tokenizer, render_chat):
-    """Expand ordered image markers and return IDs plus their soft-token spans."""
+def gemma4_marked_prompt(prompt, count, render_chat):
+    """The rendered chat of a prompt with one marker for each of its ``count`` images.
 
-    counts = tuple(int(count) for count in counts)
-    if not counts or any(count <= 0 for count in counts):
-        raise ValueError('Gemma 4 images must each produce positive embedding rows')
+    A preformatted conversation is already rendered, including its thinking policy. Plain text becomes one user turn
+    through the artifact template, behind its images if it does not mark their places.
+    """
+
     text = str(prompt)
     markers = text.count(IMAGE_MARKER)
     if markers == 0:
-        text = '\n'.join((*(IMAGE_MARKER for _ in counts), text))
-    elif markers != len(counts):
-        raise ValueError(f'Gemma 4 image markers ({markers}) do not match images ({len(counts)})')
-    # A preformatted conversation is already rendered, including its thinking
-    # policy. Plain text becomes one user turn through the artifact template.
+        text = '\n'.join((*(IMAGE_MARKER for _ in range(count)), text))
+    elif markers != count:
+        raise ValueError(f'Gemma 4 image markers ({markers}) do not match images ({count})')
     if '<|turn>' not in text:
         text = render_chat([{'role':'user', 'content':text}])
-    if text.count(IMAGE_MARKER) != len(counts):
-        raise ValueError('Gemma 4 chat template did not preserve image markers')
-    pieces = text.split(IMAGE_MARKER)
-    expanded = pieces[0]
-    for count, suffix in zip(counts, pieces[1:], strict=True):
-        expanded += IMAGE_BEGIN + IMAGE_MARKER*count + IMAGE_END + suffix
-    ids = tuple(tokenizer.encode(expanded, add_special_tokens=False))
-    image_id = tokenizer.token_to_id.get(IMAGE_MARKER)
-    begin_id = tokenizer.token_to_id.get(IMAGE_BEGIN)
-    end_id = tokenizer.token_to_id.get(IMAGE_END)
-    if any(value is None for value in (image_id,begin_id,end_id)):
+    return text
+
+
+def expand_gemma4_images(ids, images, config, token_to_id):
+    """``ids`` with each image marker replaced by the tokens of its image, and where they sit."""
+
+    begin, soft, end = (token_to_id.get(name) for name in (IMAGE_BEGIN, IMAGE_MARKER, IMAGE_END))
+    if None in (begin, soft, end):
         raise ValueError('Gemma 4 tokenizer lacks the image begin, soft or end token')
-    spans = []
-    cursor = 0
-    for count in counts:
-        try:
-            begin = ids.index(begin_id,cursor)
-        except ValueError as exc:
-            raise ValueError('Gemma 4 tokenizer did not preserve the begin-image token') from exc
-        a,b = begin+1,begin+1+count
-        if ids[a:b] != (image_id,)*count or b >= len(ids) or ids[b] != end_id:
-            raise ValueError('Gemma 4 tokenizer did not preserve the image placeholder span')
-        spans.append((a,b))
-        cursor = b+1
-    if sum(token == image_id for token in ids) != sum(counts):
-        raise ValueError('Gemma 4 prompt contains unmatched image placeholders')
-    return ids,tuple(spans)
+
+    def tokens(image):
+        height, width = gemma4_vision_resize_target(
+            *image.size, patch_size=config.patch_size, max_soft_tokens=config.max_soft_tokens,
+            pooling_kernel_size=config.pooling_kernel_size)
+        rows, columns = height // config.patch_size, width // config.patch_size
+        config.check_grid(rows, columns)
+        return [begin, *[soft] * (rows * columns // config.pooling_kernel_size ** 2), end]
+
+    return place_images(ids, images, placeholder=soft, row_token=soft, tokens=tokens)
 
 
-def gemma4_embedding_overrides(features, spans):
-    """Bind projected rows to absolute prompt positions without text scaling."""
+def gemma4_image_input(runner, images, start, count):
+    """A context in which ``runner`` reads the images among the tokens ``start : start + count``, whole ones."""
 
-    overrides = {}
-    for value,(begin,end) in zip(features,spans,strict=True):
-        array = np.asarray(value,dtype=np.float32)
-        if array.ndim != 2 or len(array) != end-begin or not np.isfinite(array).all():
-            raise ValueError('Gemma 4 image features do not match the placeholder span')
-        overrides.update((begin+offset,np.ascontiguousarray(row)) for offset,row in enumerate(array))
-    return overrides
+    spans = [] if images is None else [
+        (int(span.rows[0]), int(span.rows[-1]) + 1) for span in images.images.spans if start <= span.rows[0] < start + count]
+    if not spans:
+        return nullcontext()
+    return runner.image_input({start + offset + row: values for offset, rows in images.runs(start, count)
+                               for row, values in enumerate(rows)}, spans)

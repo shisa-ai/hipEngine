@@ -35,8 +35,8 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Qwen3.x Dense | 0.8B: GGUF `Q4_K_M`, `Q8_0`, `Q4_1`, `UD-Q4_K_XL`<br>27B (Qwen3.6 / Qwen3.8): GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/65ca473/Qwen3.8-27B-Q4_K_M.gguf); Qwen3.8-27B `Q4_K_S` on `gfx1151` | Yes | Yes | — | [GGUF](reference/GGUF.md) |
 | Qwen3.8 Dense, dynamic GGUF | 27B: `UD-Q4_K_M`, `UD-Q4_K_S` | RX 7900 XTX tested; W7900 refresh pending | Not covered by the integration packet | — | [Dynamic-GGUF integration](campaigns/UD-MAIN-INTEGRATION.md) |
 | Qwen3.6 MoE | 35B-A3B: GGUF `Q4_K_M`, `Q4_K_S`, `UD-Q3_K_M`, `UD-Q4_K_M`<br>For MTP, choose [Unsloth’s `-MTP-GGUF` repository](reference/GGUF.md#qwen36-35b-a3b-with-mtp). The ordinary file has the same name.<br>35B-A3B: [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | Yes | Yes | — | [GGUF](reference/GGUF.md) |
-| Qwen3.8 Flash-Next | 125B-A6B + sparse per-layer embeddings: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Text, sparse attention, opt-in MTP, 32K served context, four-request serving; image/video up to 1K | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
-| Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head or DFlash2 GGUF | Text, chat and explicit MTP on W7900; DFlash2 registered | Text, chat and explicit MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
+| Qwen3.8 Flash-Next | 125B-A6B + sparse per-layer embeddings: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Text, sparse attention, opt-in MTP, 32K served context, four-request serving, images and videos | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
+| Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head or DFlash2 GGUF and BF16 mmproj | Text, chat and explicit MTP on W7900; DFlash2 and images registered | Text, chat, images, DFlash2 and MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
 | Hy4 / Hy4.1 Flash | Hy4.1: [native INT4 safetensors](https://huggingface.co/tencent/Hy4.1-flash-INT4) with its DFly drafter and vision weights<br>Hy4: Nace GGUF `Q4_K_M`<br>Both read Engram from SSD | — | Text and tool calls, one prompt at a time, FP32 latent cache; Hy4.1 adds images and default-on drafting | — | [Hy4.1](model-cards/MODEL-HY4.1-FLASH.md), [Hy4 GGUF](API.md#hy4-flash-text-inference) |
 | Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
@@ -44,7 +44,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | Text generation and MTP | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/e08e1fe855) (the upload of July 2026; the current file does not load yet); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
-| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
+| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat and images | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
 | Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks<br>[NemoChonk Flash 422B ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | — | Text/chat, tools and structured output; Nano adds Pixtral images and explicit MTP | — | [Nano](model-cards/MODEL-NEMOCHONK.md), [Flash](model-cards/MODEL-NEMOCHONK-FLASH.md) |
 
@@ -103,8 +103,8 @@ size of the FP8 files. This is a safetensors path, not arbitrary Llama GGUF.
 - **Images:** [NemoChonk](API.md#nemochonk-on-strix-halo) and [Hy4.1 Flash](model-cards/MODEL-HY4.1-FLASH.md) load their
   vision weights from the model directory. For GGUF models, provide the matching projector
   with `vision_model` or `--vision-model`. [Gemma 4](reference/GEMMA4-VISION.md) image tests ran on
-  W7900. Flash-Next's short multimedia requests have [separate limits](API.md#qwen4exp-bounded-multimodal-chat).
-  Do not assume the same projector works with Qwen4-35B-A3B.
+  W7900 and, since 2026-12-31, on the 8060S. Qwen4-35B-A3B and Flash-Next each need
+  [their own](API.md#images-and-videos-with-qwen4-35b-and-flash-next); that of the other is refused.
 - **Drafting:** a model can generate without its optional draft file. See
   [MTP and draft providers](MTP-SERVING.md) for the distinction between a
   native multi-token prediction head and a separately selected drafter.

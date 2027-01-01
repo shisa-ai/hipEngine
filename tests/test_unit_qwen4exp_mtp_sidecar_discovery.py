@@ -155,7 +155,7 @@ ODD_DRAFTERS = {
     "dflash-without-a-window.gguf": {"dflash.attention.sliding_window": None},
     "dflash-without-a-tensor.gguf": {"without": "blk.1.attn_q.weight"},
     "dflash-of-another-vocabulary.gguf": {"vocab": 600},
-    "dflash-of-another-format.gguf": {"format": "Q4_K"},
+    "dflash-of-another-format.gguf": {"format": "Q2_K"},
 }
 
 
@@ -205,6 +205,20 @@ def test_a_drafter_that_does_not_fit_is_passed_over_unless_it_is_named(tmp_path,
         qwen4_dflash2_contract(gguf.load_gguf_index(odd), TARGET)
     fitting = _touch(shard_dir.parent.parent / "DFlash2" / "dflash-model.gguf")
     assert owner() == ("qwen4_exp_dflash2", str(fitting.resolve()))
+
+
+@pytest.mark.parametrize("format", ["F32", "F16", "BF16", "Q8_0", "Q6_K", "Q5_K", "Q4_K", "IQ4_XS"])
+def test_a_drafter_may_have_any_format_that_can_be_unpacked(format) -> None:
+    config, sources = qwen4_dflash2_contract(drafter_header(format=format), TARGET)
+    assert config.block_size == 8 and sources["fc.weight"] == "fc.weight"
+
+
+def test_the_most_precise_of_several_drafters_is_used(tmp_path, headers) -> None:
+    folder = _target(tmp_path).parent / "DFlash2"
+    for name, size in (("dflash-Q4_K_M.gguf", 10), ("dflash-Q6_K.gguf", 30), ("dflash-Q8_0.gguf", 20)):
+        _touch(folder / name).write_bytes(bytes(size))
+    found = QWEN4_EXP_GGUF.resolve_block_draft(str(folder.parent / "UD-Q4_K_XL"), backend="hip_gfx1151")
+    assert found is not None and found.name == "dflash-Q6_K.gguf"
 
 
 @pytest.fixture

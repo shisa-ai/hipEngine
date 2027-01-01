@@ -229,6 +229,32 @@ def test_other_parts_beside_an_image_are_refused() -> None:
         assert response.status_code == 400
 
 
+def test_a_model_that_reads_video_frames_gets_them_as_one_video() -> None:
+    from hipengine.generation.prompt_images import PromptVideo
+
+    model = _Model()
+    model.reads_video_frames = True
+    render = model.render_chat_prompt
+    model.render_chat_prompt = lambda messages, **given: render([
+        {**m, "content": [{**part, "type": "image"} if part["type"] == "video" else part for part in m["content"]]}
+        for m in (m if isinstance(m, dict) else m.model_dump() for m in messages)], **given)
+    _, client = _client(model)
+    with client:
+        def ask(*frames):
+            return client.post("/v1/chat/completions", json={"model": "m", "messages": [{"role": "user", "content": [
+                _part(), _text("then"), {"type": "video_frames", "frames": list(frames)}]}]})
+
+        assert ask(_url(1), _url(2)).status_code == 200
+        first, second = (span.image for span in prompt_images(model.prompts[0]).spans)
+        assert not isinstance(first, PromptVideo) and isinstance(second, PromptVideo)
+        assert second.pixels.shape == (2, 4, 6, 3) and second.size == (4, 6)
+        for frames in ((), (_url(1), _url(1, size=(2, 2)))):
+            refused = ask(*frames)
+            assert refused.status_code == 400 and refused.json()["error"]["param"] == "messages[0].content[2]"
+        parts = client.get("/v1/hipengine/capabilities").json()["features"]["multimodal"]["content_parts"]
+        assert "video_frames" in parts
+
+
 def test_drafting_named_by_the_request_is_refused_and_automatic_drafting_steps_aside() -> None:
     from hipengine.server.errors import SpeculationRefused
     from hipengine.server.speculation_intent import SpeculationIntent

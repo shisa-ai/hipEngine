@@ -111,7 +111,7 @@ def test_decode_order_verifier_isolates_prefill_cache_and_all_q8_projections(mon
                 _fake_weight(out_features=8192), _fake_weight(out_features=4096),
                 rows=rows, in_features=2048, out_features=8192, out_features_b=4096,
                 use_wmma_prefill=False,
-            ).q8_split_mode == 'rowtile'
+            ).q8_split_mode == ('rowtile8' if rows == 8 else 'rowtile')
             assert gl._resolve_gguf_linear_pair_concat_plan(
                 _fake_weight(out_features=512), _fake_weight(out_features=512),
                 rows=rows, in_features=2048, out_features=512, use_wmma_prefill=False,

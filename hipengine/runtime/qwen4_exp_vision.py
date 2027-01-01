@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+import math
+import weakref
 
 import numpy as np
 
@@ -17,19 +20,18 @@ from hipengine.core.memory import (
 )
 from hipengine.kernels.hip_gfx1100.vision.qwen4_exp_vision import (
     qwen4_exp_vision_add_bias_residual_f32,
-    qwen4_exp_vision_attention_f32,
     qwen4_exp_vision_bias_gelu_tanh_f32,
     qwen4_exp_vision_layernorm_f32,
+    qwen4_exp_vision_pack_bf16,
+    qwen4_exp_vision_position_bias_f32,
+    qwen4_exp_vision_rotate_f32,
 )
+from hipengine.kernels.hip_gfx1151.vision.hy4_vision import VARIANT as PACKED_VARIANT
+from hipengine.kernels.registry import resolve
 from hipengine.loading.qwen4_exp_vision_materialize import (
     QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
     Qwen4ExpVisionResidentWeights,
     qwen4_exp_vision_scratch_sizes,
-)
-from hipengine.runtime.gguf_linear import (
-    GGUF_ACTIVATION_F32,
-    GGUF_OUTPUT_F32,
-    launch_gguf_linear,
 )
 
 
@@ -38,6 +40,49 @@ class Qwen4ExpVisionFeatures:
     embeddings: np.ndarray
     grid_thw: tuple[int, int, int]
     modality: str
+
+
+def qwen4_exp_vision_size(height: int, width: int, *, max_patch_tokens: int) -> tuple[int, int]:
+    """The size in pixels in which the tower reads a picture, as Qwen's image processor chooses it.
+
+    Sides are multiples of 32 and the shape stays. A picture of less than 256 x 256 pixels is enlarged to that many.
+    One with more than ``max_patch_tokens`` patches shrinks to them, where Qwen's own limit is 65,536.
+    """
+
+    unit, least, most = 32, 64, max_patch_tokens // 4  # Patches of 16 pixels, of which 2 x 2 become a token.
+    rows, columns = max(1, round(height / unit)), max(1, round(width / unit))
+    if rows * columns < least:
+        grow = (least * unit * unit / (height * width)) ** 0.5
+        rows, columns = math.ceil(height * grow / unit), math.ceil(width * grow / unit)
+    if rows * columns > most:
+        shrink = (height * width / (most * unit * unit)) ** 0.5
+        rows = min(most, max(1, int(height / shrink / unit)))
+        columns = max(1, min(most // rows, int(width / shrink / unit)))
+        rows = min(rows, most // columns)
+    return rows * unit, columns * unit
+
+
+class Qwen4ExpEncoding:
+    """A picture on its way through the tower."""
+
+    def __init__(self, key: object, steps: Iterator[int]) -> None:
+        self.key, self._steps = key, steps
+        self.features: Qwen4ExpVisionFeatures | None = None
+
+    def step(self) -> int:
+        """Go through one more layer. Returns how many are left, 0 when ``features`` has the result."""
+
+        if self.features is None:
+            try:
+                return next(self._steps)
+            except StopIteration as done:
+                self.features = done.value
+        return 0
+
+    def finish(self) -> Qwen4ExpVisionFeatures:
+        while self.step():
+            pass
+        return self.features
 
 
 class Qwen4ExpVisionRunner:
@@ -66,6 +111,9 @@ class Qwen4ExpVisionRunner:
         self.config = resident.plan.config
         self.runtime = resident.runtime
         self.closed = False
+        self._pack, self._product, self._attention = (
+            resolve(backend=str(resident.weight("merge.fc1.weight").backend), layer=f"vision_{part}", quant="fp16", variant=PACKED_VARIANT)
+            for part in ("pack", "product", "attention"))
         self.max_patch_tokens = int(max_patch_tokens)
         if self.max_patch_tokens <= 0 or self.max_patch_tokens % 4:
             raise ValueError("Qwen4Exp max_patch_tokens must be a positive multiple of four")
@@ -83,14 +131,58 @@ class Qwen4ExpVisionRunner:
             or self.position_embedding.shape != (2_304, self._HIDDEN)
         ):
             raise ValueError("invalid Qwen4Exp vision patch/position tensors")
+        self._patch_weight_sum = self.patch_weight0 + self.patch_weight1
 
-        sizes = qwen4_exp_vision_scratch_sizes(self.max_patch_tokens)
+        sizes = qwen4_exp_vision_scratch_sizes(self.max_patch_tokens, output_size=self.config.output_size)
+        self._under_way: weakref.ref[Qwen4ExpEncoding] | None = None
         self._buffers = {
             name: malloc(size, runtime=self.runtime) for name, size in sizes.items()
         }
+        # Pack the patch projection once, and keep the position table and bias on the device.
+        matrix = self._buffers["matrix"]
+        for host, name in ((self._patch_weight_sum, "patch_weight_sum"),
+                           (self.patch_weight0, "patch_weight0"),
+                           (self.patch_weight1, "patch_weight1")):
+            copy_host_array_to_device(matrix, host, host.nbytes, runtime=self.runtime)
+            self._pack(matrix.ptr, self._buffers[name].ptr, self._HIDDEN, 3 * 16 * 16, runtime=self.runtime)
+        copy_host_array_to_device(self._buffers["position"], self.position_embedding,
+                                  self.position_embedding.nbytes, runtime=self.runtime)
+        copy_host_array_to_device(self._buffers["patch_bias"], self.patch_bias,
+                                  self.patch_bias.nbytes, runtime=self.runtime)
+
+    def fitted(self, frame: object) -> np.ndarray:
+        """The frame in the nearest size that the tower takes, as the model's own preprocessing does.
+
+        Sides are multiples of 32 pixels. Of a picture with more patches than ``max_patch_tokens``, both sides shrink.
+        """
+
+        values = np.asarray(frame)
+        if values.ndim != 3 or values.shape[-1] != 3 or min(values.shape[:2]) < 1:
+            return values  # ``_normalize_frame`` says what is wrong with it.
+        height, width = qwen4_exp_vision_size(*values.shape[:2], max_patch_tokens=self.max_patch_tokens)
+        if (height, width) == values.shape[:2]:
+            return values
+        from PIL import Image
+
+        if values.dtype == np.uint8:
+            return np.asarray(Image.fromarray(values).resize((width, height), Image.BICUBIC), dtype=np.uint8)
+        planes = [Image.fromarray(values[..., c].astype(np.float32)).resize((width, height), Image.BICUBIC)
+                  for c in range(3)]
+        return np.stack([np.asarray(plane, dtype=np.float32) for plane in planes], axis=-1)
 
     def _w(self, name: str):
         return self.resident.weight(name)
+
+    def _multiply(self, name: str, x: int, y: int, rows: int, width: int, out: int) -> None:
+        """``y[rows, out] = x[rows, width] @ weight.T`` in FP32, from operands in half precision.
+
+        The weight is packed for each picture, in one place for all, and no second copy of the tower is kept.
+        """
+
+        weight, operand = (self._buffers[part].ptr for part in ("matrix", "operand"))
+        qwen4_exp_vision_pack_bf16(self._p(name), weight, out, width, runtime=self.runtime)
+        self._pack(x, operand, rows, width, runtime=self.runtime)
+        self._product(operand, weight, y, rows, width, out, runtime=self.runtime)
 
     def _p(self, name: str) -> int:
         return self._w(name).allocation("raw").tensor.ptr
@@ -112,44 +204,31 @@ class Qwen4ExpVisionRunner:
 
     @staticmethod
     def _block_major_indices(grid_h: int, grid_w: int) -> np.ndarray:
-        return np.asarray(
-            [
-                (block_h * 2 + inner_h) * grid_w + block_w * 2 + inner_w
-                for block_h in range(grid_h // 2)
-                for block_w in range(grid_w // 2)
-                for inner_h in range(2)
-                for inner_w in range(2)
-            ],
-            dtype=np.int64,
-        )
+        """The patches in the order of the tower: block by block of 2 x 2, which become a token."""
+
+        index = np.arange(grid_h * grid_w, dtype=np.int64).reshape(grid_h // 2, 2, grid_w // 2, 2)
+        return index.transpose(0, 2, 1, 3).reshape(-1)
 
     def _position_rows(
         self, grid_h: int, grid_w: int, order: np.ndarray
     ) -> np.ndarray:
         side = 48
-        raster = np.empty((grid_h * grid_w, self._HIDDEN), dtype=np.float32)
-        for row in range(grid_h):
-            source_h = np.float32(row * (side - 1) / max(grid_h - 1, 1))
-            h0 = int(np.floor(source_h))
-            h1 = min(h0 + 1, side - 1)
-            wh = np.float32(source_h - h0)
-            for col in range(grid_w):
-                source_w = np.float32(col * (side - 1) / max(grid_w - 1, 1))
-                w0 = int(np.floor(source_w))
-                w1 = min(w0 + 1, side - 1)
-                ww = np.float32(source_w - w0)
-                top = (
-                    self.position_embedding[h0 * side + w0] * (np.float32(1.0) - ww)
-                    + self.position_embedding[h0 * side + w1] * ww
-                )
-                bottom = (
-                    self.position_embedding[h1 * side + w0] * (np.float32(1.0) - ww)
-                    + self.position_embedding[h1 * side + w1] * ww
-                )
-                raster[row * grid_w + col] = (
-                    top * (np.float32(1.0) - wh) + bottom * wh
-                )
-        return np.ascontiguousarray(raster[order])
+
+        def places(count: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            source = (np.arange(count) * (side - 1) / max(count - 1, 1)).astype(np.float32)
+            low = np.floor(source).astype(np.int64)
+            return low, np.minimum(low + 1, side - 1), (source - low).astype(np.float32)[:, None]
+
+        one = np.float32(1.0)
+        (h0, h1, wh), (w0, w1, ww) = places(grid_h), places(grid_w)
+        rows, columns = order // grid_w, order % grid_w
+        ww, wh = ww[columns], wh[rows]
+
+        def across(row: np.ndarray) -> np.ndarray:
+            left, right = (self.position_embedding[row * side + column[columns]] for column in (w0, w1))
+            return left * (one - ww) + right * ww
+
+        return np.ascontiguousarray(across(h0[rows]) * (one - wh) + across(h1[rows]) * wh)
 
     def preprocess_temporal_pair(
         self, first: object, second: object | None = None
@@ -170,31 +249,17 @@ class Qwen4ExpVisionRunner:
                 f"Qwen4Exp vision grid has {patch_tokens} patches; maximum is "
                 f"{self.max_patch_tokens}"
             )
-        raster0 = (
-            frame0.reshape(grid_h, 16, grid_w, 16, 3)
-            .transpose(0, 2, 4, 1, 3)
-            .reshape(patch_tokens, 3, 16, 16)
-        )
-        raster1 = (
-            frame1.reshape(grid_h, 16, grid_w, 16, 3)
-            .transpose(0, 2, 4, 1, 3)
-            .reshape(patch_tokens, 3, 16, 16)
-        )
         order = self._block_major_indices(grid_h, grid_w)
-        patches0 = np.ascontiguousarray(raster0[order])
-        patches1 = np.ascontiguousarray(raster1[order])
-        embedded = (
-            np.einsum("nchw,ochw->no", patches0, self.patch_weight0, optimize=True)
-            + np.einsum("nchw,ochw->no", patches1, self.patch_weight1, optimize=True)
-            + self.patch_bias
-        ).astype(np.float32)
+
+        def embed(frame: np.ndarray, weight: np.ndarray) -> np.ndarray:
+            patches = frame.reshape(grid_h, 16, grid_w, 16, 3).transpose(0, 2, 4, 1, 3).reshape(patch_tokens, -1)
+            return patches[order] @ weight.reshape(self._HIDDEN, -1).T
+
+        # A picture stands for both of the frames that the tower takes together.
+        embedded = (embed(frame0, self._patch_weight_sum) if second is None
+                    else embed(frame0, self.patch_weight0) + embed(frame1, self.patch_weight1)) + self.patch_bias
         embedded += self._position_rows(grid_h, grid_w, order)
-        positions_h = np.asarray(
-            [index // grid_w for index in order], dtype=np.int32
-        )
-        positions_w = np.asarray(
-            [index % grid_w for index in order], dtype=np.int32
-        )
+        positions_h, positions_w = ((order // grid_w).astype(np.int32), (order % grid_w).astype(np.int32))
         return (
             np.ascontiguousarray(embedded),
             positions_h,
@@ -202,28 +267,80 @@ class Qwen4ExpVisionRunner:
             (grid_h, grid_w),
         )
 
-    def _encode_pair(
-        self, first: object, second: object | None, *, modality: str
-    ) -> Qwen4ExpVisionFeatures:
+    def begin(self, pixels: object, *, video: bool = False, key: object = None) -> Qwen4ExpEncoding:
+        """Encode an image, or the frames of a video, layer by layer: other work may run between them.
+
+        There is one set of buffers. What is on its way for somebody else goes on to its end first, and whoever asks for
+        the same ``key`` meanwhile shares it.
+        """
+
+        current = None if self._under_way is None else self._under_way()
+        if current is not None and current.features is None:
+            if key is not None and current.key == key:
+                return current
+            current.finish()
+        encoding = Qwen4ExpEncoding(key, self._video_steps(pixels) if video else self._pair_steps(pixels, None, "image"))
+        self._under_way = weakref.ref(encoding)
+        return encoding
+
+    def _prepare_patches_gpu(self, first: object, second: object | None):
+        """Patch-embed on the device, returning positions and grid; leaves ``initial`` filled."""
+        first = self._normalize_frame(first)
+        if second is not None:
+            second = self._normalize_frame(second)
+        height, width, _ = first.shape
+        if second is not None and second.shape != first.shape:
+            raise ValueError("Qwen4Exp temporal frame pairs must share one RGB shape")
+        if height <= 0 or width <= 0 or height % 32 or width % 32:
+            raise ValueError("Qwen4Exp image height and width must be positive multiples of 32")
+        grid_h, grid_w = height // 16, width // 16
+        patch_tokens = grid_h * grid_w
+        if patch_tokens > self.max_patch_tokens:
+            raise ValueError(
+                f"Qwen4Exp vision grid has {patch_tokens} patches; maximum is "
+                f"{self.max_patch_tokens}"
+            )
+        order = self._block_major_indices(grid_h, grid_w)
+
+        def patches(frame: np.ndarray) -> np.ndarray:
+            p = frame.reshape(grid_h, 16, grid_w, 16, 3).transpose(0, 2, 4, 1, 3).reshape(patch_tokens, -1)
+            return np.ascontiguousarray(p[order])
+
+        norm = self._buffers["norm"]
+        operand = self._buffers["operand"]
+        initial = self._buffers["initial"]
+        p0 = patches(first)
+        copy_host_array_to_device(norm, p0, p0.nbytes, runtime=self.runtime)
+        self._pack(norm.ptr, operand.ptr, patch_tokens, 3 * 16 * 16, runtime=self.runtime)
+        if second is None:
+            self._product(operand.ptr, self._buffers["patch_weight_sum"].ptr, initial.ptr,
+                          patch_tokens, 3 * 16 * 16, self._HIDDEN, runtime=self.runtime)
+        else:
+            self._product(operand.ptr, self._buffers["patch_weight0"].ptr, initial.ptr,
+                          patch_tokens, 3 * 16 * 16, self._HIDDEN, runtime=self.runtime)
+            p1 = patches(second)
+            copy_host_array_to_device(norm, p1, p1.nbytes, runtime=self.runtime)
+            self._pack(norm.ptr, operand.ptr, patch_tokens, 3 * 16 * 16, runtime=self.runtime)
+            self._product(operand.ptr, self._buffers["patch_weight1"].ptr, initial.ptr,
+                          patch_tokens, 3 * 16 * 16, self._HIDDEN, add=True, runtime=self.runtime)
+        qwen4_exp_vision_position_bias_f32(
+            self._buffers["position"].ptr, self._buffers["patch_bias"].ptr, initial.ptr,
+            grid_h, grid_w, self._HIDDEN, runtime=self.runtime,
+        )
+        positions_h, positions_w = ((order // grid_w).astype(np.int32), (order % grid_w).astype(np.int32))
+        copy_host_array_to_device(self._buffers["pos_h"], positions_h, positions_h.nbytes, runtime=self.runtime)
+        copy_host_array_to_device(self._buffers["pos_w"], positions_w, positions_w.nbytes, runtime=self.runtime)
+        return patch_tokens, (grid_h, grid_w)
+
+    def _pair_steps(self, first: object, second: object | None, modality: str, *, pause: bool = True) -> Iterator[int]:
+        """Yields the number of layers that are left after each, with the device at rest. Returns the features."""
+
         if self.closed:
             raise RuntimeError("Qwen4Exp vision runner is closed")
-        initial, pos_h, pos_w, (grid_h, grid_w) = self.preprocess_temporal_pair(
-            first, second
+        rows, (grid_h, grid_w) = self._prepare_patches_gpu(
+            self.fitted(first), None if second is None else self.fitted(second)
         )
-        rows = int(initial.shape[0])
         merged_rows = rows // 4
-        copy_host_array_to_device(
-            self._buffers["initial"], initial, initial.nbytes,
-            runtime=self.runtime,
-        )
-        copy_host_array_to_device(
-            self._buffers["pos_h"], pos_h, pos_h.nbytes,
-            runtime=self.runtime,
-        )
-        copy_host_array_to_device(
-            self._buffers["pos_w"], pos_w, pos_w.nbytes,
-            runtime=self.runtime,
-        )
         current = self._buffers["initial"]
         norm = self._buffers["norm"]
         qkv = self._buffers["qkv"]
@@ -249,22 +366,23 @@ class Qwen4ExpVisionRunner:
                     self._p(prefix + "ln1.bias"), norm.ptr, rows, self._HIDDEN,
                     self.config.norm_epsilon, runtime=self.runtime,
                 )
-                launch_gguf_linear(
-                    self._w(prefix + "attn_qkv.weight"), norm.ptr, qkv.ptr,
+                self._multiply(
+                    prefix + "attn_qkv.weight", norm.ptr, qkv.ptr,
                     rows, self._HIDDEN, 3 * self._HIDDEN,
-                    activation_dtype=GGUF_ACTIVATION_F32,
-                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
                 )
-                qwen4_exp_vision_attention_f32(
-                    qkv.ptr, self._p(prefix + "attn_qkv.bias"),
-                    self._buffers["pos_h"].ptr, self._buffers["pos_w"].ptr,
-                    attention.ptr, rows, runtime=self.runtime,
+                query = self._buffers["turned"].ptr
+                key, value = (query + part * rows * self._HIDDEN * 4 for part in (1, 2))
+                qwen4_exp_vision_rotate_f32(
+                    qkv.ptr, self._p(prefix + "attn_qkv.bias"), self._buffers["pos_h"].ptr,
+                    self._buffers["pos_w"].ptr, query, key, value, rows, runtime=self.runtime,
                 )
-                launch_gguf_linear(
-                    self._w(prefix + "attn_out.weight"), attention.ptr,
+                self._attention(
+                    query, key, value, attention.ptr, self._buffers["packed_heads"].ptr, rows, self.config.heads,
+                    self.config.head_dim, runtime=self.runtime,
+                )
+                self._multiply(
+                    prefix + "attn_out.weight", attention.ptr,
                     projected.ptr, rows, self._HIDDEN, self._HIDDEN,
-                    activation_dtype=GGUF_ACTIVATION_F32,
-                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
                 )
                 qwen4_exp_vision_add_bias_residual_f32(
                     projected.ptr, self._p(prefix + "attn_out.bias"), current.ptr,
@@ -275,21 +393,17 @@ class Qwen4ExpVisionRunner:
                     self._p(prefix + "ln2.bias"), norm.ptr, rows, self._HIDDEN,
                     self.config.norm_epsilon, runtime=self.runtime,
                 )
-                launch_gguf_linear(
-                    self._w(prefix + "ffn_up.weight"), norm.ptr, ff1.ptr,
+                self._multiply(
+                    prefix + "ffn_up.weight", norm.ptr, ff1.ptr,
                     rows, self._HIDDEN, self._INTERMEDIATE,
-                    activation_dtype=GGUF_ACTIVATION_F32,
-                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
                 )
                 qwen4_exp_vision_bias_gelu_tanh_f32(
                     ff1.ptr, self._p(prefix + "ffn_up.bias"), gelu.ptr,
                     rows, self._INTERMEDIATE, runtime=self.runtime,
                 )
-                launch_gguf_linear(
-                    self._w(prefix + "ffn_down.weight"), gelu.ptr, ff2.ptr,
+                self._multiply(
+                    prefix + "ffn_down.weight", gelu.ptr, ff2.ptr,
                     rows, self._INTERMEDIATE, self._HIDDEN,
-                    activation_dtype=GGUF_ACTIVATION_F32,
-                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
                 )
                 qwen4_exp_vision_add_bias_residual_f32(
                     ff2.ptr, self._p(prefix + "ffn_down.bias"), projected.ptr,
@@ -297,6 +411,9 @@ class Qwen4ExpVisionRunner:
                 )
                 if streaming:
                     after_layer(layer)
+                if pause and layer < 26:
+                    self.runtime.device_synchronize()
+                    yield 26 - layer
         finally:
             if streaming and callable(finish_encoding):
                 finish_encoding()
@@ -310,30 +427,26 @@ class Qwen4ExpVisionRunner:
             self._buffers["merge_input"].ptr, norm.ptr, merge_bytes,
             HipMemcpyKind.DEVICE_TO_DEVICE,
         )
-        launch_gguf_linear(
-            self._w("merge.fc1.weight"), self._buffers["merge_input"].ptr,
-            self._buffers["merge_hidden"].ptr, merged_rows, 4 * self._HIDDEN,
-            4 * self._HIDDEN, activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+        self._multiply(
+            "merge.fc1.weight", self._buffers["merge_input"].ptr, self._buffers["merge_hidden"].ptr, merged_rows,
+            4 * self._HIDDEN, 4 * self._HIDDEN,
         )
         qwen4_exp_vision_bias_gelu_tanh_f32(
             self._buffers["merge_hidden"].ptr, self._p("merge.fc1.bias"),
             self._buffers["merge_input"].ptr, merged_rows, 4 * self._HIDDEN,
             runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self._w("merge.fc2.weight"), self._buffers["merge_input"].ptr,
-            self._buffers["merge_output"].ptr, merged_rows, 4 * self._HIDDEN,
-            2_560, activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+        self._multiply(
+            "merge.fc2.weight", self._buffers["merge_input"].ptr, self._buffers["merge_output"].ptr, merged_rows,
+            4 * self._HIDDEN, self.config.output_size,
         )
         qwen4_exp_vision_add_bias_residual_f32(
             self._buffers["merge_output"].ptr, self._p("merge.fc2.bias"), 0,
-            self._buffers["merge_output"].ptr, merged_rows, 2_560,
+            self._buffers["merge_output"].ptr, merged_rows, self.config.output_size,
             runtime=self.runtime,
         )
         self.runtime.device_synchronize()
-        output = np.empty((merged_rows, 2_560), dtype=np.float32)
+        output = np.empty((merged_rows, self.config.output_size), dtype=np.float32)
         copy_device_to_host(
             host_array_ptr(output), self._buffers["merge_output"], output.nbytes,
             runtime=self.runtime,
@@ -342,14 +455,25 @@ class Qwen4ExpVisionRunner:
             np.ascontiguousarray(output), (1, grid_h, grid_w), modality
         )
 
+    def _encode(self, pixels: object, *, video: bool = False) -> Qwen4ExpVisionFeatures:
+        current = None if self._under_way is None else self._under_way()
+        if current is not None and current.features is None:
+            current.finish()
+        self._under_way = None
+        steps = self._video_steps(pixels, pause=False) if video else self._pair_steps(pixels, None, "image", pause=False)
+        return Qwen4ExpEncoding(None, steps).finish()
+
     def encode_image(self, image: object) -> Qwen4ExpVisionFeatures:
-        return self._encode_pair(image, None, modality="image")
+        return self._encode(image)
 
     def encode(self, image: object) -> np.ndarray:
         """Backward-compatible image-only array result."""
         return self.encode_image(image).embeddings
 
     def encode_video(self, frames: object) -> Qwen4ExpVisionFeatures:
+        return self._encode(frames, video=True)
+
+    def _video_steps(self, frames: object, *, pause: bool = True) -> Iterator[int]:
         values = np.asarray(frames)
         if values.ndim != 4 or values.shape[-1] != 3 or values.shape[0] <= 0:
             raise ValueError("Qwen4Exp video expects [frames,height,width,3]")
@@ -357,9 +481,16 @@ class Qwen4ExpVisionRunner:
         grid_h = grid_w = 0
         for start in range(0, values.shape[0], 2):
             second = values[min(start + 1, values.shape[0] - 1)]
-            encoded = self._encode_pair(
-                values[start], second, modality="video"
-            )
+            later = 26 * ((values.shape[0] - start - 1) // 2)
+            steps = self._pair_steps(values[start], second, "video", pause=pause)
+            while True:
+                try:
+                    left = next(steps)
+                except StopIteration as done:
+                    encoded = done.value
+                    break
+                if pause:
+                    yield left + later
             outputs.append(encoded.embeddings)
             _, grid_h, grid_w = encoded.grid_thw
         return Qwen4ExpVisionFeatures(

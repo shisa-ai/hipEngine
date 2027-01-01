@@ -10,13 +10,17 @@ from hipengine.kernels.registry import KernelKey, register
 SOURCE = Path(__file__).with_suffix('.hip')
 TABLE_HASH = hashlib.sha256(b''.join(SOURCE.with_name(name).read_bytes() for name in
     ('gguf_iq_dense_tables.h', 'gguf_iq2_xs_dense_table.h',
-     'gguf_iq3_s_grid.h'))).hexdigest()
+     'gguf_iq3_s_grid.h', 'gguf_iq2_xxs_table.h',
+     'gguf_iq1_m_table.h'))).hexdigest()
 QUANTS = {'gguf_iq4_xs': 0, 'gguf_iq4_nl': 1, 'gguf_iq3_s': 2, 'gguf_q3_k': 3,
-          'gguf_iq3_xxs': 4, 'gguf_iq2_s': 5, 'gguf_iq2_xs': 6}
+          'gguf_iq3_xxs': 4, 'gguf_iq2_s': 5, 'gguf_iq2_xs': 6,
+          'gguf_iq2_xxs': 7, 'gguf_iq1_m': 8}
 # Quants the local32 decode owner serves; the split/scale family routes to
 # its own export (one kernel, per-quant decode blocks).
 _LOCAL32_SPLIT_QUANTS = ('gguf_iq3_s', 'gguf_iq3_xxs', 'gguf_iq2_s',
-                         'gguf_iq2_xs')
+                         'gguf_iq2_xs', 'gguf_iq2_xxs', 'gguf_iq1_m')
+_EMBEDDING_QUANTS = ('gguf_q3_k', 'gguf_iq3_xxs', 'gguf_iq2_xxs',
+                     'gguf_iq1_m')
 OUTPUTS = {'f32': 0, 'bf16': 1}
 # Rows per block. R only changes which prompt rows share a block, so every
 # value is bit-identical to R=1; it trades registers for an R-fold cut in
@@ -30,6 +34,7 @@ _LOCAL32_DUAL_HANDLES = {}
 _LOCAL32_ROWS_HANDLES = {}
 _LOCAL32_RESIDUAL_HANDLES = {}
 _DENSE_RESIDUAL_HANDLES = {}
+_EMBEDDING_HANDLES = {}
 
 
 def _local32_waves(in_features, out_features):
@@ -388,24 +393,33 @@ def launch_dense_residual(x_ptr, qweight_ptr, residual_ptr, out_ptr, rows,
 
 
 def embedding(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size, *,
-              threads=256, stream=0, library=None, runtime=None):
+              quant='gguf_q3_k', threads=256, stream=0, library=None, runtime=None):
+    if quant not in _EMBEDDING_QUANTS:
+        raise ValueError('dense IQ embedding supports the Q3_K/IQ3_XXS/IQ2_XXS/'
+                         'IQ1_M quants only')
     if not 0 < rows <= 65535 or hidden_size <= 0 or hidden_size % 256 or vocab_size <= 0:
-        raise ValueError('Q3_K embedding requires positive dimensions and block-aligned hidden size')
+        raise ValueError('dense IQ embedding requires positive dimensions and block-aligned hidden size')
     if threads != 256 or not all((token_ids_ptr, qweight_ptr, out_ptr)):
-        raise ValueError('Q3_K embedding requires 256 threads and nonzero pointers')
+        raise ValueError('dense IQ embedding requires 256 threads and nonzero pointers')
     library = library or _default_library()
-    fn = library.hipengine_gguf_q3_k_embedding
-    fn.argtypes = [ctypes.c_void_p]*3 + [ctypes.c_int64]*3 + [ctypes.c_void_p]
-    fn.restype = ctypes.c_int
-    err = fn(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size, stream)
+    key = (id(library), quant)
+    fn = _EMBEDDING_HANDLES.get(key)
+    if fn is None:
+        fn = library.hipengine_gguf_iq_embedding
+        fn.argtypes = [ctypes.c_void_p]*3 + [ctypes.c_int64]*3 + [ctypes.c_int32, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        _EMBEDDING_HANDLES[key] = fn
+    err = fn(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size,
+             QUANTS[quant], stream)
     if err:
-        raise HipError(err, f'Q3_K embedding launch failed: {(runtime or get_hip_runtime()).error_string(err)}')
+        raise HipError(err, f'{quant} embedding launch failed: {(runtime or get_hip_runtime()).error_string(err)}')
 
 
 def register_gguf_iq_dense_kernels(*, backend='hip_gfx1100', replace=True):
     from functools import partial
-    register(KernelKey(backend, 'embedding', 'gguf_q3_k', 'lookup_bf16_out'),
-             embedding, replace=replace)
+    for quant in _EMBEDDING_QUANTS:
+        register(KernelKey(backend, 'embedding', quant, 'lookup_bf16_out'),
+                 partial(embedding, quant=quant), replace=replace)
     for quant in QUANTS:
         for output in OUTPUTS:
             fn = partial(launch, quant=quant, output=output)

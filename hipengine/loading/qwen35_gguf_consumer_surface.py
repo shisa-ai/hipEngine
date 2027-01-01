@@ -85,6 +85,8 @@ RAW_LINEAR_SOURCE_QUANT_KEYS: Mapping[str, str] = MappingProxyType({
     "IQ3_XXS": "gguf_iq3_xxs",
     "IQ2_S": "gguf_iq2_s",
     "IQ2_XS": "gguf_iq2_xs",
+    "IQ2_XXS": "gguf_iq2_xxs",
+    "IQ1_M": "gguf_iq1_m",
     "Q3_K": "gguf_q3_k",
 })
 _RAW_LINEAR_OUTPUTS = MappingProxyType({
@@ -97,6 +99,8 @@ _RAW_LINEAR_OUTPUTS = MappingProxyType({
     "IQ3_XXS": frozenset({"bf16", "f32"}),
     "IQ2_S": frozenset({"bf16", "f32"}),
     "IQ2_XS": frozenset({"bf16", "f32"}),
+    "IQ2_XXS": frozenset({"bf16", "f32"}),
+    "IQ1_M": frozenset({"bf16", "f32"}),
     "Q3_K": frozenset({"bf16", "f32"}),
 })
 
@@ -431,7 +435,10 @@ def resolve_linear_consumer_contract(
                    quant=quant_key if row.quant == FROM_WEIGHT_QUANT_TOKEN else row.quant)
 
 
-RAW_EMBEDDING_QUANTS = frozenset({"gguf_q3_k", "gguf_q4_k", "gguf_q5_k", "gguf_q6_k", "gguf_q8_0"})
+RAW_EMBEDDING_QUANTS = frozenset({
+    "gguf_q3_k", "gguf_q4_k", "gguf_q5_k", "gguf_q6_k", "gguf_q8_0",
+    "gguf_iq3_xxs", "gguf_iq2_xxs", "gguf_iq1_m",
+})
 
 
 def resolve_embedding_consumer_contract(layout: str, quant: str, output: str = "bf16", *, rows: int = 1) -> ConsumerContract:

@@ -400,7 +400,5 @@ def test_direct_unsupported_modes_reject_grammar():
             generator.generate_speculative_detailed(request)
         with pytest.raises(NotImplementedError,match="grammar"):
             list(generator.stream_speculative_detailed(request))
-        with pytest.raises(NotImplementedError,match="grammar"):
-            generator.generate_multimodal_detailed("x",None,request)
     finally:
         generator.close()

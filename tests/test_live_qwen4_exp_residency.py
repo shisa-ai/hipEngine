@@ -74,6 +74,7 @@ def test_qwen4_exp_memory_admission_accounts_kv_index_state_scratch_and_reserve(
     assert provisional.runtime_state_bytes > 2 * 108 * 1024 * 1024
     assert provisional.required_bytes == (
         plan.device_weight_bytes
+        + plan.alternate_layout_bytes
         + plan.staging_bytes
         + provisional.kv_bytes
         + provisional.index_bytes

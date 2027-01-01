@@ -936,11 +936,10 @@ GGUF_SPECDEC2_MTP2_PHYSICAL_C1 = True
 # UD-Q4_K_M MTP decode fell from 47.1 to 44.1 tok/s. Keep the fixed default
 # depth; copied drafts still use the free default depth.
 GGUF_MTP_CONFIDENT_EXTRA_DRAFTS = 0
-# Use the staged row verifier for MoE too: the bulk prefill GDN and batch
-# attention arithmetic differ from scalar AR enough to flip greedy tokens at
-# short contexts on the W7900, while staged rows match AR exactly.
+# Keep staged MoE rows. Short BF16 checks use bulk attention independently;
+# native_target_attention_mode retains native attention for long and INT8 KV.
 GGUF_MOE_STAGE_VERIFY_ROWS = True
-GGUF_MOE_VERIFY_BULK_ATTENTION = False
+GGUF_MOE_VERIFY_BULK_ATTENTION = True
 GGUF_Q8_T16_VERIFY_ROWTILE8 = {
     (2048, 8192, 4096): "t16_dual_gemv_decode_rowtile8_bf16_bf16_out",
     (2048, 8192, 512, 512): "t16_triple_gemv_decode_rowtile8_bf16_bf16_out",
@@ -971,6 +970,8 @@ GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS = frozenset({"dense", "moe"})
 # frontier only. C2/C4 remains absent until physical multi-request kernels pass.
 PARO_SPECDEC2_MTP2_C1 = True
 PARO_SPECDEC2_MTP2_C4 = False
+# Amortize graph inspection and native submission setup over greedy steps.
+PARO_GREEDY_GRAPH_MIN_STEPS = 128
 # Clean W7900 GPF-3A full-model 512/4K evidence admits byte-exact shared-X
 # selected-dual Q4T16 prefill after the predeclared borderline-decode repeat.
 GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE = "shared_x"
@@ -1394,7 +1395,8 @@ GGUF_IQ_DENSE_PREFILL_POLICY = {
         "variant": _IQ_DENSE_W4A16_VARIANT,
     }
     for quant in ("gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs")
+                 "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs",
+                 "gguf_iq2_xxs", "gguf_iq1_m")
 }
 GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"]["variant"] = _IQ_DENSE_W4A16_COOP64_VARIANT
 # IQ4_NL joins the 64-column cooperative owner (2026-09-10): an explicit
@@ -1490,6 +1492,8 @@ GGUF_IQ_DENSE_DECODE_POLICY = {
     "gguf_iq3_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
     "gguf_iq2_s": {"variant": "local32_gemv_bf16_bf16_out"},
     "gguf_iq2_xs": {"variant": "local32_gemv_bf16_bf16_out"},
+    "gguf_iq2_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
+    "gguf_iq1_m": {"variant": "local32_gemv_bf16_bf16_out"},
 }
 # Verifier sibling of the decode owner (2026-09-12). The multi-row target
 # verifier reaches rows 2-6 for the same raw-IQ tensors; this routes them to
@@ -1506,7 +1510,7 @@ GGUF_IQ_DENSE_VERIFY_POLICY = {
         "variant": "local32_rows_gemv_bf16_bf16_out",
     }
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-                  "gguf_iq2_s", "gguf_iq2_xs")
+                  "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m")
 }
 # Q3_K is W4A16-serviceable but deliberately NOT routed:
 # adding all three measured 176.5 tok/s on gfx1151 but moved the mean
@@ -1751,6 +1755,7 @@ __all__ = [
     "GGUF_SPECDEC2_NATIVE_TARGET_CAPACITY_FFN_KINDS",
     "PARO_SPECDEC2_MTP2_C1",
     "PARO_SPECDEC2_MTP2_C4",
+    "PARO_GREEDY_GRAPH_MIN_STEPS",
     "GGUF_Q8_T16_DECODE_PAIR_ROWTILE_MIN_ROWS",
     "GGUF_Q8_T16_DUAL_SPLIT_THREADS_BY_SHAPE",
     "GGUF_Q8_T16_DECODE_ROWTILE_ALL",

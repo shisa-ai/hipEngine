@@ -81,7 +81,7 @@ def test_gfx1100_routes_local32_for_iq4_xs_and_gfx1151_keeps_none():
     assert is_registered(
         KernelKey("hip_gfx1100", "linear", "gguf_iq4_xs", "local32_gemv_bf16_bf16_out"))
     for quant in ("gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
-                  "gguf_iq2_s", "gguf_iq2_xs"):
+                  "gguf_iq2_s", "gguf_iq2_xs", "gguf_iq2_xxs", "gguf_iq1_m"):
         assert is_registered(
             KernelKey("hip_gfx1100", "linear", quant,
                       "local32_gemv_bf16_bf16_out")), quant
@@ -92,6 +92,8 @@ def test_gfx1100_routes_local32_for_iq4_xs_and_gfx1151_keeps_none():
         "gguf_iq3_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
         "gguf_iq2_s": {"variant": "local32_gemv_bf16_bf16_out"},
         "gguf_iq2_xs": {"variant": "local32_gemv_bf16_bf16_out"},
+        "gguf_iq2_xxs": {"variant": "local32_gemv_bf16_bf16_out"},
+        "gguf_iq1_m": {"variant": "local32_gemv_bf16_bf16_out"},
     }
     assert backend_package_capability(
         "hip_gfx1100", "GGUF_IQ_DENSE_DECODE_POLICY", None) == expected_policy

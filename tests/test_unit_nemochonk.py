@@ -431,8 +431,8 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
 
 
 @pytest.mark.parametrize('cold, default, budget, expected', [
-    (True, True, 3, 1), (True, False, 3, 3), (True, False, 2, 2),
-    (False, True, 3, 3), (True, True, None, 1), (False, True, None, 3),
+    (True, True, 3, 3), (True, False, 3, 3), (True, False, 2, 2),
+    (False, True, 3, 3), (True, True, None, 3), (False, True, None, 3),
 ])
 def test_mtp_depth_respects_explicit_budget_when_spilling(cold, default, budget, expected):
     from types import SimpleNamespace
@@ -445,7 +445,7 @@ def test_mtp_depth_respects_explicit_budget_when_spilling(cold, default, budget,
     )
     controller = _mtp_depth_controller(generator, SimpleNamespace(depth=3))
     assert controller.depth == expected
-    assert controller.adaptive == (budget is None and not cold)
+    assert controller.adaptive == (budget is None)
 
 
 def test_adaptive_mtp_depth_policy():
@@ -1379,7 +1379,7 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
     resident._prefill_chunk_size = 512
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 512
     resident._rows = {1: prompt, 2: prompt}
-    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=16384)) == 4096
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=16384)) == 8192
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
     resident._prefill_chunk_size = 1024
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
@@ -1425,11 +1425,11 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
 @pytest.mark.parametrize(
     ("prompt", "generating", "prefix_cache", "calls"),
     [
-        (10_300, False, "off", [4096, 4096, 2108]),
+        (10_300, False, "off", [8192, 2108]),
         # The state at 10240 stays available to the next prompt.
-        (10_300, False, "radix", [4096, 4096, 2048, 60]),
+        (10_300, False, "radix", [8192, 2048, 60]),
         # These end too close behind a step: the next prompt may differ before it.
-        (10_271, False, "radix", [4096, 4096, 1536, 512, 31]),
+        (10_271, False, "radix", [8192, 1536, 512, 31]),
         (4096, False, "radix", [3584, 512]),
         (1200, False, "radix", [1024, 176]),
         (300, False, "radix", [300]),

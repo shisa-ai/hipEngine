@@ -83,7 +83,7 @@ def _fake_vision_plan():
     layer_spec = SimpleNamespace(device_nbytes=30_000_000)
     nonlayer_spec = SimpleNamespace(device_nbytes=4_000_000)
     return SimpleNamespace(
-        config=SimpleNamespace(norm_epsilon=1e-5),
+        config=SimpleNamespace(norm_epsilon=1e-5, output_size=2560),
         weight_specs={
             "layers.0.ln1.weight": layer_spec,
             "post_norm.weight": nonlayer_spec,
@@ -176,9 +176,8 @@ def test_first_image_materializes_once_and_reuses_runner(monkeypatch) -> None:
     )
     image = np.zeros((32, 32, 3), dtype=np.uint8)
     try:
-        first = generator._encode_multimodal_input(image)
-        second = generator._encode_multimodal_input(image)
-        assert len(first) == len(second) == 1
+        for _ in range(2):
+            generator._ensure_vision_runner().encode_image(image)
         assert calls == ["resident"]
         assert len(_FakeVisionRunner.instances) == 1
         assert len(_FakeVisionRunner.instances[0].encoded) == 2
@@ -203,9 +202,8 @@ def test_tight_memory_selects_streaming_and_reports_capability_error(monkeypatch
     generator, plan, runtime, calls = _make_generator(
         monkeypatch, free_bytes=streaming_bytes + 1
     )
-    image = np.zeros((32, 32, 3), dtype=np.uint8)
     try:
-        generator._encode_multimodal_input(image)
+        generator._ensure_vision_runner()
         assert calls == ["streaming"]
     finally:
         generator.close()
@@ -215,14 +213,14 @@ def test_tight_memory_selects_streaming_and_reports_capability_error(monkeypatch
     )
     try:
         with pytest.raises(MemoryError, match="close other GPU sessions"):
-            generator._encode_multimodal_input(image)
+            generator._ensure_vision_runner()
         assert calls == []
     finally:
         generator.close()
 
 
 def test_scratch_sizes_are_positive_and_peak_matches_runner_contract() -> None:
-    scratch = qwen4_exp_vision_scratch_bytes(256)
-    assert scratch == 21_268_480
+    scratch = qwen4_exp_vision_scratch_bytes(256, output_size=2560)
+    assert scratch == 86_718_976
     with pytest.raises(ValueError):
-        qwen4_exp_vision_scratch_bytes(255)
+        qwen4_exp_vision_scratch_bytes(255, output_size=2560)

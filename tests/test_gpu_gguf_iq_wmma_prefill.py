@@ -82,7 +82,8 @@ def test_is_the_dense_iq_prefill_default_on_both_hip_backends(backend):
     policy = backend_package_capability(
         backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
     assert set(policy) == {"gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-                           "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs"}
+                           "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs",
+                           "gguf_iq2_xxs", "gguf_iq1_m"}
     for quant, entry in policy.items():
         # gfx1151 switches only IQ4_XS to the 64-column cooperative owner.
         if quant == "gguf_iq4_xs" or (backend == "hip_gfx1100" and quant == "gguf_iq4_nl"):

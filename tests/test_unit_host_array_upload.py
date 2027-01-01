@@ -1324,11 +1324,7 @@ def test_native_sampler_named_upload_uses_owning_contiguous_array(monkeypatch):
 
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     mallocs = _fake_malloc(monkeypatch, mod)
-    workspace = object.__new__(mod.NativeSamplerWorkspace)
-    workspace.runtime = object()
-    workspace._buffers = []
-    workspace._named_buffers = {}
-    workspace._cached_uploads = {}
+    workspace = mod.NativeSamplerWorkspace(runtime=object(), vocab_size=8, sampler_library=None)
     source = np.arange(8, dtype=np.int32)[::2]
 
     buffer = workspace._upload("min_tokens", source)
@@ -1348,12 +1344,7 @@ def test_native_sampler_cached_upload_uses_owning_contiguous_array(monkeypatch):
 
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     mallocs = _fake_malloc(monkeypatch, mod)
-    workspace = object.__new__(mod.NativeSamplerWorkspace)
-    workspace.runtime = object()
-    workspace._buffers = []
-    workspace._named_buffers = {}
-    workspace._cached_uploads = {}
-    workspace._cached_upload_bytes = 0
+    workspace = mod.NativeSamplerWorkspace(runtime=object(), vocab_size=8, sampler_library=None)
     source = np.arange(8, dtype=np.int32)[::2]
 
     first = workspace._cached_upload(("bias",), source)
@@ -1827,13 +1818,13 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
     uploads, legacy = _capture_uploads(monkeypatch, mod)
     for name in (
         "qwen4_exp_vision_layernorm_f32",
-        "qwen4_exp_vision_attention_f32",
+        "qwen4_exp_vision_rotate_f32",
         "qwen4_exp_vision_add_bias_residual_f32",
         "qwen4_exp_vision_bias_gelu_tanh_f32",
-        "launch_gguf_linear",
     ):
         monkeypatch.setattr(mod, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(mod, "copy_device_to_host", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "qwen4_exp_vision_position_bias_f32", lambda *args, **kwargs: None)
     runtime = SimpleNamespace(
         memcpy=lambda *args, **kwargs: None,
         device_synchronize=lambda: None,
@@ -1846,8 +1837,18 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
     runner.resident = SimpleNamespace()
     runner.closed = False
     runner.runtime = runtime
-    runner.config = SimpleNamespace(norm_epsilon=1e-6)
+    runner.config = SimpleNamespace(norm_epsilon=1e-6, heads=16, head_dim=72, output_size=2560)
+    runner.max_patch_tokens = 65536
+    runner._attention = runner._multiply = lambda *args, **kwargs: None
+    runner._pack = runner._product = lambda *args, **kwargs: None
+    runner.fitted = lambda frame: frame
     runner._buffers = {
+        "operand": buffer(0x0F00, 8 * 768 * 2),
+        "position": buffer(0x1E00, 4 * 1152 * 4),
+        "patch_bias": buffer(0x1E80, 1152 * 4),
+        "patch_weight_sum": buffer(0x1F00, 8),
+        "turned": buffer(0x1D00, 8 * 3 * 1152 * 4),
+        "packed_heads": buffer(0x1E00, 8),
         "initial": buffer(0x1000, 8 * 1152 * 4),
         "norm": buffer(0x1100, 8 * 1152 * 4),
         "qkv": buffer(0x1200, 8 * 3 * 1152 * 4),
@@ -1864,25 +1865,21 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
     }
     runner._p = lambda name: 0x8000
     runner._w = lambda name: SimpleNamespace(name=name)
-    initial = np.arange(8 * 1152, dtype=np.float32).reshape(8, 1152)
-    pos_h = np.arange(8, dtype=np.int32)
-    pos_w = np.arange(8, dtype=np.int32)[::-1].copy()
-    runner.preprocess_temporal_pair = lambda *args, **kwargs: (
-        initial,
-        pos_h,
-        pos_w,
-        (2, 4),
-    )
+    image = np.zeros((32, 64, 3), dtype=np.float32)
+    pos_h = np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int32)
+    pos_w = np.array([0, 1, 0, 1, 2, 3, 2, 3], dtype=np.int32)
 
-    features = runner._encode_pair(object(), None, modality="image")
+    runner._under_way = None
+    features = runner.encode_image(image)
 
     assert legacy == []
     assert [(call[0].ptr, call[2], call[3]) for call in uploads] == [
-        (0x1000, initial.nbytes, runtime),
+        (0x1100, 8 * 768 * 4, runtime),
         (0x1800, pos_h.nbytes, runtime),
         (0x1900, pos_w.nbytes, runtime),
     ]
-    assert [call[1] for call in uploads] == [initial, pos_h, pos_w]
+    np.testing.assert_array_equal(uploads[1][1], pos_h)
+    np.testing.assert_array_equal(uploads[2][1], pos_w)
     assert features.grid_thw == (1, 2, 4)
     assert features.embeddings.shape == (2, 2560)
 

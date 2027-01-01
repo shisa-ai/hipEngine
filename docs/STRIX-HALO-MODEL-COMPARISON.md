@@ -6,7 +6,7 @@ owns: Which local model is the strongest for coding and agent work on one Strix 
 
 Which model should run a coding agent on a single 128 GB Strix Halo machine?
 This page collects our speed numbers and eval scores and is updated as tests
-finish. Last update: 2026-12-28.
+finish. Last update: 2026-12-31.
 
 **So far there is no clear winner.** On short coding problems the models are
 within a few points of each other. On short agent tasks NemoChonk Nano took the
@@ -18,10 +18,10 @@ too small or too easy to rank the models. Terminal-Bench 4.1 is the next test.
 | Model | Format | Memory left for tools | Images | Reasoning levels |
 | --- | --- | ---: | --- | --- |
 | [NemoChonk Nano 95B-A7B](model-cards/MODEL-NEMOCHONK.md) | official W8 + MXFP4 | 50 GiB | yes | low, high, max |
-| [NemoChonk Flash 422B-A24B](model-cards/MODEL-NEMOCHONK-FLASH.md) | ternary GGUF | 16 GiB | no | low, high, max |
+| [NemoChonk Flash 422B-A24B](model-cards/MODEL-NEMOCHONK-FLASH.md) | ternary GGUF | 16 GiB | yes, with a separate file | low, high, max |
 | [Hy4.1 Flash](model-cards/MODEL-HY4.1-FLASH.md) | official INT4 | 32 GiB | yes | off, high |
 | [Muse Glimmer 1.5 30B](model-cards/MODEL-MUSE-GLIMMER-1.5.md) (baseline) | GGUF UD-Q4_K_XL | 104 GiB | yes | low to xhigh |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) (baseline) | GGUF UD-Q4_K_XL | to measure | not tested | off, low, high, xhigh |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) (baseline) | GGUF UD-Q4_K_XL | to measure | yes, with a separate file | off, low, high, xhigh |
 
 "Memory left" was measured on the 125 GiB host while serving one request at a
 time with room for 65,536 prompt tokens and 16,384 output tokens. Hy4.1 also
@@ -35,17 +35,20 @@ compare it only loosely with the column before it.
 
 | Model | Prompt processing | Text generation | With drafter |
 | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 3007.4 | 57.6 | 72.5 (MTP) |
-| NemoChonk Nano | 2450.3 | 52.7 | 70.7 (MTP) |
-| NemoChonk Flash | 627.6 | 16.1 | none |
-| Muse Glimmer 1.5 | 617.9 | 14.0 | 37.0 (DFlash2) |
-| Hy4.1 Flash | 1145.7 | 19.0 | 37.6 (DFly) |
+| Qwen4-35B-A3B | 2986.6 | 65.0 | 78.9 (MTP) |
+| NemoChonk Nano | 2457.0 | 52.7 | 68.2 (MTP) |
+| NemoChonk Flash | 630.3 | 16.1 | not measured here |
+| Muse Glimmer 1.5 | 620.5 | 14.0 | 35.5 (DFlash2) |
+| Hy4.1 Flash | 1144.0 | 19.0 | 37.5 (DFly) |
 
 These are the rows of the [root README](../README.md); the
 [benchmark report](../benchmarks/README.md) has the runs behind them. In agent
-use, Hy4.1 drafts by default. Nano drafts only when a request asks for it, and
-not in tool calls. Glimmer drafts only without sampling, so an agent that
-samples gets the plain 14 tok/s.
+use, Hy4.1 drafts by default. So does Qwen4, also with sampling and tools, with
+DFlash2 if its file is there: one code answer over HTTP ran at 115 tok/s
+([measurement](../benchmarks/results/2026-12-31-gfx1151-qwen4-load/README.md)).
+NemoChonk drafts by default only without sampling, and never where the server
+enforces the form of a tool call. Glimmer drafts only without sampling, so an
+agent that samples gets the plain 14 tok/s.
 
 ## Short coding problems: EvalPlus
 

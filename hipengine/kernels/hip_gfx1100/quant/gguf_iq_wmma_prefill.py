@@ -28,9 +28,11 @@ _COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
 _COOP64_FP16_VARIANT = "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out"
 _COOP64_R1_SYMBOL = "hipengine_gguf_iq_wmma_prefill_coop64_r1_bf16_bf16_out"
 _COOP64_R1_VARIANT = "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
-_TABLES = ("gguf_iq_dense_tables.h", "gguf_iq2_xs_dense_table.h", "gguf_iq3_s_grid.h")
+_TABLES = ("gguf_iq_dense_tables.h", "gguf_iq2_xs_dense_table.h",
+           "gguf_iq3_s_grid.h", "gguf_iq2_xxs_table.h", "gguf_iq1_m_table.h")
 QUANTS = {"gguf_iq4_xs": 0, "gguf_iq4_nl": 1, "gguf_iq3_s": 2, "gguf_q3_k": 3,
-          "gguf_iq3_xxs": 4, "gguf_iq2_s": 5, "gguf_iq2_xs": 6}
+          "gguf_iq3_xxs": 4, "gguf_iq2_s": 5, "gguf_iq2_xs": 6,
+          "gguf_iq2_xxs": 7, "gguf_iq1_m": 8}
 # IQ4_NL blocks hold 32 elements; every other supported quant holds 256.
 _COOP64_HANDLES: dict[tuple[int, str], object] = {}
 _DUAL_HANDLES: dict[int, object] = {}

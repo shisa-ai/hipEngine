@@ -29,6 +29,8 @@ namespace {
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "gguf_iq3_s_grid.h"
+#include "gguf_iq2_xxs_table.h"
+#include "gguf_iq1_m_table.h"
 __device__ __constant__ int8_t iq4_values[16] = {
     -127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 // The IQ4 codebook stays a __constant__ table. Replacing it with packed
@@ -43,10 +45,28 @@ __device__ __constant__ int8_t iq4_values[16] = {
 __device__ inline int iq_sign_bits(int i) {
     return i | ((__popc(i) & 1) << 7);
 }
-// IQ2_XS magnitudes: code 0/1/2/3 select 8/25/43/43. One packed immediate
+// IQ2_XS magnitudes: code 0/1/2/3 select 8/25/43/43 (also IQ2_XXS). One packed immediate
 // replaces a two-deep compare/select chain per decoded element.
 __device__ inline float iq2_xs_magnitude(int code) {
     return float((0x2B2B1908u >> (8 * code)) & 0xffu);
+}
+// IQ1_M helpers. The fp16 super-scale is split across the top nibble of four
+// little-endian u16 scale words at block offset 48; the two 3-bit sub-scales
+// per 32-element group live in the low 12 bits of the same words.
+__device__ inline uint16_t iq1_m_sc(const uint8_t* b, int idx) {
+    const int o = 48 + 2 * idx;
+    return uint16_t(b[o]) | (uint16_t(b[o + 1]) << 8);
+}
+__device__ inline float iq1_m_d(const uint8_t* b) {
+    const uint16_t sc0 = iq1_m_sc(b, 0);
+    const uint16_t sc1 = iq1_m_sc(b, 1);
+    const uint16_t sc2 = iq1_m_sc(b, 2);
+    const uint16_t sc3 = iq1_m_sc(b, 3);
+    const uint16_t bits = uint16_t((sc0 >> 12) | ((sc1 >> 8) & 0x00f0)
+        | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+    union { uint16_t u; _Float16 h; } v;
+    v.u = bits;
+    return float(v.h);
 }
 __device__ float half_load(const uint8_t* p) {
     union { uint16_t u; _Float16 h; } v;
@@ -67,6 +87,31 @@ __device__ float bf16_load(uint16_t x) {
 __device__ uint16_t bf16_store(float x) {
     union { uint32_t u; float f; } v;
     v.f = x; return uint16_t((v.u + 0x7fff + ((v.u >> 16) & 1)) >> 16);
+}
+__device__ inline float iq2_xxs_weight(const uint8_t* b, int k) {
+    const int g = k >> 5, j = k & 31, l = j >> 3;
+    const int index = b[2 + 8 * g + l];
+    const uint8_t* p = b + 2 + 8 * g + 4;
+    const uint32_t aux = uint32_t(p[0]) | (uint32_t(p[1]) << 8)
+                       | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    const float db = (half_load(b) * (0.5f + float(aux >> 28))) * 0.25f;
+    const int code = (iq2xxs_grid_packed[index] >> (2 * (j & 7))) & 3;
+    const float mag = db * iq2_xs_magnitude(code);
+    const int signs = iq_sign_bits(int((aux >> (7 * l)) & 127));
+    return mag * ((signs & (1 << (j & 7))) ? -1.0f : 1.0f);
+}
+__device__ inline float iq1_m_weight(const uint8_t* b, int k) {
+    const int g = k >> 5, pos = k & 31;
+    const int l = pos >> 3, j = pos & 7;
+    const int p = 4 * g + l;
+    const int qh = int(b[32 + (p >> 1)]);
+    const int idx = int(b[p]) | (((qh >> (4 * (p & 1))) & 7) << 8);
+    const int code = (iq1s_grid_packed[idx] >> (2 * j)) & 3;
+    const uint16_t sc = iq1_m_sc(b, g >> 1);
+    const int scale = (sc >> (6 * (g & 1) + 3 * (l >> 1))) & 7;
+    const float dl = iq1_m_d(b) * float(2 * scale + 1);
+    const float delta = (qh & (8 << (4 * (p & 1)))) ? -0.125f : 0.125f;
+    return dl * (float(code - 1) + delta);
 }
 template<int Q> __device__ float weight(const uint8_t* b, int k) {
     if constexpr (Q == 1) {
@@ -114,6 +159,10 @@ template<int Q> __device__ float weight(const uint8_t* b, int k) {
         int q = (b[32+(k>>7)*32+(k&31)] >> (2*((k&127)>>5))) & 3;
         q -= (b[k&31] & (1 << (k>>5))) ? 0 : 4;
         return (half_load(b+108) * float(scale-32)) * float(q);
+    } else if constexpr (Q == 7) {
+        return iq2_xxs_weight(b, k);
+    } else if constexpr (Q == 8) {
+        return iq1_m_weight(b, k);
     } else {
         int g = k >> 5, j = k & 31, grid_slot = j >> 2;
         int index = b[2+g*8+grid_slot] | (((b[66+g] >> grid_slot)&1) << 8);
@@ -122,12 +171,14 @@ template<int Q> __device__ float weight(const uint8_t* b, int k) {
         return mag * ((b[74+g*4+j/8] & (1 << (j&7))) ? -1.0f : 1.0f);
     }
 }
-__global__ void gguf_q3_k_embedding_kernel(const int64_t* ids,
+template<int Q>
+__global__ void gguf_iq_embedding_kernel(const int64_t* ids,
     const uint8_t* w, uint16_t* out, int64_t K, int64_t vocab) {
     int64_t row = blockIdx.y, k = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
     int64_t token = ids[row];
     if (k >= K || token < 0 || token >= vocab) return;
-    float value = weight<3>(w + (token*(K/256)+k/256)*110, k%256);
+    constexpr int S = Q == 3 ? 110 : (Q == 4 ? 98 : (Q == 7 ? 66 : 56));
+    float value = weight<Q>(w + (token*(K/256)+k/256)*S, k%256);
     uint32_t bits = __float_as_uint(value);
     out[row*K+k] = uint16_t((bits+0x7fff+((bits>>16)&1))>>16);
 }
@@ -180,6 +231,8 @@ __device__ __forceinline__ void strict_payload_offsets(int k, int& o0, int& o1, 
     else if constexpr (Q == 6) { o0 = 2 + 2*(g*4 + (j >> 3)); o1 = o0 + 1; }
     else if constexpr (Q == 5) { o0 = 2 + g*4 + (j >> 3); o1 = 34 + g*4 + (j >> 3); }
     else if constexpr (Q == 2) { o0 = 2 + g*8 + (j >> 2); o1 = 74 + g*4 + (j >> 3); o2 = 66 + g; }
+    else if constexpr (Q == 7) { o0 = 2 + g*8 + (j >> 3); }
+    else if constexpr (Q == 8) { o0 = 4*g + (j >> 3); }
     else { o0 = 32 + (kk >> 7)*32 + (kk & 31); o1 = kk & 31; }
 }
 
@@ -216,6 +269,20 @@ __device__ __forceinline__ void strict_header_slot(const uint8_t* b, int g, floa
         const int scale = ((b[96+(g&7)] >> (4*(g>>3))) & 15)
                         | (((b[104+(g&3)] >> (2*(g>>2))) & 3) << 4);
         d[g] = half_load(b+108) * float(scale-32);
+    } else if constexpr (Q == 7) {
+        const uint8_t* p = b+2+8*g+4;
+        uint32_t a = uint32_t(p[0]) | (uint32_t(p[1])<<8)
+                   | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+        aux[g] = a;
+        d[g] = (half_load(b) * (0.5f+float(a>>28))) * 0.25f;
+    } else if constexpr (Q == 8) {
+        const uint16_t sc = iq1_m_sc(b, g >> 1);
+        const float dv = iq1_m_d(b);
+        const int base = 6 * (g & 1);
+        d[g] = dv * float(2 * int((sc >> base) & 7) + 1);
+        d[8+g] = dv * float(2 * int((sc >> (base + 3)) & 7) + 1);
+        qs[2*g] = b[32 + 2*g];
+        qs[2*g + 1] = b[32 + 2*g + 1];
     }
 }
 
@@ -232,11 +299,11 @@ template<int Q, bool BF16, int T, int R, int RB, bool FOLD = false>
 __device__ __forceinline__ void strict_hoisted_body(
     const uint16_t* x, const uint8_t* w, const uint16_t* residual, void* out,
     int64_t K, int64_t N, int64_t rows) {
-    constexpr int S = Q == 0 ? 136 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : 110)));
+    constexpr int S = Q == 0 ? 136 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : (Q == 7 ? 66 : (Q == 8 ? 56 : 110)))));
     constexpr int GPB = Q == 3 ? 16 : 8;
     constexpr int HDR = Q == 3 ? T*16 : T*8;
     constexpr int HSTEPS = (RB * HDR + 127) / 128;
-    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : 0));
+    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : (Q == 7 ? 512 : (Q == 8 ? 4096 : 0))));
     constexpr int CB_FLOATS = Q == 0 ? 512 : 0;
     int64_t n0 = int64_t(blockIdx.x)*T, row0 = int64_t(blockIdx.y)*R;
     const int tid = threadIdx.x;
@@ -253,14 +320,16 @@ __device__ __forceinline__ void strict_hoisted_body(
         for (int t=0;t<T;++t) acc[r][t] = 0.0f;
     __shared__ float s_d[RB][T*16];
     __shared__ uint32_t s_aux[RB][T*8];
-    __shared__ uint8_t s_qs[RB][T*8];
+    __shared__ uint8_t s_qs[RB][T*(Q == 8 ? 16 : 8)];
     __shared__ uint8_t s_grid[GRID_BYTES ? GRID_BYTES : 1];
     __shared__ float s_cb[CB_FLOATS ? CB_FLOATS : 1];
     if constexpr (GRID_BYTES) {
         const uint8_t* src;
         if constexpr (Q == 2) src = iq3_grid;
         else if constexpr (Q == 4) src = iq3_xxs_grid;
-        else src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 6) src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 7) src = reinterpret_cast<const uint8_t*>(iq2xxs_grid_packed);
+        else src = reinterpret_cast<const uint8_t*>(iq1s_grid_packed);
         for (int i = tid; i < GRID_BYTES; i += 128) s_grid[i] = src[i];
     }
     if constexpr (CB_FLOATS) {
@@ -282,7 +351,7 @@ __device__ __forceinline__ void strict_hoisted_body(
             const int slot = strict_mini(tid + 128*hs, nb*HDR - 1);
             const int bi = slot / HDR, hslot = slot % HDR;
             const int t = hslot / GPB, g = hslot % GPB;
-            strict_header_slot<Q>(colw[t] + (rbase + bi)*S, g, s_d[bi] + t*16, s_aux[bi] + t*8, s_qs[bi] + t*8);
+            strict_header_slot<Q>(colw[t] + (rbase + bi)*S, g, s_d[bi] + t*16, s_aux[bi] + t*8, s_qs[bi] + t*(Q == 8 ? 16 : 8));
         }
         __syncthreads();
         // Phase B: this thread's two contract elements per quant block.
@@ -335,6 +404,22 @@ __device__ __forceinline__ void strict_hoisted_body(
                         const int index = p0[t] | (((p2[t] >> grid_slot)&1) << 8);
                         const float mag = s_d[bi][t*16+g] * float(s_grid[index*4+(j&3)]);
                         wv = mag * ((p1[t] & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else if constexpr (Q == 7) {
+                        const int l = j >> 3;
+                        const uint32_t aux = s_aux[bi][t*8+g];
+                        const int signs = iq_sign_bits(int((aux >> (7*l)) & 127));
+                        const int code = (reinterpret_cast<const uint16_t*>(s_grid)[p0[t]] >> (2*(j&7))) & 3;
+                        const float mag = s_d[bi][t*16+g] * iq2_xs_magnitude(code);
+                        wv = mag * ((signs & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else if constexpr (Q == 8) {
+                        const int l = j >> 3;
+                        const int p = 4*g + l;
+                        const int qh = s_qs[bi][t*16 + (p >> 1)];
+                        const int idx = int(p0[t]) | (((qh >> (4*(p&1))) & 7) << 8);
+                        const int delta_neg = qh & (8 << (4*(p&1)));
+                        const int code = (reinterpret_cast<const uint16_t*>(s_grid)[idx] >> (2*(j&7))) & 3;
+                        wv = s_d[bi][t*16+((j>>4)?8:0)+g]
+                           * (float(code - 1) + (delta_neg ? -0.125f : 0.125f));
                     } else { // Q == 3: payload indexing is block-local.
                         const int kk = int(k) & 255;
                         int q = (p0[t] >> (2*((kk&127)>>5))) & 3;
@@ -385,7 +470,7 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_den
     }
 #endif
     constexpr int B = Q == 1 ? 32 : 256;
-    constexpr int S = Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : 110))));
+    constexpr int S = Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : (Q == 7 ? 66 : (Q == 8 ? 56 : 110))))));
     constexpr int GPB = Q == 3 ? 16 : 8;   // 32-element groups per 256-block
     constexpr int HDR = Q == 3 ? T*16 : T*8; // header slots filled by phase A
     int64_t n0 = int64_t(blockIdx.x)*T, row0 = int64_t(blockIdx.y)*R;
@@ -402,7 +487,7 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_den
     constexpr int RB = 4;
     __shared__ float s_d[RB][T*16];               // d or d*scale per (column, group)
     __shared__ uint32_t s_aux[RB][T*8];           // IQ3_XXS per-group sign/khigh word
-    __shared__ uint8_t s_qs[RB][T*8];             // IQ2_S per-group index high bits
+    __shared__ uint8_t s_qs[RB][T*(Q == 8 ? 16 : 8)]; // IQ2_S/IQ1_M per-group bytes
     // Codebook grid staged in LDS. Under a lane-varying index a __constant__
     // grid is a global byte load per decoded element -- 64 per inner body for
     // IQ3_S. Staging swaps each for a ds_read, which issues on a different
@@ -411,13 +496,15 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_den
     // guess: staging it drops IQ2_S from 16 to 12 waves/SIMD and measured
     // -10.6% (2026-09-08 interleaved A/B, gfx1151), so the occupancy loss
     // outweighs the 16 loads it removes.
-    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : 0));
+    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : (Q == 7 ? 512 : (Q == 8 ? 4096 : 0))));
     __shared__ uint8_t s_grid[GRID_BYTES ? GRID_BYTES : 1];
     if constexpr (GRID_BYTES) {
         const uint8_t* src;
         if constexpr (Q == 2) src = iq3_grid;
         else if constexpr (Q == 4) src = iq3_xxs_grid;
-        else src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 6) src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 7) src = reinterpret_cast<const uint8_t*>(iq2xxs_grid_packed);
+        else src = reinterpret_cast<const uint8_t*>(iq1s_grid_packed);
         for (int i = tid; i < GRID_BYTES; i += 128) s_grid[i] = src[i];
         __syncthreads();
     }
@@ -490,6 +577,20 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_den
                 } else if constexpr (Q == 2) {
                     int scale = 1+2*((b[106+g/2] >> (4*(g&1))) & 15);
                     s_d[bi][t*16+g] = half_load(b) * float(scale);
+                } else if constexpr (Q == 7) {
+                    const uint8_t* p = b+2+8*g+4;
+                    uint32_t aux = uint32_t(p[0]) | (uint32_t(p[1])<<8)
+                                 | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+                    s_aux[bi][t*8+g] = aux;
+                    s_d[bi][t*16+g] = (half_load(b) * (0.5f+float(aux>>28))) * 0.25f;
+                } else if constexpr (Q == 8) {
+                    const uint16_t sc = iq1_m_sc(b, g >> 1);
+                    const float dv = iq1_m_d(b);
+                    const int base = 6 * (g & 1);
+                    s_d[bi][t*16+g] = dv * float(2 * int((sc >> base) & 7) + 1);
+                    s_d[bi][t*16+8+g] = dv * float(2 * int((sc >> (base + 3)) & 7) + 1);
+                    s_qs[bi][t*16 + 2*g] = b[32 + 2*g];
+                    s_qs[bi][t*16 + 2*g + 1] = b[32 + 2*g + 1];
                 } else if constexpr (Q == 3) {
                     int scale = ((b[96+(g&7)] >> (4*(g>>3))) & 15)
                               | (((b[104+(g&3)] >> (2*(g>>2))) & 3) << 4);
@@ -542,6 +643,21 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_den
                             int index = b[2+g*8+grid_slot] | (((b[66+g] >> grid_slot)&1) << 8);
                             float mag = s_d[bi][t*16+g] * float(s_grid[index*4+(j&3)]);
                             wv = mag * ((b[74+g*4+j/8] & (1<<(j&7))) ? -1.0f : 1.0f);
+                        } else if constexpr (Q == 7) {
+                            const int l = j >> 3;
+                            const uint32_t aux = s_aux[bi][t*8+g];
+                            const int signs = iq_sign_bits(int((aux >> (7*l)) & 127));
+                            const int code = (reinterpret_cast<const uint16_t*>(s_grid)[b[2+g*8+l]] >> (2*(j&7))) & 3;
+                            float mag = s_d[bi][t*16+g] * iq2_xs_magnitude(code);
+                            wv = mag * ((signs & (1<<(j&7))) ? -1.0f : 1.0f);
+                        } else if constexpr (Q == 8) {
+                            const int l = j >> 3;
+                            const int p = 4*g + l;
+                            const int qh = s_qs[bi][t*16 + (p >> 1)];
+                            const int idx = int(b[p]) | (((qh >> (4*(p&1))) & 7) << 8);
+                            const int code = (reinterpret_cast<const uint16_t*>(s_grid)[idx] >> (2*(j&7))) & 3;
+                            const float delta = (qh & (8 << (4*(p&1)))) ? -0.125f : 0.125f;
+                            wv = s_d[bi][t*16+((j>>4)?8:0)+g] * (float(code - 1) + delta);
                         } else { // Q == 3: payload indexing is block-local.
                             const int kk = k & 255;
                             int q = (b[32+(kk>>7)*32+(kk&31)] >> (2*((kk&127)>>5))) & 3;
@@ -725,9 +841,9 @@ void gguf_iq4_xs_local32_gemv_kernel(
             for (int t = 0; t < COLS; ++t) xwave[wave][r][t] = acc[r][t];
     }
     __syncthreads();
-    if (tid < ROWS * COLS) {
-        const int r = tid / COLS;
-        const int t = tid % COLS;
+    for (int slot = tid; slot < ROWS * COLS; slot += 32 * WAVES) {
+        const int r = slot / COLS;
+        const int t = slot % COLS;
         if (n0 + t < N) {
             float total = 0.0f;
 #pragma unroll
@@ -936,9 +1052,9 @@ void gguf_iq4_nl_local32_gemv_kernel(
             for (int t = 0; t < COLS; ++t) xwave[wave][r][t] = acc[r][t];
     }
     __syncthreads();
-    if (tid < ROWS * COLS) {
-        const int r = tid / COLS;
-        const int t = tid % COLS;
+    for (int slot = tid; slot < ROWS * COLS; slot += 32 * WAVES) {
+        const int r = slot / COLS;
+        const int t = slot % COLS;
         if (n0 + t < N) {
             float total = 0.0f;
 #pragma unroll
@@ -1046,9 +1162,9 @@ void gguf_iq_split_local32_gemv_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
     uint16_t* __restrict__ out, int64_t K, int64_t N) {
     constexpr int COLS = GGUF_IQ_LOCAL32_COLS;
-    constexpr int S = Q == 2 ? 110 : (Q == 4 ? 98 : (Q == 5 ? 82 : 74));
+    constexpr int S = Q == 2 ? 110 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 7 ? 66 : (Q == 8 ? 56 : 74))));
     constexpr int GRID_BYTES =
-        Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : 0));
+        Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : (Q == 7 ? 512 : (Q == 8 ? 4096 : 0))));
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -1064,7 +1180,9 @@ void gguf_iq_split_local32_gemv_kernel(
     if constexpr (GRID_BYTES) {
         const uint8_t* src = Q == 2 ? iq3_grid
             : (Q == 4 ? iq3_xxs_grid
-                      : reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED));
+            : (Q == 6 ? reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED)
+            : (Q == 7 ? reinterpret_cast<const uint8_t*>(iq2xxs_grid_packed)
+                      : reinterpret_cast<const uint8_t*>(iq1s_grid_packed))));
         for (int i = tid; i < GRID_BYTES; i += 32 * WAVES)
             s_grid[i] = src[i];
         __syncthreads();
@@ -1159,6 +1277,54 @@ void gguf_iq_split_local32_gemv_kernel(
                     for (int r = 0; r < ROWS; ++r)
                         acc[r][t] += xv[r][j] * wv;
                 }
+            } else if constexpr (Q == 7) {
+                // IQ2_XXS: d + 4-byte per-group aux (scale in the top
+                // nibble, 7-bit sign patterns below); 66-byte stride leaves
+                // aux only 2-aligned, so it reads as two u16s. The 9-bit
+                // grid index lives in one byte per 8-element slot.
+                const float d = half_load(b);
+                const uint16_t a0 = *reinterpret_cast<const uint16_t*>(
+                    b + 2 + 8 * g + 4);
+                const uint16_t a1 = *reinterpret_cast<const uint16_t*>(
+                    b + 2 + 8 * g + 6);
+                const uint32_t aux = uint32_t(a0) | (uint32_t(a1) << 16);
+                const float sd = (d * (0.5f + float(aux >> 28))) * 0.25f;
+                const int index = b[2 + 8 * g + slot];
+                const int signs = iq_sign_bits(int((aux >> (7 * slot)) & 127));
+                const uint16_t packed = *reinterpret_cast<const uint16_t*>(
+                    s_grid + 2 * index);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int code = (packed >> (2 * j)) & 3;
+                    const float mag = sd * iq2_xs_magnitude(code);
+                    const float sgn = (signs & (1 << j)) ? -1.0f : 1.0f;
+                    const float wv = mag * sgn;
+#pragma unroll
+                    for (int r = 0; r < ROWS; ++r)
+                        acc[r][t] += xv[r][j] * wv;
+                }
+            } else if constexpr (Q == 8) {
+                // IQ1_M: per 32-element group a 3-bit sub-scale per 16
+                // elements and per 8-element slot a 9-bit grid index (low
+                // byte + 3 high bits + 1 delta-sign bit in the qh byte).
+                const int p = 4 * g + slot;
+                const int qh = int(b[32 + (p >> 1)]);
+                const int idx = int(b[p]) | (((qh >> (4 * (p & 1))) & 7) << 8);
+                const uint16_t packed = *reinterpret_cast<const uint16_t*>(
+                    s_grid + 2 * idx);
+                const uint16_t sc = iq1_m_sc(b, g >> 1);
+                const int scale = (sc >> (6 * (g & 1) + 3 * (slot >> 1))) & 7;
+                const float dl = iq1_m_d(b) * float(2 * scale + 1);
+                const float delta =
+                    (qh & (8 << (4 * (p & 1)))) ? -0.125f : 0.125f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int code = (packed >> (2 * j)) & 3;
+                    const float wv = dl * (float(code - 1) + delta);
+#pragma unroll
+                    for (int r = 0; r < ROWS; ++r)
+                        acc[r][t] += xv[r][j] * wv;
+                }
             } else {
                 // IQ2_XS: d + one 16-bit word per slot (9-bit packed-grid
                 // index + 7-bit sign pattern) and a per-16 scale nibble.
@@ -1197,9 +1363,9 @@ void gguf_iq_split_local32_gemv_kernel(
             for (int t = 0; t < COLS; ++t) xwave[wave][r][t] = acc[r][t];
     }
     __syncthreads();
-    if (tid < ROWS * COLS) {
-        const int r = tid / COLS;
-        const int t = tid % COLS;
+    for (int slot = tid; slot < ROWS * COLS; slot += 32 * WAVES) {
+        const int r = slot / COLS;
+        const int t = slot % COLS;
         if (n0 + t < N) {
             float total = 0.0f;
 #pragma unroll
@@ -1214,7 +1380,7 @@ extern "C" int hipengine_gguf_iq_split_local32_gemv(const void* x,
     int quant, int waves, void* stream) {
     if (!x || !w || !out || rows != 1 || K <= 0 || K % 256 || N <= 0 || N % 8)
         return int(hipErrorInvalidValue);
-    if (quant != 2 && quant != 4 && quant != 5 && quant != 6)
+    if (quant != 2 && quant != 4 && quant != 5 && quant != 6 && quant != 7 && quant != 8)
         return int(hipErrorInvalidValue);
     if (waves != 1 && waves != 2 && waves != 4)
         return int(hipErrorInvalidValue);
@@ -1238,10 +1404,18 @@ extern "C" int hipengine_gguf_iq_split_local32_gemv(const void* x,
         if (waves == 1) { UD_LAUNCH(5, 1); }
         else if (waves == 2) { UD_LAUNCH(5, 2); }
         else { UD_LAUNCH(5, 4); }
-    } else {
+    } else if (quant == 6) {
         if (waves == 1) { UD_LAUNCH(6, 1); }
         else if (waves == 2) { UD_LAUNCH(6, 2); }
         else { UD_LAUNCH(6, 4); }
+    } else if (quant == 7) {
+        if (waves == 1) { UD_LAUNCH(7, 1); }
+        else if (waves == 2) { UD_LAUNCH(7, 2); }
+        else { UD_LAUNCH(7, 4); }
+    } else {
+        if (waves == 1) { UD_LAUNCH(8, 1); }
+        else if (waves == 2) { UD_LAUNCH(8, 2); }
+        else { UD_LAUNCH(8, 4); }
     }
 #undef UD_LAUNCH
     return int(hipGetLastError());
@@ -1251,8 +1425,24 @@ extern "C" int hipengine_gguf_q3_k_embedding(const void* ids, const void* w,
     void* out, int64_t rows, int64_t K, int64_t vocab, void* stream) {
     if (!ids || !w || !out || rows<=0 || rows>65535 || K<=0 || K%256 || vocab<=0)
         return int(hipErrorInvalidValue);
-    gguf_q3_k_embedding_kernel<<<dim3((K+255)/256,rows),256,0,(hipStream_t)stream>>>(
+    gguf_iq_embedding_kernel<3><<<dim3((K+255)/256,rows),256,0,(hipStream_t)stream>>>(
         (const int64_t*)ids,(const uint8_t*)w,(uint16_t*)out,K,vocab);
+    return int(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_iq_embedding(const void* ids, const void* w,
+    void* out, int64_t rows, int64_t K, int64_t vocab, int quant, void* stream) {
+    if (!ids || !w || !out || rows<=0 || rows>65535 || K<=0 || K%256 || vocab<=0)
+        return int(hipErrorInvalidValue);
+    const dim3 grid((unsigned)((K+255)/256), (unsigned)rows);
+    const hipStream_t s = (hipStream_t)stream;
+    switch (quant) {
+        case 3: gguf_iq_embedding_kernel<3><<<grid,256,0,s>>>((const int64_t*)ids,(const uint8_t*)w,(uint16_t*)out,K,vocab); break;
+        case 4: gguf_iq_embedding_kernel<4><<<grid,256,0,s>>>((const int64_t*)ids,(const uint8_t*)w,(uint16_t*)out,K,vocab); break;
+        case 7: gguf_iq_embedding_kernel<7><<<grid,256,0,s>>>((const int64_t*)ids,(const uint8_t*)w,(uint16_t*)out,K,vocab); break;
+        case 8: gguf_iq_embedding_kernel<8><<<grid,256,0,s>>>((const int64_t*)ids,(const uint8_t*)w,(uint16_t*)out,K,vocab); break;
+        default: return int(hipErrorInvalidValue);
+    }
     return int(hipGetLastError());
 }
 
@@ -1325,19 +1515,25 @@ int launch_iq_split_local32_rows(const void* x, const void* w, void* out,
             if (quant == 2) { gguf_iq_split_local32_gemv_kernel<2, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 4) { gguf_iq_split_local32_gemv_kernel<4, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 5) { gguf_iq_split_local32_gemv_kernel<5, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
-            else { gguf_iq_split_local32_gemv_kernel<6, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 6) { gguf_iq_split_local32_gemv_kernel<6, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 7) { gguf_iq_split_local32_gemv_kernel<7, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
+            else { gguf_iq_split_local32_gemv_kernel<8, 1, ROWS><<<grid, 32, 0, s>>>(xp, wp, op, K, N); }
             break;
         case 2:
             if (quant == 2) { gguf_iq_split_local32_gemv_kernel<2, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 4) { gguf_iq_split_local32_gemv_kernel<4, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 5) { gguf_iq_split_local32_gemv_kernel<5, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
-            else { gguf_iq_split_local32_gemv_kernel<6, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 6) { gguf_iq_split_local32_gemv_kernel<6, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 7) { gguf_iq_split_local32_gemv_kernel<7, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
+            else { gguf_iq_split_local32_gemv_kernel<8, 2, ROWS><<<grid, 64, 0, s>>>(xp, wp, op, K, N); }
             break;
         case 4:
             if (quant == 2) { gguf_iq_split_local32_gemv_kernel<2, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 4) { gguf_iq_split_local32_gemv_kernel<4, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
             else if (quant == 5) { gguf_iq_split_local32_gemv_kernel<5, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
-            else { gguf_iq_split_local32_gemv_kernel<6, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 6) { gguf_iq_split_local32_gemv_kernel<6, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
+            else if (quant == 7) { gguf_iq_split_local32_gemv_kernel<7, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
+            else { gguf_iq_split_local32_gemv_kernel<8, 4, ROWS><<<grid, 128, 0, s>>>(xp, wp, op, K, N); }
             break;
         default: return int(hipErrorInvalidValue);
     }
@@ -1376,7 +1572,7 @@ extern "C" int hipengine_gguf_iq_split_local32_rows_gemv(const void* x,
     if (!x || !w || !out || rows < 2 || rows > 6 || K <= 0 || K % 256
         || N <= 0 || N % 8)
         return int(hipErrorInvalidValue);
-    if (quant != 2 && quant != 4 && quant != 5 && quant != 6)
+    if (quant != 2 && quant != 4 && quant != 5 && quant != 6 && quant != 7 && quant != 8)
         return int(hipErrorInvalidValue);
     if (waves != 1 && waves != 2 && waves != 4)
         return int(hipErrorInvalidValue);
@@ -1435,6 +1631,8 @@ extern "C" int hipengine_gguf_iq_dense(const void* x,const void* w,void* out,
         case 4: run<4>(x,w,out,rows,K,N,output,rowbatch,(hipStream_t)stream); break;
         case 5: run<5>(x,w,out,rows,K,N,output,rowbatch,(hipStream_t)stream); break;
         case 6: run<6>(x,w,out,rows,K,N,output,rowbatch,(hipStream_t)stream); break;
+        case 7: run<7>(x,w,out,rows,K,N,output,rowbatch,(hipStream_t)stream); break;
+        case 8: run<8>(x,w,out,rows,K,N,output,rowbatch,(hipStream_t)stream); break;
         default: return int(hipErrorInvalidValue);
     }
     return int(hipGetLastError());
@@ -1624,7 +1822,7 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(1)) __global__ void gguf_iq_den
     constexpr int T = 8;
     constexpr int R = 1;
     constexpr int B = Q == 1 ? 32 : 256;
-    constexpr int S = Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : 110))));
+    constexpr int S = Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : (Q == 7 ? 66 : (Q == 8 ? 56 : 110))))));
     constexpr int GPB = Q == 3 ? 16 : 8;
     constexpr int HDR = Q == 3 ? T*16 : T*8;
     int64_t n0 = int64_t(blockIdx.x)*T, row0 = int64_t(blockIdx.y)*R;
@@ -1641,14 +1839,16 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(1)) __global__ void gguf_iq_den
     constexpr int RB = 4;
     __shared__ float s_d[RB][T*16];
     __shared__ uint32_t s_aux[RB][T*8];
-    __shared__ uint8_t s_qs[RB][T*8];
-    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : 0));
+    __shared__ uint8_t s_qs[RB][T*(Q == 8 ? 16 : 8)];
+    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : (Q == 7 ? 512 : (Q == 8 ? 4096 : 0))));
     __shared__ uint8_t s_grid[GRID_BYTES ? GRID_BYTES : 1];
     if constexpr (GRID_BYTES) {
         const uint8_t* src;
         if constexpr (Q == 2) src = iq3_grid;
         else if constexpr (Q == 4) src = iq3_xxs_grid;
-        else src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 6) src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        else if constexpr (Q == 7) src = reinterpret_cast<const uint8_t*>(iq2xxs_grid_packed);
+        else src = reinterpret_cast<const uint8_t*>(iq1s_grid_packed);
         for (int i = tid; i < GRID_BYTES; i += 128) s_grid[i] = src[i];
         __syncthreads();
     }
@@ -1709,6 +1909,20 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(1)) __global__ void gguf_iq_den
                 } else if constexpr (Q == 2) {
                     int scale = 1+2*((b[106+g/2] >> (4*(g&1))) & 15);
                     s_d[bi][t*16+g] = half_load(b) * float(scale);
+                } else if constexpr (Q == 7) {
+                    const uint8_t* p = b+2+8*g+4;
+                    uint32_t aux = uint32_t(p[0]) | (uint32_t(p[1])<<8)
+                                 | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+                    s_aux[bi][t*8+g] = aux;
+                    s_d[bi][t*16+g] = (half_load(b) * (0.5f+float(aux>>28))) * 0.25f;
+                } else if constexpr (Q == 8) {
+                    const uint16_t sc = iq1_m_sc(b, g >> 1);
+                    const float dv = iq1_m_d(b);
+                    const int base = 6 * (g & 1);
+                    s_d[bi][t*16+g] = dv * float(2 * int((sc >> base) & 7) + 1);
+                    s_d[bi][t*16+8+g] = dv * float(2 * int((sc >> (base + 3)) & 7) + 1);
+                    s_qs[bi][t*16 + 2*g] = b[32 + 2*g];
+                    s_qs[bi][t*16 + 2*g + 1] = b[32 + 2*g + 1];
                 } else if constexpr (Q == 3) {
                     int scale = ((b[96+(g&7)] >> (4*(g>>3))) & 15)
                               | (((b[104+(g&3)] >> (2*(g>>2))) & 3) << 4);
@@ -1758,6 +1972,21 @@ __launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(1)) __global__ void gguf_iq_den
                             int index = b[2+g*8+grid_slot] | (((b[66+g] >> grid_slot)&1) << 8);
                             float mag = s_d[bi][t*16+g] * float(s_grid[index*4+(j&3)]);
                             wv = mag * ((b[74+g*4+j/8] & (1<<(j&7))) ? -1.0f : 1.0f);
+                        } else if constexpr (Q == 7) {
+                            const int l = j >> 3;
+                            const uint32_t aux = s_aux[bi][t*8+g];
+                            const int signs = iq_sign_bits(int((aux >> (7*l)) & 127));
+                            const int code = (reinterpret_cast<const uint16_t*>(s_grid)[b[2+g*8+l]] >> (2*(j&7))) & 3;
+                            float mag = s_d[bi][t*16+g] * iq2_xs_magnitude(code);
+                            wv = mag * ((signs & (1<<(j&7))) ? -1.0f : 1.0f);
+                        } else if constexpr (Q == 8) {
+                            const int l = j >> 3;
+                            const int p = 4*g + l;
+                            const int qh = s_qs[bi][t*16 + (p >> 1)];
+                            const int idx = int(b[p]) | (((qh >> (4*(p&1))) & 7) << 8);
+                            const int code = (reinterpret_cast<const uint16_t*>(s_grid)[idx] >> (2*(j&7))) & 3;
+                            const float delta = (qh & (8 << (4*(p&1)))) ? -0.125f : 0.125f;
+                            wv = s_d[bi][t*16+((j>>4)?8:0)+g] * (float(code - 1) + delta);
                         } else { // Q == 3
                             const int kk = k & 255;
                             int q = (b[32+(kk>>7)*32+(kk&31)] >> (2*((kk&127)>>5))) & 3;
@@ -1866,6 +2095,8 @@ extern "C" int hipengine_gguf_iq_dense_residual(const void* x, const void* w,
         case 4: gguf_iq_dense_strict_residual_kernel<4><<<grid, 128, 0, s>>>(xp, wp, rp, op, K, N, rows); break;
         case 5: gguf_iq_dense_strict_residual_kernel<5><<<grid, 128, 0, s>>>(xp, wp, rp, op, K, N, rows); break;
         case 6: gguf_iq_dense_strict_residual_kernel<6><<<grid, 128, 0, s>>>(xp, wp, rp, op, K, N, rows); break;
+        case 7: gguf_iq_dense_strict_residual_kernel<7><<<grid, 128, 0, s>>>(xp, wp, rp, op, K, N, rows); break;
+        case 8: gguf_iq_dense_strict_residual_kernel<8><<<grid, 128, 0, s>>>(xp, wp, rp, op, K, N, rows); break;
         default: return int(hipErrorInvalidValue);
     }
     return int(hipGetLastError());

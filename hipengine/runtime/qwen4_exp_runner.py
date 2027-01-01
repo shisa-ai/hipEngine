@@ -54,6 +54,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_batch_spans,
     qwen35_write_paged_kv_f32_spans,
 )
+from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn_heads import GDN_HEADS_VARIANT
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
     qsa_kernel_supports_gate_fusion,
@@ -265,7 +266,9 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror, lookup_f16_mirror,
 )
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_register_tiles as register_tiles
 from hipengine.kernels.hip_gfx1100.quant.gguf_dense_unpack import DENSE_UNPACK_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_expert_decode import (
     IQ_EXPERT_GATE_UP_VARIANT,
     IQ_EXPERT_GEMV_VARIANT,
@@ -404,15 +407,49 @@ def wide_block_kernels(owner, rows: int, workspace: DeviceBuffer):
 
 @contextlib.contextmanager
 def _small_piece(owner, rows):
-    """Read a piece of up to 16 tokens with the kernels of a shared step, where the plan has F16 projections anyway."""
+    """Read a short piece with the kernels of a shared pass of so many rows, where the plan has F16 projections anyway."""
     if rows not in SMALL_BLOCK_ROWS or not resolve_q8_dense_wide_policy(owner).enabled:
-        yield
+        with few_rows(rows <= FEW_ROWS and bool(getattr(owner, 'verify_gr_decode_rows', False))):
+            yield
         return
     with small_block_kernels(owner, rows), batch_rowtile_session(rows):
         yield
 
 
+def _register_tiles(weight, layer, variant, rows, k, n):
+    """A product of ``gguf_q8_0_register_tiles`` for this weight in a long production piece, or None."""
+    if (_LOOM_PREFILL.get() is None or not register_tiles.supports(rows, k, n)
+            or weight.spec.layout != LAYOUT_RAW_GGUF or weight.spec.source.shape != (n, k)):
+        return None
+    key = KernelKey(weight.backend, layer, weight.spec.quant_key, variant)
+    if not is_registered(key):
+        return None
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+def _f16_rows(x, count, *, stream, runtime) -> int:
+    """The FP16 image of ``count`` FP32 values: the producer's, or one in the staging area. 0 if neither is there."""
+    half = lookup_f16_mirror(x, count)
+    if half:
+        return half
+    stage = wide_f16_activation_workspace()
+    if stage is None or stage.nbytes < count * 2:
+        return 0
+    _invalidate_wide_f16_pair()
+    f32_to_f16(x, stage.ptr, count, stream=stream, runtime=runtime)
+    return stage.ptr
+
+
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
+    tiles = (_register_tiles(weight, 'linear', register_tiles.REGISTER_TILES_VARIANT, rows, k, n)
+             if activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32 else None)
+    half = _f16_rows(x, rows * k, stream=stream, runtime=runtime) if tiles is not None else 0
+    if half:
+        tiles(half, weight.allocation('raw').tensor.ptr, y, rows, k, n, stream=stream, runtime=runtime)
+        _record_gguf_linear_dispatch(backend=weight.backend, layer='linear', quant=weight.spec.quant_key,
+            variant=register_tiles.REGISTER_TILES_VARIANT, abi='raw', rows=rows, in_features=k, out_features=n,
+            activation_dtype=activation_dtype, output_dtype=output_dtype)
+        return
     owner = _LOOM_PREFILL.get()
     if (owner is not None and prefer_loom_q8(rows, k, n)
             and activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32
@@ -11554,6 +11591,7 @@ def run_qwen4_exp_gdn_token_mixer(
         weights, rows, hidden, qkv_width, core_width, num_v_heads,
     ) if state_rows_capture and not together else None
     fused_conv_inputs = None
+    convolved = False
     if (inputs is not None and rows >= 2 and conv_kernel == 4
             and (colwarps_prefill or not peer_prefill)):
         key = KernelKey(
@@ -11585,11 +11623,29 @@ def run_qwen4_exp_gdn_token_mixer(
             scratch.alpha.ptr, scratch.beta.ptr, rows, stream=stream, runtime=active_runtime,
         )
     elif not together:
-        _launch_qwen4_exp_dense_pair(
-            weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
-            scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
-            stream=stream, runtime=active_runtime,
-        )
+        # In a long piece the products of q, k and v go through the convolution in the same launch.
+        convolve = (_register_tiles(weights["attn_qkv"], "linear_conv", register_tiles.CONVOLVE_VARIANT, rows, hidden,
+                                    qkv_width)
+                    if (gdn_exact_bulk_conv and conv_kernel == 4 and hidden <= register_tiles.WIDEST_REGISTER_K
+                        and not state_rows_capture) else None)
+        half = _f16_rows(mixed_ptr, rows * hidden, stream=stream, runtime=active_runtime) if convolve is not None else 0
+        if half:
+            convolve(
+                half, weights["attn_qkv"].allocation("raw").tensor.ptr, conv_weight_ptr, conv_state_ptr,
+                scratch.qkv.ptr, scratch.conv.ptr, rows, hidden, qkv_width, stream=stream, runtime=active_runtime,
+            )
+            convolved = True
+            _prefill_projection(
+                weights["attn_gate"], mixed_ptr, scratch.gate.ptr, rows, hidden, core_width,
+                activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32, stream=stream,
+                runtime=active_runtime,
+            )
+        else:
+            _launch_qwen4_exp_dense_pair(
+                weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
+                scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
+                stream=stream, runtime=active_runtime,
+            )
         overlap_next(active_runtime, stream)
         if not try_qwen4_exp_gdn_coeff_pair(
             weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
@@ -11637,7 +11693,7 @@ def run_qwen4_exp_gdn_token_mixer(
         )
     else:
         if gdn_exact_bulk_conv:
-            if fused_conv_inputs is None:
+            if fused_conv_inputs is None and not convolved:
                 resolve(
                     backend=str(weights["attn_qkv"].backend),
                     layer="linear_attn_conv_prefill",
@@ -11722,7 +11778,14 @@ def run_qwen4_exp_gdn_token_mixer(
                         state_rows_kwargs["prefixes_only"] = True
                         captured.add("recurrence")
                 owner = _LOOM_PREFILL.get()
-                if (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
+                per_head = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate', 'f32_state',
+                                     GDN_HEADS_VARIANT)
+                if (tile16_variant == 'qwen4exp_gdn_rowsplit_prefill' and not state_rows_capture
+                        and gate_type == 'sigmoid' and head_dim == 128 and is_registered(per_head)):
+                    # The arithmetic of the row-split owner, with the output stage in the same launch.
+                    tile16 = resolve(backend=per_head.backend, layer=per_head.layer, quant=per_head.quant,
+                                     variant=per_head.variant)
+                elif (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
                         and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
                         and loom_gdn.supports(rows, num_k_heads, num_v_heads, head_dim)):
                     key = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate',
@@ -12195,6 +12258,11 @@ class Qwen4ExpGGUFResidentModelRunner:
     # runner; an unbound runner keeps the parent route. This is the request's
     # own decision, not the effective one: a diagnostic scope may outrank it.
     mixed_taps = None
+    # Of a prompt with images: their rows, the places of its tokens for the rotation, and what a later token's place
+    # differs from its position by. ``read_images`` sets them.
+    prompt_images: Any | None = None
+    prompt_rope: np.ndarray | None = None
+    rope_shift = 0
     kv_storage: str = "bf16"
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
@@ -13752,6 +13820,51 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._ple_hash_states = {}
         self.position = 0
         self._forget_pending_verify()
+        if self.prompt_rope is not None:
+            self.read_images(None, None)
+
+    def read_images(self, images: Any | None, rope: np.ndarray | None) -> None:
+        """Say what the prompt has besides text, before any of it is read: ``None`` twice for text alone.
+
+        ``images`` gives the embedding rows of its image tokens (``ImageRows``), ``rope`` the places of all its tokens for
+        the rotation, ``[3, tokens]``. Pieces, a resumed prefix and the steps that follow take theirs from here.
+        """
+
+        placed = self.prompt_rope is not None
+        if (images is None) != (rope is None):
+            raise ValueError("images come with the places of their prompt's tokens")
+        self.prompt_images = images
+        self.prompt_rope = None if rope is None else np.ascontiguousarray(rope, dtype=np.int64)
+        if self.prompt_rope is not None and (
+                self.prompt_rope.ndim != 2 or len(self.prompt_rope) != 3 or np.any(self.prompt_rope < 0)):
+            raise ValueError("the places of a prompt's tokens are [3, tokens] and not negative")
+        self.rope_shift = 0 if rope is None else int(self.prompt_rope.max()) + 1 - self.prompt_rope.shape[1]
+        if placed or rope is not None:
+            for index in self.index_states:
+                blocks = index.block_starts.nbytes // DType.INT64.itemsize
+                starts = self.block_places(blocks, index.compression_ratio)
+                if starts is None:
+                    starts = np.arange(blocks, dtype=np.int64) * index.compression_ratio
+                copy_host_array_to_device(index.block_starts, starts, starts.nbytes, runtime=self.runtime)
+
+    def rope_places(self, start: int, count: int) -> np.ndarray | None:
+        """``[3, count]`` places for the rotation of the tokens from ``start`` on, or None where they are the positions."""
+
+        if self.prompt_rope is None:
+            return None
+        places = np.tile(np.arange(start, start + count, dtype=np.int64) + self.rope_shift, (3, 1))
+        inside = max(0, min(count, self.prompt_rope.shape[1] - start))
+        places[:, :inside] = self.prompt_rope[:, start:start + inside]
+        return places
+
+    def block_places(self, blocks: int, ratio: int) -> np.ndarray | None:
+        """Where the blocks of the sparse index begin for the rotation of their keys, as ``rope_places``."""
+
+        if self.prompt_rope is None:
+            return None
+        starts = np.arange(blocks, dtype=np.int64) * ratio
+        inside = starts < self.prompt_rope.shape[1]
+        return np.where(inside, self.prompt_rope[0, np.where(inside, starts, 0)], starts + self.rope_shift)
 
     @property
     def ple_hash_states(self) -> Mapping[int, PLEHashState]:
@@ -14010,7 +14123,6 @@ class Qwen4ExpGGUFResidentModelRunner:
         capture_logits: bool = True,
         capture_target_hidden: bool = True,
         token_id_resident: bool = False,
-        rope_positions: tuple[int, int, int] | None = None,
         deferred_head_output_ptr: int | None = None,
     ) -> Qwen4ExpTokenResult:
         self._require_open()
@@ -14027,12 +14139,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         assert self.head_scratch is not None
         token_host = np.asarray([int(token_id)], dtype=np.int64)
         rope_positions_ptr = None
-        if rope_positions is not None:
-            rope_host = np.ascontiguousarray(rope_positions, dtype=np.int64)
-            if rope_host.shape != (3,) or np.any(rope_host < 0):
-                raise ValueError(
-                    "Qwen4Exp decode MRoPE positions must be three nonnegative values"
-                )
+        if self.prompt_rope is not None:
+            rope_host = np.ascontiguousarray(self.rope_places(self.position, 1)[:, 0])
             copy_host_array_to_device(
                 self.rope_position_buffer,
                 rope_host,
@@ -14394,13 +14502,16 @@ class Qwen4ExpGGUFResidentModelRunner:
         token_ids: tuple[int, ...],
         *,
         capture_hidden_seeds: bool = False,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        mrope_positions: np.ndarray | None = None,
         yield_layers: bool = False,
         defer_decode_position: bool = False,
         last_layer_consumed_rows: tuple[int, ...] | None = None,
     ):
         count = len(token_ids)
+        if self.prompt_images is not None:
+            # Other requests may run between the layers of the encoder too, before anything of this piece is on the device.
+            for left in self.prompt_images.loading(self.position, count):
+                if yield_layers:
+                    yield left + len(self.config.layer_types)
         invalidate_f16_mirror()
         if count <= 0 or count > min(self.prefill_chunk_size, self.max_sequence_length):
             raise ValueError("Qwen4Exp prefill chunk has invalid row count")
@@ -14429,13 +14540,8 @@ class Qwen4ExpGGUFResidentModelRunner:
             runtime=self.runtime,
         )
         rope_positions_ptr = None
-        if mrope_positions is not None:
-            rope_host = np.ascontiguousarray(mrope_positions, dtype=np.int64)
-            if rope_host.shape != (3, count) or np.any(rope_host < 0):
-                raise ValueError(
-                    "Qwen4Exp prompt MRoPE positions must have shape [3, rows] "
-                    "and be nonnegative"
-                )
+        rope_host = self.rope_places(self.position, count)
+        if rope_host is not None:
             copy_host_array_to_device(
                 self.prefill_rope_positions,
                 rope_host,
@@ -14455,26 +14561,13 @@ class Qwen4ExpGGUFResidentModelRunner:
             runtime=self.runtime,
         )
         start = self.position
-        if embedding_overrides:
+        if self.prompt_images is not None:
             row_nbytes = cfg.hidden_size * DType.BF16.itemsize
-            for absolute_position, values in embedding_overrides.items():
-                position = int(absolute_position)
-                if not start <= position < start + count:
-                    continue
-                row = np.asarray(values, dtype=np.float32).reshape(-1)
-                if row.shape != (cfg.hidden_size,):
-                    raise ValueError("Qwen4Exp embedding override must have hidden_size values")
-                bits = np.ascontiguousarray(float_array_to_bf16_bits(row), dtype=np.uint16)
+            for offset, values in self.prompt_images.runs(start, count):
+                bits = np.ascontiguousarray(float_array_to_bf16_bits(values), dtype=np.uint16)
                 copy_host_array_to_device(
-                    DeviceBuffer(
-                        self.prefill_embeddings.ptr
-                        + (position - start) * row_nbytes,
-                        row_nbytes,
-                    ),
-                    bits,
-                    bits.nbytes,
-                    runtime=self.runtime,
-                )
+                    DeviceBuffer(self.prefill_embeddings.ptr + offset * row_nbytes, bits.nbytes), bits, bits.nbytes,
+                    runtime=self.runtime)
         qwen4_exp_repeat_bf16_branches(
             self.prefill_embeddings.ptr,
             self.prefill_residual.ptr,
@@ -14927,8 +15020,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         capture_hidden_seeds: bool = False,
         capture_logits: bool = True,
         capture_target_hidden: bool = True,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        mrope_positions: np.ndarray | None = None,
+        images: Any | None = None,
+        rope: np.ndarray | None = None,
         reset: bool = True,
         yield_layers: bool = False,
         hidden_seed_consumer=None,
@@ -14941,16 +15034,11 @@ class Qwen4ExpGGUFResidentModelRunner:
             raise ValueError("Qwen4Exp prefill exceeds sequence capacity")
         if reset:
             self.reset()
+        if rope is not None:
+            self.read_images(images, rope)
         last_residual_ptr = 0
         captured: list[np.ndarray] = []
         values = tuple(int(token) for token in token_ids)
-        rope_values = None
-        if mrope_positions is not None:
-            rope_values = np.ascontiguousarray(mrope_positions, dtype=np.int64)
-            if rope_values.shape != (3, len(values)) or np.any(rope_values < 0):
-                raise ValueError(
-                    "Qwen4Exp prompt MRoPE positions must have shape [3, tokens]"
-                )
         raw_policy = resolve_raw_prefill_policy(self)
         selected_raw_rowbatch = raw_policy.rowbatch
         selected_raw_variant = raw_policy.variant
@@ -14990,14 +15078,6 @@ class Qwen4ExpGGUFResidentModelRunner:
             ):
                 chunk_kwargs = dict(
                     capture_hidden_seeds=capture_hidden_seeds and hidden_seed_consumer is None,
-                    embedding_overrides=embedding_overrides,
-                    mrope_positions=(
-                        None
-                        if rope_values is None
-                        else np.ascontiguousarray(
-                            rope_values[:, start:stop]
-                        )
-                    ),
                     last_layer_consumed_rows=last_layer_consumed_rows,
                 )
                 chunk = values[start:stop]
@@ -15139,8 +15219,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         capture_hidden_seeds: bool = False,
         capture_logits: bool = True,
         capture_target_hidden: bool = True,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        mrope_positions: np.ndarray | None = None,
+        images: Any | None = None,
+        rope: np.ndarray | None = None,
         hidden_seed_consumer=None,
         final_chunk: bool = True,
     ) -> Qwen4ExpTokenResult:
@@ -15149,8 +15229,8 @@ class Qwen4ExpGGUFResidentModelRunner:
             capture_hidden_seeds=capture_hidden_seeds,
             capture_logits=capture_logits,
             capture_target_hidden=capture_target_hidden,
-            embedding_overrides=embedding_overrides,
-            mrope_positions=mrope_positions,
+            images=images,
+            rope=rope,
             hidden_seed_consumer=hidden_seed_consumer,
             final_chunk=final_chunk,
         )

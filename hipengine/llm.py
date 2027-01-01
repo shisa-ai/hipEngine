@@ -651,7 +651,10 @@ class LLM:
         params = sampling_params or SamplingParams()
         image_prompt = getattr(generator, "image_prompt", None)
         if callable(image_prompt):  # Images are part of its prompts, so this is a request like any other.
-            return self.generate_detailed([image_prompt(prompt, image)], params)[0]
+            prepared = image_prompt(prompt, image)
+            output = self.generate_detailed([prepared], params)[0]
+            # The caller has only the text before its images took their tokens.
+            return output if output.prompt_tokens is not None else replace(output, prompt_tokens=len(prepared))
         hook = "generate_multimodal_speculative_mtp_detailed" if params.speculative_mtp else "generate_multimodal_detailed"
         detailed = getattr(generator, hook, None)
         if not callable(detailed):
@@ -2264,9 +2267,9 @@ def resolve_generation_surfaces(model: str) -> tuple[str, ...]:
 
 
 def _normalize_prompts(prompts: Any) -> tuple[Any, ...]:
-    from hipengine.generation.registry import normalize_prompt_input
+    from hipengine.generation.registry import PreparedPromptInput, normalize_prompt_input
 
-    if isinstance(prompts, str):
+    if isinstance(prompts, (str, PreparedPromptInput)):  # The latter is a sequence of its tokens, but has more to it.
         return (prompts,)
     values = tuple(prompts)
     if values and all(isinstance(token, Integral) and not isinstance(token, bool) for token in values):

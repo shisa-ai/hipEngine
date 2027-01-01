@@ -102,8 +102,8 @@ contract and response metadata.
   [block comparison and quality checks](../../worklog/entries/20261219T225240.494998Z-lhl-gemma4-gfx1151-prefill-165eea.md).
 - Image input uses a separate vision sidecar; see the
   [Gemma 4 image interface](../reference/GEMMA4-VISION.md). Audio input is not
-  implemented. Text-only speculative decoding with the assistant head is
-  described in `docs/reference/GEMMA4-ASSISTANT-MTP.md`.
+  implemented. The assistant head drafts for text and for prompts with images, see
+  `docs/reference/GEMMA4-ASSISTANT-MTP.md`.
 
 ## Exercised coverage
 

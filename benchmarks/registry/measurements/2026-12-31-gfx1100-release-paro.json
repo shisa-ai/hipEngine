@@ -8,7 +8,7 @@
     "/models/hipengine/Qwen3.6-35B-A3B-PARO-packed",
     "paro.json"
   ],
-  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "commit": "1cd290564e2a35491c5214677988a18d18d59515",
   "family": "qwen35_paro",
   "host": "gfx1100",
   "id": "2026-12-31-gfx1100-release-paro",
@@ -28,22 +28,22 @@
   "release": "unreleased",
   "results": {
     "decode_tok_s": {
-      "max": 101.29036775049768,
-      "median": 100.91904168571737,
-      "min": 98.55555272506763,
-      "relative_stdev": 0.008959399540559541
+      "max": 106.78642996248502,
+      "median": 106.18179193243652,
+      "min": 101.94470386183274,
+      "relative_stdev": 0.01200587057892753
     },
     "prefill_tok_s": {
-      "max": 2493.285951044222,
-      "median": 2449.208154298396,
-      "min": 2367.6688382669035,
-      "relative_stdev": 0.012632699907757864
+      "max": 2479.910509075602,
+      "median": 2455.5020659479305,
+      "min": 2349.406195241641,
+      "relative_stdev": 0.014923148555672993
     },
     "wall_s": {
-      "max": 1.5057713020360097,
-      "median": 1.478671225515427,
-      "min": 1.4691235010395758,
-      "relative_stdev": 0.0075704767160983105
+      "max": 1.4637543099815957,
+      "median": 1.4145995719882194,
+      "min": 1.4054602119722404,
+      "relative_stdev": 0.010726892799453956
     }
   },
   "review_paths": [

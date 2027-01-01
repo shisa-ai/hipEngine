@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +44,59 @@ def test_frontend_tokenization_remains_available_during_a_device_tick(method, ar
     finally:
         driver.tick_release.set()
         service.close()
+
+
+def _waits_for_the_tick(service, driver, call):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(call)
+        assert not wait((running,), timeout=.2).done
+        driver.tick_release.set()
+        return running.result(2)
+
+
+@pytest.mark.parametrize('declared,safe,expected', [(None, True, True), (None, False, False), (False, True, False)])
+def test_a_thread_safe_tokenizer_is_enough_unless_the_model_says_otherwise(declared, safe, expected):
+    driver = _FrontendDriver()
+    driver.supports_thread_safe_tokenization = declared
+    driver.tokenizer = SimpleNamespace(thread_safe=safe)
+    service = EngineService(driver, command_timeout_seconds=3)
+    try:
+        service.submit_child(_request('prompt:4'))
+        assert driver.tick_entered.wait(2)
+        if expected:
+            assert service.tokenize('hello') == (5,)
+            assert not driver.tick_release.is_set()
+        else:
+            assert _waits_for_the_tick(service, driver, lambda: service.tokenize('hello')) == (5,)
+    finally:
+        driver.tick_release.set()
+        service.close()
+
+
+def test_a_prepared_model_answers_prepare_during_a_device_tick():
+    """Every request asks for it, twice, and waiting for a pass each time delays its first token."""
+
+    class Driver(_FrontendDriver):
+        def prepare(self, **kwargs):
+            return ('prepared', kwargs['max_sequence_length'])
+
+        def prepared_context(self, *, max_sequence_length):
+            return ('ready', max_sequence_length) if max_sequence_length <= 100 else None
+
+    driver = Driver()
+    service = EngineService(driver, command_timeout_seconds=3)
+    try:
+        service.submit_child(_request('prompt:4'))
+        assert driver.tick_entered.wait(2)
+        assert service.prepare(max_sequence_length=100) == ('ready', 100)
+        assert not driver.tick_release.is_set()
+        assert _waits_for_the_tick(
+            service, driver, lambda: service.prepare(max_sequence_length=101)) == ('prepared', 101)
+    finally:
+        driver.tick_release.set()
+        service.close()
+    with pytest.raises(EngineServiceClosed):
+        service.prepare(max_sequence_length=100)
 
 
 def test_handle_cancel_signals_intent_during_tick_before_driver_reclamation():
@@ -192,3 +246,53 @@ def test_a_full_queue_still_takes_a_cancellation_and_a_shutdown(waiting):
             service.close()
     assert driver.closed and not service._thread.is_alive()
     assert driver.submitted_prompt_groups == [('running:4',)]
+
+
+def test_text_stays_right_while_requests_start_are_cancelled_and_the_service_closes():
+    class Tokenizer:
+        thread_safe = True
+
+    class Driver(_FakeSoleDriver):
+        tokenizer = Tokenizer()
+
+        def tokenize(self, text):
+            return tuple(map(int, text.split()))
+
+        def count_tokens(self, text):
+            return len(text.split())
+
+        def detokenize(self, tokens, **_kwargs):
+            return ' '.join(map(str, tokens))
+
+    driver = Driver()
+    service = EngineService(driver, command_timeout_seconds=5)
+    stop, calls, wrong = threading.Event(), [0] * 6, []
+
+    def read(lane):
+        ids = tuple(range(lane, lane + 20))
+        text = ' '.join(map(str, ids))
+        while not stop.is_set():
+            try:
+                right = (service.tokenize(text) == ids and service.count_tokens(text) == 20
+                         and service.detokenize(ids) == text)
+            except EngineServiceClosed:
+                return 'closed'
+            if not right:
+                wrong.append(lane)
+            calls[lane] += 1
+        return 'stopped'
+
+    with ThreadPoolExecutor(6) as pool:
+        readers = [pool.submit(read, lane) for lane in range(6)]
+        try:
+            for _ in range(40):
+                handles = [service.submit_child(_request(f'prompt:{length}')) for length in (3, 500, 7)]
+                handles[1].cancel(reason='disconnect')
+            _wait_for(lambda: min(calls) > 20)
+            service.close()  # With requests in flight and all readers at work.
+            assert driver.closed
+            answers = [reader.result(10) for reader in readers]
+        finally:
+            stop.set()
+            service.close()
+    assert not wrong and answers == ['closed'] * 6

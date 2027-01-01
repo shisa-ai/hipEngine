@@ -12,7 +12,7 @@ import zlib
 import numpy as np
 
 from hipengine.chat.errors import ChatRequestError
-from hipengine.generation.prompt_images import PromptImage
+from hipengine.generation.prompt_images import PromptImage, PromptVideo
 from hipengine.server.structured_requests import _chat_media_placeholder_parts
 
 _IMAGE_MARKER = "<|vision_start|><|image_pad|><|vision_end|>"
@@ -294,9 +294,22 @@ def decode_image_data_url(value: Any, *, max_pixels: int, max_bytes: int) -> np.
 
 
 def split_chat_images(
-    messages: Sequence[Any], *, max_pixels: int, max_bytes: int,
+    messages: Sequence[Any], *, max_pixels: int, max_bytes: int, videos: bool = False,
 ) -> tuple[list[Any], tuple[PromptImage, ...]]:
-    """Take the images out of a conversation, leaving a typed placeholder where each one was."""
+    """Take the images out of a conversation, leaving a typed placeholder where each one was.
+
+    ``videos`` says whether the model reads ``video_frames`` parts too: a list of images of one size.
+    """
+
+    def decoded(url: Any) -> np.ndarray:
+        nonlocal budget
+        if isinstance(url, Mapping):
+            url = url.get("url")
+        pixels = decode_image_data_url(url, max_pixels=max_pixels, max_bytes=max_bytes)
+        budget -= pixels.size // 3
+        if budget < 0:
+            raise ValueError("the images of this request are too large together")
+        return pixels
 
     kept: list[Any] = []
     images: list[PromptImage] = []
@@ -311,18 +324,21 @@ def split_chat_images(
             kind = part.get("type") if isinstance(part, Mapping) else None
             if kind == "text" and isinstance(part.get("text"), str):
                 continue
-            if kind not in _IMAGE_PART_TYPES:
+            if kind not in _IMAGE_PART_TYPES and not (videos and kind == "video_frames"):
                 raise ChatRequestError(f"unsupported content part type {kind!r} beside an image", param=param)
-            url = part.get("image_url", part.get("image"))
-            if isinstance(url, Mapping):
-                url = url.get("url")
             try:
-                images.append(PromptImage(decode_image_data_url(url, max_pixels=max_pixels, max_bytes=max_bytes)))
+                if kind == "video_frames":
+                    frames = part.get("frames")
+                    if not isinstance(frames, list) or not frames:
+                        raise ValueError("video_frames needs a list of frames")
+                    pixels = [decoded(frame) for frame in frames]
+                    if any(frame.shape != pixels[0].shape for frame in pixels):
+                        raise ValueError("the frames of a video must have one size")
+                    images.append(PromptVideo(np.stack(pixels)))
+                else:
+                    images.append(PromptImage(decoded(part.get("image_url", part.get("image")))))
             except ValueError as exc:
                 raise ChatRequestError(str(exc), param=param) from exc
-            budget -= images[-1].pixels.size // 3
-            if budget < 0:
-                raise ChatRequestError("the images of this request are too large together", param=param)
         content = _chat_media_placeholder_parts(message)
         kept.append({**message, "content": content} if mapping else message.model_copy(update={"content": content}))
     return kept, tuple(images)
@@ -336,7 +352,7 @@ def without_image_placeholders(messages: Sequence[Any]) -> list[Any]:
         mapping = isinstance(message, Mapping)
         content = message.get("content") if mapping else message.content
         if isinstance(content, list):
-            content = [part for part in content if not isinstance(part, Mapping) or part.get("type") != "image"]
+            content = [part for part in content if not isinstance(part, Mapping) or part.get("type") not in ("image", "video")]
             message = {**message, "content": content} if mapping else message.model_copy(update={"content": content})
         kept.append(message)
     return kept

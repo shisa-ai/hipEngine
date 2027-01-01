@@ -1,6 +1,6 @@
 """Vision transformer kernels with FP16 WMMA operands. Every argument is a raw device pointer.
 
-Measured on gfx1151. The same source is built and registered for gfx1100, where it has not been measured yet.
+Measured on gfx1151 and gfx1100.
 """
 from __future__ import annotations
 
@@ -43,9 +43,13 @@ def vision_product(x, weight, y, rows, width, out, *, scale=1.0, add=False, runt
     _launch("product", (_P,) * 3 + (_I,) * 3 + (_F, _I), (x, weight, y, rows, width, out, scale, add), runtime, stream, arch)
 
 
-def vision_gated(x, gate, up, packed, rows, width, out, *, scale=1.0, runtime=None, stream=0, arch="gfx1151"):
-    """``silu(x @ gate.T) * (x @ up.T) * scale`` as an operand of :func:`vision_product`, all operands packed."""
-    _launch("gated", (_P,) * 4 + (_I,) * 3 + (_F,), (x, gate, up, packed, rows, width, out, scale), runtime, stream, arch)
+def vision_gated(x, gate, up, packed, rows, width, out, *, scale=1.0, gelu=False, runtime=None, stream=0, arch="gfx1151"):
+    """``act(x @ gate.T) * (x @ up.T) * scale`` as an operand of :func:`vision_product`, all operands packed.
+
+    ``act`` is SiLU, or exact tanh-approximate GELU when ``gelu`` is true.
+    """
+    _launch("gated", (_P,) * 4 + (_I,) * 3 + (_F, _I), (x, gate, up, packed, rows, width, out, scale, int(gelu)),
+            runtime, stream, arch)
 
 
 def attention_supports(dim):

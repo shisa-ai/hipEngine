@@ -1109,6 +1109,9 @@ def _embedding_records(
         ("Q5_K", "gguf_q5_k"),
         ("Q6_K", "gguf_q6_k"),
         ("Q8_0", "gguf_q8_0"),
+        ("IQ3_XXS", "gguf_iq3_xxs"),
+        ("IQ2_XXS", "gguf_iq2_xxs"),
+        ("IQ1_M", "gguf_iq1_m"),
     ):
         records.append(
             Qwen35GGUFOperationCoverage(

@@ -1,0 +1,83 @@
+{
+  "artifact": "benchmarks/results/2026-12-31-gfx1151-release/rates.json",
+  "artifact_key": "nemo-flash",
+  "benchmark": "release-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B",
+    "--output",
+    "/models/evals/release-014b/ar/nemo-flash.json",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "499e72122c70e90920b2c7d78524faa1bfacb5e8",
+  "family": "nemochonk_ternary",
+  "host": "gfx1151",
+  "id": "2026-12-31-gfx1151-release-nemo-flash",
+  "measured_at": "2026-12-31",
+  "model": "NemoChonk Flash 422B-A24B",
+  "notes": "",
+  "quant": "GGUF ternary (2.0 bpw)",
+  "refresh_paths": [
+    "hipengine/generation/nemochonk*",
+    "hipengine/chat/nemochonk*",
+    "hipengine/runtime/nemochonk*",
+    "hipengine/loading/nemochonk*",
+    "hipengine/kernels/**/*nemochonk*",
+    "hipengine/quant/nemochonk*",
+    "hipengine/kernels/hip_gfx1151/ternary_g128*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 16.147080347670016,
+      "median": 16.080080070781754,
+      "min": 15.98173670457141,
+      "relative_stdev": 0.003938708257895885
+    },
+    "prefill_tok_s": {
+      "max": 463.87129874157154,
+      "median": 445.2939323642836,
+      "min": 432.5614449681658,
+      "relative_stdev": 0.02535314939498213
+    },
+    "wall_s": {
+      "max": 9.192788952030241,
+      "median": 9.110320312029216,
+      "min": 9.031371497083455,
+      "relative_stdev": 0.006454987991207794
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

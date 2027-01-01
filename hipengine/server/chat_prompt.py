@@ -223,6 +223,7 @@ def _render_prepared_chat_prompt_for_request(
         try:
             messages, images = split_chat_images(
                 request.messages, max_pixels=max_pixels, max_bytes=max_bytes,
+                videos=bool(getattr(target, "reads_video_frames", False)),
             )
         except ChatRequestError as exc:
             raise OpenAIHTTPError(400, str(exc), code="invalid_request", param=exc.param) from exc

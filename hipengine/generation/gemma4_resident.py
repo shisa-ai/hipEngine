@@ -14,6 +14,8 @@ import numpy as np
 
 from hipengine.generation.batch_scheduler import GeneratedToken
 from hipengine.generation.finish import held_tokens
+from hipengine.generation.gemma4_multimodal import gemma4_image_input
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import GenerationOutput, GenerationStreamChunk
 from hipengine.generation.sampling import row_seed_for_index
 from hipengine.runtime.gemma4 import Gemma4Runner
@@ -26,7 +28,9 @@ class _Row:
     runner: Any = None
     frame: Any = None
     operation: Any = None
+    images: Any = None  # ``ImageRows``
     prefilled: int = 0
+    read: int = 0  # Of ``prefilled``: an image is read as a whole, so its tokens wait for its last one.
     speculative: bool = False
     published: int = 0
     decoded: int = 0
@@ -80,10 +84,9 @@ class Gemma4ResidentModelRunner:
             max_block=max(source.max_block, logits_rows),
             max_logits_rows=logits_rows,
             sliding_reserve=source.sliding_reserve,
-            # The resident verifier uses the registered row-exact fallback.
-            # Packing requests changes ownership/launch shape, not target math.
-            # Prompt prefill still uses the selected profile's variants.
-            verify_dense_exact=True,
+            # Packing requests changes ownership and launch shape, not target math: the profile says whether a check
+            # repeats one-token decode exactly or runs on the kernels for prompts.
+            verify_dense_exact=bool(getattr(self.generator, "verify_dense_exact", True)),
             prefill_attention_variants=source.prefill_attention_variants,
             decode_attention_variants=source.decode_attention_variants,
             exact_prefill_attention_variants=source.exact_prefill_attention_variants,
@@ -132,7 +135,9 @@ class Gemma4ResidentModelRunner:
             seed = (row_seed_for_index(request, index),)
             child = replace(request, prompts=(tuple(prompt),), row_seeds=seed,
                             cancellation_token=None, deadline_at=None)
-            self._rows[int(rid)] = _Row(child, tuple(prompt))
+            source = request.prompts[index]
+            self._rows[int(rid)] = _Row(child, tuple(prompt), images=(
+                None if prompt_images(source) is None else self.generator._image_rows(source, request)))
 
     def register_speculative_request(self, request_id, desired, *, static_eligibility=None):
         del desired, static_eligibility
@@ -191,8 +196,16 @@ class Gemma4ResidentModelRunner:
             if row.request.max_tokens == 0:
                 row.prefilled += len(tokens)
                 continue
-            logits = row.runner.forward(tokens)
             row.prefilled += len(tokens)
+            end = row.prefilled
+            if row.images is not None:
+                end = next((int(span.rows[0]) for span in row.images.images.spans
+                            if span.rows[0] < end <= span.rows[-1]), end)
+            if end <= row.read:
+                continue
+            with gemma4_image_input(row.runner, row.images, row.read, end - row.read):
+                logits = row.runner.forward(row.prompt_ids[row.read:end])
+            row.read = end
             if row.prefilled == len(row.prompt_ids):
                 self._advance(row, logits)
                 if row.operation.kind != "commit":

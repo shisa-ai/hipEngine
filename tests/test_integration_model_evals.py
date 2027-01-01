@@ -184,6 +184,7 @@ def test_a_run_reports_what_it_cost(service, tmp_path, monkeypatch, capsys):
     assert "output tokens/s" in capsys.readouterr().out
 
 
+@needs_bwrap
 def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
     service.answer = _answer_correctly
     assert _cli(service, tmp_path / "good") == 0
@@ -209,6 +210,7 @@ def test_show_puts_runs_side_by_side(service, tmp_path, capsys):
     assert model_evals.main(["show", str(tmp_path / "missing")]) == 2
 
 
+@needs_bwrap
 @pytest.mark.parametrize("status", [400, 500])
 def test_vision_is_left_out_only_when_nobody_asked_for_it(service, tmp_path, capsys, status):
     def text_only(body):

@@ -1340,3 +1340,71 @@ def test_empty_cache_shared_prefix_cohort_admits_one_representative_and_reuses_p
     assert blocks[2]["executed_prefill_tokens"] == 16
     assert blocks[1]["source"] == "checkpoint"
     assert observability["mode"] == "radix"
+
+
+class _PictureRunner(_ArenaRunner):
+    """What it reads at an image token is the image's row, and all it reads depends on its place."""
+
+    images = places = None
+    config = SimpleNamespace(hidden_size=1)
+
+    def reset(self):
+        super().reset()
+        self.images = self.places = None
+
+    def read_images(self, images, places):
+        assert self.position == 0
+        self.images, self.places = images, places
+
+    def prefill_append(self, tokens, **kwargs):
+        tokens, start = [int(token) for token in tokens], self.position
+        if self.images is not None:
+            for offset, rows in self.images.runs(start, len(tokens)):
+                tokens[offset:offset + len(rows)] = [int(value) for value in rows[:, 0]]
+            shift = int(self.places.max()) + 1 - self.places.shape[1]
+            tokens = [token + int(self.places[2, at] if at < self.places.shape[1] else at + shift)
+                      for at, token in enumerate(tokens, start)]
+        return super().prefill_append(tokens, **kwargs)
+
+
+@pytest.mark.parametrize("together", [False, True])
+def test_a_stored_beginning_is_that_of_the_same_picture_only(monkeypatch, together) -> None:
+    """Prompts whose tokens agree, with pictures that do not, one after another and as a group."""
+
+    from hipengine.generation.prompt_images import PromptImage
+    from hipengine.generation.registry import PreparedPromptInput
+
+    monkeypatch.setattr("tests.test_unit_qwen4exp_prefix_cache._ArenaRunner", _PictureRunner)
+    monkeypatch.setattr(_Tokenizer, "token_to_id", {"<|image_pad|>": 40, "<|video_pad|>": 41}, raising=False)
+    encoded = []
+
+    def prompt(generator, shade, question):
+        ids = [1] * 300 + [40] + [2] * 300 + generator.tokenizer.encode(question)
+        picture = PromptImage(np.full((320, 352, 3), shade, np.uint8))
+        ids, placed = generator.expand_prompt_images(ids, [picture])
+        return PreparedPromptInput("", ids, media=placed)
+
+    def answers(mode, together):
+        driver, generator = _serving_capacity(monkeypatch, prefix_cache=mode, chunk=256)
+        generator._vision_runner = SimpleNamespace(close=lambda: None, begin=lambda pixels, *, video, key: (
+            encoded.append(int(pixels[0, 0, 0])), SimpleNamespace(step=lambda: 0, features=SimpleNamespace(
+                embeddings=np.full((110, 1), pixels[0, 0, 0], np.float32))))[1])
+        prompts = [prompt(generator, shade, question)
+                   for shade, question in ((3, "what"), (7, "what"), (3, "where"), (3, "what"))]
+        try:
+            outputs = []
+            for group in ([prompts] if together else [[one] for one in prompts]):
+                outputs += driver.generate_detailed(GenerationRequest(
+                    prompts=tuple(group), max_tokens=3, temperature=0.0, top_p=1.0, ignore_eos=True))
+        finally:
+            driver.close()
+        return outputs
+
+    cold = [answers("off", False)[index] for index in range(4)]
+    encoded.clear()
+    warm = answers("radix", together)
+    assert [output.generated_token_ids for output in warm] == [output.generated_token_ids for output in cold]
+    assert cold[0].generated_token_ids != cold[1].generated_token_ids
+    reused = [output.telemetry.diagnostics["prefix_cache"]["reused_tokens"] for output in warm]
+    assert reused[0] == 0 and reused[1] <= 300 and max(reused[2:]) > 400
+    assert sorted(encoded) == [3, 7]  # The rows of a picture that was read a moment ago are kept.

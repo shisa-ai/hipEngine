@@ -21,7 +21,7 @@ def test_reset_uses_owner_choice_despite_opposing_process_input(monkeypatch, ena
         state=SimpleNamespace(zero=lambda: events.append("state")),
         runtime=SimpleNamespace(memset=lambda *args: events.append(("full", args))),
         attention_states=[attention], index_states=[],
-        _ple_hash_states={1: object()}, position=3,
+        _ple_hash_states={1: object()}, position=3, prompt_rope=None,
         _forget_pending_verify=lambda: events.append("pending"),
     )
     monkeypatch.setenv("HIPENGINE_QWEN4_EXP_BOUNDED_KV_RESET", "0" if enabled else "1")

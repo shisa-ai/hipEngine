@@ -29,6 +29,13 @@ def test_registry():
                                         backend='hip_gfx1100', quant=QWEN4_35B_A3B_QUANT)
 
 
+def test_narrow_products_only_use_registered_kernels():
+    from hipengine.generation.qwen4_dflash2 import narrow_products
+
+    assert narrow_products('hip_gfx1100') is None
+    assert narrow_products('hip_gfx1151') is not None
+
+
 def test_reset_and_restore_use_bounded_draft_context():
     draft = object.__new__(Qwen4DFlash2Draft)
     calls = []

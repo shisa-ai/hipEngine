@@ -1804,3 +1804,21 @@ def test_a_model_without_the_scratch_hook_is_not_a_failed_startup_check() -> Non
         assert service.prepare_request_scratch(max_prompt_tokens=64) is None
     finally:
         service.close()
+
+
+def test_a_script_that_fails_with_an_open_stream_ends() -> None:
+    """Python drops the stream after the driver thread has stopped, so nobody would answer its cancellation."""
+
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = """
+from tests.test_integration_generation_engine_service import EngineService, _FakeSoleDriver, _request
+stream = EngineService(_FakeSoleDriver()).stream_detailed(_request("a:500", max_tokens=500))
+for chunk in stream:
+    raise SystemError("while streaming")
+"""
+    done = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parents[1], capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 1 and "while streaming" in done.stderr

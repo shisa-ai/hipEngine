@@ -198,7 +198,8 @@ def test_every_policy_quant_has_a_registered_owner():
         policy = backend_package_capability(
             backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
         assert set(policy) == {"gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-                               "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs"}
+                               "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs",
+                               "gguf_iq2_xxs", "gguf_iq1_m"}
         for quant, entry in policy.items():
             assert is_registered(
                 KernelKey(backend, "linear", quant, entry["variant"])), backend

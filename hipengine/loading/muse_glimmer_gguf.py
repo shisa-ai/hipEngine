@@ -44,10 +44,19 @@ LAYOUT_GGUF_Q6_K_T16_QMICRO_PLANAR = "gguf_q6_k_t16_qmicro_planar_v1"
 #: Raw-layout quant keys this loader uploads. The runtime dispatch surface
 #: resolves GEMV/prefill owners per key; admission never consults this map.
 RAW_QUANT_KEYS: Mapping[str, str] = {
+    "Q3_K": "gguf_q3_k",
     "Q4_K": "gguf_q4_k",
     "Q5_K": "gguf_q5_k",
     "Q6_K": "gguf_q6_k",
     "Q8_0": "gguf_q8_0",
+    "IQ2_S": "gguf_iq2_s",
+    "IQ2_XS": "gguf_iq2_xs",
+    "IQ2_XXS": "gguf_iq2_xxs",
+    "IQ1_M": "gguf_iq1_m",
+    "IQ3_S": "gguf_iq3_s",
+    "IQ3_XXS": "gguf_iq3_xxs",
+    "IQ4_XS": "gguf_iq4_xs",
+    "IQ4_NL": "gguf_iq4_nl",
 }
 
 _LAYER_SUFFIXES = (

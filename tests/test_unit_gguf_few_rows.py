@@ -73,3 +73,15 @@ def test_what_has_no_such_kernel_takes_the_ordinary_way(launches):
     assert not _launch([(_weight("f32"), 1, 32)], 4)
     assert not launches
     assert not few.few_rows_enabled()
+
+
+@pytest.mark.parametrize("production", [True, False])
+def test_short_pieces_of_a_prompt_take_the_plans_kernels_for_few_rows(production) -> None:
+    from hipengine.runtime.qwen4_exp_runner import _small_piece
+
+    # Without wide products, so that no size takes the way of a small block.
+    owner = SimpleNamespace(verify_gr_decode_rows=production)
+    for rows in (17, 24, few.MOST_ROWS, few.MOST_ROWS + 1, 777):
+        with _small_piece(owner, rows):
+            assert few.few_rows_enabled() is (production and rows <= few.MOST_ROWS)
+        assert not few.few_rows_enabled()

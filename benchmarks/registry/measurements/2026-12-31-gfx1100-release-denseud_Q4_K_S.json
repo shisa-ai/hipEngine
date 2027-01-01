@@ -8,7 +8,7 @@
     "/models/gguf/Qwen3.8-27B-UD-Q4_K_S.gguf",
     "denseud_Q4_K_S.json"
   ],
-  "commit": "1cb4bd18016a143c2fbcebe118ce42d9974e24ef",
+  "commit": "1cd290564e2a35491c5214677988a18d18d59515",
   "family": "qwen38",
   "host": "gfx1100",
   "id": "2026-12-31-gfx1100-release-denseud_Q4_K_S",
@@ -26,22 +26,22 @@
   "release": "unreleased",
   "results": {
     "decode_tok_s": {
-      "max": 25.89096607898217,
-      "median": 25.85309487313423,
-      "min": 25.824422115046946,
-      "relative_stdev": 0.000880404371990053
+      "max": 25.90478307252279,
+      "median": 25.84916377692654,
+      "min": 25.813581683288817,
+      "relative_stdev": 0.0010057719872504159
     },
     "prefill_tok_s": {
-      "max": 715.131767654112,
-      "median": 713.9633994232508,
-      "min": 710.2832385289281,
-      "relative_stdev": 0.001996438094651473
+      "max": 716.4538156795528,
+      "median": 712.5199704366212,
+      "min": 708.1068997458925,
+      "relative_stdev": 0.0030836383621311754
     },
     "wall_s": {
-      "max": 5.673081528977491,
-      "median": 5.66914712000289,
-      "min": 5.660993291996419,
-      "relative_stdev": 0.0007585648621880784
+      "max": 5.676425639016088,
+      "median": 5.669480769516667,
+      "min": 5.659869625989813,
+      "relative_stdev": 0.0007576923210439151
     }
   },
   "review_paths": [

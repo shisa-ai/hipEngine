@@ -192,6 +192,9 @@ requested lines, run its self-check, and run
 - **No bylines:** no `Co-authored-by`, no agent attribution, no generated-by
   footers, no session URLs. Enforced by `scripts/check_commit_msg.py`
   (`python3 scripts/install_commit_msg_hook.py`).
+- **Rebased hashes:** run `python3 scripts/commit_refs.py install-hooks` once per
+  clone. After a rebase or amend it updates the hashes that benchmarks and docs
+  cite. Commit those edits before you push.
 - Never commit model weights, compiled `.so`/JIT caches, profiler dumps, raw
   logs, secrets, agent-runner folders (`.claude/`, `.codex/`, `.pi/`,
   `.multiloop/`) or vendored upstream repos.

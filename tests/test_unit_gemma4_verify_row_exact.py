@@ -60,3 +60,18 @@ def test_rows_carry_the_decode_step_variant_requests():
     got = without._row_decode_attention(geometry, 10, 2, 0)
     assert got.prefill_attention_variants == ("gemma4_staged",)
     assert got.decode_attention_variants is None
+
+
+@pytest.mark.parametrize("profile,exact", [("production", False), ("strict", True)])
+def test_the_shared_loop_checks_drafts_as_the_profile_says(monkeypatch, profile, exact):
+    from hipengine.generation import gemma4_resident as resident
+
+    made = []
+    monkeypatch.setattr(resident, "Gemma4Runner", lambda **given: made.append(given))
+    owner = object.__new__(resident.Gemma4ResidentModelRunner)
+    owner.generator = object.__new__(Gemma4GGUFGenerator)
+    owner.generator.execution_profile = profile
+    owner._new_runner(SimpleNamespace(
+        weights=None, capacity=64, max_block=16, sliding_reserve=0, prefill_attention_variants=None,
+        decode_attention_variants=None, exact_prefill_attention_variants=None), logits_rows=6)
+    assert made[0]["verify_dense_exact"] is exact

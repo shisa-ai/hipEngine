@@ -36,6 +36,19 @@ in every mode. A timing pass is not a quality certificate.
 4. **Change one mechanism.** Prefer replacing an algorithm (scalar → WMMA,
    sequential → chunked, many launches → one graph) over tuning one.
    Use the search procedure below for variants of that mechanism.
+
+   **Check register pressure before ranking kernel variants.** Compare the
+   compiled baseline and candidate on each target GPU across affected model
+   geometries and row counts, especially at dispatch boundaries. Record vector
+   and scalar register counts (VGPR/SGPR), shared memory (LDS) and private
+   scratch bytes. Check for fewer resident waves even with zero scratch. If
+   scratch grows, inspect the generated instructions for spills. Fewer registers
+   alone are not a win: extra loads or recomputation can cost more than they save.
+
+   Retained PM4 replay requires zero private scratch and no dynamic stack.
+   Check the [compiled kernels](../tests/test_gpu_few_row_kernels_fit_registers.py)
+   and confirm replay actually ran. The [Flash-Next mixer](../benchmarks/experiments/2026-12-30-qwen4-mixer-registers-k2560-usGKbI9E8zid.md)
+   spilled at two rows and above even though the smaller Qwen4 geometry fit.
 5. **Operator gate.** Check the kernel against the float64 reference within its
    precision class
    ([`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.1). Seconds, not hours.
@@ -171,6 +184,12 @@ Deeper references, read when the stage calls for it:
     --output-format csv -d /tmp/trace -- python3 <workload>
   ```
   Add `--hip-runtime-trace` to see graph launches, copies and host gaps.
+- **gfx1151 shares a power and thermal budget between CPU and GPU.** Two
+  kernels can tie in isolation but differ under sustained load if one path
+  needs more CPU work (for example, busy-waiting or submitting launches).
+  Compare warmed runs in alternating order with the same background load.
+  Check CPU use alongside GPU clocks, power and temperature where available.
+  Confirm the ranking end to end without the profiler, which adds CPU work.
 - **Host wrappers:** use the committed gfx1151 and W7900 wrappers for anything
   that ends up in `benchmarks/README.md`. Host, queue-policy and harness
   details are in

@@ -8,7 +8,7 @@
     "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
     "/tmp/gfx1100-ornith/release/q4.json"
   ],
-  "commit": "41b3f446723b1bab1bace1ffeaa976dd772e08c5",
+  "commit": "34c3a1bfa4a087dee27a685090ac1af98af668f3",
   "family": "qwen4",
   "host": "gfx1100",
   "id": "2026-12-20-gfx1100-release-q4",
@@ -23,7 +23,7 @@
     "hipengine/loading/qwen4*",
     "hipengine/kernels/**/*qwen4*"
   ],
-  "release": "unknown",
+  "release": "v0.10.0",
   "results": {
     "decode_tok_s": {
       "max": 98.4578467235341,

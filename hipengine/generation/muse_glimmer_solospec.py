@@ -7,7 +7,8 @@ adapter or the mask rows: the target alone picks every token.
 
 One pass is worth it only while its rows cost about one decode step. That is
 true of the INT8 verifier's 16-row tile, so this needs a profile that selects
-it. Sampled requests use the same verifier and draw from its logits.
+it. Sampled requests draw from its logits where the profile allows that, and are
+refused by name where it does not.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvid
 from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationRequest
 from hipengine.generation.sampling import row_sampling_state, select_token
-from hipengine.generation.speculative_controls import requested_controls
+from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.draft_policy import CopyDrafts
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -47,19 +48,14 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
         super().__init__(target_generator, config)
         if self.candidate_budget > _BLOCK - 2:
             raise ValueError(f"SoloSpec checks at most {_BLOCK - 2} tokens in a pass, got {self.candidate_budget}")
-        self._require_integer_verifier()
-
-    def _require_integer_verifier(self) -> str:
-        variant = getattr(self.target, "uniform_verify_variant", None)
-        if not variant:
+        if not getattr(self.target, "uniform_verify_variant", None):
             reason = getattr(self.target, "verify_fallback", None) or (
                 f"the {getattr(self.target, 'execution_profile', None)} profile on {self.target.backend} "
-                "checks drafts exactly; load with execution_profile='fast'")
+                "checks drafts exactly; load with execution_profile='production' or 'fast'")
             raise NotImplementedError(f"SoloSpec needs the INT8 verifier: {reason}")
-        return variant
-
-    def _integer_variant(self, request: GenerationRequest) -> str:
-        return self._require_integer_verifier()
+        self._draws = bool(getattr(self.target, "sampled_verify_variant", None))
+        if not self._draws:
+            self.controls = ControlSupport(self._finish_controls)
 
     def _ensure_adapter(self, session: Any) -> Any:
         adapter = session.draft_adapter
@@ -90,7 +86,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
             "streaming_compatible": True,
             "candidate_budget": self.candidate_budget,
             "adaptive_depth": False,
-            "exactness_mode": "uniform_int8",
+            "exactness_mode": "uniform_int8" if self._draws else "uniform_int8_greedy",
             "execution_path": MUSE_GLIMMER_SOLOSPEC_EXECUTION_PATH,
             "sampling": "target_draws",
             **self.controls.as_capabilities(),
@@ -101,7 +97,7 @@ class MuseGlimmerSoloSpecTextProvider(MuseGlimmerDFlashTextProvider):
         adapter = self._ensure_adapter(session)
         mask, before, launches = adapter.mask_token_id, replace(self.counters), session.verify_launches.copy()
         stop_ids = self.target.stop_ids(request)
-        processed = any(c not in self._finish_controls for c in requested_controls(request))
+        processed = self._processed(request)
         state = row_sampling_state(request, prompt_ids) if processed else None
         sampler_mode = "greedy"
 

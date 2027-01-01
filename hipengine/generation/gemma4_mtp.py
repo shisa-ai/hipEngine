@@ -56,6 +56,8 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.generation.gemma4_multimodal import gemma4_image_input
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.gemma4_gguf import gemma4_token_logprob
@@ -322,7 +324,11 @@ class Gemma4MTPTextProvider:
                 operation = steps.send(result)
             except StopIteration as done:
                 return done.value
-            result = self.execute_operation(operation)
+            images = None
+            if operation.kind == "prefill" and prompt_images(prompt) is not None:
+                images = self.target_generator._image_rows(prompt, request)
+            with gemma4_image_input(runner, images, 0, len(operation.tokens)):
+                result = self.execute_operation(operation)
 
     def execute_operation(self, operation: Gemma4MTPOperation):
         """Execute a singleton operation; the resident owner packs device work."""

@@ -10,10 +10,10 @@ image: one that lies inside a reused prefix is never encoded again, and
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -31,24 +31,31 @@ class PromptImage:
     """One decoded image, as [height, width, RGB] bytes. It keeps its own copy of them."""
 
     pixels: np.ndarray = field(repr=False)
+    _axes: ClassVar[tuple[str, ...]] = ("height", "width")
 
     def __post_init__(self) -> None:
         pixels = np.asarray(self.pixels)
-        if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 3 or not pixels.size:
-            raise ValueError("a prompt image must be a non-empty [height, width, 3] uint8 array")
+        if pixels.dtype != np.uint8 or pixels.ndim != len(self._axes) + 1 or pixels.shape[-1] != 3 or not pixels.size:
+            raise ValueError(f"a prompt image must be a non-empty [{', '.join(self._axes)}, 3] uint8 array")
         object.__setattr__(self, "pixels", _own(pixels))
 
     @property
     def size(self) -> tuple[int, int]:
         """(height, width)"""
 
-        return self.pixels.shape[0], self.pixels.shape[1]
+        return self.pixels.shape[-3], self.pixels.shape[-2]
 
     @cached_property
     def tag(self) -> int:
         """Names the content, so that stored prefixes of different images never match."""
 
         return visual_content_tags((self.pixels,))[0]
+
+
+class PromptVideo(PromptImage):
+    """The frames of one video, as [frames, height, width, RGB] bytes. Only for a model that ``reads_video_frames``."""
+
+    _axes = ("frames", "height", "width")
 
 
 @dataclass(frozen=True, eq=False)
@@ -148,7 +155,7 @@ class ImageRows:
     def __init__(
         self,
         images: PromptImages,
-        encode: Callable[[PromptImage], np.ndarray],
+        encode: Callable[[PromptImage], np.ndarray | Generator[int, None, np.ndarray]],
         width: int,
         recent: RecentImages | None = None,
     ) -> None:
@@ -165,13 +172,22 @@ class ImageRows:
     def load(self, first: int, count: int) -> None:
         """Encode what positions ``first : first + count`` need, and drop what lies before them."""
 
+        for _ in self.loading(first, count):
+            pass
+
+    def loading(self, first: int, count: int) -> Iterator[int]:
+        """``load`` step by step, where ``encode`` is a generator: yields how many it says are left after each."""
+
         for index, span in enumerate(self.images.spans):
             if span.end <= first:
                 self._ready.pop(index, None)
             elif span.start < first + count and index not in self._ready:
                 rows = self._recent.get(span.image)
                 if rows is None:
-                    rows = np.asarray(self._encode(span.image), dtype=np.float32)
+                    rows = self._encode(span.image)
+                    if isinstance(rows, Generator):
+                        rows = yield from rows
+                    rows = np.asarray(rows, dtype=np.float32)
                     expected = (len(span.rows), self._width)
                     if rows.shape != expected or not np.isfinite(rows).all():
                         raise ValueError(
@@ -197,5 +213,5 @@ class ImageRows:
 
 
 __all__ = [
-    "ImageRows", "ImageSpan", "PromptImage", "PromptImages", "RecentImages", "place_images", "prompt_images",
+    "ImageRows", "ImageSpan", "PromptImage", "PromptImages", "PromptVideo", "RecentImages", "place_images", "prompt_images",
 ]

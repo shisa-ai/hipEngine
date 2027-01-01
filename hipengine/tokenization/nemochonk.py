@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 import regex
 
@@ -67,6 +67,9 @@ class TekkenStreamDecoder:
 @dataclass
 class TekkenTokenizer:
     """Byte-level BPE tokenizer loaded from a checkpoint ``tekken.json``."""
+
+    #: Using it changes nothing in it, so a server may while the engine is busy.
+    thread_safe: ClassVar[bool] = True
 
     pattern: str
     vocab_size: int

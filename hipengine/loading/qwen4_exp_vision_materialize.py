@@ -26,7 +26,7 @@ from hipengine.loading.qwen4_exp_materialize import (
 from hipengine.loading.qwen4_exp_vision_gguf import Qwen4ExpVisionConfig, Qwen4ExpVisionMap
 from hipengine.loading.safetensors import TensorInfo
 
-QWEN4_EXP_VISION_MAX_PATCH_TOKENS = 256
+QWEN4_EXP_VISION_MAX_PATCH_TOKENS = 8192  # 1,920 x 1,088 pixels and a little more, which become 2,048 tokens.
 _VISION_SLOT_ALIGNMENT = 256
 
 
@@ -62,12 +62,16 @@ class Qwen4ExpVisionResidentWeights:
         self.closed = True
 
 
-def qwen4_exp_vision_scratch_sizes(max_patch_tokens: int = QWEN4_EXP_VISION_MAX_PATCH_TOKENS) -> dict[str, int]:
+def qwen4_exp_vision_scratch_sizes(
+    max_patch_tokens: int = QWEN4_EXP_VISION_MAX_PATCH_TOKENS, *, output_size: int,
+) -> dict[str, int]:
     """Device scratch bytes allocated once by ``Qwen4ExpVisionRunner``.
 
     The runner allocates this scratch at construction, independent of image
     size; peak scratch is therefore fixed for a given ``max_patch_tokens``.
     """
+
+    from hipengine.kernels.hip_gfx1151.vision.hy4_vision import attention_scratch_bytes  # The kernels import this package.
 
     rows = int(max_patch_tokens)
     if rows <= 0 or rows % 4:
@@ -90,14 +94,26 @@ def qwen4_exp_vision_scratch_sizes(max_patch_tokens: int = QWEN4_EXP_VISION_MAX_
         "pos_w": rows * i32,
         "merge_input": rows * hidden * f32,
         "merge_hidden": merged * 4 * hidden * f32,
-        "merge_output": merged * 2_560 * f32,
+        "merge_output": merged * int(output_size) * f32,
+        # Rotated queries, keys and values, and what the attention packs of them.
+        "turned": rows * 3 * hidden * f32,
+        "packed_heads": attention_scratch_bytes(rows, 16, 72),
+        # The operands of a product in half precision: rows, and the largest matrix, packed from BF16.
+        "operand": max(rows * intermediate, merged * 4 * hidden) * 2,
+        "matrix": 4 * hidden * max(4 * hidden, int(output_size)) * 2,
+        # Patch embedding weights (sum, and each temporal frame's weight), position table and bias.
+        "patch_weight_sum": hidden * (3 * 16 * 16) * 2,
+        "patch_weight0": hidden * (3 * 16 * 16) * 2,
+        "patch_weight1": hidden * (3 * 16 * 16) * 2,
+        "position": 2304 * hidden * f32,
+        "patch_bias": hidden * f32,
     }
 
 
 def qwen4_exp_vision_scratch_bytes(
-    max_patch_tokens: int = QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+    max_patch_tokens: int = QWEN4_EXP_VISION_MAX_PATCH_TOKENS, *, output_size: int,
 ) -> int:
-    return sum(qwen4_exp_vision_scratch_sizes(max_patch_tokens).values())
+    return sum(qwen4_exp_vision_scratch_sizes(max_patch_tokens, output_size=output_size).values())
 
 
 def _vision_layer_groups(
@@ -144,7 +160,7 @@ def qwen4_exp_vision_streaming_device_bytes(
     )
     total = 2 * layer_arena + nonlayer
     if include_scratch:
-        total += qwen4_exp_vision_scratch_bytes(max_patch_tokens)
+        total += qwen4_exp_vision_scratch_bytes(max_patch_tokens, output_size=plan.config.output_size)
     return total
 
 
@@ -156,7 +172,7 @@ def qwen4_exp_vision_resident_device_bytes(
 ) -> int:
     total = int(plan.device_weight_bytes)
     if include_scratch:
-        total += qwen4_exp_vision_scratch_bytes(max_patch_tokens)
+        total += qwen4_exp_vision_scratch_bytes(max_patch_tokens, output_size=plan.config.output_size)
     return total
 
 

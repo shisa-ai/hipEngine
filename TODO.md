@@ -28,6 +28,26 @@ branch and worktree, its own measurements and its own end. Only one of them uses
    - Done when: no shorter prompt takes longer than a 384-token one.
 6. [ ] **Longer quality runs** — more texts, longer contexts and more model families, overnight. Includes a decision: whether `quality-gate-long-history-v1.jsonl` joins the default run. Without it the gate hardly tests prompt kernels that start at 128 tokens or more: with and without Loom, 46 of 52 Qwen4 texts scored exactly the same. It doubles the run time.
 
+## After the 2026 year-end release
+
+From the Qwen4 and drafting work of December 2026, on gfx1151. Gains are projections from kernel traces unless marked as measured.
+
+- [ ] **First token under load: the rest of the gap** — Qwen4-35B with drafts at 8 requests: edits 0.85 s against Gufo's 0.58, code 0.30 against 0.15 (measured). What is left is the pass that runs when a request arrives (0.32 s for edits), its own prompt (0.37 s) and others' prompts (0.17 s). Measure mixed, tool and agent-session traffic before more scheduling work: reading several prompts per turn brought [nothing](benchmarks/experiments/2026-12-31-qwen4-several-prompts-per-turn-zopxrP2350Nz.md).
+- [ ] **Qwen4 prompts: router and mixers** — about 9 and 12 ms of an 852-token prompt behind Gufo's `DenseF16GEMMKernel<64, 64>` + `RouterTopKKernel` and `W8A8BlockedWmmaGEMMKernel` + `HcCombine*`.
+- [ ] **Shorter DFlash2 blocks** — run a block with as many positions as drafts are wanted. Expected: 1% for one request, 3–4% at 4 to 8.
+- [ ] **Q4_K drafter products** — of 8 to 32 rows, in place of BF16, Q8_0 and the Q4_K tiles for many rows. A DFlash2 pass for four requests takes 5.9 ms and Gufo's 2.4, of a round of 65 (measured), so about 5% for code at 4 requests. See Gufo's `d2::k_gemv_q4k` and [where our time goes](benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/README.md).
+- [ ] **Target checks of 16 to 24 rows** — 49 and 61 ms against about 43 to 47 in Gufo for 17 rows, the largest part of the gap for code at 4 requests (measured).
+- [ ] **Resumed prefixes without draft rows** — a drafting request that resumes from the prefix of a plain one lacks its draft rows. Find out what alternating sessions lose. And an exact repeat of a prompt is read again when it drafts, on Qwen4 1.24 s against 0.28 s without drafts at 3,074 tokens (measured): keep the first token and what the drafter needs with the stored prompt.
+- [ ] **Sampled requests side by side** — choose between sampling per row on the GPU and the shared shortlist.
+- [ ] **One drafting rule for all models** — one adaptive rule and a choice of drafter per request, instead of defaults per model. See [DRAFTING.md](docs/reference/DRAFTING.md).
+- [ ] **Comparison matrix** — add Loom, llama.cpp, 16 requests and sampling to the [Qwen4-35B matrix](benchmarks/results/2026-12-31-qwen4-35b-gufo-matrix/README.md), and coding-agent sessions beside Gufo.
+- [ ] **Release rates of Laguna and Maple on gfx1151** — left out of the refresh of 2026-12-31, so their published rates are those of v0.13.0. Laguna has read drafted prompts and long histories in new ways since. `ONLY="laguna|maple"` with the scripts of that refresh, about 35 minutes.
+- [ ] **NemoChonk Nano drafts cost about 0.5 ms more each than in v0.13.0 on gfx1151** — the 24-token bench fell from 70.7 to 68.2 tok/s with the same drafts accepted, in two runs; plain decoding is unchanged. Look at what changed in `hipengine/generation/nemochonk.py` since `f38178a37`, first at the shared drafting loop (`9490b95e9`) and the probabilities it reads. [Data](benchmarks/results/2026-12-31-gfx1151-mtp/README.md).
+- [ ] **Visual benchmark** — one for all models that read images, with drafts on and off. So far only drawings, rendered text and a drawn web page were checked. Screenshots (text, layout, controls), dense documents (character and word errors), Japanese and other scripts, tables (cells, rows, valid JSON), charts, photographs, several images (which is which), small text and unusual shapes. For Gemma 4, whether larger budgets than the default of 280 tokens per image read documents better.
+- [ ] **Images: what is missing** — the first image loads the encoder, which takes 23 s on NemoChonk Flash, 6 on Nano and 1 on Qwen4-35B (measured); load it at the start if there is room. Muse Glimmer's encoder takes about 4 to 10 s per image, and its `logprobs` end in a 500. Inkling 2 Mini's GGUF takes no images. Flash-Next's images need a check with its own vision file. Two requests with new full HD images at once are encoded one after the other: four take 2.1 to 7.8 s to their first tokens, beside four texts.
+- [ ] **GPU idle gaps** — how often a pass finds its recording, and the idle time between launches where it does not.
+- [ ] **Review backlog of 2026-12-30** — long concurrent 27B prompts; PARO checks deeper than four rows.
+
 ## After v0.13.0
 
 - [ ] **NemoChonk Nano's loss in Japanese** — production is 0.011 ± 0.007 nats/token worse than `strict` on the quality gate's Japanese texts. Small, within the limit of 0.02, but more than rounding. Find which FP16 or fused route causes it. See [MODEL-NEMOCHONK.md](docs/model-cards/MODEL-NEMOCHONK.md).

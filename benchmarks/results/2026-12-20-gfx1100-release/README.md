@@ -93,8 +93,8 @@ PYTHONPATH=. python3 /tmp/w7900.py dense /models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf
 PYTHONPATH=. python3 /tmp/w7900.py ornith /models/gguf/Ornith-1.5-35B-Q4_K_M.gguf /tmp/ornith-mtp.json --mtp
 ```
 
-The recorded revisions `41b3f44672` and `34c3a1bfa4` have identical engine
-code before and after the rebase. `4f09d3ca45` changes the gfx1100 MoE GGUF
+Rows at `34c3a1bfa4` include some measured at `41b3f44672`, which had identical
+engine code before a rebase and was never published. `4f09d3ca45` changes the gfx1100 MoE GGUF
 prefill policy. All published Qwen3.6 GGUF and Ornith timings use that revision.
 Where present, `logits` records an earlier untimed prefill check of the target.
 Other rows are throughput measurements only. Peak allocation is the engine

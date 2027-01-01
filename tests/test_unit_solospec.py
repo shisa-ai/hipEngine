@@ -62,3 +62,24 @@ def test_padding_keeps_the_chain_and_never_grows_it():
     assert plan == Proposal((1, 4, 99, 99), (-1, 0, 0, 0), 2)
     with pytest.raises(ValueError):
         padded(plan, 3, 99)
+
+
+@pytest.mark.parametrize('greedy,sampled', [(True, True), (True, False), (False, False)])
+def test_the_profile_decides_which_requests_it_drafts(greedy, sampled):
+    from types import SimpleNamespace as NS
+
+    from hipengine.generation.muse_glimmer_solospec import MuseGlimmerSoloSpecTextProvider
+    from hipengine.speculative.registry import SpeculativeProviderConfig
+
+    target = NS(backend='hip_gfx1100', execution_profile='production', model_path='unused',
+                uniform_verify_variant='int8' if greedy else None, sampled_verify_variant='int8' if sampled else None)
+    config = SpeculativeProviderConfig('solospec', 'unused', 6)
+    if not greedy:
+        with pytest.raises(NotImplementedError, match="INT8 verifier.*'production' or 'fast'"):
+            MuseGlimmerSoloSpecTextProvider(target, config)
+        return
+    published = MuseGlimmerSoloSpecTextProvider(target, config).capabilities()
+    assert ('temperature' in published['supported_sampling_fields']) == sampled
+    assert 'stop_token_ids' in published['supported_sampling_fields']
+    assert published['processed_target_verification'] == sampled
+    assert published['exactness_mode'] == ('uniform_int8' if sampled else 'uniform_int8_greedy')

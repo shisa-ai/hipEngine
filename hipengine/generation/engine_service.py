@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 from collections import Counter, deque
 from collections.abc import Mapping
@@ -350,11 +351,15 @@ class EngineService:
         )
         # This adapter capability promises these methods use only initialized,
         # immutable CPU tokenizer state, not model/device/session ownership.
-        self._frontend_controls = (
-            {name: getattr(driver, name) for name in ("tokenize", "count_tokens", "detokenize")}
-            if getattr(driver, "supports_thread_safe_tokenization", False)
-            else {}
-        )
+        # Unless the model says so itself, it follows from its tokenizer. Without
+        # it each call of a new request waits for the pass that runs.
+        safe = getattr(driver, "supports_thread_safe_tokenization", None)
+        if safe is None:
+            safe = getattr(getattr(driver, "tokenizer", None), "thread_safe", False) is True
+        self._frontend_controls = {
+            name: method for name in ("tokenize", "count_tokens", "detokenize")
+            if callable(method := getattr(driver, name, None))
+        } if safe else {}
         self._canonical_token_events = bool(
             getattr(driver, "canonical_token_events", True)
         )
@@ -678,6 +683,8 @@ class EngineService:
         return tuple(EngineServiceHandle(self, state) for state in states)
 
     def cancel(self, service_request_id: int, *, reason: str = "cancel") -> bool:
+        if sys.is_finalizing():
+            return False  # A stream that is dropped as Python exits: the driver, a daemon thread, runs no more.
         # Publish intent immediately; only the driver may reclaim or complete a
         # row. Runtime checkpoints can observe intent while poll is still busy.
         state = self._states_by_service_id.get(int(service_request_id))
@@ -791,6 +798,16 @@ class EngineService:
                         handles[choice_index].cancel(reason="disconnect")
 
     def prepare(self, **kwargs: Any) -> Any:
+        # Every request asks. A model that has nothing left to prepare answers in the caller's thread, so that
+        # nobody waits for the pass that runs.
+        ready = getattr(self._driver, "prepared_context", None)
+        if callable(ready):
+            with self._lifecycle_lock:
+                if self._stopped:
+                    raise self._closed_service_error()
+            prepared = ready(**kwargs)
+            if prepared is not None:
+                return prepared
         return self._control("prepare", **kwargs)
 
     def prepare_request_scratch(self, **kwargs: Any) -> Any:

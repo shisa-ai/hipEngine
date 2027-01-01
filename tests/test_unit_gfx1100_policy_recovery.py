@@ -16,7 +16,7 @@ def test_gfx1100_keeps_the_fixed_mtp_depth_and_staged_moe_verification():
     assert backend_package_capability("hip_gfx1100", "GGUF_MTP_CONFIDENT_EXTRA_DRAFTS") == 0
     assert backend_package_capability("hip_gfx1151", "GGUF_MTP_CONFIDENT_EXTRA_DRAFTS") == 2
     assert backend_package_capability("hip_gfx1100", "GGUF_MOE_STAGE_VERIFY_ROWS") is True
-    assert backend_package_capability("hip_gfx1100", "GGUF_MOE_VERIFY_BULK_ATTENTION") is False
+    assert backend_package_capability("hip_gfx1100", "GGUF_MOE_VERIFY_BULK_ATTENTION") is True
     assert backend_package_capability("hip_gfx1151", "GGUF_MOE_VERIFY_BULK_ATTENTION") is True
 
     config = SimpleNamespace(is_moe=True, head_count=16, head_count_kv=2, key_length=256)
@@ -25,7 +25,7 @@ def test_gfx1100_keeps_the_fixed_mtp_depth_and_staged_moe_verification():
         scratch=SimpleNamespace(max_positions=4096, block_size=256),
         runner=SimpleNamespace(weights=SimpleNamespace(config=config)),
     )
-    assert native_target_attention_mode(session, rows=3) == "native"
+    assert native_target_attention_mode(session, rows=3) == "bulk"
 
 
 def test_gfx1100_publishes_measured_shared_check_costs():

@@ -437,12 +437,12 @@ class _MuseSession:
         tap_sink(np.zeros((len(ids), 1)), 0)
         return target_scores(self.history), None
 
-    def verify_with_taps(self, ids, layers):
+    def verify_with_taps(self, ids, layers, *, tap_destination=None):
         rows = target_rows(self.history, ids)
         self.history = np.concatenate([self.history, np.asarray(ids, dtype=np.int64)])
         return np.asarray(rows), np.zeros((len(ids), 1))
 
-    def verify_greedy_with_taps(self, ids, layers, tap_destination=None):
+    def verify_greedy_with_taps(self, ids, layers, *, tap_destination=None):
         rows, taps = self.verify_with_taps(ids, layers)
         return rows.argmax(axis=1), taps
 
@@ -530,7 +530,7 @@ def muse_solospec(monkeypatch, tmp_path):
     session = Session()
     generator = _bare("muse_glimmer_gguf", "MuseGlimmerGGUFGenerator", tokenizer=Tokenizer(), backend="hip_gfx1151",
                       _lock=threading.RLock(), _closed=False, max_prompt_tokens=512, context_length=512,
-                      uniform_verify_variant="int8", _reuse=NS(mode="off"),
+                      uniform_verify_variant="int8", sampled_verify_variant="int8", _reuse=NS(mode="off"),
                       _ensure_session=lambda: session, prefix_reuse_start=lambda *_: 0)
     provider = MuseGlimmerSoloSpecTextProvider(generator, SpeculativeProviderConfig("solospec", "unused", BUDGET))
     generator._speculative_provider = provider

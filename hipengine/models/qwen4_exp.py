@@ -266,7 +266,7 @@ class Qwen4ExpGGUFModel:
                 return False
             return True
 
-        return discover_qwen4_exp_mtp_sidecar(model_path, accept=fits, folders=("mtp", "dflash"))
+        return discover_qwen4_exp_mtp_sidecar(model_path, accept=fits, folders=("mtp", "dflash"), largest=True)
 
     def prefers_block_draft(self, backend: str) -> bool:
         """Whether DFlash2 comes before the MTP head where both files exist."""
