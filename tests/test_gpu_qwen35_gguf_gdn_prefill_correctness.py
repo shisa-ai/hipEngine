@@ -34,9 +34,8 @@ Coverage:
   all three paths vs CPU oracle.
 * Segment-boundary cases: 255, 256, 257 tokens.
 
-The end-to-end qwen35moe 512/128 KL/top-1 gate against the legacy row-GEMV
-reference is exercised by ``scripts/qwen35_gguf_gdn_correctness_probe.py``
-(see WORKLOG); pytest stays scoped to kernel-level synthetic correctness.
+The historical qwen35moe 512/128 comparison with the row-GEMV reference
+measured drift. These tests cover kernel-level synthetic correctness.
 """
 
 from __future__ import annotations

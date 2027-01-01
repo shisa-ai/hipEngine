@@ -294,10 +294,8 @@ def test_target_attention_matches_grouped_reference_with_relative_bias_and_sink(
                 replay.append((pos, (q, k, v, bias, sink), out))
             np.testing.assert_array_equal(out.view(np.uint32), original.view(np.uint32))
             np.testing.assert_allclose(out, ref, rtol=5e-6, atol=1e-6)
-            np.testing.assert_array_equal(out.argmax(axis=-1), ref.argmax(axis=-1))
-            rp = np.exp(ref - ref.max(axis=-1, keepdims=True)); rp /= rp.sum(axis=-1, keepdims=True)
-            gp = np.exp(out.astype(np.float64) - out.max(axis=-1, keepdims=True)); gp /= gp.sum(axis=-1, keepdims=True)
-            assert np.max(np.sum(rp * (np.log(rp) - np.log(gp)), axis=-1)) <= 0.05
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(out, ref, bound=1e-5)
         if capacity >= 16:
             assert {16, 17, capacity} <= set(split_rows)
         else:

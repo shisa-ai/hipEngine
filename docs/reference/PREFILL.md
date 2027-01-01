@@ -625,17 +625,17 @@ Required checks:
    - grouped MoE output,
    - full layer hidden output.
 3. Full 40-layer fixture gate on `fixtures/qwen35_paro/parent_512_32_seed1234.json`:
-   greedy generated IDs match the serial resident path, with KL ≤ 0.05 and
-   top-1 agreement ≥ 90% on logits at each sampled position.
+   greedy generated IDs match the serial resident path for this exact test.
+   Report sampled divergence separately.
 4. Chunk-equivalence sweep: for non-zero
    `PrefillConfig.{linear_chunk_size, full_attn_query_chunk_size,
    full_attn_post_chunk_size, full_attn_rope_chunk_size}` values, final hidden
    row and KV cache contents match the single-chunk run within the stage-probe
-   tolerance, and generated decode IDs/logits satisfy the same KL/top-1 gate.
+   tolerance. Report cross-split output drift separately.
 5. `rocprofv3 --kernel-trace` proves native full-attn prefill and grouped MoE
    kernels ran, with expected names and plausible durations.
 6. `LLM.generate`/`Qwen35ParoOneTokenGenerator` uses `prefill_native(...)` by
-   default and satisfies the fixture ID/KL/top-1 gate above.
+   default. Verify that dispatch and apply [the production gate](../EXECUTION-PROFILES.md).
 
 Retained artifact target:
 
@@ -915,8 +915,8 @@ AOTriton as the perf oracle is what makes a later native port tractable.
   PyTorch's bundled copy.
 - Correctness gate: re-run `scripts/qwen35_native_prefill_fixture_gate.py` on
   `fixtures/qwen35_paro/parent_512_32_seed1234.json` and the 4K repeated-token
-  diagnostic; require `passed=true`, `max_kl <= 0.05`, top-1 ≥ 90 %, and
-  generated IDs equal to the serial path with the AOTriton variant active.
+  diagnostic; verify the AOTriton route and preserve generated-ID equality
+  with the serial path for the exact comparison. Apply the [operator gate](../EXECUTION-PROFILES.md).
 - Perf gate: 512/128 median prefill_tok_s ≥ current best (2039), 4K/128 ≥ 1500
   before a row is retained; target band 4K/128 ≥ 1700 after one round of
   threshold tuning.

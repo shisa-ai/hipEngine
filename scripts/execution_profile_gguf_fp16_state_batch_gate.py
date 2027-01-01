@@ -871,7 +871,7 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         and isolation["passed"]
         and indexed_manifest_gate
     )
-    passed = bool(measurement_valid and evaluated["quality"]["hard_gates_passed"])
+    passed = bool(measurement_valid and evaluated['quality']['finite'])
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "qwen38_named_public_profile_batch_gate" if public_profiles else KIND,

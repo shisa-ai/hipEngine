@@ -33,6 +33,16 @@ reclaims the backend on session close. Instantiating the generic wrapper is not
 an alternative spelling for this existing path; its runner-view interface must
 be integrated and tested before replacing production calls.
 
+## What the INT8 evidence records prove
+
+`DenseKVArtifactQualification` and `DMSCodecQualification` describe a storage
+measurement. They check its source and artifact, the absence of a BF16 mirror
+or dense shadow, and valid ranges for the recorded drift (finite nonnegative
+KL, top-1 agreement in `[0, 1]`). The values do not select a route or qualify
+model quality. For promotion use [the profile checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+The DMS campaign evaluator preserves G0/G1/G2 readings for historical comparison;
+its `capture_valid` field checks coverage and finiteness separately.
+
 ## Two public selections, one configuration source
 
 `configure_dms` records one canonical generator sidecar path for either public

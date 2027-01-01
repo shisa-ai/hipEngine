@@ -7,7 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -258,7 +258,7 @@ def test_pair_reuse_matches_retained_f32_bits_at_boundaries(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_pair_reuse_passes_cpu_kl_top1_gate() -> None:
+def test_pair_reuse_matches_each_cpu_product() -> None:
     candidate = _candidate()
     rng = np.random.default_rng(20260731)
     rows, in_features = 10, 1024
@@ -293,9 +293,5 @@ def test_pair_reuse_passes_cpu_kl_top1_gate() -> None:
         gguf_quant_gemv(x_f32, weights[2], GGMLQuantizationType.Q6_K),
         gguf_quant_gemv(x_f32, weights[3], GGMLQuantizationType.Q5_K),
     )
-    result = evaluate_logits(
-        np.concatenate(reference, axis=1),
-        np.concatenate(actual, axis=1),
-    )
-    assert result.kl_mean <= 0.05
-    assert result.top1_agreement >= 0.90
+    for got, expected in zip(actual, reference, strict=True):
+        assert_operator_error(got, expected, bound=1e-5)

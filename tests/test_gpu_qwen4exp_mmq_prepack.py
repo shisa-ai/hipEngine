@@ -130,15 +130,8 @@ def test_exact_prepacked(rows,k,n,risk_threshold):
         if k <= 512:
             reference = gguf_q8_0_gemv(x,w)
             actual = results[-1][1]
-            def probabilities(values):
-                values = values.astype(np.float64)
-                exps = np.exp(values - values.max(axis=1,keepdims=True))
-                return exps / exps.sum(axis=1,keepdims=True)
-            expected_p, actual_p = probabilities(reference), probabilities(actual)
-            kl = np.sum(expected_p * (np.log(np.maximum(expected_p,1e-30))
-                        - np.log(np.maximum(actual_p,1e-30))),axis=1)
-            assert float(np.mean(kl)) <= .05
-            assert float(np.mean(reference.argmax(1) == actual.argmax(1))) >= .9
+            from tests._quantized_operator import assert_operator_error
+            assert_operator_error(actual, reference, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr,runtime=runtime)

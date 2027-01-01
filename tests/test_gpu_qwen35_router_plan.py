@@ -684,9 +684,8 @@ def test_router_warp_reduce_matches_exact_parent_within_gate(
     This variant is deliberately NOT bit-identical to the exact parent: the
     reduction order changes from a 256-thread LDS tree to a 32-lane shuffle, and
     the expert row is read from LDS rather than from the global weight row. The
-    binding contract is therefore the outer smoke floor against the parent --
-    KL <= 0.05 and top-1 agreement >= 90% -- not array equality. The parent
-    remains registered as the strict fallback.
+    comparison checks the logits against a float64 product and bounds the
+    difference from the parent, which remains the strict fallback.
     """
     rng = np.random.default_rng(20260927 + tokens)
     hidden_size = 2560
@@ -731,21 +730,12 @@ def test_router_warp_reduce_matches_exact_parent_within_gate(
     # Determinism: the same schedule must produce the same bits.
     np.testing.assert_array_equal(replay.view(np.uint32), candidate.view(np.uint32))
 
-    # The parent and the candidate must agree on the top-1 expert per token,
-    # which is what routing actually consumes, at >= 90%.
-    top1_parent = parent.argmax(axis=1)
-    top1_candidate = candidate.argmax(axis=1)
-    agreement = float(np.mean(top1_parent == top1_candidate))
-    assert agreement >= 0.90, f"top-1 agreement {agreement:.4f} below the 0.90 floor"
+    from tests._quantized_operator import assert_operator_error
 
-    # Softmax KL between the two logit fields, the smoke-gate form.
-    def _softmax(x: np.ndarray) -> np.ndarray:
-        shifted = x - x.max(axis=1, keepdims=True)
-        exp = np.exp(shifted)
-        return exp / exp.sum(axis=1, keepdims=True)
-
-    p = _softmax(parent.astype(np.float64))
-    q = _softmax(candidate.astype(np.float64))
-    kl = float(np.mean(np.sum(p * (np.log(p + 1e-30) - np.log(q + 1e-30)), axis=1)))
-    assert kl <= 0.05, f"mean KL {kl:.6g} above the 0.05 smoke floor"
+    reference = hidden.astype(np.float64) @ weight.astype(np.float64).T
+    assert_operator_error(candidate, reference, bound=1e-5)
+    # A different expert with a clear score gap is not a rounding tie.
+    best = reference.max(axis=1)
+    chosen = reference[np.arange(tokens), candidate.argmax(axis=1)]
+    assert np.all(best - chosen <= 2e-5)
     assert np.max(np.abs(parent - candidate)) <= 1.0e-5

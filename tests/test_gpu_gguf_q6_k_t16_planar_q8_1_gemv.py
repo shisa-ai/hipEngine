@@ -32,13 +32,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_x8_selected_gemv import (
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf_t16 import repack_gguf_q6_k_tile16_qmicro_planar
 from hipengine.quant.gguf_x8 import repack_gguf_q6_k_x8
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _exact_oracle,
     _q8_oracle,
-    _softmax_kl,
-    _top1,
     _weights,
 )
 
@@ -267,11 +265,7 @@ def test_planar_q8_1_matches_x8_arithmetic_and_cpu_quality(
     q8_reference = _q8_oracle("q6", x_f32, x_rows, selected, qweight)
     candidate_f32 = _bf16_to_f32(candidate)
     np.testing.assert_allclose(candidate_f32, q8_reference, rtol=2.0e-2, atol=2.0e-2)
-
-    exact_reference = _exact_oracle("q6", x_f32, x_rows, selected, qweight)
-    _, kl_max = _softmax_kl(exact_reference, candidate_f32)
-    assert kl_max <= 0.05
-    assert _top1(exact_reference, candidate_f32) >= 0.90
+    assert_integer_projection(candidate_f32, q8_reference, bf16=True)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

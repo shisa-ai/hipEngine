@@ -49,7 +49,6 @@ from hipengine.quant.gguf_q4_k import (
     GGUF_Q4_K_SUBBLOCK,
     GGUF_Q4_K_SUBBLOCKS,
     GGUF_Q4_K_TILE16_COLS,
-    gguf_q4_k_mmq_tile16_preview_matmul,
     interleave_gguf_q4_k_tile16_dual,
     pack_gguf_q4_k_mmq_tile16_preview,
     pack_q8_1_mmq_ds4_from_bf16,
@@ -60,6 +59,7 @@ from hipengine.quant.gguf_t16 import (
     repack_gguf_q6_k_tile16_qmicro,
     repack_gguf_q6_k_tile16_qmicro_planar,
 )
+from tests._quantized_operator import assert_integer_projection, assert_operator_error, selected_ds4_reference
 from tests.test_gpu_gguf_q4_k_selected_wmma_prefill import (
     _TOLERANCE_BF16,
     _bf16_bits_to_float32,
@@ -106,32 +106,7 @@ def _q8_1_selected_reference(fixture) -> np.ndarray:
 
 
 def _q8_1_ds4_selected_reference(fixture) -> np.ndarray:
-    q8_ds4 = pack_q8_1_mmq_ds4_from_bf16(fixture.x_host)
-    ref = np.zeros((fixture.compact_rows, fixture.out_features_a + fixture.out_features_b), dtype=np.float32)
-    for expert in range(fixture.num_experts):
-        start = int(fixture.expert_start_compact[expert])
-        stop = int(fixture.expert_start_compact[expert + 1])
-        if stop == start:
-            continue
-        ref[start:stop, : fixture.out_features_a] = gguf_q4_k_mmq_tile16_preview_matmul(
-            q8_ds4[start:stop], pack_gguf_q4_k_mmq_tile16_preview(fixture.qweight_a[expert])
-        )
-        ref[start:stop, fixture.out_features_a :] = gguf_q4_k_mmq_tile16_preview_matmul(
-            q8_ds4[start:stop], pack_gguf_q4_k_mmq_tile16_preview(fixture.qweight_b[expert])
-        )
-    return ref
-
-
-def _max_softmax_kl(reference: np.ndarray, candidate: np.ndarray) -> float:
-    ref = reference.astype(np.float64)
-    cand = candidate.astype(np.float64)
-    ref -= ref.max(axis=-1, keepdims=True)
-    cand -= cand.max(axis=-1, keepdims=True)
-    ref_logp = ref - np.log(np.exp(ref).sum(axis=-1, keepdims=True))
-    cand_logp = cand - np.log(np.exp(cand).sum(axis=-1, keepdims=True))
-    return float(
-        np.max(np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1))
-    )
+    return selected_ds4_reference(fixture, quant="q4")
 
 
 # ---------------------------------------------------------------------------
@@ -1658,10 +1633,7 @@ def test_q4_k_q8_1_ds4_mmq32_selected_prefill_bf16_matches_ds4_cpu_reference(
     )
     expected = _q8_1_ds4_selected_reference(fixture)
     np.testing.assert_allclose(actual, expected, **_TOLERANCE_BF16)
-    assert _max_softmax_kl(expected, actual) <= 0.05
-    assert float(
-        np.mean(np.argmax(expected, axis=-1) == np.argmax(actual, axis=-1))
-    ) >= 0.9
+    assert_integer_projection(actual, expected, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -1752,10 +1724,7 @@ def test_q4_k_x8_q8_1_ds4_mmq32_selected_prefill_matches_raw_mmq32(
     expected = _q8_1_ds4_selected_reference(fixture)
     np.testing.assert_array_equal(actual, raw)
     np.testing.assert_allclose(actual, expected, **_TOLERANCE_BF16)
-    assert _max_softmax_kl(expected, actual) <= 0.05
-    assert float(
-        np.mean(np.argmax(expected, axis=-1) == np.argmax(actual, axis=-1))
-    ) >= 0.9
+    assert_integer_projection(actual, expected, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -1797,10 +1766,7 @@ def test_q4_k_t16_q8_1_ds4_mmq32_selected_prefill_matches_raw_mmq32(
     expected = _q8_1_ds4_selected_reference(fixture)
     np.testing.assert_array_equal(actual, raw)
     np.testing.assert_allclose(actual, expected, **_TOLERANCE_BF16)
-    assert _max_softmax_kl(expected, actual) <= 0.05
-    assert float(
-        np.mean(np.argmax(expected, axis=-1) == np.argmax(actual, axis=-1))
-    ) >= 0.9
+    assert_integer_projection(actual, expected, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -1870,10 +1836,8 @@ def test_q4_k_t16_q8_1_ds4x3_mmq32_reduces_exact_projection_error() -> None:
     )
 
     assert residual_relative_l2 <= 0.7 * primary_relative_l2
-    assert _max_softmax_kl(expected, residual) <= 0.05
-    assert float(
-        np.mean(np.argmax(expected, axis=-1) == np.argmax(residual, axis=-1))
-    ) >= 0.9
+    # Total error against the unquantized input, not an integer operator gate.
+    assert_operator_error(residual, expected, bound=8e-3)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -2416,15 +2380,7 @@ def test_q6_k_t16_ds4x3_f32_mmq64x32_matches_cpu_quality_gate(
     if host_baseline is not None:
         assert np.array_equal(host_out, host_baseline)
     assert np.isfinite(actual).all()
-    assert _max_softmax_kl(fixture.reference, actual) <= 0.05
-    assert np.mean(
-        fixture.reference.argmax(axis=-1) == actual.argmax(axis=-1)
-    ) >= 0.9
-    relative_l2 = float(
-        np.linalg.norm(actual - fixture.reference)
-        / np.linalg.norm(fixture.reference)
-    )
-    assert relative_l2 <= 5.0e-3
+    assert_operator_error(actual, fixture.reference, bound=5e-3)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -2734,10 +2690,8 @@ def test_q4_k_t16_ds4_f32_mmq64x32_matches_cpu_quality_gate(
             host_out[:, : fixture.out_features_a],
         )
     assert np.isfinite(actual).all()
-    assert _max_softmax_kl(fixture.reference, actual) <= 0.05
-    assert np.mean(
-        fixture.reference.argmax(axis=-1) == actual.argmax(axis=-1)
-    ) >= 0.9
+    # End-to-end deviation includes quantizing the raw BF16 input here.
+    assert_operator_error(actual, fixture.reference, bound=8e-3)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

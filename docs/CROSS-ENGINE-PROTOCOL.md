@@ -71,11 +71,9 @@ comparable; engines that cannot load the payload are named, not dropped.
 
 Two separate things are called "gates" and they must not be conflated.
 
-**hipEngine-internal gates are unchanged.** The calibrated production
-envelope (`EXECUTION-PROFILES.md` §6.1), the layer2 strict-teacher gate
-([`scripts/qwen4exp_layer2_profile_gate.py`](../scripts/qwen4exp_layer2_profile_gate.py)),
-and the task battery govern hipEngine kernel-plan candidates only. No external
-engine is ever "passed" or "failed" against them; their arithmetic is theirs.
+[Production checks](EXECUTION-PROFILES.md#4-the-production-quality-gate)
+govern hipEngine plan candidates only. Strict-teacher comparisons localize
+drift across arithmetic variants; they do not qualify a production plan.
 
 **Cross-engine gates characterize.** For external engines the ladder is:
 
@@ -85,7 +83,7 @@ engine is ever "passed" or "failed" against them; their arithmetic is theirs.
 | G1 — greedy output identity | exact greedy token ids vs the hipEngine strict-teacher run on the same inputs | canonical 12 cases + the 10-prompt `mtpbench` suite + heldouts; per-prompt first-divergence position reported | all engines |
 | G2 — distribution fidelity | top-1 agreement and top-20 KL at fixed teacher-forced positions vs the hipEngine strict teacher | logprob capture where the engine exposes one; full-vocabulary KL only where full logits exist (hipEngine, and any patched engine, with the patch recorded) | llama.cpp-family: top-N; kyojin: logprobs; gufo: not applicable (no logits surface — G1 only) |
 | G3 — determinism | identical outputs across repeats in-session and across launches; rate CoV | three repeats minimum | all engines |
-| G4 — task battery | the same 18-task strict-exact battery used by the production envelope, scored by the same scorer for every engine | per-task output comparison | all engines; for hipEngine candidates it feeds the existing `requires_task_review` machinery, for external engines it is characterization |
+| G4 — task battery | the historical 18-task strict-exact battery, scored by the same scorer for every engine | per-task output comparison | characterization only; follow up with task-specific quality checks |
 
 Interpretation rules, fixed in advance:
 

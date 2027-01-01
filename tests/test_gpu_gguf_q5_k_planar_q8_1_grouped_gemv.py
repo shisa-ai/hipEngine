@@ -5,7 +5,7 @@ qmicro-planar layout (rows 8-64). Arithmetic class is integer dp4a decode
 (changed vs the raw mmq32 d4s4_f32 owner, which remains the registered strict
 fallback until a production-profile L4 campaign). The numerical contract
 mirrors the Q6 grouped dp4a test: q8-quantized CPU oracle agreement
-(rtol 2e-2), outer KL/top-1 floor vs the exact reference, and run-to-run
+with the original activation sums, raw-owner parity and run-to-run
 determinism. The d4s4_f32 activation producer (gguf_q8_1_d4s4_f32_quantize_
 bf16, 160-byte blocks) feeds both the candidate and the owner.
 """
@@ -33,17 +33,16 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_qmicro_planar_gemv import (
     gguf_q5_k_qmicro_planar_q8_1_dp4a_grouped_bf16_bf16_out,
     gguf_q5_k_qmicro_planar_q8_1_dp4a_grouped_bf16_f32_out,
 )
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv
 from hipengine.quant.gguf_t16 import (
     convert_gguf_q5_k_qmicro_tile16_to_planar,
     repack_gguf_q5_k_qmicro_tile16,
 )
+from tests._quantized_operator import assert_integer_projection, mmq_reference
+from tests.test_gpu_gguf_k_mmq_prefill import _pack_cpu
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _softmax_kl,
-    _top1,
     _weights,
 )
 
@@ -219,15 +218,10 @@ def test_runner_planar_dp4a_gate_defaults_off() -> None:
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", [8, 16, 24, 32])
-def test_grouped_dp4a_matches_bf16_reference_with_outer_floor(
+def test_grouped_dp4a_matches_d4s4_reference(
     rows: int, mmq_library, planar_library
 ) -> None:
-    """BF16-reconstructed-x CPU reference + outer KL/top-1 floor.
-
-    Oracle convention matches tests/test_gpu_gguf_k_mmq_direct_dp4a_q5.py: the
-    d4s4_f32 quantized-activation path (owner and candidate) is compared to
-    the exact-weight CPU GEMV over the BF16-reconstructed activations.
-    """
+    """Compare the quantized projection with the CPU and raw MMQ32 owner."""
     rng = np.random.default_rng(0x6A350500 + rows)
     in_features, out_features = 512, 256
     qweight = _weights(
@@ -242,8 +236,7 @@ def test_grouped_dp4a_matches_bf16_reference_with_outer_floor(
     first, second = _run_grouped(x_bits, qweight, planar_library, f32_out=True)
     np.testing.assert_array_equal(first, second)  # deterministic
 
-    x_f32 = _bf16_to_f32(x_bits)
-    reference = gguf_q5_k_gemv(x_f32, qweight[0])
+    reference = mmq_reference(_pack_cpu(x_bits), qweight[0])
     candidate_f32 = np.asarray(first, dtype=np.float32)
 
     # Owner parity: the registered raw mmq32 d4s4_f32 owner on the same
@@ -251,12 +244,7 @@ def test_grouped_dp4a_matches_bf16_reference_with_outer_floor(
     # accumulation, so it must track the owner to float noise.
     owner_f32 = _run_owner(x_bits, qweight, mmq_library)
     np.testing.assert_allclose(candidate_f32, owner_f32, rtol=1.0e-4, atol=1.0e-4)
-
-    # Outer smoke/safety floor vs the exact-weight CPU reference (the same
-    # class the owner's own d4s4 error sits inside).
-    _, kl_max = _softmax_kl(reference, candidate_f32)
-    assert kl_max <= 0.05
-    assert _top1(reference, candidate_f32) >= 0.90
+    assert_integer_projection(candidate_f32, reference)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

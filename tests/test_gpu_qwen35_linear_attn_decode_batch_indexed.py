@@ -189,20 +189,6 @@ def _gdn_cpu_reference(
     return out.reshape(rows, num_v_heads * head_v_dim), state
 
 
-def _kl_and_top1(reference: np.ndarray, candidate: np.ndarray) -> tuple[float, float]:
-    ref = reference.astype(np.float64)
-    cand = candidate.astype(np.float64)
-    ref -= np.max(ref, axis=1, keepdims=True)
-    cand -= np.max(cand, axis=1, keepdims=True)
-    ref_p = np.exp(ref)
-    cand_p = np.exp(cand)
-    ref_p /= np.sum(ref_p, axis=1, keepdims=True)
-    cand_p /= np.sum(cand_p, axis=1, keepdims=True)
-    kl = np.sum(ref_p * (np.log(ref_p) - np.log(cand_p)), axis=1)
-    top1 = np.mean(np.argmax(reference, axis=1) == np.argmax(candidate, axis=1))
-    return float(np.max(kl)), float(top1)
-
-
 def test_indexed_decode_kernels_register_gguf_batch_variants() -> None:
     clear_registry_for_tests()
     register_qwen35_linear_attn_conv_kernels()
@@ -576,14 +562,8 @@ def test_sparse_indexed_conv_gdn_matches_independent_c1_and_cpu_reference() -> N
         batch_recurrent_after[inactive_slots], recurrent_state[inactive_slots]
     )
 
-    probe = rng.normal(
-        0.0, 0.25, size=(num_v_heads * head_v_dim, 17)
-    ).astype(np.float32)
-    cpu_logits = cpu_gdn_out @ probe
-    batch_logits = batch_gdn_out @ probe
-    max_kl, top1 = _kl_and_top1(cpu_logits, batch_logits)
-    assert max_kl <= 0.05
-    assert top1 >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(batch_gdn_out, cpu_gdn_out, bound=1e-5)
 
     rounded_gdn = _bf16_bits_to_f32(_f32_to_bf16_bits(batch_gdn_out))
     assert np.any(rounded_gdn != batch_gdn_out)

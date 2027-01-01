@@ -8,7 +8,7 @@ the B0 PARO oracle (``paro_moe_selected_ffn`` / ``build_paro_fixture``):
   * f32 path: per-selected-row down output matches a CPU per-row recompute
     composed from the GPU-validated PARO primitives, and the routing-weighted
     combine matches the B0 oracle tightly;
-  * bf16 path: the combine clears the project KL<=0.05 / top-1>=90% gate vs B0;
+  * bf16 and fp16 paths: the CPU chain uses the same operand and store types;
   * row-invariance: rows=1 alone is bit-identical to the same row inside a batch
     (the T1 verifier self-consistency requirement);
   * inactive expert lanes emit zeros.
@@ -23,7 +23,6 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.cpu_reference import awq_pack8_gemv_transposed, paro_rotate1
 from hipengine.kernels.cpu_reference.ops import _silu
@@ -33,6 +32,7 @@ from hipengine.kernels.hip_gfx1100.quant.paro_moe_ffn_fused import (
     paro_selected_ffn_fused_f32_f32_out,
     paro_selected_ffn_fused_fp16_fp16_out,
 )
+from tests._quantized_operator import assert_operator_error
 from tests.test_unit_cpu_reference_paro_moe_ffn import (
     FFN_LEN,
     GROUP_SIZE,
@@ -86,17 +86,26 @@ def _selected_flat(f: dict) -> np.ndarray:
     return np.ascontiguousarray(f["selected"].reshape(-1), dtype=np.int64)
 
 
-def _cpu_per_row_down(f: dict) -> np.ndarray:
-    """CPU reference for the per-selected-row down output (no routing combine)."""
+def _cpu_per_row_down(f: dict, *, dtype: str = "f32") -> np.ndarray:
+    """Round only the operands and intermediates stored by the unfused chain."""
 
-    x = f["x"].astype(np.float32)
+    def store(values):
+        if dtype == "bf16":
+            return _bf16_u16_to_f32(_f32_to_bf16_u16(values))
+        if dtype == "fp16":
+            return values.astype(np.float16).astype(np.float32)
+        return values
+
+    x = store(f["x"].astype(np.float32))
     sel = f["selected"]
     gqw, gqz, gsc = f["gate"]
     uqw, uqz, usc = f["up"]
     dqw, dqz, dsc = f["down"]
     r1p, r1t, r1s, r1k = f["r1"]
     drp, drt, drs, drk = f["dr"]
-    x_rot = paro_rotate1(x, r1p, r1t, r1s, GROUP_SIZE, int(r1k))
+    gsc, usc, dsc = store(gsc), store(usc), store(dsc)
+    x_rot = paro_rotate1(x, r1p, store(r1t), store(r1s), GROUP_SIZE, int(r1k))
+    drt, drs = store(drt), store(drs)
     out = np.zeros((ROWS, HIDDEN), dtype=np.float32)
     for r in range(ROWS):
         t, k = divmod(r, TOP_K)
@@ -104,10 +113,10 @@ def _cpu_per_row_down(f: dict) -> np.ndarray:
         xt = x_rot[t : t + 1]
         gate = awq_pack8_gemv_transposed(xt, gqw[e], gqz[e], gsc[e], HIDDEN, FFN_LEN, GROUP_SIZE)
         up = awq_pack8_gemv_transposed(xt, uqw[e], uqz[e], usc[e], HIDDEN, FFN_LEN, GROUP_SIZE)
-        act = (_silu(gate) * up).astype(np.float32)
+        act = store(_silu(store(gate)) * store(up))
         act_rot = paro_rotate1(act, drp, drt, drs, GROUP_SIZE, int(drk))
         down = awq_pack8_gemv_transposed(act_rot, dqw[e], dqz[e], dsc[e], FFN_LEN, HIDDEN, GROUP_SIZE)
-        out[r] = down[0]
+        out[r] = store(down)[0]
     return out
 
 
@@ -218,24 +227,14 @@ def test_fused_f32_combine_matches_b0_oracle(fused_library):
     assert max_rel < 5e-3, f"max_rel={max_rel}"
 
 
-def test_fused_bf16_combine_passes_kl_top1_gate(fused_library):
+@pytest.mark.parametrize("dtype,bound", [("bf16", 8e-3), ("fp16", 2e-3)])
+def test_fused_combine_matches_cpu_chain(fused_library, dtype, bound):
+    # Include the _Float16 instantiation used by run_moe_c1_fp16.
     f = build_paro_fixture()
-    gpu = _run_fused(fused_library, dtype="bf16", x=f["x"], selected=_selected_flat(f), f=f, x_rows=TOKENS, rows=ROWS)
-    combined = _combine(gpu, f["routing"])
-    oracle = _oracle(f)
-    result = evaluate_logits(oracle, combined)
-    assert result.passed, f"kl_mean={result.kl_mean} kl_max={result.kl_max} top1={result.top1_agreement}"
-
-
-def test_fused_fp16_combine_passes_kl_top1_gate(fused_library):
-    # The deployed runtime path is fp16 (theta/scales/activations are F16). This
-    # exercises the _Float16 instantiation used by run_moe_c1_fp16.
-    f = build_paro_fixture()
-    gpu = _run_fused(fused_library, dtype="fp16", x=f["x"], selected=_selected_flat(f), f=f, x_rows=TOKENS, rows=ROWS)
-    combined = _combine(gpu, f["routing"])
-    oracle = _oracle(f)
-    result = evaluate_logits(oracle, combined)
-    assert result.passed, f"kl_mean={result.kl_mean} kl_max={result.kl_max} top1={result.top1_agreement}"
+    gpu = _run_fused(fused_library, dtype=dtype, x=f["x"], selected=_selected_flat(f), f=f, x_rows=TOKENS, rows=ROWS)
+    cpu = _cpu_per_row_down(f, dtype=dtype)
+    assert_operator_error(gpu, cpu, bound=bound)
+    assert_operator_error(_combine(gpu, f["routing"]), _combine(cpu, f["routing"]), bound=bound)
 
 
 def test_fused_is_row_invariant(fused_library):

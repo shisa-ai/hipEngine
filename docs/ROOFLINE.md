@@ -1,6 +1,6 @@
 ---
 status: current
-owns: RDNA3 / W7900 performance model: hardware limits, regimes, decision tree, and the what-not-to-chase catalog.
+owns: RDNA3 / W7900 performance model, optimization decision tree and evidence from earlier experiments.
 ---
 # ROOFLINE.md — RDNA3 W7900 Performance Model for LLM Inference
 
@@ -24,8 +24,8 @@ Companion docs (all under `~/amd-gpu-tuning/`):
   the single most important framing for any optimization decision.
 - **If you are debugging a specific slow kernel:** §10 (decision tree) starts
   from profiler output and walks to an intervention class.
-- **If you are tempted to try dp4a, LDS staging, or wave32 reductions:** §11
-  (what not to chase) lists experimentally rejected approaches with evidence.
+- **Before trying dp4a, LDS staging, or wave32 reductions:** check §11 for
+  previous results and the conditions that might change them.
 - **If you are new to the hardware:** read §1 (hardware) and §2 (roofline
   fundamentals) first. Then skim §3 to understand why c=1 decode is
   memory-bound and how it differs from prefill and c>1.
@@ -47,7 +47,7 @@ Companion docs (all under `~/amd-gpu-tuning/`):
 8. [Measured vs. Assumed](#8-measured-vs-assumed)
 9. [RDNA3 Gotchas and Architecture Rules](#9-rdna3-gotchas-and-architecture-rules)
 10. [Optimization Decision Tree](#10-optimization-decision-tree)
-11. [What Not To Chase](#11-what-not-to-chase)
+11. [Previous experiments](#11-previous-experiments)
 12. [Profiling Reference](#12-profiling-reference)
 13. [References and Further Reading](#references-and-further-reading)
 
@@ -1213,10 +1213,9 @@ inner loop; 224/256 threads are idle. This is why the small-K dead-lane issue
 is especially severe in llama.cpp HIP MMVQ, and why Vulkan's 64-thread subgroup
 shape is structurally better for that path.
 
-**Rule:** Match workgroup size to the smallest K dimension in the kernel's
-dispatch set. For PARO MoE with `in_features=512`, 64 threads is appropriate.
-For `in_features=2048`, 128 threads is reasonable. Do not use 256 threads
-globally.
+**Starting points:** For PARO MoE, try 64 threads at `in_features=512`
+and 128 at `in_features=2048`. Check the smallest K in the dispatch set
+before applying a larger workgroup globally.
 
 ### 9.7 Compiler Quality: LLVM-AMDGPU vs ACO
 
@@ -1382,21 +1381,22 @@ Going beyond 135 requires simultaneous gains across all major buckets.
 
 ---
 
-## 11. What Not To Chase
+## 11. Previous experiments
 
-These are experimentally rejected approaches. Each was tested, measured, and
-found to not produce retainable E2E improvement. Do not repeat them without
-a fundamentally different framing:
+These results describe particular implementations and workloads. Use them
+when prioritizing a new test, not as bans. A changed compiler, device,
+workload or decision rule can justify testing the same implementation again.
+See [Optimization](OPTIMIZATION.md) for how to compare it with today's route.
 
 | Approach | Why it was tried | Why it failed | Source |
 |---|---|---|---|
 | Naive dp4a on AWQ/pack8 layout | dp4a should be 2–4× FP32 | Wrong layout → scattered loads, activation quant overhead dominated | PLAN-PAROQUANT §dp4a-retry |
 | Wave32/no-LDS W4 GEMV | Match Vulkan's subgroup-only style | +3–10% microbench, 0% E2E (wave shape isn't the primary limiter) | docs/PARO.md |
 | `-amdgpu-unroll-threshold-local=600` for W4 | Worked for llama.cpp prefill | Decode is BW-bound; better scheduling doesn't help | docs/PARO.md |
-| LDS staging in any form | Reuse data closer to ALU | L1/L2 already adequate; barrier cost exceeded savings | LESSONS-LEARNED.md |
+| LDS staging on the tested shapes | Reuse data closer to ALU | L1/L2 already adequate; barrier cost exceeded savings | LESSONS-LEARNED.md |
 | Multi-step graph replay | Capture 2–4 steps per graph | Regressed (graph capture overhead > replay savings) | docs/PARO.md |
 | Generic W4 `_out` scratch buffers | Avoid allocation per kernel | Neutral under graph replay (allocations already captured) | WORKLOG.md |
-| WMMA for c=1 decode | Matrix cores are fast | M=1 wastes 15/16 of tile | Arithmetic impossibility |
+| Single-row WMMA decode | Matrix cores are fast | M=1 leaves 15/16 of a 16-row tile unused | Utilization estimate |
 | GDN barrier removal | Sync is overhead | Corrupted recurrent state | LESSONS-LEARNED.md |
 | Chunked lm-head top-1 | Skip most logit computation | 1.062 ms vs 0.766 ms for full (chunked overhead > savings) | PLAN-PAROQUANT |
 | Global 64-thread pack8 override | Fewer dead lanes everywhere | Regressed gate/up (wrong size for large shapes) | docs/PARO.md |
@@ -1793,17 +1793,19 @@ eager-overlap versus serial-graph smoke remained exact `[11,11,264]`, KL `0`.
 This is a **decode rejection**, not a prefill result: the candidate was eager
 `c=1` only and never entered row-bulk prefill. The profiler-visible-overlap stop
 gate fired before graph-DAG integration, repeated 512/128 or 4K/128 runs, and
-Q4/PARO transfer. All experimental runtime/event/flag code was removed. Reopen
-only for a device-side or C submission design that first shows concurrent real
-kernel timestamps; distinct stream labels are insufficient. GPU0/W7900 was not
-used.
+Q4/PARO transfer. All experimental runtime/event/flag code was removed.
+Device-side or C submission is one way to revisit this. Show concurrent
+kernel timestamps before claiming overlap; distinct stream labels are
+insufficient. GPU0/W7900 was not used.
 
 Evidence:
 `benchmarks/results/2026-07-20-gpu1-q3-moe-branch-overlap-rejected.json`.
 
-### 12.13 Source-shaped Q8 block serialization does not transfer exactly
+### 12.13 Q8 decode: faster kernels with a different reduction order
 
-Task #32's final-tree D0 left raw dense Q8 first at `2.83934 ms/token`, 32.17%
+On the RX 7900 XTX, the July 2026 test of Qwen3.6-35B-A3B `UD-Q3_K_M`
+found lower kernel times for three real layers. It did not measure a request
+speedup. Task #32's final trace put raw dense Q8 first at `2.83934 ms/token`, 32.17%
 of summed decode kernels and 200 launches/token. The production mix is broad:
 40 `8192x2048`, 30 `4096x2048`, 80 `2048x{4096,512}`, and 50 dual
 `512x2048` projection launches per token. That justified one new algorithmic
@@ -1812,41 +1814,40 @@ premise rather than another launch-bound/load tweak: adapt qwen-kernel
 physical lanes per output and computes 16 output rows while consuming raw Q8_0
 bytes directly.
 
-The source-shaped association looked compelling on three real model leaves:
+The original reduction order cut the median time on each of three layers:
 
-| Raw-Q8 c=1 leaf | Current pack8 | Source-shaped block-serial | Delta |
+| Raw-Q8 c=1 leaf | July pack8 control | Source-shaped block-serial | Delta |
 | --- | ---: | ---: | ---: |
-| `8192x2048` | 24.539 us | 11.530 us | **-53.02%** |
+| `8192x2048` | 24.539 us | 11.530 us | **-53.01%** |
 | `4096x2048` | 14.517 us | 6.567 us | **-54.76%** |
 | `2048x4096` | 13.143 us | 8.640 us | **-34.26%** |
 
 That form did not preserve hipEngine's reduction association. One representative
-`8192x2048` primitive row differed in one BF16 value, and the required real
-model gate found all 248,320 FP32 logits bit-different after one decode step at
-512/1K/4K. Maximum absolute differences were `3.2123/0.9094/3.8803`; top-1
-happened to remain equal, but task #32 requires exact logits and therefore
-rejects the route.
+`8192x2048` primitive row differed in one BF16 value. After one decode step
+at each of 512/1K/4K, all 248,320 FP32 logits differed in their bits. Maximum
+absolute differences were `3.2123/0.9094/3.8803`. The winning token stayed
+the same. Task #32 required exact logits, so it rejected this version.
 
-A bounded salvage made each physical lane emulate the current local128 kernel's
+A second version made each physical lane emulate the July local128 kernel's
 eight accumulator chains and reproduced its `16/8/4/2/1`, then wave0..3,
 association. It restored zero BF16 mismatches on all three real leaves and used
 local256, VGPR32, no LDS, and zero scratch. It also reversed every speed result:
 
-| Raw-Q8 c=1 leaf | Current pack8 | Exact block-serial | Delta |
+| Raw-Q8 c=1 leaf | July pack8 control | Exact block-serial | Delta |
 | --- | ---: | ---: | ---: |
 | `8192x2048` | 25.157 us | 32.580 us | **+29.51%** |
 | `4096x2048` | 14.541 us | 17.544 us | **+20.65%** |
 | `2048x4096` | 12.969 us | 23.378 us | **+80.26%** |
 
-The numerical contract and speedup are therefore inseparable for this mapping:
-the source association is fast but inexact, and the exact association serializes
-enough work to lose to the retained kernel. Both candidate forms, wrappers,
-registry entries, and tests were removed. Do not reopen this as a TPR8/16/32 or
-thread-count sweep; a future dense-Q8 decode pass needs a different algebra or
-resident layout with an explicit exact boundary.
-
-Evidence:
-`benchmarks/results/2026-07-22-gpu1-q3-q8-blockserial-decode-rejected.json`.
+Both implementations, wrappers, registry entries and tests were removed.
+The original 16-lane mapping is worth retesting as **reordered arithmetic**.
+Neither reproducing the old summation order nor changing the layout is a
+prerequisite. Compare against a float64 product on the same operands at the
+declared store boundary. Check repeatability and ownership, then measure
+matched decode requests against the current route. Investigate the large
+logit differences with gold texts and tasks before claiming a speedup or
+promoting the plan. See the [July results](../benchmarks/results/2026-07-22-gpu1-q3-q8-blockserial-decode-rejected.json)
+and [current quality checks](EXECUTION-PROFILES.md#4-the-production-quality-gate).
 
 ---
 

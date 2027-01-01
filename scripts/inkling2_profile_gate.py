@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Gate one Inkling 2 GGUF execution profile against the strict same-quant fallback.
+"""Screen one Inkling 2 GGUF execution profile against the strict same-quant fallback.
 
 Strict and candidate arithmetic run in separate model instances. The strict arm
 supplies the token trajectory; every candidate row is teacher-forced onto it and
-evaluated over the full vocabulary with the router-routing-scoped envelope of
-docs/EXECUTION-PROFILES.md section 2.11. Three candidate repeats must be
+evaluated over the full vocabulary. The archived section 2.11 comparison is
+only a drift diagnostic. Three candidate repeats must be
 bit-stable in logits and in resident state. Both arms read the prompt in the
 candidate profile's blocks, so the teacher's rows fall on the candidate's block
 ends and the candidate is judged on the schedule the public route runs.
@@ -19,7 +19,8 @@ reverse order to show that a request's logits do not depend on unrelated
 requests, and the public generate route is checked against the captured route.
 
 Performance is measured separately so full-logit and state downloads cannot
-contaminate wall claims.
+contaminate wall claims. Exit 3 means a completed screen, not promotion;
+1 means a failed check and 2 means the screen could not be evaluated.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ from scripts.gguf_mtp_category_bench import prompt_sha256  # noqa: E402
 from scripts.inkling2_gguf_task_check import _CASES, _PREFIX, _SUFFIX, _render  # noqa: E402
 
 KIND = "hipengine_execution_profile_inkling2_gguf_gate"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_SUITE = REPO_ROOT / "benchmarks/prompts/inkling2-mini-profile-gate.jsonl"
 STRICT_PROFILE = "strict"
 ROUTE_ENV_KEYS = (
@@ -67,8 +68,7 @@ ROUTE_ENV_KEYS = (
 )
 STRICT_ENVIRONMENT = {name: "0" for name in ROUTE_ENV_KEYS}
 
-# docs/EXECUTION-PROFILES.md section 2.11: robust statistics plus a bounded
-# flip-damage budget, binding globally and per category.
+# Archived section 2.11 diagnostics for comparison with earlier runs.
 MEDIAN_KL_MAX = 1.0e-3
 P90_KL_MAX = 2.0e-2
 DAMAGE_LINE_KL = 5.0e-2
@@ -172,7 +172,7 @@ def section_211_verdict(
     top1_equal: Sequence[bool],
     categories: Sequence[str],
 ) -> dict[str, Any]:
-    """Section 2.11 binding verdict: robust statistics plus the damage budget.
+    """Reproduce the archived section 2.11 diagnostics without deciding the screen.
 
     ``kl`` and ``top1_equal`` are the per-row values over the complete row set,
     so the damage rate reuses the numbers the median and p90 come from.
@@ -215,20 +215,43 @@ def section_211_verdict(
                 "flip_damage_rate": damage_max,
                 "top1_rate": top1_min,
             },
-            "failed": failed,
-            "passed": not failed,
+            "legacy_failures": failed,
         }
 
     overall = scope(np.ones(values.size, dtype=bool), category=False)
     by_category = {
         str(label): scope(labels == label, category=True) for label in sorted(set(labels.tolist()))
     }
-    failed_categories = [label for label, result in by_category.items() if not result["passed"]]
     return {
+        "diagnostic_only": True,
         "global": overall,
         "by_category": by_category,
-        "failed_categories": failed_categories,
-        "passed": bool(overall["passed"] and not failed_categories),
+        "legacy_failed_categories": [name for name, row in by_category.items() if row["legacy_failures"]],
+    }
+
+
+def profile_screen(
+    drift: Mapping[str, Any], strict_controls: Mapping[str, Any], candidate_controls: Mapping[str, Any],
+    repeat: Mapping[str, Any], isolation: Mapping[str, Any], public: Mapping[str, Any],
+    tasks: Mapping[str, Any], *, dense: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the fixed known-answer check and execution invariants separate from drift."""
+    gates = {
+        "control_semantics": bool(strict_controls["passed"] and candidate_controls["passed"]),
+        "repeat_determinism": repeat["passed"],
+        "isolation": isolation["passed"],
+        "public_route": public["passed"],
+        "task_quality": tasks["passed"],
+    }
+    valid = all(gates.values())
+    return {
+        "status": "screen" if valid else "failed",
+        "capture_valid": valid,
+        "diagnostic_only": True,
+        "promotion_qualified": False,
+        "quality": {"diagnostic_only": True, "section_2_11": drift, "dense_envelope": dense},
+        "gates": gates,
+        "decision": {"passed": False, "screen_passed": valid},
     }
 
 
@@ -1423,17 +1446,8 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         repetitions=int(args.repeat_runs),
         profiler={"enabled": False, "kind": None, "command": None},
     )
-    gates = {
-        "quality_section_2_11": verdict["passed"],
-        "control_semantics": bool(strict_controls["passed"] and candidate_controls["passed"]),
-        "repeat_determinism": repeat["passed"],
-        "isolation": isolation["passed"],
-        "public_route": public["passed"],
-        "task_quality": tasks["passed"],
-    }
-    measurement_valid = bool(not provenance.get("dirty") and complete_suite)
-    gate_passed = bool(measurement_valid and all(gates.values()))
-    # The dense-envelope scopes are reported for localization; section 2.11 carries the verdict.
+    measurement_valid = bool(provenance.get("dirty") is False and complete_suite)
+    # Both envelope reports localize drift; neither determines screen success.
     dense_quality = dense["quality"]
     dense_compact = {
         **{key: value for key, value in dense.items() if key != "quality"},
@@ -1447,7 +1461,8 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": KIND,
-        "status": "passed" if gate_passed else "failed_or_screen_only",
+        **profile_screen(verdict, strict_controls, candidate_controls, repeat, isolation, public,
+                         tasks, dense=dense_compact),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "measurement_valid": measurement_valid,
         "complete_prompt_suite": complete_suite,
@@ -1497,19 +1512,12 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
             }
             for request in requests
         ],
-        "quality": {
-            "binding": "docs/EXECUTION-PROFILES.md section 2.11 (router-routing-scoped)",
-            "section_2_11": verdict,
-            "dense_envelope": dense_compact,
-        },
         "control_semantics": {"strict": strict_controls, "candidate": candidate_controls},
         "routing_agreement": routing,
         "repeat_determinism": repeat,
         "isolation": isolation,
         "public_route": public,
         "task_quality": tasks,
-        "gates": gates,
-        "decision": {"passed": gate_passed},
         "provenance": provenance,
     }
 
@@ -1576,7 +1584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             indent=2,
         )
     )
-    return 0 if artifact["decision"]["passed"] else 1
+    return 3 if artifact["decision"]["screen_passed"] else 1
 
 
 if __name__ == "__main__":

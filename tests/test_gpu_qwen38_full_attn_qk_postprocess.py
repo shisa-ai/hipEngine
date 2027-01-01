@@ -148,7 +148,7 @@ def test_qk_postprocess_registers_and_routes_only_qualified_shape() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-def test_qk_postprocess_is_bit_exact_and_passes_cpu_kl_top1() -> None:
+def test_qk_postprocess_is_bit_exact_and_matches_cpu() -> None:
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
@@ -293,12 +293,6 @@ def test_qk_postprocess_is_bit_exact_and_passes_cpu_kl_top1() -> None:
     )
     np.testing.assert_allclose(q_actual, expected_q, rtol=2e-6, atol=2e-6)
     np.testing.assert_allclose(k_actual, expected_k, rtol=2e-6, atol=2e-6)
-    logits = np.concatenate((q_actual.ravel(), k_actual.ravel())).astype(np.float64)
-    reference = np.concatenate((expected_q.ravel(), expected_k.ravel())).astype(np.float64)
-    logits -= np.max(logits)
-    reference -= np.max(reference)
-    p = np.exp(reference) / np.sum(np.exp(reference))
-    q = np.exp(logits) / np.sum(np.exp(logits))
-    kl = float(np.sum(p * np.log(np.maximum(p, 1e-300) / np.maximum(q, 1e-300))))
-    assert kl <= 0.05
-    assert int(np.argmax(logits)) == int(np.argmax(reference))
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(q_actual, expected_q, bound=1e-5)
+    assert_operator_error(k_actual, expected_k, bound=1e-5)

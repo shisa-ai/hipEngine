@@ -252,7 +252,7 @@ def _packed_replay(
                         "c1": expected_token,
                     }
                 )
-            if not metrics["top1_match"] or float(metrics["kl"]) > float(max_kl):
+            if not metrics["exact"]:
                 logit_mismatches.append({"step": step, "role": role, **metrics})
             if actual_hidden != expected["hidden"][step]:
                 hidden_mismatches.append({"step": step, "role": role})
@@ -270,6 +270,7 @@ def _packed_replay(
                     "token_match": int(result.token_id) == expected_token,
                     "top1_match": bool(metrics["top1_match"]),
                     "kl": metrics["kl"],
+                    "legacy_kl_exceeded": metrics["kl"] is not None and metrics["kl"] > max_kl,
                     "max_abs": metrics["max_abs"],
                     "state_match": actual_state == expected["states"][step],
                 }
@@ -555,8 +556,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         visible_devices = os.environ.get("HIP_VISIBLE_DEVICES")
         return {
-            "schema": 1,
+            "schema": 2,
             "kind": "qwen38_int8_packed_transition_correctness",
+            "promotion_qualified": False,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "passed" if passed else "failed",
             "performance_claim": False,
@@ -616,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--physical-rows", type=int, default=4)
     parser.add_argument("--diagnostic-direct-rows", type=int, default=0)
-    parser.add_argument("--max-kl", type=float, default=0.05)
+    parser.add_argument("--max-kl", type=float, default=0.05, help="historical diagnostic only; check exact logits")
     parser.add_argument(
         "--compiler-version-file",
         type=Path,

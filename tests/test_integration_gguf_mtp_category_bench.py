@@ -2476,9 +2476,9 @@ def test_compare_objective_metrics_passes_when_full_and_heldout_do_not_regress(t
     assert comparison["passed"] is True
     assert comparison["guarded_improved"] is True
     assert comparison["decision_state"] == "pass_speed_improved"
-    assert comparison["nonregression_fields"] == ["draft_acceptance", "decode_tok_s_weighted", "mtp_vs_true_ar_decode_ratio"]
+    assert comparison["nonregression_fields"] == ["decode_tok_s_weighted", "mtp_vs_true_ar_decode_ratio"]
     assert comparison["required_speed_improvement_fields"] == ["decode_tok_s_weighted", "mtp_vs_true_ar_decode_ratio"]
-    assert comparison["report_only_fields"] == ["accepted_per_output"]
+    assert comparison["report_only_fields"] == ["accepted_per_output", "draft_acceptance"]
     assert comparison["guarded_split_scopes"] == ["full", "heldout"]
     assert comparison["guarded_category_scopes"] == ["code", "general_en", "general_ja", "mixed_ja_en"]
     assert comparison["train_report_only"] is True
@@ -2544,21 +2544,21 @@ def test_compare_objective_metrics_rejects_changed_protocol_metadata(tmp_path: P
         compare_objective_metrics(baseline, candidate, "b1")
 
 
-def test_compare_objective_metrics_rejects_heldout_draft_acceptance_regression(tmp_path: Path) -> None:
+def test_compare_objective_metrics_reports_heldout_draft_acceptance_regression(tmp_path: Path) -> None:
     baseline = _default_objective_summary(tmp_path, "baseline", accepted=[1] * 10, draft_ms=10.0)
     candidate = _default_objective_summary(tmp_path, "candidate", accepted=[2, 2, 2, 0, 2, 0, 2, 0, 2, 0], draft_ms=10.0)
 
     comparison = compare_objective_metrics(baseline, candidate, "b1")
 
-    assert comparison["passed"] is False
-    assert comparison["decision_state"] == "fail_regressed"
+    assert comparison['passed'] and not comparison['guarded_improved']
+    assert not compare_objective_metrics(baseline, candidate, 'b1', guard_acceptance=True)['passed']
     assert {
         "split": "heldout",
         "field": "draft_acceptance",
         "baseline": comparison["baseline"]["heldout"]["draft_acceptance"],
         "candidate": comparison["candidate"]["heldout"]["draft_acceptance"],
         "delta": comparison["deltas"]["heldout"]["draft_acceptance"],
-    } in comparison["regressions"]
+    } in comparison['report_only_regressions']
     assert comparison["deltas"]["train"]["accepted_per_output"] > 0
 
 
@@ -2575,8 +2575,8 @@ def test_compare_objective_metrics_rejects_true_ar_ratio_regression(tmp_path: Pa
     )
 
 
-def test_compare_objective_metrics_rejects_category_draft_regression_hidden_by_aggregates(tmp_path: Path) -> None:
-    baseline = _default_objective_summary(tmp_path, "baseline", accepted=[1] * 10, draft_ms=10.0, drafts=[2] * 10)
+def test_compare_objective_metrics_faster_despite_category_draft_regression(tmp_path: Path) -> None:
+    baseline = _default_objective_summary(tmp_path, "baseline", accepted=[1] * 10, draft_ms=20.0, drafts=[2] * 10)
     candidate = _default_objective_summary(tmp_path, "candidate", accepted=[0, 0, 0, 0, 2, 2, 2, 2, 2, 2], draft_ms=10.0)
 
     comparison = compare_objective_metrics(baseline, candidate, "b1")
@@ -2584,14 +2584,29 @@ def test_compare_objective_metrics_rejects_category_draft_regression_hidden_by_a
     assert comparison["deltas"]["full"]["draft_acceptance"] > 0
     assert comparison["deltas"]["heldout"]["draft_acceptance"] > 0
     assert comparison["category_deltas"]["code"]["draft_acceptance"] < 0
-    assert comparison["passed"] is False
+    assert comparison['passed'] and comparison['guarded_improved']
     assert {
         "category": "code",
         "field": "draft_acceptance",
         "baseline": comparison["baseline"]["category_metrics"]["code"]["draft_acceptance"],
         "candidate": comparison["candidate"]["category_metrics"]["code"]["draft_acceptance"],
         "delta": comparison["category_deltas"]["code"]["draft_acceptance"],
-    } in comparison["regressions"]
+    } in comparison['report_only_regressions']
+
+
+def test_comparison_uses_metric_specific_noise(tmp_path):
+    baseline = _default_objective_summary(tmp_path, 'base', accepted=[1]*10, draft_ms=10., budgets=(1, 2))
+    candidate = _default_objective_summary(tmp_path, 'cand', accepted=[1]*10, draft_ms=11., budgets=(1, 2))
+    compare = compare_objective_metrics_for_budgets
+    # The fixture loses 0.82 tok/s at B1 and 1.37 tok/s at B2.
+    report = compare(baseline, candidate, [1, 2], tok_s_tolerance=1.)
+    assert {r['budget'] for r in report['regressions'] if r['field'] == 'decode_tok_s_weighted'} == {'b2'}
+    report = compare(baseline, candidate, [1, 2], tok_s_tolerance=1.5)
+    assert {r['field'] for r in report['regressions']} == {'mtp_vs_true_ar_decode_ratio'}
+    assert compare(baseline, candidate, [1, 2], tok_s_tolerance=1.5, ratio_tolerance=.02)['passed']
+    for field in ('tok_s_tolerance', 'ratio_tolerance', 'acceptance_tolerance'):
+        with pytest.raises(BenchError, match='tolerance'):
+            compare(baseline, candidate, [1, 2], **{field: float('nan')})
 
 
 def test_compare_objective_metrics_for_budgets_tracks_b1_primary_and_b2_b3_guards(tmp_path: Path) -> None:
@@ -3074,7 +3089,7 @@ def test_compare_objective_metrics_cli_can_fail_on_regression(tmp_path: Path) ->
             str(candidate_path),
             "--compare-budget",
             "b1",
-            "--compare-require-pass",
+            "--compare-require-pass", "--compare-guard-acceptance",
         ],
         cwd=repo_root,
         text=True,

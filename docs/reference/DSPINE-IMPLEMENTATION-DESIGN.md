@@ -140,7 +140,7 @@ numpy oracle written from the paper equations (not the reference code):
    hidden/vocab) runs the full forward + refinement; pin output ids.
 
 GPU RED tests (`tests/test_gpu_dspine_*.py`, HIP-guarded) then pin each kernel to
-the CPU oracle (outer floor KL ≤ 0.05 / top-1 ≥ 90%; bridge BF16 tighter). The
+the CPU oracle under the [operator gate](../EXECUTION-PROFILES.md). The
 binding live gate (`tests/test_live_dspine_exactness.py`): DSpine greedy IDs ==
 true AR on the ten-prompt suite + full mtpbench, acceptance within a pre-registered
 band vs the DFlash2/MTP baselines, public `LLM.generate_speculative`/serve route

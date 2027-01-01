@@ -115,13 +115,8 @@ def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
             got_rows = (v[:count] for v in (parallel if (rows, k, h) == (260, 256, 2048) else actual))
             for got, want in zip(got_rows, (gate, (normalized[:count] * gate).mean(axis=1)), strict=True):
                 np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
-                def log_softmax(a):
-                    a = a.astype(np.float64)
-                    a -= a.max(axis=-1, keepdims=True)
-                    return a - np.log(np.exp(a).sum(axis=-1, keepdims=True))
-                p, q = log_softmax(want), log_softmax(got)
-                assert np.max(np.sum(np.exp(p) * (p - q), axis=-1)) <= 0.05
-                assert np.mean(want.argmax(-1) == got.argmax(-1)) >= 0.9
+                from tests._quantized_operator import assert_operator_error
+                assert_operator_error(got, want, bound=1e-5)
     finally:
         for ptr in reversed(allocations):
             free(ptr, runtime=runtime)

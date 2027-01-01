@@ -6,9 +6,9 @@ This is the PARO analogue of the GGUF INT8/Q8 KV quality gates.  It runs a
 resident BF16-KV reference and a candidate KV policy over one or more fixed
 synthetic prompt lengths. It records full lm-head logits for both a
 reference-token teacher-forced comparison and independent greedy rollouts. The
-KL/top-1 quality guard uses matched-context logits; rollout divergence remains a
-separate diagnostic because metrics after the first token mismatch compare
-unequal histories.
+historical KL/top-1 verdict uses matched-context logits when available. It
+can affect exit status but does not decide production quality. After the first
+token mismatch, greedy rollout metrics compare unequal histories.
 
 The script is intentionally a correctness/diagnostic harness.  Timings are
 reported to make long runs auditable, but no performance claim should be made

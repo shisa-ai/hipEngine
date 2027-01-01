@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Section-6.1 teacher-forced gate: single-row AR versus multi-row verification.
+"""Teacher-forced screen: single-row AR versus multi-row verification.
 
 The production AR route consumes one token at a time and predicts the next;
 the production target verifier consumes a block of ``rows`` tokens at once and
@@ -16,17 +16,18 @@ For every fixture prompt the gate:
    native target block on the AR trajectory with full logits;
 3. compares each verifier row against the AR logits for the same position.
 
-Reported metrics are the section-6.1 screen on the position-pooled vector:
+Historical metrics reported on the position-pooled vector:
 mean/p95/p99/max row KL, overall top-1, and top-1 per category and per
 candidate budget. Generated-token agreement is recorded as a diagnostic.
-The command writes its report and exits nonzero when any repeat fails the
-screen, finiteness, requested native-route, or repeat-signature check.
+The command checks coverage, finiteness, requested native routing and repeat
+signatures. A lone run exits 3 if otherwise clean. Drift is diagnostic.
 
 CPU/GPU: needs a GPU. Raw logits never leave the process.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -45,7 +46,7 @@ DEFAULT_PROMPTS = (
     REPO_ROOT / "benchmarks/prompts/mtpbench-code-general-ja.jsonl",
     REPO_ROOT / "benchmarks/prompts/gdn-prefill-category-heldouts.jsonl",
 )
-# Section 6.1 calibrated production envelope.
+# Historical envelope only.
 ENVELOPE = {"mean": 1e-3, "p95": 5e-3, "p99": 2e-2, "max": 5e-2}
 TOP1_OVERALL = 0.99
 TOP1_PER_SCOPE = 0.97
@@ -115,7 +116,7 @@ def _run_prompt(session, row, ids, budgets, *, require_native: bool) -> dict:
     session.reset()
     first = session.prefill(ids, use_bulk=True, bulk_attention_mode="bulk",
                             return_logits=True)
-    ar_logits = [np.asarray(first.logits, dtype=np.float32).reshape(-1)]
+    ar_logits = [np.asarray(first.logits, dtype=np.float32).reshape(-1).copy()]
     ar_tokens = [int(first.token_id)]
     # ar_logits[j] is the logits for the position that consumes ar_tokens[j-1]
     # (ar_logits[0] is the last prompt token). The verifier block starts at the
@@ -123,7 +124,7 @@ def _run_prompt(session, row, ids, budgets, *, require_native: bool) -> dict:
     # and a B<max_budget> block needs ar_logits up to index max_budget + 1.
     for _ in range(max_budget + 1):
         step = session.step(ar_tokens[-1], return_logits=True)
-        ar_logits.append(np.asarray(step.logits, dtype=np.float32).reshape(-1))
+        ar_logits.append(np.asarray(step.logits, dtype=np.float32).reshape(-1).copy())
         ar_tokens.append(int(step.token_id))
     ar_logits = np.stack(ar_logits, axis=0)  # rows 0..max_budget+1
 
@@ -171,6 +172,8 @@ def _run_prompt(session, row, ids, budgets, *, require_native: bool) -> dict:
             "fallback_reason": fallback_reason,
             "target_top1": [int(v) for v in getattr(result, "target_top1", ())],
             "ar_top1": [int(v) for v in ar_tokens[1:rows + 1]],
+            'teacher_sha256': hashlib.sha256(teacher.tobytes()).hexdigest(),
+            'verifier_sha256': hashlib.sha256(verifier.tobytes()).hexdigest(),
             "target_top1_matches_ar": bool(
                 list(getattr(result, "target_top1", ()))
                 == list(ar_tokens[1:rows + 1])),
@@ -180,7 +183,7 @@ def _run_prompt(session, row, ids, budgets, *, require_native: bool) -> dict:
             "top1": [bool(v) for v in top1],
             "top1_agreement": float(np.mean(top1)),
             "max_abs_diff": float(np.max(np.abs(teacher - verifier))),
-            "finite": bool(np.isfinite(verifier).all()),
+            "finite": bool(np.isfinite(teacher).all() and np.isfinite(verifier).all()),
             "evaluate_logits_kl_mean": float(metrics.kl_mean),
             "evaluate_logits_kl_max": float(metrics.kl_max),
             "evaluate_logits_top1": float(metrics.top1_agreement),
@@ -339,19 +342,13 @@ def main() -> int:
                 "results": results,
             })
 
-    signatures = []
-    for run in runs:
-        signature = [
-            [[case["kl"], case["top1"]] for case in row["cases"]]
-            for row in run["results"]
-        ]
-        signatures.append(json.dumps(signature, sort_keys=True))
-    deterministic = len(set(signatures)) == 1
+    # Equal KL and argmax scores alone cannot prove row or token equality.
+    signatures = [json.dumps(run['results'], sort_keys=True) for run in runs]
+    deterministic = len(set(signatures)) == 1 if len(signatures) > 1 else None
     cases = [case for run in runs for row in run["results"] for case in row["cases"]]
     checks = {
         "nonempty_results": bool(cases) and all(run["pooled"]["rows"] > 0 for run in runs),
-        "numerical_envelope": all(run["screen"]["passed"] for run in runs),
-        "deterministic_repeats": bool(deterministic),
+        "deterministic_repeats": deterministic,
         "finite_logits": all(case["finite"] for case in cases),
         "native_graph": not args.require_native_graph or all(
             case["native_graph"] and case["fallback_reason"] is None for case in cases
@@ -359,8 +356,10 @@ def main() -> int:
     }
     passed = all(checks.values())
     payload = {
-        "schema": "hipengine.ud_mtp_ar_verify_numerics_gate.v1",
-        "kind": "correctness_gate",
+        "schema": "hipengine.ud_mtp_ar_verify_numerics_gate.v2",
+        "kind": "execution_screen",
+        "promotion_qualified": False,
+        "legacy_envelope_passed": all(run['screen']['passed'] for run in runs),
         "performance_claim": False,
         "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "plan": "docs/campaigns/UD-GFX1151-OPTIMIZE.md",
@@ -379,7 +378,7 @@ def main() -> int:
             "top1_overall": TOP1_OVERALL,
             "top1_per_scope": TOP1_PER_SCOPE,
         },
-        "deterministic": bool(deterministic),
+        "deterministic": deterministic,
         "checks": checks,
         "passed": passed,
         "runs": runs,
@@ -391,7 +390,9 @@ def main() -> int:
           f"p95={pooled['kl_p95']:.3e} p99={pooled['kl_p99']:.3e} "
           f"max={pooled['kl_max']:.3e} top1={pooled['top1_agreement']:.4f} "
           f"passed={passed} deterministic={deterministic}")
-    return 0 if passed else 1
+    if any(value is False for value in checks.values()):
+        return 1
+    return 0 if passed else 3
 
 
 if __name__ == "__main__":

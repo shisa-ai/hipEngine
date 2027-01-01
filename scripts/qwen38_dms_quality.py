@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact-Q4 dense/no-evict/CR2/CR4/CR8 compact-DMS logit quality gate."""
+"""Exact-Q4 dense/no-evict/CR2/CR4/CR8 compact-DMS drift screen (exit 3)."""
 
 from __future__ import annotations
 
@@ -80,8 +80,11 @@ def _copy_f32(ptr: int, shape: tuple[int, ...], runtime: Any) -> np.ndarray:
 def _row_kl(reference: np.ndarray, candidate: np.ndarray) -> float:
     ref = np.asarray(reference, dtype=np.float64).reshape(-1)
     cand = np.asarray(candidate, dtype=np.float64).reshape(-1)
-    ref -= np.max(ref)
-    cand -= np.max(cand)
+    if (not ref.size or ref.shape != cand.shape or not np.isfinite(ref).all()
+            or not np.isfinite(cand).all()):
+        raise ValueError("expected paired finite DMS logits")
+    ref = ref - np.max(ref)
+    cand = cand - np.max(cand)
     ref_prob = np.exp(ref)
     cand_prob = np.exp(cand)
     ref_prob /= np.sum(ref_prob)
@@ -101,6 +104,8 @@ def summarize_quality(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if not rows:
         raise ValueError("quality summary requires rows")
     kls = np.asarray([float(row["kl"]) for row in rows], dtype=np.float64)
+    if not np.isfinite(kls).all():
+        raise ValueError("DMS KL rows must be finite")
     top1 = np.asarray([bool(row["top1_match"]) for row in rows], dtype=np.bool_)
     return {
         "rows": len(rows),
@@ -108,7 +113,7 @@ def summarize_quality(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "kl_p95": float(np.quantile(kls, 0.95)),
         "kl_max": float(np.max(kls)),
         "top1_agreement": float(np.mean(top1)),
-        "outer_floor_passed": bool(float(np.max(kls)) <= 0.05 and float(np.mean(top1)) >= 0.90),
+        "legacy_outer_floor_passed": bool(float(np.max(kls)) <= 0.05 and float(np.mean(top1)) >= 0.90),
     }
 
 
@@ -619,11 +624,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             },
             "rows": scenario_rows,
         }
-    no_evict = scenarios.get("no_evict")
-    if no_evict is None or not no_evict["quality"]["outer_floor_passed"]:
-        raise RuntimeError("DMS no-evict compact control failed the outer quality floor")
+    if "no_evict" not in scenarios:
+        raise RuntimeError("DMS screen requires the no-evict compact control")
+    if not all(s["deterministic_repeats"] for s in scenarios.values()):
+        raise RuntimeError("DMS repeated captures differ")
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "status": "screen",
+        "promotion_qualified": False,
         "kind": "hipengine_qwen38_dms_exact_q4_quality",
         "performance_claim": False,
         "model": {"path": str(model), "sha256": str(args.expected_artifact)},
@@ -676,6 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     result = run(build_parser().parse_args(argv))
     compact = {
+        "status": result["status"],
         "sidecar_sha256": result["sidecar_sha256"],
         "sidecar_fingerprint": result["sidecar_fingerprint"],
         "scenarios": {
@@ -688,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
     print(json.dumps(compact, indent=2, sort_keys=True))
-    return 0
+    return 3
 
 
 if __name__ == "__main__":

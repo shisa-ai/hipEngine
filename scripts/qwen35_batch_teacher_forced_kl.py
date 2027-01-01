@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Teacher-forced per-step KL / top-1 correctness gate for native Qwen3.5/PARO c>N decode.
+"""Teacher-forced per-step KL / top-1 screen for native Qwen3.5/PARO c>N decode.
 
 The free-running generated-token equal-prefix metric measures *chaotic near-tie
 tracking* over many autoregressive decode steps: a sub-ulp per-step numerical
@@ -9,8 +9,8 @@ entirely.  iter482 showed the c4 "blocker" is exactly this (FP non-associativity
 the batch context kernel vs the serial kernel), not a logic bug, so free-running
 exact equality is the wrong correctness gate for c>N.
 
-This tool implements the project correctness gate instead (see AGENTS.md:
-``KL <= 0.05 AND top-1 agreement >= 90% vs reference``) under *teacher forcing*:
+This diagnostic reports historical threshold misses without deciding model
+quality. Exit 3 means a complete screen, 1 a failed capture, 2 unavailable HIP:
 
   1. Run the c=1 serial oracle autoregressively per row, capturing its full per-step
      next-token logits.  Its argmax sequence is the teacher sequence.
@@ -69,6 +69,9 @@ def kl_divergence_from_logits(p_logits: np.ndarray, q_logits: np.ndarray) -> flo
 
     P is the reference (c=1 oracle); Q is the candidate (c>N batch path).
     """
+    if (not p_logits.size or p_logits.shape != q_logits.shape
+            or not np.isfinite(p_logits).all() or not np.isfinite(q_logits).all()):
+        raise ValueError("expected nonempty, paired finite logits")
     p_log = _log_softmax(p_logits)
     q_log = _log_softmax(q_logits)
     p = np.exp(p_log)
@@ -85,22 +88,19 @@ def summarize_metrics(
     kl_threshold: float,
     top1_threshold: float,
 ) -> dict[str, Any]:
-    """Aggregate per-(row, step) records into the gate verdict.
-
-    Each record must contain ``row`` (int), ``kl`` (float), and ``top1_match`` (bool).
-    Pass requires ``mean_kl <= kl_threshold`` AND ``top1_fraction >= top1_threshold``.
-    ``max_kl`` and ``p95_kl`` are reported for context but are not the gate.
-    """
+    """Report per-step drift and historical threshold misses, not a quality verdict."""
     n = len(records)
     if n == 0:
         return {
-            "passed": False,
+            "status": "failed",
             "reason": "no records",
             "n": 0,
             "kl_threshold": float(kl_threshold),
             "top1_threshold": float(top1_threshold),
         }
     kls = np.asarray([float(r["kl"]) for r in records], dtype=np.float64)
+    if not np.isfinite(kls).all():
+        return {"status": "failed", "reason": "nonfinite KL", "n": n}
     matches = np.asarray([bool(r["top1_match"]) for r in records], dtype=bool)
     mean_kl = float(np.mean(kls))
     max_kl = float(np.max(kls))
@@ -130,9 +130,8 @@ def summarize_metrics(
         ]
     )
     return {
-        "passed": bool(kl_ok and top1_ok),
-        "kl_passed": bool(kl_ok),
-        "top1_passed": bool(top1_ok),
+        "status": "screen",
+        "legacy_failures": [name for name, ok in (("mean_kl", kl_ok), ("top1_fraction", top1_ok)) if not ok],
         "n": int(n),
         "mean_kl": mean_kl,
         "max_kl": max_kl,
@@ -381,12 +380,12 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     )
     worst_kl = max(records, key=lambda r: r["kl"]) if records else None
     payload: dict[str, Any] = {
-        "schema": 1,
-        "kind": "teacher_forced_kl_top1_gate",
-        "status": "passed" if summary.get("passed") else "failed",
+        "schema": 2,
+        "kind": "teacher_forced_kl_top1_screen",
+        "status": summary["status"],
+        "promotion_qualified": False,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "performance_claim": False,
-        "gate": "KL(c1||batch) mean <= kl_threshold AND top-1 agreement >= top1_threshold (teacher-forced, per decode step)",
         "workload": {
             "model": str(args.model),
             "fixture": str(args.fixture),
@@ -431,15 +430,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not _hip_available():
-        print("libamdhip64.so not available; teacher-forced KL gate requires HIP/ROCm.", file=sys.stderr)
-        return 3
+        print("libamdhip64.so not available; teacher-forced KL screen requires HIP/ROCm.", file=sys.stderr)
+        return 2
     payload = run_gate(args)
     text = json.dumps(payload, indent=2, allow_nan=False)
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(text)
     print(text)
-    return 0 if payload["status"] == "passed" else 1
+    return 3 if payload["status"] == "screen" else 1
 
 
 if __name__ == "__main__":

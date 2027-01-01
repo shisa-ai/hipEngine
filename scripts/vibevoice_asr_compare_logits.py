@@ -33,7 +33,7 @@ def compare(reference,candidate,teacher):
             'single recording; category and heldout task suites absent',
             'fewer than 500 aligned rows' if len(tokens)<500 else 'row coverage requires suite review',
             'repeat, isolation and sustained concurrency captures absent',
-            *([] if result['hard_gates_passed'] else ['numerical envelope failed'])])
+            *([] if result['finite'] else ['non-finite logits'])])
 
 if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__)

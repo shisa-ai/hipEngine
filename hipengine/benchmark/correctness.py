@@ -1,4 +1,4 @@
-"""Correctness metrics used by benchmark and kernel gates."""
+"""Logit drift diagnostics for comparison reports and legacy fixtures."""
 
 from __future__ import annotations
 
@@ -22,7 +22,12 @@ def evaluate_logits(
     kl_threshold: float = 0.05,
     top1_threshold: float = 0.90,
 ) -> LogitCorrectness:
-    """Return KL/top-1 correctness for two logit tensors."""
+    """Measure logit drift. ``passed`` only reproduces the requested envelope.
+
+    It cannot qualify an operator, a model or a performance claim. In particular,
+    a softmax comparison of hidden activations can miss a constant offset and
+    reject an accurate near tie. See docs/EXECUTION-PROFILES.md §4.
+    """
 
     reference = np.asarray(reference_logits, dtype=np.float64)
     candidate = np.asarray(candidate_logits, dtype=np.float64)

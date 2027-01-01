@@ -63,10 +63,17 @@ kernel does non-causal variate attention with per-(batch, variate)
 leading-mask counts. The SDPA √head_dim score scale is folded into the
 K-side norm weight (both precisions).
 
+**Forecast quality.** Freeze held-out series groups, forecast origins, horizons
+and metrics before tuning. Give both arms the same masks and covariates available
+at the forecast origin. Compare predictions with actual future targets. Require
+no regression in point error by group and horizon, and check predicted interval
+coverage under [§4](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+Oracle fixtures alone do not establish forecast quality.
+
 **Precision modes:**
 
 - **`fp16` (production default):** FP16 storage and rocBLAS `gemm_ex`
-  FP16/FP32-accum GEMMs; gate: max ≤ 2%, mean ≤ 0.5% of per-series signal
+  FP16/FP32-accum GEMMs; fixture limits: max ≤ 2%, mean ≤ 0.5% of per-series signal
   scale vs the torch oracle on both fixtures (measured max 0.42% / mean
   0.12%).
 - **`fp32` (strict):** FP32 kernels with a double-accumulating SGEMM

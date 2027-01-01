@@ -7,8 +7,9 @@
     python scripts/model_evals.py show runs/*
 
 ``run`` continues an interrupted run in the same directory. ``score`` judges
-stored replies again. ``show`` puts any number of runs side by side. Exit status: 0 passed or complete, 1 a task lost more than
-its limit or items have no reply, 2 cannot run or cannot compare.
+stored replies again. ``show`` puts any number of runs side by side. Exit status:
+0 passed or complete, 1 confirmed or final pooled loss or missing replies, 2 cannot run or
+compare, 3 unclear (needs independent evidence). Limited runs are screens.
 """
 
 from __future__ import annotations
@@ -35,31 +36,47 @@ from hipengine.benchmark.provenance import collect_repo_state  # noqa: E402
 
 def _run(args: argparse.Namespace) -> int:
     names = tuple(dict.fromkeys(args.tasks or TASKS))
+    tasks = dict(TASKS)
+    if args.items:
+        if len(names) != 1:
+            raise EvalError('--items requires one --tasks name')
+        tasks[names[0]] = replace(tasks[names[0]], files=(args.items,))
     settings = runner.Settings(model=args.model, tasks=names, reasoning=args.reasoning,
                                max_tokens=args.max_tokens, limit=args.limit, concurrency=args.concurrency,
                                extra_body=args.extra_body)
     client = ChatClient(args.base_url, api_key=os.environ.get("OPENAI_API_KEY"), timeout_s=args.timeout)
-    skipped = {name: reason for name in names if TASKS[name].optional
-               and (reason := runner.refusal(client, settings, TASKS[name].load()[0]))}
+    skipped = {name: reason for name in names if tasks[name].optional
+               and (reason := runner.refusal(client, settings, tasks[name].load()[0]))}
     for name, reason in skipped.items():
         if args.tasks:
             raise EvalError(f"the server does not take the {name} task: {reason}")
         print(f"{name} left out, the server does not take it: {reason}", file=sys.stderr)
     settings = replace(settings, tasks=tuple(name for name in names if name not in skipped))
     details = {"base_url": args.base_url, "started_at": datetime.now(timezone.utc).isoformat(),
-               "skipped": skipped, "runner": collect_repo_state(ROOT)}
+               "skipped": skipped, "runner": collect_repo_state(ROOT),
+               'items_file': str(args.items.resolve()) if args.items else None,
+               'expected': {name: [i.id for i in runner.spaced(tasks[name].load(), args.limit)]
+                            for name in settings.tasks}}
 
     def progress(record: dict) -> None:
         outcome = record["error"] or (record["verdict"]["reason"] or "passed")
         print(f"{record['task']}/{record['id']}: {outcome}", file=sys.stderr, flush=True)
 
-    records = runner.run(settings, [TASKS[name] for name in settings.tasks], client, args.output,
+    records = runner.run(settings, [tasks[name] for name in settings.tasks], client, args.output,
                          details=details, progress=progress)
     return _finish(args.output, records)
 
 
 def _score(args: argparse.Namespace) -> int:
-    records = runner.rescore(TASKS.values(), runner.load_records(args.output))
+    run = json.loads((args.output / 'run.json').read_text())
+    tasks = TASKS.values()
+    if path := run.get('items_file'):
+        name, = run['settings']['tasks']
+        task = replace(TASKS[name], files=(Path(path),))
+        if task.data_sha256() != run['data_sha256'][name]:
+            raise EvalError('custom items changed since this run')
+        tasks = [task]
+    records = runner.rescore(tasks, runner.load_records(args.output))
     runner.write_records(args.output, records)
     return _finish(args.output, records)
 
@@ -90,17 +107,50 @@ def _describe(run: dict) -> str:
 
 
 def _compare(args: argparse.Namespace) -> int:
-    result = report.compare(runner.load_records(args.candidate), runner.load_records(args.reference))
-    arms = {"candidate": args.candidate, "reference": args.reference}
-    result["runs"] = {name: json.loads((path / "run.json").read_text(encoding="utf-8")) for name, path in arms.items()}
-    result["speed"] = {name: speed.measure(runner.load_records(path), runner.load_power(path))
+    arms = {'candidate': args.candidate, 'reference': args.reference}
+    if bool(args.retest_candidate) != bool(args.retest_reference):
+        raise EvalError('provide both retest arms')
+    if args.retest_candidate:
+        arms.update(retest_candidate=args.retest_candidate, retest_reference=args.retest_reference)
+    if args.final_candidate or args.final_reference:
+        if not (args.retest_candidate and args.final_candidate and args.final_reference):
+            raise EvalError('provide both retest arms and both final arms')
+        arms.update(final_candidate=args.final_candidate, final_reference=args.final_reference)
+    runs = {name: json.loads((path / 'run.json').read_text(encoding='utf-8')) for name, path in arms.items()}
+    records = {name: runner.load_records(path) for name, path in arms.items()}
+    screen = any(run['settings']['limit'] for run in runs.values())
+    for name, run in runs.items():
+        expected = run.get('expected')
+        if expected is not None and {(t, i) for t, ids in expected.items() for i in ids} != {
+                (r['task'], r['id']) for r in records[name]}:
+            raise EvalError(f'{name} is incomplete; finish the run')
+        if name.endswith('candidate') and run['data_sha256'] != runs[name.replace('candidate', 'reference')]['data_sha256']:
+            raise EvalError('different task data in the two arms')
+    def sample(stage):
+        if stage + '_candidate' not in runs:
+            return None
+        if screen:
+            raise EvalError('cannot adjudicate a limited run')
+        for name in ('candidate', 'reference'):
+            first, current = runs[name], runs[f'{stage}_{name}']
+            for key, value in first['settings'].items():
+                if key != 'tasks' and value != current['settings'][key]:
+                    raise EvalError(f'{name} {stage} changed {key}')
+            if first['server'] != current['server']:
+                raise EvalError(f'{name} {stage} changed server identity')
+        return records[stage + '_candidate'], records[stage + '_reference']
+
+    result = report.compare(records['candidate'], records['reference'], retest=sample('retest'), final=sample('final'))
+    result.update(runs=runs, screen_only=screen)
+    result["speed"] = {name: speed.measure(records[name], runner.load_power(path))
                        for name, path in arms.items()}
     for name, run in result["runs"].items():
         print(f"{name}: {_describe(run)}")
-    if result["runs"]["candidate"]["settings"]["limit"]:
+    if screen:
+        result.update(decision='screen', passed=False)
         print("limited run: a smoke test, not a gate result")
     for name, task in result["tasks"].items():
-        print(f"{name:13} {'ok  ' if task['passed'] else 'FAIL'} net loss {task['net_loss']} of {task['items']}, "
+        print(f"{name:13} {task['decision']} net loss {task['net_loss']} of {task['items']}, "
               f"limit {task['allowed_loss']}")
     stats = result["paired"]["paired"]
     print(f"all tasks: {len(result['lost'])} lost, {len(result['gained'])} gained, "
@@ -113,7 +163,7 @@ def _compare(args: argparse.Namespace) -> int:
         print("different --concurrency: the speeds cannot be compared")
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return 0 if result["passed"] else 1
+    return {'pass': 0, 'fail': 1, 'unclear': 3, 'screen': 3}[result['decision']]
 
 
 def _show(args: argparse.Namespace) -> int:
@@ -165,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--output", type=Path, required=True, help="run directory, outside the repository")
     run.add_argument("--tasks", nargs="+", choices=TASKS,
                      help="default: all, without vision when the server takes no pictures")
+    run.add_argument('--items', type=Path, help='use a frozen JSONL sample for a single task instead of its defaults')
     run.add_argument("--reasoning", choices=runner.REASONING_LEVELS, default="off")
     run.add_argument("--concurrency", type=_positive, default=runner.Settings.concurrency)
     run.add_argument("--max-tokens", type=_positive, help="replaces the cap of every item")
@@ -179,6 +230,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare = commands.add_parser("compare", help="apply the task limits to a candidate and its reference")
     compare.add_argument("--candidate", type=Path, required=True)
     compare.add_argument("--reference", type=Path, required=True)
+    compare.add_argument('--retest-candidate', type=Path, help='candidate on additional disjoint items')
+    compare.add_argument('--retest-reference', type=Path, help='reference on the same additional items')
+    compare.add_argument('--final-candidate', type=Path, help='candidate on a third frozen set after an unclear retest')
+    compare.add_argument('--final-reference', type=Path, help='reference on that same final set')
     compare.add_argument("--output", type=Path, help="write the full comparison as JSON")
     compare.set_defaults(action=_compare)
     show = commands.add_parser("show", help="put runs side by side: passed items and cost")

@@ -42,6 +42,8 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_mmq_prefill import (
     ud_q3_k_m_q8_mmq_prefill_policy,
 )
 from hipengine.kernels.registry import resolve
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_k_gemv import make_q8_0_weight
 
 
@@ -252,13 +254,14 @@ def _run_gpu(
         (_decode_d4_cpu(d4[plane * nblocks : (plane + 1) * nblocks]) for plane in range(residual_passes)),
         start=np.zeros((rows, hidden), dtype=np.float32),
     )
-    reference = gguf_q8_0_gemv(reconstructed, qweight)
+    weights = dequantize_gguf_data(qweight, GGMLQuantizationType.Q8_0)
+    reference = reconstructed.astype(np.float64) @ weights.astype(np.float64).T
     return _bf16_to_f32(out), reference, d4
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize(("rows", "hidden", "out_features"), [(32, 256, 128), (17, 256, 80)])
-def test_raw_q8_mmq_matches_d4_cpu_oracle_and_quality_gate(
+def test_raw_q8_mmq_matches_d4_cpu_oracle(
     rows: int,
     hidden: int,
     out_features: int,
@@ -270,19 +273,7 @@ def test_raw_q8_mmq_matches_d4_cpu_oracle_and_quality_gate(
     relative_l2 = float(np.linalg.norm(actual - reference) / max(np.linalg.norm(reference), 1e-12))
     assert relative_l2 <= 0.02
 
-    actual_shifted = actual - np.max(actual, axis=1, keepdims=True)
-    reference_shifted = reference - np.max(reference, axis=1, keepdims=True)
-    actual_prob = np.exp(actual_shifted)
-    reference_prob = np.exp(reference_shifted)
-    actual_prob /= np.sum(actual_prob, axis=1, keepdims=True)
-    reference_prob /= np.sum(reference_prob, axis=1, keepdims=True)
-    kl = np.sum(
-        reference_prob
-        * (np.log(np.maximum(reference_prob, 1e-20)) - np.log(np.maximum(actual_prob, 1e-20))),
-        axis=1,
-    )
-    assert float(np.mean(kl)) <= 0.05
-    assert float(np.mean(np.argmax(actual, axis=1) == np.argmax(reference, axis=1))) >= 0.9
+    assert_integer_projection(actual, reference, bf16=True)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

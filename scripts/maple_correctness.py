@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Teacher-forced Maple correctness gates for the packed hipEngine runtime.
+"""Teacher-forced Maple drift screens for the packed hipEngine runtime.
+
+A complete comparison exits 3. Worker errors and invalid captures fail.
 
 Two independent torch workers are available: ``packed`` executes the published
 Maple formulas over the official 5.31 GB MLX checkpoint, while ``hf`` loads the
 40.4 GB dense source checkpoint with Transformers ``trust_remote_code``. The
 remote model hard-imports FlashAttention, so the HF worker supplies only that API
 through a deterministic pure-torch shim; its code remains unmodified. For a
-same-weight implementation gate, ``--hf-match-packed-affine4`` replaces only the
+same-weight implementation comparison, ``--hf-match-packed-affine4`` replaces only the
 dense embedding/head parameters with official packed-checkpoint dequantization;
 without it, the run is a raw quantization-quality diagnostic. Torch is never
 imported by hipEngine's runtime worker.
@@ -764,6 +766,14 @@ def compare(
     with np.load(hip_path) as hip, np.load(oracle_path) as oracle:
         hip_logits = hip["logits"]
         oracle_logits = oracle["logits"]
+        if (hip_logits.ndim != 2 or not hip_logits.size or hip_logits.shape != oracle_logits.shape
+                or hip_logits.shape[0] != len(tokens)):
+            raise ValueError("expected paired [position, vocabulary] logits for every token")
+        for arm, logits in ((hip, hip_logits), (oracle, oracle_logits)):
+            if not np.isfinite(logits).all() or not np.array_equal(arm["top_ids"], logits.argmax(axis=-1)):
+                raise ValueError("expected finite logits and matching greedy IDs within each arm")
+        if "greedy_argmax_exact" in hip.files and not hip["greedy_argmax_exact"].item():
+            raise ValueError("hipEngine greedy output disagrees with its own logits")
         p = softmax(oracle_logits)
         q = softmax(hip_logits)
         kl = np.sum(
@@ -773,10 +783,18 @@ def compare(
         hip_top = hip["top_ids"].astype(np.int64)
         oracle_top = oracle["top_ids"].astype(np.int64)
         agreement = float(np.mean(hip_top == oracle_top))
-        max_abs = np.max(np.abs(hip_logits - oracle_logits), axis=-1)
+        max_abs = np.max(np.abs(hip_logits.astype(np.float64) - oracle_logits), axis=-1)
         maximum_kl = float(np.max(kl))
+        misses = []
+        if maximum_kl > 0.05:
+            misses.append("max_kl")
+        if agreement < 0.90:
+            misses.append("top1_agreement")
         result = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "status": "screen",
+            "promotion_qualified": False,
+            "legacy_failures": misses,
             "model": "deepgrove/maple-preview-2bit-mlx",
             "token_ids": list(tokens),
             "positions": len(tokens),
@@ -790,11 +808,6 @@ def compare(
             "per_position_max_abs": max_abs.astype(float).tolist(),
             "hip_elapsed_ms": hip["elapsed_ms"].astype(float).tolist(),
             "oracle_elapsed_ms": oracle["elapsed_ms"].astype(float).tolist(),
-            "gate": {
-                "kl_le_0_05": bool(maximum_kl <= 0.05),
-                "top1_ge_0_90": bool(agreement >= 0.90),
-            },
-            "passed": bool(maximum_kl <= 0.05 and agreement >= 0.90),
             "oracle": oracle_description,
         }
         if "greedy_argmax_exact" in hip.files:
@@ -804,6 +817,9 @@ def compare(
         if "hidden" in hip.files and "hidden" in oracle.files:
             hip_hidden = hip["hidden"].astype(np.float64)
             oracle_hidden = oracle["hidden"].astype(np.float64)
+            if (hip_hidden.shape != oracle_hidden.shape or not np.isfinite(hip_hidden).all()
+                    or not np.isfinite(oracle_hidden).all()):
+                raise ValueError("expected paired, finite hidden checkpoints")
             hidden_delta = hip_hidden - oracle_hidden
             hidden_dot = np.sum(hip_hidden * oracle_hidden, axis=-1)
             hidden_norm = np.linalg.norm(hip_hidden, axis=-1) * np.linalg.norm(
@@ -953,12 +969,12 @@ def main() -> int:
                     hip_logits=hip["logits"],
                     oracle_logits=oracle["logits"],
                 )
-        rendered = json.dumps(result, indent=2, sort_keys=True)
+        rendered = json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
         print(rendered)
         if args.json:
             args.json.parent.mkdir(parents=True, exist_ok=True)
             args.json.write_text(rendered + "\n", encoding="utf-8")
-        return 0 if result["passed"] else 1
+        return 3
 
 
 if __name__ == "__main__":

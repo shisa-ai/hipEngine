@@ -100,12 +100,6 @@ def _bf16_fixture(hidden: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
     return routed, shared, post_attention, norm_weight
 
 
-def _softmax(values: np.ndarray) -> np.ndarray:
-    shifted = np.asarray(values, dtype=np.float64) - float(np.max(values))
-    probs = np.exp(shifted)
-    return probs / np.sum(probs)
-
-
 @pytest.mark.parametrize("hidden", [17, 3_072])
 def test_laguna_aggregate_moe_tail_cpu_reference_preserves_two_bf16_boundaries(
     hidden: int,
@@ -220,13 +214,7 @@ def test_laguna_aggregate_moe_tail_gpu_is_byte_exact_to_three_kernel_fallback(
     np.testing.assert_array_equal(fused_hidden, expected_hidden_bits)
     np.testing.assert_array_equal(fused_norm, expected_norm_bits)
 
-    expected_logits = bf16_to_float32(expected_norm_bits)
-    actual_logits = bf16_to_float32(fused_norm)
-    expected_probs = _softmax(expected_logits)
-    actual_probs = _softmax(actual_logits)
-    kl = float(np.sum(expected_probs * np.log(expected_probs / actual_probs)))
-    assert kl <= 0.05
-    assert int(np.argmax(actual_logits)) == int(np.argmax(expected_logits))
+    assert np.isfinite(bf16_to_float32(fused_norm)).all()
 
 
 @requires_hip

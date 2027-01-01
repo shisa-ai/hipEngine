@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     free,
@@ -197,10 +197,7 @@ def _sampled_cpu_gate(
         )
     )
     cpu_weight = _exact_q6_f32_cpu(qweight[sample_cols], in_features)
-    cpu = np.asarray(
-        _bf16_to_f32(x_bf16[sample_rows]) @ cpu_weight.T,
-        dtype=np.float32,
-    )
+    cpu = _bf16_to_f32(x_bf16[sample_rows]).astype(np.float64) @ cpu_weight.astype(np.float64).T
     sampled = actual[np.ix_(sample_rows, sample_cols)]
     sampled_f32 = (
         _bf16_to_f32(sampled)
@@ -209,7 +206,7 @@ def _sampled_cpu_gate(
     )
     relative = np.abs(sampled_f32 - cpu) / np.maximum(np.abs(cpu), 1.0)
     assert float(np.max(relative)) <= 0.05
-    assert evaluate_logits(cpu, sampled_f32).passed
+    assert_operator_error(sampled_f32, cpu, bound=8e-3, bf16=output_dtype == "bf16")
 
 
 @pytest.fixture(scope="module")

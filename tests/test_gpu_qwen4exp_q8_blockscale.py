@@ -7,6 +7,7 @@ import pytest
 
 from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import free
+from tests._quantized_operator import assert_operator_error
 from tests.test_gpu_qwen4_exp_pf3_moe_schedules import _upload, _alloc, _download
 
 
@@ -128,19 +129,8 @@ def test_blockscale_raw_oracle_and_ragged_tiles(case, hidden, outputs, guarded):
             np.testing.assert_allclose(
                 (got.astype(np.uint32) << 16).view(np.float32), reference, atol=.0003)
             return
-        from hipengine.benchmark.execution_profiles import (
-            EvaluationThresholds, RowDescriptor, compare_profile_logits,
-        )
-        descriptors = [RowDescriptor(
-            scenario_id="blockscale-outer-floor", scenario_step=row,
-            request_id=str(row), teacher_step=0, category="code",
-            shape="fixture", transition="prefill",
-            teacher_token_id=int(np.argmax(cpu[row]))) for row in range(rows)]
-        quality = compare_profile_logits(
-            cpu, (got.astype(np.uint32) << 16).view(np.float32), descriptors,
-            thresholds=EvaluationThresholds(mean_kl_max=.05, p95_kl_max=.05,
-                p99_kl_max=.05, max_kl_max=.05, top1_min=.9, per_scope_top1_min=.9))
-        assert quality["hard_gates_passed"], quality["summary"]
+        actual = (got.astype(np.uint32) << 16).view(np.float32)
+        assert_operator_error(actual, reference, bound=8e-3, bf16=True)
     finally:
         for allocation in reversed(allocations):
             free(allocation)

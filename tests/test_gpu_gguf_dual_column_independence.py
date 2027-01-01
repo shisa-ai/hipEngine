@@ -34,6 +34,8 @@ import ctypes
 import numpy as np
 import pytest
 
+from tests._quantized_operator import assert_integer_projection, selected_ds4_reference
+
 _QUANT = "gguf_q5_k"
 
 
@@ -63,7 +65,7 @@ def _run(counts, in_features, out_features_a, out_features_b):
         seed=23,
     )
     actual = _run_q8_1_ds4_mmq32_selected_dual_gpu(fixture, quant=_QUANT)
-    return actual, fixture.reference
+    return actual, selected_ds4_reference(fixture, quant="q5")
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
@@ -126,14 +128,10 @@ def test_each_half_agrees_with_its_own_reference_at_every_width(
     at the same thresholds the leaf's own numeric gate uses, so the premise
     rests on correctness as well as on stability.
     """
-    from tests.test_gpu_gguf_q4_k_q8_1_selected_prefill import _max_softmax_kl
     from tests.test_gpu_gguf_q4_k_selected_wmma_prefill import _TOLERANCE_BF16
 
     actual, reference = _run(counts, in_features, out_features_a, out_features_b)
 
     np.testing.assert_allclose(actual, reference, **_TOLERANCE_BF16)
-    assert _max_softmax_kl(reference, actual) <= 0.05
-    top1 = float(
-        np.mean(np.argmax(reference, axis=-1) == np.argmax(actual, axis=-1))
-    )
-    assert top1 >= 0.9, f"top-1 agreement {top1} fell below 0.9"
+    for half in (slice(None, out_features_a), slice(out_features_a, None)):
+        assert_integer_projection(actual[:, half], reference[:, half], bf16=True)

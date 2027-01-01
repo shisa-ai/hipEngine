@@ -225,10 +225,8 @@ def test_narrow_repaired_output_passes_independent_cpu_floor():
                 ref[row, 128:] = gguf_quant_gemv(x[row:row + 1], fixture.qweight_b[expert], GGMLQuantizationType.Q4_K)[0]
         actual = bits_to_float(output)
         np.testing.assert_allclose(actual, ref, rtol=0.02, atol=0.02)
-        p = np.exp(ref.astype(np.float64) - ref.max(axis=1, keepdims=True)); p /= p.sum(axis=1, keepdims=True)
-        q = np.exp(actual.astype(np.float64) - actual.max(axis=1, keepdims=True)); q /= q.sum(axis=1, keepdims=True)
-        assert np.mean(np.sum(p * np.log(p / q), axis=1)) <= 0.05
-        assert np.mean(ref.argmax(axis=1) == actual.argmax(axis=1)) >= 0.90
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(actual, ref, bound=8e-3, bf16=True)
     finally:
         for d in reversed(allocations):
             free(d, runtime=runtime)

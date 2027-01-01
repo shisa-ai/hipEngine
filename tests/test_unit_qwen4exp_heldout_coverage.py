@@ -379,14 +379,11 @@ def test_the_same_suite_does_not_qualify_the_dense_wide_route():
 
 
 def test_qualification_claim_requires_the_evidence_to_pass():
-    """Collected is not passed, and the field name promises the second.
+    """Preserve the old heldout verdict without making drift a promotion gate.
 
-    The first version asserted ``category_heldout_qualification_claim`` on
-    complete-but-failing coverage. The real heldout run is exactly that case: 18
-    cases, four categories, real engagement - and ``hard_gates_passed: False``
-    with a per-scope KL failure at the prefill->c1 transition. A green claim on
-    that run is the same shape of defect as the two false passes this packet
-    already records.
+    The original 18-case run reached the route but missed the old per-scope
+    KL limit at prefill->c1. Its coverage was complete, not a historical pass.
+    Neither result supplies the separate evidence required for promotion.
     """
 
     gate = _gate()
@@ -404,7 +401,13 @@ def test_qualification_claim_requires_the_evidence_to_pass():
     assert failing["category_heldout_qualification_claim"] is False, (
         "a heldout run that fails a quality gate must not claim qualification"
     )
-    assert "calibrated quality thresholds" in failing["qualification_blockers"]
+    assert passing["legacy_envelope_passed"] is True
+    assert failing["legacy_envelope_passed"] is False
+    assert failing["qualification_blockers"] == passing["qualification_blockers"]
+    assert "operator reference and model-quality evidence" in failing["qualification_blockers"]
+    assert "calibrated quality thresholds" not in failing["qualification_blockers"]
+    for verdict in (passing, failing):
+        assert verdict["profile_qualification_claim"] is False
 
 
 def test_row_floor_boundary_is_inclusive():

@@ -49,15 +49,8 @@ def test_nvfp4_projects_raw_gguf_rows(batch, columns, nout, outer):
     eps = np.finfo(np.float32).eps / 2
     gamma = operations * eps / (1 - operations * eps)
     assert np.all(np.abs(actual - expected) <= gamma * abs_products)
-    np.testing.assert_array_equal(actual.argmax(-1), expected.argmax(-1))
-
-    def log_probs(logits):
-        shifted = logits - logits.max(axis=-1, keepdims=True)
-        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
-
-    ref_logp = log_probs(expected)
-    gpu_logp = log_probs(actual.astype(np.float64))
-    assert np.max((np.exp(ref_logp) * (ref_logp - gpu_logp)).sum(axis=-1)) <= 0.05
+    from tests._quantized_operator import assert_operator_error
+    assert_operator_error(actual, expected, bound=1e-5)
 
 
 @pytest.mark.parametrize('scaled', [False, True])

@@ -2,10 +2,23 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
 from scripts.laguna_f16_library_ceiling import DEFAULT_ROWS, _FAMILIES
 from scripts.laguna_f16_wmma_screen import _load_library_ceiling, _summarize
+
+
+def test_wmma_smoke_checks_arithmetic_not_channel_rank():
+    from scripts.laguna_f16_wmma_screen import _math_metrics
+
+    x = np.array([[0x3f80]], dtype=np.uint16)
+    weight = np.array([[1., 1.001]], dtype=np.float16).T
+    ref = weight.T.astype(np.float32)
+    close = _math_metrics(x, weight, ref, ref[:, ::-1])
+    assert close["pass"] and close["top1_agreement"] == 0.
+    assert not _math_metrics(x, weight, ref, ref + 5.)["pass"]
+    assert not _math_metrics(x, weight, ref, ref + np.nan)["pass"]
 
 
 def _samples(*, exact: float = 10.0, wmma: float = 2.0):

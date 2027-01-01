@@ -62,7 +62,7 @@ def test_candidate_inside_round_off_floor_passes():
                                "top1_matches": 98}
 
 
-def test_each_binding_axis_fails_on_its_own():
+def test_only_retrieval_and_repeat_failures_reject_valid_captures():
     base = dict(candidate=_stats(2e-3, 1e-2, 98, 3e-2), sc=16, cc=16, det=True)
     cases = {
         "mean_within_floor": dict(base, candidate=_stats(2.6e-3, 1e-2, 98, 3e-2)),
@@ -75,8 +75,11 @@ def test_each_binding_axis_fails_on_its_own():
     for check, case in cases.items():
         result = decide(case["candidate"], CONTROLS, case["cc"], case["sc"],
                         deterministic=case["det"])
-        assert result["status"] == "failed", check
-        assert [k for k, v in result["checks"].items() if not v] == [check]
+        diagnostic = check.endswith('_within_floor')
+        assert result['status'] == ('passed' if diagnostic else 'failed'), check
+        section = 'diagnostics' if diagnostic else 'checks'
+        assert [k for k, v in result[section].items() if not v] == [check]
+        assert not result['promotion_qualified']
 
 
 def test_ineffective_or_oversized_controls_invalidate_the_measurement():

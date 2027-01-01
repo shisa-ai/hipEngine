@@ -1702,15 +1702,15 @@ def _bind(
     # route. It selects no variant, so the manifest needs no new row: the wide
     # route and its F16-input sibling are already dispatch-time owners of the
     # lane this profile binds, and only the cast ownership between two launches
-    # changes. The decision therefore follows that lane - UD production, no
+    # changes. The decision therefore follows the UD production lane, no
     # strict fallback - while the gfx1151 `GGUF_DENSE_WIDE_F16_PAIR_POLICIES`
     # entry keeps owning which rows, layers and ordered pairs may use it.
-    # Strict, fast, batch-invariant and Q4_K_M publish False and keep the parent.
+    # Strict, batch-invariant and Q4_K_M publish False and keep the parent.
     # It is request-local state on the runner, never a process-wide switch, and
     # every bind publishes its own value so a later one cannot inherit a lane.
     dp2_pair_enabled = (
         production
-        and resolved.profile is ExecutionProfile.PRODUCTION
+        and resolved.profile in (ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)
         and not resolved.fell_back_to_strict
         and resolved.manifest.get("quant") in UD_LANE_QUANTS
     )
@@ -1991,9 +1991,9 @@ def _bind(
         for row in resolved.manifest["selections"]
     )
     # Production runs the routed F16 down owner through the ordered tile map
-    # and persistent atomic work queue; strict and fast keep the static grid.
+    # and persistent atomic work queue; fast inherits it, strict stays static.
     generator.routed_f16_work_queue = (
-        production and resolved.profile == ExecutionProfile.PRODUCTION
+        production and resolved.profile in (ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)
     )
     # The chain's non-expertgrid fallback rung: every plan keeps the out8
     # owner, and a diagnostic arm pins the output1 base on its own runner.
@@ -2256,14 +2256,8 @@ def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
 
 
 def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
-    # Production verification uses the decode-shaped small-M GR route for
-    # rows 2..8; the opt-in fast plan keeps the prefill-shaped fallback.
-    _bind(
-        generator,
-        resolved,
-        production=True,
-        verify_gr_decode_rows=resolved.profile == ExecutionProfile.PRODUCTION,
-    )
+    # Both plans verify rows 2..8 with the decode-shaped small-M GR route.
+    _bind(generator, resolved, production=True, verify_gr_decode_rows=True)
 
 
 def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
@@ -2282,15 +2276,14 @@ def _window_expert_selections(selected: str) -> tuple[VariantSelection, ...]:
 
 
 def _plan_selections(
-    quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
-    discrete: bool = False,
+    quant: str, *, gdn_prefill_variant: str | None = None, discrete: bool = False,
 ) -> tuple[VariantSelection, ...]:
     if quant == QWEN4_35B_A3B_QUANT:
         rows = _qwen4_35b_production_selections(gdn_prefill_variant=gdn_prefill_variant)
         if discrete:
             rows += (_selection(
                 'moe_linear', 'verify_rows_2_4_q5k_gate_up',
-                _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
+                Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
             ),)
             rows += _window_expert_selections(IQ_EXPERT_GEMV_VARIANT)
         # Both profiles use wide attention and the shape-guarded PLE and
@@ -2427,38 +2420,23 @@ def _register_plans(
                 binder=_strict_binder,
             ),
         )
+        plan = RuntimeProfilePlan(
+            selections=_plan_selections(quant, gdn_prefill_variant=gdn_prefill_variant, discrete=discrete),
+            kv_policy="paged_bf16_qsa_index_f32",
+            graph_policy=graphs.get(quant, _SEGMENTED),
+            binder=production_binder,
+        )
         register_runtime_profile_plan(
-            model=QWEN4_EXP_MODEL,
-            backend=backend,
-            quant=quant,
+            model=QWEN4_EXP_MODEL, backend=backend, quant=quant,
             profile=ExecutionProfile.PRODUCTION,
-            plan=RuntimeProfilePlan(
-                selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant, discrete=discrete,
-                ),
-                kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy=graphs.get(quant, _SEGMENTED),
-                binder=production_binder,
-                qualification_failure=_WITHHELD_PRODUCTION.get(quant),
-            ),
+            plan=replace(plan, qualification_failure=_WITHHELD_PRODUCTION.get(quant)),
         )
-    for quant in FAST_QUANTS:
-        if quant not in strict_plans:
-            continue
-        register_runtime_profile_plan(
-            model=QWEN4_EXP_MODEL,
-            backend=backend,
-            quant=quant,
-            profile=ExecutionProfile.FAST,
-            plan=RuntimeProfilePlan(
-                selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant, fast=True, discrete=discrete,
-                ),
-                kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy=graphs.get(quant, _SEGMENTED),
-                binder=_production_binder,
-            ),
-        )
+        if quant in FAST_QUANTS:
+            # Only explicit experiments should differ from the production baseline.
+            register_runtime_profile_plan(
+                model=QWEN4_EXP_MODEL, backend=backend, quant=quant,
+                profile=ExecutionProfile.FAST, plan=plan,
+            )
 
 
 def qwen4_exp_gfx1151_profiles_registered() -> bool:

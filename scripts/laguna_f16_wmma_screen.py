@@ -33,6 +33,7 @@ from hipengine.kernels.hip_gfx1100.linear.laguna_f16_projection import (
     laguna_f16w_wmma_comp_bf16_f32_out,
 )
 from hipengine.loading.materialize import float_array_to_bf16_bits
+from hipengine.quant.gguf import bf16_to_float32
 from scripts.laguna_f16_library_ceiling import (
     DEFAULT_ROWS,
     _FAMILIES,
@@ -196,20 +197,27 @@ def _math_smoke(
     copy_device_to_host(
         host_array_ptr(wmma), buffers.out_f32, wmma.nbytes, runtime=runtime
     )
+    return _math_metrics(x, weight, exact, wmma)
+
+
+def _math_metrics(x, weight, exact, wmma):
+    # Compare the F16 matrix operands against an independent float64 product.
+    reference = bf16_to_float32(x).astype(np.float16).astype(np.float64) @ weight.astype(np.float64).T
+    if wmma.shape != reference.shape or exact.shape != reference.shape or not reference.size:
+        raise ValueError("expected matching nonempty WMMA output shapes")
+    error = float(np.linalg.norm(wmma - reference) / max(np.linalg.norm(reference), 1e-12))
     p = _softmax(exact.astype(np.float64))
     q = _softmax(wmma.astype(np.float64))
     kl = np.sum(p * (np.log(p) - np.log(q)), axis=1)
     top1 = float(np.mean(np.argmax(exact, axis=1) == np.argmax(wmma, axis=1)))
     max_kl = float(np.max(kl))
-    max_abs = float(np.max(np.abs(wmma - exact)))
+    bound = 2e-3
     return {
-        "pass": bool(
-            np.all(np.isfinite(wmma))
-            and max_kl <= 0.05
-            and top1 >= 0.9
-        ),
-        "shape_mkn": [rows, in_features, out_features],
-        "max_abs": max_abs,
+        "pass": bool(np.isfinite(exact).all() and np.isfinite(error) and error <= bound),
+        "shape_mkn": [x.shape[0], x.shape[1], weight.shape[0]],
+        "relative_l2": error,
+        "operator_bound": bound,
+        "max_abs": float(np.max(np.abs(wmma - reference))),
         "max_kl": max_kl,
         "top1_agreement": top1,
     }
@@ -418,6 +426,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_f16_wmma_screen",
         "status": "quality_lane_admitted" if summary["pass"] else "rejected",
+        "promotion_qualified": False,
         "pass": bool(summary["pass"]),
         "performance_claim": False,
         "performance_claim_scope": (

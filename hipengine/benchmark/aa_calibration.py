@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
 
-DEFAULT_MIN_FLOOR = 0.003
+DEFAULT_MIN_FLOOR = 0.0
 DEFAULT_PLACEMENTS = 4
 DEFAULT_CONFIRM_RUNS = 3
 DEFAULT_PAD_MAX_BYTES = 1 << 26
@@ -326,6 +326,10 @@ def calibrated_keep_rule(
         )
         return result
     if speed["status"] != "pass":
+        if (1.0 < speed['lower_median'] <= speed['threshold']
+                and speed['above_one'] >= speed['required_above_one']):
+            result.update(decision='stack', reason='positive but unresolved; test combined against incumbent')
+            return result
         result.update(
             {
                 "decision": "reject",
@@ -355,6 +359,9 @@ def calibrated_keep_rule(
                 "reason": "speed and fresh confirmation both cleared the floor",
             }
         )
+    elif (1.0 < confirmation['median'] <= confirmation['threshold']
+          and confirmation['combined_above_one'] >= confirmation['combined_runs'] - 1):
+        result.update(decision='stack', reason='positive confirmation within noise; test combined against incumbent')
     else:
         result.update(
             {

@@ -20,7 +20,9 @@ def test_quality_summary_reports_mean_tail_max_top1_and_outer_floor() -> None:
     assert summary["kl_mean"] == pytest.approx(0.031 / 3)
     assert summary["kl_max"] == pytest.approx(0.020)
     assert summary["top1_agreement"] == pytest.approx(2 / 3)
-    assert summary["outer_floor_passed"] is False
+    assert summary["legacy_outer_floor_passed"] is False
+    with pytest.raises(ValueError, match="finite"):
+        summarize_quality([{**rows[0], "kl": float("nan")}])
 
 
 def test_replay_threshold_loader_binds_sidecar_and_required_scenarios(tmp_path) -> None:

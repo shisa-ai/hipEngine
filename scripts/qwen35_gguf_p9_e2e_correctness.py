@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""P9 qwen35moe GGUF E2E correctness gate.
-
-This is the formal P9 correctness contract for GGUF resident fast-path opt-ins.
+"""P9 qwen35moe GGUF free-running capture and repeatability screen.
 The current fixture compares a 512-token qwen35moe generation from the resident
 T16 decode-repack + GEMV path against the legacy row-GEMV reference path:
 
@@ -13,9 +11,9 @@ T16 decode-repack + GEMV path against the legacy row-GEMV reference path:
   unless explicitly overridden.
 
 The script runs the resident GGUF session directly so it can collect full logits
-for the prefill sample plus every decode step.  It fails loudly when KL/top-1
-drift exceeds the fixture thresholds, when final logits are not finite, or when
-the candidate token tail is not deterministic across repeats.
+for the prefill sample plus every decode step. Cross-arm KL/top-1 describe
+free-running trajectories, not matched contexts after divergence. They cannot
+qualify or reject a route. Check finite rows and exact candidate repeats.
 """
 
 from __future__ import annotations
@@ -201,18 +199,28 @@ def evaluate_candidate_repeats(
     reference_tail = reference.tail_token_ids
     reference_generated = reference.generated_token_ids
     candidate_tails = [candidate.tail_token_ids for candidate in candidates]
-    deterministic_tail = bool(candidate_tails) and all(tail == candidate_tails[0] for tail in candidate_tails)
-    deterministic_full = bool(candidates) and all(
-        candidate.generated_token_ids == candidates[0].generated_token_ids for candidate in candidates
-    )
-    if deterministic_tail_required and not deterministic_tail:
-        errors.append(f"candidate generated tails are not deterministic: {candidate_tails}")
-    if finite_final_logits_required and not reference.finite_logits:
-        errors.append("reference final logits are not finite")
+    deterministic_tail = deterministic_full = deterministic_logits = None
+    if len(candidates) > 1:
+        first = candidates[0]
+        deterministic_tail = all(tail == first.tail_token_ids for tail in candidate_tails)
+        deterministic_full = all(c.generated_token_ids == first.generated_token_ids for c in candidates[1:])
+        deterministic_logits = all(np.array_equal(c.logits, first.logits) for c in candidates[1:])
+        if not deterministic_full or not deterministic_logits:
+            errors.append('candidate generated IDs or logits are not deterministic')
+    if not candidates:
+        errors.append('no candidate capture')
 
+    def valid(run: SequenceRun) -> bool:
+        return bool(run.finite_logits and run.logits.ndim == 2 and run.logits.size
+                    and len(run.generated_token_ids) == len(run.logits) and np.isfinite(run.logits).all())
+
+    reference_valid = valid(reference)
+    if not reference_valid:
+        errors.append('reference rows are incomplete or non-finite')
     for index, candidate in enumerate(candidates):
-        if finite_final_logits_required and not candidate.finite_logits:
-            errors.append(f"candidate repeat {index} final logits are not finite")
+        if not reference_valid or not valid(candidate):
+            errors.append(f'incomplete or non-finite comparison at repeat {index}')
+            continue
         try:
             metrics = evaluate_logits(
                 reference.logits,
@@ -226,20 +234,13 @@ def evaluate_candidate_repeats(
             continue
         tokens_match_reference = candidate.generated_token_ids == reference_generated
         row_summary = _row_drift_summary(reference.logits, candidate.logits)
-        if not metrics.passed:
-            errors.append(
-                f"candidate repeat {index} drift exceeds threshold: "
-                f"kl_mean={metrics.kl_mean:.6g} <= {kl_threshold}, "
-                f"top1={metrics.top1_agreement:.6g} >= {top1_threshold}, "
-                f"first_top1_mismatch={row_summary['first_top1_mismatch']}"
-            )
         per_repeat.append(
             {
                 "repeat_index": int(index),
                 "kl_mean": metrics.kl_mean,
                 "kl_max": metrics.kl_max,
                 "top1_agreement": metrics.top1_agreement,
-                "passed": metrics.passed,
+                'legacy_envelope_passed': metrics.passed,
                 "tokens_match_reference": tokens_match_reference,
                 "generated_token_count": len(candidate.generated_token_ids),
                 "generated_tail_token_ids": candidate.tail_token_ids,
@@ -249,9 +250,14 @@ def evaluate_candidate_repeats(
                 "row_drift_summary": row_summary,
             }
         )
-    passed = not errors and bool(candidates)
+    status = 'failed' if errors else ('screen' if len(candidates) < 3 else 'repeatable')
     return {
-        "passed": passed,
+        'status': status,
+        'passed': status == 'repeatable',
+        'promotion_qualified': False,
+        'candidate_deterministic_logits': deterministic_logits,
+        'fixture_requested_tail_check': deterministic_tail_required,
+        'fixture_requested_finite_check': finite_final_logits_required,
         "errors": errors,
         "kl_threshold": float(kl_threshold),
         "top1_threshold": float(top1_threshold),
@@ -349,8 +355,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     passed = bool(correctness["passed"])
     return {
-        "schema": 1,
-        "status": "accepted" if passed else "rejected_correctness",
+        'schema': 2,
+        'status': correctness['status'],
+        'promotion_qualified': False,
         "performance_claim": False,
         "mode": "qwen35moe_p9_t16_decode_repack_plus_gemv_decode_e2e_correctness",
         "fixture": str(args.fixture),
@@ -402,7 +409,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "This gate intentionally uses the resident runner rather than public LLM.generate so it can compare full logits for every generated step.",
             "Reference is the legacy row-GEMV path with WMMA prefill and P9 GEMV decode disabled by env.",
             "Candidate is launched with HIPENGINE_GGUF_DECODE_REPACK=1 and HIPENGINE_GGUF_GEMV_DECODE=1 (and WMMA requested only to prove qwen35moe safety gating); inspect candidate.fastpath_safety_repeats for requested vs effective qwen35moe flags.",
-            "Use this command as the correctness gate for P9.A3/P9.B7-style benchmark acceptance rows before reporting throughput.",
+            'Only capture validity and candidate repeats are checked. Confirm actual routing independently and use the production quality gate.',
         ],
     }
 
@@ -435,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(payload + "\n")
-    return 0 if result["passed"] else 1
+    return {'repeatable': 0, 'screen': 3, 'failed': 1}[result['status']]
 
 
 if __name__ == "__main__":

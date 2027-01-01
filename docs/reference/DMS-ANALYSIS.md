@@ -48,7 +48,7 @@ gfx1151 finals ([`DMS.md`](DMS.md)):
 
 | Metric | Definition | Bar |
 | --- | --- | --- |
-| Max KL (nats) | worst single-step KL, candidate vs reference logits | ≤ 0.01 target, ≤ 0.05 hard floor |
+| Max KL (nats) | worst single-step KL, candidate vs reference logits | diagnostic; use [execution profiles](../EXECUTION-PROFILES.md) for promotion |
 | Mean KL (nats/token) | KLD averaged over scored steps | ≤ 0.005 |
 | Top-1 agreement | argmax equality per scored step | 100% |
 | Token match | greedy-decoded tokens identical to reference | ≥ 95% |

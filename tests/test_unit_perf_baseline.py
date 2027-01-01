@@ -40,8 +40,8 @@ def test_gpu_identity_slug_and_default_path(tmp_path: Path) -> None:
         "device_name": "AMD Radeon 8060S Graphics",
         "slug": "gfx1151-amd-radeon-8060s-graphics",
     }
-    assert default_baseline_path(gpu, directory=tmp_path) == (
-        tmp_path / "gfx1151-amd-radeon-8060s-graphics.json"
+    assert default_baseline_path(gpu, directory=tmp_path, host='Test Host') == (
+        tmp_path / 'test-host' / "gfx1151-amd-radeon-8060s-graphics.json"
     )
     # Device name already prefixed by the architecture is not duplicated.
     assert gpu_identity("gfx1100", "gfx1100 Radeon 7900 XTX")["slug"] == "gfx1100-radeon-7900-xtx"
@@ -146,6 +146,7 @@ def test_save_baseline_merges_and_rejects_other_arch(tmp_path: Path) -> None:
     save_baseline(
         path,
         gpu=gpu,
+        toolchain=toolchain,
         samples={"load.m.q4.c1.tok_s": _sample(
             "load.m.q4.c1.tok_s", "load.m.q4", 50.0, higher=True, kind="e2e", unit="tok_s"
         )},
@@ -155,18 +156,20 @@ def test_save_baseline_merges_and_rejects_other_arch(tmp_path: Path) -> None:
     assert payload["metrics"]["linear.a.us"]["value"] == 10.0
     assert payload["metrics"]["load.m.q4.c1.tok_s"]["value"] == 50.0
     assert payload["toolchain"] == toolchain
-    save_baseline(
-        path,
-        gpu=gpu,
-        samples={"linear.a.us": _sample("linear.a.us", "linear", 11.0)},
-        toolchain={"hipcc_version": "HIP version: 7.18"},
-    )
-    payload = load_baseline(path)
-    assert payload["toolchain"] == {"hipcc_version": "HIP version: 7.18"}
+    samples = {'linear.a.us': _sample('linear.a.us', 'linear', 11.0)}
+    assert payload['host']
+    for bad in (None, {}, {'hipcc_version': '7.18'}, dict(toolchain, hipcc_version='7.18')):
+        with pytest.raises(PerfBaselineError, match='toolchain'):
+            save_baseline(path, gpu=gpu, samples=samples, toolchain=bad)
+    with pytest.raises(PerfBaselineError, match='host'):
+        save_baseline(path, gpu=gpu, samples=samples, toolchain=toolchain, host='another-host')
+    with pytest.raises(PerfBaselineError, match='belongs to'):
+        save_baseline(path, gpu=gpu_identity('gfx1151', 'other'), samples=samples, toolchain=toolchain)
+    assert load_baseline(path) == payload
     with pytest.raises(PerfBaselineError, match="belongs to"):
         save_baseline(
             path,
-            gpu=gpu_identity("gfx1100", "Radeon 7900 XTX"),
+            gpu=gpu_identity("gfx1100", "Radeon 7900 XTX"), toolchain=toolchain,
             samples={"linear.a.us": _sample("linear.a.us", "linear", 11.0)},
         )
 
@@ -178,8 +181,11 @@ def test_toolchain_mismatch_reports_changed_fields() -> None:
         "hipcc_version": "HIP version: 7.18",
         "compiler_version": "clang 24",
     }) == {"hipcc_version": ("HIP version: 7.17", "HIP version: 7.18")}
-    assert toolchain_mismatch(None, recorded) == {}
-    assert toolchain_mismatch(recorded, None) == {}
+    for bad in (None, {}, {'compiler_version': 'clang'}):
+        with pytest.raises(PerfBaselineError, match='toolchain'):
+            toolchain_mismatch(bad, recorded)
+        with pytest.raises(PerfBaselineError, match='toolchain'):
+            toolchain_mismatch(recorded, bad)
 
 
 def test_check_toolchain_refuses_changed_compiler(tmp_path: Path) -> None:
@@ -188,7 +194,8 @@ def test_check_toolchain_refuses_changed_compiler(tmp_path: Path) -> None:
     path = tmp_path / "baseline.json"
     recorded = {"hipcc_version": "HIP version: 7.17", "compiler_version": "clang 24"}
     _check_toolchain(path, {"toolchain": recorded}, recorded)
-    _check_toolchain(path, {}, None)
+    with pytest.raises(PerfBaselineError, match='toolchain'):
+        _check_toolchain(path, {}, recorded)
     with pytest.raises(PerfBaselineError, match="different toolchain"):
         _check_toolchain(path, {"toolchain": recorded}, {
             "hipcc_version": "HIP version: 7.18", "compiler_version": "clang 24"

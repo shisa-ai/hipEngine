@@ -112,25 +112,13 @@ def _ordered_attention_reference(
     return result
 
 
-def _quality(actual: np.ndarray, expected: np.ndarray) -> tuple[float, float]:
-    left = expected.astype(np.float64)
-    right = actual.astype(np.float64)
-    left -= np.max(left, axis=1, keepdims=True)
-    right -= np.max(right, axis=1, keepdims=True)
-    left_prob = np.exp(left)
-    right_prob = np.exp(right)
-    left_prob /= np.sum(left_prob, axis=1, keepdims=True)
-    right_prob /= np.sum(right_prob, axis=1, keepdims=True)
-    kl = np.sum(
-        left_prob
-        * (
-            np.log(np.maximum(left_prob, 1.0e-300))
-            - np.log(np.maximum(right_prob, 1.0e-300))
-        ),
-        axis=1,
-    )
-    agreement = np.mean(np.argmax(left, axis=1) == np.argmax(right, axis=1))
-    return float(np.max(kl)), float(agreement)
+def _assert_context(actual: np.ndarray, expected: np.ndarray) -> None:
+    from tests._quantized_operator import assert_operator_error
+
+    # Check each head against the ordered FP32 attention reference.
+    assert actual.shape == expected.shape and actual.size
+    for head, reference in zip(actual, expected, strict=True):
+        assert_operator_error(head, reference, bound=1e-5)
 
 
 def test_single_page_source_is_an_exact_address_only_sibling() -> None:
@@ -429,10 +417,7 @@ def test_single_page_attention_matches_scalar_and_cpu_with_complete_spans() -> N
                 query_position=int(row_positions[0]),
                 num_kv_heads=num_kv_heads,
             )
-            kl, agreement = _quality(candidate, expected)
-            assert np.isfinite(candidate).all()
-            assert kl <= 0.05
-            assert agreement >= 0.90
+            _assert_context(candidate, expected)
 
         sentinel = np.full_like(query, np.float32(-123.25))
         copy_host_to_device(

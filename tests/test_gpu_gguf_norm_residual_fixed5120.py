@@ -5,7 +5,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -182,12 +182,8 @@ def test_fixed5120_wave256_matches_current_and_cpu_oracles() -> None:
             runtime.device_synchronize()
             control_rms = download(control_norm_d)
             candidate_rms = download(candidate_norm_d)
-            quality = evaluate_logits(
-                rmsnorm(bf16_to_float32(x), weight, _EPS),
-                bf16_to_float32(candidate_rms),
-            )
-            assert quality.kl_max <= 0.05
-            assert quality.top1_agreement >= 0.90
+            reference = rmsnorm(bf16_to_float32(x), weight, _EPS)
+            assert_operator_error(bf16_to_float32(candidate_rms), reference, bound=8e-3, bf16=True)
             assert np.isfinite(bf16_to_float32(candidate_rms)).all()
             if case_index == 0:
                 assert np.array_equal(control_rms, candidate_rms)
@@ -225,12 +221,8 @@ def test_fixed5120_wave256_matches_current_and_cpu_oracles() -> None:
             candidate_norm = download(candidate_norm_d)
             candidate_residual = download(candidate_residual_d)
             unrounded = bf16_to_float32(x) + bf16_to_float32(add)
-            quality = evaluate_logits(
-                rmsnorm(unrounded, weight, _EPS),
-                bf16_to_float32(candidate_norm),
-            )
-            assert quality.kl_max <= 0.05
-            assert quality.top1_agreement >= 0.90
+            reference = rmsnorm(unrounded, weight, _EPS)
+            assert_operator_error(bf16_to_float32(candidate_norm), reference, bound=8e-3, bf16=True)
             assert np.isfinite(bf16_to_float32(candidate_norm)).all()
             if case_index == 0:
                 assert np.array_equal(control_norm, candidate_norm)
@@ -325,12 +317,8 @@ def test_fixed5120_rounded_leaf_is_bit_identical_to_the_generic_owner() -> None:
             rounded = bf16_to_float32(control_residual)
             exact = bf16_to_float32(x) + bf16_to_float32(add)
             assert not np.array_equal(rounded, exact)
-            quality = evaluate_logits(
-                rmsnorm(rounded.reshape(rows, _HIDDEN), weight, _EPS).reshape(-1),
-                bf16_to_float32(candidate_norm),
-            )
-            assert quality.kl_max <= 0.05
-            assert quality.top1_agreement >= 0.90
+            reference = rmsnorm(rounded.reshape(rows, _HIDDEN), weight, _EPS).reshape(-1)
+            assert_operator_error(bf16_to_float32(candidate_norm), reference, bound=8e-3, bf16=True)
         finally:
             for buffer in reversed(buffers):
                 free(buffer, runtime=runtime)

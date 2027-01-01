@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare DMS codecs on every canonical prompt, including category heldouts.
 
-This offline numerical gate uses raw user text, not a chat template. It records
-teacher-forced quality; it does not assert task success or train-disjoint DMS
+This offline screen (exit 3) uses raw user text, not a chat template. It records
+teacher-forced drift; it does not assert task success or train-disjoint DMS
 quality. INT8 evaluation cannot promote a serving configuration.
 """
 from __future__ import annotations
@@ -91,8 +91,8 @@ def main():
                     if codec == 'bf16':
                         bf16_logits = actual
                     snapshot = session._dms_backend.observability_snapshot()
-                    assert session._dms_dense_prefill_pool is None
-                    assert snapshot['backend']['device_payloads']
+                    if session._dms_dense_prefill_pool is not None or not snapshot['backend']['device_payloads']:
+                        raise RuntimeError('expected compact device payloads with dense prefill released')
                 candidates[codec] = dict(
                     rows=comparisons, summary=_summary(comparisons, max_kl=.05, min_top1=.9),
                     dms=snapshot, logits_sha256=hashlib.sha256(b''.join(x.tobytes() for x in actual)).hexdigest())
@@ -105,9 +105,7 @@ def main():
             print(json.dumps({'prompt': prompt['id'], 'int8': candidates['int8']['summary']}), flush=True)
     finally:
         runner.close()
-    passed = all(c['summary']['passed'] for row in rows for c in row['candidates'].values())
-    passed = passed and all(row['candidates']['int8']['versus_bf16_dms']['passed'] for row in rows)
-    result = dict(schema=1, status='passed' if passed else 'rejected_quality', performance_claim=False,
+    result = dict(schema=2, status='screen', promotion_qualified=False, performance_claim=False,
                   serving_qualification=False, protocol='raw-user-text, dense-BF16-teacher-forced; full canonical suite',
                   model_sha256=_sha256(args.model), metadata_sha256=_sha256(args.metadata),
                   prompts_sha256=_sha256(args.prompts), provenance=provenance, rows=rows,
@@ -119,7 +117,7 @@ def main():
                                'Teacher-forced numerical quality does not establish free-running task success.'])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result,indent=2)+'\n')
-    return 0 if passed else 1
+    return 3
 
 
 if __name__ == '__main__':

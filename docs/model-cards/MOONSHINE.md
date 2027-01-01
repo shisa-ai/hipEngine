@@ -248,8 +248,8 @@ Every math/runtime phase must satisfy the applicable rules in
    wave8+argmax chain, including ties and a non-multiple-of-eight vocabulary.
 4. Complete runtime hidden/self-cache/cross-cache equivalence at retained
    positions; generated IDs exact through first EOS.
-5. KL <= 0.05 and top-1 >= 90%; the campaign's G1 target is stricter: KL 0 and
-   100% top-1 because the candidate preserves every FP16 logit bit.
+5. Apply the [operator gate](../EXECUTION-PROFILES.md). G1 additionally
+   promises every FP16 logit bit, so compare the bits directly.
 6. Zero allocation in timed regions and tracked ownership returned to baseline
    after close, reset, partial failure, and repeated reuse.
 7. `rocprofv3 --kernel-trace` from a prebuilt cached library naming the expected

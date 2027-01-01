@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""YuE2 AR replay gate: run the frozen oracle matrix through the HIP runtime.
+"""YuE2 AR replay screen: run the frozen oracle matrix through the HIP runtime.
 
 Loads the committed ``tests/fixtures/yue2/ar_replay`` matrix (real prefixes and
 forced tokens, per-branch reference logits) and replays it through
-``Yue2ArRuntime`` on the local GPU, then reports the production numerical
-envelope against the reference: full-vocabulary KL on the rows where the fixture
-kept full logits, top-1 agreement and top-8 overlap everywhere, and a
-deterministic repeat.
+``Yue2ArRuntime`` on the local GPU. Full-vocabulary KL, top-1 agreement and
+top-8 overlap describe drift, not audio quality. Exit 3 means a completed
+screen. Invalid captures and a mismatch on a requested repeat fail.
 
     python3 scripts/yue2_ar_replay.py --limit-cases 4
     python3 scripts/yue2_ar_replay.py --json benchmarks/results/<artifact>.json
@@ -49,14 +48,19 @@ def softmax_f32(values: np.ndarray) -> np.ndarray:
 def kl_divergence(reference: np.ndarray, candidate: np.ndarray) -> float:
     """KL(reference || candidate) over one full-vocabulary row.
 
-    The sum is non-negative in exact arithmetic; fp32 accumulation can return a
-    value a few 1e-11 below zero for identical rows, which is clamped so a gate
-    report never shows a negative divergence.
+    Clamp small negative roundoff in the sum to zero.
     """
-    p = softmax_f32(reference)
-    q = softmax_f32(candidate)
-    mask = p > 0
-    value = float(np.sum(p[mask].astype(np.float64) * (np.log(p[mask]) - np.log(q[mask]))))
+    def log_probs(row: np.ndarray) -> np.ndarray:
+        if not row.size or not np.isfinite(row).all():
+            raise ValueError('expected nonempty finite logits')
+        shifted = row.astype(np.float64).reshape(-1) - float(row.max())
+        return shifted - np.log(np.exp(shifted).sum())
+
+    # A finite logit difference can underflow a float32 softmax to zero.
+    if reference.size != candidate.size:
+        raise ValueError('different vocabulary sizes')
+    p, q = log_probs(reference), log_probs(candidate)
+    value = float(np.sum(np.exp(p) * (p - q)))
     return max(value, 0.0)
 
 
@@ -169,22 +173,27 @@ def evaluate(case_name: str, manifest_entry: dict, fixture: dict, rows: dict) ->
         reference, candidate = rows[label]
         record(f"{label}:L{manifest_entry['prefix_lengths'][0]}", kl_divergence(reference, candidate))
 
+    branches = 2 if manifest_entry['cfg'] else 1
+    if not rows['steps'] or ('prefill_negative' in rows) != (branches == 2) or 'prefill' not in rows:
+        raise ValueError('missing replay steps or invalid prefill branch coverage')
     for step, candidate_rows in enumerate(rows["steps"]):
+        if len(candidate_rows) != branches:
+            raise ValueError('incomplete decode branch coverage')
         for branch, candidate in enumerate(candidate_rows):
+            if candidate.shape != (VOCAB,) or not np.isfinite(candidate).all():
+                raise ValueError('expected a finite full-vocabulary decode row')
             reference = full_rows.get((step, branch))
             scope = f"{manifest_entry['phase']}:{'cfg' if manifest_entry['cfg'] else 'nocfg'}:L{manifest_entry['prefix_lengths'][0]}"
             if reference is not None:
                 record(scope, kl_divergence(reference, candidate))
             reference_ids = reference_top_ids[step, branch]
             reference_values = reference_top_vals[step, branch]
-            # Reference top-8 membership must survive in the candidate's own top-8.
+            # Report overlap with the candidate's own top-8.
             candidate_top = np.argpartition(candidate, -8)[-8:]
             hits = len(set(int(v) for v in reference_ids) & set(int(v) for v in candidate_top))
             top8_hits += hits
             top8_total += len(reference_ids)
-            reference_mass = softmax_f32(reference_values)
-            candidate_mass = softmax_f32(candidate[reference_ids])
-            top8_mass.append(float(np.sum(reference_mass * np.log(reference_mass / candidate_mass))))
+            top8_mass.append(kl_divergence(reference_values, candidate[reference_ids]))
             hit = int(candidate.argmax()) == int(reference_argmax[step, branch])
             top1_hits += int(hit)
             top1_total += 1
@@ -231,7 +240,6 @@ def evaluate(case_name: str, manifest_entry: dict, fixture: dict, rows: dict) ->
 
 
 def aggregate(results: list[dict]) -> dict:
-    kl_rows: list[float] = []
     scope_rows: dict[str, list[float]] = {}
     pooled_weighted = 0.0
     pooled_rows = 0
@@ -267,20 +275,25 @@ def aggregate(results: list[dict]) -> dict:
         },
         "top8_recall": (top8_hits / top8_total) if top8_total else None,
         "scope_mean_kl": {scope: float(np.mean(values)) for scope, values in sorted(scope_rows.items())},
-        # Row-weighted mean over every recorded full-vocabulary row: the headline
-        # gate value, so it is computed once here rather than re-derived later.
+        # Row-weighted mean over every recorded full-vocabulary row.
         "pooled_mean_kl": (pooled_weighted / pooled_rows) if pooled_rows else None,
     }
 
 
-def _gate_passes(summary: dict) -> bool:
-    """The broad floor from AGENTS.md: mean KL <= 0.05 and top-1 >= 0.9."""
-
-    pooled = summary.get("pooled_mean_kl")
-    top1 = summary.get("top1_agreement")
-    if pooled is None or top1 is None:
-        return False
-    return float(pooled) <= 0.05 and float(top1) >= 0.9
+def replay_screen(summary: dict, repeat: str) -> dict:
+    """Only validate the capture and the requested same-schedule replay."""
+    pooled = summary.get('pooled_mean_kl')
+    top1 = summary.get('top1_agreement')
+    valid = bool(
+        summary.get('cases', 0) > 0 and summary.get('rows', 0) > 0
+        and pooled is not None and np.isfinite(pooled) and pooled >= 0
+        and top1 is not None and 0 <= top1 <= 1
+        and repeat in ('bit-identical', 'not-requested')
+    )
+    return {
+        'status': 'screen' if valid else 'failed', 'capture_valid': valid,
+        'diagnostic_only': True, 'promotion_qualified': False, 'performance_claim': False,
+    }
 
 
 def _command_line(argv: list[str] | None) -> str:
@@ -348,13 +361,12 @@ def _provenance(argv: list[str] | None, fixtures: Path, repeat: str) -> dict:
         "model": "m-a-p/YuE2-3B",
         "quant": "bf16",
         "measurement_basis": (
-            "Frozen upstream-oracle fixtures replayed on this host; KL, top-1 and "
-            "top-8 are measured against the reference's recorded full-vocabulary "
-            "distributions, and the same runtime instance replays the first case "
-            "after the whole matrix."
+            "Frozen upstream-oracle fixtures replayed on this host; KL uses full-vocabulary "
+            "rows where available. Top-1 and top-8 use recorded ranks. A requested "
+            "repeat replays the first case after the matrix on the same runtime."
         ),
         "correctness_gate": {
-            "broad_floor": {"mean_kl_max": 0.05, "top1_min": 0.9},
+            "scope": "finite replay diagnostics and optional exact repeat, not audio qualification",
             "repeat": repeat,
         },
         "host": _host_identity(),
@@ -409,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
         names = requested
     elif args.limit_cases:
         names = names[: args.limit_cases]
+    if not names or args.max_steps < 0 or args.limit_cases < 0:
+        parser.error('replay needs a nonempty case set and nonnegative limits')
     model_dir = args.model_dir or os.environ.get("YUE2_MODEL_DIR") or _cached_model_dir()
 
     started = time.time()
@@ -474,18 +488,17 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             repeat_state = "bit-identical" if identical else "DIFFERS"
-            if not identical:
-                return 1
     finally:
         runtime.close()
 
     summary = aggregate(results)
-    print("[replay] aggregate:", json.dumps(summary, indent=2, sort_keys=True), flush=True)
+    screen = replay_screen(summary, repeat_state)
+    print("[replay]", screen['status'], json.dumps(summary, indent=2, sort_keys=True), flush=True)
     if args.json:
         artifact = {
             "protocol": "yue2-ar-replay",
             **_provenance(argv, fixtures, repeat_state),
-            "status": "pass" if _gate_passes(summary) else "fail",
+            **screen,
             "fixtures": str(fixtures),
             "full_artifacts": str(full_artifacts) if full_artifacts else None,
             "model_dir": str(model_dir),
@@ -498,9 +511,9 @@ def main(argv: list[str] | None = None) -> int:
             "cases": results,
         }
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
+        Path(args.json).write_text(json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n")
         print(f"[replay] wrote {args.json}", flush=True)
-    return 0
+    return 3 if screen['capture_valid'] else 1
 
 
 def rows_equal(first: dict, second: dict) -> bool:
@@ -515,9 +528,9 @@ def rows_equal(first: dict, second: dict) -> bool:
     if len(first["steps"]) != len(second["steps"]):
         return False
     return all(
-        np.array_equal(left, right)
+        len(first_step) == len(second_step)
+        and all(np.array_equal(left, right) for left, right in zip(first_step, second_step))
         for first_step, second_step in zip(first["steps"], second["steps"])
-        for left, right in zip(first_step, second_step)
     )
 
 

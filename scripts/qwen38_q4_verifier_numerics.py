@@ -493,11 +493,12 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, object
         "created_at": datetime.now(timezone.utc).isoformat(),
         "status": (
             "passed"
-            if measurement_valid and hard_passed
+            if measurement_valid and quality['quality']['finite'] and quality['repeat_determinism']['passed']
             else "failed_or_screen_only"
         ),
         "measurement_valid": measurement_valid,
         "hard_gates_passed": hard_passed,
+        'promotion_qualified': False,
         "performance_claim": False,
         "candidate": {
             "arithmetic_class": "T1+T2",

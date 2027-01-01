@@ -113,6 +113,9 @@ reports `REFRESH` or `REVIEW` for rows you intend to republish. Policy lives in
       - `w7900.py packed <Inkling-2-Mini-UD-Q4_K_M.gguf> <out> --dspark <dspark-Q8_0.gguf>`
       - `extra.py q4-mtp <Qwen4 dir> <out> <mtp-Qwen4-Q8_0.gguf>`
       - `muse.py muse <Muse model> <out> <dflash-Q4_K_M.gguf>`
+        This driver fixes the budget at 4 drafts, which turns off the 16-row tree
+        of the default settings. On the zbook that gave 32.6 instead of 48.8 tok/s.
+        Decide which one to publish and say so in the results.
       - `gemma.py gemma <Gemma model> <out> <mtp-gemma-Q8_0.gguf>`
       - `flash.py q4-mtp <Flash dir> <out> <mtp-Flash-Next-Q8_0.gguf>`
 

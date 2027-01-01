@@ -53,6 +53,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _session,
     _sha256_bytes,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -708,20 +709,18 @@ def _teacher_forced_quality(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     if not rows:
         raise ValueError("teacher-forced quality requires at least one prompt")
     all_steps = [step for row in rows for step in row["steps"]]
-    if not all_steps:
-        raise ValueError("teacher-forced quality requires at least one step")
+    if any(not row["steps"] for row in rows):
+        raise ValueError("teacher-forced comparison requires at least one step per prompt")
     max_kl = max(float(step["kl_divergence"]) for step in all_steps)
-    finite = all(bool(step["finite"]) for step in all_steps)
+    finite = all(bool(step["finite"]) and math.isfinite(float(step["kl_divergence"])) for step in all_steps)
     matches = sum(bool(step["top1_agreement"]) for step in all_steps)
     top1_agreement = matches / len(all_steps)
     categories: dict[str, Any] = {}
-    failed: list[str] = []
-    if not finite:
-        failed.append("nonfinite_logits")
-    if not math.isfinite(max_kl) or max_kl > 0.05:
-        failed.append("max_kl_above_0.05")
+    misses: list[str] = []
+    if max_kl > 0.05:
+        misses.append("max_kl_above_0.05")
     if top1_agreement < 0.9:
-        failed.append("suite_top1_below_0.9")
+        misses.append("suite_top1_below_0.9")
     for category in sorted({str(row["category"]) for row in rows}):
         category_steps = [
             step for row in rows if row["category"] == category for step in row["steps"]
@@ -729,7 +728,8 @@ def _teacher_forced_quality(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         category_matches = sum(bool(step["top1_agreement"]) for step in category_steps)
         agreement = category_matches / len(category_steps)
         category_max_kl = max(float(step["kl_divergence"]) for step in category_steps)
-        category_finite = all(bool(step["finite"]) for step in category_steps)
+        category_finite = all(bool(step["finite"]) and math.isfinite(float(step["kl_divergence"]))
+                              for step in category_steps)
         categories[category] = {
             "steps": len(category_steps),
             "top1_matches": category_matches,
@@ -738,19 +738,17 @@ def _teacher_forced_quality(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
             "finite": category_finite,
         }
         if agreement < 0.9:
-            failed.append(f"{category}_top1_below_0.9")
-        if not category_finite:
-            failed.append(f"{category}_nonfinite_logits")
+            misses.append(f"{category}_top1_below_0.9")
     return {
-        "pass": not failed,
-        "failed_checks": failed,
+        "capture_valid": finite,
+        "legacy_failures": misses,
         "steps": len(all_steps),
         "top1_matches": matches,
         "top1_agreement": top1_agreement,
         "max_kl_divergence": max_kl,
         "finite": finite,
         "categories": categories,
-        "thresholds": {
+        "legacy_thresholds": {
             "max_kl_divergence": 0.05,
             "minimum_suite_top1_agreement": 0.9,
             "minimum_each_category_top1_agreement": 0.9,
@@ -800,6 +798,8 @@ def _teacher_forced_prompt(
         for index in range(args.teacher_forced_tokens):
             for mode in comparison.modes:
                 _copy_logits(sessions[mode], results[mode], logits[mode])
+            if logits[baseline_mode].shape != logits[candidate_mode].shape:
+                raise ValueError("teacher-forced vocabulary shapes differ")
             baseline_log_probs = _normalized_log_probs(logits[baseline_mode])
             candidate_log_probs = _normalized_log_probs(logits[candidate_mode])
             probabilities = np.exp(baseline_log_probs)
@@ -869,10 +869,10 @@ def _promotion_gate(
     failed: list[str] = []
     if not shape_screen["pass"]:
         failed.append("shape_screen_failed")
-    if not teacher_forced["pass"]:
-        failed.append("teacher_forced_quality_failed")
-    if not oracle["pass"]:
-        failed.append("poolside_oracle_failed")
+    if not teacher_forced["capture_valid"]:
+        failed.append("teacher_forced_capture_invalid")
+    if not oracle["capture_valid"]:
+        failed.append("poolside_oracle_invalid")
     if not free_running["same_mode_repeat_deterministic"]:
         failed.append("free_running_repeat_not_deterministic")
     if comparison.require_exact_free_running and not free_running["all_pairs_exact"]:
@@ -949,7 +949,7 @@ def _promotion_gate(
                     )
                 )
             ),
-            "quality": "KL <= 0.05 and top-1 >= 90% suite-wide and per category",
+            "quality": "valid teacher captures; diagnostic KL and top-1 overall and per category",
             "free_running_ids": (
                 "all mode pairs exact and same-mode repeats deterministic"
                 if comparison.require_exact_free_running
@@ -1250,17 +1250,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     manifest_path = args.repacked_cache / "manifest.json"
     prompt_payload = args.prompts.read_bytes()
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": f"hipengine_laguna_prefill_{comparison.name}_category",
-        "status": "retained_category_gate" if passed else "rejected_category_gate",
-        "pass": passed,
-        "performance_claim": bool(passed and comparison.require_positive_wall),
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             f"same-owner Laguna {comparison.modes[0]} versus {comparison.modes[1]} "
             "over all ten canonical category prompts at h16/h32; model load excluded; "
             + (
-                "retained full-model performance gate"
+                "full-model timing comparison"
                 if comparison.require_positive_wall
                 else (
                     "cumulative quality ledger; performance is reported but not gated"
@@ -1321,7 +1319,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "tracked_returned_to_baseline": recovered,
         },
         "aggregate": aggregate,
-        "promotion": promotion,
+        "timing_gate": promotion,
         "memory": {
             "tracked_before": tracked_before,
             "tracked_after": tracked_after,
@@ -1335,8 +1333,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             _protocol_note(comparison),
             "Teacher forcing feeds baseline-route top-1 IDs to both routes and compares "
             "full logits.",
-            "Complete free-running IDs are reported, while KL/top-1 thresholds remain "
-            "authoritative.",
+            "A timing or repeatability check cannot qualify production. KL and top-1 are diagnostics.",
             "AR decode uses the identical exact c=1 route in both modes.",
         ],
     }

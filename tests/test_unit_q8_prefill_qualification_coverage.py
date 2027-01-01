@@ -77,9 +77,17 @@ def test_chunk_scope_is_recorded_not_inherited_from_another_run():
     assert not coverage(prefill_chunk_size=0)['complete']
 
 
-@pytest.mark.parametrize('failed', ['quality_passed', 'deterministic', 'clean'])
+def test_failed_legacy_envelope_blocks_old_claim_but_not_measurement():
+    v = qualification_verdict(coverage(), quality_passed=False, deterministic=True, clean=True)
+    assert v['measurement_valid']
+    assert not v['canonical_numerical_qualification_claim']
+    assert not v['category_heldout_qualification_claim']
+    assert not v['profile_qualification_claim']
+
+
+@pytest.mark.parametrize('failed', ['finite', 'deterministic', 'clean'])
 def test_failed_gate_blocks_both_claims(failed):
-    flags = dict(quality_passed=True, deterministic=True, clean=True)
+    flags = dict(quality_passed=True, deterministic=True, clean=True, finite=True)
     flags[failed] = False
     v = qualification_verdict(coverage(), **flags)
     assert not v['measurement_valid']

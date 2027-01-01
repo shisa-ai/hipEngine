@@ -210,7 +210,7 @@ def test_every_policy_quant_has_a_registered_owner():
 def test_all_expressible_iq_quants_are_routed(quant):
     """Every quant whose K32 groups fit `scale * int8` takes the MMQ route.
 
-    Retained on the production outer gate (max KL 0.0297 <= 0.05, top-1 100%)
+    Retained under a retired comparison (max KL 0.0297, top-1 100%)
     for prefill 127.2 -> 171.9 tok/s. The mean and p95 regress against the
     two-quant policy (0.0010796 -> 0.0014707, 0.0051188 -> 0.0077991) while the
     maximum improves (0.0354152 -> 0.0297407); that trade is recorded in

@@ -6,7 +6,7 @@ import pytest
 from scripts.laguna_gguf_correctness import (
     _greedy_step_metrics,
     _kl_from_reference_log_probs,
-    _quality_gate_passes,
+    _capture_valid,
 )
 
 
@@ -30,12 +30,14 @@ def test_laguna_quality_gate_reports_but_does_not_require_strict_greedy_ids() ->
         "tracked_returned_to_baseline": True,
     }
 
-    assert _quality_gate_passes(result, captures_pass=True)
+    assert _capture_valid(result, captures_pass=True)
     result["teacher_forced"]["top1_agreement"] = 0.875
-    assert not _quality_gate_passes(result, captures_pass=True)
+    assert _capture_valid(result, captures_pass=True)
+    result["repeat"]["exact"] = False
+    assert not _capture_valid(result, captures_pass=True)
 
 
-def test_laguna_quality_gate_bounds_teacher_forced_candidate_exact_kl() -> None:
+def test_laguna_requires_finite_teacher_forced_candidate_exact_kl() -> None:
     result = {
         "first_token": {
             "finite_logits": True,
@@ -50,9 +52,12 @@ def test_laguna_quality_gate_bounds_teacher_forced_candidate_exact_kl() -> None:
         "tracked_returned_to_baseline": True,
     }
 
-    assert _quality_gate_passes(result, captures_pass=True)
+    assert _capture_valid(result, captures_pass=True)
     result["teacher_forced"]["candidate_vs_exact"]["max_kl"] = 0.0501
-    assert not _quality_gate_passes(result, captures_pass=True)
+    assert _capture_valid(result, captures_pass=True)
+    assert not _capture_valid(result, captures_pass=False)
+    result["teacher_forced"]["candidate_vs_exact"]["max_kl"] = float("inf")
+    assert not _capture_valid(result, captures_pass=True)
 
 
 def test_laguna_greedy_step_metrics_exposes_low_margin_mismatch() -> None:

@@ -6,7 +6,9 @@ Before trying a mechanism, search new entries and the [frozen ledger](../EXPERIM
 rg -i 'mechanism' benchmarks/experiments benchmarks/EXPERIMENTS.md
 ```
 
-Create one file per candidate, kept or not. Replace `split-k` with a short slug.
+Create one file per concluded mechanism or sweep, kept or not. Summarize the
+range tested, winners, misses and reason for stopping. Keep raw samples local.
+Replace `split-k` with a short slug.
 `mktemp` adds a random suffix so independent runs can use the same date and slug.
 
 ```sh
@@ -14,7 +16,7 @@ entry=$(mktemp "benchmarks/experiments/$(date -u +%F)-split-k-XXXXXXXXXXXX.md")
 printf '%s\n' "$entry"
 ```
 
-Write one line in that file using the ledger fields:
+Use one line per distinct decision in that file, with the ledger fields:
 
 ```text
 Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref

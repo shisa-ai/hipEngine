@@ -13,9 +13,8 @@ subblock and reuses them for all 8 packs and 8 output columns.
 The RED contract is therefore BIT-EXACT equality between the two kernels:
 identical integer dp4a terms and identical f32 evaluation order mean the
 only admissible difference is load scheduling, not values. Both arms are
-additionally checked against the plain-q8_1 CPU oracle (rtol 2e-2), the
-outer KL <= 0.05 / top-1 >= 0.90 floor vs the exact-weight reference, and
-run-to-run determinism.
+also checked against a float64 plain-Q8_1 CPU oracle and for run-to-run
+determinism.
 """
 from __future__ import annotations
 
@@ -40,14 +39,12 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_q8_1_dp4a_vdr_gemv import (
     gguf_q4_k_q8_1_dp4a_ctl_bf16_f32_out,
     gguf_q4_k_q8_1_dp4a_vdr_bf16_f32_out,
 )
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _exact_oracle,
     _q8_oracle,
-    _softmax_kl,
-    _top1,
     _weights,
 )
 
@@ -159,8 +156,8 @@ def test_vdr_bit_identical_to_control(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_dp4a_arms_match_q8_oracle_with_outer_floor(vdr_library, q4_library) -> None:
-    """Both arms track the plain-q8_1 CPU oracle and pass the outer floor."""
+def test_dp4a_arms_match_q8_oracle(vdr_library, q4_library) -> None:
+    """Check both schedules on the same quantized activations."""
     rng = np.random.default_rng(0x6A341577)
     in_features, out_features, rows = 512, 256, 1
     qweight = _weights(
@@ -177,13 +174,9 @@ def test_dp4a_arms_match_q8_oracle_with_outer_floor(vdr_library, q4_library) -> 
     q8_reference = _q8_oracle("q4", x_f32, x_rows, selected, qweight)
     for name, candidate in (("control", ctl), ("vdr", vdr)):
         np.testing.assert_allclose(
-            candidate, q8_reference, rtol=2.0e-2, atol=2.0e-2
+            candidate, q8_reference, rtol=2.0e-2, atol=2.0e-2, err_msg=name
         )
-    exact_reference = _exact_oracle("q4", x_f32, x_rows, selected, qweight)
-    for name, candidate in (("control", ctl), ("vdr", vdr)):
-        _, kl_max = _softmax_kl(exact_reference, candidate)
-        assert kl_max <= 0.05, name
-        assert _top1(exact_reference, candidate) >= 0.90, name
+        assert_integer_projection(candidate, q8_reference)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

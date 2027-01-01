@@ -436,13 +436,10 @@ Follow [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) and
 
 - **Strict paths** preserve their declared exact or parent-parity arithmetic
   contract.
-- **Production paths** may reassociate only after exact state/control ownership,
-  deterministic/isolation checks, calibrated mean/tail/max KL and top-1 gates,
-  BF16-relative checks where applicable, and the full task/category suite.
+- **Production paths** require exact state/control ownership, determinism,
+  isolation, precision-class operator checks and applicable model outcomes.
 - Every fused or production variant keeps a registered strict fallback.
-- The broad smoke floor—KL at most 0.05 and at least 90% top-1 agreement against
-  the CPU reference—is necessary but not enough to promote a production
-  default.
+- Strict-relative KL and top-1 help locate changes, not decide promotion.
 
 Reduction order, conversion points, and softmax chronology are semantics, not
 mere implementation detail. A faster kernel that changes one mandatory token or
@@ -1870,12 +1867,11 @@ structural change affected.
 
 ### Step 8: Know when to stop
 
-An optimization loop needs a termination rule as much as a starting point. Pivot
-to a different lane when retained wins fall into the 1% range while larger
-structural lanes remain open, or after roughly three consecutive non-improving
-attempts on the same mechanism. A run of correct, memory-neutral, sub-1% keeps
-is acceptable polish, but it does not substitute for the structural lane that
-would change the bottleneck class.
+Set a budget and name the signal that would show the design is working. When
+the budget expires or the signal stays inside measured noise, compare the next
+experiment with other ways to remove the bottleneck. A cheaper improvement or
+measurable progress toward fusion can justify continuing. Neither a small gain
+nor a fixed number of attempts forces a pivot. See [OPTIMIZATION.md §2](OPTIMIZATION.md#2-ceiling-and-pivot).
 
 Maintain three to five conceptually distinct hypothesis families rather than a
 single-incumbent hill climb: one low-risk improvement close to the incumbent,
@@ -1906,7 +1902,7 @@ Use these paths when applying the guide:
 | PM4 transport | [PM4.md](reference/PM4.md) |
 | Speculative-decode economics and gates | [SPECULATIVE-DECODE.md](reference/SPECULATIVE-DECODE.md), [MTP.md](reference/MTP.md), [DFLASH.md](reference/DFLASH.md) |
 | Dispatch floor, launch census, persistent kernels | [MEGAKERNEL.md](reference/MEGAKERNEL.md) |
-| Sprint contracts, prize framing, and stop rules | [PROCESS-IMPROVEMENT.md](archive/PROCESS-IMPROVEMENT.md) |
+| Experiment budgets, small wins and pivot decisions | [OPTIMIZATION.md](OPTIMIZATION.md#2-ceiling-and-pivot) |
 | Exploration firewall and evaluation-set discipline | [PROCESS-EXPLORATION.md](reference/PROCESS-EXPLORATION.md) |
 | Concurrent serving, admission, and c=N economics | [CONCURRENCY2.md](reference/CONCURRENCY2.md) |
 | Tuning knobs and their measured defaults | [ENVS.md](ENVS.md) |

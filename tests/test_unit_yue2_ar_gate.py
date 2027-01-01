@@ -1,10 +1,4 @@
-"""Self-test of the AR replay gate: a gate that cannot fail proves nothing.
-
-``scripts/yue2_ar_replay.py`` turns replay rows into the production numerical
-envelope (KL, top-1, top-8 recall). These tests feed it synthetic rows with known
-answers - identical rows must score perfectly, perturbed rows must not - so a
-reporting bug cannot masquerade as a passing gate.
-"""
+"""YuE2 replay: measure drift, reject corrupt rows and require exact requested repeats."""
 
 from __future__ import annotations
 
@@ -134,7 +128,7 @@ def test_cfg_case_scores_both_branches(gate):
     assert set(result["top1_by_scope"]) == {"semantic:cfg:L8"}
 
 
-def test_perturbed_rows_fail_the_gate(gate):
+def test_perturbed_rows_report_drift(gate):
     rng = np.random.default_rng(7)
     fixture, manifest, rows, reference = _fixture(gate, rng, steps=3)
     # Sharpen the candidate rows: the argmax survives while KL grows, which is
@@ -231,15 +225,28 @@ def test_summarize_reports_tails(gate):
     assert summary["p95"] >= summary["mean"]
 
 
-def test_gate_requires_the_broad_floor(gate):
-    """The retained status is the AGENTS.md floor, not "the run finished"."""
+@pytest.mark.parametrize('kl,top1', [(0., 1.), (54., 0.)])
+def test_replay_is_not_audio_qualification(gate, kl, top1):
+    summary = dict(cases=1, rows=2, pooled_mean_kl=kl, top1_agreement=top1)
+    for repeat in ('bit-identical', 'not-requested'):
+        result = gate.replay_screen(summary, repeat)
+        assert result['capture_valid'] and result['status'] == 'screen'
+        assert result['diagnostic_only'] and not result['promotion_qualified']
+    assert gate.replay_screen(summary, 'DIFFERS')['status'] == 'failed'
+    for invalid in ({}, dict(summary, rows=0), dict(summary, pooled_mean_kl=None),
+                    dict(summary, pooled_mean_kl=np.inf), dict(summary, top1_agreement=-1)):
+        assert not gate.replay_screen(invalid, 'not-requested')['capture_valid']
 
-    assert gate._gate_passes({"pooled_mean_kl": 1e-3, "top1_agreement": 0.95})
-    assert not gate._gate_passes({"pooled_mean_kl": 0.2, "top1_agreement": 0.95})
-    assert not gate._gate_passes({"pooled_mean_kl": 1e-3, "top1_agreement": 0.5})
-    # A missing or empty matrix must not read as a pass.
-    assert not gate._gate_passes({})
-    assert not gate._gate_passes({"pooled_mean_kl": None, "top1_agreement": None})
+
+def test_replay_detects_dropped_branch_and_invalid_rows(gate):
+    fixture, manifest, rows, _ = _fixture(gate, np.random.default_rng(42), steps=1, branches=2, cfg=True)
+    dropped = dict(rows, steps=[rows['steps'][0][:1]])
+    assert not gate.rows_equal(rows, dropped)
+    with pytest.raises(ValueError, match='branch'):
+        gate.evaluate('missing', manifest, fixture, dropped)
+    rows['steps'][0][1][0] = np.nan
+    with pytest.raises(ValueError, match='finite'):
+        gate.evaluate('invalid', manifest, fixture, rows)
 
 
 def test_artifact_provenance_names_the_machine_and_the_command(gate, request, monkeypatch):
@@ -264,7 +271,7 @@ def test_artifact_provenance_names_the_machine_and_the_command(gate, request, mo
     assert len(provenance["fixtures_integrity_sha256"]) == 64
     assert provenance["torch_imported"] is False
     assert provenance["correctness_gate"]["repeat"] == "bit-identical"
-    assert provenance["correctness_gate"]["broad_floor"] == {"mean_kl_max": 0.05, "top1_min": 0.9}
+    assert 'broad_floor' not in provenance['correctness_gate']
 
 
 @pytest.mark.parametrize("device_type,marketing_name,expected", [

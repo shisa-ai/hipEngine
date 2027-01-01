@@ -300,12 +300,8 @@ def test_dense_real_rows_exact_and_cpu_outer_gate(library, entry, rows, output):
                                           want.view(np.uint32 if output == 'f32' else np.uint16))
         teacher = bf16_to_float32(x).astype(np.float64) @ weights.astype(np.float64).T
         actual = host[1:-1] if output == 'f32' else bf16_to_float32(host[1:-1])
-        def probabilities(a):
-            e = np.exp(a - a.max(axis=1, keepdims=True))
-            return e / e.sum(axis=1, keepdims=True)
-        p, q = probabilities(teacher), probabilities(actual.astype(np.float64))
-        assert np.max(np.sum(p * (np.log(p) - np.log(q)), axis=1)) <= 0.05
-        assert np.mean(teacher.argmax(axis=1) == actual.argmax(axis=1)) >= 0.9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(actual, teacher, bound=8e-3 if output == 'bf16' else 1e-5, bf16=output == 'bf16')
     finally:
         for buf in reversed(buffers):
             free(buf)

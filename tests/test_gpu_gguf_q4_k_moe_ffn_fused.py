@@ -5,7 +5,7 @@ selected (token, expert) row, intermediate on-chip) against the B0 CPU oracle:
 
   * f32 path: per-selected-row down output matches a CPU per-row recompute, and
     the routing-weighted combine matches B0 ``gguf_moe_selected_ffn`` tightly;
-  * bf16 path: the combine clears the project KL<=0.05 / top-1>=90% gate vs B0;
+  * bf16 path: the CPU chain uses the same BF16 intermediate stores;
   * row-invariance: rows=1 alone is bit-identical to the same row inside a batch
     (the T1 self-consistency requirement);
 
@@ -19,7 +19,6 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
 from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.cpu_reference import gguf_moe_selected_ffn, gguf_quant_gemv
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_moe_ffn_fused import (
@@ -28,6 +27,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_moe_ffn_fused import (
     gguf_q4_k_selected_ffn_fused_f32_f32_out,
 )
 from hipengine.quant.gguf import GGMLQuantizationType
+from tests._quantized_operator import assert_operator_error
 from tests.test_unit_cpu_reference_moe_ffn import (
     FFN_LEN,
     HIDDEN,
@@ -84,10 +84,13 @@ def _silu(v: np.ndarray) -> np.ndarray:
     return v / (np.float32(1.0) + np.exp(-v).astype(np.float32))
 
 
-def _cpu_per_row_down(f: dict) -> np.ndarray:
+def _cpu_per_row_down(f: dict, *, bf16: bool = False) -> np.ndarray:
     """CPU reference for the per-selected-row down output (no routing combine)."""
 
-    x = f["x"].astype(np.float32)
+    def store(values):
+        return _bf16_u16_to_f32(_f32_to_bf16_u16(values)) if bf16 else values
+
+    x = store(f["x"].astype(np.float32))
     sel = f["selected_experts"]
     out = np.zeros((ROWS, HIDDEN), dtype=np.float32)
     for r in range(ROWS):
@@ -96,9 +99,9 @@ def _cpu_per_row_down(f: dict) -> np.ndarray:
         xt = x[t : t + 1]
         gate = gguf_quant_gemv(xt, f["gate_q"][e], Q4_K)
         up = gguf_quant_gemv(xt, f["up_q"][e], Q4_K)
-        inter = (_silu(gate) * up).astype(np.float32)
+        inter = store(_silu(store(gate)) * store(up))
         down = gguf_quant_gemv(inter, f["down_q"][e], Q4_K)
-        out[r] = down[0]
+        out[r] = store(down)[0]
     return out
 
 
@@ -175,19 +178,15 @@ def test_fused_f32_combine_matches_b0_oracle(fused_library):
     assert max_rel < 5e-3, f"max_rel={max_rel}"
 
 
-def test_fused_bf16_combine_passes_kl_top1_gate(fused_library):
+def test_fused_bf16_combine_matches_cpu_chain(fused_library):
     f = build_b0_fixture()
     gpu = _run_fused(
         fused_library, dtype="bf16", x=f["x"], selected=_selected_flat(f),
         gate=f["gate_q"], up=f["up_q"], down=f["down_q"], x_rows=TOKENS, rows=ROWS,
     )
-    combined = _combine(gpu, f["routing_weights"])
-    oracle = gguf_moe_selected_ffn(
-        f["x"], f["selected_experts"], f["routing_weights"], f["gate_q"], f["up_q"], f["down_q"],
-        Q4_K, Q4_K, Q4_K,
-    )
-    result = evaluate_logits(oracle, combined)
-    assert result.passed, f"kl_mean={result.kl_mean} kl_max={result.kl_max} top1={result.top1_agreement}"
+    cpu = _cpu_per_row_down(f, bf16=True)
+    assert_operator_error(gpu, cpu, bound=8e-3)
+    assert_operator_error(_combine(gpu, f["routing_weights"]), _combine(cpu, f["routing_weights"]), bound=8e-3)
 
 
 def test_fused_is_row_invariant(fused_library):

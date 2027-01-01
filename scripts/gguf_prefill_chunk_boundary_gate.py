@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""GGUF prefill chunk-boundary numerical gate.
+"""Reproduce the historical GGUF chunk-boundary drift screen.
+
+The smoke-floor exit code reproduces the old comparison. It does not decide
+whether to investigate or promote a new chunk size.
 
 Chunk boundaries change reduction grouping, so changing a prefill chunk size is
 an arithmetic change and needs a numerical gate rather than an assumption. This
 compares the last-token logits of the same prompt prefilled at different
 linear/MoE chunk sizes and reports KL, top-1 agreement and max absolute logit
 difference for every pair, **plus a same-config repeat** which is the run-noise
-floor on this host. A chunk change is admissible only when its cross-config KL
-is far below the measured same-config floor; the historical 512-row decision
-recorded KL 0.00013 at 2048 tokens against a 0.034 run-noise floor.
+floor on this host. The historical 512-row decision recorded KL 0.00013 at
+2048 tokens against a 0.034 run-noise floor.
 
 Both arms disable the backend geometry policy and pass the size explicitly, so
 the comparison isolates the chunk size. Under the manual-chunk contract that
@@ -39,7 +41,7 @@ from hipengine.runtime.prefill import PrefillConfig  # noqa: E402
 
 DEFAULT_MODEL = "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
 TOKEN_ID = 9707
-# docs/EXECUTION-PROFILES.md outer smoke floor for a new arithmetic path.
+# Historical smoke limits, retained only for reproducing earlier reports.
 KL_FLOOR = 0.05
 TOP1_FLOOR = 0.90
 
@@ -106,8 +108,7 @@ def main() -> int:
 
     probabilities = {name: _softmax(values) for name, values in logits.items()}
 
-    # Same-config repeats are the run-noise floor; they are the baseline every
-    # cross-config pair has to beat.
+    # Report same-config variation alongside cross-config drift.
     noise: list[dict[str, object]] = []
     for chunk in chunks:
         first = f"{chunk}#0"

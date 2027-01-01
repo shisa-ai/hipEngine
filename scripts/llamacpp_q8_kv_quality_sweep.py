@@ -8,8 +8,8 @@ in tools/perplexity/README.md:
 1. run a reference pass with F16 KV and ``--kl-divergence-base`` to save logits;
 2. run a candidate pass with Q8_0 KV, the same logit file, and
    ``--kl-divergence``;
-3. parse mean/max KL and "same top p" so the row can be compared to hipEngine's
-   KL/top-1 quality guard.
+3. parse mean/max KL and "same top p" to reproduce hipEngine's historical
+   KL/top-1 comparison. The JSON verdict does not qualify model quality.
 
 Large contexts produce very large temporary logit files: roughly
 ``ctx * vocab * 2`` bytes.  The script deletes them by default after each row;

@@ -134,13 +134,8 @@ def test_q8_row4_compact_tails_and_cpu_reference(threads, bundle):
             for e in range(experts)])
         got = _bf16_bits_to_f32(actual[1])
         np.testing.assert_allclose(got, expected, rtol=.01, atol=.01)
-        def logsoftmax(a):
-            a = a.astype(np.float64)
-            a -= a.max(axis=-1, keepdims=True)
-            return a - np.log(np.exp(a).sum(axis=-1, keepdims=True))
-        lp, lq = logsoftmax(expected), logsoftmax(got)
-        assert np.max(np.sum(np.exp(lp) * (lp - lq), axis=-1)) <= .05
-        assert np.mean(expected.argmax(-1) == got.argmax(-1)) >= .9
+        from tests._quantized_operator import assert_operator_error
+        assert_operator_error(got, expected, bound=8e-3, bf16=True)
     finally:
         for buf in reversed(allocations):
             free(buf, runtime=runtime)

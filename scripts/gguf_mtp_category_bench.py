@@ -2144,17 +2144,19 @@ def compare_objective_metrics(
     budget_label: str | int,
     *,
     tolerance: float = 0.0,
+    tok_s_tolerance: float | None = None,
+    ratio_tolerance: float | None = None,
+    acceptance_tolerance: float | None = None,
+    guard_acceptance: bool = False,
 ) -> dict[str, Any]:
-    """Compare candidate objective metrics against a baseline.
-
-    The loop guard is speed-first: accepted/output is reported, but it is not a
-    keep criterion by itself. Future keep/revert loops should require
-    ``guarded_improved`` (full-suite tok/s and true-AR ratio improve) and, for
-    proposal/selector work, ``draft_acceptance_improved`` as well. Train deltas
-    are reported, but train-only gains cannot pass if heldout/category speed or
-    draft efficiency regress.
-    """
-    if not math.isfinite(tolerance) or tolerance < 0.0:
+    """Use absolute noise bounds in each metric's units. Acceptance is opt-in."""
+    limits = {
+        'decode_tok_s_weighted': tolerance if tok_s_tolerance is None else tok_s_tolerance,
+        'mtp_vs_true_ar_decode_ratio': tolerance if ratio_tolerance is None else ratio_tolerance,
+        'draft_acceptance': tolerance if acceptance_tolerance is None else acceptance_tolerance,
+        'accepted_per_output': tolerance,
+    }
+    if any(not math.isfinite(limit) or limit < 0.0 for limit in limits.values()):
         raise BenchError("objective comparison tolerance must be finite and non-negative")
     baseline = objective_metrics_for_budget(baseline_summary, budget_label)
     candidate = objective_metrics_for_budget(candidate_summary, budget_label)
@@ -2194,63 +2196,29 @@ def compare_objective_metrics(
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
     report_only_improvements: list[dict[str, Any]] = []
-    nonregression_fields = ("draft_acceptance", "decode_tok_s_weighted", "mtp_vs_true_ar_decode_ratio")
-    report_only_fields = ("accepted_per_output",)
+    report_only_regressions: list[dict[str, Any]] = []
     required_speed_improvement_fields = ("decode_tok_s_weighted", "mtp_vs_true_ar_decode_ratio")
+    nonregression_fields = required_speed_improvement_fields + (('draft_acceptance',) if guard_acceptance else ())
+    report_only_fields = tuple(field for field in fields if field not in nonregression_fields)
     gated_split_scopes = ("full", "heldout")
     gated_category_scopes = tuple(sorted(baseline_categories))
-    for split_name in gated_split_scopes:
-        for field in nonregression_fields:
-            delta = deltas[split_name][field]
-            payload = {
-                "split": split_name,
-                "field": field,
-                "baseline": float(baseline[split_name][field]),
-                "candidate": float(candidate[split_name][field]),
-                "delta": delta,
-            }
-            if delta < -tolerance:
-                regressions.append(payload)
-            elif delta > tolerance:
-                improvements.append(payload)
-        for field in report_only_fields:
-            delta = deltas[split_name][field]
-            if delta > tolerance:
-                report_only_improvements.append(
-                    {
-                        "split": split_name,
-                        "field": field,
-                        "baseline": float(baseline[split_name][field]),
-                        "candidate": float(candidate[split_name][field]),
-                        "delta": delta,
-                    }
-                )
-    for category in gated_category_scopes:
-        for field in nonregression_fields:
-            delta = category_deltas[category][field]
-            payload = {
-                "category": category,
-                "field": field,
-                "baseline": float(baseline_categories[category][field]),
-                "candidate": float(candidate_categories[category][field]),
-                "delta": delta,
-            }
-            if delta < -tolerance:
-                regressions.append(payload)
-            elif delta > tolerance:
-                improvements.append(payload)
-        for field in report_only_fields:
-            delta = category_deltas[category][field]
-            if delta > tolerance:
-                report_only_improvements.append(
-                    {
-                        "category": category,
-                        "field": field,
-                        "baseline": float(baseline_categories[category][field]),
-                        "candidate": float(candidate_categories[category][field]),
-                        "delta": delta,
-                    }
-                )
+    for dimension, scopes, before, after, changes in (
+        ('split', gated_split_scopes, baseline, candidate, deltas),
+        ('category', gated_category_scopes, baseline_categories, candidate_categories, category_deltas),
+    ):
+        for scope in scopes:
+            for field in fields:
+                delta = changes[scope][field]
+                if abs(delta) <= limits[field]:
+                    continue
+                if field in nonregression_fields:
+                    target = improvements if delta > 0 else regressions
+                else:
+                    target = report_only_improvements if delta > 0 else report_only_regressions
+                target.append({
+                    dimension: scope, 'field': field, 'baseline': float(before[scope][field]),
+                    'candidate': float(after[scope][field]), 'delta': delta,
+                })
 
     required_speed_improvements: list[dict[str, Any]] = []
     missing_required_speed_improvements: list[dict[str, Any]] = []
@@ -2263,12 +2231,12 @@ def compare_objective_metrics(
             "candidate": float(candidate["full"][field]),
             "delta": delta,
         }
-        if delta > tolerance:
+        if delta > limits[field]:
             required_speed_improvements.append(payload)
         else:
             missing_required_speed_improvements.append(payload)
     draft_acceptance_delta = deltas["full"]["draft_acceptance"]
-    draft_acceptance_improved = draft_acceptance_delta > tolerance
+    draft_acceptance_improved = draft_acceptance_delta > limits['draft_acceptance']
     guarded_improved = not regressions and not missing_required_speed_improvements
 
     if regressions:
@@ -2293,6 +2261,8 @@ def compare_objective_metrics(
         "regressions": regressions,
         "improvements": improvements,
         "report_only_improvements": report_only_improvements,
+        'report_only_regressions': report_only_regressions,
+        'tolerances': limits,
         "required_speed_improvements": required_speed_improvements,
         "missing_required_speed_improvements": missing_required_speed_improvements,
         "tolerance": tolerance,
@@ -2304,7 +2274,7 @@ def compare_objective_metrics(
         "category_deltas": category_deltas,
         "decision_rule": (
             "full-suite decode_tok_s_weighted and mtp_vs_true_ar_decode_ratio must improve for guarded_improved; "
-            "full/heldout/every-category draft_acceptance, decode_tok_s_weighted, and mtp_vs_true_ar_decode_ratio must not regress; "
+            f"full/heldout/every-category {', '.join(nonregression_fields)} must not regress; "
             "accepted_per_output is report-only and cannot justify a keep by itself; train deltas are report-only"
         ),
     }
@@ -2316,6 +2286,10 @@ def compare_objective_metrics_for_budgets(
     budget_labels: list[str | int],
     *,
     tolerance: float = 0.0,
+    tok_s_tolerance: float | None = None,
+    ratio_tolerance: float | None = None,
+    acceptance_tolerance: float | None = None,
+    guard_acceptance: bool = False,
 ) -> dict[str, Any]:
     """Compare multiple MTP budgets with B1 as the primary keep metric.
 
@@ -2335,7 +2309,11 @@ def compare_objective_metrics_for_budgets(
         labels.append(label)
 
     per_budget = {
-        label: compare_objective_metrics(baseline_summary, candidate_summary, label, tolerance=tolerance)
+        label: compare_objective_metrics(
+            baseline_summary, candidate_summary, label, tolerance=tolerance,
+            tok_s_tolerance=tok_s_tolerance, ratio_tolerance=ratio_tolerance,
+            acceptance_tolerance=acceptance_tolerance, guard_acceptance=guard_acceptance,
+        )
         for label in labels
     }
     primary_label = labels[0]
@@ -2362,6 +2340,7 @@ def compare_objective_metrics_for_budgets(
         "decision_state": decision_state,
         "tolerance": tolerance,
         "per_budget": per_budget,
+        'tolerances': primary['tolerances'],
         "regressions": [
             {"budget": label, **regression}
             for label, row in per_budget.items()
@@ -2375,8 +2354,7 @@ def compare_objective_metrics_for_budgets(
         "decision_rule": (
             f"primary budget {primary_label} must improve full-suite decode_tok_s_weighted and "
             "mtp_vs_true_ar_decode_ratio; every listed budget must pass full/heldout/category "
-            "non-regression guards for draft_acceptance, decode_tok_s_weighted, and "
-            "mtp_vs_true_ar_decode_ratio; accepted_per_output is report-only"
+            f"non-regression guards for {', '.join(primary['nonregression_fields'])}; accepted_per_output is report-only"
         ),
     }
 
@@ -2707,6 +2685,11 @@ def main() -> int:
         default=0.0,
         help="Finite non-negative tolerance for guarded comparison regressions; default is exact non-regression.",
     )
+    parser.add_argument('--compare-tok-s-tolerance', type=float, help='absolute noise in decode tokens/s')
+    parser.add_argument('--compare-ratio-tolerance', type=float, help='absolute noise in the true-AR ratio')
+    parser.add_argument('--compare-acceptance-tolerance', type=float, help='absolute change in acceptance fraction')
+    parser.add_argument('--compare-guard-acceptance', action='store_true',
+                        help='also guard draft acceptance across the full suite, heldouts and categories')
     parser.add_argument(
         "--compare-require-guarded-improvement",
         action="store_true",
@@ -2735,15 +2718,17 @@ def main() -> int:
         candidate_path = args.compare_candidate_summary_json
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
+        options = dict(
+            tolerance=args.compare_tolerance, tok_s_tolerance=args.compare_tok_s_tolerance,
+            ratio_tolerance=args.compare_ratio_tolerance, acceptance_tolerance=args.compare_acceptance_tolerance,
+            guard_acceptance=args.compare_guard_acceptance,
+        )
         if args.compare_budgets is not None:
             comparison = compare_objective_metrics_for_budgets(
-                baseline,
-                candidate,
-                parse_budgets(args.compare_budgets),
-                tolerance=args.compare_tolerance,
+                baseline, candidate, parse_budgets(args.compare_budgets), **options,
             )
         else:
-            comparison = compare_objective_metrics(baseline, candidate, args.compare_budget, tolerance=args.compare_tolerance)
+            comparison = compare_objective_metrics(baseline, candidate, args.compare_budget, **options)
         comparison["comparison_sources"] = {
             "baseline_summary_json": str(baseline_path),
             "baseline_summary_json_resolved": str(baseline_path.expanduser().resolve(strict=False)),

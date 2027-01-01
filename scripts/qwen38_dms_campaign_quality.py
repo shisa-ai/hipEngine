@@ -9,7 +9,8 @@ sequence, then ``no_evict`` and/or ``sidecar`` candidate modes replaying the
 exact dense-teacher input tokens.  Full-vocabulary prefill and decode rows are
 scored against the frozen G0/G1/G2 gates in
 ``hipengine.benchmark.dms_campaign``.  The evaluator is independent of any
-candidate implementation; it consumes logits and decides pass/fail.
+candidate implementation. The archived pass/fail fields reproduce that
+campaign only. A complete screen exits 3; missing or nonfinite rows fail.
 
 This tool is offline evaluation only; it is not a production routing surface
 and never conditions runtime routing on prompt identity.
@@ -38,7 +39,7 @@ from hipengine.benchmark.dms_campaign import (
     sequence_correlations,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _sha256(path: Path) -> str:
@@ -102,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", default="hip_gfx1151")
     parser.add_argument("--gate", choices=tuple(GATE_THRESHOLDS), required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--fail-on-fail", action="store_true")
+    parser.add_argument("--fail-on-fail", action="store_true", help="compatibility option; invalid screens always fail")
     return parser
 
 
@@ -325,12 +326,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             categories=categories,
             correlations=correlations,
         )
-    passed = all(verdict["passed"] for verdict in gate_verdicts.values())
+    valid = bool(gate_verdicts) and all(v["capture_valid"] for v in gate_verdicts.values())
     ended = time.perf_counter()
     result = {
         "schema_version": SCHEMA_VERSION,
         "kind": "hipengine_qwen38_dms_selector_campaign_gate_evaluation",
-        "status": "passed" if passed else "rejected_quality",
+        "status": "screen" if valid else "failed",
+        "promotion_qualified": False,
         "performance_claim": False,
         "host": socket.gethostname(),
         "backend": str(args.backend),
@@ -362,7 +364,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "sequences": sequence_results,
         "correlations": correlations,
-        "gate_verdicts": gate_verdicts,
+        "historical_gate_verdicts": gate_verdicts,
         "resource_checks": {
             "dense_prefill_pool_released": True,
             "device_payloads_present": True,
@@ -389,15 +391,16 @@ def main() -> int:
             {
                 "status": result["status"],
                 "gate": result["gate"],
-                "gate_verdicts": {
+                "historical_gate_verdicts": {
                     mode: {
-                        "passed": verdict["passed"],
+                        "capture_valid": verdict["capture_valid"],
+                        "legacy_passed": verdict["passed"],
                         "failures": verdict["failures"],
                         "row_counts": verdict["row_counts"],
                         "rows_above_kl_0_02": verdict["rows_above_kl_0_02"],
                         "top1_mismatches": verdict["top1_mismatches"],
                     }
-                    for mode, verdict in result["gate_verdicts"].items()
+                    for mode, verdict in result["historical_gate_verdicts"].items()
                 },
                 "timing": result["timing"],
             },
@@ -405,9 +408,7 @@ def main() -> int:
             sort_keys=True,
         )
     )
-    if args.fail_on_fail and result["status"] != "passed":
-        return 1
-    return 0
+    return 3 if result["status"] == "screen" else 1
 
 
 if __name__ == "__main__":

@@ -875,14 +875,10 @@ def test_staged_matches_the_oracle_past_the_strict_ceiling(staged_library, dtype
     weights = np.exp(logits - logits.max())
     assert (weights / weights.sum()).max() < 0.5
     np.testing.assert_allclose(decoded, oracle, rtol=rtol, atol=atol)
-    # Independent CPU-reference outer safety floor, distinct from strict parity.
-    from scripts.gemma4_teacher_forced_gate import row_kl_divergence
-    reference_rows = oracle.reshape(-1, shape[-1])
-    candidate_rows = decoded.reshape(-1, shape[-1])
-    assert max(row_kl_divergence(b, c) for b, c in
-               zip(reference_rows, candidate_rows)) <= 0.05
-    assert np.mean(np.argmax(reference_rows, axis=1) ==
-                   np.argmax(candidate_rows, axis=1)) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+
+    bf16 = dtype == "bf16"
+    assert_operator_error(decoded, oracle, bound=8e-3 if bf16 else 1e-5, bf16=bf16)
     assert plan.chunks == 17
     assert plan.pv_singleton
     assert plan.pv_lds_bytes == staged.SINGLETON_ROWS_PER_BLOCK * staged.PV_TILE_KEYS * 4

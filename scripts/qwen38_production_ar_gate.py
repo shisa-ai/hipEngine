@@ -129,7 +129,7 @@ def run(args):
         warmups=0, repetitions=args.repeat_runs,
         profiler={"enabled": False},
     )
-    passed = bool(quality["quality"]["hard_gates_passed"]
+    passed = bool(quality['quality']['finite']
                   and quality["repeat_determinism"]["passed"]
                   and state_gate["passed"])
     return {

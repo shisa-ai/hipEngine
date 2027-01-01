@@ -18,9 +18,8 @@ Run it on the tree that carries the route::
     env -u HIP_VISIBLE_DEVICES PYTHONPATH=. .venv/bin/python \\
       scripts/gemma4_mmq_prefill_length_probe.py --artifact <model.gguf>
 
-Exit status is 0 when the route is within the binding ``kl_max`` bar at every
-length and 1 otherwise, so the probe can gate a future fix. It is a diagnostic:
-it adds no performance row.
+Exit 3 denotes a completed screen. Missing route coverage, invalid captures
+or broken repeats fail. The historical KL comparison is diagnostic only.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-# Binding production limit, docs/EXECUTION-PROFILES.md.
+# Preserve the historical comparison for the length sweep.
 KL_MAX_BAR = 5e-2
 
 # The length that the campaign's recorded evidence was taken at.
@@ -42,6 +41,18 @@ RECORDED_LENGTH = 1024
 DEFAULT_LENGTHS: tuple[int, ...] = (
     1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
 )
+
+
+def length_screen(rows: list[dict[str, object]]) -> dict[str, object]:
+    used = [row for row in rows if row['route_used']]
+    valid = bool(used) and all(row['deterministic'] and np.isfinite(row['kl']) for row in rows)
+    return {
+        'status': 'screen' if valid else 'failed',
+        'capture_valid': valid,
+        'diagnostic_only': True,
+        'promotion_qualified': False,
+        'legacy_over_bar_lengths': [row['ids'] for row in used if row['kl'] > KL_MAX_BAR],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--corpus", choices=("frozen", "probe"), default="frozen")
     parser.add_argument("--out", type=Path, help="JSON record to write")
     args = parser.parse_args(argv)
+    if not args.lengths or min(args.lengths) <= 0 or args.repeats < 2:
+        parser.error('provide positive lengths and at least two repeats')
 
     from scripts.gemma4_campaign_bench import (
         PROBE_CORPUS_SEED, exact_prompt_ids, probe_corpus, _resolve_generator,
@@ -89,9 +102,13 @@ def main(argv: list[str] | None = None) -> int:
     for length in args.lengths:
         length = int(length)
         os.environ["HIPENGINE_GEMMA4_MOE_GATE_UP_MMQ"] = "0"
-        before = dict(experts.gemma4_moe_expert_route_counts())
         base = arm(length, False, 1)[0]
-        repeats = arm(length, True, max(1, int(args.repeats)))
+        before = dict(experts.gemma4_moe_expert_route_counts())
+        repeats = arm(length, True, args.repeats)
+        if not base.size or not np.isfinite(base).all() or any(
+            other.shape != base.shape or not np.isfinite(other).all() for other in repeats
+        ):
+            raise ValueError('expected aligned, finite, nonempty logits')
         after = experts.gemma4_moe_expert_route_counts()
         route = {key: value - before.get(key, 0) for key, value in after.items()
                  if "mmq" in key and value - before.get(key, 0)}
@@ -126,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     over = [row for row in used if row["over_bar"]]
     record = {
         "kind": "gemma4_mmq_gate_up_prefill_length_probe",
+        **length_screen(rows),
         "performance_claim": False,
         "corpus": args.corpus,
         "artifact": str(args.artifact),
@@ -148,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(over)}: {[row['ids'] for row in over]}")
     print(f"kl at the recorded evidence length {RECORDED_LENGTH}: "
           f"{record['kl_at_recorded_length']}")
-    return 1 if over else 0
+    return 3 if record['capture_valid'] else 1
 
 
 if __name__ == "__main__":

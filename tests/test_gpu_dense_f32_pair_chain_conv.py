@@ -227,18 +227,6 @@ def test_serial_route_is_capability_shape_and_registry_qualified() -> None:
     ]
 
 
-def _softmax_kl_top1(expected: np.ndarray, actual: np.ndarray) -> tuple[float, float]:
-    expected64 = np.asarray(expected, dtype=np.float64)
-    actual64 = np.asarray(actual, dtype=np.float64)
-    p = np.exp(expected64 - np.max(expected64, axis=-1, keepdims=True))
-    p /= np.sum(p, axis=-1, keepdims=True)
-    q = np.exp(actual64 - np.max(actual64, axis=-1, keepdims=True))
-    q /= np.sum(q, axis=-1, keepdims=True)
-    kl = np.sum(p * (np.log(p + 1.0e-30) - np.log(q + 1.0e-30)), axis=-1)
-    top1 = np.mean(np.argmax(expected64, axis=-1) == np.argmax(actual64, axis=-1))
-    return float(np.max(kl)), float(top1)
-
-
 def _cpu_chain_conv(
     hidden_bits: np.ndarray,
     base_state: np.ndarray,
@@ -394,15 +382,14 @@ def test_serial_composite_is_pair_plus_inplace_conv_bit_exact_and_passes_cpu_gat
         arrays["control_conv"].view(np.uint32),
     )
 
-    norm = bf16_to_float32(norm_bits)
+    from tests._quantized_operator import assert_operator_error
+    norm = bf16_to_float32(norm_bits).astype(np.float64)
     expected_pair = np.concatenate((norm @ weight_a.T, norm @ weight_b.T), axis=-1)
     actual_pair = np.concatenate(
         (bf16_to_float32(arrays["candidate_a"]), bf16_to_float32(arrays["candidate_b"])),
         axis=-1,
     )
-    pair_kl, pair_top1 = _softmax_kl_top1(expected_pair, actual_pair)
-    assert pair_kl <= 0.05
-    assert pair_top1 >= 0.90
+    assert_operator_error(actual_pair, expected_pair, bound=8e-3, bf16=True)
 
     expected_state, expected_conv = _cpu_chain_conv(hidden_bits, base_state, conv_weight)
     np.testing.assert_array_equal(
@@ -410,6 +397,4 @@ def test_serial_composite_is_pair_plus_inplace_conv_bit_exact_and_passes_cpu_gat
         expected_state[-1].view(np.uint32),
     )
     np.testing.assert_allclose(arrays["candidate_conv"], expected_conv, rtol=2.0e-6, atol=2.0e-7)
-    conv_kl, conv_top1 = _softmax_kl_top1(expected_conv, arrays["candidate_conv"])
-    assert conv_kl <= 0.05
-    assert conv_top1 >= 0.90
+    assert_operator_error(arrays["candidate_conv"], expected_conv, bound=1e-5)

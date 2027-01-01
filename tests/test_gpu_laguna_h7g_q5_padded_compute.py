@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     free,
@@ -20,7 +20,7 @@ from hipengine.core.memory import (
     malloc,
     memory_stats,
 )
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from hipengine.kernels.hip_gfx1100.quant import (
     gguf_q5_k_f32_rocblas_prefill as q5_f32,
 )
@@ -279,10 +279,8 @@ def _sampled_cpu_gate(
             )
         )
     )
-    cpu = gguf_q5_k_gemv(
-        _bf16_to_f32(x_bf16[sample_rows]),
-        np.ascontiguousarray(qweight[sample_cols]),
-    )
+    weight = dequantize_gguf_data(qweight[sample_cols], GGMLQuantizationType.Q5_K)
+    cpu = _bf16_to_f32(x_bf16[sample_rows]).astype(np.float64) @ weight.astype(np.float64).T
     sampled = actual[np.ix_(sample_rows, sample_cols)]
     sampled_f32 = (
         _bf16_to_f32(sampled)
@@ -291,7 +289,7 @@ def _sampled_cpu_gate(
     )
     relative = np.abs(sampled_f32 - cpu) / np.maximum(np.abs(cpu), 1.0)
     assert float(np.max(relative)) <= 0.05
-    assert evaluate_logits(cpu, sampled_f32).passed
+    assert_operator_error(sampled_f32, cpu, bound=8e-3, bf16=output_dtype == "bf16")
 
 
 @pytest.fixture(scope="module")

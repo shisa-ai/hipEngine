@@ -1,18 +1,17 @@
 ---
 status: normative
-owns: The optimization loop for kernel and performance work: measure, Amdahl-rank, change one mechanism, operator gate, end-to-end A/B, keep or delete, log one row.
+owns: Performance experiments, search priorities, end-to-end validation and experiment records.
 ---
 # Optimization Loop
 
-**DUODISCOVER is the default search method** (lead decision, 2026-12-17).
-One worker tests both the implementation and the cheap benchmark used to rank
-variants. The [paired study](ANALYSIS-DUODISCOVER-RESULTS.md) is background;
-ordinary optimization does not require two workers or a control branch.
+Measure a straightforward change directly. When a sweep benefits from a
+cheaper replay, use **DUODISCOVER**: one worker checks both the variants and
+whether replay predicts real performance. Use intermediate measurements to
+guide a structural redesign. The [paired study](ANALYSIS-DUODISCOVER-RESULTS.md)
+does not require extra workers or a control branch for ordinary searches.
 
 **Goal: close the gap to the best engine on the same hardware with
-production-quality output.** Speed comes from algorithmic and matrix-core wins
-(WMMA/MMQ GEMMs, flash attention, chunked recurrence, full-step graphs,
-fusion, MTP), not from polishing a scalar kernel.
+production-quality output.**
 
 ## 1. The loop
 
@@ -24,20 +23,20 @@ comparisons. Keep same-schedule repeatability, ownership and accounting checks
 in every mode. A timing pass is not a quality certificate.
 
 1. **Measure the whole workload.** Run the real path (`LLM.generate()` or
-   `hipengine serve`) at the target shape, then take a kernel trace (§4).
+   `hipengine serve`) at the target shape. Reuse relevant traces or profile
+   when the bottleneck or route is uncertain (§4).
    Bucket GPU time by stage: projections, experts, attention, recurrence,
    norms, launches/idle.
-2. **Rank by gap, not by ease.** For each stage, write down current ms, the
-   comparator's ms (llama.cpp, Gufo, or the hardware ceiling in §3), and the
-   gap. Work on the largest recoverable gap in request time. Re-profile after
-   a win: the next bottleneck may be in a different stage.
-3. **State the bet before editing.** One line: stage, mechanism, expected ms
-   saved, and that saving as a share of the remaining gap.
-4. **Change one mechanism.** Prefer replacing an algorithm (scalar → WMMA,
-   sequential → chunked, many launches → one graph) over tuning one.
-   Use the search procedure below for variants of that mechanism.
+2. **Rank opportunities.** Estimate recoverable request time relative to
+   implementation cost and uncertainty. Compare stage time with llama.cpp,
+   Gufo or a hardware ceiling (§3) where useful. Reassess after a win.
+3. **State the hypothesis.** Name the mechanism and the metric it should
+   move. Label estimates and unknowns.
+4. **Isolate the effect.** Prefer one mechanism at a time. Develop coupled
+   changes together when needed; compare the combination to the original
+   incumbent and isolate contributions when that would change the decision.
 
-   **Check register pressure before ranking kernel variants.** Compare the
+   **Check resources for finalists or suspected occupancy problems.** Compare the
    compiled baseline and candidate on each target GPU across affected model
    geometries and row counts, especially at dispatch boundaries. Record vector
    and scalar register counts (VGPR/SGPR), shared memory (LDS) and private
@@ -55,26 +54,27 @@ in every mode. A timing pass is not a quality certificate.
    When a kernel's error sits near its class bound, run the fresh-input soak
    (`scripts/operator_gate_soak.py`) and report the tightest margin and
    per-run failure probability.
-6. **End-to-end A/B.** Baseline and candidate in one process or back-to-back
-   on the same host, alternating order, at least three measured runs each,
-   median reported. A microbenchmark gain must survive the full path. For
-   latency-bound or sub-percent microbenchmarks, calibrate the keep floor
-   with A/A runs across random memory-placement pads
-   (`hipengine.benchmark.aa_calibration`, used by
-   `scripts/qwen4exp_moe_owner_ab.py`) and require run agreement plus a fresh
-   confirmation set before keeping. Before landing a kernel or dispatch change,
-   run `scripts/perf_regression_check.py` against the per-GPU baseline
-   (`benchmarks/perf-baselines/<gpu-slug>.json`); refresh it with `--save`
-   after an accepted win.
-7. **Decide.**
-   - **Win**: make it the default in the `fast` plan now. Delete the losing
-     route unless rollback or bisection needs it. Promote to `production` at the
-     next model-quality gate run (§4.2 of `EXECUTION-PROFILES.md`).
-   - **Loss or no change**: delete the code. Create one
-     [experiment file](../benchmarks/experiments/README.md). Done.
-8. **Confirm the user path selects it.** Check the reported variant and
-   fallback reason through `LLM.generate()` or `hipengine serve`. A win the
-   default path never selects is not a win.
+6. **Confirm a win end to end.** Alternate arms on the same host, with a
+   warmup and at least three measured runs each. Compare medians and spread.
+   Use separate processes for different profiles or process-wide settings.
+   For latency-sensitive or marginal effects, measure baseline against itself
+   (A/A), require agreement and confirm on fresh runs. For sub-percent
+   microbenchmarks see [BENCHMARK.md](BENCHMARK.md) §2. A noisy tie is not a win.
+
+   Cover the changed path and protected workloads. Use relevant groups of
+   `scripts/perf_regression_check.py --only <prefix>` where they exercise it;
+   run broader coverage for shared changes or periodic checks. Investigate
+   alarms against a matched parent. Refresh baselines deliberately, never to
+   clear an unexplained miss.
+7. **Decide.** Keep a repeatable, operator-correct arithmetic win in `fast`
+   pending §4.2 of [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md). Continue a
+   promising unfinished design under §2. At the end of an investigation remove
+   losing experiments and temporary toggles; retain required fallbacks. Record
+   outcomes under §6. By campaign close promote each retained `fast` win
+   or record the blocker, evidence and clearing command.
+8. **Confirm public selection.** Check the actual variant and fallback reason
+   through `LLM.generate()` or `hipengine serve` with `fast` selected for a
+   `fast` win. After promotion confirm the unset production default too.
 
 ### Diagnose the gap before choosing a mechanism
 
@@ -99,7 +99,7 @@ For example, time a replay without weight conversion to estimate what eliminatin
 it might save. Check that the compiler retained the loads and products. If the
 probe changes other work, it cannot isolate that cost. Label invalid-output
 probes as diagnostics only: never rank them as candidates or report their timing
-as a speedup. Every candidate still goes through the gates above.
+as a speedup.
 
 ### DUODISCOVER: check the benchmark as well as the code
 
@@ -116,14 +116,13 @@ preserve expert counts and routing locality; repeating one token changes both.
    directly. Record that choice with the bet.
 2. **Bound the sweep.** Specify legal variants before running them. Apply the
    operator gate to each before ranking. In local scratch record the snapshot
-   or patch hash, replay version, shape, scores and elapsed time. A sweep is
-   one mechanism, not a reset of the three-flat-iteration rule.
+   or patch hash, replay version, shape, scores and elapsed time.
 3. **Check both ends of the ranking.** Run the real workload on promising
    variants and one randomly sampled correct reject per sweep, if any. Save
    the seed. Compare the same snapshots, shape and execution profile. Check
    which implementation actually loaded, especially across worktrees.
-4. **Recheck after each full evaluation.** Use repeated identical runs to
-   estimate noise and the [rank test](ANALYSIS-DUODISCOVER.md#how-to-test-fidelity-without-adding-a-production-gate)
+4. **Check whether pruning works.** Compare with measurement noise. For
+   larger searches use the [rank test](ANALYSIS-DUODISCOVER.md#how-to-test-fidelity-without-adding-a-production-gate)
    on resolved comparisons. Fewer than six resolved states means untested.
    Do not spend runs just to reach six. If the replay misses a meaningful win
    or its ranking fails validation, stop pruning with it. Repair and recalibrate
@@ -136,12 +135,16 @@ preserve expert counts and routing locality; repeating one token changes both.
 
 ## 2. Ceiling and pivot
 
-- **No micro-tweaks while a big gap stands.** If any stage is more than 20%
-  behind its comparator, do not spend iterations on changes whose stated
-  ceiling is under 2% of end-to-end time.
-- **Stop after three flat iterations.** Three consecutive iterations under 1%
-  each on the same stage means the mechanism is exhausted. Change mechanism,
-  move to the next-largest gap, or report the blocker to the lead.
+- Prefer large actionable gaps. Cheap, shared, cumulative or prerequisite
+  improvements can be worth pursuing at any size.
+- Keep incomplete work isolated from shipped paths. Set a time or work budget,
+  next step and expected signal, such as fewer conversions before fusion.
+  Intermediate steps may be slower. Do not count them as wins.
+- Reassess when the budget expires or repeated attempts fail to move the
+  predicted metric beyond measured variation. Check the bottleneck and
+  alternatives. Continue with a new hypothesis or measurable structural
+  progress and a renewed budget; otherwise pivot or conclude. No fixed number
+  of attempts proves exhaustion.
 - **Escalate, don't grind.** If a large win is blocked by a rule rather than by
   physics or correctness, stop and tell the lead which rule, the measured win,
   and the operator-gate result. Do not route around it with micro-tweaks.
@@ -156,9 +159,9 @@ preserve expert counts and routing locality; repeating one token changes both.
 | Memory | 256 GB/s peak; ~221–234 GB/s measured | 864 GB/s peak |
 | Cache | 2 MiB L2, 32 MiB MALL | 6 MiB L2, 96 MiB Infinity Cache |
 
-Prefill is compute-bound: a quantized GEMM should reach a large fraction of WMMA
-peak (Gufo's shared quantized GEMM sustains ~40.9 TFLOP/s on gfx1151). Decode
-at c1 is bandwidth- and launch-bound: count bytes moved and dispatches per
+Measure which limit applies at the target shape. Compare compute throughput,
+bytes moved, launch costs and synchronization waits. Dense prefill may be
+compute-bound; c1 decode often depends on memory bandwidth and dispatches per
 token. The 32 MiB MALL makes small repeated matrices look unrealistically fast
 in microbenchmarks; measure with full-model traffic.
 
@@ -209,15 +212,15 @@ baseline from the same protocol. Details:
 
 | Outcome | Record |
 | --- | --- |
-| Rejected or neutral candidate | One new [experiment file](../benchmarks/experiments/README.md). No JSON artifact, no worklog entry, no README or CHANGELOG edit. Code deleted. |
-| Kept win, ordinary | Commit message with stage, before → after ms, and command. One new experiment file. |
+| Concluded mechanism or sweep | One [experiment file](../benchmarks/experiments/README.md) summarizing decisions. Keep samples local. No separate commit, JSON or worklog per probe. |
+| Kept win, ordinary | Include stage, before → after, command, host, model and profile in the commit. |
 | Kept win that changes a published number | The above plus the benchmark rollup in [`BENCHMARK.md`](BENCHMARK.md) §4. |
 | Decision, blocker or handoff the next session needs | One worklog entry (`python3 scripts/worklog.py new`). |
 
 Before trying a mechanism, search `benchmarks/experiments/` and the frozen
-ledger `benchmarks/EXPERIMENTS.md` for it. A prior
-rejection under a since-replaced gate is worth re-running; one rejected for
-speed usually is not.
+ledger `benchmarks/EXPERIMENTS.md` for it. Revisit a rejection when the gate,
+compiler, hardware, workload, implementation or evidence changes. Name what
+changed so the next search need not repeat the same experiment.
 
 ## 7. Porting from reference repos
 

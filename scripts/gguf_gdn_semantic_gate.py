@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Gate a non-byte-exact GGUF GDN prefill schedule on same-context logits."""
+"""Reproduce the historical GGUF GDN same-context and decode comparison.
+
+The verdict combines old logit limits and decode time. It cannot qualify or
+reject new arithmetic for production.
+"""
 
 from __future__ import annotations
 

@@ -68,4 +68,6 @@ def test_shared8r1_pair_matches_shared8r3_pair_bit_for_bit(rows, k, n) -> None:
     # staging; with standard-normal inputs a few cancelled outputs miss a
     # fixed absolute tolerance, so bound the total rounding by the output scale.
     np.testing.assert_allclose(actual, ref, rtol=0.0, atol=0.02 * float(np.abs(ref).max()))
-    assert np.mean(actual.argmax(axis=1) == ref.argmax(axis=1)) >= 0.97
+    from scripts.qwen38_wmma_reference import compare_wmma
+    result = compare_wmma(x, weights, GGMLQuantizationType.Q5_K, actual)
+    assert result['operator_passed'], result

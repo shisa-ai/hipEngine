@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, isfinite
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
@@ -39,6 +39,8 @@ _CPU = Device("cpu", 0)
 
 @dataclass(frozen=True, slots=True)
 class DenseKVArtifactQualification:
+    """Validate storage evidence and diagnostic ranges, not model quality."""
+
     artifact_fingerprint: str
     kl_divergence: float
     top1_agreement: float
@@ -46,17 +48,17 @@ class DenseKVArtifactQualification:
     evidence_source: str
 
     def __post_init__(self) -> None:
-        artifact = str(self.artifact_fingerprint)
-        source = str(self.evidence_source)
-        if not artifact or artifact != artifact.strip():
+        artifact = self.artifact_fingerprint
+        source = self.evidence_source
+        if not isinstance(artifact, str) or not artifact or artifact != artifact.strip():
             raise ValueError("qualified KV artifact fingerprint must be non-empty")
-        if not source or source != source.strip():
+        if not isinstance(source, str) or not source or source != source.strip():
             raise ValueError("qualified KV artifact evidence_source must be non-empty")
-        if float(self.kl_divergence) < 0 or float(self.kl_divergence) > 0.05:
-            raise ValueError("qualified KV artifact requires KL divergence <= 0.05")
-        if not 0.9 <= float(self.top1_agreement) <= 1.0:
-            raise ValueError("qualified KV artifact requires top-1 agreement >= 0.90")
-        if not self.no_bf16_mirror:
+        if not isfinite(float(self.kl_divergence)) or float(self.kl_divergence) < 0:
+            raise ValueError("KV diagnostic KL must be finite and nonnegative")
+        if not 0.0 <= float(self.top1_agreement) <= 1.0:
+            raise ValueError("KV diagnostic top-1 agreement must be in [0, 1]")
+        if self.no_bf16_mirror is not True:
             raise ValueError("qualified INT8 KV artifact must prove no BF16 mirror")
         object.__setattr__(self, "artifact_fingerprint", artifact)
         object.__setattr__(self, "kl_divergence", float(self.kl_divergence))

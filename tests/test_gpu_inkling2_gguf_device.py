@@ -166,13 +166,8 @@ def test_inkling2_gguf_packed_projections_preserve_scale_and_route_order(legacy,
                         # The activation is approximate; bound error through the
                         # down projection even when terms cancel in one output.
                         np.testing.assert_allclose(actual, want, rtol=2e-5, atol=1e-5)
-                        np.testing.assert_array_equal(actual.argmax(axis=-1), want.argmax(axis=-1))
-                        def log_probs(row):
-                            logits = row.astype(np.float64)
-                            return logits - np.logaddexp.reduce(logits, axis=-1, keepdims=True)
-
-                        ref_log, got_log = (log_probs(row) for row in (want, actual))
-                        assert np.max(np.sum(np.exp(ref_log) * (ref_log - got_log), axis=-1)) <= 0.05
+                        from tests._quantized_operator import assert_operator_error
+                        assert_operator_error(actual, want, bound=1e-5)
                         uploads.assert_called_once()
                         downloads.assert_called_once()
                         consumer.assert_called_once()

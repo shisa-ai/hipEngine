@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Qualify the Qwen3.6-35B MoE GGUF Generation-2 C1/K2 production route.
+"""Reproduce the historical Qwen3.6-35B MoE Generation-2 C1/K2 comparison.
+
+The numerical verdict preserves the old teacher-drift limits. It is not a
+current production qualification. Inspect repeat, task and control failures
+separately.
 
 The packet keeps control and arithmetic contracts separate:
 

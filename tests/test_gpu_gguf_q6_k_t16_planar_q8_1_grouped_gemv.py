@@ -5,8 +5,8 @@ of the registered rows 1-4 dp4a kernel for production rows 8-64. Arithmetic
 class is integer dp4a decode (changed vs the BF16 grouped-R8 owner, which
 remains the registered strict fallback until a production-profile L4
 campaign). The numerical contract mirrors the registered rows 1-4 dp4a test:
-q8-quantized CPU oracle agreement (rtol 2e-2), outer KL/top-1 floor vs the
-exact reference, and run-to-run determinism.
+Q8-quantized CPU oracle agreement at the BF16 store and run-to-run
+determinism.
 """
 from __future__ import annotations
 
@@ -31,14 +31,14 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
 )
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf_t16 import repack_gguf_q6_k_tile16_qmicro_planar
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from tests._quantized_operator import assert_integer_projection
 from tests.test_gpu_gguf_q6_k_t16_planar_q8_1_gemv import HIP_AVAILABLE
 from tests.test_gpu_gguf_x8_selected_gemv import (
     _bf16_bits,
     _bf16_to_f32,
-    _exact_oracle,
     _q8_oracle,
-    _softmax_kl,
-    _top1,
+    _quantize_q8_1_cpu,
     _weights,
 )
 
@@ -300,7 +300,7 @@ def test_runner_dp4a_grouped_policy_is_backend_owned_c8(monkeypatch) -> None:
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", [8, 16, 32])
-def test_grouped_dp4a_matches_q8_oracle_with_outer_floor(
+def test_grouped_dp4a_matches_q8_oracle(
     rows: int, grouped_libraries
 ) -> None:
     rng = np.random.default_rng(0x6A380100 + rows)
@@ -317,14 +317,18 @@ def test_grouped_dp4a_matches_q8_oracle_with_outer_floor(
     first, second = _run_grouped(x_bits, qweight, grouped_libraries)
     np.testing.assert_array_equal(first, second)  # deterministic
 
-    x_f32 = _bf16_to_f32(x_bits)
-    x_rows = np.arange(rows, dtype=np.int64)
-    selected = np.zeros(rows, dtype=np.int64)
-    q8_reference = _q8_oracle("q6", x_f32, x_rows, selected, qweight)
-    candidate_f32 = _bf16_to_f32(first)
-    np.testing.assert_allclose(candidate_f32, q8_reference, rtol=2.0e-2, atol=2.0e-2)
-
-    exact_reference = _exact_oracle("q6", x_f32, x_rows, selected, qweight)
-    _, kl_max = _softmax_kl(exact_reference, candidate_f32)
-    assert kl_max <= 0.05
-    assert _top1(exact_reference, candidate_f32) >= 0.90
+    # This BF16-only fixture assigns one four-value dot to each of 128
+    # lanes. Model the declared FP32 tree independently: a single rounding
+    # midpoint can put BF16(sum64) one ULP away from BF16(sum32).
+    q, scales = _quantize_q8_1_cpu(_bf16_to_f32(x_bits))
+    x = (q * scales.astype(np.float64)[..., None]).reshape(rows, in_features)
+    w = dequantize_gguf_data(qweight[0], GGMLQuantizationType.Q6_K).astype(np.float64)
+    reference = x @ w.T
+    terms = (x[:, None, :] * w).reshape(rows, out_features, 4, 32, 4)
+    lanes = terms.sum(axis=-1).astype(np.float32)
+    for offset in (16, 8, 4, 2, 1):
+        lanes[..., :offset] += lanes[..., offset:2 * offset]
+    accumulator = np.add.accumulate(lanes[..., 0], axis=-1)[..., -1]
+    assert_integer_projection(accumulator, reference)
+    np.testing.assert_array_equal(first, _bf16_bits(accumulator))
+    np.testing.assert_allclose(_bf16_to_f32(first), reference, rtol=2.0e-2, atol=2.0e-2)

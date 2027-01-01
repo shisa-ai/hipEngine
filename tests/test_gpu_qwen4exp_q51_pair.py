@@ -89,16 +89,11 @@ def test_pair_exact(rows,experts,k,n,variant):
                     continue
                 weight=dequantize_gguf_data(w[e],GGMLQuantizationType.Q5_1)
                 lo,hi=starts[e:e+2]
-                cpu=xref[lo:hi] @ weight.T
+                cpu=xref[lo:hi].astype(np.float64) @ weight.T
                 got=bf16_to_float32(expected[lo:hi])
                 np.testing.assert_allclose(got,cpu,rtol=.02,atol=.002)
-                def logsoftmax(v):
-                    v=v.astype(np.float64)
-                    v-=v.max(axis=-1,keepdims=True)
-                    return v-np.log(np.exp(v).sum(axis=-1,keepdims=True))
-                lp,lq=logsoftmax(cpu),logsoftmax(got)
-                assert np.max(np.sum(np.exp(lp)*(lp-lq),axis=-1)) <= .05
-                assert np.mean(cpu.argmax(-1)==got.argmax(-1)) >= .9
+                from tests._quantized_operator import assert_operator_error
+                assert_operator_error(got, cpu, bound=8e-3, bf16=True)
     finally:
         for p in reversed(allocations):
             free(p,runtime=runtime)

@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests._quantized_operator import assert_operator_error
+
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind
@@ -445,9 +447,7 @@ def test_global_head_wave0_tree_matches_retained_unfused_and_cpu_edges() -> None
                 rotary_dim=64,
             )
             for actual, expected in ((outputs[2], expected_q), (outputs[5], expected_k)):
-                kl, top1 = _quality(actual, expected)
-                assert kl <= 0.05
-                assert top1 >= 0.90
+                assert_operator_error(actual, expected, bound=1e-5)
 
             logical_block, block_offset = divmod(position, 256)
             physical_slot = int(offsets[logical_block]) * 256 + block_offset
@@ -486,23 +486,6 @@ def test_global_head_wave0_tree_matches_retained_unfused_and_cpu_edges() -> None
         candidate_cache.free()
         retained_cache.free()
         unfused_cache.free()
-
-
-def _quality(actual: np.ndarray, expected: np.ndarray) -> tuple[float, float]:
-    actual64 = np.asarray(actual, dtype=np.float64).reshape(-1)
-    expected64 = np.asarray(expected, dtype=np.float64).reshape(-1)
-    actual_prob = np.exp(actual64 - float(np.max(actual64)))
-    expected_prob = np.exp(expected64 - float(np.max(expected64)))
-    actual_prob /= np.sum(actual_prob)
-    expected_prob /= np.sum(expected_prob)
-    kl = float(
-        np.sum(
-            expected_prob
-            * np.log(np.maximum(expected_prob, 1e-300) / np.maximum(actual_prob, 1e-300))
-        )
-    )
-    top1 = float(int(np.argmax(actual64)) == int(np.argmax(expected64)))
-    return kl, top1
 
 
 def _upload(array: np.ndarray, runtime, allocations):

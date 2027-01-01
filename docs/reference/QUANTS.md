@@ -37,8 +37,8 @@ Keep these evidence classes separate:
   fragmentation, graph buffers, and server overhead are not included unless a
   row explicitly applies a planning reserve.
 - **Inferred Laguna quality:** Qwen's ordering is a porting prior only. Laguna
-  needs its own held-out coding/tool-use suite, KL/top-1 gate, and long-context
-  gate before any recipe is promoted.
+  needs its own held-out coding/tool-use suite, gold-text likelihood and
+  long-context checks before promotion.
 
 Unsloth also cautions that perplexity and KLD depend on the calibration corpus
 and do not always predict real-world evaluation ordering. Use them to identify
@@ -427,7 +427,7 @@ Required surface:
 - **Not currently required:** weighted selected-down IQ2_XS; the pinned
   `UD-Q2_K_XL` inventory places IQ2_XS in routed gate/up, not down;
 - **Partial:** synthetic tensor-role materialization tests pass, but the exact
-  Laguna model mapping and model-level KL/top-1 gate remain open;
+  Laguna model mapping and model-quality checks remain open;
 - **Partial:** rocprof symbol/resource proof is complete; model wall/memory and
   long-context evidence remain open.
 
@@ -456,8 +456,8 @@ A Laguna recipe is supported only after all of the following:
 
 1. Header inventory is pinned to a model revision and every tensor role resolves
    through the four-axis registry.
-2. Every new compressed kernel passes its CPU-reference fixture and repository
-   correctness gate (KL <= 0.05 and top-1 agreement >= 90%).
+2. Every new compressed kernel passes its CPU-reference fixture and the
+   [precision-class operator check](../EXECUTION-PROFILES.md).
 3. Full-model testing covers the complete coding/general-English/general-Japanese/
    mixed-language prompt categories rather than a single prompt.
 4. Long-context tests include at least one point beyond the 512-token sliding

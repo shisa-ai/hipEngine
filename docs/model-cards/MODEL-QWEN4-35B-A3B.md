@@ -6,8 +6,8 @@ owns: Qwen4-35B-A3B GGUF files, text generation, MTP and measured coverage on gf
 
 Qwen4-35B-A3B text generation runs through `hipengine.LLM` and `hipengine serve`
 on `hip_gfx1151` and `hip_gfx1100`. The default `production` profile uses the
-same prefill routes as `fast` on both backends. On `hip_gfx1100`, production
-also keeps its dedicated Q5_K verifier and MTP scheduling choices.
+same routes as `fast` on both backends. On `hip_gfx1100` both profiles
+use the dedicated Q5_K verifier and the same MTP scheduling choices.
 
 Qwen4 shares the `qwen4exp` GGUF architecture with Qwen3.8-Flash-Next at a
 second declared geometry (40 layers, hidden size 2048, 256 experts with 8

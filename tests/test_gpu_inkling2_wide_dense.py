@@ -108,7 +108,7 @@ def _skip_unless_runnable() -> str:
 
 
 # The tile each profile selects, and the tile with one residual product that no profile selects:
-# it failed the production gate on the long-context KL median, so it is put in place by hand here.
+# the latter missed the retired long-context KL median limit. Force it here to test the operator.
 TILES = [("fast", DENSE_WIDE, DENSE_WIDE, 2e-3), ("production", DENSE_WIDE_RESIDUAL, DENSE_WIDE_RESIDUAL, 1e-4),
          ("production", DENSE_WIDE_RESIDUAL_W, DENSE_WIDE_RESIDUAL, 1e-3)]
 

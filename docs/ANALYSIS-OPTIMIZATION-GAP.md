@@ -7,6 +7,9 @@ owns: Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-
 Date: 2026-12-10. Scope: Qwen4-35B-A3B UD-Q4_K_XL on the Radeon 8060S
 (gfx1151) desktop, with cross-references to Qwen3.8-27B UD and Hy4.
 
+The gate discussed here is the [pre-rewrite version](archive/EXECUTION-PROFILES-2026-12.md).
+Use [execution profiles](EXECUTION-PROFILES.md) for current decisions.
+
 This document checks a written diagnosis of the gap against the repository's
 own artifacts, commits and worklogs. Each claim below is marked **confirmed**,
 **corrected** or **inferred**. Section 5 lists every correction to the
@@ -162,8 +165,8 @@ top-k attention indices), and on Qwen4 those flips cascade. llama.cpp's own CPU
 backend agrees with hipEngine strict on 95.4% of top-1 tokens on Qwen4 and 96.3%
 on Flash-Next (model card), so llama.cpp would fail the same screen.
 
-**Corrected: the gate as written already handles this.**
-`docs/EXECUTION-PROFILES.md` §6.1 says the fixed limits were calibrated on
+**Corrected: the December 10 gate already handled this on paper.**
+The former §6.1 says the fixed limits were calibrated on
 short prompts. Since 2026-10-14 it binds long prompts against a **round-off
 floor** (strict rerun with one BF16 ulp flipped in one embedding element; the
 candidate must not exceed the median control). Since 2026-11-26 it declares
@@ -284,6 +287,9 @@ rule told it to stop and escalate the gate question instead.
 8. Per-token Q8 pack8 decode calls are 250, not 248.
 
 ## 6. Recommended changes
+
+These recommendations predate the December 11 rewrite. In particular, the
+round-off and hair-trigger procedures below are no longer promotion criteria.
 
 ### Qwen4-35B-A3B, in order
 

@@ -58,7 +58,15 @@ def test_oracle_session_scope_covers_prefill_and_copy_then_restores(monkeypatch,
         with pytest.raises(RuntimeError, match="prefill failed"):
             benchmark._oracle_gate(owner, args, session_scope=scope)
     else:
-        assert benchmark._oracle_gate(owner, args, session_scope=scope)["pass"]
+        same = benchmark._oracle_gate(owner, args, session_scope=scope)
+        assert same["capture_valid"] and not same["legacy_failures"] and "pass" not in same
+        np.save(distribution, np.array([100., 0.]))
+        drift = benchmark._oracle_gate(owner, args, session_scope=scope)
+        assert drift["capture_valid"] and drift["legacy_failures"] == ["kl_divergence"]
+        assert drift["diagnostic_only"] and not drift["promotion_qualified"]
+        np.save(distribution, np.zeros(1))
+        with pytest.raises(ValueError, match="shape"):
+            benchmark._oracle_gate(owner, args, session_scope=scope)
     assert events[-2:] == ["restore", "close"]
 
 
@@ -293,6 +301,14 @@ def test_target_ar_f16_strategy_cli_and_run_scope_restore_on_failure(monkeypatch
     with pytest.raises(RuntimeError, match="comparison failed"):
         benchmark.run(args)
     assert benchmark.current_f16_prefill_strategy() == "auto"
+
+
+@pytest.mark.parametrize('passed', [True, False])
+def test_timing_screen_never_grants_a_claim(passed):
+    result = benchmark._timing_screen(passed)
+    assert result['pass'] is passed and result['diagnostic_only']
+    assert result['performance_claim'] is result['promotion_qualified'] is False
+    assert result['status'] == ('timing_screen' if passed else 'failed_screen')
 
 
 def test_promotion_gate_is_fail_closed_per_category() -> None:

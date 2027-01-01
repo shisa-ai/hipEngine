@@ -110,14 +110,14 @@ def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
     assert bound.runner.loom_gdn_enabled == bound.loom_gdn_enabled == (
         bool(compiler) and profile in ('fast', 'production'))
     assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
-    assert bound.runner.verify_gr_decode_rows is (profile == 'production')
-    assert bound.mtp_adaptive_depth is (profile == 'production')
+    assert bound.runner.verify_gr_decode_rows is (profile != 'strict')
+    assert bound.mtp_adaptive_depth is (profile != 'strict')
     assert bound.mtp_eh_prefill is (profile != 'strict')
     from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import Q5K_VERIFY_GATE_VARIANT
     selection = _selection_map(plan).get(('moe_linear', 'verify_rows_2_4_q5k_gate_up'))
-    assert (selection['selected_variant'] == Q5K_VERIFY_GATE_VARIANT) is (profile == 'production')
+    assert (selection['selected_variant'] == Q5K_VERIFY_GATE_VARIANT) is (profile != 'strict')
     assert selection['strict_fallback_variant'] == 'selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out'
-    assert bound.runner.verify_q5k_gate is (profile == 'production')
+    assert bound.runner.verify_q5k_gate is (profile != 'strict')
     for key in (('qsa_sparse_attention', 'prefill_h256_page256_sparse_rows_ge16'),
                 ('paged_attn_decode', 'qwen4exp_multirow_dense_qsa')):
         variant = _selection_map(plan)[key]['selected_variant']
@@ -1229,9 +1229,9 @@ def _dp2_pair_admitted(monkeypatch, decision: bool, *, layer: int = 24, rows: in
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
     (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
-    (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", False),
+    (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", True),
 ])
-def test_dp2_pair_is_bound_only_for_ud_production(profile, quant, enabled):
+def test_dp2_pair_follows_the_ud_production_lane(profile, quant, enabled):
     """The wide route's lane owns the loan; every other profile keeps parent."""
 
     register_gfx1151_kernels(replace=True)
@@ -1337,7 +1337,7 @@ def test_raw_prefill_profile_policy_ignores_ambient_and_reaches_late_runner(monk
     [
         (ExecutionProfile.STRICT, False),
         (ExecutionProfile.PRODUCTION, True),
-        (ExecutionProfile.FAST, False),
+        (ExecutionProfile.FAST, True),
     ],
 )
 def test_gfx1151_profile_publishes_verify_decode_rows(profile, enabled):
@@ -1357,7 +1357,7 @@ def test_gfx1151_profile_publishes_verify_decode_rows(profile, enabled):
     (
         (ExecutionProfile.STRICT, False),
         (ExecutionProfile.PRODUCTION, True),
-        (ExecutionProfile.FAST, False),
+        (ExecutionProfile.FAST, True),
     ),
 )
 def test_gfx1151_profile_publishes_routed_f16_work_queue(profile, enabled):
@@ -1718,11 +1718,6 @@ def test_qwen4_35b_default_inherits_fast_routes(backend):
     assert default is ExecutionProfile.PRODUCTION
     production = _selection_map(resolve_runtime_profile(**owner, profile=default))
     fast = _selection_map(resolve_runtime_profile(**owner, profile=ExecutionProfile.FAST))
-    if backend == 'hip_gfx1100':
-        # The discrete production verifier has its own Q5_K gate (tested above).
-        key = ('moe_linear', 'verify_rows_2_4_q5k_gate_up')
-        production.pop(key)
-        fast.pop(key)
     assert production == fast
 
 

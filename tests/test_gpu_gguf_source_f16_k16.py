@@ -4,7 +4,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import (copy_device_to_host, copy_host_to_device, free,
                                    host_array_ptr, malloc, memory_stats)
@@ -53,8 +53,7 @@ def test_source_f16_k16_cpu_reference_and_strided_publication(rows, hidden, cols
         published = actual[:, offset:offset + cols].copy()
         actual_f32 = (published.astype(np.uint32) << 16).view(np.float32)
         np.testing.assert_allclose(actual_f32, expected_f32, rtol=0.008, atol=1e-5)
-        gate = evaluate_logits(expected_f32, actual_f32)
-        assert gate.passed, gate
+        assert_operator_error(actual_f32, expected_f32, bound=2e-3, bf16=True)
         assert published[0, 0] == expected[0, 0]
         np.testing.assert_array_equal(actual[:, :offset], initial[:, :offset])
         np.testing.assert_array_equal(actual[:, offset + cols:], initial[:, offset + cols:])

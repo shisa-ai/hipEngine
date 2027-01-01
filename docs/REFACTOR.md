@@ -19,9 +19,27 @@ Preserve supported fallback paths and apply the verification rules in
 Scripts under `scripts/` are retained by default (lead decision, 2026-11-08). Retire one
 only through a specific proposal that names the path, its current callers and doc
 references, and its replacement command or why none is needed. Do not delete scripts in
-unnamed batches.
+unnamed batches. This retention rule does not cover your own untracked
+scratch probes or temporary experiment scripts.
 
 ## Outstanding work
+
+### R0540 — Retest dense-IQ slot overrides on each backend
+
+Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
+
+Scope: the IQ3_S decode/verify pins on gfx1100 and gfx1151 and the Q3_K
+prefill pin on gfx1100. These are inherited arithmetic choices, not evidence
+that a file or layer is unsafe. Do not extend the preset tables. Compare with
+`uv run python scripts/quality_gate.py --model <UD-Q4_K_M> --probe-iq-unpin decode
+--output <report.json>`; repeat with `prefill` on gfx1100. See the
+[campaign](campaigns/OPTIMIZATION-FREEDOM.md) for the route checks.
+
+Done when: remove the preset overrides and the temporary `--probe-iq-unpin`
+probe after qualifying the replacement on the affected shapes and backends.
+Verify strict fallback, verifier ownership, model quality, task battery and
+public speed. If a real regression remains, narrow it to a kernel capability
+or arithmetic contract rather than keying the decision on artifact identity.
 
 ### R0539 — One INT8 verifier scope for Muse Glimmer DFlash
 
@@ -63,7 +81,7 @@ Done when: a second quality-gate and task-battery pass confirms the packed
 trunk against strict and no profile or gate selects the W8 trunk, or the packed
 trunk is rejected and removed with the W8 trunk restored as the only path.
 Remove the env selector together with the W8-only trunk loader. Validation:
-`scripts/nemochonk_quality_gate.py --model <snapshot> --repeats 1
+`scripts/nemochonk_quality_gate.py --model <snapshot> --repeats 3
 --max-sequence-length 20480`, the committed 18-prompt task battery, and the
 gfx1151 `scripts/nemochonk_bench.py` AR/MTP parity run.
 

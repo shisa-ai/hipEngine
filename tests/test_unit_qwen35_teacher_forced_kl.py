@@ -1,4 +1,4 @@
-"""Unit tests for the teacher-forced KL / top-1 gate pure metric core.
+"""Unit tests for the teacher-forced KL / top-1 screen.
 
 These tests exercise only the host-side math (no HIP/ROCm, no GPU), so they run
 on no-ROCm CI/publish runners.  The GPU harness in
@@ -49,42 +49,45 @@ def test_top1_from_logits():
     assert top1_from_logits(np.array([5.0, 1.0, 1.0])) == 0
 
 
-def test_summary_passes_when_kl_low_and_top1_high():
+def test_summary_identifies_a_clean_screen():
     records = [{"row": r, "step": s, "kl": 0.01, "top1_match": True} for r in range(2) for s in range(8)]
     summary = summarize_metrics(records, kl_threshold=0.05, top1_threshold=0.90)
-    assert summary["passed"] is True
-    assert summary["kl_passed"] is True
-    assert summary["top1_passed"] is True
+    assert summary["status"] == "screen" and "passed" not in summary
+    assert summary["legacy_failures"] == []
     assert summary["n"] == 16
     assert math.isclose(summary["mean_kl"], 0.01, abs_tol=1e-12)
     assert summary["top1_fraction"] == 1.0
     assert set(summary["per_row"].keys()) == {"0", "1"}
 
 
-def test_summary_fails_on_low_top1_even_with_low_kl():
-    # Half the steps disagree on top-1 -> top1_fraction 0.5 < 0.90 -> fail, despite low KL.
+def test_summary_reports_low_top1_even_with_low_kl():
     records = []
     for s in range(10):
         records.append({"row": 0, "step": s, "kl": 0.001, "top1_match": s % 2 == 0})
     summary = summarize_metrics(records, kl_threshold=0.05, top1_threshold=0.90)
-    assert summary["passed"] is False
-    assert summary["kl_passed"] is True
-    assert summary["top1_passed"] is False
+    assert summary["status"] == "screen" and summary["legacy_failures"] == ["top1_fraction"]
     assert math.isclose(summary["top1_fraction"], 0.5, abs_tol=1e-12)
 
 
-def test_summary_fails_on_high_mean_kl_even_with_perfect_top1():
+def test_summary_reports_high_mean_kl_even_with_perfect_top1():
     records = [{"row": 0, "step": s, "kl": 0.2, "top1_match": True} for s in range(10)]
     summary = summarize_metrics(records, kl_threshold=0.05, top1_threshold=0.90)
-    assert summary["passed"] is False
-    assert summary["kl_passed"] is False
-    assert summary["top1_passed"] is True
+    assert summary["status"] == "screen" and summary["legacy_failures"] == ["mean_kl"]
 
 
 def test_summary_empty_records():
     summary = summarize_metrics([], kl_threshold=0.05, top1_threshold=0.90)
-    assert summary["passed"] is False
+    assert summary["status"] == "failed"
     assert summary["n"] == 0
+
+
+def test_bad_logits_do_not_make_a_screen():
+    for candidate in (np.array([0.]), np.array([0., np.nan])):
+        with pytest.raises(ValueError):
+            kl_divergence_from_logits(np.zeros(2), candidate)
+    result = summarize_metrics([{"row": 0, "step": 0, "kl": np.inf, "top1_match": True}],
+                               kl_threshold=0.05, top1_threshold=0.90)
+    assert result["status"] == "failed"
 
 
 def test_summary_reports_position_buckets_by_decode_step():

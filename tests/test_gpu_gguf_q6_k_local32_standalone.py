@@ -7,7 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -245,7 +245,7 @@ def test_q6_local32_standalone_is_bf16_bit_exact_at_boundaries(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_q6_local32_standalone_passes_cpu_kl_top1_gate(q6_libraries) -> None:
+def test_q6_local32_standalone_matches_cpu_product(q6_libraries) -> None:
     candidate_library, _ = q6_libraries
     rng = np.random.default_rng(20260730)
     in_features, out_features = 1024, 64
@@ -268,6 +268,4 @@ def test_q6_local32_standalone_passes_cpu_kl_top1_gate(q6_libraries) -> None:
         qweight,
         GGMLQuantizationType.Q6_K,
     )
-    result = evaluate_logits(reference, _bf16_to_f32(candidate_bits))
-    assert result.kl_mean <= 0.05
-    assert result.top1_agreement >= 0.90
+    assert_operator_error(_bf16_to_f32(candidate_bits), reference, bound=8e-3, bf16=True)

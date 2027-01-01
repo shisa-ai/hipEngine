@@ -1,4 +1,5 @@
-// Exact llama.cpp matched-context KV quality harness.
+// llama.cpp matched-context KV diagnostic. Schema-1 status and passed
+// reproduce historical drift thresholds, not hipEngine promotion decisions.
 //
 // This file intentionally uses only llama.cpp's public C API. It loads one
 // model, runs a reference KV context, then runs a candidate with independently

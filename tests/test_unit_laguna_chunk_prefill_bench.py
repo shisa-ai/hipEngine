@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import laguna_chunk_prefill_bench as bench
 
 from scripts.laguna_chunk_prefill_bench import (
     MODES,
@@ -61,7 +66,7 @@ def test_lpf4_chunk128_aggregate_passes_exact_category_gate() -> None:
     promotion = _promotion_gate(
         aggregate,
         correctness,
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )
@@ -76,6 +81,43 @@ def test_lpf4_chunk128_aggregate_passes_exact_category_gate() -> None:
     assert promotion["failed_checks"] == []
 
 
+@pytest.mark.parametrize('valid,kl', [(True, 54.0), (True, 0.0), (False, 0.0)])
+def test_chunk_artifact_cannot_qualify_two_equally_wrong_arms(monkeypatch, tmp_path, valid, kl):
+    model = tmp_path / 'model'
+    model.touch()
+    monkeypatch.setattr(bench.sys, 'argv', ['bench', str(model), '--prompts', str(model)])
+    rows = _rows()
+    prompts = [{'id': row['prompt_id'], 'prompt_tokens': 96} for row in rows[::4]]
+    owner = SimpleNamespace(resident_nbytes=0, close=lambda: None)
+    monkeypatch.setattr(bench, '_repo_state', lambda: {'tracked_clean': True})
+    monkeypatch.setattr(bench, 'collect_artifact_provenance', lambda **kw: {'device_name': 'fake'})
+    monkeypatch.setattr(bench, 'GGUFReader', lambda _: SimpleNamespace(info=None))
+    monkeypatch.setattr(bench, 'LagunaGGUFTokenizer', SimpleNamespace(from_gguf_info=lambda _: None))
+    monkeypatch.setattr(bench, '_load_prompts', lambda *args: prompts)
+    monkeypatch.setattr(bench, 'get_hip_runtime', lambda: SimpleNamespace(mem_get_info=lambda: (1, 1)))
+    monkeypatch.setattr(bench, 'memory_stats', lambda: dict(current_allocated_bytes=0, active_allocations=0))
+    monkeypatch.setattr(bench, '_compiler_version', lambda _: 'fake')
+    monkeypatch.setattr(bench, 'LagunaGGUFResidentSession', lambda *a, **kw: owner)
+    monkeypatch.setattr(bench, '_oracle_gate', lambda *a: {
+        'capture_valid': valid, 'kl_divergence': kl, 'top1_agreement': float(kl == 0),
+    })
+
+    def target(owner, prompt, *, args, repetition, **kw):
+        if repetition < 0:
+            return {}
+        row = next(r for r in rows if r['prompt_id'] == prompt['id']
+                   and r['mode'] == f'chunk_{args.chunk_size}' and r['repetition'] == repetition)
+        return dict(row, prefill_tok_s=96 / row['prefill_seconds'])
+
+    monkeypatch.setattr(bench, '_run_target', target)
+    report = bench.run(bench._parse_args())
+    assert report['pass'] is valid
+    assert report['performance_claim'] is report['promotion_qualified'] is False
+    assert report['diagnostic_only'] and report['status'] == ('timing_screen' if valid else 'failed_screen')
+    assert report['timing_gate']['pass'] is valid
+    assert report['aggregate']['chunk128_vs_chunk64']['prefill_speedup'] == 2.0
+
+
 def test_lpf4_gate_fails_on_output_mismatch_or_decode_regression() -> None:
     rows = _rows()
     mismatch_rows = deepcopy(rows)
@@ -85,7 +127,7 @@ def test_lpf4_gate_fails_on_output_mismatch_or_decode_regression() -> None:
     mismatch_gate = _promotion_gate(
         _aggregate(mismatch_rows, HORIZONS),
         mismatch,
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )
@@ -109,7 +151,7 @@ def test_lpf4_gate_fails_on_output_mismatch_or_decode_regression() -> None:
     decode_gate = _promotion_gate(
         _aggregate(decode_rows, HORIZONS),
         _paired_correctness(decode_rows, HORIZONS),
-        {"pass": True},
+        {"capture_valid": True},
         horizons=HORIZONS,
         recovered=True,
     )

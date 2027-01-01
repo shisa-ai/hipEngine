@@ -191,9 +191,9 @@ Any candidate must fit these existing constraints:
 6. **Exact target support.** “ROCm supported” is insufficient. W7900 is
    `gfx1100` RDNA3; Ryzen AI Max+ 395 is `gfx1151` RDNA3.5. CDNA-only results
    are not transferable.
-7. **Correctness before speed.** New or ported math must satisfy the CPU
-   reference gate (KL <= 0.05 and top-1 >= 90%, with stronger bit/exact gates
-   where the path already requires them).
+7. **Correctness before speed.** Check new or ported math against the
+   precision-class operator reference in [execution profiles](../EXECUTION-PROFILES.md)
+   §4 and preserve exact contracts.
 8. **Anti-gaming and full-suite evidence.** MTP and sampling changes need the
    full multi-category prompt protocol plus heldouts, not a fixed-prompt lift.
 

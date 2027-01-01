@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from hipengine.quant.gguf import GGMLQuantizationType
+from tests._quantized_operator import assert_operator_error, selected_product
 from hipengine.kernels.hip_gfx1100.quant.gguf_iq_gemv import (
     build_gguf_iq_gemv,
     gguf_iq2_xs_selected_dual_silu_gemv_bf16_bf16_out,
@@ -276,8 +277,11 @@ def test_iq2_xs_wmma_passes_k3072_quality_gate(libraries) -> None:
         np.max(np.abs(actual_f32 - expected_f32) / np.maximum(np.abs(expected_f32), 1.0))
     )
     assert max_rel <= 0.05
-    result = evaluate_logits(expected_f32, actual_f32)
-    assert result.passed, result
+    reference = np.concatenate([
+        selected_product(_bf16_u16_to_f32(x), bank, meta.selected, GGMLQuantizationType.IQ2_XS, f16=True)
+        for bank in (gate, up)
+    ], axis=1)
+    assert_operator_error(actual_f32, reference, bound=2e-3, bf16=True)
 
 
 def test_iq2_xs_grouped_scalar_covers_laguna_k3072_n1024(libraries) -> None:

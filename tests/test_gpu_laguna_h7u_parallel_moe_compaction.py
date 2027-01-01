@@ -117,6 +117,7 @@ _TRACE_CONTRACT = {
     "queues": 1,
     "compiler_processes": 0,
 }
+# The record covers one build and all layers. New tuning needs a separate comparison.
 _TIMING_CONTRACT = {
     "warmups": 5,
     "samples": 15,
@@ -127,7 +128,6 @@ _TIMING_CONTRACT = {
     "require_aggregate_positive": True,
     "allow_subset_salvage": False,
     "allow_recompile": False,
-    "allow_retune": False,
     "allow_favorable_rerun": False,
 }
 
@@ -470,7 +470,6 @@ def test_h7u_frozen_target_source_physical_trace_and_timing_contract() -> None:
         for name in (
             "allow_subset_salvage",
             "allow_recompile",
-            "allow_retune",
             "allow_favorable_rerun",
         )
     )

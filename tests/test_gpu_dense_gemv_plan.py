@@ -622,15 +622,9 @@ def test_dense_gemv_virtual256_is_bit_exact_to_local256_and_passes_cpu_gate(
             free(buffer, runtime=runtime)
 
     np.testing.assert_array_equal(candidate_bits, baseline_bits)
-    expected = bf16_to_float32(x_bits) @ bf16_to_float32(weight_bits).T
-    actual = bf16_to_float32(candidate_bits)
-    p = np.exp(expected - np.max(expected, axis=-1, keepdims=True), dtype=np.float64)
-    p /= np.sum(p, axis=-1, keepdims=True)
-    q = np.exp(actual - np.max(actual, axis=-1, keepdims=True), dtype=np.float64)
-    q /= np.sum(q, axis=-1, keepdims=True)
-    kl = np.sum(p * (np.log(p + 1.0e-30) - np.log(q + 1.0e-30)), axis=-1)
-    assert float(np.max(kl)) <= 0.05
-    assert float(np.mean(np.argmax(expected, axis=-1) == np.argmax(actual, axis=-1))) >= 0.90
+    from tests._quantized_operator import assert_operator_error
+    expected = bf16_to_float32(x_bits).astype(np.float64) @ bf16_to_float32(weight_bits).T
+    assert_operator_error(bf16_to_float32(candidate_bits), expected, bound=8e-3, bf16=True)
 
 
 def test_dense_gemv_wrapper_validates_before_gpu_load() -> None:

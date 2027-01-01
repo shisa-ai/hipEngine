@@ -14,7 +14,6 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
-from hipengine.kernels.cpu_reference import gguf_q5_k_gemv, gguf_q6_k_gemv
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_mmq_prefill import (
     build_gguf_k_mmq_prefill,
     gguf_q5_k_mmq32_q8_1_d4s4_f32_bf16_bf16_out,
@@ -39,6 +38,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_mmq_prefill import (
     register_gguf_k_mmq_prefill_kernels,
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from tests._quantized_operator import assert_integer_projection, mmq_reference
 from tests.test_gpu_gguf_k_gemv import make_q5_k_weight, make_q6_k_weight
 
 
@@ -104,40 +104,6 @@ def _pack_cpu(x_bf16: np.ndarray) -> np.ndarray:
     return packed
 
 
-def _unpack_cpu(packed: np.ndarray) -> np.ndarray:
-    rows, blocks, _ = packed.shape
-    scales = packed[..., :16].copy().view(np.float32).reshape(rows, blocks, 4)
-    quants = (
-        packed[..., 32:]
-        .copy()
-        .view(np.int8)
-        .astype(np.float32)
-        .reshape(rows, blocks, 4, 32)
-    )
-    return (quants * scales[..., None]).reshape(rows, blocks * 128)
-
-
-def _quality(candidate: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
-    candidate = np.asarray(candidate, dtype=np.float32)
-    reference = np.asarray(reference, dtype=np.float32)
-    candidate_shifted = candidate - np.max(candidate, axis=1, keepdims=True)
-    reference_shifted = reference - np.max(reference, axis=1, keepdims=True)
-    candidate_prob = np.exp(candidate_shifted)
-    reference_prob = np.exp(reference_shifted)
-    candidate_prob /= np.sum(candidate_prob, axis=1, keepdims=True)
-    reference_prob /= np.sum(reference_prob, axis=1, keepdims=True)
-    kl = np.sum(
-        reference_prob
-        * (
-            np.log(np.maximum(reference_prob, np.float32(1e-20)))
-            - np.log(np.maximum(candidate_prob, np.float32(1e-20)))
-        ),
-        axis=1,
-    )
-    top1 = np.mean(np.argmax(candidate, axis=1) == np.argmax(reference, axis=1))
-    return float(np.max(kl)), float(top1)
-
-
 def _pack_d8_cpu(x_bf16: np.ndarray) -> np.ndarray:
     x = _bf16_to_f32(np.ascontiguousarray(x_bf16, dtype=np.uint16))
     rows, hidden = x.shape
@@ -169,19 +135,6 @@ def _pack_d8_cpu(x_bf16: np.ndarray) -> np.ndarray:
             packed[row, block, 32:64] = sums.view(np.uint8)
             packed[row, block, 64:] = quants.reshape(128).view(np.uint8)
     return packed
-
-
-def _unpack_d8_cpu(packed: np.ndarray) -> np.ndarray:
-    rows, blocks, _ = packed.shape
-    scales = packed[..., :32].copy().view(np.float32).reshape(rows, blocks, 8)
-    quants = (
-        packed[..., 64:]
-        .copy()
-        .view(np.int8)
-        .astype(np.float32)
-        .reshape(rows, blocks, 8, 16)
-    )
-    return (quants * scales[..., None]).reshape(rows, blocks * 128)
 
 
 def _pack_d8r8_cpu(x_bf16: np.ndarray) -> np.ndarray:
@@ -225,31 +178,6 @@ def _pack_d8r8_cpu(x_bf16: np.ndarray) -> np.ndarray:
             packed[row, block, 96:224] = quants.reshape(128).view(np.uint8)
             packed[row, block, 224:] = residual_quants.reshape(128).view(np.uint8)
     return packed
-
-
-def _unpack_d8r8_cpu(packed: np.ndarray) -> np.ndarray:
-    rows, blocks, _ = packed.shape
-    scales = packed[..., :32].copy().view(np.float32).reshape(rows, blocks, 8)
-    residual_scales = (
-        packed[..., 32:64].copy().view(np.float32).reshape(rows, blocks, 8)
-    )
-    quants = (
-        packed[..., 96:224]
-        .copy()
-        .view(np.int8)
-        .astype(np.float32)
-        .reshape(rows, blocks, 8, 16)
-    )
-    residual_quants = (
-        packed[..., 224:]
-        .copy()
-        .view(np.int8)
-        .astype(np.float32)
-        .reshape(rows, blocks, 8, 16)
-    )
-    reconstructed = quants * scales[..., None]
-    reconstructed += residual_quants * residual_scales[..., None]
-    return reconstructed.reshape(rows, blocks * 128)
 
 
 def test_q5_q6_mmq_contract_registry_and_backend_scope() -> None:
@@ -427,7 +355,7 @@ def test_q5_q6_mmq_contract_registry_and_backend_scope() -> None:
 @pytest.mark.parametrize("rows", [17, 33])
 @pytest.mark.parametrize("quant", ["q5", "q6"])
 @pytest.mark.parametrize("layout", ["d4", "d8", "d8r8"])
-def test_q5_q6_mmq_matches_q8_oracle_and_quality_gate(
+def test_q5_q6_mmq_matches_q8_oracle_and_bf16_store(
     rows: int,
     quant: str,
     layout: str,
@@ -451,7 +379,6 @@ def test_q5_q6_mmq_matches_q8_oracle_and_quality_gate(
     out_f32 = np.zeros((rows, out_features), dtype=np.float32)
     if quant == "q5":
         qweight = make_q5_k_weight(out_features, hidden)
-        reference_fn = gguf_q5_k_gemv
         bf16_wrapper = gguf_q5_k_mmq32_q8_1_d4s4_f32_bf16_bf16_out
         f32_wrapper = gguf_q5_k_mmq32_q8_1_d4s4_f32_bf16_f32_out
         if layout == "d8":
@@ -462,7 +389,6 @@ def test_q5_q6_mmq_matches_q8_oracle_and_quality_gate(
             f32_wrapper = gguf_q5_k_mmq32_q8_1_d8r8s8_f32_bf16_f32_out
     else:
         qweight = make_q6_k_weight(out_features, hidden)
-        reference_fn = gguf_q6_k_gemv
         bf16_wrapper = gguf_q6_k_mmq32_q8_1_d4s4_f32_bf16_bf16_out
         f32_wrapper = gguf_q6_k_mmq32_q8_1_d4s4_f32_bf16_f32_out
         if layout == "d8":
@@ -531,16 +457,8 @@ def test_q5_q6_mmq_matches_q8_oracle_and_quality_gate(
         "d8r8": _pack_d8r8_cpu,
     }[layout](x_bf16)
     np.testing.assert_array_equal(packed, expected_packed)
-    reconstructed = {
-        "d4": _unpack_cpu,
-        "d8": _unpack_d8_cpu,
-        "d8r8": _unpack_d8r8_cpu,
-    }[layout](packed)
-    q8_reference = reference_fn(reconstructed, qweight)
+    q8_reference = mmq_reference(expected_packed, qweight, quant=quant)
+    assert_integer_projection(out_f32, q8_reference)
     np.testing.assert_allclose(out_f32, q8_reference, rtol=2e-2, atol=1e-2)
+    # Both entry points expose the same accumulator. Check its store exactly.
     np.testing.assert_array_equal(out_bf16, _bf16_bits(out_f32))
-
-    exact_reference = reference_fn(_bf16_to_f32(x_bf16), qweight)
-    max_kl, top1 = _quality(_bf16_to_f32(out_bf16), exact_reference)
-    assert max_kl <= 0.05
-    assert top1 >= 0.9
