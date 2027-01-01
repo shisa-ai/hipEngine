@@ -14,18 +14,15 @@ G0 baseline (see ``docs/campaigns/GEMMA4-26B-A4B-OPTIMIZATION.md``):
 ``gate``
     Recompute the same chain with the candidate path and compare against a
     frozen baseline: per-row KL (baseline || candidate) in float64 and top-1
-    agreement, judged against the binding production limits from
-    ``docs/EXECUTION-PROFILES.md`` (mean KL <= 1e-3, p95 <= 5e-3,
-    p99 <= 2e-2, max <= 5e-2, top-1 >= 99% overall).
+    agreement. Historical threshold misses are diagnostics. Use ``--exact``
+    for a self-comparison or an explicitly exact rewrite.
 
 The chain is shared: the frozen prompt ids are forced into every arm, so rows
 are paired positions rather than each arm's own sampled trajectory. A capture
 run twice on the same tree must gate at KL == 0 and 100% top-1; that self-gate
 is the smoke for the capture path.
 
-The row-count standard applies: a ~60-row screening probe only passes with
-zero top-1 flips, while promotion evidence needs 500-1000 paired rows plus
-category, isolation and task gates not supplied by this single-chain evaluator.
+This single-chain diagnostic cannot qualify a production plan.
 Gate requires observed split-family launches (the incumbent split or
 flash-decoding) unless ``--slices 1`` explicitly requests
 single-kernel evaluation. The default 1024-token chain never reaches the split:
@@ -189,7 +186,8 @@ def margin_report(
     }
 
 
-def evaluate(baseline_logits: np.ndarray, candidate_logits: np.ndarray) -> dict[str, Any]:
+def evaluate(baseline_logits: np.ndarray, candidate_logits: np.ndarray, *,
+             exact: bool = False) -> dict[str, Any]:
     """Compare a candidate chain against the frozen baseline and judge it."""
 
     baseline = np.asarray(baseline_logits)
@@ -271,8 +269,10 @@ def evaluate(baseline_logits: np.ndarray, candidate_logits: np.ndarray) -> dict[
     verdict["promotion_qualified"] = False  # Category/task/isolation gates are separate.
     if rows < 500 and flips:
         failed.append("screen_top1_flips")
-    verdict["failed"] = failed
-    verdict["passed"] = not failed
+    verdict['legacy_failures'] = failed
+    verdict['exact_required'] = exact
+    verdict['failed'] = ['not_exact'] if exact and not np.array_equal(baseline, candidate) else []
+    verdict['passed'] = not verdict['failed']
     return verdict
 
 
@@ -740,6 +740,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     gate = sub.add_parser("gate", help="judge the current path against a baseline")
     common(gate)
     gate.add_argument("--baseline", type=Path, required=True)
+    gate.add_argument('--exact', action='store_true', help='require identical logits (self-check or exact rewrite)')
     gate.add_argument("--out", type=Path, help="verdict JSON to write")
 
     args = parser.parse_args(argv)
@@ -864,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         force_decode_split(None)
         force_wmma_full_slices(None)
         force_wmma_full_shape(None)
-    verdict = evaluate(baseline, candidate)
+    verdict = evaluate(baseline, candidate, exact=args.exact)
     verdict["candidate_provenance"] = _provenance(args.artifact, loading)
     verdict["baseline_provenance"] = base_provenance
     verdict["observed_routes"] = route_summary(routes)

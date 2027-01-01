@@ -441,11 +441,12 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         and evaluated["repeat_determinism"]["passed"]
         and state_gate["passed"]
     )
-    gate_passed = bool(measurement_valid and evaluated["quality"]["hard_gates_passed"])
+    gate_passed = bool(measurement_valid and evaluated['quality']['finite'])
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": KIND,
         "status": "passed" if gate_passed else "failed_or_screen_only",
+        'promotion_qualified': False,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "measurement_valid": measurement_valid,
         "performance_claim": False,

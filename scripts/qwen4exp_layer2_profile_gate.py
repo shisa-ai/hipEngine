@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify a Qwen4Exp execution-profile candidate against its strict parent.
+"""Screen a Qwen4Exp execution-profile candidate against its strict parent.
 
 The strict and candidate sessions use the same GGUF/BF16-KV configuration and
 prompt/teacher-token schedule. Strict runs under the registered strict profile.
@@ -7,8 +7,8 @@ T0 exact candidates also use strict plus their post-binder override; T1/T2
 candidates use the registered production stack plus their override. The gate records 450
 full-vocabulary rows by default (18 prompts x prefill-last plus 24 c1 rows),
 three candidate repeats, request-local state fingerprints, and 32-token free
-outputs. A cross-route free-output difference requires a separate task review;
-it is never silently accepted by this harness.
+outputs. Report cross-route differences; require identity only for T0.
+This screen cannot grant production admission.
 
 ``--candidate ar_batch`` runs the AR batch adapter instead of a c1 candidate
 loop. Prefill stays on the committed c1 path (one request at a time, imported
@@ -1322,6 +1322,15 @@ def _state_repeat_gate(
     return {"passed": not mismatches, "mismatches": mismatches, "prompts": prompts}
 
 
+def _screen_checks(quality, tasks, *, exact):
+    numerical = quality['quality']['finite'] and quality['repeat_determinism']['passed']
+    stable = tasks['candidate_repeat_exact']
+    if exact:
+        numerical = numerical and quality['strict_logits_sha256'] == quality['candidate_logits_sha256']
+        stable = stable and tasks['status'] == 'passed_exact'
+    return bool(numerical), bool(stable)
+
+
 def _task_gate(
     strict: Mapping[str, Mapping[str, Any]],
     candidate: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -2558,11 +2567,9 @@ def _run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         strict_after_close["current_allocated_bytes"] == 0
         and candidate_after_close["current_allocated_bytes"] == 0
     )
-    numerical_pass = bool(
-        quality["quality"]["hard_gates_passed"]
-        and quality["repeat_determinism"]["passed"]
+    numerical_pass, task_pass = _screen_checks(
+        quality, task_gate, exact=candidate_spec.classification == 'T0',
     )
-    task_pass = task_gate["status"] == "passed_exact"
     admission = None
     admission_decision = None
     if batch_candidate:
@@ -2613,13 +2620,7 @@ def _run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
     elif batch_candidate and admission is not None and not admission["eligible"]:
         status = "ineligible"
     else:
-        status = (
-            "passed"
-            if passed
-            else "requires_task_review"
-            if measurement_valid and numerical_pass and task_gate["status"] == "requires_review"
-            else "failed"
-        )
+        status = 'passed' if passed else 'failed'
     return {
         "schema": 1,
         "kind": KIND,
@@ -2731,16 +2732,17 @@ def _run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         },
         "decision": {
             "passed": passed,
-            "admitted": passed,
+            "admitted": False,
+            "promotion_qualified": False,
             "numerical_passed": numerical_pass,
             "state_passed": state_gate["passed"],
-            "task_passed": task_pass,
+            "task_repeat_and_identity_checks_passed": task_pass,
             "task_status": task_gate["status"],
             "lifecycle_passed": teardown,
             "protocol_check_passed": protocol_ok,
             "admission_eligible": admission["eligible"] if admission else None,
             "admission_reasons": admission["reasons"] if admission else [],
-            "admission_decision": admission_decision,
+            "batch_screen_reasons": admission_decision['reasons'] if admission_decision else [],
             "next": (
                 "protocol validation only; admission requires a clean committed "
                 "tree and the complete suite"
@@ -2751,11 +2753,9 @@ def _run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
                 and not admission["eligible"]
                 else "complete prompt and heldout suite required"
                 if not complete_suite
-                else "task review required for deterministic cross-route divergences"
-                if status == "requires_task_review"
-                else "eligible for manifest/c2/canonical-depth promotion work"
+                else "screen complete; use EXECUTION-PROFILES section 4 for quality and promotion"
                 if status == "passed"
-                else "reject candidate and keep strict fallback"
+                else "inspect the failing screen checks"
             ),
         },
     }
@@ -2802,13 +2802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload = run(args, command=[str(Path(sys.argv[0]).name), *sys.argv[1:]])
     _write_json(args.output, payload)
     print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
-    return (
-        0
-        if payload["status"] in ("passed", "protocol_check")
-        else 2
-        if payload["status"] == "requires_task_review"
-        else 1
-    )
+    return 0 if payload['status'] in ('passed', 'protocol_check') else 1
 
 
 if __name__ == "__main__":

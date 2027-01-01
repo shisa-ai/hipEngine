@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
-"""Long-prompt production gate for Qwen4Exp: round-off floor plus retrieval.
+"""Long-prompt diagnostic for Qwen4Exp: round-off floor plus retrieval.
 
 The calibrated production envelope (mean/p95/p99/max KL against ``strict``)
 was fitted on prompts of tens to hundreds of tokens. At 2,000 tokens and
 beyond, ANY perturbation of round-off size moves the distribution by about
 2e-3 mean KL against ``strict`` (an F32 summation-order change in one
 projection does), so the short-prompt limits cannot tell a defect from
-round-off there. This gate replaces fixed limits with two measurements that
-stay meaningful at length (EXECUTION-PROFILES section 6.1):
+round-off there. This screen does not qualify a production plan:
 
 1. **Round-off floor (numerical axis).** On the long numerical prompts,
    ``strict`` is rerun with a seeded perturbation of one BF16 ulp in one
    element of one prompt embedding row: the smallest change a single rounding
    flip in the BF16 residual stream can make. Each seed is a control arm.
-   The candidate passes when its mean and p95 KL against ``strict`` do not
-   exceed the median control's, its max KL does not exceed the largest
-   control max, and its top-1 agreement is not below the lowest control's.
-   In words: the candidate must diverge no more than a typical single
-   rounding flip does. (Calibration on 2026-10-14: one flip gives all-prompt
+   Report how the candidate compares to these controls. Across arithmetic
+   variants this comparison is diagnostic. (Calibration on 2026-10-14: one flip gives all-prompt
    mean KL 4.5e-3 to 7.7e-3 on the four numerical prompts, more than the
    complete F16 route composition's 2.1e-3.)
 2. **Retrieval (task axis).** On 8K and 16K retrieval prompts with answers
@@ -249,7 +245,7 @@ def decide(candidate: Mapping[str, Any], controls: Sequence[Mapping[str, Any]],
             checks["batch_state_gate"] = bool(batch_state_passed)
         if batch_manifest_bound is not None:
             checks["batch_manifest_bound"] = bool(batch_manifest_bound)
-        return {"floor": None, "checks": checks, "measurement_valid": False,
+        return {"floor": None, "checks": checks, "measurement_valid": False, "promotion_qualified": False,
                 "status": "invalid", "reason": "non-finite or incomplete numerical summary"}
 
     floor = {
@@ -258,13 +254,15 @@ def decide(candidate: Mapping[str, Any], controls: Sequence[Mapping[str, Any]],
         "kl_max": max(float(c["kl_max"]) for c in controls),
         "top1_matches": min(int(c["top1_matches"]) for c in controls),
     }
-    checks = {
-        "controls_effective": all(float(c["kl_max"]) > 0.0 for c in controls),
-        "controls_round_off_sized": floor["kl_mean"] <= CONTROL_MEAN_KL_CAP,
+    diagnostics = {
         "mean_within_floor": float(candidate["kl_mean"]) <= floor["kl_mean"],
         "p95_within_floor": float(candidate["kl_p95"]) <= floor["kl_p95"],
         "max_within_floor": float(candidate["kl_max"]) <= floor["kl_max"],
         "top1_within_floor": int(candidate["top1_matches"]) >= floor["top1_matches"],
+    }
+    checks = {
+        "controls_effective": all(float(c["kl_max"]) > 0.0 for c in controls),
+        "controls_round_off_sized": floor["kl_mean"] <= CONTROL_MEAN_KL_CAP,
         "retrieval_not_below_strict": int(candidate_retrieval) >= int(strict_retrieval),
         "candidate_repeats_identical": bool(deterministic),
     }
@@ -278,6 +276,7 @@ def decide(candidate: Mapping[str, Any], controls: Sequence[Mapping[str, Any]],
         valid = False
     passed = valid and all(checks.values())
     return {"floor": floor, "checks": checks, "measurement_valid": valid,
+            "diagnostics": diagnostics, "promotion_qualified": False,
             "status": "passed" if passed else "failed" if valid else "invalid"}
 
 

@@ -384,7 +384,7 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
     )
     deterministic = bool(evaluated["repeat_determinism"]["passed"])
     measurement_valid = bool(
-        complete_suite and deterministic and not provenance.get("dirty")
+        complete_suite and deterministic and evaluated['quality']['finite'] and not provenance.get("dirty")
     )
     return {
         "schema_version": SCHEMA_VERSION,

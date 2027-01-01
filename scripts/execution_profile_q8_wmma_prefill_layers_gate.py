@@ -360,14 +360,17 @@ def _classified_worktree_clean(provenance: Mapping[str, Any]) -> bool:
     return provenance.get("execution_affecting_dirty") is False
 
 
-def qualification_verdict(coverage, *, quality_passed, deterministic, clean):
+def qualification_verdict(coverage, *, quality_passed, deterministic, clean, finite=True):
     checks = {
         "complete canonical numerical coverage": coverage["complete"],
         "calibrated quality thresholds": quality_passed,
         "same-schedule repeat determinism": deterministic,
         "execution-affecting worktree provenance": clean,
     }
-    numerical = all(checks.values())
+    # Keep the historical qualification fields reproducible. Drift cannot
+    # invalidate a sound capture or decide production promotion.
+    numerical = all(checks.values()) and finite
+    valid = bool(coverage['complete'] and finite and deterministic and clean)
     heldout = coverage.get("category_heldout")
     heldout_complete = bool(heldout and heldout["complete"])
     # A *qualification* claim needs the evidence to exist **and** to pass. The
@@ -375,7 +378,7 @@ def qualification_verdict(coverage, *, quality_passed, deterministic, clean):
     # run that failed a per-scope gate still carried
     # ``category_heldout_qualification_claim: true``. Collected is not passed,
     # and the name of this field promises the second.
-    heldout_qualified = heldout_complete and bool(quality_passed)
+    heldout_qualified = heldout_complete and bool(quality_passed) and finite and deterministic and clean
     # Each entry is emitted only when this collector has not produced that
     # certificate. A blocker is dropped by producing evidence, never by
     # asserting it - and the heldout entry in particular is dropped only when
@@ -390,8 +393,8 @@ def qualification_verdict(coverage, *, quality_passed, deterministic, clean):
         "candidate route engagement and repair-oracle coverage",
     ]
     return {
-        "status": "complete" if numerical else "invalid_or_screen_only",
-        "measurement_valid": numerical,
+        "status": "complete" if valid else "invalid_or_screen_only",
+        "measurement_valid": valid,
         "canonical_numerical_qualification_claim": numerical,
         "category_heldout_qualification_claim": heldout_qualified,
         "category_heldout_evidence_complete": heldout_complete,
@@ -1089,6 +1092,7 @@ def _run_gate(
     )
     verdict = qualification_verdict(
         coverage, quality_passed=quality_passed, deterministic=deterministic, clean=clean,
+        finite=quality.get('finite') is True,
     )
     return {
         "schema_version": SCHEMA_VERSION,

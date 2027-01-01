@@ -29,7 +29,7 @@ from hipengine.benchmark.quant_quality_metrics import per_row_metrics, summarize
 
 
 EXECUTION_PROFILE_EVALUATION_KIND = "hipengine_execution_profile_evaluation"
-EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION = 1
+EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION = 2
 EXECUTION_PROFILE_CAPTURE_KIND = "hipengine_execution_profile_capture"
 EXECUTION_PROFILE_CAPTURE_SCHEMA_VERSION = 1
 EXECUTION_PROFILE_CONTROL_FIXTURE_KIND = "hipengine_execution_profile_control_fixture"
@@ -855,7 +855,7 @@ def compare_profile_logits(
     thresholds: EvaluationThresholds | None = None,
     top_k: int = 5,
 ) -> dict[str, Any]:
-    """Compare aligned strict-teacher logits and apply profile tail gates."""
+    """Compare aligned logits. ``hard_gates_passed`` reproduces the v1 envelope only."""
 
     threshold = thresholds or EvaluationThresholds()
     row_tuple = tuple(rows)
@@ -872,6 +872,7 @@ def compare_profile_logits(
     if not np.isfinite(strict_array).all() or not np.isfinite(candidate_array).all():
         return {
             "finite": False,
+            "threshold_policy": "legacy_diagnostic",
             "top_k": min(top_k, int(strict_array.shape[1])),
             "thresholds": threshold.to_dict(),
             "summary": {"rows": len(row_tuple), "vocab_size": int(strict_array.shape[1])},
@@ -959,6 +960,7 @@ def compare_profile_logits(
     requires_review = bool(review_rows)
     return {
         "finite": True,
+        "threshold_policy": "legacy_diagnostic",
         "top_k": effective_top_k,
         "thresholds": threshold.to_dict(),
         "summary": overall,
@@ -974,7 +976,7 @@ def compare_profile_logits(
         "top1_mismatch_rows": top1_mismatch_rows,
         "hard_gates_passed": bool(hard_pass),
         "requires_outlier_review": requires_review,
-        "eligible_for_automatic_admission": bool(hard_pass and not requires_review),
+        "eligible_for_automatic_admission": False,
     }
 
 
@@ -1333,6 +1335,35 @@ def _generated_id_comparison(
     }
 
 
+def _screen_decision(payload: Mapping[str, Any], profile: ExecutionProfile) -> dict[str, Any]:
+    """A valid capture may inform investigation, never authorize promotion."""
+    quality = payload['quality']
+    generated = payload['generated_id_equality']
+    exact = profile is ExecutionProfile.STRICT or payload['arithmetic_class'] == 'T0'
+    id_contract = profile in (ExecutionProfile.STRICT, ExecutionProfile.BATCH_INVARIANT)
+    if generated.get('binding') is not id_contract:
+        raise ValueError('generated-ID contract inconsistent with profile')
+    checks = [
+        quality.get('finite') is True,
+        payload['control_semantics'].get('passed') is True,
+        payload['determinism'].get('passed') is True,
+        payload['isolation'].get('passed') is True,
+        payload['task_quality'].get('passed') is True,
+    ]
+    if exact:
+        checks.append(quality.get('strict_exact_logits_and_ids') is True)
+    if id_contract or exact:
+        checks.append(generated.get('all_equal') is True)
+    if profile is ExecutionProfile.BATCH_INVARIANT:
+        checks.append(payload['batch_invariance'].get('passed') is True)
+    passed = all(checks)
+    return {
+        'status': 'passed' if passed else 'failed',
+        'eligible_for_automatic_admission': False,
+        'binding_gates_passed': passed,
+    }
+
+
 def build_execution_profile_artifact(
     *,
     variant_manifest: Mapping[str, Any],
@@ -1464,32 +1495,6 @@ def build_execution_profile_artifact(
         and generated["all_equal"]
     )
     quality["strict_exact_logits_and_ids"] = strict_exact
-    quality_binding = bool(quality["hard_gates_passed"])
-    if profile is ExecutionProfile.STRICT:
-        quality_binding &= strict_exact
-    if arithmetic_class == "T3" and profile is ExecutionProfile.PRODUCTION:
-        quality_binding = False
-    required = [
-        control_semantics["passed"],
-        quality_binding,
-        determinism["passed"],
-        isolation["passed"],
-        tasks["passed"],
-    ]
-    if generated["binding"]:
-        required.append(generated["all_equal"])
-    if profile is ExecutionProfile.BATCH_INVARIANT:
-        required.append(batch_invariance["passed"])
-    if bf16["status"] == "evaluated":
-        required.append(bool(bf16["passed"]))
-    binding_pass = all(required)
-    automatic = bool(binding_pass and quality["eligible_for_automatic_admission"])
-    if not binding_pass:
-        status = "failed"
-    elif quality["requires_outlier_review"]:
-        status = "requires_review"
-    else:
-        status = "passed"
 
     artifact: dict[str, Any] = {
         "kind": EXECUTION_PROFILE_EVALUATION_KIND,
@@ -1529,12 +1534,8 @@ def build_execution_profile_artifact(
         "bf16_noninferiority": bf16,
         "task_quality": tasks,
         "generated_id_equality": generated,
-        "decision": {
-            "status": status,
-            "eligible_for_automatic_admission": automatic,
-            "binding_gates_passed": bool(binding_pass),
-        },
     }
+    artifact['decision'] = _screen_decision(artifact, profile)
     return validate_execution_profile_artifact(artifact)
 
 
@@ -1571,11 +1572,8 @@ def validate_execution_profile_artifact(payload: Mapping[str, Any]) -> dict[str,
         raise ValueError(f"execution-profile artifact has unknown fields: {sorted(unknown)}")
     if payload.get("kind") != EXECUTION_PROFILE_EVALUATION_KIND:
         raise ValueError(f"artifact kind must be {EXECUTION_PROFILE_EVALUATION_KIND!r}")
-    if payload.get("schema_version") != EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION:
-        raise ValueError(
-            "execution-profile artifact schema_version must be "
-            f"{EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION}"
-        )
+    if payload.get('schema_version') not in (1, EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION):
+        raise ValueError('unsupported execution-profile artifact schema_version')
     try:
         profile = ExecutionProfile(str(payload.get("execution_profile")))
     except ValueError as exc:
@@ -1627,6 +1625,16 @@ def validate_execution_profile_artifact(payload: Mapping[str, Any]) -> dict[str,
         )
     ):
         raise ValueError("artifact gate sections must be objects")
+    if payload['schema_version'] == EXECUTION_PROFILE_EVALUATION_SCHEMA_VERSION:
+        if (quality.get('threshold_policy') != 'legacy_diagnostic'
+                or quality.get('eligible_for_automatic_admission') is not False
+                or decision != _screen_decision(payload, profile)):
+            raise ValueError('artifact decision fields are inconsistent with gate sections')
+        normalized = dict(payload)
+        json.dumps(normalized, allow_nan=False)
+        return normalized
+
+    # Stored v1 artifacts must still agree with the decision used when collected.
     quality_binding = quality.get("hard_gates_passed") is True
     if profile is ExecutionProfile.STRICT:
         quality_binding &= quality.get("strict_exact_logits_and_ids") is True

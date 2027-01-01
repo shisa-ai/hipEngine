@@ -76,6 +76,31 @@ The screen examples use synthetic fixtures, not model benchmarks. The audit ran
 nor the 33 single-experiment-only commits among 1,026 non-merge commits in
 `bed1e51b7..71cce20bd` measures developer time saved.
 
+## Strict-teacher tool inventory
+
+At the audit revision, `rg -l hard_gates_passed scripts` found 20 scripts.
+The stored field reproduces an old envelope. A complete screen does not
+certify the model. In `scripts/` the consumers break down as follows:
+
+- `execution_profile_gdn_calibration.py` and `qwen4exp_q8_wmma_layer_bisect.py`
+  reproduce historical calibration and drift boundaries only.
+- `execution_profile_gguf_{batch_route,dense_pair}_gate.py` report the old
+  reading. `execution_profile_q8_wmma_prefill_layers_gate.py` preserves the old
+  claim fields separately from measurement validity. `vibevoice_asr_compare_logits.py`
+  characterizes a single recording.
+- `execution_profile_gguf_{c1_route,c1_threads,fp16_state,fp16_state_batch,int8_direct_prefill}_gate.py`,
+  `execution_profile_q8_mmq_plane_gate.py`, `qwen38_{c8_p2_q5_planar_dp4a_numerics,c8_p4_q6_dp4a_numerics,production_ar_gate,q4_verifier_numerics}.py`
+  and `qwen4exp_layer2_profile_gate.py` screen finite, repeatable captures.
+  Explicitly exact comparisons and route/state requirements still bind.
+- `gguf_arbitrary_c_lifecycle.py`, `gguf_prefix_reuse_gate.py` and
+  `q8t16_batch_route_perf.py` check the scenario or timing prerequisites.
+  They cannot infer answer quality from a KL limit. Keep ownership checks.
+
+`execution_profile_gate.py` writes a v2 diagnostic decision. The validator
+still checks v1 artifacts under their own rules. Use `--exact` for Gemma
+self-comparison. Qwen long-context retrieval and repeated-state checks still
+bind even when the round-off comparison differs.
+
 ## Hy4 handoff
 
 - `pursue-optimizations/run-20261121-080258` ended its recorded work at 181

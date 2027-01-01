@@ -81,20 +81,20 @@ def test_every_failed_condition_is_named() -> None:
     assert qualification_blockers(
         quality_passed=False, deterministic=False, clean=False
     ) == [
-        "calibrated quality thresholds",
+        "finite logits",
         "same-schedule repeat determinism",
         _PROVENANCE_BLOCKER,
     ]
 
 
-def test_clean_capture_claims_qualification() -> None:
+def test_clean_capture_completes_screen_without_claiming_qualification() -> None:
     claims = gate_claims(quality_passed=True, deterministic=True, clean=True)
 
     assert claims == {
         "status": "complete",
         "measurement_valid": True,
         "performance_claim": False,
-        "profile_qualification_claim": True,
+        "profile_qualification_claim": False,
         "qualification_blockers": [],
     }
 

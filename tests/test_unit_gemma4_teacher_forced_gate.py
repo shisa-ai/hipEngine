@@ -81,14 +81,16 @@ class TestEvaluate:
         with pytest.raises(ValueError, match="nonempty"):
             evaluate(np.empty((0, 4)), np.empty((0, 4)))
 
-    def test_screen_requires_zero_flips_even_with_99_percent_agreement(self):
+    def test_near_tie_flip_is_diagnostic_except_for_explicit_exact_comparison(self):
         base = np.tile([0.0, 0.00001], (100, 1))
         candidate = base.copy()
         candidate[0] = candidate[0, ::-1]
         verdict = evaluate(base, candidate)
         assert verdict["top1_rate"] == 0.99
-        assert not verdict["passed"]
-        assert "screen_top1_flips" in verdict["failed"]
+        assert verdict['passed'] and not verdict['promotion_qualified']
+        assert 'screen_top1_flips' in verdict['legacy_failures']
+        assert evaluate(base, candidate, exact=True)['failed'] == ['not_exact']
+        assert evaluate(base, base, exact=True)['passed']
 
     def test_identical_capture_passes_every_threshold(self) -> None:
         base, same = self._pair()
@@ -109,8 +111,8 @@ class TestEvaluate:
         verdict = evaluate(base, flipped)
         assert verdict["top1_flips"] == 1
         assert verdict["top1_rate"] == pytest.approx(7 / 8)
-        assert verdict["passed"] is False
-        assert "top1_rate" in verdict["failed"]
+        assert verdict['passed'] and not verdict['promotion_qualified']
+        assert 'top1_rate' in verdict['legacy_failures']
 
     def test_large_mean_kl_fails_the_mean_bar(self) -> None:
         rng = np.random.default_rng(11)
@@ -118,8 +120,8 @@ class TestEvaluate:
         cand = base + rng.normal(scale=2.0, size=base.shape).astype(np.float32)
         verdict = evaluate(base, cand)
         assert verdict["kl_mean"] > THRESHOLDS["kl_mean"]
-        assert verdict["passed"] is False
-        assert "kl_mean" in verdict["failed"]
+        assert verdict['passed'] and not verdict['promotion_qualified']
+        assert 'kl_mean' in verdict['legacy_failures']
 
     def test_shape_or_vocabulary_mismatch_is_rejected(self) -> None:
         base, _ = self._pair(n_rows=4, vocab=16)

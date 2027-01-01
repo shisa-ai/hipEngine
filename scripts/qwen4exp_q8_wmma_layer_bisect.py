@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Bracket the Q8 dense WMMA prefill route's admissible layer scope.
+"""Reproduce the historical drift boundary for Q8 dense WMMA prefill.
 
 The route recovers prefill time in proportion to the Q8_0 bytes its layer scope
 owns, and it fails the calibrated numerical envelope somewhere between layers 0
-and 32.  This finds that boundary with cheap screens and leaves certification to
-the full gate, following the two-tier rule in ``benchmarks/HARNESSES.md``: never
-bracket a bound with full-cost points.
+and 32. These screens locate drift; never use this bisection to exclude
+layers or decide production quality.
 
 A **screen** is the same gate at a reduced protocol - one prompt per category at
 the shortest length, fewer decode steps - so it costs roughly a twelfth of a
@@ -288,9 +287,8 @@ def render(ledger: Sequence[dict[str, Any]], by_layer: dict[int, int]) -> str:
     lines = [
         "# Screen ledger",
         "",
-        "Screens decide on mean and p95 KL only. Top-1 is a rate gate and is",
-        "reported as a miss count with a 95% interval, never as a verdict: see",
-        "docs/EXECUTION-PROFILES.md 6.4. The screen-to-full mean-KL ratio is not",
+        "Historical KL diagnostic only. Do not prune candidates with this ledger.",
+        "The screen-to-full mean-KL ratio is not",
         f"a constant ({SCREEN_RATIO_MIN:.2f}-{SCREEN_RATIO_MAX:.2f} across control scopes), so a screen",
         "decides only when that whole range falls on one side of the limit.",
         "",
@@ -349,7 +347,7 @@ def render(ledger: Sequence[dict[str, Any]], by_layer: dict[int, int]) -> str:
         lines.append(
             f"Deepest screened pass: layers {_scope_label(best)}"
             + (f" (~{predicted:.3f} s predicted)" if predicted is not None else "")
-            + " - certify with the full gate before claiming it."
+            + " - evaluate quality separately under EXECUTION-PROFILES section 4."
         )
     if failing:
         lines.append(f"Shallowest screened fail: layers {_scope_label(max(failing))}")

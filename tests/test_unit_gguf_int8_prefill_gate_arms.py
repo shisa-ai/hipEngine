@@ -73,7 +73,7 @@ def test_capture_and_artifact_bind_distinct_declared_arms(monkeypatch, tmp_path,
         {"id": "example", "category": "general_en", "suite": "test", "prompt": "example"},
     ])
     monkeypatch.setattr(gate, "build_candidate_quality", lambda *_args, **_kwargs: {
-        "repeat_determinism": {"passed": True}, "quality": {"hard_gates_passed": True},
+        "repeat_determinism": {"passed": True}, "quality": {"finite": True, "hard_gates_passed": False},
     })
     monkeypatch.setattr(gate, "collect_artifact_provenance", lambda **kwargs: {
         "dirty": False, "environment": kwargs["environment"],
