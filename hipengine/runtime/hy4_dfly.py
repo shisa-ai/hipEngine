@@ -136,7 +136,7 @@ class Hy4DflySession(Hy4DeviceSession):
         return result
 
     def step(self, token, *, logits=True):
-        if self._ahead and not self.failed and not self._closed and self._ahead[0][0] == token:
+        if self.has_step(token):
             (_, row), self._ahead = self._ahead[0], self._ahead[1:]
             self.position += 1
             self._source += 1
@@ -170,6 +170,19 @@ class Hy4DflySession(Hy4DeviceSession):
         self.stats["verified_rows"] += rows
         self.failed = False
         return scores[0]
+
+    def has_step(self, token):
+        """Whether ``step`` has checked this token already, so that it needs no pass."""
+        return bool(self._ahead) and self._ahead[0][0] == token and not self.failed and not self._closed
+
+    def begin_shared(self, token):
+        super().begin_shared(token)
+        self._settle()
+        self._source = None
+
+    def adopt_hidden(self, row):
+        hy4_copy_rows(row, self.cfg.hidden, self._buf["d_target"], self.cfg.hidden, 1, self.cfg.hidden, runtime=self.runtime)
+        self._source = 0
 
     # ------------------------------------------------------------- draft
 

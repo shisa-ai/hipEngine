@@ -726,6 +726,16 @@ class Hy4DeviceSession:
         self.failed = False
         return result
 
+    def begin_shared(self, token):
+        """Refuse what ``step`` would, before ``Hy4SharedSteps`` takes the next step of this session."""
+        if self._closed or self.failed:
+            raise RuntimeError("a Hy4 session that is closed or incomplete cannot take a shared step")
+        if not 0 <= token < self.cfg.vocab or self.position >= self.capacity:
+            raise ValueError("a shared Hy4 step needs a token of the vocabulary and room for it")
+
+    def adopt_hidden(self, row):
+        """Called with the output state of a shared step, for what drafts from it."""
+
     def prefill_chunk(self, tokens, *, logits=True, check=None):
         """Evaluate prompt rows layer-first, committing the cursor only on success."""
         tokens = tuple(tokens)
@@ -876,11 +886,16 @@ class Hy4DeviceSession:
 
     def _output_rows(self, first, rows, pending):
         self._output_hidden(first, rows, pending)
-        if self._screened is not None and self.likely_at is not None and rows <= self._screened.most:
-            found = self._screened.rows(self._buf["y"], [self.likely_at] * rows)
+        wanted = self._likely(rows)
+        if self._screened is not None and None not in wanted and rows <= self._screened.most:
+            found = self._screened.rows(self._buf["y"], wanted)
             self._synchronize()
             return found
         return self._whole_scores(0, rows)
+
+    def _likely(self, rows):
+        """``likely_at`` of the request of each row."""
+        return [self.likely_at] * rows
 
     def _output_hidden(self, first, rows, pending):
         """The inputs of the vocabulary projection for so many rows, in ``y``."""
@@ -932,14 +947,15 @@ class Hy4DeviceSession:
                              self._c(i, "engram_gate.weight"), self._c(i, "engram_pre_gamma.weight"),
                              self._c(i, "engram_hc_scale.weight"), last - first, c.hidden, c.hc, runtime=self.runtime)
 
+    def _rotations(self, i):
+        side = "sliding" if self.cfg.sliding[i] else "dense"
+        return self._buf[f"cos_{side}"], self._buf[f"sin_{side}"]
+
     def _attention(self, i, count, pos0, first=0):
         """Attention of ``count`` tokens from position ``pos0``, row ``first`` of the chunk: a piece, and with the last
         one the tokens after it."""
-        c, w, buf = self.cfg, self.w, self._buf
-        heads, sliding = c.heads[i], c.sliding[i]
-        side = "sliding" if sliding else "dense"
-        cos, sin = buf[f"cos_{side}"], buf[f"sin_{side}"]
-        nope = c.qk - c.rope
+        c, buf = self.cfg, self._buf
+        cos, sin = self._rotations(i)
         if self._attention_packed(i, count, pos0, first, cos, sin):
             return
         self._history_packed = None  # The kernels below write to the same scratch.
@@ -948,6 +964,13 @@ class Hy4DeviceSession:
                 self._attention(i, rows, pos0 + at, first + at)
             return
         y, attn_out = buf["y"] + first * c.hidden * 4, buf["attn_out"] + first * c.hidden * 4
+        self._attention_inputs(i, count, y)
+        self._attend(i, count, pos0, cos, sin, y, buf)
+        self._attention_output(i, count, attn_out)
+
+    def _attention_inputs(self, i, count, y):
+        """Project the rows ``y`` to what attention reads: ``q_a``, ``q``, ``q_nope``, ``kv`` and ``gate``."""
+        c, buf, heads, nope = self.cfg, self._buf, self.cfg.heads[i], self.cfg.qk - self.cfg.rope
         self._dense_group((f"blk.{i}.attn_q_a.weight", f"blk.{i}.attn_kv_a_mqa.weight", f"blk.{i}.attn_gate.weight"),
                           y, (buf["q_a"], buf["kv"], buf["gate"]), count)
         hy4_rms_rows(buf["q_a"], c.q_rank, self._c(i, "attn_q_a_norm.weight"), buf["q_a"], c.q_rank, count,
@@ -957,16 +980,22 @@ class Hy4DeviceSession:
         self._heads(f"blk.{i}.attn_k_b.weight", buf["q_nope_in"], buf["q_nope"], count, heads, nope, c.kv_rank)
         hy4_rms_rows(buf["kv"], self._rank, self._c(i, "attn_kv_a_norm.weight"), buf["kv"], self._rank, count,
                      c.kv_rank, c.eps, runtime=self.runtime)
+
+    def _attend(self, i, count, pos0, cos, sin, y, rows):
+        """Write the keys of ``count`` tokens and attend to this session's history. ``rows`` has what ``_attention_inputs``
+        made of them, and room for the result ``v``."""
+        c, w, buf = self.cfg, self.w, self._buf
+        heads, sliding, v = c.heads[i], c.sliding[i], rows["v"]
         ring_rows = self._key_rows[i] if sliding else 0
         if count == 1 and self.position >= self._prompt_length:
-            hy4_decode_query_key(buf["q_nope"], buf["q"], buf["kv"], cos, sin, buf["query"], self._keys[i],
+            hy4_decode_query_key(rows["q_nope"], rows["q"], rows["kv"], cos, sin, buf["query"], self._keys[i],
                                  heads, c.qk, c.rope, c.kv_rank, pos0, ring_rows, runtime=self.runtime)
         else:
-            hy4_write_keys(buf["kv"], self._rank, buf["kv"] + c.kv_rank * 4, self._rank, self._keys[i], self._rank,
+            hy4_write_keys(rows["kv"], self._rank, rows["kv"] + c.kv_rank * 4, self._rank, self._keys[i], self._rank,
                            ring_rows, c.kv_rank, c.rope, pos0, cos, sin, count, runtime=self.runtime)
-            hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
+            hy4_build_query(rows["q_nope"], rows["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
                             pos0, runtime=self.runtime)
-        active = self._indexer(i, count, pos0, cos, sin, y, buf["q_a"]) if c.indexed[i] else None
+        active = self._indexer(i, count, pos0, cos, sin, y, rows["q_a"]) if c.indexed[i] else None
         pos_last = pos0 + count - 1
         seq = min(pos_last + 1, self._key_rows[i]) if sliding else pos_last + 1
         window = c.window if sliding else 0
@@ -977,23 +1006,27 @@ class Hy4DeviceSession:
                 hy4_sparse_gather(keys, active, buf['compact'], pos0, runtime=self.runtime)
                 keys = buf['compact']
                 seq = c.index_top_k - c.pool + pos0 % c.pool + 1
-            hy4_decode_attention(buf["query"], keys, self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
+            hy4_decode_attention(buf["query"], keys, self._c(i, "attn_sinks.weight"), v, heads, seq,
                                  pos0, window, ring_rows, c.kv_rank, self._rank, scale, runtime=self.runtime)
-        elif self._fused(i, count, pos0, window, ring_rows, scale, active):
+        elif self._fused(i, count, pos0, window, ring_rows, scale, active, v):
             pass
         else:
             step = count if sliding else min(count, self._score_rows)
             stride = pos_last // c.pool
             for at in range(0, count, step):
-                rows = min(step, count - at)
+                some = min(step, count - at)
                 strided_attention(
                     self._blas, buf["query"] + at * heads * self._rank * 4, self._keys[i], buf["scores"],
-                    buf["v"] + at * heads * c.kv_rank * 4, self._c(i, "attn_sinks.weight"), rows, heads, self._rank,
-                    c.kv_rank, seq if sliding else pos0 + at + rows, pos0 + at, window, ring_rows, scale,
+                    v + at * heads * c.kv_rank * 4, self._c(i, "attn_sinks.weight"), some, heads, self._rank,
+                    c.kv_rank, seq if sliding else pos0 + at + some, pos0 + at, window, ring_rows, scale,
                     runtime=self.runtime, value_product=w._value_product,
                     active=active and active + at * stride * 4, active_stride=stride,
                     score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
         self._keys_written(i, pos0 + count)
+
+    def _attention_output(self, i, count, attn_out):
+        """Project and gate what the heads have read."""
+        c, w, buf, heads = self.cfg, self.w, self._buf, self.cfg.heads[i]
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
@@ -1097,14 +1130,14 @@ class Hy4DeviceSession:
             return None
         return panels
 
-    def _fused(self, i, count, pos0, window, ring_rows, scale, active):
+    def _fused(self, i, count, pos0, window, ring_rows, scale, active, v):
         """Attention over a history that all queries share, where the one-pass kernel covers it."""
         launch, buf, heads = getattr(self.w, '_fused_attention', None), self._buf, self.cfg.heads[i]
         keys = min(pos0, window or pos0) + count
         if (launch is None or active or count < self._least_rows or (self._rank, self.cfg.kv_rank) != (KEY_DIM, KV_RANK)
                 or self._bytes.get('score_scratch', 0) < fused_scratch_bytes(count, heads, keys)):
             return False
-        launch(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], buf["score_scratch"], count,
+        launch(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), v, buf["score_scratch"], count,
                heads, pos0, window, ring_rows, scale, runtime=self.runtime)
         return True
 
@@ -1378,3 +1411,84 @@ class Hy4DeviceSession:
                                   (buf["mlp_g"], buf["mlp_u"]), count)
                 self._shared_expert(p, count)
             return buf["routed"], buf["shared"]
+
+
+class _EngramOfSessions:
+    """The Engram rows of one token of each session, in place of those of a chunk."""
+
+    def __init__(self, layout, table, members, tokens):
+        self._layout, self._table, self._rows = layout, table, [(member.history, (token,))
+                                                                for member, token in zip(members, tokens, strict=True)]
+
+    def take(self, layer):
+        found = [self._layout.hash_rows(layer, tokens, history=history) for history, tokens in self._rows]
+        ids, valid = (np.concatenate(part) for part in zip(*found, strict=True))
+        return valid, self._table.read_rows(ids, valid)[valid]
+
+    def close(self):
+        pass
+
+
+class Hy4SharedSteps(Hy4DeviceSession):
+    """Steps for up to ``rows`` sessions of one token each, which read the weights once.
+
+    It has the scratch of a small session. What belongs to a conversation stays with its session: keys, indexer state,
+    Engram history and positions. So projections, experts and the output head run on all rows, and attention on
+    one after the other.
+    """
+
+    def __init__(self, cfg, weights, engram, *, rows=8, make_room=None):
+        self._members = ()
+        super().__init__(cfg, weights, engram, 2 * rows, prompt_length=1, rows=rows, make_room=make_room)
+
+    def _plan_buffers(self, float_counts, byte_counts):
+        float_counts["logits"] = self.rows * self.cfg.vocab
+        byte_counts["members"] = self.rows * self.cfg.top_k * 36
+
+    def _decodes(self, count, pos0):
+        return True
+
+    def _likely(self, rows):
+        wanted = [member.likely_at for member in self._members]
+        # A list for a draw also has the likeliest token.
+        return [at or 1.0 for at in wanted] if None not in wanted and any(wanted) else wanted
+
+    def _read_engram(self, history, tokens):
+        return _EngramOfSessions(self.cfg.engram, self.engram, self._members, tokens)
+
+    def _attention(self, i, count, pos0, first=0):
+        c, item = self.cfg, 4
+        y, widths = self._buf["y"], {
+            "q_a": c.q_rank, "kv": self._rank, "q": c.heads[i] * c.qk, "q_nope": c.heads[i] * c.kv_rank,
+            "v": c.heads[i] * c.kv_rank}
+        self._attention_inputs(i, count, y)
+        for row, member in enumerate(self._members):
+            member._history_packed = None
+            member._attend(i, 1, member.position, *member._rotations(i), y + row * c.hidden * item,
+                           {name: self._buf[name] + row * width * item for name, width in widths.items()})
+        self._attention_output(i, count, self._buf["attn_out"])
+
+    def _output(self, count, pending):
+        scores = self._output_rows(0, count, pending)
+        for row, member in enumerate(self._members):
+            member.adopt_hidden(self._buf["y"] + row * self.cfg.hidden * 4)
+        return scores
+
+    def step_rows(self, members, tokens):
+        """The logits after one token for each of these sessions. They go on from there, as after a step of their own."""
+        for member, token in zip(members, tokens, strict=True):
+            member.begin_shared(token)
+        if not 2 <= len(members) <= self.rows:
+            raise ValueError(f"a shared step takes 2 to {self.rows} sessions, got {len(members)}")
+        self._members = tuple(members)
+        for member in members:
+            member.failed = True
+        try:
+            self.position = 1
+            scores = self._forward(tuple(tokens), logits=True)
+        finally:
+            self._members = ()
+        for member, token in zip(members, tokens, strict=True):
+            member.history, member.position = member._history_after((token,)), member.position + 1
+            member.failed = False
+        return scores

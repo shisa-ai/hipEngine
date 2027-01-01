@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from hipengine.kvcache.prompt_reuse import PromptReuse
+from hipengine.core.generators import drained
 from tests._hy41_checkpoint import checkpoint, config, tokenizer_files
 from tests._rocm_guard import hip_runtime_available
 
@@ -36,12 +37,12 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
 
     with closing(LLM(str(model), max_sequence_length=4096, execution_profile=profile)) as llm:
         llm.prepare()
-        gen = llm._get_text_generator()._prefill_reusing.__self__  # The generator, not its engine loop.
+        gen = llm._get_text_generator()._read_prompt.__self__  # The generator, not its engine loop.
 
         def run(ids, forced, capacity):
             session = gen._make_session(capacity, len(ids))
             try:
-                logits, run = gen._prefill_reusing(session, ids, None, check=None)
+                logits, run = drained(gen._read_prompt(session, ids, None, check=None))
                 return np.stack([logits, *(session.step(t) for t in forced)]), run
             finally:
                 session.close()
@@ -70,17 +71,17 @@ def test_long_window_fork_matches_cold_logits(model, rows, tail):
     common = tokens(5, 5 * 512 + 8)
     with closing(LLM(str(model), max_sequence_length=4096)) as llm:
         llm.prepare()
-        gen = llm._get_text_generator()._prefill_reusing.__self__
+        gen = llm._get_text_generator()._read_prompt.__self__
         gen.weights.prefill_rows = rows
         for seed, expected in [(1, 0), (2, 4 * 512), (3, 5 * 512), (1, 7 * 512)]:
             prompt = common + tokens(seed, 2 * 512 - 8 + tail)
             with closing(gen._make_session(4096, len(prompt))) as warm:
-                logits, run = gen._prefill_reusing(warm, prompt, None, check=None)
+                logits, run = drained(gen._read_prompt(warm, prompt, None, check=None))
                 assert run.start == expected
                 got = np.stack([logits, warm.step(7)])
             with closing(gen._make_session(4096, len(prompt))) as cold:
                 assert cold.rows == rows + tail
-                logits = gen._prefill(cold, prompt, check=None)
+                logits = drained(gen._prefill(cold, prompt, check=None))
                 np.testing.assert_array_equal(got, np.stack([logits, cold.step(7)]))
 
 
@@ -93,7 +94,7 @@ def test_last_tokens_that_join_a_chunk_leave_the_same_restore_points(model, tail
     prompt, seen = tokens(6, 7 * 512 + tail), []
     with closing(LLM(str(model), max_sequence_length=4096)) as llm:
         llm.prepare()
-        gen = llm._get_text_generator()._prefill_reusing.__self__
+        gen = llm._get_text_generator()._read_prompt.__self__
         gen.weights.prefill_rows = 2048
         for joins in (True, False):
             if not joins:
@@ -101,7 +102,7 @@ def test_last_tokens_that_join_a_chunk_leave_the_same_restore_points(model, tail
                     monkeypatch.setattr(module, "joins_tail", lambda weights: False)
             gen.reuse.clear()
             with closing(gen._make_session(4096, len(prompt))) as session:
-                gen._prefill_reusing(session, prompt, None, check=None)
+                drained(gen._read_prompt(session, prompt, None, check=None))
             entries = sorted(gen.reuse._store, key=lambda entry: entry.tokens)
             seen.append([(e.tokens, e.nbytes, sorted(map(str, e.state.kept))) for e in entries])
     assert seen[0] == seen[1] and seen[0][-1][0] == 7 * 512

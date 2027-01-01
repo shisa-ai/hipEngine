@@ -79,6 +79,14 @@ families expose additional boundaries. In particular, "runner" can name either
 a scheduler-facing resident adapter or a lower-level model executor; inspect its
 callers rather than inferring ownership from the filename.
 
+A model with one session per request does not need a runner of its own. It writes an
+answer as a *frame* (`generation/frames.py`): a generator that asks for passes, says how far
+it has read its prompt, and hands over its tokens. `FrameRunner` connects frames to the
+scheduler, and gives the model the passes that were asked for at the same time together, so it
+can read its weights once for all of them. `generation/session_text.py` is such a frame for
+models that implement `TextSession`. A step of several sessions keeps each row's arithmetic
+where the kernels allow it, so that an answer does not depend on its neighbours.
+
 ## Subsystem map
 
 | Subsystem | Owns | Must delegate | Start here |

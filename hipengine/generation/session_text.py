@@ -7,17 +7,19 @@ is written this way reuses its prompts without a line about it, and the same is 
 """
 from __future__ import annotations
 
-from contextlib import closing, nullcontext
+from collections.abc import Generator
+from contextlib import nullcontext
 from dataclasses import replace
 from threading import RLock
 
 import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, held_tokens, hidden_tokens
+from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, hidden_tokens
+from hipengine.generation.frames import Pass, TextStream, Written, answer, chunks
 from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
-    DecodeState, FinishDetails, GenerationOutput, GenerationStreamChunk, GenerationTelemetry, TokenLogprob,
+    DecodeState, FinishDetails, GenerationOutput, GenerationTelemetry, TokenLogprob,
 )
 from hipengine.generation.row_scores import RowScores
 from hipengine.generation.sampling import greedy_without, row_sampling_state, select_listed_token, select_token, shortlist_temperature
@@ -126,6 +128,9 @@ class SessionTextGenerator:
     def tokenize(self, text):
         return tuple(self.tokenizer.encode(text))
 
+    def count_tokens(self, text):
+        return len(self.tokenize(text))
+
     def detokenize(self, token_ids, *, skip_special=False):
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
 
@@ -136,7 +141,8 @@ class SessionTextGenerator:
             self._grammar_tokenizer = make_tokenizer(self.tokenizer)
         return self._grammar_tokenizer
 
-    def _incremental_decoder(self):
+    def make_decoder(self):
+        """What gives the text that new tokens complete, by ``feed(tokens)``."""
         make = getattr(self.tokenizer, "incremental_decoder", None)
         return _WholeDecoder(self.detokenize) if make is None else make()
 
@@ -147,13 +153,16 @@ class SessionTextGenerator:
     def generate(self, request):
         return [out.text for out in self.generate_detailed(request)]
 
-    def generate_detailed(self, request):
+    def prepare_request(self, request):
+        """The request as frames take it. Refuses what this loop cannot do."""
         self.validate_request(request)
-        if request.eos_token_id is None:
-            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
+        return replace(request, eos_token_id=self.tokenizer.eos_token_id) if request.eos_token_id is None else request
+
+    def generate_detailed(self, request):
+        request = self.prepare_request(request)
         with self._lock:
             prompts = [self._prompt_ids(request, i) for i in range(len(request.prompts))]
-            return [self._row(request, i, ids) for i, ids in enumerate(prompts)]
+            return [answer(self.open_frame(request, i, ids), self.run_passes) for i, ids in enumerate(prompts)]
 
     def stream(self, request):
         for chunk in self.stream_detailed(request):
@@ -161,57 +170,31 @@ class SessionTextGenerator:
 
     def stream_detailed(self, request):
         """Yield text as tokens are chosen. The last chunk carries the finish and every token ID."""
-        self.validate_request(request)
+        request = self.prepare_request(request)
         if len(request.prompts) != 1:
             raise ValueError(f"{self.family} streaming requires exactly one prompt")
-        if request.eos_token_id is None:
-            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
         with self._lock:
-            yield from self._stream_row(request)
+            frame = self.open_frame(request, 0, self._prompt_ids(request, 0))
+            yield from chunks(frame, self.run_passes, TextStream(request, self.make_decoder()))
 
-    def _stream_row(self, request):
-        # Text that may still turn out to belong to a stop sequence waits.
-        waiting, sent = [], []
-        records, told = [], 0  # A log-probability goes with the text that its token completes.
-        with closing(self._iterate_row(request, 0)) as steps:
-            while True:
-                try:
-                    waiting.append(next(steps))
-                except StopIteration as done:
-                    output = done.value
-                    break
-                ready = len(waiting) - held_tokens([token for token, _, _ in waiting], request.stop_token_sequences)
-                text = "".join(piece for _, piece, _ in waiting[:ready])
-                complete = 0
-                for _, piece, record in waiting[:ready]:
-                    records += () if record is None else (record,)
-                    complete = len(records) if piece else complete
-                del waiting[:ready]
-                if text:
-                    sent.append(text)
-                    yield GenerationStreamChunk(text=text, token_logprobs=tuple(records[:complete]))
-                    told += complete
-                    del records[:complete]
-        sent = "".join(sent)
-        if not output.text.startswith(sent):
-            raise RuntimeError(f"{self.family} streamed text disagrees with the complete decoding")
-        yield GenerationStreamChunk(text=output.text[len(sent):], token_logprobs=output.token_logprobs[told:],
-                                    finish_details=output.finish_details,
-                                    telemetry=output.telemetry, generated_token_ids=output.generated_token_ids)
+    def run_passes(self, passes):
+        """The logits after each token that a frame asked to read. A model that reads its weights once for several
+        sessions replaces this."""
+        return [session.step(token) for session, token in (asked.work for asked in passes)]
 
     def _open_session(self, needed, prompt_length):
         return self.reuse.with_room(lambda: self._make_session(needed, prompt_length))
 
-    def _prefill_reusing(self, session, ids, media, *, check):
+    def _read_prompt(self, session, ids, media, *, check):
         """``_prefill`` from the longest stored beginning. Returns the logits and what the cache did."""
         tags = None if media is None else media.rows.tags
         with self.reuse.prompt(session, ids, tags) as run:
             if getattr(session, "stays", False) and len(session.held_tokens[0]) != run.start:  # The rest is of the last request.
                 session.resume(ids[:run.start], None if tags is None else tags[:run.start])
-            return self._prefill(session, ids, check=check, start=run.start, run=run), run
+            return (yield from self._prefill(session, ids, check=check, start=run.start, run=run)), run
 
-    def _prefill(self, session, ids, *, check, start=0, run=None):
-        """Read ``ids`` from ``start`` on. Returns the logits after the last one.
+    def _prefill(self, session, ids, *, check, start=0, run=None) -> Generator:
+        """Read ``ids`` from ``start`` on. Yields how many have been read after each step, and returns the last logits.
 
         A model whose prompts have a schedule of their own replaces this, and calls ``run.reading`` as this does.
         """
@@ -224,15 +207,8 @@ class SessionTextGenerator:
             with nullcontext() if run is None else run.reading(start, end):
                 logits = session.prefill_chunk(ids[start:end], logits=end == len(ids), check=check)
             start = end
+            yield end
         return logits
-
-    def _row(self, request, row, ids):
-        steps = self._iterate_row(request, row, ids)
-        while True:
-            try:
-                next(steps)
-            except StopIteration as done:
-                return done.value
 
     def _media(self, prompt, check):
         """What a session needs to read the images of ``prompt``, or None for text."""
@@ -247,12 +223,9 @@ class SessionTextGenerator:
         self.validate_length(len(ids), request.max_tokens)
         return ids
 
-    def _iterate_row(self, request, row, ids=None):
-        """Yield (token, new text, log-probability or None) for each token that does not end the row.
-
-        Returns its GenerationOutput.
-        """
-        ids = self._prompt_ids(request, row) if ids is None else ids
+    def open_frame(self, request, row, ids, *, drafts=True):
+        """The answer to one prompt of ``request`` as a frame. Its session is open when it first yields."""
+        del drafts  # A session that drafts does so by itself.
         needed = len(ids) + max(0, request.max_tokens - 1)
         raise_if_generation_deadline_expired(request)
         if not request.max_tokens:
@@ -274,10 +247,11 @@ class SessionTextGenerator:
                 if not hasattr(session, "set_media"):
                     raise NotImplementedError(f"{self.family} images need the device session; this request uses the host session")
                 session.set_media(media)
+            yield 0
             session.likely_at = (0.0 if grammar is None and greedy_without(request) is not None
                                  else shortlist_temperature(request))
             before = dict(getattr(session, "stats", None) or {})
-            logits, run = self._prefill_reusing(session, ids, media, check=check)
+            logits, run = yield from self._read_prompt(session, ids, media, check=check)
             state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)
             logprobs = []
@@ -287,7 +261,7 @@ class SessionTextGenerator:
             def text_of(token):
                 return decode((token,))
 
-            incremental = self._incremental_decoder()
+            incremental = self.make_decoder()
             for i in range(request.max_tokens):
                 raise_if_generation_deadline_expired(request)
                 sample = allowed = None
@@ -325,9 +299,9 @@ class SessionTextGenerator:
                 if ended is not None and ended.reason != "length":
                     details, suppressed = ended, hidden_tokens(ended)
                     break
-                yield token, piece, logprobs[-1] if logprobs else None
+                yield Written(generated, logprobs)
                 if i + 1 < request.max_tokens:
-                    logits = session.step(token)
+                    logits = yield Pass((session, token))
         finally:
             close = getattr(session, "close", None)
             if close is not None and not getattr(session, "stays", False):

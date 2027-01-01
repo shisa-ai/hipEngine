@@ -11,12 +11,14 @@ from hipengine.chat.hy4 import (
     HY4_GRAMMAR_MARKERS, HY4_THINK_CLOSE, HY4_THINK_OPEN, HY4_TOOL_CALLS_OPEN, Hy4ToolParser,
 )
 from hipengine.generation.registry import register_text_generator
+from hipengine.core.generators import drained
+from hipengine.generation.frames import FrameRunner
 from hipengine.generation.session_text import SessionTextGenerator
 from hipengine.kvcache.prefix_store import host_available_bytes
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.context_length import default_context_length, weight_file_bytes
-from hipengine.runtime.hy4_device import Hy4DeviceSession, joins_tail, missing_capability, sparse_limit
+from hipengine.runtime.hy4_device import Hy4DeviceSession, Hy4SharedSteps, joins_tail, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, RoutedDecode
@@ -27,6 +29,7 @@ from hipengine.tokenization.gguf import Hy4GGUFTokenizer
 # request that would leave less than the second fails instead.
 _KEEP_FREE = 8 << 30
 _LEAST_FREE = 2 << 30
+_SHARED_ROWS = 8  # What the kernels that share weights take.
 
 
 class _Prediction(NamedTuple):
@@ -62,7 +65,7 @@ class Hy4ForcingRunner:
             g.prepare()
             self._session = g._make_session(needed, len(ids))
             try:
-                return _Prediction(g._prefill(self._session, ids, check=None))
+                return _Prediction(drained(g._prefill(self._session, ids, check=None)))
             except BaseException:
                 self.reset()
                 raise
@@ -259,6 +262,36 @@ class Hy4GGUFGenerator(SessionTextGenerator):
         tail = prompt_length % piece if joins_tail(self.weights) else 0
         return max(piece, min(most, prompt_length // piece * piece) + tail)
 
+    # Sessions side by side. Up to eight rows share each weight read.
+    server_plain_ar_max_active_requests = 4
+    engine_loop_config_defaults = {"prefill_decode_policy": "fair", "max_prefill_chunk_tokens": 1024,
+                                   "round_prefill_token_budget": 1024}
+    _shared = None
+
+    def create_resident_model_runner(self, *, capacity=None):
+        capacity = self.server_plain_ar_max_active_requests if capacity is None else int(capacity)
+        if capacity > _SHARED_ROWS:
+            raise ValueError(f"Hy4 serves up to {_SHARED_ROWS} requests at once, got {capacity}")
+        return FrameRunner(self, capacity=capacity)
+
+    def run_passes(self, passes):
+        """One step for each session. Steps that a draft has settled need no pass, and the others share one."""
+        works = [asked.work for asked in passes]
+        found = {at: session.step(token) for at, (session, token) in enumerate(works)
+                 if getattr(session, "has_step", lambda token: False)(token)}
+        rest = [at for at in range(len(works)) if at not in found]
+        drafting = any(hasattr(works[at][0], "has_step") for at in rest)
+        # Checks of their own drafts serve two sessions faster than a shared step without drafts.
+        if (len(rest) > (2 if drafting else 1) and self._fast_decode
+                and all(isinstance(works[at][0], Hy4DeviceSession) for at in rest)):
+            if self._shared is None:
+                self._shared = Hy4SharedSteps(self.model.config, self.weights, self.engram, rows=_SHARED_ROWS,
+                                              make_room=self._make_room)
+            found.update(zip(rest, self._shared.step_rows(*zip(*(works[at] for at in rest), strict=True)), strict=True))
+        else:
+            found.update((at, works[at][0].step(works[at][1])) for at in rest)
+        return [found[at] for at in range(len(works))]
+
     def _free_bytes(self):
         host = host_available_bytes()
         free = int(self.weights.runtime.mem_get_info()[0])
@@ -293,6 +326,7 @@ class Hy4GGUFGenerator(SessionTextGenerator):
                 if check is not None:
                     check()
                 logits = session.step(token, logits=i == len(ids) - 1)
+                yield i + 1
         else:
             def end_of(start):
                 # The last tokens that fill no piece join the chunk before them, or run alone where that would
@@ -309,12 +343,16 @@ class Hy4GGUFGenerator(SessionTextGenerator):
                 with nullcontext() if run is None else run.reading(start, end):
                     logits = session.prefill_chunk(ids[start:end], logits=end == len(ids), check=check)
                 start = end
+                yield end
         return logits
 
     def close(self):
         with self._lock:
             self._closed = True
             self.runner.reset()
+            shared, self._shared = self._shared, None
+            if shared is not None:
+                shared.close()
             if self._owner is not None:
                 owner, self._owner = self._owner, None
                 owner.close()

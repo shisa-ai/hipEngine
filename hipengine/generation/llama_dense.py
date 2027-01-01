@@ -204,9 +204,6 @@ class LlamaDenseGenerator(SessionTextGenerator):
             str(user), system=system, enable_thinking=enable_thinking
         )
 
-    def count_tokens(self, text: str) -> int:
-        return len(self.tokenize(text))
-
     decode = SessionTextGenerator.detokenize
 
     # -- lifecycle ---------------------------------------------------------

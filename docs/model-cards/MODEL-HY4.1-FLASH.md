@@ -124,7 +124,12 @@ other engine has scored this checkpoint.
   2026-12-26, with a 262,144-token window. The first token came after 256 s
   (756 tok/s). A follow-up reused 193,024 tokens and took 1.5 s. Both answers
   recalled a code word from the prompt.
-- **Requests:** one at a time. Others wait.
+- **Requests:** up to eight at once, four by default. From three on, they decode
+  together in one pass without drafts. Two take turns with their own drafts,
+  which is faster. An answer without drafts has the same bits alone and in
+  company. Code prompts reach 36, 35, 42 and 53 tok/s for one, two, four and
+  eight requests ([single runs](../../benchmarks/experiments/2027-01-01-hy41-shared-steps-bNGeMOTx5PzX.md)). A request
+  that finds no memory for its conversation waits for the others.
 - **Images:** no continuation handles. Video input raises
   `NotImplementedError`.
 - **Drafting:** greedy and sampled requests both check every token with the

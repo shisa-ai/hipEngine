@@ -6,6 +6,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
+from hipengine.core.generators import drained
 from tests._hy41_checkpoint import checkpoint, config, tokenizer_files
 from tests._rocm_guard import hip_runtime_available
 
@@ -203,6 +204,6 @@ def test_large_chunks_equal_single_pieces(tmp_path_factory, tail):
                 assert session.joins_tail and session.rows == rows + tail and session.prefill_rows == 512
                 calls, read = [], session.prefill_chunk
                 session.prefill_chunk = lambda tokens, **kwargs: calls.append(len(tokens)) or read(tokens, **kwargs)
-                logits = gen._prefill(session, ids, check=None)
+                logits = drained(gen._prefill(session, ids, check=None))
                 assert sum(calls) == len(ids) and calls[-1] == 512 + tail
                 np.testing.assert_array_equal(np.stack([logits, session.step(7), session.step(9)]), alone)
