@@ -33,6 +33,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_pack8_gemv import (
     build_gguf_q6_k_pack8_gemv,
     gguf_q6_k_pack8_top1_stage2_gather_mapped_f32,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SHORTLIST, ScreenedHead
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     build_gguf_q6_k_t16_gemv,
 )
@@ -814,6 +815,8 @@ class Qwen35GGUFNextNExecutor:
             runtime=self.runtime,
         )
         self._logits_buf = malloc(self._logits_host.nbytes, runtime=self.runtime)
+        self._draft_screen: ScreenedHead | None = None
+        self._draft_ids: DeviceBuffer | None = None
         self._lm_head_top1_kernel = None
         self._lm_head_top1_weight: Qwen35GGUFDeviceWeight | None = None
         self._lm_head_top1_block_values: DeviceBuffer | None = None
@@ -883,6 +886,7 @@ class Qwen35GGUFNextNExecutor:
                 self._final_hidden_buf,
                 self._proposal_history_hidden,
                 self._logits_buf,
+                self._draft_ids,
                 self._lm_head_top1_block_values,
                 self._lm_head_top1_block_indices,
                 self._lm_head_top1_result,
@@ -950,7 +954,12 @@ class Qwen35GGUFNextNExecutor:
                 require_cached=self.require_cached_build,
             ),
         }
-        block_nbytes = (score_vocab // 8) * DType.FP32.itemsize
+        sketch = full_weight.greedy_head.head_sketch
+        if sketch is not None:  # The target's plan has made it.
+            self._draft_screen = ScreenedHead(sketch, self.max_requests, inputs="bf16")
+            self._draft_ids = malloc(SHORTLIST * DType.INT32.itemsize, runtime=self.runtime)
+        # The likeliest tokens, or the best score of every eight or sixteen.
+        block_nbytes = (score_vocab // 8 if sketch is None else SHORTLIST) * DType.FP32.itemsize
         self._lm_head_top1_block_values = malloc(block_nbytes, runtime=self.runtime)
         # Kernels with wider tiles fill only a prefix; the rest must never count.
         unused = np.full((block_nbytes // DType.FP32.itemsize,), -np.inf, dtype=np.float32)
@@ -972,8 +981,19 @@ class Qwen35GGUFNextNExecutor:
         *,
         stream: int = 0,
     ) -> bool:
-        """Enqueue exact compact scoring into caller-owned device outputs."""
+        """Enqueue the draft's token and score into caller-owned device outputs.
 
+        ``_lm_head_top1_block_values`` then holds the scores that its
+        probability is taken from: its rivals', or the best of every tile.
+        """
+
+        if self._draft_screen is not None:
+            assert self._draft_ids is not None and self._lm_head_top1_block_values is not None
+            values_ptr = self._lm_head_top1_block_values.ptr
+            self._draft_screen.shortlist(int(hidden_ptr), 1, self._draft_ids.ptr, values_ptr, stream=int(stream))
+            for target, source in ((token_out_ptr, self._draft_ids.ptr), (value_out_ptr, values_ptr)):
+                self.runtime.memcpy_async(int(target), source, 4, HipMemcpyKind.DEVICE_TO_DEVICE, int(stream))
+            return True
         if (
             self._lm_head_top1_kernel is None
             or self._lm_head_top1_weight is None
@@ -1616,6 +1636,17 @@ class Qwen35GGUFNextNExecutor:
         if not all(isinstance(result, Qwen35GGUFNextNStateAdvance) for result in results):
             raise RuntimeError("NextN device state-only batch returned a scored result")
 
+    def _screened_rows(self, rows: int) -> Tensor:
+        """The likeliest token after each of the normalized rows, without their logits."""
+
+        owner = self._batch_session
+        owner._ensure_verify_lm_head_buffers(int(rows), runtime=self.runtime)
+        assert self._draft_screen is not None and owner._verify_lm_out_indices_i32 is not None
+        tokens_ptr = owner._verify_lm_out_indices_i32.ptr
+        self._draft_screen.launch_tokens(
+            self._final_hidden_buf.ptr, int(rows), tokens_ptr, values_ptr=owner._verify_lm_out_values.ptr)
+        return Tensor.from_handle(tokens_ptr, (int(rows),), DType.INT32, Device("hip", 0))
+
     def _device_top1_rows(
         self,
         rows: int,
@@ -1703,9 +1734,10 @@ class Qwen35GGUFNextNExecutor:
             score_weight=None if hot_vocab is None else hot_vocab.lm_head,
             score_vocab_size=None if hot_vocab is None else int(hot_vocab.size),
             synchronize=False,
+            **({} if self._draft_screen is None else {"score_logits": False}),
         )
         self._publish_batch_consumed_positions(ids, pos)
-        token_ids = self._device_top1_rows(
+        token_ids = self._screened_rows(rows) if self._draft_screen is not None else self._device_top1_rows(
             rows,
             score_vocab_size=None if hot_vocab is None else int(hot_vocab.size),
             token_map_i32_ptr=(
@@ -1724,7 +1756,8 @@ class Qwen35GGUFNextNExecutor:
             for row in range(rows)
         )
         self.last_lm_head_path = (
-            "physical_batch_selected_q6_top1"
+            "physical_batch_screened" if self._draft_screen is not None
+            else "physical_batch_selected_q6_top1"
             if hot_vocab is not None
             else "physical_batch_device_top1"
         )
@@ -1764,7 +1797,7 @@ class Qwen35GGUFNextNExecutor:
             if bool(getattr(self, "_lm_head_top1_mapped", False))
             else None
         )
-        if hot_vocab is not None:
+        if hot_vocab is not None or self._draft_screen is not None:
             owner = self._batch_session
             owner._ensure_verify_lm_head_buffers(1, runtime=self.runtime)
             if (
@@ -2594,7 +2627,8 @@ class Qwen35GGUFNextNExecutor:
         """Wait for a proposal; return its last token and the probability of the chain.
 
         Each draft's probability uses the largest score of every vocabulary tile
-        in place of all scores, so it is a slight overestimate.
+        or of the 16 likeliest tokens in place of all scores, so it is a slight
+        overestimate.
         """
 
         slot = self._slot(proposal.request_id)
@@ -3811,6 +3845,7 @@ class Qwen35GGUFNextNExecutor:
                 error.add_note("GGUF NextN executor cleanup: buffer free")
                 failures.append(error)
         for name, closer in (
+            *((("draft screen", screen.close),) if (screen := getattr(self, "_draft_screen", None)) is not None else ()),
             ("batch session", self._batch_session.close),
             ("runner", self.runner.close),
         ):

@@ -1861,7 +1861,7 @@ class Qwen35GGUFTransactionalVerifier:
             graph_bucket.replay_count += 1
             device_logits = None
             if return_device_logits and effective_verify_mode == "native":
-                resident_logits = getattr(self.target, "_verify_logits_buf", None)
+                resident_logits = self.target.block_logits()
                 expected_bytes = batch.rows * int(self.target.runner.vocab_size) * 4
                 if resident_logits is None or int(resident_logits.nbytes) < expected_bytes:
                     raise RuntimeError("native verifier omitted resident target logits")

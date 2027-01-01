@@ -323,7 +323,7 @@ def _enqueue_decode_step(
             library=session._runtime_state_library,
             runtime=session.runtime,
         )
-    session._sample_device_from_hidden(hidden_ptr, stream=stream)
+    session._sample_device_from_hidden(hidden_ptr, stream=stream, tokens_only=True)
     if record_output_ptr is not None:
         if record_index_ptr is None:
             raise ValueError("generated-token recording requires an index")
@@ -511,6 +511,7 @@ def capture_qwen35_gguf_decode_graph(
         attention_max_context_len=replay_context_limit,
         capture_hidden_seed_fp32=bool(capture_hidden_seed_fp32 or record_hidden_seeds),
         submission=submission,
+        logits_from=session._logits_from,
     )
     graph_lifetime_of(session).register(handle)
     return handle
@@ -535,6 +536,7 @@ class Qwen35GGUFDecodeGraph:
     submission: GraphSubmission | None = None
     replayed_steps: int = 0
     closed: bool = False
+    logits_from: int = 0  # The hidden row, if the graph only finds its token.
 
     def rearm_replay_window(self) -> None:
         """Rearm a non-recording graph after its exact start state is restored.
@@ -582,6 +584,7 @@ class Qwen35GGUFDecodeGraph:
                 self.submission.launch(self.stream)
             self.session.runtime.stream_synchronize(self.stream)
             self.replayed_steps += self.steps_per_replay
+            self.session._logits_from = self.logits_from
             self.session._position = self.position + self.replayed_steps
             if self.session.scratch is not None:
                 self.session.scratch.position_host[0] = self.session._position

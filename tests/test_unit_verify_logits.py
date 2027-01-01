@@ -133,3 +133,24 @@ def test_rows_outside_the_block_are_refused(session):
     for row in (-1, 1):
         with pytest.raises(IndexError):
             view.read(row, runtime=None)
+
+
+def test_a_block_that_only_found_its_tokens_gets_its_logits_when_somebody_reads_them(session):
+    head, asked = session._state_storage().head, []
+    head.wrote((0x500, 2))
+    view = VerifiedLogits.of_latest_write(session, [3, 4])
+
+    def block_logits():
+        asked.append(head.source)
+        head.source = None
+        data = np.stack([_row(3, 1), _row(4, 9)]).astype(np.float32)
+        ctypes.memmove(head.logits.ptr, data.ctypes.data, data.nbytes)
+        return head.logits
+
+    session.block_logits = block_logits
+    assert np.array_equal(view.read(1, runtime=None), _row(4, 9)) and np.array_equal(view.read(0, runtime=None), _row(3, 1))
+    assert asked == [(0x500, 2)]
+    _write(session, _row(1, 2))  # A block with logits is not asked again, and ends the view.
+    assert head.source is None
+    with pytest.raises(RuntimeError, match="overwritten"):
+        view.read(0, runtime=None)

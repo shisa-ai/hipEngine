@@ -198,6 +198,7 @@ class VerifyHeadStorage:
     out_values: object | None = None
     rows: int = 0
     writes: int = 0
+    source: tuple[int, int] | None = None  # The hidden rows of a last block that left its tokens and no logits.
 
     @property
     def buffers(self) -> tuple:
@@ -213,7 +214,13 @@ class VerifyHeadStorage:
     def for_writing(self) -> object | None:
         """Hand out the logits buffer for one write, ending the last block's rows."""
         self.writes += 1
+        self.source = None
         return self.logits
+
+    def wrote(self, source: tuple[int, int] | None) -> None:
+        """A recorded block has run: with logits, or with tokens alone for the ``source`` rows of its hidden states."""
+        self.for_writing()
+        self.source = source
 
     def ensure(self, *, rows: int, vocab_size: int, block_capacity: int,
                q8_1_bytes: int, memory: StateMemory) -> None:

@@ -477,6 +477,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     q8_t16_two_wave_prefill_session,
 )
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
+from hipengine.runtime.gguf_greedy_head import finds_greedy_tokens, launch_greedy_tokens, prepare_greedy_head
 from hipengine.runtime.gguf_launch_policy import (
     LaunchDecisionOwner,
     capability_variant,
@@ -14000,6 +14001,7 @@ class Qwen35GGUFResidentSession:
     _lm_block_indices: object | None = field(default=None, init=False)
     _lm_out_index: object | None = field(default=None, init=False)
     _lm_out_value: object | None = field(default=None, init=False)
+    _logits_from: int = field(default=0, init=False)  # The hidden row whose token is known and whose logits are not.
     _verify_hidden_seed_buf = resident_state_field("block", "hidden_seed")
     _verify_token_ids_i64 = resident_state_field("block", "token_ids")
     _verify_token_counter_i64 = resident_state_field("block", "token_counter")
@@ -14800,6 +14802,9 @@ class Qwen35GGUFResidentSession:
             runtime=runtime,
         )
         self._native_token_ids_host = np.empty((self.max_batch_size,), dtype=np.int32)
+        if getattr(self.launch_decision_owner, "production", False):
+            prepare_greedy_head(self.runner.weights.root("lm_head"), self.launch_decision_owner,
+                                features=self.runner.hidden_size, vocabulary=self.runner.vocab_size, runtime=runtime)
         self._lm_head_threads = 128
         self._lm_head_stage1_blocks = lm_head_argmax_stage1_blocks(self.runner.vocab_size, threads=self._lm_head_threads)
         self._lm_block_values = malloc(
@@ -21405,6 +21410,7 @@ class Qwen35GGUFResidentSession:
                         activation_dtype=GGUF_ACTIVATION_BF16,
                         stream=stream,
                         require_logits=require_logits,
+                        tokens_only=True,
                     )
                     token_host = None
                 else:
@@ -21413,6 +21419,7 @@ class Qwen35GGUFResidentSession:
                         rows,
                         activation_dtype=GGUF_ACTIVATION_BF16,
                         stream=stream,
+                        tokens_only=True,
                         **({"require_logits": True} if require_logits else {}),
                     )
                 add_stage("packed_verify_lm_head_sample", sample_start)
@@ -22419,9 +22426,12 @@ class Qwen35GGUFResidentSession:
                 # rows 2-8: default to the batched lm-head path so the Q6_K t16
                 # rowtile GEMV reads the 417MB head once across all block rows
                 # (vs the per-row loop re-reading it per row). Bit-exact; the env
-                # flag can still force it for other row counts.
+                # flag can still force it for other row counts. The screened head takes
+                # any number of rows in one pass.
                 t_sample0 = time.perf_counter() if stage_timings is not None else 0.0
-                row_lm_head = require_logits or _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
+                row_lm_head = (require_logits or _gguf_verify_row_lm_head_enabled() or 2 <= rows <= 8
+                               or (rows > 8 and finds_greedy_tokens(
+                                   self.runner.weights.root("lm_head"), self.launch_decision_owner, rows)))
                 direct_top1 = False
                 if row_lm_head:
                     # The direct shortcut is c1-only; multirow heads need the
@@ -22436,6 +22446,8 @@ class Qwen35GGUFResidentSession:
                             rows,
                             activation_dtype=sample_dtype,
                             stream=stream,
+                            require_logits=require_logits,
+                            tokens_only=True,
                         )
                         if self._verify_lm_out_indices_i32 is None:
                             raise RuntimeError("GGUF verifier int32 top1 rows are closed")
@@ -22474,6 +22486,7 @@ class Qwen35GGUFResidentSession:
                             activation_dtype=sample_dtype,
                             stream=stream,
                             require_logits=require_logits,
+                            tokens_only=True,
                         )
                 else:
                     token_host = np.empty((rows,), dtype=np.int64)
@@ -22481,6 +22494,7 @@ class Qwen35GGUFResidentSession:
                         self._sample_device_from_hidden(
                             final_scratch.norm.ptr + row * row_nbytes,
                             stream=stream,
+                            tokens_only=not capture_lm_head_logits,
                         )
                         record_i64_scalar_indexed(
                             self._lm_out_index.ptr,
@@ -22500,7 +22514,7 @@ class Qwen35GGUFResidentSession:
                     and capture_lm_head_logits
                     and row_lm_head
                     and not direct_top1
-                    and self._verify_logits_buf is not None
+                    and self.block_logits() is not None
                 ):
                     lm_head_logits_host = np.empty((rows, self.runner.vocab_size), dtype=np.float32)
                     copy_device_to_host(
@@ -23486,6 +23500,7 @@ class Qwen35GGUFResidentSession:
         position: int | None = None,
         *,
         return_logits: bool = True,
+        require_logits: bool = False,
         span_role: str = "decode",
         capture_hidden_seed_fp32: bool = False,
         capture_pre_output_norm_hidden: bool = False,
@@ -23493,6 +23508,10 @@ class Qwen35GGUFResidentSession:
         record_gpu_stage_timings: bool = False,
     ) -> Qwen35GGUFNextTokenProbeResult:
         """Consume one generated token and return the next greedy token.
+
+        ``require_logits`` keeps the logits on the device for
+        ``sample_native_from_last_logits``. Without it they are computed there
+        when that asks for them.
 
         ``position`` is optional because the session tracks its own decode
         cursor.  When supplied, it is validated to catch caller/context drift.
@@ -23528,7 +23547,7 @@ class Qwen35GGUFResidentSession:
                     gpu_stage_recorder=gpu_stage_recorder,
                 )
                 self._position += 1
-                result = self._sample_from_hidden(hidden_ptr, return_logits=return_logits)
+                result = self._sample_from_hidden(hidden_ptr, return_logits=return_logits, require_logits=require_logits)
                 gpu_stage_recorder.mark("decode_lm_head_sample")
                 gpu_stage_recorder.resolve_into(gpu_stage_timings)
                 return result
@@ -23555,7 +23574,7 @@ class Qwen35GGUFResidentSession:
                 stream=stream,
             )
             self._position += 1
-            self._sample_device_from_hidden(hidden_ptr, stream=stream)
+            self._sample_device_from_hidden(hidden_ptr, stream=stream, tokens_only=True)
 
     def read_top1_sample(self) -> Qwen35GGUFNextTokenProbeResult:
         """Read the token produced by ``step_async_top1`` after stream sync."""
@@ -24881,6 +24900,7 @@ class Qwen35GGUFResidentSession:
                 activation_dtype=GGUF_ACTIVATION_BF16,
                 stream=stream,
                 require_logits=bool(return_logits or require_logits),
+                tokens_only=True,
             )
             token_host = self._read_target_block_row_tokens(
                 sample_output_rows,
@@ -25673,6 +25693,7 @@ class Qwen35GGUFResidentSession:
                     activation_dtype=GGUF_ACTIVATION_BF16,
                     stream=stream,
                     require_logits=bool(return_logits or require_logits),
+                    tokens_only=True,
                 )
                 token_host = self._read_target_block_row_tokens(
                     sample_output_rows,
@@ -25982,6 +26003,7 @@ class Qwen35GGUFResidentSession:
                 activation_dtype=GGUF_ACTIVATION_BF16,
                 stream=stream,
                 require_logits=bool(require_logits),
+                tokens_only=True,
             )
         return linear_attention_decode_paths, full_attention_decode_paths
 
@@ -26096,6 +26118,7 @@ class Qwen35GGUFResidentSession:
         score_output: bool = True,
         score_weight: Qwen35GGUFDeviceWeight | None = None,
         score_vocab_size: int | None = None,
+        score_logits: bool = True,
         synchronize: bool = True,
         kv_write_only: bool = False,
     ) -> None:
@@ -26225,6 +26248,9 @@ class Qwen35GGUFResidentSession:
                 stream=stream,
                 runtime=runtime,
             )
+        if score_output and not score_logits:
+            self.last_specdec2_proposal_lm_head_path = "caller"  # It finds the tokens in the normalized rows itself.
+        elif score_output:
             proposal_rowtile = bool(
                 score_weight is None
                 and self._proposal_lm_head_rowtile(
@@ -27237,7 +27263,11 @@ class Qwen35GGUFResidentSession:
             runtime=self.runtime or get_hip_runtime(),
         )
 
-    def _sample_device_from_hidden(self, hidden_ptr: int, *, stream: int = 0) -> None:
+    def _sample_device_from_hidden(self, hidden_ptr: int, *, stream: int = 0, tokens_only: bool = False) -> None:
+        """Put the likeliest token after a row into ``_lm_out_index``, and unless ``tokens_only`` its logits into their buffer.
+
+        Whoever still wants the logits afterwards gets them from ``_ensure_last_logits``.
+        """
         if (
             self.runner is None
             or self._logits_buf is None
@@ -27249,17 +27279,13 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF resident session is closed")
         assert self.runner.weights is not None
         runtime = self.runtime or get_hip_runtime()
-        launch_gguf_linear(
-            self.runner.weights.root("lm_head"),
-            hidden_ptr,
-            self._logits_buf.ptr,
-            rows=1,
-            in_features=self.runner.hidden_size,
-            out_features=self.runner.vocab_size,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream,
-            runtime=runtime,
-        )
+        self._logits_from = 0
+        if tokens_only and launch_greedy_tokens(
+                self.runner.weights.root("lm_head"), self.launch_decision_owner, hidden_ptr, 1, self._lm_out_index.ptr, token_bytes=8,
+                values_ptr=self._lm_out_value.ptr, stream=stream):
+            self._logits_from = int(hidden_ptr)
+            return
+        self._launch_last_logits(hidden_ptr, stream=stream)
         argmax_f32(
             self._logits_buf.ptr,
             self._lm_block_values.ptr,
@@ -27271,6 +27297,27 @@ class Qwen35GGUFResidentSession:
             stream=stream,
             library=self._lm_head_library,
             runtime=runtime,
+        )
+
+    def _ensure_last_logits(self, *, stream: int = 0) -> None:
+        """Compute the logits of the last single row if it only left its token. Its hidden state is still there."""
+
+        if self._logits_from:
+            hidden_ptr, self._logits_from = self._logits_from, 0
+            with launch_decision_session(self.launch_decision_owner):
+                self._launch_last_logits(hidden_ptr, stream=stream)
+
+    def _launch_last_logits(self, hidden_ptr: int, *, stream: int = 0) -> None:
+        launch_gguf_linear(
+            self.runner.weights.root("lm_head"),
+            hidden_ptr,
+            self._logits_buf.ptr,
+            rows=1,
+            in_features=self.runner.hidden_size,
+            out_features=self.runner.vocab_size,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream,
+            runtime=self.runtime or get_hip_runtime(),
         )
 
     def _ensure_verify_block_buffers(self, rows: int, *, runtime: HipRuntime) -> None:
@@ -29777,8 +29824,12 @@ class Qwen35GGUFResidentSession:
         activation_dtype: str = GGUF_ACTIVATION_BF16,
         stream: int = 0,
         require_logits: bool = False,
+        tokens_only: bool = False,
     ) -> None:
-        """Enqueue packed lm-head and sampler work without host synchronization."""
+        """Enqueue packed lm-head and sampler work without host synchronization.
+
+        ``tokens_only`` is for a caller that knows that nobody reads the logits.
+        """
 
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -29811,22 +29862,16 @@ class Qwen35GGUFResidentSession:
                 "non-dp4a verifier lm-head fallback expects BF16 hidden rows, "
                 f"got {activation_dtype!r}"
             )
+        if tokens_only and not require_logits and launch_greedy_tokens(
+                self.runner.weights.root("lm_head"), self.launch_decision_owner, hidden_ptr, rows,
+                self._verify_lm_out_indices_i32.ptr,
+                values_ptr=self._verify_lm_out_values.ptr, stream=stream):
+            self._state_storage().head.wrote((int(hidden_ptr), rows))
+            self._last_packed_lm_head_decode_path = "screened_head_rows"
+            self._last_packed_sampler_decode_path = "fused_top1_i32_rows"
+            return
         logits = self._state_storage().head.for_writing()
-        rowtile = self._verify_lm_head_rowtile_chunked(
-            hidden_ptr, logits.ptr, rows, stream=stream, runtime=runtime
-        )
-        if not rowtile:
-            launch_gguf_linear(
-                self.runner.weights.root("lm_head"),
-                hidden_ptr,
-                logits.ptr,
-                rows=rows,
-                in_features=self.runner.hidden_size,
-                out_features=self.runner.vocab_size,
-                output_dtype=GGUF_OUTPUT_F32,
-                stream=stream,
-                runtime=runtime,
-            )
+        rowtile = self._launch_block_logits(hidden_ptr, rows, logits.ptr, stream=stream)
         self._last_packed_lm_head_decode_path = (
             "q6_rowtile_f32_logits" if rowtile else "row_linear_f32_logits"
         )
@@ -29844,6 +29889,35 @@ class Qwen35GGUFResidentSession:
             library=self._lm_head_library,
             runtime=runtime,
         )
+
+    def _launch_block_logits(self, hidden_ptr: int, rows: int, logits_ptr: int, *, stream: int = 0) -> bool:
+        """The whole head for BF16 rows. Returns whether one pass over the weights served them."""
+
+        runtime = self.runtime or get_hip_runtime()
+        rowtile = self._verify_lm_head_rowtile_chunked(hidden_ptr, logits_ptr, rows, stream=stream, runtime=runtime)
+        if not rowtile:
+            launch_gguf_linear(
+                self.runner.weights.root("lm_head"),
+                hidden_ptr,
+                logits_ptr,
+                rows=rows,
+                in_features=self.runner.hidden_size,
+                out_features=self.runner.vocab_size,
+                output_dtype=GGUF_OUTPUT_F32,
+                stream=stream,
+                runtime=runtime,
+            )
+        return rowtile
+
+    def block_logits(self, *, stream: int = 0) -> DeviceBuffer | None:
+        """The logits of the last block. If it only found its tokens, they are computed now, from its hidden rows."""
+
+        head = self._state_storage().head
+        if head.source is not None:
+            (hidden_ptr, rows), head.source = head.source, None
+            with launch_decision_session(self.launch_decision_owner), gemv_decode_session(self.use_gemv_decode):
+                self._launch_block_logits(hidden_ptr, rows, head.logits.ptr, stream=stream)
+        return head.logits
 
     def _read_target_block_row_tokens(self, rows: int, *, stream: int = 0) -> np.ndarray:
         """Synchronize and read one sampled int32 token per packed row."""
@@ -29881,6 +29955,7 @@ class Qwen35GGUFResidentSession:
         activation_dtype: str = GGUF_ACTIVATION_BF16,
         stream: int = 0,
         require_logits: bool = False,
+        tokens_only: bool = False,
     ) -> np.ndarray:
         self._enqueue_target_block_rows_from_hidden(
             hidden_ptr,
@@ -29888,6 +29963,7 @@ class Qwen35GGUFResidentSession:
             activation_dtype=activation_dtype,
             stream=stream,
             require_logits=require_logits,
+            tokens_only=tokens_only,
         )
         return self._read_target_block_row_tokens(rows, stream=stream)
 
@@ -29905,6 +29981,7 @@ class Qwen35GGUFResidentSession:
         if self._lm_out_index is None or self._lm_out_value is None:
             raise RuntimeError("GGUF resident lm-head outputs are closed")
         workspace = self._native_sampler()
+        self._ensure_last_logits(stream=int(stream))
         return workspace.sample(
             self._logits_buf.ptr,
             params,
@@ -29940,7 +30017,7 @@ class Qwen35GGUFResidentSession:
             )
         if self._verify_logits_buf is None:
             raise RuntimeError("GGUF packed logits buffer is closed")
-        logits_ptr = self._verify_logits_buf.ptr + (
+        logits_ptr = self.block_logits(stream=int(stream)).ptr + (
             row_tuple[0] * int(self.runner.vocab_size) * DType.FP32.itemsize
         )
         samples = self._native_sampler().sample_rows(
@@ -29986,7 +30063,7 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF packed logits buffer is closed")
         if output_session._lm_out_index is None or output_session._lm_out_value is None:
             raise RuntimeError("GGUF packed output session lm-head buffers are closed")
-        logits_ptr = self._verify_logits_buf.ptr + (
+        logits_ptr = self.block_logits(stream=int(stream)).ptr + (
             row * int(self.runner.vocab_size) * DType.FP32.itemsize
         )
         workspace = self._native_sampler()
@@ -30054,9 +30131,10 @@ class Qwen35GGUFResidentSession:
         hidden_ptr: int,
         *,
         return_logits: bool = True,
+        require_logits: bool = False,
         stream: int = 0,
     ) -> Qwen35GGUFNextTokenProbeResult:
-        self._sample_device_from_hidden(hidden_ptr, stream=stream)
+        self._sample_device_from_hidden(hidden_ptr, stream=stream, tokens_only=not (return_logits or require_logits))
         runtime = self.runtime or get_hip_runtime()
         if stream:
             runtime.stream_synchronize(stream)
@@ -30071,6 +30149,8 @@ class Qwen35GGUFResidentSession:
         if self._lm_out_index is None or self._lm_out_value is None:
             raise RuntimeError("GGUF resident lm-head buffers are closed")
         runtime = self.runtime or get_hip_runtime()
+        if return_logits:
+            self._ensure_last_logits()
         index_host = np.empty((1,), dtype=np.int64)
         copy_device_to_host(
             host_array_ptr(index_host),

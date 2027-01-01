@@ -1282,6 +1282,7 @@ class Qwen35GGUFNativeB2TargetGraph:
     layer_output_hidden_rows: dict[int, Tensor] | None
     capture_reported: bool = False
     closed: bool = False
+    logits_source: tuple[int, int] | None = None  # Of a graph that only finds the tokens (``VerifyHeadStorage.source``).
     native_result: NativeSpecCycleResult | None = None
     # "staging", "submitted" or "completed": how far the latest launch got.
     launch_phase: str = "staging"
@@ -1554,8 +1555,8 @@ class Qwen35GGUFNativeB2TargetGraph:
 
         submit_start = time.perf_counter()
         self.launch_phase = "submitted"
-        # The graph writes the logits at the address it was captured with.
-        self.session._state_storage().head.for_writing()
+        # The graph writes the logits at the address it was captured with, or only the tokens.
+        self.session._state_storage().head.wrote(self.logits_source)
         result = self.launcher.launch(control)
         self.session.last_native_spec_target_submit_ms = (
             time.perf_counter() - submit_start
@@ -1572,7 +1573,7 @@ class Qwen35GGUFNativeB2TargetGraph:
         lm_head_logits_host = None
         hidden_seed_rows_host = None
         if capture_lm_head_logits:
-            logits_buf = getattr(self.session, "_verify_logits_buf", None)
+            logits_buf = self.session.block_logits()
             if logits_buf is None:
                 raise RuntimeError("native target graph diagnostic logits buffer is missing")
             vocab_size = int(self.session.runner.vocab_size)
@@ -2370,6 +2371,7 @@ def capture_qwen35_gguf_native_b2_target_graph(
                     else accept_buffers.target_top1.ptr
                 ),
                 _enqueue_only=True,
+                require_logits=bool(sampled_accept),
                 _prebuilt_bulk_scratch=dynamic_scratch,
                 _dynamic_cursor_advance=True,
                 _graph_hidden_seed_buf=hidden_rows,
@@ -2554,6 +2556,7 @@ def capture_qwen35_gguf_native_b2_target_graph(
             commit_library=commit_library,
             device_accept_commit=bool(device_accept_commit),
             sampled_accept=bool(sampled_accept),
+            logits_source=session._state_storage().head.source,
             sampled_workspace=sampled_workspace,
             start_position=start,
             end_position=end,

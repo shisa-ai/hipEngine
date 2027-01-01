@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 
+import pytest
+
 from hipengine.runtime.gguf_packed_manifest import build_packed_decode_execution_manifest
 from scripts.gguf_packed_ar_rocprof import (
     KernelTraceRow,
@@ -888,3 +890,18 @@ def test_packed_c3_profiler_census_default_chunk_keeps_legacy_partition() -> Non
     assert census["lm_head_sampler"]["expected_lm_head_dispatches"] == 2
     assert census["lm_head_sampler"]["lm_head_dispatches"] == 1
     assert census["lm_head_sampler"]["passed"] is False
+
+
+@pytest.mark.parametrize("head", ["direct_top1_rows", "screened_head_rows", "q6_rowtile_f32_logits", "row_linear_f32_logits"])
+def test_a_head_that_leaves_only_tokens_needs_no_argmax(head) -> None:
+    def build(sampler: str) -> dict[str, object]:
+        return build_packed_decode_execution_manifest(
+            rows=2, layer_types=_layer_types(), imported_slot_indices=(), import_positions=(5, 7), scatter_state=False,
+            blocks_per_slot=4, **{**_c3_routes(), "lm_head_decode_path": head, "sampler_decode_path": sampler})
+
+    right, wrong = ("argmax_i32_rows", "fused_top1_i32_rows") if head.endswith("logits") else (
+        "fused_top1_i32_rows", "argmax_i32_rows")
+    manifest = build(right)
+    assert (manifest["lm_head_decode_path"], manifest["sampler_decode_path"]) == (head, right)
+    with pytest.raises(ValueError, match="require"):
+        build(wrong)

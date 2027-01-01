@@ -28,7 +28,7 @@ def test_packed_sampler_uses_each_request_span_seed_and_step():
         sampling_request=SamplingParams(temperature=0.7, top_p=0.95),
     ) for rid, state in zip((9, 3), states))
     owner = SimpleNamespace(
-        _verify_logits_buf=SimpleNamespace(ptr=4096, nbytes=8*100*4),
+        block_logits=lambda: SimpleNamespace(ptr=4096, nbytes=8*100*4),
         runner=SimpleNamespace(vocab_size=100),
         runtime=object(),
     )
@@ -75,7 +75,7 @@ def test_packed_host_selection_masks_invalid_json_and_advances_draft_text(monkey
     tokens = np.array([3, 1], dtype=np.int64)
     selected = np.full(2, -1, dtype=np.int32)
     owner = SimpleNamespace(runner=SimpleNamespace(vocab_size=4), runtime=None,
-                            _verify_logits_buf=SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
+                            block_logits=lambda: SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
     result = SimpleNamespace(request_id=9, transaction_id=7, row_start=0, start_position=0, rows=2,
                              input_token_ids=SimpleNamespace(ptr=tokens.ctypes.data),
                              target_top1=SimpleNamespace(ptr=selected.ctypes.data))
@@ -112,7 +112,7 @@ def test_packed_host_draws_match_serial_selection(monkeypatch, temperature, forc
     tokens = np.array([3, 1], dtype=np.int64)
     selected = np.full(2, -1, dtype=np.int32)
     owner = SimpleNamespace(runner=SimpleNamespace(vocab_size=4), runtime=None,
-                            _verify_logits_buf=SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
+                            block_logits=lambda: SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
     result = SimpleNamespace(request_id=9, transaction_id=7, row_start=0, start_position=0, rows=2,
                              input_token_ids=SimpleNamespace(ptr=tokens.ctypes.data),
                              target_top1=SimpleNamespace(ptr=selected.ctypes.data))

@@ -5198,7 +5198,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         ):
             raise ValueError("packed sampling request/transaction identities differ")
         vocab = int(owner.runner.vocab_size)
-        logits = owner._verify_logits_buf
+        sampled = any(getattr(row, "native_sampled", getattr(row, "native_sampler", False)) for row in rows)
+        logits = owner.block_logits() if sampled else None
         for result, row in zip(results, rows, strict=True):
             if not getattr(row, "native_sampled", getattr(row, "native_sampler", False)):
                 continue

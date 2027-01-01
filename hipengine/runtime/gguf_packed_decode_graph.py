@@ -863,6 +863,7 @@ def capture_qwen35_gguf_packed_decode_graph(
         bucket_key=key,
         execution_manifest=manifest,
         submission=submission,
+        logits_source=owner._state_storage().head.source,
     )
     manifest["graph"]["transport"] = handle.transport_provenance()
     graph_lifetime_of(owner).register(handle)
@@ -897,6 +898,7 @@ class Qwen35GGUFPackedDecodeGraph:
     replay_count: int = 0
     flushed: bool = False
     closed: bool = False
+    logits_source: tuple[int, int] | None = None  # If it only finds the tokens (``VerifyHeadStorage.source``).
 
     def replay(self, steps: int) -> None:
         if self.closed:
@@ -935,7 +937,7 @@ class Qwen35GGUFPackedDecodeGraph:
             raise RuntimeError("packed decode graph slots were reused by other work")
         launches = steps // self.steps_per_replay
         if launches:
-            self.owner._state_storage().head.for_writing()
+            self.owner._state_storage().head.wrote(self.logits_source)
         for _ in range(launches):
             if self.submission is None:
                 self.owner.runtime.graph_launch(self.graph_exec, self.stream)

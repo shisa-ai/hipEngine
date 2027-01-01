@@ -282,6 +282,7 @@ def _capture(
             "_lm_head_threads": 128,
             "_lm_head_stage1_blocks": 970,
             "_packed_slots": PackedSlots(),
+            "_state_storage": lambda self: SimpleNamespace(head=SimpleNamespace(source=None)),
             "_flush_packed_decode_before": lambda self, work, *, stream: None,
             "_prefill_token_buf": DeviceBuffer(0x1000, 16),
             "_bulk_prefill_scratch": object(),

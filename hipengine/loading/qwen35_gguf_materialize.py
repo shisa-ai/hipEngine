@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 import os
 from pathlib import Path
@@ -283,6 +283,18 @@ class Qwen35GGUFDeviceWeight:
     allocations: Mapping[str, DeviceTensorAllocation]
     backend: str
 
+    extras: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)  # Made from it, and freed before it.
+
+    @property
+    def greedy_head(self) -> Any:
+        """What finds the likeliest tokens if this is an output head (``runtime.gguf_greedy_head``)."""
+
+        if "greedy_head" not in self.extras:
+            from hipengine.runtime.gguf_greedy_head import GreedyHead
+
+            self.extras["greedy_head"] = GreedyHead()
+        return self.extras["greedy_head"]
+
     def allocation(self, name: str = "raw") -> DeviceTensorAllocation:
         return self.allocations[name]
 
@@ -290,6 +302,8 @@ class Qwen35GGUFDeviceWeight:
         return name in self.allocations
 
     def free(self, *, runtime: HipRuntime | None = None) -> None:
+        while self.extras:
+            self.extras.popitem()[1].close()
         for allocation in reversed(tuple(self.allocations.values())):
             allocation.free(runtime=runtime)
 
@@ -326,7 +340,6 @@ class Qwen35GGUFResidentWeights:
     artifact_preset_key: str | None = None
     admission_certificate: Qwen35GGUFAdmissionCertificate | None = None
     execution_binding: object | None = None
-
     def root(self, slot: str) -> Qwen35GGUFDeviceWeight:
         return self.root_weights[slot]
 

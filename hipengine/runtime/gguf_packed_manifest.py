@@ -168,8 +168,9 @@ def build_packed_decode_execution_manifest(
     elif top_k != 0:
         raise ValueError("dense_ffn_rows requires moe_top_k=0")
     lm_head_path = str(lm_head_decode_path)
+    token_paths = {"direct_top1_rows", "screened_head_rows"}  # These leave tokens and no logits.
     supported_lm_head_paths = {
-        "direct_top1_rows",
+        *token_paths,
         "q6_rowtile_f32_logits",
         "row_linear_f32_logits",
     }
@@ -185,9 +186,9 @@ def build_packed_decode_execution_manifest(
             f"unsupported sampler_decode_path {sampler_path!r}; "
             f"expected one of {sorted(supported_sampler_paths)!r}"
         )
-    if lm_head_path == "direct_top1_rows" and sampler_path != "fused_top1_i32_rows":
-        raise ValueError("direct_top1_rows requires fused_top1_i32_rows sampling")
-    if lm_head_path != "direct_top1_rows" and sampler_path != "argmax_i32_rows":
+    if lm_head_path in token_paths and sampler_path != "fused_top1_i32_rows":
+        raise ValueError(f"{lm_head_path} requires fused_top1_i32_rows sampling")
+    if lm_head_path not in token_paths and sampler_path != "argmax_i32_rows":
         raise ValueError("logit-producing lm-head paths require argmax_i32_rows sampling")
     metadata_path = str(metadata_prepare_path)
     device_metadata_paths = {

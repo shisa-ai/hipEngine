@@ -528,6 +528,9 @@ def build_c3_family_census(
     elif lm_head_path == "direct_top1_rows":
         lm_head_rows = _rows_matching(c4_rows, "top1_gather")
         expected_lm_head_dispatches = 1
+    elif lm_head_path == "screened_head_rows":
+        lm_head_rows = _rows_matching(c4_rows, "token_kernel")
+        expected_lm_head_dispatches = (row_count + 15) // 16
     else:
         lm_head_rows = [
             row

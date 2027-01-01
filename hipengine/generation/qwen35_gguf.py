@@ -12640,6 +12640,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     return_logits=bool(
                         row.native_sampled and not row.native_sampler
                     ),
+                    **({"require_logits": True} if row.native_sampler else {}),
                 )
             )
             if row.native_sampler:

@@ -38,12 +38,14 @@ class VerifiedLogits:
             raise RuntimeError("target verify logits were overwritten after this block")
         if not 0 <= row < len(self.token_ids):
             raise IndexError(f"verified block has {len(self.token_ids)} logits rows, not row {row}")
+        if head.source is not None:
+            session.block_logits()
         logits = np.empty(int(session.runner.vocab_size), dtype=np.float32)
         copy_device_to_host(
             host_array_ptr(logits),
             DeviceBuffer(int(head.logits.ptr) + (self.first + row) * logits.nbytes, logits.nbytes),
             logits.nbytes, runtime=runtime)
-        # Catches a writer that bypassed the storage.
-        if logits[self.token_ids[row]] != logits.max():
+        # Catches a writer that bypassed the storage. The token may come from products that are summed in another order.
+        if logits.max() - logits[self.token_ids[row]] > 1e-5 * np.abs(logits).max():
             raise RuntimeError("target verify logits do not match the verified block")
         return logits
