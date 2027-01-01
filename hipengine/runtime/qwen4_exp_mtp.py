@@ -10,7 +10,7 @@ hidden row for intra-cycle chaining.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -19,6 +19,7 @@ import numpy as np
 
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
+from hipengine.core.tensor import Tensor
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -27,6 +28,7 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SHORTLIST
 from hipengine.kernels.backends import load_backend_kernel_package
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
     gguf_rmsnorm_bf16_f32_weight,
@@ -35,11 +37,17 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     argmax_f32,
     lm_head_argmax_stage1_blocks,
 )
-from hipengine.kernels.registry import resolve
+from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_mtp_inputs import MTP_INPUTS_VARIANT, supports as mtp_inputs_supports
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_wave_rows as wave_rows
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_mtp_materialize import Qwen4ExpMTPResidentWeights
+from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from hipengine.runtime.gguf_few_rows import few_rows, few_rows_enabled
 from hipengine.runtime.gguf_linear import (
+    GGUFDeviceWeight,
     GGUF_ACTIVATION_BF16,
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_BF16,
@@ -47,6 +55,7 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
 )
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
+from hipengine.runtime.qwen4_exp_head import draft_screen, same_matrix
 from hipengine.runtime.qwen4_exp_runner import (
     Qwen4ExpDenseAttentionState,
     Qwen4ExpGRDeviceWeights,
@@ -86,7 +95,13 @@ class Qwen4ExpGGUFMTPDraftRunner:
     """One request-owned dense MTP draft with model-capacity admission."""
 
     gives_probabilities = True  # ``propose_chain`` can stop by a depth policy.
-    draft_cost = 1.0  # The time of one draft, in rows of the target: about as long as one on both models.
+    # The time of one draft, in rows of the target (``qwen4_exp_request_drafts.COSTS``).
+    FULL_HEAD_COST, SCREENED_COST = 1.0, 0.5  # Drafts of 2.1 and 1.1 ms on a Radeon 8060S.
+
+    @property
+    def draft_cost(self) -> float:
+        return self.FULL_HEAD_COST if self._screen() is None else self.SCREENED_COST
+
 
     # QSA ordered sparse-decode prerequisite for the draft layer, published by
     # the target runner's provider at construction (see
@@ -106,6 +121,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
     mtp_eh_prefill: bool = False
     # Whose prompt kernels and staging read this draft's prompts, where the backend has them for long pieces.
     prompt_target: Any = None
+    _shares_head: tuple[Any, bool] | None = None  # The target's weights, and whether their output head is this draft's.
 
     def __init__(
         self,
@@ -166,6 +182,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
             if int(getattr(sidecar, field)) != int(getattr(target_config, field)):
                 raise ValueError(f"MTP sidecar {field} does not match target")
         load_backend_kernel_package(self.backend)
+        self._unpacked: list[DeviceBuffer] = []  # Small weights in FP32.
         self.binding = self._bind_layer()
         self.attention = Qwen4ExpDenseAttentionState.allocate(
             max_positions=self.max_sequence_length,
@@ -299,7 +316,7 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 norm_weight_ptr=pointer(f"hc_{prefix}_norm"),
                 down=weight(f"hc_{prefix}_down"),
                 up=weight(f"hc_{prefix}_up"),
-                inject=weight(f"hc_{prefix}_inject"),
+                inject=self._as_f32(weight(f"hc_{prefix}_inject")),
             )
 
         projections = (
@@ -340,11 +357,31 @@ class Qwen4ExpGGUFMTPDraftRunner:
             qsa_state_index=0,
         )
 
+    def _as_f32(self, weight: GGUFDeviceWeight) -> GGUFDeviceWeight:
+        """A Q8_0 weight of a few rows in FP32, as the target's file has it and its mixers read it."""
+
+        if weight.spec.quant_key != "gguf_q8_0" or weight.spec.layout != LAYOUT_RAW_GGUF:
+            return weight
+        raw = weight.allocation("raw")
+        host = np.empty(raw.buffer.nbytes, dtype=np.uint8)
+        copy_device_to_host(host_array_ptr(host), raw.buffer, host.nbytes, runtime=self.runtime)
+        shape = tuple(weight.spec.source.shape)
+        values = np.ascontiguousarray(
+            dequantize_gguf_data(host.reshape(shape[0], -1), GGMLQuantizationType.Q8_0), dtype=np.float32)
+        buffer = malloc(values.nbytes, runtime=self.runtime)
+        self._unpacked.append(buffer)
+        copy_host_array_to_device(buffer, values, runtime=self.runtime)
+        view = replace(raw, buffer=buffer, owns_buffer=False,
+                       tensor=Tensor.from_handle(buffer.ptr, shape, DType.FP32, raw.tensor.device))
+        return replace(weight, spec=replace(weight.spec, quant_key="f32", layout=LAYOUT_DENSE_F32), allocations={"raw": view})
+
     def begin_draft_vocabulary(self, special_ids: Sequence[int]) -> None:
         """Start request-local subset scoring without changing draft KV state."""
         from hipengine.runtime.mtp_draft_head import MTPSubsetHead
 
         self._require_open()
+        if self._screen() is not None:
+            return  # It looks at the whole vocabulary in a third of the time.
         special_ids = tuple(special_ids)
         head = getattr(self, "_draft_head", None)
         if head is not None and head.special_ids == special_ids:
@@ -357,6 +394,21 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self.resident.weight("root.lm_head"), vocab_size=self.config.vocab_size,
             hidden_size=self.config.hidden_size, special_ids=special_ids, runtime=self.runtime,
         )
+
+    def _screen(self):
+        """What lists the likeliest tokens without the whole output head, or None where there are no such kernels.
+
+        It belongs to the target's output head. An MTP file often brings the same matrix in another format.
+        """
+
+        weights = getattr(self.prompt_target, "resident", None)
+        if weights is None:
+            return None
+        if self._shares_head is None or self._shares_head[0] is not weights:
+            self._shares_head = weights, same_matrix(
+                weights.weight("root.lm_head"), self.resident.weight("root.lm_head"), runtime=self.runtime)
+        return draft_screen(weights, backend=self.backend, vocabulary=self.config.vocab_size,
+                            hidden=self.config.hidden_size, runtime=self.runtime) if self._shares_head[1] else None
 
     def prepare_draft_vocabulary(self, committed: Sequence[int], *, anchor: int) -> None:
         head = getattr(self, "_draft_head", None)
@@ -460,42 +512,58 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self.config.vocab_size,
             runtime=self.runtime,
         )
-        gguf_rmsnorm_bf16_f32_weight(
-            self.embedding.ptr,
-            self.resident.weight("nextn.enorm").allocation("raw").tensor.ptr,
-            self.embedding_norm.ptr,
-            1,
-            self.config.hidden_size,
-            self.config.attention_rms_epsilon,
-            runtime=self.runtime,
-        )
-        gguf_rmsnorm_bf16_f32_weight(
-            self.last_hidden.ptr,
-            self.resident.weight("nextn.hnorm").allocation("raw").tensor.ptr,
-            self.hidden_norm.ptr,
-            1,
-            self.config.residual_width,
-            self.config.attention_rms_epsilon,
-            runtime=self.runtime,
-        )
-        row_bytes = 2 * self.config.hidden_size * DType.BF16.itemsize
-        half_bytes = self.config.hidden_size * DType.BF16.itemsize
-        for branch in range(self.config.residual_branch_count):
-            destination = self.fused_input.ptr + branch * row_bytes
-            self.runtime.memcpy(
-                destination,
+        config = self.config
+        gammas = [self.resident.weight(f"nextn.{name}").allocation("raw").tensor.ptr for name in ("enorm", "hnorm")]
+        key = KernelKey(self.backend, "mtp_inputs", "bf16", MTP_INPUTS_VARIANT)
+        if few_rows_enabled() and is_registered(key) and mtp_inputs_supports(config.hidden_size, config.residual_branch_count):
+            resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+                self.embedding.ptr, self.last_hidden.ptr, *gammas, self.fused_input.ptr, hidden=config.hidden_size,
+                eps=config.attention_rms_epsilon, runtime=self.runtime)
+        else:
+            gguf_rmsnorm_bf16_f32_weight(
+                self.embedding.ptr,
+                gammas[0],
                 self.embedding_norm.ptr,
-                half_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
+                1,
+                self.config.hidden_size,
+                self.config.attention_rms_epsilon,
+                runtime=self.runtime,
             )
-            self.runtime.memcpy(
-                destination + half_bytes,
-                self.hidden_norm.ptr + branch * half_bytes,
-                half_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
+            gguf_rmsnorm_bf16_f32_weight(
+                self.last_hidden.ptr,
+                gammas[1],
+                self.hidden_norm.ptr,
+                1,
+                self.config.residual_width,
+                self.config.attention_rms_epsilon,
+                runtime=self.runtime,
             )
+            row_bytes = 2 * self.config.hidden_size * DType.BF16.itemsize
+            half_bytes = self.config.hidden_size * DType.BF16.itemsize
+            for branch in range(self.config.residual_branch_count):
+                destination = self.fused_input.ptr + branch * row_bytes
+                self.runtime.memcpy(
+                    destination,
+                    self.embedding_norm.ptr,
+                    half_bytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+                self.runtime.memcpy(
+                    destination + half_bytes,
+                    self.hidden_norm.ptr + branch * half_bytes,
+                    half_bytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+        product = self.resident.weight("nextn.eh_proj")
+        key = KernelKey(self.backend, "linear", product.spec.quant_key, wave_rows.variant("bf16_bf16"))
+        if (few_rows_enabled() and is_registered(key) and product.spec.layout == LAYOUT_RAW_GGUF
+                and wave_rows.supports(config.residual_branch_count, 2 * config.hidden_size)):
+            resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+                self.fused_input.ptr, product.allocation("raw").tensor.ptr, self.residual.ptr, config.residual_branch_count,
+                2 * config.hidden_size, config.hidden_size, runtime=self.runtime)
+            return
         launch_gguf_linear(
-            self.resident.weight("nextn.eh_proj"),
+            product,
             self.fused_input.ptr,
             self.residual.ptr,
             self.config.residual_branch_count,
@@ -506,7 +574,13 @@ class Qwen4ExpGGUFMTPDraftRunner:
             runtime=self.runtime,
         )
 
-    def forward(
+    def forward(self, token_id: int, hidden_seed: np.ndarray | None, **how) -> Qwen4ExpMTPDraftResult:
+        """``_forward`` in the kernels that the target's steps use for a few rows, where its plan has them."""
+
+        with few_rows(bool(getattr(self.prompt_target, "verify_gr_decode_rows", False))):
+            return self._forward(token_id, hidden_seed, **how)
+
+    def _forward(
         self,
         token_id: int,
         hidden_seed: np.ndarray | None,
@@ -604,7 +678,10 @@ class Qwen4ExpGGUFMTPDraftRunner:
         finish_stage("draft_head_gr", started)
         started = time.perf_counter()
         subset_head = getattr(self, "_draft_head", None)
-        if subset_head is None:
+        screen = None if capture_logits else self._screen()
+        if screen is not None:
+            screen.shortlist(head.mixed.ptr, 1, self.argmax_block_indices.ptr, self.argmax_block_values.ptr)
+        elif subset_head is None:
             score_count = self.config.vocab_size
             launch_gguf_linear(
                 self.resident.weight("root.lm_head"), head.mixed.ptr,
@@ -633,18 +710,23 @@ class Qwen4ExpGGUFMTPDraftRunner:
             finish_stage("draft_sampler", started)
         else:
             started = time.perf_counter()
-            argmax_f32(
-                self.logits_buffer.ptr,
-                self.argmax_block_values.ptr,
-                self.argmax_block_indices.ptr,
-                self.token_id_buffer.ptr,
-                self.argmax_value.ptr,
-                score_count,
-                runtime=self.runtime,
-            )
-            if score_count != self.config.vocab_size:
-                subset_head.remap(self.token_id_buffer.ptr)
-            self._scored_tokens = score_count
+            if screen is not None:
+                # The low half of the token. The high half of any token is zero.
+                self.runtime.memcpy(self.token_id_buffer.ptr, self.argmax_block_indices.ptr, 4, HipMemcpyKind.DEVICE_TO_DEVICE)
+                self._best_scores = SHORTLIST
+            else:
+                argmax_f32(
+                    self.logits_buffer.ptr,
+                    self.argmax_block_values.ptr,
+                    self.argmax_block_indices.ptr,
+                    self.token_id_buffer.ptr,
+                    self.argmax_value.ptr,
+                    score_count,
+                    runtime=self.runtime,
+                )
+                if score_count != self.config.vocab_size:
+                    subset_head.remap(self.token_id_buffer.ptr)
+                self._best_scores = lm_head_argmax_stage1_blocks(score_count)
             token_id_result = -1
             if capture_token_id:
                 token_host = np.empty(1, dtype=np.int64)
@@ -921,9 +1003,9 @@ class Qwen4ExpGGUFMTPDraftRunner:
                 self.last_proposal_reach if policy is not None else (1.0,) * len(drafts), cost)
 
     def _draft_probability(self) -> float:
-        """The probability of the last draft, from the best score of every vocabulary block."""
+        """The probability of the last draft, from its rivals: the next 15, or the best of every vocabulary block."""
 
-        maxima = np.empty(lm_head_argmax_stage1_blocks(self._scored_tokens), dtype=np.float32)
+        maxima = np.empty(self._best_scores, dtype=np.float32)
         copy_device_to_host(
             host_array_ptr(maxima), self.argmax_block_values, maxima.nbytes, runtime=self.runtime)
         return top_probability(maxima)
@@ -976,8 +1058,9 @@ class Qwen4ExpGGUFMTPDraftRunner:
             if getattr(self, "_lender", None) is None:
                 workspace.close()
             self._prefill_workspace = None
-        for buffer in reversed(getattr(self, "_buffers", ())):
+        for buffer in (*reversed(getattr(self, "_buffers", ())), *getattr(self, "_unpacked", ())):
             free(buffer, runtime=self.runtime)
+        self._unpacked = []
         if hasattr(self, "_buffers"):
             self._buffers.clear()
         if hasattr(self, "head_scratch"):

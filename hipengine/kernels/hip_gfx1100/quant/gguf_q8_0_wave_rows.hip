@@ -80,6 +80,19 @@ __global__ __launch_bounds__(32) void q8_0_wave_rows(
       x, w + static_cast<int64_t>(feature) * (width / kBlock * kBlockBytes), y + feature, width, features);
 }
 
+// One matrix of many, ``selected`` for each output row: the experts of a single token. The output rows either share the
+// token's row, or have a row each.
+template <class In, class Out>
+__global__ __launch_bounds__(32) void q8_0_wave_selected(
+    const typename In::type* __restrict__ x, const int64_t* __restrict__ selected, const uint8_t* __restrict__ w,
+    typename Out::type* __restrict__ y, int width, int features, int own_rows) {
+  const int out_row = blockIdx.x / features, feature = blockIdx.x % features;
+  feature_products<In, Out, 1>(
+      x + static_cast<int64_t>(own_rows ? out_row : 0) * width,
+      w + (selected[out_row] * features + feature) * (width / kBlock * kBlockBytes),
+      y + static_cast<int64_t>(out_row) * features + feature, width, features);
+}
+
 // Several matrices that read the same rows, some of them dense FP32. Those come first: a row of
 // theirs takes four times as long, and as the last ones they would run alone at the end.
 constexpr int kMostParts = 4;
@@ -173,6 +186,18 @@ ENTRY(f32_f32, F32, F32)
 ENTRY(f16_f32, F16, F32)
 ENTRY(bf16_f32, BF16, F32)
 ENTRY(bf16_bf16, BF16, BF16)
+
+extern "C" int hipengine_gguf_q8_0_wave_selected(
+    const void* x, const void* selected, const void* w, void* y, int x_rows, int selected_rows, int width, int features,
+    hipStream_t stream) {
+  if (!x || !selected || !w || !y || selected_rows < 1 || (x_rows != 1 && x_rows != selected_rows) || width <= 0 ||
+      width % 256 || features <= 0)
+    return hipErrorInvalidValue;
+  q8_0_wave_selected<BF16, BF16><<<selected_rows * features, 32, 0, stream>>>(
+      static_cast<const uint16_t*>(x), static_cast<const int64_t*>(selected), static_cast<const uint8_t*>(w),
+      static_cast<uint16_t*>(y), width, features, x_rows > 1);
+  return hipGetLastError();
+}
 
 // ``weights``, ``outs``, ``features`` and ``dense`` have an entry for each of up to four matrices.
 extern "C" int hipengine_gguf_q8_0_wave_set(

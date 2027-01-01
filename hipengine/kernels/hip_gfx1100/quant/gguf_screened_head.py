@@ -18,6 +18,7 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 _SOURCE = Path(__file__).with_name("gguf_screened_head.hip")
 SCREENED_HEAD_VARIANT = "two_signs_k2048"
 SCREENED_HEAD_ROWS = 16
+SHORTLIST = 16  # Tokens that ``ScreenedHead.shortlist`` lists for a row.
 _FEATURES = 2048
 _QUANTS = {"gguf_q6_k": (6, 210, GGMLQuantizationType.Q6_K)}
 

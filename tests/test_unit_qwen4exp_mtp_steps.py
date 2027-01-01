@@ -374,7 +374,7 @@ def test_single_request_profile_owns_neural_depth_without_limiting_copies(discre
     if discrete:
         assert depth == scheduled and policy is None
     else:
-        assert (depth, policy.draft_on, policy.check) == (5, 0.8, 0.6)
+        assert (depth, policy.draft_on, policy.check) == (5, 0.75, 0.45)
 
 
 def test_an_explicit_depth_is_not_left_to_the_drafter():

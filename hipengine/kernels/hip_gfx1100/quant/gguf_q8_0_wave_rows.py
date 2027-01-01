@@ -18,6 +18,7 @@ FORMS = ("f32_f32", "f16_f32", "bf16_f32", "bf16_bf16")  # Of the activations an
 MOST_ROWS = 8
 MOST_PARTS = 4
 SET_VARIANT = "wave_set_f32_out"
+SELECTED_VARIANT = "selected_wave_bf16_bf16_out"
 _P, _I = ctypes.c_void_p, ctypes.c_int
 
 
@@ -71,11 +72,31 @@ def gguf_q8_0_wave_set(
         in_features, int(f16), stream)))
 
 
+def gguf_q8_0_wave_selected(
+    x_ptr: int, selected_ptr: int, weight_ptr: int, out_ptr: int, x_rows: int, selected_rows: int, experts: int,
+    in_features: int, out_features: int, *, stream: int = 0, library=None, runtime=None,
+) -> None:
+    """The products of one token's ``selected`` experts (int64), from BF16 to BF16: ``[selected_rows, out_features]``.
+
+    The experts read the same row of ``x``, or with as many ``x_rows`` each its own. ``weight`` holds the raw Q8_0
+    matrices of all ``experts``.
+    """
+
+    if x_rows not in (1, selected_rows) or selected_rows < 1 or experts < 1 or out_features <= 0 or (
+            in_features <= 0 or in_features % 256):
+        raise ValueError("selected experts read one row or a row each, of a multiple of 256 features")
+    fn = signed_kernel_fn(library or _library(), "hipengine_gguf_q8_0_wave_selected",
+                          (_P,) * 4 + (_I,) * 4 + (_P,), _I)
+    (runtime or get_hip_runtime()).check(int(fn(
+        x_ptr, selected_ptr, weight_ptr, out_ptr, x_rows, selected_rows, in_features, out_features, stream)))
+
+
 def register_gguf_q8_0_wave_rows(*, replace: bool = True) -> None:
     for form in FORMS:
         register(KernelKey("hip_gfx1151", "linear", "gguf_q8_0", variant(form)),
                  partial(gguf_q8_0_wave_rows, form=form), replace=replace)
     register(KernelKey("hip_gfx1151", "linear_set", "gguf_q8_0", SET_VARIANT), gguf_q8_0_wave_set, replace=replace)
+    register(KernelKey("hip_gfx1151", "linear", "gguf_q8_0", SELECTED_VARIANT), gguf_q8_0_wave_selected, replace=replace)
 
 
 register_gguf_q8_0_wave_rows()

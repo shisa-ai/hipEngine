@@ -60,6 +60,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
     qsa_kernel_supports_gate_fusion,
     qwen4_exp_qsa_gate_context_f32,
+    QSA_SPLIT_VARIANT, split_qsa_fits,
     qwen4_exp_qsa_gate_context_strided_f32,
     qwen4_exp_qsa_norm_rope_f32,
     qwen4_exp_qsa_norm_rope_rows_f32,
@@ -210,6 +211,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
 )
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.loading.row_prefetch import ChunkRowPrefetcher
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_wave_rows import SELECTED_VARIANT as WAVE_SELECTED_VARIANT
 from hipengine.runtime.gguf_few_rows import MOST_ROWS as FEW_ROWS, few_rows, few_rows_enabled, launch_few_rows
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
@@ -2988,11 +2990,16 @@ def run_qwen4_exp_dense_qsa_token_mixer(
         raise ValueError("QSA attention context limit must cover position within capacity")
     q_width = query_heads * head_dim
     kv_width = kv_heads * head_dim
-    for slot, output, out_features in (
+    products = (
         ("attn_q", scratch.q_projected, q_width * 2),
         ("attn_k", scratch.key_projected, kv_width),
         ("attn_v", scratch.value_projected, kv_width),
-    ):
+    )
+    if few_rows_enabled() and launch_few_rows(
+            [(weights.projections[slot], output.ptr, features) for slot, output, features in products], mixed_ptr,
+            rows=rows, width=hidden, spare_ptr=scratch.gated.ptr, stream=stream, runtime=active_runtime):
+        products = ()  # All three in one launch. The gated context is not there yet, so its place was free.
+    for slot, output, out_features in products:
         launch_gguf_linear(
             weights.projections[slot], mixed_ptr, output.ptr,
             rows, hidden, out_features,
@@ -3157,7 +3164,19 @@ def run_qwen4_exp_dense_qsa_token_mixer(
         # the H256/count guards stay dispatch-time, and an unbound caller keeps
         # the non-ordered owner. The registered v1 parent remains the fallback
         # for an unavailable v2 leaf.
-        if ordered_decode:
+        split = (KernelKey(str(weights.projections["attn_q"].backend), "qsa_sparse_attention", "bf16_kv", QSA_SPLIT_VARIANT)
+                 if few_rows_enabled() else None)
+        if (split is not None and is_registered(split) and split_qsa_fits(
+                block_size=attention_state.block_size, query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim,
+                stride=selected_count)):
+            # As in the target's steps: each wave takes a part of the positions.
+            resolve(backend=split.backend, layer=split.layer, quant=split.quant, variant=split.variant)(
+                scratch.query.ptr, attention_state.key_cache.ptr, attention_state.value_cache.ptr, selected_positions.ptr,
+                index_state.selected_count.ptr, scratch.context.ptr, attention_state.decode_spans, rows=1,
+                selected_stride=selected_count, block_size=attention_state.block_size, query_heads=query_heads,
+                kv_heads=kv_heads, head_dim=head_dim, stream=stream, runtime=active_runtime,
+                workspace=scratch.ordered_attention_scratch(query_heads=query_heads, selected_count=selected_count))
+        elif ordered_decode:
             scores, coefficients = scratch.ordered_attention_scratch(
                 query_heads=query_heads, selected_count=selected_count
             )
@@ -8576,11 +8595,21 @@ def _batch_selected_pack8_variant(
     return key.variant if is_registered(key) else None
 
 
+def _one_token_experts_variant(backend: str, quant: str, rows: int, in_features: int) -> str | None:
+    """The kernel with a wave per output feature for the experts of a single token, where the plan has its like."""
+
+    key = KernelKey(backend, "linear", quant, WAVE_SELECTED_VARIANT)
+    return key.variant if rows == 1 and in_features % 256 == 0 and few_rows_enabled() and is_registered(key) else None
+
+
 def _qwen4_exp_selected_gate_decode_variant(
     *, backend: str, quant: str, rows: int, selected_rows: int,
     in_features: int, out_features: int, experts: int,
 ) -> str:
     """Use the exact fixed-K singleton or packed batch gate/up leaf."""
+    alone = _one_token_experts_variant(backend, quant, rows, in_features)
+    if alone is not None:
+        return alone
     if rows > 1 and (in_features, out_features) == (2048, 512):
         batch = _batch_selected_pack8_variant(
             backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
@@ -8621,6 +8650,9 @@ def _qwen4_exp_selected_down_decode_variant(
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
     """Select the published window kernel, or the exact singleton or packed batch owner."""
+    alone = _one_token_experts_variant(backend, quant, rows, in_features)
+    if alone is not None:
+        return alone
     if quant in published and in_features % 256 == 0 and out_features % 8 == 0:
         key = KernelKey(backend, "linear", quant, IQ_EXPERT_GEMV_VARIANT)
         if is_registered(key):

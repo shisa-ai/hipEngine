@@ -22,9 +22,11 @@ another lookup or another depth rule.
 - **`ChainPolicy`** ends a chain by the product of the probabilities that the
   drafter gives its own drafts: below `draft_on` no further draft is made, and
   one that takes the product below `check` is not checked. The thresholds belong
-  to a drafter: drafters are surer than they are right. Of the chains that the
-  Qwen4 head gave 0.85, about half were right. Choose them by paired runs, not as
-  if they were the odds.
+  to a drafter and to how it estimates: drafters are surer than they are right,
+  and the best scores of vocabulary blocks overstate that more than the 16 best
+  tokens do. Of the chains that the Qwen4 head gives 0.75, 60% are right. Choose
+  them by paired runs, not as if they were the odds, and again when a draft or a
+  check gets cheaper.
 
 The target's own law selects every token, so neither changes what is sampled.
 
@@ -35,7 +37,7 @@ The target's own law selects every token, so neither changes what is sampled.
 | Both | Room for the deepest check: the request's reserve, KV rows, captures and the declared `max_candidate_count` must hold `COPIED_DRAFTS + 1` rows. |
 | Copies | A way to read accepted tokens that it did not draft, with **the target's** hidden rows of that check (`read_checked_tokens`). A drafter without state of its own needs nothing. |
 | Copies | A call to `observe(accepted)` after every check of a copy. |
-| Depth | The probability of its best token. `top_probability` takes it from the block maxima that the argmax leaves behind, without another pass over the vocabulary. |
+| Depth | The probability of its best token. `top_probability` takes it from the scores of its rivals: the 16 likeliest tokens of a screened head (`runtime/qwen4_exp_head.draft_screen`), or the block maxima that the argmax leaves behind. Neither needs another pass over the vocabulary. |
 
 An explicit depth is a bound for both. They go beyond it only where nobody chose
 one (`speculative_candidate_budget_is_default`).
