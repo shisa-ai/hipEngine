@@ -1552,6 +1552,16 @@ class Qwen4ExpGGUFBatchRunner:
         return self._slot_blocks[self._require_slot(slot)] * self.block_size
 
     @property
+    def _segments(self) -> MoeGraphCache | None:
+        """The layer graphs for passes that are not recorded, where no recordings take over.
+
+        To capture them takes 50 to 150 ms at the first pass of each width, and with the kernels of today a pass from
+        them is no faster than its single launches. Widths that come often are recorded whole.
+        """
+
+        return self._graphs if getattr(self, "_step_replay", None) is None else None
+
+    @property
     def graph_stats(self) -> dict[str, int]:
         """Capture/replay/eager/reject counts of the stateless graph segments."""
 
@@ -2471,7 +2481,7 @@ class Qwen4ExpGGUFBatchRunner:
             if key is not None and replay.often(key):
                 self._replay_rows(plan, key, replay)
             else:
-                self._execute_layers(rows, 0, self._graphs, checking=bool(plan.requests))
+                self._execute_layers(rows, 0, self._segments, checking=bool(plan.requests))
         else:
             def execute(stream: int) -> int:
                 if tabled:
@@ -2532,7 +2542,7 @@ class Qwen4ExpGGUFBatchRunner:
                 sparse_counts=None, sparse_positions=None, runtime=self.runtime)
         first = max(self._ple_layers, default=0)
         before = [(index.cursor_host.copy(), index.pooled_count_host.copy()) for index in self.index_states]
-        start = self._execute_layers(rows, 0, self._graphs, checking=checking, stop=first)
+        start = self._execute_layers(rows, 0, self._segments, checking=checking, stop=first)
         if first in self._ple_layers:
             start = self._run_ple_stage(first, start, rows, 0, self._check if checking else None)
         taps, width = self._taps, int(self.config.hidden_size) * DType.FP32.itemsize
@@ -2556,7 +2566,7 @@ class Qwen4ExpGGUFBatchRunner:
         except CannotRecord:
             for index, (cursors, pooled) in zip(self.index_states, before, strict=True):
                 index.cursor_host[:], index.pooled_count_host[:] = cursors, pooled
-            self._execute_layers(rows, 0, self._graphs, checking=checking, first=first, start=start)
+            self._execute_layers(rows, 0, self._segments, checking=checking, first=first, start=start)
             return
         if not recorded:
             for index in self.index_states:
