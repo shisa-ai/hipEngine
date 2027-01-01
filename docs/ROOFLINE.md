@@ -1841,9 +1841,17 @@ local256, VGPR32, no LDS, and zero scratch. It also reversed every speed result:
 The numerical contract and speedup are therefore inseparable for this mapping:
 the source association is fast but inexact, and the exact association serializes
 enough work to lose to the retained kernel. Both candidate forms, wrappers,
-registry entries, and tests were removed. Do not reopen this as a TPR8/16/32 or
-thread-count sweep; a future dense-Q8 decode pass needs a different algebra or
-resident layout with an explicit exact boundary.
+registry entries, and tests were removed.
+
+**Correction, 2027-01-02.** This no longer rules the mapping out, and its speed was
+overstated. Production does not need exact logits
+([gate](EXECUTION-PROFILES.md#4-the-production-quality-gate)). And the first table
+timed one matrix again and again: 17.8 MB in 11.53 us is 1,546 GB/s, more than the
+card's VRAM delivers, so the weights came from the Infinity Cache. In decode they come
+from VRAM. Timed that way on a W7900, the source association is 6 to 14% faster on
+these three shapes and as close to float64 as the retained kernel. The existing
+`gguf_q8_0_wave_rows` gets almost all of it
+([measurements](../benchmarks/experiments/2027-01-01-q8-decode-from-vram-0Pu9ez0JdqPB.md)).
 
 Evidence:
 `benchmarks/results/2026-07-22-gpu1-q3-q8-blockserial-decode-rejected.json`.
