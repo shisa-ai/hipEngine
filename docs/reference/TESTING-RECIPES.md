@@ -185,7 +185,10 @@ T2 production arithmetic. It does not remain a standalone broad admission
 policy. Use [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
 for new routes. Historical thresholds are diagnostic across arithmetic variants.
 
-To reproduce that investigation:
+To reproduce that investigation, use the historical command below. Both
+`gguf_gdn_semantic_gate.py` and `gguf_gdn_trajectory_gate.py` retain the old
+exit rules. Check decode regression and invalid measurements separately from
+the historical KL or token comparison.
 
 ```bash
 python3 scripts/gguf_gdn_semantic_gate.py \
@@ -204,10 +207,11 @@ Exact default selection continues to use `scripts/gguf_gdn_prefill_ab.py`, not
 comparator wall fields. Its contract gate requires unique positive contexts, a
 passing exact G2 artifact that covers each context, balanced even repetitions,
 exact timed tokens, clean provenance, and a win at both 512 and 4096. For a
-reassociated candidate, use the semantic artifact above plus the same balanced
-two-shape speed protocol; do not mislabel the G2 byte comparator as failed
-product correctness. `--baseline-mode` defaults to `fused`; use the current
-promoted mode explicitly for incremental A/Bs.
+reassociated candidate, use the same balanced two-shape speed protocol and
+report the semantic comparison as a diagnostic. Neither a G2 byte mismatch
+nor the old semantic verdict decides model quality. `--baseline-mode`
+defaults to `fused`; use the current promoted mode explicitly for incremental
+A/Bs.
 
 ## GPU smoke bundle
 
@@ -371,7 +375,10 @@ Check the exact layer partition, graph or eager execution, live ownership,
 server headroom and affected AR/MTP modes. Use [the production quality
 gate](../EXECUTION-PROFILES.md#4-the-production-quality-gate) on the final
 plan, including long inputs. The `4K` forced-long check below is a quick 35B
-probe. For a 24GB `128K/128` claim, also run the check at
+probe. Its exit code still combines the old drift thresholds with capture
+and memory checks. Inspect `rows[].errors` and the actual layout; a drift-only
+miss is not a missing capture or a mirror allocation. For a 24GB `128K/128`
+claim, also run the check at
 `--prompt-lengths 128K`,
 `--decode-steps 128`, and `--max-sequence-length 131202`.
 

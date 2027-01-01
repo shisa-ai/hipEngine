@@ -199,6 +199,31 @@ still checks v1 artifacts under their own rules. Use `--exact` for Gemma
 self-comparison. Qwen long-context retrieval and repeated-state checks still
 bind even when the round-off comparison differs.
 
+### Laguna reruns and older comparison tools
+
+For a [Laguna retest](#retest-queue), pass a fresh `--output` path. The
+chunk, grouped-down, F16 WMMA and publication scripts default to **tracked
+July results**. Check the model, backend, quant label and selected kernels:
+the old gfx1151 Q4_K_M setup is not the W7900 `UD-Q2_K_XL` control.
+
+| Question | What the result establishes |
+| --- | --- |
+| Can we use the capture? | `laguna_target_ar_bench.py` checks the Poolside distribution against its own first token and requires finite, matching vocabulary shapes. The candidate may rank another token first. Chunk prefill, grouped down and DFlash consume `capture_valid`, not the old agreement threshold. |
+| Did the operator compute the intended result? | `laguna_f16_wmma_screen.py` and `laguna_root_probe.py` compare against float64 products. The root probe also checks the device argmax against its own logits. A shape or operator check cannot qualify a model. |
+| Did the comparison meet its stated contract? | `laguna_grouped_down_category_bench.py` requires the matching shape evidence where applicable, valid teacher rows and deterministic repeats. Exact modes still require identical output. `laguna_matrix_chunk_bench.py` reports drift separately from its exact output, state, routing, cleanup and timing checks. A failed exact comparison is not a verdict on different arithmetic. |
+| Can we publish or promote? | No Laguna screen grants promotion. `laguna_prefill_production_publication.py` only reconstructs the schema-1 gfx1151 comparison, including its rejected matrix run. Exit 3 means historical reproduction. It rejects schema-2 category screens and never issues a new speed claim. Use [benchmark policy](../BENCHMARK.md) for new measurements and [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate) for promotion. |
+
+**Other historical comparisons.** The llama.cpp C++ matched-context tool and
+its Python driver, the GGUF bridge and the Q8 KV sweep retain their old JSON
+verdicts. A successful exit can mean only that the comparison ran. Conversely,
+the older [K1 KV and GDN recipes](../reference/TESTING-RECIPES.md),
+`gguf_prefill_chunk_boundary_gate.py`, `qwen35_08b_cumulative_semantic.py`,
+the Qwen3.6 MTP2 C1/C2 packets and `qwen38_b2_retention.py` can still report
+failure solely on historical drift limits. Use those verdicts to reproduce
+the original experiments, not to stop a new search. Check input history,
+finite values, repeats, isolation and task failures separately. This inventory
+does not claim that every historical tool now uses the same exit codes.
+
 ## Hy4 handoff
 
 - `pursue-optimizations/run-20261121-080258` ended its recorded work at 181

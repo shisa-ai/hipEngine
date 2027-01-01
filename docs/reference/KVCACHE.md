@@ -4,7 +4,12 @@ owns: KV cache ABI, policy notes, quantization path, and long-context considerat
 ---
 # KV Cache — Architecture, Capacity, and Accuracy Report
 
-_Status: K1 dense per-token/per-head INT8 K/V is implemented, but support is
+> **Reading the campaign results.** The August 2026 status and the K1
+> comparisons below describe those builds. Historical KL and top-1 limits
+> do not decide support or promotion. Use [current checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+> for new arithmetic. File hashes identify evidence, not eligibility.
+
+_August 2026: K1 dense per-token/per-head INT8 K/V is implemented, but support is
 model- and runtime-gated. Qwen3.6 W4-PARO still fails its final 128K/16 quality
 gate, and dense Qwen3.6-27B pure FP32-scale INT8 fails the complete 512/8 suite.
 The exact Qwen3.8-27B `Q4_K_M` file is a measured quality exception. Its pure
@@ -1049,7 +1054,10 @@ spans:   KVLiveSpans(storage_dtype=int8_per_token_head)
   matched-context, memory/no-shadow, and broader natural-task gates before
   default or support status changes.
 
-### Required gates for any replacement
+### Checks for the K1 256K capacity target
+
+The shapes and memory budget below belong to this target. They are not
+prerequisites for investigating other layouts or context sizes.
 
 1. Unit quantize/dequantize fixtures, zero-scale and page-boundary cases.
 2. Verify attention against the float64 operator reference.
@@ -1060,18 +1068,15 @@ spans:   KVLiveSpans(storage_dtype=int8_per_token_head)
 7. Performance measurement only after correctness; neutral speed is acceptable
    for a genuine capacity feature.
 
-### Active K1-CB campaign
+### August K1-CB campaign plan
 
-The approved next campaign is
-[`QWEN38-INT8-KV-CONTINUOUS.md`](../campaigns/QWEN38-INT8-KV-CONTINUOUS.md). It does not
-redo the scheduler: gfx1100 short mirrored c1->c4 SSE already passes live
-admission/reclaim. It closes the remaining compact path in this order:
+The [K1-CB campaign](../campaigns/QWEN38-INT8-KV-CONTINUOUS.md) started
+from the gfx1100 short mirrored c1->c4 SSE admission/reclaim result. Its
+original sequence was:
 
-1. `IKV-C0` (**completed**): current origin is integrated; demand-driven
-   full-file SHA-256 binds support to artifact/backend/target/quant/layout/scale
-   evidence, unknown/rejected contracts fall back to BF16, and server
-   capability surfaces expose the decision;
-2. `IKV-C1` (**next**): permit compact c>N through an honest serial c1-per-row
+1. `IKV-C0`: record the then-current file-specific support and fallback
+   decisions. For new work, check capabilities rather than file identity;
+2. `IKV-C1`: permit compact c>N through a serial c1-per-row
    fallback, including shifted block-table-aware no-mirror prefill;
 3. `IKV-C2`: add the true row-batched INT8 split-K producer/reducer;
 4. `IKV-C3/C4`: share/model prefill workspace and admit the complete memory
@@ -1086,10 +1091,17 @@ pointer-table/chunk-aware ABI is approved.
 
 ## Reproduction and evidence map
 
-### Current canonical commands
+### Reproduce the K1 comparisons
+
+The llama.cpp C++ harness, its Python driver and the GGUF bridge preserve
+legacy `accepted` and `rejected_correctness` readings. Exit zero means the
+comparison ran. The PARO and native GGUF scripts can instead exit nonzero on
+an old drift limit. Inspect the recorded reason: wrong teacher inputs,
+nonfinite logits and an unexpected BF16 mirror still invalidate the relevant
+claim. For current checks see [the K1 recipe](TESTING-RECIPES.md#verify-a-new-k1-change).
 
 ```bash
-# Final PARO matched-context 128K/16 gate
+# Historical PARO matched-context 128K/16 comparison
 HIP_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 PYTHONPATH=$PWD \
 python3 scripts/qwen35_paro_int8_kv_quality_sweep.py \
   --model ~/.cache/huggingface/hub/models--shisa-ai--Qwen3.6-35B-A3B-PARO-packed/snapshots/437eba06df05aad71a4dacdcaf3fff70ae1ee8a1 \
@@ -1128,7 +1140,7 @@ p = Path('/tmp/mixed-v1-4096.tokens')
 p.write_text('\n'.join(map(str, _fixed_mixed_prompt_tokens(4096))) + '\n')
 PY
 
-# Current mixed llama.cpp full-Q8 gate; use --candidate-cache-k/v for K/V-only
+# Mixed llama.cpp full-Q8 diagnostic; use --candidate-cache-k/v for K/V-only
 HIP_VISIBLE_DEVICES=0 python3 scripts/llamacpp_kv_matched_context.py \
   --model /models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   --prompt-token-file /tmp/mixed-v1-4096.tokens \
@@ -1137,7 +1149,7 @@ HIP_VISIBLE_DEVICES=0 python3 scripts/llamacpp_kv_matched_context.py \
   --reference-cache f16 --candidate-cache q8_0 --flash-attn \
   --json /tmp/llamacpp-mixed-q8-vs-f16-4k16.json
 
-# Current pure native hipEngine per-head INT8 mixed gate, no BF16 mirror
+# Native hipEngine per-head INT8 mixed diagnostic, no BF16 mirror
 HIP_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 \
 HIPENGINE_GGUF_DECODE_REPACK=1 \
 HIPENGINE_GGUF_INT8_KV_ALLOW_UNVERIFIED_LONG=1 \
@@ -1176,13 +1188,13 @@ python3 scripts/qwen35_paro_kv_functional_mc.py \
 
 ### Clean native GGUF tail-four closure
 
-The current committed GGUF-only gate at `c971262f` uses therock HIP 7.15 and
-keeps `tail4_hadamard_group32` explicit. The fixed layout preserves BF16 K/V on
+The GGUF-only comparison at `c971262f` used therock HIP 7.15 and
+kept `tail4_hadamard_group32` explicit. The fixed layout preserves BF16 K/V on
 full-attention model layers `3,7,11,15,19,23` and stores layers `27,31,35,39`
 as normalized Hadamard-group32 INT8 K/V with FP16 scales.
 
-Quality is not the blocker. All 11 committed natural/category/heldout prompts
-pass at 512/8 (max KL `0.007455`, top-1 100%) and 4K/16 (mean/max KL
+All 11 committed natural/category/heldout prompts met the old drift limits
+at 512/8 (max KL `0.007455`, top-1 100%) and 4K/16 (mean/max KL
 `0.0001369/0.009926`, aggregate top-1 `99.47%`, minimum prompt `94.12%`). The
 bounded `mixed_v1` 128K/16 row also passes (max KL `5.19e-5`, top-1 100%).
 Every layout audit finds six BF16 and four INT8 layers with zero persistent
@@ -1201,9 +1213,9 @@ At 128K, persistent K/V falls from `2,689,597,440` to `2,185,297,920` bytes
 Production mixed prefill allocates and frees `1,075,838,976` bytes, raising
 allocator high water from `24.168` to `24.700 GiB`; that byte count is exactly
 four BF16 full-attention layer caches, so the attribution is inferred as a
-four-layer prefill transient rather than a persistent shadow. Before repeating
-the gate, remove that transient and optimize the long-context group32 attention
-body. Do not make the layout a GGUF default from quality/storage alone.
+four-layer prefill transient rather than a persistent shadow. A rerun can test
+that attribution and the long-context group32 attention cost. The storage
+saving alone does not establish a default.
 
 ### Artifact index
 

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # ruff: noqa: E402
-"""Build and run the exact llama.cpp F16-vs-Q8_0 KV matched-context gate.
+"""Reproduce the llama.cpp F16-vs-Q8_0 matched-context KV comparison.
+
+The JSON status and passed fields reproduce historical drift limits. Exit zero
+means the comparison ran and the driver checked its structure, not promotion.
 
 The companion C++ harness uses llama.cpp's public C API, captures only the
 prompt-final and requested decode logits, and forces F16-reference tokens into

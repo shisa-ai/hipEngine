@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Assemble the fail-closed Qwen3.8 B2 input-F16 retention gate."""
+"""Reproduce the September 2026 Qwen3.8 B2 input-F16 retention decision.
+
+Eligibility and exit status reflect the historical campaign, including its
+logit limits. Neither authorizes a new default or rules out a retest.
+"""
 
 from __future__ import annotations
 

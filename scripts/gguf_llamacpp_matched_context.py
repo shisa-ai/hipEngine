@@ -4,7 +4,8 @@
 
 Both sides consume the same Q4_K_M GGUF model, repeated-token prompt, and
 llama.cpp-reference teacher tokens. The llama.cpp reference is a compact binary
-export from ``llamacpp_kv_matched_context.py``.
+export from ``llamacpp_kv_matched_context.py``. The JSON verdict reproduces
+historical drift limits; neither that verdict nor exit zero qualifies a route.
 """
 
 from __future__ import annotations
