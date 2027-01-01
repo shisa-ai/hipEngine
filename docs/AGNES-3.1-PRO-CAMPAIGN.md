@@ -19,11 +19,11 @@ Compare the [Agnes config](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro/blob/ma
 
 ## Conversion survey
 
-These are publisher descriptions, not comparable benchmarks. Pin revisions and inspect actual files before use. Disk totals, trunk sizes and device residency are different quantities.
+Technique reference only: we build our own GGUFs and do not download or run these, and llama.cpp is not a control for this campaign (lead decision, 2027-01-02). These are publisher descriptions, not comparable benchmarks. Disk totals, trunk sizes and device residency are different quantities.
 
 | Conversion | Technique worth testing | Role here |
 | --- | --- | --- |
-| [Me-Daniel GGUF](https://huggingface.co/Me-Daniel/Agnes-3.1-Pro-GGUF) | 67.4 GB trunk: IQ3_XXS gate/up with IQ4_XS edges, IQ4_NL down and separate 28.8 GB IQ4_NL table. 46.5 GB variant uses importance-weighted Q2_0 down, IQ2_S/IQ1_S gate/up and late down scaling. Joint rounding across passes may break sharing. | First stock llama.cpp control: 67G, b13186 or newer. Compare our own GGUF in both engines too. |
+| [Me-Daniel GGUF](https://huggingface.co/Me-Daniel/Agnes-3.1-Pro-GGUF) | 67.4 GB trunk: IQ3_XXS gate/up with IQ4_XS edges, IQ4_NL down and separate 28.8 GB IQ4_NL table. 46.5 GB variant uses importance-weighted Q2_0 down, IQ2_S/IQ1_S gate/up and late down scaling. Joint rounding across passes may break sharing. | Mixed low-bit gate/up layouts, if memory forces us below Q4_K. |
 | [sojufx NVFP4](https://huggingface.co/sojufx/Agnes-3.1-Pro-NVFP4) | Group-16 experts with matched gate/up outer scales, MXFP8 projections/shared/head, BF16 sensitive tensors, global-scale E4M3 table. Reports 129.1 GiB disk and 69.4 GiB resident after sharing. | First NVFP4 alternative. Study loop sharing and Agnes DFlash2; Spark throughput does not predict Radeon speed. |
 | [timbuksu FLARE](https://huggingface.co/timbuksu/Agnes-3.1-Pro-NVFP4-FLARE-src) | Pools activation statistics across all three uses for Hessian-based GPTQ, block-16 ordering, quadratic scale search and aligned fused scales. Reports 11.27 GiB saved by sharing. | Adapt pooled calibration to GGUF; verify equal outputs of the encoder for tied weights. |
 | [sakamakismile NVFP4](https://huggingface.co/sakamakismile/Agnes-3.1-Pro-NVFP4) | Expert-only W4A16, E4M3 block scales and FP32 projection scales. 193.68 GB including original 102.4 GB BF16 table. | Isolate expert loss. Do not copy the pinned-host-table deployment on unified memory. |
@@ -80,7 +80,7 @@ For both drafters, follow the [Agnes tap convention](https://huggingface.co/Dylu
 
 ## Execution checklist
 
-- [ ] Verify source and geometry, capture reference tensors and establish llama.cpp controls. Compare the same GGUF where supported; mark cross-quant comparisons separately.
+- [ ] Verify source and geometry, and capture reference tensors and outputs from the original BF16 model.
 - [ ] Validate text generation with BF16 KV, then sharing, calibration and PLE variants. Check both sides of the sparse attention transition and unrelated lengths. Verify long retrieval at early, middle and late positions and continued generation near capacity with both KV policies.
 - [ ] Check image preprocessing, patch positions, projected embeddings, OCR, document questions and multi-turn image history against the original processor and reference outputs.
 - [ ] Compare ordinary generation, native MTP if present and both DFlash2 drafters on identical prompts and sampling settings. Report paired gains and regressions by workload and context length, not just the overall mean. Verify logical layer taps and four-stream pooling, rejection rollback and image-conditioned continuation. Record accepted tokens per verification, draft prefill, verifier time and total wall time. Do not assume Flash-Next draft compatibility.
