@@ -68,7 +68,7 @@ def _trajectory(nll, argmax=None, salt="") -> gate.Trajectory:
                            row_sha256=[f"{salt}{i}" for i in range(len(nll))])
 
 
-def _evaluate(deltas_by_item, *, categories=None, repeats=1, retrieval=None,
+def _evaluate(deltas_by_item, *, categories=None, repeats=3, retrieval=None,
               reference_argmax=None, candidate_argmax=None, salts=None, extra=()):
     items, reference, candidate = [], {}, {}
     for index, (pid, deltas) in enumerate(deltas_by_item.items()):
@@ -175,6 +175,55 @@ def test_retrieval_needs_at_least_the_reference_count() -> None:
     assert more["checks"]["retrieval"] is True
 
 
+@pytest.mark.parametrize('count', [1, 2])
+def test_short_screens_cannot_claim_determinism(count):
+    result = _evaluate({'a': [0.]}, repeats=count)
+    assert result['checks']['determinism'] is None
+    assert result['status'] == 'screen' and result['passed'] is False
+    assert _evaluate({'a': [0.1]}, repeats=count)['status'] == 'failed'
+
+
+def test_repeat_coverage_is_not_vacuous():
+    items = [{'id': 'a', 'category': 'c', 'gold_ids': [0]}]
+    whole = {'a': _trajectory([1.])}
+    for runs in ([whole, {}, whole], [whole, whole, {'a': _trajectory([])}]):
+        with pytest.raises(gate.GateError, match='coverage'):
+            gate.evaluate(items, retrieval_spans={}, reference=whole, candidate_repeats=runs)
+    limited = gate.evaluate(items, retrieval_spans={}, reference=whole, candidate_repeats=[whole]*3, limited=True)
+    assert limited['status'] == 'screen' and limited['passed'] is False
+
+
+@pytest.mark.parametrize('nemo', [False, True])
+@pytest.mark.parametrize(('args', 'status', 'code'), [
+    ([], 'passed', 0), (['--limit', '1'], 'screen', 3),
+    (['--repeats', '1'], 'screen', 3), (['--repeats', '2'], 'screen', 3),
+])
+def test_quality_runners_report_screen_separately(monkeypatch, tmp_path, nemo, args, status, code):
+    import json
+    from scripts import nemochonk_quality_gate
+
+    runner = nemochonk_quality_gate if nemo else gate
+    items = [{'id': 'a', 'category': 'general', 'gold_ids': [0]}]
+    ref = {'a': _trajectory([1.0])}
+    workers = []
+
+    def fake_arm(worker, options, *data):
+        workers.append(worker)
+        if worker is runner._reference_arm:
+            return {'manifest_sha256': 'strict'}, items, {}, ref
+        assert data == (items,)
+        result = ({'manifest_sha256': 'candidate'}, [ref] * options.repeats)
+        return (*result, [{'task': 'tools', 'passed': True}]) if nemo else result
+
+    monkeypatch.setattr(runner, 'isolated_arm', fake_arm)
+    monkeypatch.setattr(runner, '_git', lambda *args: '')
+    path = tmp_path / 'result.json'
+    assert runner.main(['--model', 'fake', '--output', str(path), *args]) == code
+    assert workers == [runner._reference_arm, runner._candidate_arm]
+    report = json.loads(path.read_text())
+    assert report['status'] == status and report['passed'] is (code == 0)
+
+
 def test_repeats_must_be_bit_identical() -> None:
     assert _evaluate({"a": [0.0]}, repeats=3)["checks"]["determinism"] is True
     verdict = _evaluate({"a": [0.0]}, repeats=3, salts={2: "x"})
@@ -187,9 +236,9 @@ def test_repeats_leave_out_the_extra_texts() -> None:
              {"id": "b", "category": "c", "gold_ids": [0], "extra": True}]
     assert [item["id"] for item in gate.repeated_items(items)] == ["a"]
     whole = {"a": _trajectory([1.0]), "b": _trajectory([1.0])}
-    verdict = gate.evaluate(items, retrieval_spans={}, reference=whole, candidate_repeats=[whole, {"a": whole["a"]}])
+    verdict = gate.evaluate(items, retrieval_spans={}, reference=whole, candidate_repeats=[whole, {"a": whole["a"]}, {"a": whole["a"]}])
     assert verdict["checks"]["determinism"] is True
-    assert verdict["determinism"] == {"repeats": 2, "texts": 1, "mismatches": []}
+    assert verdict["determinism"] == {"repeats": 3, "texts": 1, "mismatches": []}
     assert verdict["categories"]["c"]["texts"] == 2
 
 

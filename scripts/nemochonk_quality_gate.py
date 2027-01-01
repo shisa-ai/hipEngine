@@ -26,6 +26,8 @@ if str(ROOT) not in sys.path:
 from scripts.quality_gate import (  # noqa: E402
     DEFAULT_GOLD,
     DEFAULT_RETRIEVAL,
+    EXIT_STATUS,
+    MIN_REPEATS,
     GateError,
     _close,
     _git,
@@ -34,14 +36,14 @@ from scripts.quality_gate import (  # noqa: E402
     change_lines,
     encode_items,
     evaluate,
+    isolated_arm,
     load_gold,
     load_retrieval,
     repeated_items,
-    run_arm,
 )
 
 KIND = "hipengine_nemochonk_quality_gate"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class _LogitsResult:
@@ -326,14 +328,7 @@ def _structured_tool_probes(generator: Any) -> list[dict[str, Any]]:
     return results
 
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    gold = load_gold(*args.gold)
-    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)
-    if args.limit is not None:
-        gold = gold[: args.limit]
-        retrieval = retrieval[: args.limit]
-    started = time.time()
-
+def _reference_arm(args, gold, retrieval):
     reference_generator, reference_identity = _build_generator(
         args.model,
         backend=args.backend,
@@ -346,10 +341,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         reference_runs = _run_quality_arm(
             reference_generator, items, label="strict", repeats=1
         )
-        structured_probes = _structured_tool_probes(reference_generator)
+        return reference_identity, items, spans, reference_runs[0]
     finally:
         _close(reference_generator)
 
+
+def _candidate_arm(args, items):
     candidate_generator, candidate_identity = _build_generator(
         args.model,
         backend=args.backend,
@@ -361,18 +358,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         candidate_runs = _run_quality_arm(
             candidate_generator, items, label="default", repeats=args.repeats
         )
+        return candidate_identity, candidate_runs, _structured_tool_probes(candidate_generator)
     finally:
         _close(candidate_generator)
 
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    gold = load_gold(*args.gold)[:args.limit]
+    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)[:args.limit]
+    started = time.time()
+    reference_identity, items, spans, reference = isolated_arm(_reference_arm, args, gold, retrieval)
+    candidate_identity, candidate_runs, structured_probes = isolated_arm(_candidate_arm, args, items)
     verdict = evaluate(
         items,
         retrieval_spans=spans,
         candidate_repeats=candidate_runs,
-        reference=reference_runs[0],
+        reference=reference,
+        limited=args.limit is not None,
     )
     structured_ok = all(probe["passed"] for probe in structured_probes)
     verdict["checks"]["structured_output_tool_schema"] = structured_ok
-    verdict["passed"] = all(verdict["checks"].values())
+    if not structured_ok:
+        verdict.update(passed=False, status='failed')
     verdict["structured_output_tool_schema"] = {
         "coverage": "supported request/render probes and named refusal probe",
         "all_passed": structured_ok,
@@ -420,11 +427,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gold", type=Path, nargs="+", default=DEFAULT_GOLD)
     parser.add_argument("--retrieval", type=Path, default=DEFAULT_RETRIEVAL)
     parser.add_argument("--no-retrieval", action="store_true")
-    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--repeats", type=int, default=MIN_REPEATS,
+                        help="candidate repeats (default: 3; fewer only screen, exit 3 if clean)")
     parser.add_argument("--max-sequence-length", type=int, default=20480)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error('--limit must be at least 1')
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
     return args
@@ -441,12 +451,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
+    labels = {True: 'ok', False: 'FAIL', None: 'not established'}
     checks = ", ".join(
-        f"{name}={'ok' if ok else 'FAIL'}"
+        f"{name}={labels[ok]}"
         for name, ok in report["checks"].items()
     )
     print(
-        f"{'PASS' if report['passed'] else 'FAIL'}: "
+        f"{report['status'].upper()}: "
         f"ΔNLL {report['delta_nll_mean']:+.5f} nats/token over "
         f"{report['gold_tokens']} tokens "
         f"(ppl x{report['perplexity_ratio']:.4f}); {checks}"
@@ -464,7 +475,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"  {probe['task']}: {status} ({detail})")
     if args.limit is not None:
         print("  note: --limit run; not a gate result")
-    return 0 if report["passed"] else 1
+    return EXIT_STATUS[report['status']]
 
 
 if __name__ == "__main__":

@@ -178,8 +178,11 @@ checks. It teacher-forces both profiles through the gold answers in
 `benchmarks/prompts/quality-gate-gold-v1.jsonl`,
 `quality-gate-mixed-extra-v1.jsonl` and
 `quality-gate-general-extra-v1.jsonl` (hand-written answers, so neither arm's own
-output defines the gold) and the long retrieval suite, then applies the limits above. Exit status 0 is a
-pass. A `--limit` run is a harness smoke test, not a gate result. Ownership and
+output defines the gold) and the long retrieval suite. Both this runner and
+`scripts/nemochonk_quality_gate.py` spawn a fresh process per arm and share
+the encoded inputs. Exit 0 means the checks run passed, 1 a failure and 2 a
+usage or capability error. `--limit` or fewer than three repeats yields a
+screen (exit 3 if otherwise clean, `passed: false`). Ownership and
 the rest of the task battery are not covered by the tool; the report lists them
 under `not_covered`. [`scripts/model_evals.py`](../scripts/model_evals.py) is the
 clearing command for the battery's tool calls, code, math and instructions,

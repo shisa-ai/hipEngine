@@ -47,18 +47,21 @@ Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
         --model /models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL \\
         --output /tmp/qwen4-35b-quality-gate.json
 
-Exit status: 0 pass, 1 fail, 2 usage or capability error.
+Exit status: 0 pass, 1 fail, 2 usage or capability error, 3 incomplete screen.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import multiprocessing
 import platform
 from pathlib import Path
 import subprocess
@@ -74,7 +77,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 KIND = "hipengine_model_quality_gate"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+MIN_REPEATS = 3
+EXIT_STATUS = {"passed": 0, "failed": 1, "screen": 3}
 DEFAULT_GOLD = tuple(ROOT / "benchmarks" / "prompts" / f"quality-gate-{name}.jsonl"
                      for name in ("gold-v1", "mixed-extra-v1", "general-extra-v1"))
 DEFAULT_RETRIEVAL = ROOT / "benchmarks" / "prompts" / "qwen4exp-long-retrieval-v1.jsonl"
@@ -255,7 +260,7 @@ def read_change(mean: float, margin: float | None, limit: float) -> str:
 
 def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str, Any],
              candidate_repeats: Sequence[Mapping[str, Trajectory]],
-             reference: Mapping[str, Trajectory]) -> dict[str, Any]:
+             reference: Mapping[str, Trajectory], limited: bool = False) -> dict[str, Any]:
     """Compare the candidate's first repeat with the reference on every item.
 
     ``items`` carry ``id``, ``category``, ``gold_ids`` and optionally ``extra``. The verdict follows
@@ -265,6 +270,17 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
     if not candidate_repeats:
         raise GateError("no candidate run")
     candidate = candidate_repeats[0]
+    lengths = {str(item['id']): len(item['gold_ids']) for item in items}
+    required = {str(item['id']) for item in items if not item.get('extra')}
+    if not required or len(lengths) != len(items) or not all(lengths.values()):
+        raise GateError('invalid item coverage: need unique IDs and nonempty gold and repeat sets')
+    for index, run in enumerate((reference, *candidate_repeats)):
+        expected = lengths.keys() if index < 2 else required
+        if not expected <= run.keys() <= lengths.keys():
+            raise GateError(f'arm {index}: incomplete or unexpected item coverage')
+        for pid, t in run.items():
+            if not (len(t.nll) == len(t.argmax) == len(t.row_sha256) == lengths[pid]):
+                raise GateError(f'arm {index}, {pid}: incomplete token coverage')
     per_item = []
     by_category: dict[str, list[tuple[float, int, bool]]] = {}  # Mean, tokens and extra of each text.
     agree = rows = 0
@@ -272,8 +288,6 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
     for item in items:
         pid = str(item["id"])
         ref, cand = reference[pid], candidate[pid]
-        if len(ref.nll) != len(cand.nll):
-            raise GateError(f"{pid}: arms scored different token counts")
         delta = [c - r for c, r in zip(cand.nll, ref.nll)]
         by_category.setdefault(str(item["category"]), []).append((_mean(delta), len(delta), bool(item.get("extra"))))
         agree += sum(int(a == b) for a, b in zip(ref.argmax, cand.argmax))
@@ -342,11 +356,17 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "gold_nll_mean": mean_delta <= MAX_MEAN_DELTA_NLL,
         "gold_nll_categories": not failing_categories,
         "retrieval": retrieval["candidate_correct"] >= retrieval["reference_correct"],
-        "determinism": not mismatched,
+        "determinism": False if mismatched else (True if len(candidate_repeats) >= MIN_REPEATS else None),
         "finite": finite,
     }
+    status = 'passed'
+    if any(value is False for value in checks.values()):
+        status = 'failed'
+    elif limited or checks['determinism'] is None:
+        status = 'screen'
     return {
-        "passed": all(checks.values()),
+        "status": status,
+        "passed": status == 'passed',
         "checks": checks,
         "limits": {"mean_delta_nll_max": MAX_MEAN_DELTA_NLL,
                    "category_delta_nll_max": MAX_CATEGORY_DELTA_NLL},
@@ -357,7 +377,7 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "categories": details,
         "failing_categories": failing_categories,
         "retrieval": retrieval,
-        "determinism": {"repeats": len(candidate_repeats), "texts": len(candidate_repeats[-1]), "mismatches": mismatched},
+        "determinism": {"repeats": len(candidate_repeats), "texts": len(required), "mismatches": mismatched},
         "gold_tokens": rows,
         "diagnostics": {"top1_agreement": agree / rows if rows else None},
         "position_buckets": position_summary["buckets"],
@@ -615,23 +635,28 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    gold = load_gold(*args.gold)
-    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)
-    if args.limit is not None:
-        gold = gold[: args.limit]
-        retrieval = retrieval[: args.limit]
-    started = time.time()
+def isolated_arm(worker: Callable[..., Any], *args: Any) -> Any:
+    """Do not inherit HIP state or leak a binder's settings into the next arm."""
+    try:
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn')) as pool:
+            return pool.submit(worker, *args).result()
+    except BrokenProcessPool as exc:
+        raise GateError(f'{worker.__name__} exited without a complete capture') from exc
 
+
+def _reference_arm(args, gold, retrieval):
     generator, reference_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.reference,
         max_sequence_length=args.max_sequence_length)
     try:
         items, spans = encode_items(generator, gold, retrieval)
         reference = run_arm(generator, items, label=args.reference)
+        return reference_identity, items, spans, reference
     finally:
         _close(generator)
 
+
+def _candidate_arm(args, items):
     generator, candidate_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.candidate,
         max_sequence_length=args.max_sequence_length, kv_storage=args.candidate_kv_storage)
@@ -640,11 +665,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
             for index in range(args.repeats)
         ]
+        return candidate_identity, candidate_repeats
     finally:
         _close(generator)
 
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    gold = load_gold(*args.gold)[:args.limit]
+    retrieval = [] if args.no_retrieval else load_retrieval(args.retrieval)[:args.limit]
+    started = time.time()
+    reference_identity, items, spans, reference = isolated_arm(_reference_arm, args, gold, retrieval)
+    candidate_identity, candidate_repeats = isolated_arm(_candidate_arm, args, items)
     verdict = evaluate(items, retrieval_spans=spans, candidate_repeats=candidate_repeats,
-                       reference=reference)
+                       reference=reference, limited=args.limit is not None)
     return {
         "kind": KIND,
         "schema_version": SCHEMA_VERSION,
@@ -686,12 +719,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-retrieval", action="store_true",
                         help="skip the long retrieval suite (models without long context)")
     parser.add_argument("--repeats", type=int, default=3,
-                        help="candidate repeats for the determinism check (default: 3)")
+                        help="candidate repeats (default: 3; fewer only screen, exit 3 if clean)")
     parser.add_argument("--max-sequence-length", type=int, default=20480)
     parser.add_argument("--limit", type=int, default=None,
                         help="first N items of each corpus (smoke runs; not a gate result)")
     parser.add_argument("--output", type=Path, default=None, help="write the JSON report here")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error('--limit must be at least 1')
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
     return args
@@ -719,8 +754,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
-    checks = ", ".join(f"{name}={'ok' if ok else 'FAIL'}" for name, ok in report["checks"].items())
-    print(f"{'PASS' if report['passed'] else 'FAIL'}: ΔNLL {report['delta_nll_mean']:+.5f} "
+    labels = {True: 'ok', False: 'FAIL', None: 'not established'}
+    checks = ", ".join(f"{name}={labels[ok]}" for name, ok in report["checks"].items())
+    print(f"{report['status'].upper()}: ΔNLL {report['delta_nll_mean']:+.5f} "
           f"nats/token over {report['gold_tokens']} tokens "
           f"(ppl x{report['perplexity_ratio']:.4f}); {checks}")
     print("\n".join(change_lines(report)))
@@ -738,7 +774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("  note: candidate and reference resolved to the same plan")
     if args.limit is not None:
         print("  note: --limit run; not a gate result")
-    return 0 if report["passed"] else 1
+    return EXIT_STATUS[report['status']]
 
 
 if __name__ == "__main__":
