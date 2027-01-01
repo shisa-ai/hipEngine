@@ -186,6 +186,13 @@ def margin_report(
     }
 
 
+def drift_screen(baseline_logits: np.ndarray, candidate_logits: np.ndarray) -> dict[str, Any]:
+    """For diagnostic consumers, distinguish a valid comparison from a quality pass."""
+    result = evaluate(baseline_logits, candidate_logits)
+    result['capture_valid'] = result.pop('passed')
+    return result
+
+
 def evaluate(baseline_logits: np.ndarray, candidate_logits: np.ndarray, *,
              exact: bool = False) -> dict[str, Any]:
     """Compare a candidate chain against the frozen baseline and judge it."""

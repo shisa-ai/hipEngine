@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
-"""Promotion packet for the Gemma 4 WMMA prefill candidates under section 2.11.
+"""Diagnostic packet for Gemma 4 WMMA prefill candidates.
 
-The 2026-10-07 lead decision scopes the production KL envelope to rows whose
-expert routing is identical between the strict and candidate arms: on those
-rows the unchanged 2026-08-16 bars measure whether the arithmetic is close,
-while routing-flip rows are excluded and reported. This script runs the
-18-case canonical/heldout packet end to end under that envelope:
+The canonical and held-out cases check repeatability, unrelated-request
+isolation and task answers. A complete screen exits 3, a failed control 1.
+The old section 2.11 comparisons cannot qualify or reject a production route:
 
 * the strict arm teachers every case and the candidate replays the same
   forced chain (identical structure to `scripts/gemma4_production_quality.py`);
 * both arms' per-layer residual states are captured on every decode step and
   routed through the CPU router oracle, so each row is classified
   routing-identical or flipped;
-* the binding bars are the unchanged August numbers over routing-identical
-  rows (mean 1e-3, p95 5e-3, p99 2e-2, max 5e-2, top-1 99% global / 97% per
-  category), with flipped rows reported by rate and worst KL;
-* the flip-rate review floors (10% per case, 5% per packet) flag rather than
-  fail;
+* report drift across decode rows and routing flips separately;
 * task non-inferiority, three-run repeats and unrelated-request isolation are
   checked exactly as the production packet checks them.
 
@@ -54,7 +48,7 @@ _CANDIDATE_KINDS = ("wmma", "flash_shallow", "router")
 # takes the tile schedule the tree ran before the tier landed.
 ROUTER_STRICT_MIN_TOKENS = 1 << 30
 
-# The binding bars, per EXECUTION-PROFILES section 2.11 (2026-10-07 lead decision):
+# Historical section 2.11 diagnostics (2026-10-07):
 # robust statistics over all rows plus a bounded flip-damage budget.
 MEDIAN_KL = 1e-3
 P90_KL = 2e-2
@@ -84,7 +78,7 @@ def routing_identical(strict_captures, candidate_captures, reader, num_layers: i
 
 
 def verdict(strict_rows, candidate_rows, kls_all, *, scope: bool) -> dict:
-    """Section 2.11 binding verdict: robust statistics plus the damage budget.
+    """Reproduce the historical robust statistics and damage budget.
 
     ``strict_rows``/``candidate_rows`` are the case's full row sets (the
     statistics are over all rows); ``kls_all`` are their per-row KLs, so the
@@ -92,6 +86,9 @@ def verdict(strict_rows, candidate_rows, kls_all, *, scope: bool) -> dict:
     """
 
     kls = np.asarray(kls_all, dtype=np.float64)
+    if (not kls.size or kls.shape != (len(strict_rows),) or np.shape(strict_rows) != np.shape(candidate_rows)
+            or not all(np.isfinite(a).all() for a in (kls, strict_rows, candidate_rows))):
+        raise ValueError('expected paired finite decode rows and KL values')
     top1 = float(np.mean([
         int(np.argmax(b)) == int(np.argmax(c))
         for b, c in zip(strict_rows, candidate_rows)]))
@@ -116,9 +113,12 @@ def verdict(strict_rows, candidate_rows, kls_all, *, scope: bool) -> dict:
         "top1_rate": top1,
         "thresholds": {"kl_median": MEDIAN_KL, "kl_p90": P90_KL,
                         "flip_damage_rate": damage_bar, "top1_rate": top1_bar},
-        "failed": failed,
-        "passed": not failed,
+        "legacy_failures": failed,
     }
+
+
+def packet_status(cases):
+    return 'screen' if cases and all(case['passed'] for case in cases) else 'failed'
 
 
 class RouterThresholdArm:
@@ -183,8 +183,8 @@ def main() -> int:
                              "the split policy's 1024 keys; candidate: the shipped "
                              "value)")
     args = parser.parse_args(argv := None)
-    if args.rows < 1:
-        parser.error("rows must be positive")
+    if args.rows < 2:
+        parser.error("need a prefill row and at least one decode row")
     depths = tuple(int(depth) for depth in args.depths.split(","))
     if not depths or min(depths) < 1:
         parser.error("depths must be positive")
@@ -238,11 +238,10 @@ def main() -> int:
 
     num_layers = 30
     report = {
-        "kind": "gemma4_wmma_promotion_packet",
+        "kind": "gemma4_wmma_screen",
         "performance_claim": False,
-        "created": "2026-10-07",
-        "envelope": "EXECUTION-PROFILES section 2.11: unchanged 2026-08-16 bars over "
-                    "routing-identical rows; routing-flip rows excluded and reported",
+        "promotion_eligible": False,
+        "envelope": "Historical section 2.11 on all decode rows; routing flips reported separately",
         "bars": {"kl_median": MEDIAN_KL, "kl_p90": P90_KL,
                   "damage_line_kl": DAMAGE_LINE_KL,
                   "flip_damage_rate_global": DAMAGE_RATE_GLOBAL,
@@ -278,6 +277,8 @@ def main() -> int:
                 logits = np.asarray(runner.forward(ids), dtype=np.float32).reshape(-1).copy()
                 own_chain, logits_rows, step_captures = [], [], []
                 for step in range(args.rows):
+                    if not logits.size or not np.isfinite(logits).all():
+                        raise ValueError(f'{name}: empty or nonfinite logits at row {step}')
                     logits_rows.append(logits)
                     token = (int(forced_chain[step]) if forced_chain is not None
                              else int(np.argmax(logits)))
@@ -308,9 +309,7 @@ def main() -> int:
             from scripts.gemma4_teacher_forced_gate import row_kl_divergence
             kls = np.array([row_kl_divergence(b, c)
                             for b, c in zip(strict_logits[1:], candidate_logits[1:])])
-            # Section 2.11 binds globally and per category; per-case robust
-            # statistics are recorded as diagnostics, and a case's pass is its
-            # binding controls -- tasks, repeatability, isolation.
+            # Historical drift diagnostics are separate from the case controls.
             case_diagnostic = verdict(strict_logits[1:], candidate_logits[1:], kls, scope=False)
             flip_rate = float(flipped.mean()) if flipped.size else 0.0
 
@@ -395,21 +394,17 @@ def main() -> int:
             k = np.concatenate([p[2] for p in triples])
             report["category_section_211"][cat] = verdict(b, c, k, scope=True)
         report["elapsed_s"] = time.monotonic() - started
-        report["passed"] = (all(r["passed"] for r in report["cases"])
-                            and report["global_section_211"]["passed"]
-                            and all(v["passed"] for v in report["category_section_211"].values())
-                            and all(r["task"]["noninferior"] for r in report["cases"]))
-        report["promotion_eligible"] = report["passed"]
+        report['status'] = packet_status(report['cases'])
         (args.directory / "report.json").write_text(
             json.dumps(report, indent=2, allow_nan=False) + "\n")
-        print(f"packet_passed={report['passed']} "
+        print(f"status={report['status']} "
               f"global_median={report['global_section_211']['kl_median']:.3e} "
               f"global_p90={report['global_section_211']['kl_p90']:.3e} "
               f"global_damage={report['global_section_211']['flip_damage_rate']:.4f} "
               f"global_top1={report['global_section_211']['top1_rate']:.4f} "
               f"routing_flip_rate_diag={report['global_routing_flip_rate_diagnostic']:.3f} "
               f"promotion_eligible={report['promotion_eligible']}", flush=True)
-        return 0 if report["passed"] else 1
+        return 3 if report['status'] == 'screen' else 1
     finally:
         if router_arm is not None:
             router_arm.restore()

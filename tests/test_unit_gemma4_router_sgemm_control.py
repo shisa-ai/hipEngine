@@ -77,6 +77,19 @@ def test_a_raising_capture_still_restores_the_threshold():
     assert gemma4_router._ROUTER_SGEMM_MIN_TOKENS == baseline
 
 
+def test_wmma_drift_is_not_a_promotion_verdict():
+    import numpy as np
+
+    ref = np.array([[100., 0.]])
+    drift = packet.verdict(ref, ref[:, ::-1], [100.], scope=False)
+    assert 'top1_rate' in drift['legacy_failures'] and 'passed' not in drift
+    with pytest.raises(ValueError, match='finite'):
+        packet.verdict(ref, ref, [np.inf], scope=True)
+    assert packet.packet_status([{'passed': True}]) == 'screen'
+    assert packet.packet_status([{'passed': False}]) == 'failed'
+    assert packet.packet_status([]) == 'failed'
+
+
 def test_the_router_projection_reads_no_environment():
     # The retired lever's name is deliberately not spelled in this file:
     # scripts/check_envs_docs.py treats every `HIPENGINE_*` literal under

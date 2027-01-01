@@ -114,8 +114,8 @@ _needs = pytest.mark.skipif(
 # 3729 14.93), while llama.cpp and the split-projection MMQ route put 3729 above
 # 623 (14.97 against 15.11). This pin is the oracle's arithmetic requirement, not
 # a way past the default path: the default route is exercised by the other nodes
-# here and by ``scripts/gemma4_generated_history_gate.py``, whose production==strict
-# screen the split-MMQ route fails (mean KL 5.8e-3 against a 1e-3 bar).
+# here and by ``scripts/gemma4_generated_history_gate.py``. Split-MMQ measured
+# mean KL 5.8e-3 on that screen; the old 1e-3 bar is diagnostic.
 _LLAMACPP_PARITY_ROUTE = ("HIPENGINE_GEMMA4_MOE_PREFILL", "mmq")
 
 
