@@ -16,7 +16,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 REGISTER_TILES_VARIANT = "f16_register_tiles_f32_out"
 CONVOLVE_VARIANT = "f16_register_tiles_convolve_f32_out"
-LEAST_ROWS = 96
+LEAST_ROWS = 40  # Below it the kernels that read each weight block once are faster. 64 tokens: 84 against 96 ms.
 WIDEST_REGISTER_K = 2560
 _P, _I = ctypes.c_void_p, ctypes.c_int
 

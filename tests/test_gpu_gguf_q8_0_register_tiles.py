@@ -54,8 +54,8 @@ def test_products_match_float64_at_every_kind_of_tile(device, k, m):
     x_ptr = device.put(x).ptr
     before = np.full((900 + 1, m), 7, np.float32)
     whole = None
-    # The last tile has 96, 97, 1, 33, 65 and 4 tokens.
-    for rows in (96, 97, 129, 161, 321, 900):
+    # The last tile has 40, 96, 97, 1, 33, 65 and 4 tokens.
+    for rows in (40, 96, 97, 129, 161, 321, 900):
         out = device.put(before)
         tiles.gguf_q8_0_register_tiles(x_ptr, w.ptr, out.ptr, rows, k, m, runtime=device.runtime)
         got = device.get(out, before)
@@ -64,7 +64,7 @@ def test_products_match_float64_at_every_kind_of_tile(device, k, m):
         assert error.max() < 4e-4, (rows, error.argmax())
         # A row does not depend on how many there are.
         whole = got if whole is None else whole
-        np.testing.assert_array_equal(got[:96], whole[:96])
+        np.testing.assert_array_equal(got[:40], whole[:40])
 
 
 @pytest.mark.parametrize("k,m", [(2048, 8192), (2560, 1024)])
@@ -79,7 +79,7 @@ def test_the_convolution_is_the_same_in_pieces_and_leaves_its_history(device, k,
     mixed = sum(line[i:i + 480] * taps.T[i] for i in range(4))
     expected = mixed / (1 + np.exp(-mixed))
     x_ptr, taps_ptr, kept = device.put(x).ptr, device.put(taps).ptr, []
-    for pieces in ((480,), (96, 384), (129, 131, 220), (258, 222)):
+    for pieces in ((480,), (40, 440), (96, 384), (129, 131, 220), (258, 222)):
         state, scratch = device.put(history), device.put(np.zeros((480, m), np.float32))
         out = device.put(np.full((481, m), 7, np.float32))
         first = 0
@@ -132,9 +132,9 @@ def test_padded_rows_give_the_same_bits(device, k, m):
 
 
 def test_other_shapes_are_refused():
-    assert tiles.supports(96, 2048, 8192) and not tiles.supports(95, 2048, 8192)
+    assert tiles.supports(40, 2048, 8192) and not tiles.supports(39, 2048, 8192)
     assert not tiles.supports(96, 2048, 256) and not tiles.supports(96, 2048, 8200) and not tiles.supports(96, 32, 512)
     with pytest.raises(ValueError, match="no register tiles"):
-        tiles.gguf_q8_0_register_tiles(1, 1, 1, 95, 2048, 8192)
+        tiles.gguf_q8_0_register_tiles(1, 1, 1, 39, 2048, 8192)
     with pytest.raises(ValueError, match="no register tiles"):
         tiles.gguf_q8_0_register_tiles_convolve(1, 1, 1, 1, 1, 1, 96, 4096, 2048)

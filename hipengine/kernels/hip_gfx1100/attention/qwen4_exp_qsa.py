@@ -489,10 +489,12 @@ def qwen4_exp_qsa_gate_context_strided_f32(
     """:func:`qwen4_exp_qsa_gate_context_f32` with the gate read from the q
     projection (``[row][head][2 * head_dim]``, gate second); optionally also
     writes the output's F16 image, with ``f16_pad`` unwritten values after
-    every ``f16_width``."""
+    every ``f16_width``, or only that, without ``output``."""
 
     if elements <= 0 or head_dim <= 0 or elements % head_dim:
         raise ValueError("elements must be a positive multiple of head_dim")
+    if head_dim % 4 or f16_width % 4 or f16_pad % 4:
+        raise ValueError("heads, rows and padding come in fours")
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
@@ -503,7 +505,7 @@ def qwen4_exp_qsa_gate_context_strided_f32(
         ctypes.c_int,
     )
     _check_launch(runtime, fn(
-        context_ptr, q_projected_ptr, output_ptr, output_f16_ptr or None,
+        context_ptr, q_projected_ptr, output_ptr or None, output_f16_ptr or None,
         elements, head_dim, f16_width, f16_pad, stream))
 
 

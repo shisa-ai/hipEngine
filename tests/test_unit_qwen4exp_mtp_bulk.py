@@ -214,7 +214,7 @@ def test_drafts_of_several_requests_share_one_prompt_workspace(monkeypatch):
     assert closed == [first]
 
 
-@pytest.mark.parametrize("rows,wide", [(95, False), (96, True), (512, True)])
+@pytest.mark.parametrize("rows,wide", [(39, False), (40, True), (512, True)])
 def test_a_long_tile_runs_in_the_kernels_of_the_target_s_prompts(monkeypatch, rows, wide):
     import contextlib
     from types import SimpleNamespace as NS

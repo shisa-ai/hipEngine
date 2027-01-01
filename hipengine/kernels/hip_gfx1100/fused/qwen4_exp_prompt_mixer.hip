@@ -1,4 +1,4 @@
-// The residual mixer of prompts, for 96 tokens and more: the write of a block's output with the norm of what results,
+// The residual mixer of prompts, for 40 tokens and more: the write of a block's output with the norm of what results,
 // the projection down to the low rank, and the projection up with the gated mean of the four streams.
 //
 // Ported from gufo 7906f0e (MIT License, Copyright (c) 2026 gufo contributors), src/families/qwen/qwen4exp_engine/rocm:

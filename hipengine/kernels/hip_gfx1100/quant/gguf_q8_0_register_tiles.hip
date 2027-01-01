@@ -1,4 +1,4 @@
-// Products of 96 rows and more with raw GGUF Q8_0 matrices, from FP16 rows to FP32, for prompts.
+// Products of 40 rows and more with raw GGUF Q8_0 matrices, from FP16 rows to FP32, for prompts.
 //
 // Ported from gufo 7906f0e (MIT License, Copyright (c) 2026 gufo contributors), src/families/qwen/qwen4exp_engine/rocm:
 // RegWGemmKernel of kernels_regw_gemm.hip.cpp with kernels_regw.hip.hpp and kernels_tile_order.hip.hpp,

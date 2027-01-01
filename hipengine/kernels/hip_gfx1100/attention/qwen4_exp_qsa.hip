@@ -346,15 +346,23 @@ __global__ void qsa_gate_context_strided_f32_kernel(
     int64_t head_dim,
     int64_t f16_width,
     int64_t f16_pad) {
-  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  typedef _Float16 half4 __attribute__((ext_vector_type(4)));
+  // Four neighbours per thread. Every length here is a multiple of four, and the counts of rows fit 32 bits.
+  const int64_t index = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
   if (index < elements) {
-    const int64_t head_row = index / head_dim;
+    const int64_t head_row = static_cast<uint32_t>(index >> 2) / static_cast<uint32_t>(head_dim >> 2);
     const int64_t dimension = index - head_row * head_dim;
-    const float gate = q_projected[head_row * 2 * head_dim + head_dim + dimension];
-    const float value = context[index] / (1.0f + __expf(-gate));
-    output[index] = value;
-    if (output_f16 != nullptr)
-      output_f16[index + (f16_pad != 0 ? index / f16_width * f16_pad : 0)] = static_cast<_Float16>(value);
+    const float4 gate = *reinterpret_cast<const float4*>(q_projected + head_row * 2 * head_dim + head_dim + dimension);
+    const float4 in = *reinterpret_cast<const float4*>(context + index);
+    const float4 value{in.x / (1.0f + __expf(-gate.x)), in.y / (1.0f + __expf(-gate.y)),
+                       in.z / (1.0f + __expf(-gate.z)), in.w / (1.0f + __expf(-gate.w))};
+    if (output != nullptr) *reinterpret_cast<float4*>(output + index) = value;
+    if (output_f16 != nullptr) {
+      const int64_t row = f16_pad != 0 ? static_cast<uint32_t>(index >> 2) / static_cast<uint32_t>(f16_width >> 2) : 0;
+      *reinterpret_cast<half4*>(output_f16 + index + row * f16_pad) =
+          half4{static_cast<_Float16>(value.x), static_cast<_Float16>(value.y), static_cast<_Float16>(value.z),
+                static_cast<_Float16>(value.w)};
+    }
   }
 }
 
@@ -3414,14 +3422,17 @@ extern "C" int hipengine_qwen4_exp_qsa_gate_context_strided_f32(
     int64_t f16_width,
     int64_t f16_pad,
     hipStream_t stream) {
-  if (!context || !q_projected || !output || elements <= 0 || head_dim <= 0 ||
-      elements % head_dim != 0 || f16_pad < 0 || (f16_pad != 0 && f16_width <= 0)) {
+  if (!context || !q_projected || (!output && !output_f16) || elements <= 0 || (elements >> 2) > UINT32_MAX ||
+      head_dim <= 0 || head_dim % 4 != 0 || elements % head_dim != 0 || f16_pad < 0 || f16_pad % 4 != 0 ||
+      (f16_pad != 0 && (f16_width <= 0 || f16_width % 4 != 0)) ||
+      ((reinterpret_cast<uintptr_t>(context) | reinterpret_cast<uintptr_t>(q_projected) |
+        reinterpret_cast<uintptr_t>(output)) & 15) != 0 || (reinterpret_cast<uintptr_t>(output_f16) & 7) != 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   constexpr int threads = 256;
   hipLaunchKernelGGL(
       qsa_gate_context_strided_f32_kernel,
-      dim3(static_cast<uint32_t>((elements + threads - 1) / threads)), dim3(threads),
+      dim3(static_cast<uint32_t>((elements / 4 + threads - 1) / threads)), dim3(threads),
       0, stream, static_cast<const float*>(context),
       static_cast<const float*>(q_projected), static_cast<float*>(output),
       static_cast<_Float16*>(output_f16), elements, head_dim, f16_width, f16_pad);

@@ -17,7 +17,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 SETTLE_VARIANT = "prompt_settle_codes"
 COMBINE_VARIANT, DOWN_VARIANT, UP_MEAN_VARIANT = "prompt_combine_codes", "prompt_down_codes", "prompt_up_mean_f16"
-LEAST_ROWS = 96
+LEAST_ROWS = 40
 NORM_PAD = 128  # Halves between the norm rows, beyond their width.
 _P, _I = ctypes.c_void_p, ctypes.c_int
 

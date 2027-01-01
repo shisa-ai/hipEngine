@@ -122,7 +122,7 @@ def test_a_row_does_not_depend_on_the_others(case):
     """Whole tiles, a last tile that is not full, and a few rows that another kernel takes."""
 
     full = case.run(MOST, "f32")
-    for rows in (96, 128, 129, 144, 145, 261, 1_024, 1_025):
+    for rows in (40, 65, 96, 128, 129, 144, 145, 261, 1_024, 1_025):
         some = case.run(rows, "f32")
         for name, values in some.items():
             np.testing.assert_array_equal(values, full[name][:rows], err_msg=f"{name}, {rows} rows")

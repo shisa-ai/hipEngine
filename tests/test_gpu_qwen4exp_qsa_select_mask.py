@@ -174,7 +174,7 @@ def test_strided_gate_matches_copied_gate_and_writes_its_f16_image():
         width = q_heads * head_dim
         padded = dev.put(np.full((rows, width + 64), 7, np.float16))
         qwen4_exp_qsa_gate_context_strided_f32(
-            ctx.ptr, qp.ptr, strided.ptr, zeros.size, head_dim,
+            ctx.ptr, qp.ptr, 0, zeros.size, head_dim,
             output_f16_ptr=padded.ptr, f16_width=width, f16_pad=64)
         # Without a gate buffer the split kernel still writes query and key.
         query2 = dev.put(zeros)

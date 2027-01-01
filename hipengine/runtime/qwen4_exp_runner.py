@@ -20,6 +20,7 @@ from typing import Any, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
+from hipengine.runtime.side_queue import SideQueue
 from hipengine.runtime.qwen4_exp_embedding import resolve_qwen4_embedding_kernel
 from hipengine.runtime.qwen4_exp_step_replay import (
     AR_CAPTURE, RECORDING, VERIFY_CAPTURE, StepReplay, overlap_next, recording_overlaps, verify_replay_plan,
@@ -261,6 +262,7 @@ from hipengine.kernels.hip_gfx1100.moe import qwen4_exp_router
 from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
+from hipengine.kernels.hip_gfx1100.moe import prompt_select
 from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     DENSE_F16_GEMM_VARIANT, DENSE_F16_PAIR_VARIANT, ROUTER_F16_GEMM_VARIANT,
 )
@@ -563,13 +565,16 @@ def _gdn_inputs_from_halves(
     if (convolve is None or gate is None or not is_registered(key) or heads % 8 or hidden % 64
             or any(w.spec.layout != LAYOUT_DENSE_F32 or w.spec.quant_key != "f32" for w in (alpha, beta))):
         return False
-    launch = {"x_stride": stride, "stream": stream, "runtime": runtime}
+    launch = {"x_stride": stride, "runtime": runtime}
+    with _beside(stream, runtime) as side:
+        gate(half, weights["attn_gate"].allocation("raw").tensor.ptr, scratch.gate.ptr, rows, hidden, core_width,
+             stream=side, **launch)
+        resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+            half, alpha.allocation().tensor.ptr, beta.allocation().tensor.ptr, scratch.alpha.ptr, scratch.beta.ptr, rows,
+            hidden, heads, stream=side, **launch)
     convolve(half, weights["attn_qkv"].allocation("raw").tensor.ptr, conv_weight_ptr, conv_state_ptr, scratch.qkv.ptr,
-             scratch.conv.ptr, rows, hidden, qkv_width, **launch)
-    gate(half, weights["attn_gate"].allocation("raw").tensor.ptr, scratch.gate.ptr, rows, hidden, core_width, **launch)
-    resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
-        half, alpha.allocation().tensor.ptr, beta.allocation().tensor.ptr, scratch.alpha.ptr, scratch.beta.ptr, rows,
-        hidden, heads, **launch)
+             scratch.conv.ptr, rows, hidden, qkv_width, stream=stream, **launch)
+    _join(stream)
     return True
 
 
@@ -4203,7 +4208,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
         qwen4_exp_qsa_gate_context_strided_f32(
             context_ptr,
             q_projected_ptr,
-            gated_ptr,
+            0 if gated_f16 and pad else gated_ptr,  # The tiles read the image and nothing else does.
             output_count * q_width,
             head_dim,
             output_f16_ptr=gated_f16,
@@ -8717,6 +8722,29 @@ def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, strea
     return True
 
 
+def _side_queue(runtime):
+    """The second queue of the runner whose prompt this is, or None."""
+    owner = _LOOM_PREFILL.get()
+    if owner is None or RECORDING.get():
+        return None
+    queue = getattr(owner, '_side_queue', None)
+    if queue is None:
+        queue = owner._side_queue = SideQueue(runtime)
+    return queue
+
+
+def _beside(stream, runtime):
+    """Where to launch what runs beside the launches that follow on ``stream`` until ``_join``. See ``SideQueue``."""
+    queue = _side_queue(runtime)
+    return contextlib.nullcontext(stream) if queue is None else queue.beside(stream)
+
+
+def _join(stream) -> None:
+    queue = getattr(_LOOM_PREFILL.get(), '_side_queue', None)
+    if queue is not None:
+        queue.join(stream)
+
+
 def _experts_from_halves(mixed_ptr, weights, scratch, *, rows, hidden, ffn, experts, top_k, stream, runtime):
     """A long piece's expert block, from the FP16 image of its input to what the residual write sums, or None.
 
@@ -8726,11 +8754,12 @@ def _experts_from_halves(mixed_ptr, weights, scratch, *, rows, hidden, ffn, expe
     half, stride = lookup_f16_rows(mixed_ptr, rows, hidden)
     router, scalar = weights["router"], weights["shared_gate_weight"]
     backend = str(router.backend)
-    keys = [KernelKey(backend, "router_logits", "f32", ROUTER_F16_GEMM_VARIANT), KernelKey(backend, "router_select", "fp32"),
+    keys = [KernelKey(backend, "router_logits", "f32", ROUTER_F16_GEMM_VARIANT), KernelKey(backend, "router_select", "fp32", prompt_select.SELECT_VARIANT),
             KernelKey(backend, "dense_gemv", "f32", DENSE_F16_GEMM_VARIANT)]
     shared = [_register_tiles(weights[slot], "linear", register_tiles.REGISTER_TILES_VARIANT, rows, hidden, ffn)
               for slot in ("shared_gate", "shared_up")]
     if (not half or stride != hidden + ROW_PAD or top_k != qwen4_exp_prompt_mixer.EXPERTS_USED or None in shared
+            or (experts, top_k) != (prompt_select.EXPERTS, prompt_select.TOP_K)
             or any(w.spec.layout != LAYOUT_DENSE_F32 or w.spec.quant_key != "f32" for w in (router, scalar))
             or not all(map(is_registered, keys))):
         return None
@@ -8741,16 +8770,19 @@ def _experts_from_halves(mixed_ptr, weights, scratch, *, rows, hidden, ffn, expe
         resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant) for key in keys)
     launch = {"stream": stream, "runtime": runtime}
     # Both products find the image by the address of the FP32 rows.
+    with _beside(stream, runtime) as side:
+        beside = {"stream": side, "runtime": runtime}
+        for tiles, slot, out in zip(shared, ("shared_gate", "shared_up"), (scratch.shared_gate, scratch.shared_up), strict=True):
+            tiles(half, weights[slot].allocation("raw").tensor.ptr, out.ptr, rows, hidden, ffn, x_stride=stride, **beside)
+        qwen4_exp_silu_mul_f32(scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr, rows * ffn,
+                               **beside)
+        product(mixed_ptr, scalar.allocation("raw").tensor.ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1, **beside)
+        _prefill_projection(weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr, rows, ffn,
+                            hidden, activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32, **beside)
     logits(mixed_ptr, router.allocation("raw").tensor.ptr, scratch.router_logits.ptr, rows, hidden, experts, **launch)
-    select(scratch.router_logits.ptr, scratch.selected.ptr, scratch.routing.ptr, rows, experts, experts, top_k, **launch)
+    select(scratch.router_logits.ptr, scratch.selected.ptr, scratch.routing.ptr, tokens=rows, **launch)
     routed(half, stream=stream)
-    for tiles, slot, out in zip(shared, ("shared_gate", "shared_up"), (scratch.shared_gate, scratch.shared_up), strict=True):
-        tiles(half, weights[slot].allocation("raw").tensor.ptr, out.ptr, rows, hidden, ffn, x_stride=stride, **launch)
-    qwen4_exp_silu_mul_f32(scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr, rows * ffn,
-                           **launch)
-    product(mixed_ptr, scalar.allocation("raw").tensor.ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1, **launch)
-    _prefill_projection(weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr, rows, ffn, hidden,
-                        activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32, **launch)
+    _join(stream)
     return Qwen4ExpMoEDeviceResult(
         scratch.output, scratch.selected, scratch.routing,
         experts=qwen4_exp_prompt_mixer.ExpertSum(
@@ -15591,7 +15623,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, '_loom_gdn', None) is not None:
             self._loom_gdn.close()
             self._loom_gdn = None
-        for name in ('_loom_experts', '_loom_experts_padded'):
+        for name in ('_loom_experts', '_loom_experts_padded', '_side_queue'):
             if getattr(self, name, None) is not None:
                 getattr(self, name).close()
                 setattr(self, name, None)
