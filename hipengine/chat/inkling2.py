@@ -15,6 +15,7 @@ tool calls.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -74,18 +75,115 @@ def _parse_tool_call(header: str, body: str) -> Inkling2ToolCall:
     )
 
 
+class Inkling2ToolStream:
+    """Reasoning, answer text and tool calls while the model writes its messages.
+
+    Yields ``(field, tool_index, name, text)``. A call is sent in one piece when its message has ended and is valid.
+    At anything it does not expect it says no more, and ``buffered`` leaves the rest to
+    ``Inkling2ChatParser.parse`` over the finished output.
+    """
+
+    _FIELDS = {CONTENT_THINKING: "reasoning_content", CONTENT_TEXT: "content"}
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self.names = frozenset(names)
+        self.pending = ""
+        self.state = "text"  # Or "header" and "call", parts of a message that only count when they are complete.
+        self.index = -1
+        self.content = ""
+        self._field: str | None = None  # Of the open message. None between messages.
+        self._header = ""
+        self._gave_up = False
+
+    @property
+    def buffered(self) -> bool:
+        return self._gave_up or self.state != "text"
+
+    def feed(self, text: str) -> Iterator[tuple[str, int, str, str]]:
+        self.pending += text
+        while self.pending and not self._gave_up:
+            if self.state == "text":
+                ends = (MESSAGE_MODEL, END_SAMPLING) if self._field is None else (END_MESSAGE, MESSAGE_MODEL, END_SAMPLING)
+                found = self._first(ends)
+                if found is None:
+                    settled = len(self.pending) - max(_overlap(self.pending, marker) for marker in ends)
+                    if self._field is not None or self.pending[:settled].strip():  # Blank space between messages is dropped.
+                        yield from self._say(settled)
+                    return
+                at, marker = found
+                if self._field is not None or self.pending[:at].strip():
+                    yield from self._say(at)
+                else:
+                    self.pending = self.pending[at:]
+                self.pending = self.pending[len(marker):]
+                self._field = None
+                if marker == MESSAGE_MODEL:
+                    self.state = "header"
+            elif self.state == "header":
+                found = self._first((*_CHANNELS, MESSAGE_MODEL, END_MESSAGE))
+                if found is None:
+                    return
+                at, channel = found
+                self._header, self.pending = self.pending[:at], self.pending[at + len(channel):]
+                self._field = self._FIELDS.get(channel)
+                if channel == CONTENT_TOOL_JSON:
+                    self.state = "call"
+                elif self._field is not None and not self._header.strip():
+                    self.state = "text"
+                else:
+                    self._gave_up = True
+            else:
+                body, end, rest = self.pending.partition(END_MESSAGE)
+                if not end:
+                    return
+                try:
+                    call = _parse_tool_call(self._header, body)
+                except ValueError:
+                    call = None
+                if call is None or call.name not in self.names:
+                    self._gave_up = True
+                    return
+                self.index += 1
+                self.pending, self.state = rest, "text"
+                yield "tool", self.index, call.name, call.arguments
+
+    def finish(self) -> Iterator[tuple[str, int, str, str]]:
+        """Send held-back text."""
+
+        if self._field is not None or self.pending.strip():
+            yield from self._say(len(self.pending))
+
+    def _first(self, markers: tuple[str, ...]) -> tuple[int, str] | None:
+        return min(((at, marker) for marker in markers if (at := self.pending.find(marker)) >= 0), default=None)
+
+    def _say(self, length: int) -> Iterator[tuple[str, int, str, str]]:
+        text, self.pending = self.pending[:length], self.pending[length:]
+        field = self._field or "content"
+        if text:
+            self.content += text if field == "content" else ""
+            yield field, -1, "", text
+
+
+def _overlap(text: str, marker: str) -> int:
+    """How many last characters of ``text`` could begin ``marker``."""
+
+    return max((n for n in range(1, min(len(marker), len(text) + 1)) if text.endswith(marker[:n])), default=0)
+
+
 class Inkling2ChatParser:
     """Parse Inkling 2 message channels into content, reasoning and tool calls."""
 
     name = "inkling2_messages"
     requires_declared_tools = False
+    # Even plain replies need this parser once complete. ``tool_stream`` sends them live before that.
     buffer_chat_stream = True
+    tool_stream = Inkling2ToolStream
     capabilities = {
         "parser": name,
         "format": "inkling2_message_channels",
         "strict_malformed_blocks_rejected": True,
         "json_compatibility": False,
-        "streaming_validation": "buffer_then_emit",
+        "streaming_validation": "live_text_whole_calls",
         "strict_decoding_scope": "inkling2_message_channels_with_special_markers",
         "strict_tool_schema_prefix_anchor": False,
         "tool_call_close_repair": False,
@@ -136,4 +234,4 @@ class Inkling2ChatParser:
         )
 
 
-__all__ = ["Inkling2ChatOutput", "Inkling2ChatParser", "Inkling2ToolCall"]
+__all__ = ["Inkling2ChatOutput", "Inkling2ChatParser", "Inkling2ToolCall", "Inkling2ToolStream"]
