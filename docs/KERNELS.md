@@ -289,7 +289,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_expert_decode.hip` | Decode. Selected experts in IQ4_XS, IQ3_S, IQ3_XXS and Q4_K (gate/up with SiLU, and down) for any row count, and dense Q5_K/Q6_K projections for one to eight rows. |
 | `quant/gguf_iq_routed_gemm.hip` | Prefill. Routed experts in IQ4_XS, IQ3_S and IQ3_XXS on FP16 WMMA, with the tile map and variants of `qwen4_exp_routed_f16`. |
 | `quant/qwen4_exp_shared_experts.hip` | Decode. Selected experts in Q4_K, Q5_K and Q6_K for 2 to 56 rows, each expert in use read once. |
-| `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K output head, 16 rows at a time, with exact products of the few tokens that can win. |
+| `quant/gguf_screened_head.hip` | Decode. The likeliest token of each row from a sketch of a Q6_K or BF16 output head, 16 rows at a time, with exact products of the few tokens that can win. |
 | `quant/gguf_k_wave.h` | Block layouts and small helpers that `qwen4_exp_shared_experts` and `gguf_screened_head` share, and the head's decoder: one Q4_K, Q5_K or Q6_K row per wave, with the bits of the one-row kernels. |
 | `quant/gguf_q8_0_wave_rows.hip` | Decode. Raw Q8_0 matrices times one to eight rows, one output per wave: one matrix (drafters), or up to four that read the same rows in one launch (Qwen4Exp). |
 | `quant/gguf_q8_0_register_tiles.hip` | Prompts on gfx1151, from 96 rows on. FP16 rows times raw Q8_0 matrices to FP32 in tiles of 128 rows by 256 outputs (from Gufo): weight fragments in registers up to K 2,560, both operands in LDS above; a second form runs each output through a four-tap convolution in the same launch. |
@@ -758,26 +758,31 @@ memory busy. `small_block_kernels` publishes them for the production plan throug
 ## Screened output head
 
 `quant/gguf_screened_head.{hip,py}` finds the likeliest token after each row, 16 rows
-at a time, without reading the whole output head, for Q6_K heads of 2,048 features.
-The key `head_sketch / gguf_q6_k / two_signs_k2048` resolves to the class
-`HeadSketch`, which belongs to the weights: 130 MB for 248,320 tokens, made on the
-device by its first user (`hipengine/runtime/qwen4_exp_head.py`). Each user has a
-`ScreenedHead` with scratch of its own.
+at a time, without reading the whole output head. It takes Q6_K heads of 2,048 features
+with FP32 inputs (key `head_sketch / gguf_q6_k / two_signs_k2048`), and BF16 heads of up
+to 4,096 features with BF16 inputs (`head_sketch / bf16 / two_signs_bf16`), which is a
+build of its own for each width. The keys resolve to the class `HeadSketch`, which
+belongs to the weights and is made on the device: 130 MB for Qwen4's 248,320 tokens
+(`hipengine/runtime/qwen4_exp_head.py`), 277 MB for NemoChonk's 262,144 tokens of 3,072
+features. Each user has a `ScreenedHead` with scratch of its own.
 
-Every head row has one sign per weight under a fixed random rotation. A scan
+Every head row has one sign per weight under a fixed random rotation, of 2,048 values, or
+4,096 for wider rows. Shorter rows end in zeros. A scan
 of the signs gives each token an upper bound for its logit. The 64 best estimates
 are computed exactly, and the tokens whose bounds reach the best of them are looked at
 again with a second sign per weight. The few that are still left are computed
 exactly, with the bits of the one-row head. A bound lies 6.5 standard deviations
 above its estimate, so in theory the result is that of the whole head but for about
 one token in 10^10. Observed: no difference in 90,720 positions of real text
-(`scripts/qualify_screened_head.py`, on gfx1151). If a pass leaves more candidates
+of Qwen4 (on gfx1151) and in 27,008 of NemoChonk (on gfx1100), both with
+`scripts/qualify_screened_head.py`. If a pass leaves more candidates
 than the list holds, the caller runs the whole head. That happens with random tokens
 and at uncertain positions in some languages, such as Thai and Korean.
 
 The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
 which nobody asks for logits. Sampled requests need them, and so do all others in
-the same pass. `strict` always reads the whole head.
+the same pass. NemoChonk's runner uses it in the same way, and takes the bounds of a row
+as the scores from which its MTP head picks the next draft. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
 drafter takes its candidates from it.

@@ -19,6 +19,9 @@
 // The same bounds give the 16 likeliest tokens. The limit is then the 16th best of the nominees'
 // exact products, which the 16th best of all tokens cannot be below.
 //
+// The build chooses the head: Q6_K rows of 2048 weights with FP32 inputs, or BF16 rows of up to 4096 with
+// BF16 inputs. Shorter rows than K are turned with zeros after them.
+//
 // A screen of the head by bounds, then one of sign bits, is an idea of gufo (MIT License,
 // Copyright (c) 2026 gufo contributors, qwen4exp_mmq/head_sketch.hpp at 7906f0e).
 
@@ -26,13 +29,23 @@
 
 #include <stdint.h>
 
+#include <type_traits>
+
 #include "gguf_k_wave.h"
 
 namespace {
 
 using namespace gguf_wave;
-constexpr int K = 2048;
+#ifndef HEAD_BITS
+#define HEAD_BITS 6
+#define HEAD_FEATURES 2048
+#endif
+constexpr int kBits = HEAD_BITS, kFeatures = HEAD_FEATURES;
+constexpr int K = kFeatures <= 2048 ? 2048 : 4096;  // Signs per row.
 constexpr int kWords = K / 32;
+constexpr int kEach = K / 256;  // Values per thread of a group of 256.
+static_assert(kBits == 6 ? kFeatures == 2048 : kBits == 16 && kFeatures > 0 && kFeatures <= 4096);
+using Input = std::conditional_t<kBits == 6, float, uint16_t>;
 constexpr int kPlanes = 6;       // Bits per value of the turned input.
 constexpr int kMostRows = 16;
 constexpr int kNominees = 64;    // Per input row.
@@ -65,53 +78,59 @@ struct Results {
 };
 
 __device__ __forceinline__ uint32_t Flip(uint32_t round, uint32_t word) {
-  uint32_t v = (round * 64u + word + 1u) * 0x9E3779B9u;
+  uint32_t v = (round * static_cast<uint32_t>(kWords) + word + 1u) * 0x9E3779B9u;
   v = (v ^ (v >> 16)) * 0x85EBCA6Bu;
   v = (v ^ (v >> 13)) * 0xC2B2AE35u;
   return v ^ (v >> 16);
 }
 
-// y <- H D1 H D0 y / K for 2048 values in LDS, by 256 threads. H is the Hadamard matrix.
+__device__ __forceinline__ float Value(float x) { return x; }
+__device__ __forceinline__ float Value(uint16_t x) { return FromBf16(x); }
+
+// The butterflies of one stride, by 256 threads. The radix is a constant because a radix known only
+// at run time makes the compiler index registers, past the end of v for the pairs it skips.
+template <int Radix>
+__device__ __forceinline__ void Butterflies(float* y, int stride) {
+#pragma unroll 1
+  for (int part = 0; part < kEach / Radix; ++part) {
+    const int n = threadIdx.x + part * 256;
+    const int from = n / stride * stride * Radix + n % stride;
+    float v[Radix];
+#pragma unroll
+    for (int i = 0; i < Radix; ++i) v[i] = y[from + i * stride];
+#pragma unroll
+    for (int half = 1; half < Radix; half *= 2) {
+#pragma unroll
+      for (int i = 0; i < Radix; ++i) {
+        if (i & half) continue;
+        const float a = v[i], b = v[i | half];
+        v[i] = a + b;
+        v[i | half] = a - b;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < Radix; ++i) y[from + i * stride] = v[i];
+  }
+  __syncthreads();
+}
+
+// y <- H D1 H D0 y / K for K values in LDS, by 256 threads. H is the Hadamard matrix.
 __device__ __forceinline__ void Rotate(float* y) {
   const int t = threadIdx.x;
   for (int round = 0; round < 2; ++round) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kEach; ++i) {
       const int at = t + i * 256;
       if (Flip(round, at / 32) >> (at % 32) & 1u) y[at] = -y[at];
     }
     __syncthreads();
-    for (int stride = 1, radix = 8; stride < K; stride *= 8) {
-      if (stride == 512) radix = 4;
-      const int each = 8 / radix;
-#pragma unroll 1
-      for (int part = 0; part < each; ++part) {
-        const int n = t + part * 256;
-        const int from = n / stride * stride * radix + n % stride;
-        float v[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          if (i < radix) v[i] = y[from + i * stride];
-#pragma unroll
-        for (int half = 1; half < 8; half *= 2) {
-          if (half >= radix) break;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            if (i >= radix || (i & half)) continue;
-            const float a = v[i], b = v[i | half];
-            v[i] = a + b;
-            v[i | half] = a - b;
-          }
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          if (i < radix) y[from + i * stride] = v[i];
-      }
-      __syncthreads();
-    }
+    Butterflies<8>(y, 1);
+    Butterflies<8>(y, 8);
+    Butterflies<8>(y, 64);
+    Butterflies<K / 512>(y, 512);
   }
 #pragma unroll
-  for (int i = 0; i < 8; ++i) y[t + i * 256] *= 1.0f / K;
+  for (int i = 0; i < kEach; ++i) y[t + i * 256] *= 1.0f / K;
   __syncthreads();
 }
 
@@ -128,7 +147,21 @@ __device__ __forceinline__ T BlockSum(T value, T* shared) {
   return sum;
 }
 
+// One thread's weights of a row: number s belongs to position 32 (block kEach + s) + lane.
 template <int Q>
+__device__ __forceinline__ void OneRow(const uint8_t* weights, int row, int block, int lane, float (&w)[kEach]) {
+  if constexpr (Q == 6) {
+    Decode<Q>(weights + (static_cast<int64_t>(row) * (K / kBlock) + block) * kBlockBytes<Q>, lane, w);
+  } else {
+    const uint16_t* from = reinterpret_cast<const uint16_t*>(weights) + static_cast<int64_t>(row) * kFeatures;
+#pragma unroll
+    for (int s = 0; s < kEach; ++s) {
+      const int at = (block * kEach + s) * 32 + lane;
+      w[s] = at < kFeatures ? FromBf16(from[at]) : 0.0f;
+    }
+  }
+}
+
 __global__ __launch_bounds__(256) void sketch_kernel(
     const uint8_t* __restrict__ weights, const float* __restrict__ mean, uint32_t* __restrict__ signs,
     Row* __restrict__ about, uint32_t* __restrict__ seconds, Closer* __restrict__ closer, int vocabulary) {
@@ -136,15 +169,15 @@ __global__ __launch_bounds__(256) void sketch_kernel(
   __shared__ float sums[8];
   const int t = threadIdx.x, lane = t % 32, block = t / 32, row = blockIdx.x;
   if (row >= vocabulary) return;
-  float w[8], along = 0.0f;
-  Decode<Q>(weights + (static_cast<int64_t>(row) * (K / kBlock) + block) * kBlockBytes<Q>, lane, w);
+  float w[kEach], along = 0.0f;
+  OneRow<kBits>(weights, row, block, lane, w);
 #pragma unroll
-  for (int s = 0; s < 8; ++s) along += w[s] * mean[block * kBlock + s * 32 + lane];
+  for (int s = 0; s < kEach; ++s) along += w[s] * mean[(block * kEach + s) * 32 + lane];
   along = BlockSum(along, sums);
   float square = 0.0f;
 #pragma unroll
-  for (int s = 0; s < 8; ++s) {
-    const int at = block * kBlock + s * 32 + lane;
+  for (int s = 0; s < kEach; ++s) {
+    const int at = (block * kEach + s) * 32 + lane;
     const float rest = w[s] - along * mean[at];
     y[at] = rest;
     square += rest * rest;
@@ -153,8 +186,8 @@ __global__ __launch_bounds__(256) void sketch_kernel(
   Rotate(y);
   float absolute = 0.0f, ones = 0.0f;
 #pragma unroll
-  for (int s = 0; s < 8; ++s) {
-    const int word = block * 8 + s;
+  for (int s = 0; s < kEach; ++s) {
+    const int word = block * kEach + s;
     const float v = y[word * 32 + lane];
     absolute += fabsf(v);
     ones += v > 0.0f ? 1.0f : 0.0f;
@@ -167,8 +200,8 @@ __global__ __launch_bounds__(256) void sketch_kernel(
   const float level = absolute / K;
   float spread = 0.0f, second_ones = 0.0f;
 #pragma unroll
-  for (int s = 0; s < 8; ++s) {
-    const int word = block * 8 + s;
+  for (int s = 0; s < kEach; ++s) {
+    const int word = block * kEach + s;
     const float v = y[word * 32 + lane];
     const float rest = v > 0.0f ? v - level : v + level;
     spread += fabsf(rest);
@@ -182,8 +215,8 @@ __global__ __launch_bounds__(256) void sketch_kernel(
   // <q, r'> and |q|^2 of the code q = b + second * c.
   float along_code = 0.0f, code_square = 0.0f;
 #pragma unroll
-  for (int s = 0; s < 8; ++s) {
-    const float v = y[(block * 8 + s) * 32 + lane];
+  for (int s = 0; s < kEach; ++s) {
+    const float v = y[(block * kEach + s) * 32 + lane];
     const float b = v > 0.0f ? 1.0f : -1.0f;
     const float q = b + (v - b * level > 0.0f ? second : -second);
     along_code += q * v;
@@ -205,7 +238,7 @@ __global__ __launch_bounds__(256) void sketch_kernel(
 }
 
 __global__ __launch_bounds__(256) void query_kernel(
-    const float* __restrict__ x, const float* __restrict__ mean, Query* __restrict__ queries,
+    const Input* __restrict__ x, const float* __restrict__ mean, Query* __restrict__ queries,
     Results* __restrict__ results, uint32_t room, float deviations) {
   __shared__ float y[K];
   __shared__ float sums[8];
@@ -219,18 +252,19 @@ __global__ __launch_bounds__(256) void query_kernel(
       results->room = room;
     }
   }
-  x += row * K;
+  x += row * kFeatures;
+  const auto input = [&](int at) { return at < kFeatures ? Value(x[at]) : 0.0f; };
   float along = 0.0f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) along += x[t + i * 256] * mean[t + i * 256];
+  for (int i = 0; i < kEach; ++i) along += input(t + i * 256) * mean[t + i * 256];
   along = BlockSum(along, sums);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) y[t + i * 256] = x[t + i * 256] - along * mean[t + i * 256];
+  for (int i = 0; i < kEach; ++i) y[t + i * 256] = input(t + i * 256) - along * mean[t + i * 256];
   __syncthreads();
   Rotate(y);
   float square = 0.0f, most = 0.0f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < kEach; ++i) {
     const float v = y[t + i * 256];
     square += v * v;
     most = fmaxf(most, fabsf(v));
@@ -246,7 +280,7 @@ __global__ __launch_bounds__(256) void query_kernel(
   const float step = most > 0.0f ? 2.0f * most / levels : 1.0f;
   int total = 0;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < kEach; ++i) {
     const int word = t / 32 + i * 8;
     const int level = min(max(static_cast<int>(rintf((y[word * 32 + lane] + most) / step)), 0), levels);
     total += level;
@@ -338,20 +372,55 @@ __global__ __launch_bounds__(32) void scan_kernel(
   }
 }
 
-// The product of a head row and an input, in lane 0.
+// The product of a head row and an input, in lane 0, with the bits of the one-row full head.
 template <int Q>
-__device__ __forceinline__ float Exact(const uint8_t* weights, const float* x, int row, int lane) {
-  const uint8_t* w = weights + static_cast<int64_t>(row) * (K / kBlock) * kBlockBytes<Q>;
-  float acc[1][4] = {}, total[1];
+__device__ __forceinline__ float Exact(const uint8_t* weights, const Input* x, int row, int lane) {
+  if constexpr (Q == 6) {
+    float acc[1][4] = {}, total[1];
+    const uint8_t* w = weights + static_cast<int64_t>(row) * (K / kBlock) * kBlockBytes<Q>;
 #pragma unroll 2
-  for (int b = 0; b < K / kBlock; ++b) {
-    float weight[8];
-    Decode<Q>(w + b * kBlockBytes<Q>, lane, weight);
+    for (int b = 0; b < K / kBlock; ++b) {
+      float weight[8];
+      Decode<Q>(w + b * kBlockBytes<Q>, lane, weight);
 #pragma unroll
-    for (int s = 0; s < 8; ++s) acc[0][s & 3] += x[b * kBlock + s * 32 + lane] * weight[s];
+      for (int s = 0; s < 8; ++s) acc[0][s & 3] += Value(x[b * kBlock + s * 32 + lane]) * weight[s];
+    }
+    Reduce<1>(acc, total);
+    return total[0];
+  } else {
+    // dense_gemv_bf16_f32_out has 256 threads, and lane + 32 s is one of them. Each takes 8 values in a
+    // row of every whole 2048, then one of every 256. Threads are added in halves.
+    const uint16_t* w = reinterpret_cast<const uint16_t*>(weights) + static_cast<int64_t>(row) * kFeatures;
+    constexpr int kWhole = kFeatures / 2048 * 2048;
+    float acc[8] = {};
+#pragma unroll
+    for (int from = 0; from < kWhole; from += 2048) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        uint16_t a[8], b[8];
+        __builtin_memcpy(a, w + from + (lane + 32 * s) * 8, 16);
+        __builtin_memcpy(b, x + from + (lane + 32 * s) * 8, 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[s] = fmaf(Value(b[i]), FromBf16(a[i]), acc[s]);
+      }
+    }
+#pragma unroll 4
+    for (int from = kWhole; from < kFeatures; from += 256) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int at = from + 32 * s + lane;
+        if (at < kFeatures) acc[s] = fmaf(Value(x[at]), FromBf16(w[at]), acc[s]);
+      }
+    }
+#pragma unroll
+    for (int half = 4; half > 0; half >>= 1) {
+#pragma unroll
+      for (int s = 0; s < half; ++s) acc[s] += acc[s + half];
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc[0] += __shfl_xor(acc[0], offset);
+    return acc[0];
   }
-  Reduce<1>(acc, total);
-  return total[0];
 }
 
 // The largest logit first, then the lowest token, as the argmax of the full head.
@@ -361,9 +430,8 @@ __device__ __forceinline__ unsigned long long Rank(float logit, int row) {
   return static_cast<unsigned long long>(order) << 32 | ~static_cast<uint32_t>(row);
 }
 
-template <int Q>
 __global__ __launch_bounds__(32) void nominee_kernel(
-    const uint8_t* __restrict__ weights, const float* __restrict__ x, const float2* __restrict__ nominees,
+    const uint8_t* __restrict__ weights, const Input* __restrict__ x, const float2* __restrict__ nominees,
     float* __restrict__ exact, Results* __restrict__ results, int groups) {
   const int lane = threadIdx.x, part = blockIdx.x, n = blockIdx.y;
   const int begin = static_cast<int64_t>(part) * groups / kNominees;
@@ -382,7 +450,7 @@ __global__ __launch_bounds__(32) void nominee_kernel(
     if (lane == 0) exact[n * kNominees + part] = -INFINITY;
     return;
   }
-  const float logit = Exact<Q>(weights, x + n * K, row, lane);
+  const float logit = Exact<kBits>(weights, x + n * kFeatures, row, lane);
   if (lane == 0) {
     exact[n * kNominees + part] = logit;
     atomicMax(&results->best[n], Rank(logit, row));
@@ -442,8 +510,8 @@ __global__ __launch_bounds__(32) void refine_kernel(
     const Query* query = queries + n;
     const uint32_t* words = seconds + static_cast<size_t>(row) * kWords;
     uint32_t counts[kPlanes] = {};
-    CountWord(words[lane], *query, lane, counts);
-    CountWord(words[32 + lane], *query, 32 + lane, counts);
+#pragma unroll
+    for (int at = lane; at < kWords; at += 32) CountWord(words[at], *query, at, counts);
     uint32_t sum = LevelSum(counts);
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down(sum, offset);
@@ -464,9 +532,8 @@ __global__ __launch_bounds__(32) void refine_kernel(
 }
 
 // The products of all rows that are left. With ``logits``, they are stored beside the lists.
-template <int Q>
 __global__ __launch_bounds__(32) void exact_kernel(
-    const uint8_t* __restrict__ weights, const float* __restrict__ x, const uint32_t* __restrict__ kept,
+    const uint8_t* __restrict__ weights, const Input* __restrict__ x, const uint32_t* __restrict__ kept,
     float* __restrict__ logits, Results* __restrict__ results, int rows) {
   uint32_t i = blockIdx.x;
 #pragma unroll 1
@@ -475,7 +542,7 @@ __global__ __launch_bounds__(32) void exact_kernel(
 #pragma unroll 1
     for (; i < count; i += gridDim.x) {
       const int row = kept[n * kKept + i];
-      const float logit = Exact<Q>(weights, x + n * K, row, threadIdx.x);
+      const float logit = Exact<kBits>(weights, x + n * kFeatures, row, threadIdx.x);
       if (threadIdx.x != 0) continue;
       if (logits != nullptr) logits[n * kKept + i] = logit;
       else atomicMax(&results->best[n], Rank(logit, row));
@@ -575,22 +642,23 @@ extern "C" int hipengine_gguf_screened_head_bytes(int64_t vocabulary, int64_t ro
 extern "C" int hipengine_gguf_screened_head_sketch(
     const void* weights, const float* mean, uint32_t* signs, void* about, uint32_t* seconds, void* closer,
     int64_t bits, int64_t vocabulary, hipStream_t stream) {
-  if (bits != 6 || vocabulary <= 0 || vocabulary >= 1 << 28) return static_cast<int>(hipErrorInvalidValue);
-  hipLaunchKernelGGL(sketch_kernel<6>, dim3(static_cast<unsigned>(vocabulary)), dim3(256), 0, stream,
+  if (bits != kBits || vocabulary <= 0 || vocabulary >= 1 << 28) return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(sketch_kernel, dim3(static_cast<unsigned>(vocabulary)), dim3(256), 0, stream,
                      static_cast<const uint8_t*>(weights), mean, signs, static_cast<Row*>(about), seconds,
                      static_cast<Closer*>(closer), static_cast<int>(vocabulary));
   return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_screened_head(
-    const float* x, const void* weights, const float* mean, const uint32_t* signs, const void* about,
+    const void* input, const void* weights, const float* mean, const uint32_t* signs, const void* about,
     const uint32_t* seconds, const void* closer, void* queries, float* upper, void* nominees, float* exact,
     uint32_t* list, uint32_t* kept, void* results, float* logits, int32_t* ids, float* values,
     int64_t bits, int64_t vocabulary, int64_t rows, int64_t room, int64_t hundredths, hipStream_t stream) {
-  if (bits != 6 || vocabulary <= 0 || vocabulary >= 1 << 28 || rows < 1 || rows > kMostRows || room < 1 ||
+  if (bits != kBits || vocabulary <= 0 || vocabulary >= 1 << 28 || rows < 1 || rows > kMostRows || room < 1 ||
       room > 0x7FFFFFFF || hundredths < 100 || !ids != !values || !ids != !logits)
     return static_cast<int>(hipErrorInvalidValue);
   const int rank = ids ? min(static_cast<int>(vocabulary), kShortlist) : 1;
+  const auto* x = static_cast<const Input*>(input);
   const auto* w = static_cast<const uint8_t*>(weights);
   auto* q = static_cast<Query*>(queries);
   auto* out = static_cast<Results*>(results);
@@ -600,13 +668,13 @@ extern "C" int hipengine_gguf_screened_head(
                      static_cast<float>(hundredths) * 0.01f);
   if (!Scan(n, signs, static_cast<const Row*>(about), q, upper, named, v, groups, stream))
     return static_cast<int>(hipErrorInvalidValue);
-  hipLaunchKernelGGL(nominee_kernel<6>, dim3(kNominees, n), dim3(32), 0, stream, w, x, named, exact, out, groups);
+  hipLaunchKernelGGL(nominee_kernel, dim3(kNominees, n), dim3(32), 0, stream, w, x, named, exact, out, groups);
   hipLaunchKernelGGL(select_kernel, dim3(groups < 1280 ? groups : 1280), dim3(32), 0, stream, upper, exact, list,
                      out, n, v, groups, rank);
   hipLaunchKernelGGL(refine_kernel, dim3(kExactWaves), dim3(32), 0, stream, seconds,
                      static_cast<const Row*>(about), static_cast<const Closer*>(closer), q, upper, list, kept, out,
                      groups);
-  hipLaunchKernelGGL(exact_kernel<6>, dim3(kExactWaves), dim3(32), 0, stream, w, x, kept, logits, out, n);
+  hipLaunchKernelGGL(exact_kernel, dim3(kExactWaves), dim3(32), 0, stream, w, x, kept, logits, out, n);
   if (ids)
     hipLaunchKernelGGL(shortlist_kernel, dim3(n), dim3(256), 0, stream, kept, logits, out, ids, values);
   return static_cast<int>(hipGetLastError());

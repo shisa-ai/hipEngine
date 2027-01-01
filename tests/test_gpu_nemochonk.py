@@ -2586,121 +2586,81 @@ def test_device_argmax_and_forward_device_parity(tmp_path: Path):
         weights.free()
 
 
-def test_device_lm_head_screen_argmax_matches_exact_head(tmp_path: Path):
-    from hipengine.core.hip import HipMemcpyKind
+@pytest.mark.parametrize("room", [None, 1])
+def test_greedy_screen_finds_the_token_of_the_full_head(tmp_path: Path, monkeypatch, room):
+    """Without room for its candidates, the screen leaves the rows to the full head."""
 
-    spec, host, weights, runner = _build_runner(
-        tmp_path, "M-M*E", with_mtp=True
-    )
-    runtime = runner.runtime
-    hidden = spec.hidden_size
+    from hipengine.runtime import nemochonk_device
+
+    if room is not None:
+        monkeypatch.setattr(nemochonk_device.ScreenedHead, "ROOM", room)
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    runtime, screen, vocab = runner.runtime, runner._screen, spec.vocab_size
+    full_heads = []
+    gemm = runner._gemm_f32
+
+    def multiply(x, weight, out, rows, *shape):
+        if weight == weights.ptr("lm_head"):
+            full_heads.append(rows)
+        gemm(x, weight, out, rows, *shape)
+
+    monkeypatch.setattr(runner, "_gemm_f32", multiply)
     try:
-        assert runner._lm_head_screen_enabled
-        for rows in (1, 2, 3, 4, 8):
+        for rows in (1, 2, 3, 4, 8, 16):
             tokens = list(range(3, 3 + rows))
             runner.reset()
-            logits_ptr, _ = runner.forward_device(
-                tokens, all_logits=True, exact_arithmetic=True
-            )
-            full_logits = np.stack(
-                [
-                    runner.copy_logits_row(logits_ptr, row, rows)
-                    for row in range(rows)
-                ]
-            )
+            logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
+            logits = np.stack([runner.copy_logits_row(logits_ptr, row, rows) for row in range(rows)])
             full_ids = runner.argmax_logits(logits_ptr, rows)
 
             runner.reset()
-            argmax_ptr, hidden_ptr = runner.forward_device(
-                tokens,
-                all_logits=True,
-                exact_arithmetic=True,
-                argmax_only=True,
-                return_hidden=True,
-            )
-            assert argmax_ptr == runner.ws["argmax_ids"]
-            screen_ids = runner.argmax_logits(argmax_ptr, rows)
-            assert screen_ids == full_ids
+            full_heads.clear()
+            screened, _ = runner.forward_device(
+                tokens, all_logits=True, exact_arithmetic=True, argmax_only=True)
+            assert screened == screen.result[0] and not full_heads
+            assert runner.argmax_logits(screened, rows) == full_ids
+            assert full_heads == ([] if screen.candidates <= screen.ROOM else [rows])
+            for row in range(rows):
+                bounds = runner.copy_logits_row(runner.row_scores(screened, row), 0, 1)
+                assert (bounds >= logits[row]).all()
+            with pytest.raises(ValueError, match=f"the last pass has {rows} rows"):
+                runner.argmax_logits(screened, rows + 1)
+        if room is not None:
+            assert full_heads
 
-            out_values = runner.allocator.alloc(rows * 4)
-            try:
-                runner.glue.lm_head_screen_argmax(
-                    hidden_ptr,
-                    runner.weights.ptr("lm_head"),
-                    runner.ws["screen_codes"],
-                    runner.ws["screen_scales"],
-                    runner.ws["screen_radius"],
-                    runner.ws["screen_coarse"],
-                    runner.ws["screen_seed_scores"],
-                    runner.ws["screen_seed_ids"],
-                    runner.ws["screen_cutoff"],
-                    runner.ws["screen_seed_best"],
-                    runner.ws["screen_survivors"],
-                    runner.ws["argmax_ids"],
-                    out_values,
-                    rows,
-                    hidden,
-                    spec.vocab_size,
-                )
-                runtime.stream_synchronize(0)
-                values = np.zeros(rows, dtype=np.float32)
-                runtime.memcpy(
-                    values.ctypes.data,
-                    out_values,
-                    values.nbytes,
-                    HipMemcpyKind.DEVICE_TO_HOST,
-                )
-                for row, token_id in enumerate(screen_ids):
-                    assert values[row] == full_logits[row, token_id]
-            finally:
-                runner.allocator.free(out_values)
+        # Every token is as good as any other. The lowest one wins.
+        nothing = runner.allocator.alloc(spec.hidden_size * 2, zero=True)
+        assert runner.argmax_logits(runner._screen_rows(nothing, 1), 1) == [0]
+        assert screen.candidates == vocab
 
-        # All-zero hidden scores tie at zero; both paths must pick token 0.
-        zero_hidden = runner.allocator.alloc(hidden * 2)
-        out_values = runner.allocator.alloc(4)
-        try:
-            runtime.memset(zero_hidden, 0, hidden * 2)
-            runner.glue.lm_head_screen_argmax(
-                zero_hidden,
-                runner.weights.ptr("lm_head"),
-                runner.ws["screen_codes"],
-                runner.ws["screen_scales"],
-                runner.ws["screen_radius"],
-                runner.ws["screen_coarse"],
-                runner.ws["screen_seed_scores"],
-                runner.ws["screen_seed_ids"],
-                runner.ws["screen_cutoff"],
-                runner.ws["screen_seed_best"],
-                runner.ws["screen_survivors"],
-                runner.ws["argmax_ids"],
-                out_values,
-                1,
-                hidden,
-                spec.vocab_size,
-            )
-            runtime.stream_synchronize(0)
-            assert runner.argmax_logits(runner.ws["argmax_ids"], 1) == [0]
-        finally:
-            runner.allocator.free(zero_hidden)
-            runner.allocator.free(out_values)
-
-        # More than eight rows deliberately falls back to the full head.
-        tokens = list(range(1, 10))
+        # More rows than the screen takes use the full head.
+        tokens = list(range(1, 18))
         runner.reset()
-        logits_ptr, _ = runner.forward_device(
-            tokens, all_logits=True, exact_arithmetic=True
-        )
+        logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
         full_ids = runner.argmax_logits(logits_ptr, len(tokens))
         runner.reset()
-        fallback_ptr, _ = runner.forward_device(
-            tokens,
-            all_logits=True,
-            exact_arithmetic=True,
-            argmax_only=True,
-        )
-        assert fallback_ptr == runner.ws["logits"]
-        assert runner.argmax_logits(fallback_ptr, len(tokens)) == full_ids
+        logits_ptr, _ = runner.forward_device(
+            tokens, all_logits=True, exact_arithmetic=True, argmax_only=True)
+        assert logits_ptr == runner.ws["logits"]
+        assert runner.argmax_logits(logits_ptr, len(tokens)) == full_ids
     finally:
+        runner.close()
+        assert runner._screen is None and not screen._buffers
+        weights.free()
+
+
+def test_strict_reads_the_full_head(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    strict = NemochonkDeviceRunner(spec, weights, context_length=128, screened_head=False)
+    try:
+        logits_ptr, _ = strict.forward_device([3, 4, 5], all_logits=True, argmax_only=True)
+        assert strict._screen is None and logits_ptr == strict.ws["logits"]
+        screened, _ = runner.forward_device([3, 4, 5], all_logits=True, argmax_only=True)
+        assert strict.argmax_logits(logits_ptr, 3) == runner.argmax_logits(screened, 3)
+    finally:
+        strict.close()
         runner.close()
         weights.free()
 

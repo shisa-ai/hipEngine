@@ -119,7 +119,14 @@ libraries, 2026-12-18) against the pinned snapshot above:
   tok/s, ternary Flash 15.6 -> 28.4
   ([measurements](../../benchmarks/experiments/2026-12-29-nemochonk-unasked-drafts-w8Jd5TnGq3Ra.md),
   [how it works](../reference/DRAFTING.md)).
-- Exact LM-head screening (`acc186435`): greedy target verification and
+- Sketched LM head (2027-01-01, `gfx1100`): greedy passes of up to 16 rows find their
+  tokens from two signs per weight and the exact products of the few tokens that can win
+  ([how it works](../KERNELS.md#screened-output-head)). It replaced the 5-bit table of the
+  next entry, and takes 277 MB instead of 553. `strict` reads the whole head. W7900, four chat
+  prompts: 107.4 -> 119.0 tok/s and with MTP 155.2 -> 168.7 with the whole card,
+  86.9 -> 94.2 and 110.6 -> 115.8 with 23.6 GiB of it, and the same tokens
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-head-ROXo8dHR2CNv.md)).
+- Exact LM-head screening (`acc186435`, replaced on 2027-01-01): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16
   head. Winner values and argmax match the full BF16 head bitwise for rows 1-8

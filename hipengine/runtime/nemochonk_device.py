@@ -62,6 +62,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_prefill_bf16_wmma_out_bf16,
     dense_prefill_bf16_wmma_out_bf16_m64,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import SCREENED_HEAD_ROWS, HeadSketch, ScreenedHead
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
 from hipengine.kernels.hip_gfx1151.nemochonk_lowp import (
     build_nemochonk_lowp,
@@ -2438,6 +2439,7 @@ class NemochonkDeviceRunner:
         kv_pool_pages: int | None = None,
         kv_pool_bytes: int | None = None,
         kv_pool_contexts: int | None = None,
+        screened_head: bool = True,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -2482,6 +2484,12 @@ class NemochonkDeviceRunner:
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
         # Stream of the routed branch, and its two events.
         self._branch: tuple[Any, int, int] | None = None
+        # Finds greedy tokens without the full head, if that is BF16. Its bounds are statistical, so the
+        # strict profile goes without. ``_screened`` are the input rows of its last pass.
+        self._screened_head = bool(screened_head)
+        self._sketch: HeadSketch | None = None
+        self._screen: ScreenedHead | None = None
+        self._screened = (0, 0)
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self._packed_router = weights.use_lowp_trunk and any(
             weights.lowp_for(weights.ptr(f"b{block.index}.gate_w")) is not None
@@ -2513,10 +2521,11 @@ class NemochonkDeviceRunner:
             self.close()
             raise
         kv = self.kv_store.pool_pages * self.kv_page_size * self._kv_bytes_per_token()
+        screen = sum(owner.nbytes for owner in (self._sketch, self._screen) if owner is not None)
         logging.getLogger('hipengine.residency').info(
             'NemoChonk GPU: weights including expert pool=%.2f GiB, workspace=%.2f GiB, '
             'target KV=%.2f GiB, recurrent state and page tables=%.2f MiB (%d slots)',
-            weights.allocator.total_bytes / 2**30, workspace / 2**30, kv / 2**30,
+            weights.allocator.total_bytes / 2**30, (workspace + screen) / 2**30, kv / 2**30,
             (self.allocator.total_bytes - workspace - kv) / 2**20, self.state_slots,
         )
 
@@ -2590,33 +2599,12 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
-        self._lm_head_screen_enabled = (
-            hidden % 32 == 0 and spec.vocab_size > 0 and not self.weights.packed_head
-        )
-        if self._lm_head_screen_enabled:
-            screen_rows = min(logit_rows, 8)
-            shards = min(64, spec.vocab_size)
-            self.ws["screen_codes"] = self.allocator.alloc(
-                spec.vocab_size * hidden * 5 // 8
+        if self._screened_head and hidden <= 4096 and not self.weights.packed_head:
+            self._sketch = HeadSketch(
+                self.weights.ptr("lm_head"), quant="bf16", features=hidden, vocabulary=spec.vocab_size,
+                runtime=self.runtime,
             )
-            self.ws["screen_scales"] = self.allocator.alloc(
-                spec.vocab_size * (hidden // 32) * 2
-            )
-            self._alloc_f32("screen_radius", spec.vocab_size)
-            self._alloc_f32("screen_coarse", screen_rows * spec.vocab_size)
-            self._alloc_f32("screen_seed_scores", screen_rows * shards)
-            self._alloc_i32("screen_seed_ids", screen_rows * shards)
-            self._alloc_f32("screen_cutoff", screen_rows * 2)
-            self._alloc_i32("screen_seed_best", screen_rows)
-            self._alloc_i32("screen_survivors", screen_rows * spec.vocab_size)
-            self.glue.lm_head_screen_pack(
-                self.weights.ptr("lm_head"),
-                self.ws["screen_codes"],
-                self.ws["screen_scales"],
-                self.ws["screen_radius"],
-                spec.vocab_size,
-                hidden,
-            )
+            self._screen = ScreenedHead(self._sketch, min(logit_rows, SCREENED_HEAD_ROWS))
 
         self._alloc_bf16("moe_activation", 65536)
         self.glue.init_moe_activation(
@@ -2801,6 +2789,10 @@ class NemochonkDeviceRunner:
             for event in events:
                 self.runtime.event_destroy(event)
             self.runtime.stream_destroy(glue.stream)
+        for owner in (self._screen, self._sketch):
+            if owner is not None:
+                owner.close()
+        self._screen = self._sketch = None
         self.allocator.free_all()
 
     # -- helpers -----------------------------------------------------------
@@ -3801,30 +3793,18 @@ class NemochonkDeviceRunner:
                 argmax_only=bool(argmax_only),
             )
 
-    def _lm_head_screen_argmax(self, hidden_ptr: int, rows: int) -> None:
-        self.glue.lm_head_screen_argmax(
-            hidden_ptr,
-            self.weights.ptr("lm_head"),
-            self.ws["screen_codes"],
-            self.ws["screen_scales"],
-            self.ws["screen_radius"],
-            self.ws["screen_coarse"],
-            self.ws["screen_seed_scores"],
-            self.ws["screen_seed_ids"],
-            self.ws["screen_cutoff"],
-            self.ws["screen_seed_best"],
-            self.ws["screen_survivors"],
-            self.ws["argmax_ids"],
-            0,
-            rows,
-            self.spec.hidden_size,
-            self.spec.vocab_size,
-        )
+    def _screen_rows(self, hidden_ptr: int, rows: int) -> int:
+        """Look for the likeliest token of each row. ``argmax_logits`` reads them from what this returns."""
+
+        self._screen.launch(hidden_ptr, rows)
+        self._screened = (hidden_ptr, rows)
+        return self._screen.result[0]
 
     def row_scores(self, logits_ptr: int, row: int) -> int:
-        """FP32 scores of one row of the last pass: its logits, or the greedy screen's estimate of them."""
-        scores = self.ws["screen_coarse"] if logits_ptr == self.ws["argmax_ids"] else logits_ptr
-        return int(scores) + int(row) * self.spec.vocab_size * 4
+        """FP32 scores of one row of the last pass: its logits, or the greedy screen's upper bounds of them."""
+        if self._screen is not None and logits_ptr == self._screen.result[0]:
+            return self._screen.bounds(int(row))
+        return int(logits_ptr) + int(row) * self.spec.vocab_size * 4
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:
@@ -3835,15 +3815,20 @@ class NemochonkDeviceRunner:
             )
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
-        if logits_ptr == self.ws.get("argmax_ids"):
-            host = self._argmax_host[:rows]
-            self.runtime.memcpy(
-                host.ctypes.data,
-                logits_ptr,
-                rows * 4,
-                HipMemcpyKind.DEVICE_TO_HOST,
-            )
-            return [int(value) for value in host]
+        if self._screen is not None and logits_ptr == self._screen.result[0]:
+            hidden_ptr, screened = self._screened
+            if rows > screened:
+                raise ValueError(f"the last pass has {screened} rows, got {rows}")
+            tokens = self._screen.tokens(rows)
+            if tokens is not None:
+                return tokens.tolist()
+            # Too many tokens are as good as the best one. The rows are still there for the full head.
+            logits_ptr = self.ws["logits"]
+            with self._arithmetic(True):
+                self._gemm_f32(
+                    hidden_ptr, self.weights.ptr("lm_head"), logits_ptr, rows,
+                    self.spec.hidden_size, self.spec.vocab_size,
+                )
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -4360,23 +4345,10 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
-            if (
-                argmax_only
-                and self._lm_head_screen_enabled
-                and (tokens if all_logits else 1) <= 8
-            ):
-                if all_logits:
-                    if tokens > self.MAX_LOGIT_ROWS:
-                        raise ValueError(
-                            "device all_logits supports at most "
-                            f"{self.MAX_LOGIT_ROWS} rows"
-                        )
-                    self._lm_head_screen_argmax(self.ws["final_hidden"], tokens)
-                else:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"] + (tokens - 1) * hidden * 2, 1
-                    )
-                return self.ws["argmax_ids"], hidden_ptr
+            rows = tokens if all_logits else 1
+            if argmax_only and self._screen is not None and rows <= self._screen.rows:
+                last = self.ws["final_hidden"] + (tokens - rows) * hidden * 2
+                return self._screen_rows(last, rows), hidden_ptr
             if all_logits:
                 if tokens > self.MAX_LOGIT_ROWS:
                     raise ValueError(
@@ -5064,26 +5036,14 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
-            if (
-                argmax_only
-                and self._lm_head_screen_enabled
-                and (total_tokens if all_logits else 1) <= 8
-            ):
+            wanted = total_tokens if all_logits else 1
+            if argmax_only and self._screen is not None and wanted <= self._screen.rows:
                 if resolved_logit_indices is not None:
                     raise ValueError(
                         "argmax_only cannot combine with logit_segment_indices"
                     )
-                if all_logits:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"], total_tokens
-                    )
-                else:
-                    self._lm_head_screen_argmax(
-                        self.ws["final_hidden"]
-                        + (total_tokens - 1) * hidden * 2,
-                        1,
-                    )
-                return self.ws["argmax_ids"], hidden_ptr
+                last = self.ws["final_hidden"] + (total_tokens - wanted) * hidden * 2
+                return self._screen_rows(last, wanted), hidden_ptr
             if all_logits:
                 self._gemm_f32(
                     self.ws["final_hidden"],

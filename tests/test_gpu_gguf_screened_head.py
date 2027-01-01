@@ -37,6 +37,45 @@ def _head(rng, vocabulary):
     return raw.reshape(vocabulary, BLOCKS * BLOCK_BYTES)
 
 
+class _Q6K:
+    quant, features = "gguf_q6_k", FEATURES
+    head = staticmethod(_head)
+
+    @staticmethod
+    def weights(raw):
+        return dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
+
+    @staticmethod
+    def input(x):
+        """What the kernels read, and its exact values."""
+        return x, x.astype(np.float64)
+
+
+class _BF16(_Q6K):
+    quant = "bf16"
+
+    def __init__(self, features):
+        self.features = features
+
+    def head(self, rng, vocabulary):
+        common = rng.normal(size=self.features)
+        rows = rng.normal(size=(vocabulary, self.features)) + 0.15 * common
+        return self.input((rows * rng.uniform(0.01, 0.03, size=(vocabulary, 1))).astype(np.float32))[0]
+
+    @staticmethod
+    def weights(raw):
+        return (raw.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+    @classmethod
+    def input(cls, x):
+        x = (np.ascontiguousarray(x).view(np.uint32) >> 16).astype(np.uint16)
+        return x, cls.weights(x)
+
+
+KINDS = pytest.mark.parametrize("kind", (_Q6K(), _BF16(3072), _BF16(4096), _BF16(1792), _BF16(100)),
+                                ids=lambda kind: f"{kind.quant}-{kind.features}")
+
+
 class _Device:
     def __init__(self):
         self.runtime, self.buffers, self.heads = get_hip_runtime(), [], []
@@ -47,9 +86,9 @@ class _Device:
         copy_host_to_device(self.buffers[-1], host_array_ptr(array), array.nbytes, runtime=self.runtime)
         return self.buffers[-1]
 
-    def head(self, raw, rows=16):
+    def head(self, raw, rows=16, kind=_Q6K):
         self.heads.append(module.HeadSketch(
-            self.put(raw).ptr, quant="gguf_q6_k", vocabulary=len(raw), runtime=self.runtime))
+            self.put(raw).ptr, quant=kind.quant, features=kind.features, vocabulary=len(raw), runtime=self.runtime))
         self.heads.append(module.ScreenedHead(self.heads[-1], rows))
         return self.heads[-1]
 
@@ -69,21 +108,23 @@ def _inputs(rng, weights, count):
     """Inputs that point to a token, more or less, and some that point nowhere."""
 
     chosen = weights[rng.integers(len(weights), size=count)]
-    noise = rng.normal(size=(count, FEATURES)) * np.linalg.norm(chosen, axis=1, keepdims=True) / FEATURES**0.5
+    features = weights.shape[1]
+    noise = rng.normal(size=(count, features)) * np.linalg.norm(chosen, axis=1, keepdims=True) / features**0.5
     return ((chosen * rng.choice([0.0, 0.15, 0.4, 2.0], size=(count, 1)) + noise) * 30).astype(np.float32)
 
 
+@KINDS
 @pytest.mark.parametrize("vocabulary", (5, 4096, 30011))
-def test_the_screen_finds_the_token_of_the_whole_head(device, vocabulary):
+def test_the_screen_finds_the_token_of_the_whole_head(device, kind, vocabulary):
     rng = np.random.default_rng(vocabulary)
-    raw = _head(rng, vocabulary)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
-    head, checked = device.head(raw), 0
+    raw = kind.head(rng, vocabulary)
+    weights = kind.weights(raw)
+    head, checked = device.head(raw, kind=kind), 0
     for rows in (*range(1, 17), 16, 16, 16, 16):
-        x = _inputs(rng, weights, rows)
+        x, exact = kind.input(_inputs(rng, weights, rows))
         head.launch(device.put(x).ptr, rows)
         got = head.tokens(rows)
-        logits = x.astype(np.float64) @ weights.T
+        logits = exact @ weights.T
         best = logits.max(axis=1)
         # Float32 sums may prefer another token only where two are equal to about their last bit.
         close = best - np.take_along_axis(logits, got[:, None], axis=1)[:, 0] <= 1e-5 * np.abs(logits).max(axis=1)
@@ -119,6 +160,29 @@ def test_the_shortlist_has_the_best_sixteen_in_order(device, vocabulary, deviati
     assert there > share * 120 * wanted
 
 
+@pytest.mark.parametrize("features", (3072, 4096, 1792, 100))
+def test_products_have_the_bits_of_the_full_bf16_head(device, features):
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_bf16_f32_out
+
+    rng, kind, vocabulary = np.random.default_rng(features), _BF16(features), 3000
+    raw = kind.head(rng, vocabulary)
+    x = kind.input(_inputs(rng, kind.weights(raw), 16))[0]
+    head, given = device.head(raw, kind=kind), device.put(x).ptr
+    ids, values = device.put(np.zeros((16, 16), np.int32)), device.put(np.zeros((16, 16), np.float32))
+    full = device.put(np.zeros((16, vocabulary), np.float32))
+    head.shortlist(given, 16, ids.ptr, values.ptr)
+    for row in range(16):
+        dense_gemv_bf16_f32_out(given + row * features * 2, head.sketch.weights_ptr, full.ptr + row * vocabulary * 4,
+                                1, features, vocabulary, runtime=device.runtime)
+    device.runtime.device_synchronize()
+    got, products, logits = np.empty((16, 16), np.int32), np.empty((16, 16), np.float32), np.empty((16, vocabulary), np.float32)
+    for array, buffer in ((got, ids), (products, values), (logits, full)):
+        copy_device_to_host(host_array_ptr(array), buffer, array.nbytes, runtime=device.runtime)
+    np.testing.assert_array_equal(products, np.take_along_axis(logits, got, axis=1))
+    head.launch(given, 16)
+    assert head.tokens(16).tolist() == logits.argmax(axis=1).tolist()
+
+
 def test_the_lowest_of_equal_tokens_wins_and_every_run_gives_the_same(device):
     rng = np.random.default_rng(5)
     raw = _head(rng, 2000)
@@ -143,24 +207,26 @@ def test_without_room_for_all_candidates_the_caller_is_told(device, monkeypatch)
     assert head.tokens(2).tolist() == [9, 4000]
 
 
-def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device):
+@KINDS
+def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device, kind):
     """The first bound is 6.5 deviations above the estimate. No product may come near it."""
 
     rng = np.random.default_rng(7)
-    raw = _head(rng, 8192)
-    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q6_K).astype(np.float64)
-    head = device.head(raw)
-    x = _inputs(rng, weights, 16)
-    head.launch(device.put(x).ptr, 16)
+    raw = kind.head(rng, 8192)
+    weights = kind.weights(raw)
+    head = device.head(raw, kind=kind)
+    given, x = kind.input(_inputs(rng, weights, 16))
+    head.launch(device.put(given).ptr, 16)
     head.runtime.device_synchronize()
     upper, about = np.empty((16, 8192), np.float32), np.empty((8192, 4), np.float32)
+    assert head.bounds(3) == head._upper.ptr + 3 * upper[0].nbytes
     copy_device_to_host(host_array_ptr(upper), head._upper, upper.nbytes, runtime=head.runtime)
     copy_device_to_host(host_array_ptr(about), head.sketch._buffers[2], about.nbytes, runtime=head.runtime)
-    mean = np.empty(FEATURES, np.float32)
+    mean = np.empty(kind.features, np.float32)
     copy_device_to_host(host_array_ptr(mean), head.sketch._mean, mean.nbytes, runtime=head.runtime)
     length = np.linalg.norm(x - np.outer(x @ mean, mean), axis=1)
     deviation = np.outer(length, about[:, 2])
-    distance = (upper - x.astype(np.float64) @ weights.T) / deviation
+    distance = (upper - x @ weights.T) / deviation
     assert abs(distance.mean() - 6.5) < 0.1 and 0.9 < distance.std() < 1.1
     assert distance.min() > 1.0
 
@@ -172,6 +238,9 @@ def test_sizes_that_do_not_fit_are_refused(device):
         module.ScreenedHead(head.sketch, 0)
     with pytest.raises(ValueError, match="room for 2"):
         head.launch(device.put(np.zeros((3, FEATURES), np.float32)).ptr, 3)
+    for quant, features in (("gguf_q6_k", 3072), ("bf16", 0), ("bf16", 4097), ("q4", 2048)):
+        with pytest.raises(ValueError, match="no screened head"):
+            module.HeadSketch(head.sketch.weights_ptr, quant=quant, features=features, vocabulary=64)
 
 
 @pytest.mark.parametrize("rows", [17, 40, 64])

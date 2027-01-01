@@ -739,7 +739,8 @@ class NemochonkGenerator:
         """The one-request runner of the direct paths; serving has its own and never needs this one."""
         if self._runner is None:
             self._runner = NemochonkDeviceRunner(
-                self.spec, self._ensure_weights(), context_length=self.context_length
+                self.spec, self._ensure_weights(), context_length=self.context_length,
+                screened_head=self.execution_profile != "strict",
             )
         return self._runner
 
@@ -1638,6 +1639,7 @@ class NemochonkResidentModelRunner:
                 kv_pool_bytes=_KV_POOL_BYTES,
                 kv_pool_pages=plan.target_pages if plan is not None else None,
                 kv_pool_contexts=None if self.generator.prefix_cache_mode == "off" else _KV_PREFIX_CONTEXTS,
+                screened_head=self.generator.execution_profile != "strict",
             )
             self._prepared = True
 
