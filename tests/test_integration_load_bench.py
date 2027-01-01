@@ -117,6 +117,20 @@ def test_a_wave_and_the_report(server, tmp_path):
     assert sum("speculative_mtp" in body for body in server["bodies"]) == 3 + 2 * 3
 
 
+def test_the_speed_while_all_answer_leaves_out_prompts_and_the_end():
+    def answer(first, last):
+        return {"marks": [(first, 10), ((first + last) / 2, 20), (last, 30)], "start": 0.0, "end": last, "tokens": 30,
+                "text": "x" * 30, "prompt_tokens": 7, "cached_tokens": 0, "accepted_drafts": 0}
+
+    # The second one waits for the prompt of the first, and goes on alone at the end.
+    figures = load_bench.summary([answer(1.0, 3.0), answer(2.0, 6.0)], start=0.0, end=6.0)
+    assert figures["tokens_per_second"] == pytest.approx(60 / 6.0)
+    assert figures["all_answering_tokens_per_second"] == pytest.approx(10.0)  # Of 10 tokens from 2 s to 3 s.
+    # One after the other, as in the steady pattern: there is no such time.
+    assert load_bench.summary([answer(1.0, 2.0), answer(3.0, 4.0)], start=0.0, end=4.0)[
+        "all_answering_tokens_per_second"] is None
+
+
 def test_an_agent_session_reports_its_own_inputs_and_the_calls_that_fit(server, tmp_path):
     output = tmp_path / "out.json"
     server["calls"] = [(0, "bash", '{"command": "ls"}'), (1, "bash", '{"timeout": 3}'), (2, "edit", '{"path": "a')]
