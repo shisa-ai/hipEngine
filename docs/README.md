@@ -35,6 +35,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: top -->
 | Document | Status | Owns |
 | --- | --- | --- |
+| [`AGNES-3.1-PRO-CAMPAIGN.md`](AGNES-3.1-PRO-CAMPAIGN.md) | current | Agnes 3.1 Pro on Strix Halo: GGUF conversion, SSD n-gram experiments and 256K vision plus speculative decoding acceptance plan. |
 | [`ANALYSIS-DUODISCOVER-RESULTS.md`](ANALYSIS-DUODISCOVER-RESULTS.md) | current | Inkling 2 Mini Strix Halo paired search results, execution costs and replication recommendation. |
 | [`ANALYSIS-DUODISCOVER.md`](ANALYSIS-DUODISCOVER.md) | current | Research assessment of DuoDiscover for hipEngine, including proxy drift, search costs and limits of the evidence. |
 | [`ANALYSIS-OPTIMIZATION-GAP.md`](ANALYSIS-OPTIMIZATION-GAP.md) | current | Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-A3B gfx1151 prefill, why the agent optimization loop stopped closing the gap, and the recommended technical and process changes. |
