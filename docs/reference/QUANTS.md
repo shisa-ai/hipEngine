@@ -37,8 +37,8 @@ Keep these evidence classes separate:
   fragmentation, graph buffers, and server overhead are not included unless a
   row explicitly applies a planning reserve.
 - **Inferred Laguna quality:** Qwen's ordering is a porting prior only. Laguna
-  needs its own held-out coding/tool-use suite, KL/top-1 gate, and long-context
-  gate before any recipe is promoted.
+  needs its own held-out coding/tool-use suite, gold-text likelihood and
+  long-context checks before promotion.
 
 Unsloth also cautions that perplexity and KLD depend on the calibration corpus
 and do not always predict real-world evaluation ordering. Use them to identify
@@ -427,7 +427,7 @@ Required surface:
 - **Not currently required:** weighted selected-down IQ2_XS; the pinned
   `UD-Q2_K_XL` inventory places IQ2_XS in routed gate/up, not down;
 - **Partial:** synthetic tensor-role materialization tests pass, but the exact
-  Laguna model mapping and model-level KL/top-1 gate remain open;
+  Laguna model mapping and model-quality checks remain open;
 - **Partial:** rocprof symbol/resource proof is complete; model wall/memory and
   long-context evidence remain open.
 

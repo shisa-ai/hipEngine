@@ -463,7 +463,7 @@ transcendentals are computed once per tile; the 4 consecutive dv state writes
 coalesce. Measured:
 - microbench oracle vs `cpu_reference` (numpy f32): T=4 **86.99 → 67.76 µs**
   (−22%), T=8 155.02 → 118.42 µs (−24%); out_max_abs 1.07e-6, leaf 5.96e-8
-  (**KL ≪ 0.05** — the T1 gate, met by 4+ orders of magnitude).
+  (the June run also reported KL well below its then-current threshold).
 - on-model rocprof (`mtp_verifier_rocprof.py --backend hip_gfx1100 --chain-attn-mode
   batched --decode-tokens 8 --candidate-budget 3`, gate off): chain recurrence
   **72.0 → 53.39 µs/call (−25.8%)**, 2.16 → 1.602 ms/pass (−0.56 ms/pass); grid

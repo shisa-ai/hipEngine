@@ -1995,7 +1995,7 @@ individually; together they currently sit around ~30 ms at prefill and
 - **P9.D5** Decide where the gate-combine-residual lives. Today qwen35moe
   emits two small kernels (`weighted_lanes_sum_out` then
   `shared_gate_combine_residual_batch_out`). PARO fuses these into one. Try
-  the fused PARO style; gate on KL + top-1. **Status 2026-05-20: satisfied in
+  the fused PARO style; report KL and top-1. **Status 2026-05-20: satisfied in
   the active decode path.** The retained c=1 fallback already uses
   `weighted_sum_shared_gate_combine_residual_out_bf16_f32w`; D10 512/16
   rocprof saw the MoE-combine bucket as exactly 640 dispatches of
@@ -2133,7 +2133,7 @@ P9 splits cleanly into two waves and a closeout:
 - **Wave 1 (the big prefill win):** P9.A1 → P9.A2 → P9.A3. This is the most
   cost-effective first step. Single biggest measurable single-task delta.
 - **Wave 1.5 (cross-cutting):** P9.E1 (rocprof bandwidth summary) and P9.E2
-  (E2E KL gate) should land in parallel with Wave 1 so Wave 2 has the
+  (end-to-end drift comparison) should land in parallel with Wave 1 so Wave 2 has the
   evidence machinery in place.
 - **Wave 2 (decode pipeline parity):** P9.B1 → P9.B2 → P9.B3 → P9.B4 →
   P9.B5 → P9.B6 → P9.B7. New GEMV kernels are mechanical ports of well-
@@ -2242,22 +2242,16 @@ acceptance is still **blocked on prefill in T16 mode**, and neither current
 mode beats llama.cpp HIP (`2436/85`) or PARO (`2696/116`). P10 is the
 focused push to make one correct mode meet both targets at once.
 
-This section is the **live optimization punchlist** for that push. It mirrors
+This section records the P10 optimization punchlist for that push. It mirrors
 the table format from `docs/campaigns/OPTIMIZE.md` (per-candidate `Expected Δ / Actual Δ`
 rows) so we can see at a glance which levers are still on the table, which
 have landed, and which were rejected with evidence.
 
-Per-kernel detail stays in `docs/KERNELS.md`. Per-run evidence stays in
-`benchmarks/results/`, `benchmarks/README.md`, `benchmarks/CHANGELOG.md`, and
-`WORKLOG.md`. Anything that lands in this section requires:
-
-1. P9.E2 KL/top-1 gate passes with `effective_wmma_prefill=true` and/or
-   `effective_gemv_decode=true` as appropriate (not safety-disabled).
-2. `rocprofv3 --kernel-trace` shows the new kernel and confirms the old
-   bucket shrank.
-3. A retained benchmark JSON artifact in `benchmarks/results/` with exact
-   command and hardware (W7900 / gfx1100 when possible; otherwise local
-   RX 7900 XTX / gfx1100 noted explicitly).
+For new changes follow [the optimization loop](../OPTIMIZATION.md) and
+[production checks](../EXECUTION-PROFILES.md). P9.E2 KL and top-1 readings
+explain historical results only. Check that the requested prefill or decode
+route ran and confirm the kernel with `rocprofv3 --kernel-trace`. Keep
+published measurements under `benchmarks/results/` with command and hardware.
 
 No `import torch` on the `LLM.generate()` path. No `if quant == ...` or
 `if backend == ...` branches in dispatch — every new variant enters via a

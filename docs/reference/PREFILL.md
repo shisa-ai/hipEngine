@@ -631,11 +631,11 @@ Required checks:
    `PrefillConfig.{linear_chunk_size, full_attn_query_chunk_size,
    full_attn_post_chunk_size, full_attn_rope_chunk_size}` values, final hidden
    row and KV cache contents match the single-chunk run within the stage-probe
-   tolerance, and generated decode IDs/logits satisfy the same KL/top-1 gate.
+   tolerance. Report cross-split output drift separately.
 5. `rocprofv3 --kernel-trace` proves native full-attn prefill and grouped MoE
    kernels ran, with expected names and plausible durations.
 6. `LLM.generate`/`Qwen35ParoOneTokenGenerator` uses `prefill_native(...)` by
-   default and satisfies the fixture ID/KL/top-1 gate above.
+   default. Verify that dispatch and apply [the production gate](../EXECUTION-PROFILES.md).
 
 Retained artifact target:
 

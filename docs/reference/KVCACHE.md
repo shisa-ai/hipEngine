@@ -108,7 +108,7 @@ neither another weight payload nor a workspace.
 | --- | --- |
 | Does 256K INT8 physically fit below 24 GiB tracked memory? | **Yes.** Final clean tracked peak is `22.971 GiB`, leaving `1.029 GiB`; sampled HIP peak is `21.041 GiB`. |
 | Is retained storage genuinely INT8 without a persistent BF16 K/V shadow? | **Yes.** Payload is `2,686,976,000` bytes plus `20,992,000` FP16-scale bytes across ten full-attention layers; audits found no BF16 shadow. |
-| Does current Qwen3.6 PARO INT8 pass the repository fidelity gate? | **No.** Matched 128K/16 mean/max KL is `0.85128/4.97382`, top-1 is `41.18%`. |
+| Did Qwen3.6 PARO INT8 meet the old fidelity thresholds? | **No.** Matched 128K/16 mean/max KL was `0.85128/4.97382`, top-1 was `41.18%`. These are drift diagnostics. |
 | Did clipping, groupwise scales, mixed K/V precision, BF16 layers/heads, or sink/recent residuals solve it? | **No.** Some pass at 512; none pass both gates at 4K within the memory budget. |
 | Does high KL change a bounded functional answer? | **Sometimes.** At 4K, INT8 flips one of two BF16-qualified restricted-choice tasks; at 32K it retains all three qualified tasks. Evidence is partial, not broad quality validation. |
 | Does llama.cpp Q8_0 establish representative eight-bit fidelity? | **No.** It passes repeated-token 128K/16, but exact mixed 4K/16 rejects at `0.07565/1.26009` mean/max KL and `94.12%` top-1. Prompt content dominates the former comparison. |
@@ -816,7 +816,7 @@ Artifact:
 
 ## INT8 accuracy optimization workflow
 
-The development loop optimizes **matched-context logit fidelity first**. Every
+When comparing representation error, measure **matched-context logit fidelity**. Every
 candidate consumes the same model weights, prompt, positions, and teacher-forced
 token history as the unquantized BF16 K/V reference. Under that contract, lower
 KL is direct evidence that the candidate output distribution is closer to the
@@ -831,18 +831,17 @@ iteration velocity without improving the local optimization signal.
 | --- | --- | --- |
 | Mean `KL(BF16 || candidate)` | Primary representation-ranking metric | Lower is better; compare only identical matched contexts. |
 | Maximum per-position KL | Tail-risk guard | Lower is better; prevents a good mean from hiding one catastrophic step. |
-| Top-1 agreement | Greedy-decision fidelity and repository correctness gate | Higher is better; final gate remains at least `90%`. |
+| Top-1 agreement | Greedy-decision fidelity | Higher means fewer flips. Inspect the margins. |
 | Top-k overlap (`k=5`, `k=10`) | Near-boundary stability | Higher is better; distinguishes a small rank swap from loss of the reference candidate set. |
 | BF16 top-1 rank under candidate logits | Decision-boundary diagnostic | Lower is better; rank `1` is exact top-1 retention. |
 | K/V reconstruction error | Mechanism/debugging metric only | Useful for localization, but never overrides worse model-logit fidelity. |
 | Task accuracy / executable outcome | Milestone and promotion evidence | Required before support/default claims; not part of every inner-loop screen. |
 
-Top-1 is discrete and can move non-monotonically when logits are close, so mean
-KL is the primary optimization metric while top-1/top-k are guards. A candidate
-with lower KL but worse top-1 is not promoted automatically; it is retained only
-as a diagnostic or transferred to the next numerical stage for resolution. No
-metric from a free-running candidate rollout is used to rank cache formats,
-because token-history cascade would confound the cache error being measured.
+Top-1 can change when logits are close. Use matched-context KL to investigate
+representation error, not to accept or reject a cache format. Free-running
+trajectories confound that comparison once token histories diverge. Use
+[the production checks](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for operator accuracy, model quality and ownership.
 
 ### Escalation ladder and wall-time budget
 
@@ -850,8 +849,8 @@ because token-history cascade would confound the cache error being measured.
 | --- | --- | --- | ---: | --- |
 | S0: host reconstruction | Captured K/V tensors; no new model session | Every math/layout edit | Seconds | Reject non-finite, shape-invalid, or clearly dominated formats. |
 | S1: fast numerical screen | Fixed small prompt mix, `512/8`, BF16-matched teacher forcing | Every credible format hypothesis | **At most 10 minutes total** for the candidate set | Rank by mean KL, then top-1/top-k and memory fit. Diagnostic only. |
-| S2: transfer | Winning candidate only, `4K/16` | After a material S1 improvement | Minutes, run separately | Reject short-context overfit or decode-step accumulation. |
-| S3: full numerical gate | Winning native candidate, clean `128K/16` | Before any quality/capacity promotion | Full benchmark wall time allowed | Require KL `<= 0.05`, top-1 `>= 90%`, finite logits, and intended-kernel evidence. |
+| S2: transfer | Promising candidates, `4K/16` | Before longer runs | Minutes, run separately | Investigate short-context overfit or decode-step accumulation. |
+| S3: long-context screen | Native candidate, clean `128K/16` | Before claiming that scope | Full benchmark wall time allowed | Check finite logits, actual dispatch and cache ownership. Report KL and top-1. |
 | S4: functional/task gate | Bounded natural suite, then broader long-context/reasoning/code/agentic tasks | At milestones and before support/default status | Separate scheduled run | Measure user-visible impact; report BF16 and candidate absolute scores plus paired deltas. |
 
 The S1 prompt mix is fixed before candidate measurement and contains more than a
@@ -864,7 +863,7 @@ held-out shapes; prompt-specific or 512-only improvements are rejected.
 | Harness / evidence | Fast-loop role | Claim boundary |
 | --- | --- | --- |
 | `scripts/qwen35_paro_kv_format_ablation.py` | Primary S0/S1 emulation screen; load one BF16 resident-weight session, reset request state across formats, and emit KL/top-1/top-k plus 256K memory projections. | Ranks representations only; reconstructed BF16 cache and current-row semantics are not a native production result. |
-| `scripts/qwen35_paro_int8_kv_quality_sweep.py` | S2/S3 native matched-context transfer and final numerical gate. | Correctness evidence for the named model/context/history; not downstream task accuracy. |
+| `scripts/qwen35_paro_int8_kv_quality_sweep.py` | S2/S3 native matched-context comparison. | Drift diagnostics for the named model/context/history; not downstream task accuracy. |
 | `scripts/qwen35_paro_kv_functional_mc.py` | Small milestone smoke after a candidate survives numerical transfer. `--limit`/category selection may be used for developer sanity, while the full retained row remains canonical. | Restricted-choice evidence only; never a broad natural-task claim. |
 | RULER/NoLiMa/HELMET-RAG-style length subsets | Later long-context retrieval/reasoning coverage. | Run for finalist/promoted formats, not each quantizer edit. |
 | MATH/HumanEval/IFEval/BFCL-Memory-style subsets | Reasoning, executable code, instruction, and agentic/tool-call coverage. | Required to characterize real-world impact; score against ground truth rather than BF16 text equality. |
@@ -909,11 +908,9 @@ and projected storage at 256K:
 | KVarN-informed INT8 | `0.27125 / 1.25017` | **`88.89%`** | `77.78% / 80.00%` | `0.073 GiB` | Better than baseline mean KL; no gate pass |
 
 Hadamard group32 then transferred to the separate 4K/16 emulation in 29.17
-seconds. Top-1 **passes** at `94.12%`, but mean/max KL is
-**`0.15512/1.14267`**, so mean KL is 3.10x the `0.05` limit. The combined gate
-therefore rejects. No native HIP kernel, 128K gate, or downstream task benchmark
-was run; doing so after an S2 numerical rejection would add cost without a
-promotion path. Compact evidence:
+seconds. Top-1 was `94.12%`, but mean/max KL was `0.15512/1.14267`, so the
+old S2 screen stopped the experiment. No native HIP kernel, 128K gate, or
+downstream task benchmark was run. Model quality remains unknown. Compact evidence:
 [`2026-07-13-w7900-paro-int8-kv-external-format-screen.json`](../../benchmarks/results/2026-07-13-w7900-paro-int8-kv-external-format-screen.json).
 
 ### Same-weight GGUF Hadamard/KIVI isolation

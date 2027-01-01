@@ -6,8 +6,9 @@ owns: External DMS architecture, exact-Q4 training campaign, sidecar sizing, and
 
 Last updated: 2026-08-24
 
-> **Current status:** the frozen epoch-20 exact-budget **W8192** policy is
-> **qualified at 32K and 128K** on source-disjoint four-category final suites.
+> **August campaign:** the frozen epoch-20 exact-budget **W8192** policy met
+> the then-current 32K and 128K thresholds on source-disjoint four-category final suites.
+> Apply [today's model and ownership checks](../EXECUTION-PROFILES.md) to new decisions.
 > With the retained wave-cooperative kernel, 128K records max/mean KL
 > 0.002899/0.000321, 100% top-1, 1.882225x live CR, 3.750 GiB less BF16 K/V
 > payload, and c1 decode parity with dense (136.27 versus 137.43 ms/token).
@@ -48,7 +49,7 @@ The normative KV ABI and broader storage roadmap remain in
 | How long did training take? | The retained short candidate took **99.42 s** internally. Exact 32K fine-tuning to epoch 20 took **583.07 s cumulative trainer time**, plus **637.08 s** for train-only per-head calibration. |
 | How long did the measured retained pipeline take? | **774 seconds (12m54s)** for capture, labels, final training, and both quality gates; excludes data curation, replay, code development, and cache warmup. |
 | What candidate passed? | **CR2/window256:** max KL `0.009691`, 100% top-1, 1.54293x observed total live-cell compression on 768-token heldouts. |
-| Did CR4 or CR8 pass? | **No.** Their max KL values were `0.08908` and `0.24993`, above the `0.05` outer floor. |
+| Did CR4 or CR8 pass the old screen? | **No.** Their max KL values were `0.08908` and `0.24993`. These alone do not establish a quality loss. |
 | Does this already save serving memory? | **Yes for the explicit c1 post-prefill owner:** frozen W8192 stores 4.250 GiB versus 8.000 GiB dense-equivalent BF16 payload at 128K, saving 3.750 GiB. Full production capacity qualification remains open because prefill still has a dense peak and same-host sampled controls are missing. |
 | Can it become faster than dense decode? | **It now reaches measured c1 parity at 128K.** Wave-cooperative compact attention runs at **136.27 ms/token (7.34 tok/s)** versus matched dense **137.43 ms/token**, while retaining 1.882x live-KV compression. At 32K it is **104.62 vs 99.96 ms/token** (4.67% slower). Concurrent serving and product-default admission remain open. |
 | Is it quantization-independent? | The BF16 sidecar representation is not tied to GGUF storage, but the current metadata and evidence are intentionally bound to one exact Q4_K_M file. Every additional quant requires calibration and qualification. |
@@ -525,8 +526,8 @@ Measured wall time: **300 seconds**.
 | CR4 | 0.00654767 | 0.01594721 | 0.08908000 | 100% | 189,528 | 395,264 | 2.08552x | Reject |
 | CR8 | 0.01610897 | 0.04496638 | 0.24993262 | 100% | 157,904 | 395,264 | 2.50319x | Reject |
 
-CR4 and CR8 are rejected despite 100% top-1 because maximum KL exceeds the
-project's `0.05` outer safety floor. The first retained failure is
+The August screen rejected CR4 and CR8 despite 100% top-1 because maximum
+KL exceeded the former `0.05` limit. The first retained outlier is
 `mixed_ja_en-08`, decode step 3.
 
 CR2 category slices:
