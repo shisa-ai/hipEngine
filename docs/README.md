@@ -79,7 +79,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: sections -->
 | Directory | Contents | Files |
 | --- | --- | --- |
-| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 60 |
+| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 61 |
 | [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 99 |
 | [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 20 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
@@ -95,6 +95,7 @@ front-matter, and this table names the ones whose current state matters most.
 | --- | --- |
 | [`reference/PRODUCTION-ACCURACY-POLICY-REVIEW-2026-08-31.md`](reference/PRODUCTION-ACCURACY-POLICY-REVIEW-2026-08-31.md) | Dated evidence review of production cutoffs, calibration limits, practical quality impact, cutoff-excluded performance, and recalibration triggers. |
 | [`reference/PRODUCTION-NUMERICS-CAMPAIGN.md`](reference/PRODUCTION-NUMERICS-CAMPAIGN.md) | Approved evaluator, calibration, historical-recovery, c1, and c>N/A4 campaign. |
+| [`reference/TRELLIS.md`](reference/TRELLIS.md) | EXL3 implementation campaign, FITQ 2.0 comparison plan, quantizers and external engine sources. |
 | [`reference/IMPLEMENTATION.md`](reference/IMPLEMENTATION.md) | Current implementation status, concrete milestones, and integration notes. |
 | [`archive/SOL-OPTIMIZATION.md`](archive/SOL-OPTIMIZATION.md) | Closed first-generation gfx1151/gfx1100 PARO/GGUF optimization ledger (`SOL-R0`-`R9`, `SOL-E1`/`E2`); its concurrency premise is superseded by [`archive/CONCURRENCY.md`](archive/CONCURRENCY.md) and it is retained as a dated record. |
 | [`campaigns/OPTIMIZE.md`](campaigns/OPTIMIZE.md) | Optimization board for Qwen3.5-35B-A3B-PARO MoE; accepted/rejected/deferred candidates. |

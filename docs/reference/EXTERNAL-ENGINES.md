@@ -81,7 +81,7 @@ lives in
 | ds4 (DwarfStar) | [antirez/ds4](https://github.com/antirez/ds4) | Metal on Apple Silicon, CUDA including multi-GPU, ROCm on Strix Halo | Its own GGUF releases | Source build, one `make` target per platform | MIT | A few large models on consumer hardware, with SSD streaming and multi-machine tensor parallelism. |
 | vLLM | [vllm-project/vllm](https://github.com/vllm-project/vllm) · [docs](https://docs.vllm.ai/) | NVIDIA, AMD, Intel GPUs and CPUs | HF checkpoints, many quant formats | pip/uv, container, source | Apache-2.0 | Serving throughput at scale: paged KV, continuous batching, every parallelism axis. |
 | SGLang | [sgl-project/sglang](https://github.com/sgl-project/sglang) · [docs](https://docs.sglang.io/) | NVIDIA, AMD Instinct, TPU, Intel, Apple Silicon, Ascend | HF checkpoints | Docker, pip/uv, source | Apache-2.0 | Prefix-heavy agentic serving through a radix cache and a structured-generation frontend. |
-| ExLlamaV3 | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) · [TabbyAPI](https://github.com/theroyallab/tabbyAPI/) | NVIDIA consumer GPUs (CUDA only) | EXL3 quants, HF checkpoints | Wheels, PyPI, source | MIT | Quality per bit (EXL3/QTIP), plus consumer tensor and expert parallelism. |
+| ExLlamaV3 | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) · [TabbyAPI](https://github.com/theroyallab/tabbyAPI/) | NVIDIA CUDA, AMD RDNA Wave32 (Linux ROCm) | EXL3 quants, HF checkpoints | Wheels, PyPI, source | MIT | Quality per bit (EXL3/QTIP), plus consumer tensor and expert parallelism. |
 | TensorFold | [ashhart/TensorFold](https://github.com/ashhart/TensorFold) · [tensorfold.dev](https://tensorfold.dev/) | Apple Silicon (Metal) and NVIDIA (CUDA, incl. GB10) | MLX and HF checkpoints | Homebrew, release archives, desktop app | Apache-2.0 | One Zig binary across Metal and CUDA, with explicit capacity reporting. |
 | kvmem | [kvmem/kvmem](https://github.com/kvmem/kvmem) | NVIDIA (Windows packages); llama.cpp on CUDA, ROCm beta | Whatever the backend loads | Windows packages, source build | Not stated | Virtualizing KV history across RAM and SSD with backend-exact restore. |
 
@@ -1583,7 +1583,7 @@ Limits that matter for comparison:
 ### ExLlamaV3
 
 [`turboderp-org/exllamav3`](https://github.com/turboderp-org/exllamav3) — MIT,
-Python with compiled CUDA extensions, NVIDIA consumer GPUs. The recommended
+Python with compiled CUDA or ROCm extensions. The recommended
 server is [`theroyallab/tabbyAPI`](https://github.com/theroyallab/tabbyAPI/).
 
 The quantization-and-inference library the EXL3 format comes from, and the
@@ -1604,8 +1604,7 @@ Strengths:
 
 Limits that matter for comparison:
 
-- CUDA only upstream. ROCm appears downstream (Kyojin, above) rather than as a
-  supported target.
+- [Upstream ROCm](https://github.com/turboderp-org/exllamav3#installation) targets Linux RDNA Wave32, not CDNA. See the [trellis review](TRELLIS.md) for HIP implementations and comparison plans.
 - Torch is a hard dependency with a version matrix to satisfy.
 - Linux and Windows x86_64; no Apple or CPU-only path.
 - The library is not a server, and TabbyAPI has its own release cadence and
