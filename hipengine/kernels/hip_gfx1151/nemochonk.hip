@@ -5942,6 +5942,33 @@ __global__ void __launch_bounds__(256) nemo_join_experts(
     out[static_cast<int64_t>(token) * width + d] = f32_to_bf16(vals[n] * inv * weight[d]);
 }
 
+// Sums of a prompt's pairs from the CPU, to where the GPU's own are.
+__global__ void nemo_await_sums(NemoMail* mail, uint32_t sequence) {
+  const auto start = wall_clock64();
+  while (__atomic_load_n(&mail->answered, __ATOMIC_ACQUIRE) != sequence) {
+    if (wall_clock64() - start > 150000000ll) {
+      __atomic_store_n(&mail->failed, 1u, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
+
+__global__ void nemo_place_sums(const float* sums, const int* place, float* accum, int width) {
+  const int64_t from = static_cast<int64_t>(blockIdx.x) * width, to = static_cast<int64_t>(place[blockIdx.x]) * width;
+  for (int d = threadIdx.x * 4; d < width; d += blockDim.x * 4)
+    *reinterpret_cast<float4*>(accum + to + d) = *reinterpret_cast<const float4*>(sums + from + d);
+}
+
+extern "C" int hipengine_nemo_place_sums(void* mail, const float* sums, const int* place, float* accum,
+    int pairs, int width, int sequence, hipStream_t stream) {
+  if (!mail || !sums || !place || !accum || pairs < 1 || width < 4 || width % 4) return hipErrorInvalidValue;
+  nemo_await_sums<<<1, 1, 0, stream>>>(static_cast<NemoMail*>(mail), static_cast<uint32_t>(sequence));
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  nemo_place_sums<<<pairs, 64, 0, stream>>>(sums, place, accum, width);
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_nemo_split_routes(int* ids, const float* weights, const uint16_t* latent,
     int* state, void* mail, int* copies, int keys, int slots, int pairs, int tokens, int width,
     int experts, int base, int most, int sequence, float cooling, float margin, float floor, hipStream_t stream) {

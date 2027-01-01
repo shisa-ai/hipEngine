@@ -439,6 +439,13 @@ class NemochonkGlue:
     def settle_lookup(self, state, keys):
         self._call("hipengine_nemo_settle_lookup", (_V, _I), (state, keys))
 
+    def place_sums(self, mail, sums, place, accum, pairs, width, sequence):
+        self._call(
+            "hipengine_nemo_place_sums",
+            (_V,) * 4 + (_I,) * 3,
+            (mail, sums, place, accum, pairs, width, sequence),
+        )
+
     def join_experts(self, accum, ids, mail, weight, out, tokens, top_k, width, sequence, eps):
         self._call(
             "hipengine_nemo_join_experts",

@@ -444,7 +444,8 @@ versus 1193.2 at 2048-token calls, with 0.57 GiB free after the MTP workspace
 and a 33,024-token context; AR at 8192-token calls measured 2027.6 tok/s. With
 the expert budget capped to 12 GiB (the 24 GB card shape), code/general_en
 measured 34.1 tok/s AR and 40.5 tok/s MTP adaptive, still AR-identical; host
-expert reads bound that shape.
+expert reads bound that shape. This was before the CPU computed missing experts
+([current numbers](#open-limits)).
 
 On Radeon 8060S on 2026-12-31 (release workload at `499e72122`, the rest at `1cd290564`):
 
@@ -637,14 +638,20 @@ elementwise/normalization glue.
   expert banks exceed the device budget, the loader keeps the trunk, shared
   experts, draft head and early routed layers on the GPU. Later banks use
   pinned system RAM and share one pool of GPU slots for recently used
-  experts. Batches of up to eight tokens leave the other experts to the CPU
-  (AVX2), which gives the same bits as the GPU, while the hottest of them move
-  into the pool in the background. Larger batches copy each missing expert they
-  use into the pool once, beside the computation. Limited to 12 GiB of experts
-  on a W7900 with a PCIe 4.0 x8 link and a Ryzen 9 5950X (24 of 28 banks in
-  RAM, the shape of a 24 GB card), four chat prompts decode at 71.6 tok/s, and
-  at 81.6 to 87.1 tok/s with MTP. With every missing expert copied first it was
-  48.8 and 44.3. An 8192-token prompt reads at 2768 tok/s, before 1587.
+  experts. Batches of up to 64 tokens leave the other experts to the CPU
+  (AVX2), which gives the same bits as the GPU. While decoding, the hottest of
+  them move into the pool in the background. In longer prompts the CPU takes the
+  experts with the fewest rows, and the others are copied into the pool once,
+  beside the computation. That choice depends on the prompt alone, so a repeated
+  prompt gives the same bits. The profile with exact arithmetic copies them all.
+  Most of the workspace of long prompts lies in slots of the pool, which hold
+  experts again while decoding. A prompt empties only the slots it needs. Limited to 12 GiB of experts on a W7900 with a
+  PCIe 4.0 x8 link and a Ryzen 9 5950X (23 of 28 banks in RAM, the shape of a
+  24 GB card), four chat prompts decode at 73 to 74 tok/s, and at 95 tok/s with
+  MTP. With every missing expert copied first it was 48.8 and 44.3. Prompts of
+  512, 2048 and 8192 tokens read at 1101, 2338 and 3902 tok/s, before 326, 831
+  and 1587, and a chat prompt takes 0.15 s, before 0.64 s. The split between the
+  CPU and the link uses costs measured on that host.
   When an allocation for vision, MTP workspace or a later runner runs out of
   device memory, the loader moves one hot expert bank to pinned host memory on
   demand and adds it to that shared promotion pool; this needs no reserve for

@@ -293,11 +293,21 @@ struct Bank {
   const uint8_t *up, *up_scale, *down, *down_scale;
 };
 
+// Pairs of a prompt, grouped by expert: those of job i are start[i] up to start[i + 1].
+struct Pairs {
+  int jobs = 0;
+  const int32_t *expert, *start, *token;
+  const float* weight;
+  const uint16_t* latent;  // one row per token
+  float* sums;             // one row per pair
+};
+
 struct Request {
   Mail* mail;
   Bank bank;
   uint32_t sequence;
   int tokens;
+  Pairs pairs;  // with jobs, everything is here already and only `answered` is used
 };
 
 // Threads that spin while a pass runs and sleep between requests.
@@ -329,6 +339,10 @@ class Engine {
     out[1] = busy_us_;
     out[2] = requests_;
     out[3] = failures_;
+  }
+  void compute(const Bank& bank, const Pairs& pairs) {
+    std::lock_guard<std::mutex> lock(direct_);
+    run(bank, pairs);
   }
   // Compute without a mailbox, for tests.
   void compute(const Bank& bank, const int32_t* expert, const float* weight, const uint16_t* latent,
@@ -375,6 +389,15 @@ class Engine {
       }
       active_ = true;  // helpers keep spinning
       if (sleepers_.load()) wake();
+      if (r.pairs.jobs) {
+        const auto start = Clock::now();
+        compute(r.bank, r.pairs);
+        busy_us_ = busy_us_ + std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        requests_ = requests_ + 1;
+        r.mail->answered.store(r.sequence, std::memory_order_release);
+        active_ = submitted_.load() > served + 1;
+        continue;
+      }
       auto limit = Clock::now() + std::chrono::seconds(10);
       bool arrived = true;
       for (int i = 0; int32_t(r.mail->ready.load(std::memory_order_acquire) - r.sequence) < 0; ++i) {
@@ -416,8 +439,9 @@ class Engine {
       finished_.fetch_add(1, std::memory_order_acq_rel);
     }
   }
-  void parallel(int tasks, bool second) {
-    second_ = second;
+  enum Step { kFirst, kSecond, kWhole };
+  void parallel(int tasks, Step step) {
+    step_ = step;
     tasks_ = tasks;
     next_.store(0, std::memory_order_relaxed);
     finished_.store(0, std::memory_order_relaxed);
@@ -428,9 +452,19 @@ class Engine {
   }
   void work() {
     for (int i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < tasks_;)
-      second_ ? second_matrix(i) : first_matrix(i);
+      step_ == kFirst ? first_matrix(i) : step_ == kSecond ? second_matrix(i) : whole_expert(i);
   }
   static constexpr int kUpRows = 256;
+  void up(int rows, const uint8_t* w, const uint8_t* e, const UpInput* const* in, uint16_t* const* out,
+          int begin, int end) {
+    switch (rows) {
+      case 1: return up_rows<1>(w, e, g_, in, activation_.data(), out, begin, end);
+      case 2: return up_rows<2>(w, e, g_, in, activation_.data(), out, begin, end);
+      case 3: return up_rows<3>(w, e, g_, in, activation_.data(), out, begin, end);
+      case 4: return up_rows<4>(w, e, g_, in, activation_.data(), out, begin, end);
+      default: return up_rows<8>(w, e, g_, in, activation_.data(), out, begin, end);
+    }
+  }
   void first_matrix(int i) {
     const int pieces = g_.hidden / kUpRows;
     const Job& job = jobs_[i / pieces];
@@ -445,12 +479,7 @@ class Engine {
         in[k] = &inputs_[job.pair[at + k] / top_k_];
         out[k] = hidden_.data() + size_t(job.pair[at + k]) * g_.hidden;
       }
-      switch (rows) {
-        case 1: up_rows<1>(w, e, g_, in, activation_.data(), out, begin, begin + kUpRows); break;
-        case 2: up_rows<2>(w, e, g_, in, activation_.data(), out, begin, begin + kUpRows); break;
-        case 3: up_rows<3>(w, e, g_, in, activation_.data(), out, begin, begin + kUpRows); break;
-        default: up_rows<4>(w, e, g_, in, activation_.data(), out, begin, begin + kUpRows);
-      }
+      up(rows, w, e, in, out, begin, begin + kUpRows);
       for (int k = 0; k < rows; ++k)
         find_used(out[k] + begin, kUpRows, used_.data() + (size_t(job.pair[at + k]) * g_.hidden + begin) / kStrip);
     }
@@ -465,6 +494,41 @@ class Engine {
       down_part(w, e, g_, hidden_.data() + pair * g_.hidden, used_.data() + pair * g_.hidden / kStrip,
                 weight_[pair], sums_ + pair * g_.latent, i % parts);
     }
+  }
+  // All of an expert's rows on one thread, for requests with many experts.
+  void whole_expert(int i) {
+    thread_local std::vector<UpInput> inputs(8);
+    thread_local std::vector<uint16_t> hidden;
+    thread_local std::vector<uint32_t> used;
+    hidden.resize(size_t(8) * g_.hidden);
+    used.resize(size_t(8) * g_.hidden / kStrip);
+    const int64_t expert = pairs_.expert[i];
+    const uint8_t *up_codes = bank_.up + expert * g_.up_bytes(), *up_scale = bank_.up_scale + expert * g_.scale_bytes();
+    const uint8_t *down = bank_.down + expert * g_.up_bytes(), *down_scale = bank_.down_scale + expert * g_.scale_bytes();
+    for (int at = pairs_.start[i], rows; at < pairs_.start[i + 1]; at += rows) {
+      const int left = pairs_.start[i + 1] - at;
+      rows = left >= 8 ? 8 : std::min(left, 4);
+      const UpInput* in[8];
+      uint16_t* out[8];
+      for (int k = 0; k < rows; ++k) {
+        arrange(pairs_.latent + int64_t(pairs_.token[at + k]) * g_.latent, g_.latent, inputs[k]);
+        in[k] = &inputs[k];
+        out[k] = hidden.data() + size_t(k) * g_.hidden;
+      }
+      up(rows, up_codes, up_scale, in, out, 0, g_.hidden);
+      for (int k = 0; k < rows; ++k) {
+        uint32_t* mine = used.data() + size_t(k) * g_.hidden / kStrip;
+        find_used(out[k], g_.hidden, mine);
+        for (int part = 0; part < g_.latent / kPart; ++part)
+          down_part(down, down_scale, g_, out[k], mine, pairs_.weight[at + k], pairs_.sums + int64_t(at + k) * g_.latent, part);
+      }
+    }
+  }
+  void run(const Bank& bank, const Pairs& pairs) {
+    bank_ = bank;
+    pairs_ = pairs;
+    parallel(pairs.jobs, kWhole);
+    experts_run_ = experts_run_ + double(pairs.jobs);
   }
   void run(const Bank& bank, const int32_t* expert, const float* weight, const uint16_t* latent,
            float* sums, int tokens) {
@@ -483,8 +547,8 @@ class Engine {
     bank_ = bank;
     weight_ = weight;
     sums_ = sums;
-    parallel(int(jobs_.size()) * (g_.hidden / kUpRows), false);
-    parallel(int(jobs_.size()) * (g_.latent / kPart), true);
+    parallel(int(jobs_.size()) * (g_.hidden / kUpRows), kFirst);
+    parallel(int(jobs_.size()) * (g_.latent / kPart), kSecond);
     experts_run_ = experts_run_ + double(jobs_.size());
   }
 
@@ -498,7 +562,8 @@ class Engine {
   Bank bank_{};
   const float* weight_ = nullptr;
   float* sums_ = nullptr;
-  bool second_ = false;
+  Step step_ = kFirst;
+  Pairs pairs_;
   int tasks_ = 0;
   alignas(64) std::atomic<int> next_{0};
   alignas(64) std::atomic<int> finished_{0};
@@ -550,7 +615,15 @@ void hipengine_host_experts_destroy(void* engine) { delete static_cast<Engine*>(
 
 void hipengine_host_experts_submit(void* engine, void* mail, const uint8_t* up, const uint8_t* up_scale,
                                    const uint8_t* down, const uint8_t* down_scale, uint32_t sequence, int tokens) {
-  static_cast<Engine*>(engine)->submit({static_cast<Mail*>(mail), {up, up_scale, down, down_scale}, sequence, tokens});
+  static_cast<Engine*>(engine)->submit({static_cast<Mail*>(mail), {up, up_scale, down, down_scale}, sequence, tokens, {}});
+}
+
+void hipengine_host_experts_submit_pairs(void* engine, void* mail, const uint8_t* up, const uint8_t* up_scale,
+                                         const uint8_t* down, const uint8_t* down_scale, const int32_t* expert,
+                                         const int32_t* start, const int32_t* token, const float* weight,
+                                         const uint16_t* latent, float* sums, uint32_t sequence, int jobs) {
+  static_cast<Engine*>(engine)->submit({static_cast<Mail*>(mail), {up, up_scale, down, down_scale}, sequence, 0,
+                                        {jobs, expert, start, token, weight, latent, sums}});
 }
 
 void hipengine_host_experts_compute(void* engine, const uint8_t* up, const uint8_t* up_scale, const uint8_t* down,

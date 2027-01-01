@@ -18,6 +18,7 @@ _SIGNATURES = {
     "create": (_V, (_I, _I, _I, _I, _V)),
     "destroy": (None, (_V,)),
     "submit": (None, (_V,) * 6 + (_U, _I)),
+    "submit_pairs": (None, (_V,) * 12 + (_U, _I)),
     "compute": (None, (_V,) * 9 + (_I,)),
     "stats": (None, (_V, _V)),
 }
@@ -96,6 +97,16 @@ class HostExperts:
     def submit(self, mail: int, bank: tuple[int, ...], sequence: int, tokens: int) -> None:
         """Answer ``mail`` once the GPU has written ``sequence`` into it. ``bank`` holds host pointers."""
         _library().hipengine_host_experts_submit(self._handle, mail, *bank, sequence, tokens)
+
+    def submit_pairs(self, mail: int, bank: tuple[int, ...], expert, start, token, weight, latent: int, sums: int,
+                     sequence: int) -> None:
+        """Compute pairs grouped by expert into ``sums``, one row each, then set the mail's second word.
+
+        ``start`` has one entry more than ``expert``. The arrays must live until the answer.
+        """
+        _library().hipengine_host_experts_submit_pairs(
+            self._handle, mail, *bank, expert.ctypes.data, start.ctypes.data, token.ctypes.data, weight.ctypes.data,
+            latent, sums, sequence, len(expert))
 
     def compute(self, bank, experts, weights, latent, tokens: int, out: np.ndarray) -> None:
         _library().hipengine_host_experts_compute(

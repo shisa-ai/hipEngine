@@ -199,6 +199,41 @@ def test_host_memory_bounds_the_spill_but_not_below_the_shortfall(host, cold):
     assert tier.slots >= 10
 
 
+@pytest.mark.parametrize('budget', [0, 40, 130, 270, 279])
+def test_pool_grows_by_the_prompt_arrays_it_holds(budget):
+    from hipengine.runtime.nemochonk_residency import LEAST_SLOTS, _place, _tails
+
+    bank, experts, blocks = 17 << 19, 256, list(range(28))
+    batches = [{'a': 5 << 20, 'b': 3 << 20, 'c': 4097, 'd': 1}, {'a': 1 << 20, 'e': 9000}]
+    room, saved = budget * bank // 10, 8 << 20
+    plain, tier = ExpertResidency(Runtime()), ExpertResidency(Runtime())
+    plain.plan(blocks, bank_bytes=bank, budget=room, experts=experts, top_k=10)
+    tier.plan(blocks, bank_bytes=bank, budget=room, experts=experts, top_k=10, batches=batches, saved=saved)
+    if not tier.lent:
+        assert (tier.slots, tier.cold) == (plain.slots, plain.cold)
+        assert budget == 0  # the pool would have no slots of its own
+        return
+    assert tier.slots >= tier.lent + LEAST_SLOTS
+    device = lambda t: (len(blocks) - len(t.cold)) * experts + t.slots
+    assert device(plain) < device(tier) <= len(blocks) * experts
+    used = (len(blocks) - len(tier.cold)) * bank + tier.slots * (bank // experts + 8)
+    assert used + tier._state_bytes(len(blocks) * experts, 0) <= room + saved
+    width = bank // experts * 8 // 17
+    tails = _tails(4096, width, tier.slots, tier.lent)
+    for arrays in batches:
+        places = _place(arrays, tails)
+        taken = sorted((at, at + arrays[name]) for name, at in places.items())
+        assert all(a[1] <= b[0] for a, b in zip(taken, taken[1:]))
+        for start, end in taken:
+            assert start % 4096 == 0 and any(at <= start and end <= at + size for at, size in tails)
+
+
+def test_no_lending_while_every_expert_has_a_place():
+    tier = ExpertResidency(Runtime())
+    tier.plan([1, 2], bank_bytes=1 << 20, budget=2 << 20, experts=256, batches=[{'a': 1 << 18}], saved=1 << 18)
+    assert not tier.cold and not tier.slots and not tier.lent
+
+
 def test_no_pool_when_one_token_does_not_fit():
     tier = ExpertResidency(Runtime())
     for budget in (-1, 0, 2000):
