@@ -178,6 +178,21 @@ def test_replay_publishes_cursors_once_and_retires_children_first(monkeypatch):
     rt.stream_destroy.assert_called_once_with(7)
 
 
+def test_a_recording_scores_the_context_and_not_the_window():
+    from types import SimpleNamespace
+
+    from hipengine.runtime.qwen4_exp_batch_runner import Qwen4ExpGGUFBatchRunner
+
+    def scored(longest, window):
+        owner = SimpleNamespace(index_states=[SimpleNamespace(compression_ratio=4, complete_blocks=window // 4)])
+        return Qwen4ExpGGUFBatchRunner._blocks_to_score(owner, longest)
+
+    # Position 4,098 is the last with 1,024 whole blocks.
+    assert [scored(at, 262_144) for at in (2_048, 4_098, 4_099, 8_194, 8_195, 31_269, 262_143)] == [
+        1_024, 1_024, 2_048, 2_048, 4_096, 8_192, 65_536]
+    assert [scored(at, 4_352) for at in (2_048, 4_098, 4_099, 4_351)] == [1_024, 1_024, 1_088, 1_088]
+
+
 def test_only_a_shape_of_several_rows_that_comes_often_is_recorded():
     owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4')
     assert [owner.often('two') for _ in range(replay.ROWS_CAPTURE_STEPS)] == [False] * (

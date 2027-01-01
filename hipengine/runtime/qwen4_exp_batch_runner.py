@@ -2461,6 +2461,11 @@ class Qwen4ExpGGUFBatchRunner:
             mode = capture_mode(self.index_states, position, slot)
             if mode is not None:
                 policy = self._replay_policy(rows)
+                if mode:
+                    scored = self._blocks_to_score(position)
+                    policy += (scored,)
+                    for index in self.index_states:
+                        index.capture_blocks = scored
                 # Pool capacity is page-rounded and can overstate the request budget.
                 remaining = capture_span(position, self._admissions[slot].requested_end, mode,
                                          self.index_states[0].dense_equivalent_limit)
@@ -2496,15 +2501,23 @@ class Qwen4ExpGGUFBatchRunner:
             return None
         longest, scored = int(plan.positions.max()), 0
         if longest >= min((index.dense_equivalent_limit for index in self.index_states), default=1 << 62):
-            index = self.index_states[0]
             if not self._selects_any_rows():
                 return None
-            scored = LEAST_SCORED_BLOCKS
-            while scored < (longest + 1) // index.compression_ratio:
-                scored *= 2
-            scored = min(scored, index.complete_blocks)
+            scored = self._blocks_to_score(longest)
         return (plan.rows, self._check.shape if plan.requests else None, frozenset(self._taps),
                 self._replay_policy(plan.rows), scored)
+
+    def _blocks_to_score(self, longest: int) -> int:
+        """How many blocks a recording scores for contexts up to position ``longest``.
+
+        It is a power of two, so that few lengths need a recording of their own. Scoring all blocks of a window of
+        262,144 tokens instead takes 1.9 ms of each step on a Radeon 8060S, whatever the context holds.
+        """
+
+        index, scored = self.index_states[0], LEAST_SCORED_BLOCKS
+        while scored < (longest + 1) // index.compression_ratio:
+            scored *= 2
+        return min(scored, index.complete_blocks)
 
     def _selects_any_rows(self) -> bool:
         """Whether a pass with long contexts can run without the host: selection and attention for any rows."""

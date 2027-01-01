@@ -45,7 +45,8 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
             short = run(tuple(range(100, 612)))
             assert not owner.entries and owner.context is None
             params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True)
-        for length in (512, 4096, 2045):
+        # Short, long, across the change to sparse attention, and across 1,024 blocks, where a recording of its own begins.
+        for length in (512, 4096, 2045, 4032):
             prompt = tuple(100 + i % 1000 for i in range(length))
             batch._step_replay = None
             try:
@@ -62,7 +63,9 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
             params = SamplingParams(max_tokens=17, temperature=0, ignore_eos=True)
             assert run(tuple(range(100, 612))) == short
             assert owner.replays > prior
-        assert owner.captures == 2 and owner.replays > 0
+        scored = {policy[-1] for sparse, policy, _ in owner.entries if sparse}
+        assert scored == {1024, 4352 // batch.index_states[0].compression_ratio}
+        assert owner.captures == 3 and owner.replays > 0
         assert sum(sub.launches for sub in owner.entries.values()) == owner.captures + owner.replays
         assert not batch.graph_stats['reject'] and not batch.graph_stats['eager']
         # Each PLE stage needs a materialized residual. The head can consume
