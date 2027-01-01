@@ -20,8 +20,8 @@ profile use the BF16 trunk. The default serving runner owns up to eight
 per-request GDP/MQA state slots backed by a shared paged KV pool with
 `KVLiveSpans` block tables, copy-on-write pages and retained shared prefixes
 for AR and MTP rows (default capacity eight); it batches independent AR and MTP
-rows through shared weight passes. MTP draft candidates use a W8A16 copy of the LM head for fused
-argmax; target verification keeps the BF16 LM-head weights. The checkpoint declares FP8 for its
+rows through shared weight passes. Greedy tokens and MTP drafts are found with a
+[sketch of the LM head](../KERNELS.md#screened-output-head) and exact products. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
@@ -126,6 +126,9 @@ libraries, 2026-12-18) against the pinned snapshot above:
   prompts: 107.4 -> 119.0 tok/s and with MTP 155.2 -> 168.7 with the whole card,
   86.9 -> 94.2 and 110.6 -> 115.8 with 23.6 GiB of it, and the same tokens
   ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-head-ROXo8dHR2CNv.md)).
+  The MTP head drafts from the same sketch. That is no faster, but needs 432 MiB less than its
+  4-bit copy of the head
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sketched-drafts-hCUJ304Mr6aY.md)).
 - Exact LM-head screening (`acc186435`, replaced on 2027-01-01): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16

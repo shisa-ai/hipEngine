@@ -196,11 +196,6 @@ class ScreenedHead(_Owner):
             self._launch(x_ptr + first * self._stride, min(most, rows - first), self.DRAFT_DEVIATIONS,
                          (self._logits.ptr, ids_ptr + first * 64, values_ptr + first * 64), stream)
 
-    def bounds(self, row: int) -> int:
-        """Where the last launch of up to 16 rows left FP32 upper bounds of all logits of a row."""
-
-        return self._upper.ptr + row * -(-self.sketch.vocabulary // 32) * 32 * 4
-
     @property
     def result(self) -> tuple[int, int]:
         """Where the last launch left what ``tokens`` reads."""

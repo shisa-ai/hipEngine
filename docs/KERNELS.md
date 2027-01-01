@@ -781,11 +781,12 @@ and at uncertain positions in some languages, such as Thai and Korean.
 
 The Qwen4 batch runner uses it in `production` and `fast` for steps and checks in
 which nobody asks for logits. Sampled requests need them, and so do all others in
-the same pass. NemoChonk's runner uses it in the same way, and takes the bounds of a row
-as the scores from which its MTP head picks the next draft. `strict` always reads the whole head.
+the same pass. NemoChonk's runner uses it in the same way. `strict` always reads the whole head.
 `shortlist` finds the 16 likeliest tokens in the same way, with the 16th best of the
 64 exact products as the limit and bounds of one deviation. Qwen4's DFlash2
-drafter takes its candidates from it.
+drafter takes its candidates from it, and NemoChonk's MTP head its drafts. That head also
+needs the chance of a draft: its share of the 16 tokens and 27 times the 16th, which
+stands for all others.
 
 ## Qwen4Exp routed-expert F16 GEMMs
 

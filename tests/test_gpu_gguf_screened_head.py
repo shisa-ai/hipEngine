@@ -219,7 +219,6 @@ def test_the_bounds_hold_and_are_as_wide_as_the_theory_says(device, kind):
     head.launch(device.put(given).ptr, 16)
     head.runtime.device_synchronize()
     upper, about = np.empty((16, 8192), np.float32), np.empty((8192, 4), np.float32)
-    assert head.bounds(3) == head._upper.ptr + 3 * upper[0].nbytes
     copy_device_to_host(host_array_ptr(upper), head._upper, upper.nbytes, runtime=head.runtime)
     copy_device_to_host(host_array_ptr(about), head.sketch._buffers[2], about.nbytes, runtime=head.runtime)
     mean = np.empty(kind.features, np.float32)

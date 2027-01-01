@@ -22,6 +22,20 @@ def _hip_available() -> bool:
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 
 
+@pytest.fixture(autouse=True)
+def _sure_drafts(monkeypatch):
+    """A head with random weights is never sure of a token, and would hardly draft: draft as if it gave no chances.
+
+    Returns the real ones.
+    """
+
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    real = NemochonkMTPDeviceRunner.draft_probabilities
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "draft_probabilities", lambda self, rows: None)
+    return real
+
+
 def _build_runner(
     tmp_path: Path,
     pattern: str,
@@ -2150,55 +2164,46 @@ def test_small_row_rowtile_matches_chunked_bitwise():
                 runtime.free(ptr)
 
 
-def test_device_mtp_w8_draft_head_matches_quantized_reference(tmp_path: Path):
-    from hipengine.core.hip import HipMemcpyKind
-    from hipengine.loading.nemochonk import bf16_bits_to_float32, round_bf16
-    from hipengine.quant.w8a16 import (
-        dequantize_w8a16_per_output,
-        quantize_w8a16_per_output,
-    )
-    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+def test_drafts_are_the_best_tokens_of_the_full_head(tmp_path: Path, _sure_drafts):
+    """One draft and a batch of them, with their chances from the best 16 tokens."""
 
-    spec, host, weights, runner = _build_runner(
-        tmp_path, "*E", with_mtp=True, index_topk=8
-    )
-    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.runtime.nemochonk_device import NemochonkMTPBatchSegment, NemochonkMTPDeviceRunner
+
+    spec, host, weights, runner = _build_runner(tmp_path, "*E", with_mtp=True, index_topk=8)
+    runner.close()
+    full, drafts = (NemochonkMTPDeviceRunner(spec, weights, context_length=128, state_slots=3) for _ in range(2))
     try:
-        w8_weight, w8_scale = weights.ensure_w8_lm_head(chunk_rows=3)
-        assert weights.ensure_w8_lm_head() == (w8_weight, w8_scale)
-        mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
-        assert mtp_runner.draft_w8_head == (w8_weight, w8_scale, 256)
+        sketch = weights.head_sketch()
+        assert sketch is weights.head_sketch()
+        drafts.enable_screened_lm_head(sketch)
         rng = np.random.default_rng(11)
-        hidden = round_bf16(
-            rng.standard_normal((1, spec.hidden_size)).astype(np.float32) * 0.1
-        )
-        logits_ptr, hidden_ptr = mtp_runner.forward_device(
-            [5],
-            target_hidden=hidden,
-            start_pos=0,
-            compute_logits=True,
-            return_hidden=True,
-        )
-        assert logits_ptr == mtp_runner.ws["argmax_ids"]
-        candidate = mtp_runner.argmax_logits(logits_ptr, 1)[0]
-        hidden_bits = np.empty(spec.hidden_size, dtype=np.uint16)
-        runner.runtime.memcpy(
-            hidden_bits.ctypes.data,
-            hidden_ptr,
-            hidden_bits.nbytes,
-            HipMemcpyKind.DEVICE_TO_HOST,
-        )
-        final_hidden = bf16_bits_to_float32(hidden_bits).reshape(1, -1)
-        quantized = quantize_w8a16_per_output(host["lm_head.weight"])
-        dequantized = dequantize_w8a16_per_output(
-            quantized.qweight, quantized.scales
-        )
-        expected = int(np.argmax(final_hidden @ dequantized.T))
-        assert candidate == expected
+        rows = float32_to_bf16_bits(rng.standard_normal(3 * spec.hidden_size).astype(np.float32) * 0.1)
+        found = []
+        for mtp in (full, drafts):
+            held = mtp.allocator.alloc(rows.nbytes)
+            mtp._memcpy_h2d(held, rows)
+            steps = [NemochonkMTPBatchSegment(slot=i, token_ids=(5 + i,), target_hidden_ptr=held + i * spec.hidden_size * 2,
+                                              start_pos=0) for i in range(3)]
+            batch, _ = mtp.forward_batch_device(steps, compute_logits=True)
+            found.append((batch, mtp.argmax_logits(batch, 3), _sure_drafts(mtp, 3)))
+            mtp.reset()
+            one, _ = mtp.forward_device((5,), target_hidden_ptr=held, start_pos=0, compute_logits=True)
+            assert mtp.argmax_logits(one, 1) == found[-1][1][:1]
+        (logits_ptr, expected, none), (listed, tokens, chances) = found
+        assert tokens == expected and none is None and listed == drafts.ws["shortlist"]
+        mtp_logits, _ = full.forward_batch_device(
+            [NemochonkMTPBatchSegment(slot=i, token_ids=(5 + i,), target_hidden_ptr=full.allocator._allocations[-1][0]
+                                      + i * spec.hidden_size * 2, start_pos=0) for i in range(3)], compute_logits=True)
+        for row, chance in enumerate(chances):
+            best = np.sort(full.copy_logits_row(mtp_logits, row, 3).astype(np.float64))[::-1][:16]
+            shares = np.exp(best - best[0])
+            assert abs(chance - 1 / (shares.sum() + drafts.UNLISTED * shares[-1])) < 1e-3
     finally:
-        mtp_runner.close()
-        runner.close()
+        drafts.close()
+        full.close()
         weights.free()
+    assert weights._head_sketch is None and not sketch._buffers
 
 
 def test_generator_mtp_greedy_uses_device_resident_path(tmp_path: Path):
@@ -2610,7 +2615,6 @@ def test_greedy_screen_finds_the_token_of_the_full_head(tmp_path: Path, monkeypa
             tokens = list(range(3, 3 + rows))
             runner.reset()
             logits_ptr, _ = runner.forward_device(tokens, all_logits=True, exact_arithmetic=True)
-            logits = np.stack([runner.copy_logits_row(logits_ptr, row, rows) for row in range(rows)])
             full_ids = runner.argmax_logits(logits_ptr, rows)
 
             runner.reset()
@@ -2620,9 +2624,7 @@ def test_greedy_screen_finds_the_token_of_the_full_head(tmp_path: Path, monkeypa
             assert screened == screen.result[0] and not full_heads
             assert runner.argmax_logits(screened, rows) == full_ids
             assert full_heads == ([] if screen.candidates <= screen.ROOM else [rows])
-            for row in range(rows):
-                bounds = runner.copy_logits_row(runner.row_scores(screened, row), 0, 1)
-                assert (bounds >= logits[row]).all()
+            assert runner.row_scores(screened, 0) == 0
             with pytest.raises(ValueError, match=f"the last pass has {rows} rows"):
                 runner.argmax_logits(screened, rows + 1)
         if room is not None:
@@ -5060,7 +5062,6 @@ def test_device_mtp_batch_w8_draft_head_matches_single_slot(tmp_path: Path):
         kv_pool_pages=12,
         index_topk=8,
     )
-    w8_weight, w8_scale = weights.ensure_w8_lm_head()
     multi = NemochonkMTPDeviceRunner(
         spec,
         weights,
@@ -5080,9 +5081,9 @@ def test_device_mtp_batch_w8_draft_head_matches_single_slot(tmp_path: Path):
         )
         for _ in range(3)
     ]
-    multi.enable_w8_lm_head(w8_weight, w8_scale)
+    multi.enable_screened_lm_head(weights.head_sketch())
     for single in singles:
-        single.enable_w8_lm_head(w8_weight, w8_scale)
+        single.enable_screened_lm_head(weights.head_sketch())
     try:
         rng = np.random.default_rng(37)
         hidden = spec.hidden_size

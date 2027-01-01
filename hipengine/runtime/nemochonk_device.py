@@ -34,10 +34,6 @@ from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
-from hipengine.kernels.hip_gfx1100.linear.lm_head import (
-    lm_head_argmax_stage1_blocks,
-    w8a16_lm_head_argmax_rows_bf16,
-)
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
     w8a16_prefill_wmma128_out_bf16,
@@ -1030,13 +1026,11 @@ class NemochonkDeviceWeights:
         self.host_f32: dict[str, np.ndarray] = {}
         self._reader = _ShardReader()
         self._lm_head_info: TensorInfo | None = None
-        self._w8_lm_head: tuple[int, int] | None = None
         self._lowp_lm_head: tuple[int, int, int] | None = None
         self.use_w8_trunk = bool(use_w8_trunk)
         self.use_lowp_trunk = bool(use_lowp_trunk)
         self._w8_by_bf16_ptr: dict[int, tuple[int, int]] = {}
         self._lowp_by_bf16_ptr: dict[int, tuple[int, int, int]] = {}
-        self.w8_lm_head_seconds = 0.0
         self.lowp_lm_head_seconds = 0.0
         self.w8_trunk_seconds = 0.0
         self.lowp_trunk_seconds = 0.0
@@ -1758,6 +1752,16 @@ class NemochonkDeviceWeights:
 
     # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
     packed_head = False
+    _head_sketch: HeadSketch | None = None
+
+    def head_sketch(self) -> HeadSketch | None:
+        """Two signs per weight of the output head, made for the first user. None without kernels for that head."""
+        if self._head_sketch is None and not self.packed_head and self.spec.hidden_size <= 4096:
+            self._head_sketch = HeadSketch(
+                self.ptr("lm_head"), quant="bf16", features=self.spec.hidden_size,
+                vocabulary=self.spec.vocab_size, runtime=self.runtime,
+            )
+        return self._head_sketch
 
     def packed_product(self, x, weight, out, rows, in_features, out_features, *, exact_arithmetic=False) -> bool:
         """Multiply by a packed matrix if present. Exact checks use the decode reduction order."""
@@ -1782,56 +1786,6 @@ class NemochonkDeviceWeights:
 
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
-
-    def ensure_w8_lm_head(self, *, chunk_rows: int = 4096) -> tuple[int, int]:
-        """Build a resident W8A16 copy of the LM head for MTP draft argmax.
-
-        The target verifier keeps using the BF16 LM head; only draft candidates
-        come from this quantized copy, so target output quality is unchanged.
-        """
-
-        if self._w8_lm_head is not None:
-            return self._w8_lm_head
-        from hipengine.quant.w8a16 import quantize_w8a16_per_output
-
-        spec = self.spec
-        info = self._lm_head_info
-        vocab = int(spec.vocab_size)
-        hidden = int(spec.hidden_size)
-        if info is None or info.dtype != "BF16" or tuple(_tensor_shape(info)) != (vocab, hidden):
-            raise NemochonkDeviceError(
-                "W8A16 draft LM head requires a BF16 lm_head.weight source"
-            )
-        if chunk_rows <= 0:
-            raise ValueError("chunk_rows must be positive")
-        started = time.perf_counter()
-        weight_ptr = self._alloc("lm_head_w8", vocab * hidden)
-        scale_ptr = self._alloc("lm_head_w8_scale", vocab * 4)
-        reader = _ShardReader()
-        try:
-            for start in range(0, vocab, chunk_rows):
-                end = min(vocab, start + chunk_rows)
-                rows = end - start
-                raw = reader.read_chunk(info, start * hidden * 2, rows * hidden * 2)
-                bits = np.frombuffer(raw, dtype=np.uint16).reshape(rows, hidden)
-                packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
-                self.runtime.memcpy(
-                    weight_ptr + start * hidden,
-                    packed.qweight.ctypes.data,
-                    packed.qweight.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
-                self.runtime.memcpy(
-                    scale_ptr + start * 4,
-                    packed.scales.ctypes.data,
-                    packed.scales.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
-        finally:
-            reader.close()
-        self.w8_lm_head_seconds = time.perf_counter() - started
-        self._w8_lm_head = (weight_ptr, scale_ptr)
-        return self._w8_lm_head
 
     def _lm_head_chunks(self, step: int) -> Iterator[tuple[int, np.ndarray]]:
         """The output head's BF16 bits, ``step`` rows at a time."""
@@ -1916,11 +1870,13 @@ class NemochonkDeviceWeights:
         self._shutdown_quant_pool()
         self._reader.close()
         self.residency.close()
+        if self._head_sketch is not None:
+            self._head_sketch.close()
+            self._head_sketch = None
         self.allocator.free_all()
         self.ptrs.clear()
         self._w8_by_bf16_ptr.clear()
         self._lowp_by_bf16_ptr.clear()
-        self._w8_lm_head = None
         self._lowp_lm_head = None
 
 
@@ -2487,7 +2443,6 @@ class NemochonkDeviceRunner:
         # Finds greedy tokens without the full head, if that is BF16. Its bounds are statistical, so the
         # strict profile goes without. ``_screened`` are the input rows of its last pass.
         self._screened_head = bool(screened_head)
-        self._sketch: HeadSketch | None = None
         self._screen: ScreenedHead | None = None
         self._screened = (0, 0)
         self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
@@ -2521,11 +2476,11 @@ class NemochonkDeviceRunner:
             self.close()
             raise
         kv = self.kv_store.pool_pages * self.kv_page_size * self._kv_bytes_per_token()
-        screen = sum(owner.nbytes for owner in (self._sketch, self._screen) if owner is not None)
+        sketch, screen = (0, 0) if self._screen is None else (self._screen.sketch.nbytes, self._screen.nbytes)
         logging.getLogger('hipengine.residency').info(
             'NemoChonk GPU: weights including expert pool=%.2f GiB, workspace=%.2f GiB, '
             'target KV=%.2f GiB, recurrent state and page tables=%.2f MiB (%d slots)',
-            weights.allocator.total_bytes / 2**30, (workspace + screen) / 2**30, kv / 2**30,
+            (weights.allocator.total_bytes + sketch) / 2**30, (workspace + screen) / 2**30, kv / 2**30,
             (self.allocator.total_bytes - workspace - kv) / 2**20, self.state_slots,
         )
 
@@ -2599,12 +2554,9 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
-        if self._screened_head and hidden <= 4096 and not self.weights.packed_head:
-            self._sketch = HeadSketch(
-                self.weights.ptr("lm_head"), quant="bf16", features=hidden, vocabulary=spec.vocab_size,
-                runtime=self.runtime,
-            )
-            self._screen = ScreenedHead(self._sketch, min(logit_rows, SCREENED_HEAD_ROWS))
+        sketch = self.weights.head_sketch() if self._screened_head else None
+        if sketch is not None:
+            self._screen = ScreenedHead(sketch, min(logit_rows, SCREENED_HEAD_ROWS))
 
         self._alloc_bf16("moe_activation", 65536)
         self.glue.init_moe_activation(
@@ -2789,10 +2741,9 @@ class NemochonkDeviceRunner:
             for event in events:
                 self.runtime.event_destroy(event)
             self.runtime.stream_destroy(glue.stream)
-        for owner in (self._screen, self._sketch):
-            if owner is not None:
-                owner.close()
-        self._screen = self._sketch = None
+        if self._screen is not None:
+            self._screen.close()
+            self._screen = None
         self.allocator.free_all()
 
     # -- helpers -----------------------------------------------------------
@@ -3801,9 +3752,9 @@ class NemochonkDeviceRunner:
         return self._screen.result[0]
 
     def row_scores(self, logits_ptr: int, row: int) -> int:
-        """FP32 scores of one row of the last pass: its logits, or the greedy screen's upper bounds of them."""
+        """FP32 logits of one row of the last pass, or 0 if that only looked for greedy tokens."""
         if self._screen is not None and logits_ptr == self._screen.result[0]:
-            return self._screen.bounds(int(row))
+            return 0  # Only the draft head of a packed model wants them, and those have no screen.
         return int(logits_ptr) + int(row) * self.spec.vocab_size * 4
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
@@ -5096,6 +5047,10 @@ class NemochonkMTPDeviceRunner:
     MQA_FLASH_MIN_TOKENS = 16
     MQA_WMMA_MIN_TOKENS = 16
 
+    # All tokens after the best 16 weigh about as much as the 16th so many times. With it, the chance of a
+    # draft is 0.011 off on average (Nano, 1,305 drafts).
+    UNLISTED = 27.0
+
     def __init__(
         self,
         spec: NemochonkSpec,
@@ -5144,8 +5099,11 @@ class NemochonkMTPDeviceRunner:
         self.position = 0
         self._positions = [0] * self.state_slots
         self.ws: dict[str, int] = {}
-        self.draft_w8_head: tuple[int, int, int] | None = None
         self.draft_lowp_head: tuple[int, int, int] | None = None
+        # Lists the 16 likeliest tokens of each draft, and the host's copy of the last list.
+        self.draft_screen: ScreenedHead | None = None
+        self._shortlist: tuple[np.ndarray, np.ndarray] | None = None
+        self._shortlist_rows = 0
         self._draft_priors: int = 0
         self._draft_prior_slots: set[int] = set()
         self._draft_band_prefix: int = 0
@@ -5178,26 +5136,27 @@ class NemochonkMTPDeviceRunner:
         self.ws[name] = ptr
         return ptr
 
-    def enable_w8_lm_head(
-        self, weight_ptr: int, scale_ptr: int, *, threads: int = 256
-    ) -> None:
-        """Use the fused W8A16 LM-head argmax for draft candidates only."""
+    def enable_screened_lm_head(self, sketch: HeadSketch) -> None:
+        """Draft the token that the full head holds likeliest."""
 
-        if threads not in {128, 256, 512}:
-            raise ValueError("W8A16 draft head threads must be 128, 256, or 512")
-        if int(weight_ptr) <= 0 or int(scale_ptr) <= 0:
-            raise ValueError("W8A16 draft head pointers must be non-zero")
-        blocks = lm_head_argmax_stage1_blocks(
-            self.spec.vocab_size, threads=threads
-        )
-        scratch_rows = max(1, int(self.state_slots))
-        self.ws["draft_block_values"] = self.allocator.alloc(
-            blocks * scratch_rows * 4
-        )
-        self.ws["draft_block_indices"] = self.allocator.alloc(
-            blocks * scratch_rows * 4
-        )
-        self.draft_w8_head = (int(weight_ptr), int(scale_ptr), int(threads))
+        self.draft_screen = ScreenedHead(sketch, 8)
+        self._alloc_i32("shortlist", 8 * 2 * 16)  # Tokens of all rows, then their logits.
+
+    def _draft_shortlist(self, hidden_ptr: int, rows: int) -> int:
+        ids = self.ws["shortlist"]
+        self.draft_screen.shortlist(hidden_ptr, rows, ids, ids + rows * 64)
+        self._shortlist = None
+        self._shortlist_rows = rows
+        return ids
+
+    def _read_shortlist(self) -> tuple[np.ndarray, np.ndarray]:
+        """Tokens and logits of the last list, the best first."""
+
+        if self._shortlist is None:
+            words = np.empty((2, self._shortlist_rows, 16), dtype=np.int32)
+            self._memcpy_d2h(words, self.ws["shortlist"])
+            self._shortlist = words[0], words[1].view(np.float32)
+        return self._shortlist
 
     def enable_lowp_lm_head(
         self, bits: int, weight_ptr: int, scale_ptr: int
@@ -5403,6 +5362,9 @@ class NemochonkMTPDeviceRunner:
         self.set_position(position, slot=slot)
 
     def close(self) -> None:
+        if self.draft_screen is not None:
+            self.draft_screen.close()
+            self.draft_screen = None
         self.allocator.free_all()
 
     def _memcpy_h2d(self, dst: int, array: np.ndarray) -> None:
@@ -5897,6 +5859,10 @@ class NemochonkMTPDeviceRunner:
     def draft_probabilities(self, rows: int) -> list[float] | None:
         """How likely the head holds its last ``rows`` drafts to be, or None from a head that does not say."""
 
+        if self.draft_screen is not None:
+            logits = self._read_shortlist()[1][:rows].astype(np.float64)
+            shares = np.exp(logits - logits[:, :1])
+            return (1.0 / (shares.sum(axis=1) + self.UNLISTED * shares[:, -1])).tolist()
         if not self._probs_ready:
             return None
         host = np.empty(int(rows), dtype=np.float32)
@@ -5910,6 +5876,8 @@ class NemochonkMTPDeviceRunner:
             raise ValueError("argmax_logits supports at most eight rows")
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
+        if logits_ptr == self.ws.get("shortlist"):
+            return self._read_shortlist()[0][:rows, 0].tolist()
         if logits_ptr == self.ws["argmax_ids"]:
             host = self._argmax_host[:rows]
             self.runtime.memcpy(
@@ -6458,25 +6426,10 @@ class NemochonkMTPDeviceRunner:
                     hidden * 2,
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                 )
+            if self.draft_screen is not None and not force_logits:
+                return self._draft_shortlist(self.ws["target_hidden"], len(parsed)), hidden_ptr
             if self.draft_lowp_head is not None and not force_logits:
                 self._draft_lowp_argmax(self.ws["target_hidden"], [item[0] for item in parsed])
-                return self.ws["argmax_ids"], hidden_ptr
-            if self.draft_w8_head is not None and not force_logits:
-                weight_ptr, scale_ptr, threads = self.draft_w8_head
-                w8a16_lm_head_argmax_rows_bf16(
-                    self.ws["target_hidden"],
-                    weight_ptr,
-                    scale_ptr,
-                    self.ws["draft_block_values"],
-                    self.ws["draft_block_indices"],
-                    self.ws["argmax_ids"],
-                    None,
-                    len(parsed),
-                    hidden,
-                    spec.vocab_size,
-                    threads=threads,
-                    runtime=self.runtime,
-                )
                 return self.ws["argmax_ids"], hidden_ptr
             lm_head = w.ptr("lm_head")
             self._gemm_f32(
@@ -6848,28 +6801,14 @@ class NemochonkMTPDeviceRunner:
         if device_outputs:
             if not compute_logits:
                 return 0, hidden_ptr
+            if self.draft_screen is not None and not force_logits:
+                last = self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2
+                return self._draft_shortlist(last, 1), hidden_ptr
             if self.draft_lowp_head is not None and not force_logits:
                 self._draft_lowp_argmax(
                     self.ws["final_hidden"]
                     + (tokens - 1) * spec.hidden_size * 2,
                     (slot,),
-                )
-                return self.ws["argmax_ids"], hidden_ptr
-            if self.draft_w8_head is not None and not force_logits:
-                weight_ptr, scale_ptr, threads = self.draft_w8_head
-                w8a16_lm_head_argmax_rows_bf16(
-                    self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
-                    weight_ptr,
-                    scale_ptr,
-                    self.ws["draft_block_values"],
-                    self.ws["draft_block_indices"],
-                    self.ws["argmax_ids"],
-                    None,
-                    1,
-                    spec.hidden_size,
-                    spec.vocab_size,
-                    threads=threads,
-                    runtime=self.runtime,
                 )
                 return self.ws["argmax_ids"], hidden_ptr
             lm_head = w.ptr("lm_head")

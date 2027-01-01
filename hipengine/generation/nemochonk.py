@@ -782,17 +782,12 @@ class NemochonkGenerator:
             )
         )
         try:
-            # Only proposals read this head; the target checks them with its own.
-            packed_draft_supported = (
-                self.spec.vocab_size % 32 == 0
-                and self.spec.hidden_size % 128 == 0
-            )
-            if packed_draft_supported:
-                bits, codes, scales = self._weights.ensure_lowp_lm_head(4)
-                mtp_runner.enable_lowp_lm_head(bits, codes, scales)
-            else:
-                w8_weight, w8_scale = self._weights.ensure_w8_lm_head()
-                mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
+            # Without one of these, drafts read the full head.
+            sketch = weights.head_sketch()
+            if sketch is not None:
+                mtp_runner.enable_screened_lm_head(sketch)
+            elif self.spec.vocab_size % 32 == 0 and self.spec.hidden_size % 128 == 0:
+                mtp_runner.enable_lowp_lm_head(*weights.ensure_lowp_lm_head(4))
         except Exception:
             mtp_runner.close()
             raise
