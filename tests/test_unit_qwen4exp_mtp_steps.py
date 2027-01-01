@@ -374,7 +374,7 @@ def test_single_request_profile_owns_neural_depth_without_limiting_copies(discre
     if discrete:
         assert depth == scheduled and policy is None
     else:
-        assert (depth, policy.draft_on, policy.check) == (5, 0.75, 0.45)
+        assert (depth, policy.draft_on, policy.check) == (7, 0.75, 0.45)
 
 
 def test_an_explicit_depth_is_not_left_to_the_drafter():
@@ -386,7 +386,7 @@ def test_an_explicit_depth_is_not_left_to_the_drafter():
     assert provider.max_drafts == provider.candidate_budget
 
 
-@pytest.mark.parametrize("sent, asked", [(2, (2, False)), ((2, 2), (2, False)), ((2, 7), (5, True)), (None, (5, True))])
+@pytest.mark.parametrize("sent, asked", [(2, (2, False)), ((2, 2), (2, False)), ((2, 7), (7, True)), (None, (7, True))])
 def test_a_depth_that_the_scheduler_chooses_is_kept(sent, asked):
     draft = _DraftRunner()
     draft.gives_probabilities = True

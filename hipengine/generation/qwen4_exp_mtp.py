@@ -63,8 +63,9 @@ _K0_STEP_REASON = "scheduler_k0"
 
 # How deep a request drafts at the default depth. Of the chains that the head gives 0.45, a third are right, and of
 # those it gives 0.75, 60% (708 chains of 24 prompts in code, English and Japanese, 2027-01-01). With these limits
-# they yield the most tokens per second where a draft takes 1 to 1.5 ms and a row 3. The optimum is flat.
-CHAIN_POLICY = ChainPolicy(draft_on=0.75, check=0.45)
+# they yield the most tokens per second where a draft takes 1 to 1.5 ms and a row 3. The optimum is flat. Chains that
+# are this sure at five drafts are often right to the end: with up to seven one request is 4.5% faster in code.
+CHAIN_POLICY = ChainPolicy(max_drafts=COPIED_DRAFTS, draft_on=0.75, check=0.45)
 
 
 @dataclass(frozen=True)
