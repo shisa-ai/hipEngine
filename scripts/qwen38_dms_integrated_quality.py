@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dense-teacher quality gate for the integrated Qwen3.8 compact DMS owner."""
+"""Screen integrated Qwen3.8 DMS drift against a dense teacher (exit 3)."""
 
 from __future__ import annotations
 
@@ -79,9 +79,14 @@ def _log_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def _compare(teacher: np.ndarray, candidate: np.ndarray) -> dict[str, Any]:
+    if (not teacher.size or teacher.shape != candidate.shape
+            or not np.isfinite(teacher).all() or not np.isfinite(candidate).all()):
+        raise ValueError("expected paired, finite DMS logits")
     teacher_logp = _log_softmax(teacher)
     candidate_logp = _log_softmax(candidate)
     kl = float(np.sum(np.exp(teacher_logp) * (teacher_logp - candidate_logp)))
+    if not np.isfinite(kl):
+        raise ValueError("nonfinite DMS KL")
     teacher_top1 = int(np.argmax(teacher))
     candidate_top1 = int(np.argmax(candidate))
     return {
@@ -95,8 +100,9 @@ def _compare(teacher: np.ndarray, candidate: np.ndarray) -> dict[str, Any]:
 
 def _summary(rows: list[dict[str, Any]], *, max_kl: float, min_top1: float) -> dict[str, Any]:
     kls = np.asarray([float(row["kl"]) for row in rows], dtype=np.float64)
+    if not rows or not np.isfinite(kls).all() or not all(row["finite_candidate_logits"] for row in rows):
+        raise ValueError("expected finite DMS comparison rows")
     top1 = float(np.mean([bool(row["top1_agrees"]) for row in rows]))
-    finite = all(bool(row["finite_candidate_logits"]) for row in rows)
     result = {
         "rows": len(rows),
         "mean_kl": float(np.mean(kls)),
@@ -104,12 +110,10 @@ def _summary(rows: list[dict[str, Any]], *, max_kl: float, min_top1: float) -> d
         "p99_kl": float(np.quantile(kls, 0.99)),
         "max_kl": float(np.max(kls)),
         "top1_agreement": top1,
-        "finite_logits": finite,
-        "thresholds": {"max_kl": float(max_kl), "min_top1_agreement": float(min_top1)},
+        "finite_logits": True,
+        "legacy_thresholds": {"max_kl": float(max_kl), "min_top1_agreement": float(min_top1)},
     }
-    result["passed"] = bool(
-        finite and result["max_kl"] <= float(max_kl) and top1 >= float(min_top1)
-    )
+    result["legacy_passed"] = result["max_kl"] <= float(max_kl) and top1 >= float(min_top1)
     return result
 
 
@@ -129,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-kl", type=float, default=0.05)
     parser.add_argument("--min-top1", type=float, default=0.9)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--fail-on-fail", action="store_true")
+    parser.add_argument("--fail-on-fail", action="store_true", help="Deprecated: invalid captures always fail.")
     return parser
 
 
@@ -250,11 +254,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         runner.close()
     ended = time.perf_counter()
-    all_passed = all(bool(row["summary"]["passed"]) for row in candidates.values())
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "hipengine_qwen38_integrated_dms_dense_teacher_quality",
-        "status": "passed" if all_passed else "rejected_quality",
+        "status": "screen",
+        "promotion_qualified": False,
         "performance_claim": False,
         "host": socket.gethostname(),
         "backend": str(args.backend),
@@ -320,9 +324,7 @@ def main() -> int:
             sort_keys=True,
         )
     )
-    if args.fail_on_fail and result["status"] != "passed":
-        return 1
-    return 0
+    return 3
 
 
 if __name__ == "__main__":

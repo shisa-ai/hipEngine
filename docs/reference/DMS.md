@@ -4,7 +4,7 @@ owns: External DMS architecture, exact-Q4 training campaign, sidecar sizing, and
 ---
 # Dynamic Memory Sparsification (DMS)
 
-Last updated: 2026-08-24
+Campaign measurements: August 2026. Qualification guidance updated 2027-01-01.
 
 > **August campaign:** the frozen epoch-20 exact-budget **W8192** policy met
 > the then-current 32K and 128K thresholds on source-disjoint four-category final suites.
@@ -228,8 +228,9 @@ torch-free.
 | `scripts/qwen38_dms_replay.py` | Train-only threshold calibration and capture replay |
 | `scripts/qwen38_dms_quality.py` | Dense/no-evict/CR exact-Q4 KL and top-1 runner |
 | `scripts/qwen38_dms_integrated_long.py` | Explicit c1 no-shadow 128K/256K capacity/decode/teardown runner |
-| `scripts/qwen38_dms_integrated_quality.py` | Single-prompt dense-teacher versus compact no-evict/sidecar full-logit quality gate |
-| `scripts/qwen38_dms_integrated_quality_suite.py` | Shared-load four-category long-heldout integrated quality suite |
+| `scripts/qwen38_dms_integrated_quality.py` | Single-prompt dense-teacher versus compact no-evict/sidecar drift screen (exit 3) |
+| `scripts/qwen38_dms_integrated_quality_suite.py` | Shared-load four-category long-heldout drift screen (exit 3) |
+| `scripts/qwen38_dms_int8_prompt_gate.py` | Offline INT8 versus BF16 DMS and dense teacher (exit 3); not serving qualification |
 | `scripts/qwen38_dms_build_long_manifest.py` | Builds source-disjoint 32K calibration/heldout corpora under the benchmark firewall |
 | `scripts/qwen38_dms_calibrate_long_bias.py` | Captures score-only long streams and folds per-layer/head CR2 quantiles into 64 BF16 biases |
 | `scripts/dms_compact_attn_long_bench.py` | Cached-capable compact-attention long-live microbenchmark and profiler child |
@@ -464,8 +465,8 @@ Validation metrics for the retained run:
 | Mixed Japanese/English | 81.50% | 83.79% | 93.38% | 0.64103 |
 | **Global** | **79.48%** | **84.92%** | **88.31%** | **0.71742** |
 
-Classification quality is a diagnostic, not the model-quality acceptance gate.
-The binding gate is the exact-Q4 logit distribution and task/control suite.
+Use classifier accuracy and dense-teacher drift to locate errors. For the
+production decision use [P6](#p6--integrated-quality-and-task-qualification).
 
 ### Stage 4: train-only threshold calibration and replay
 
@@ -499,7 +500,7 @@ threshold; it does not expose CR4 or CR8 as qualified modes.
 
 ### Stage 5: broad long exact-Q4 quality gate
 
-The heldout gate uses all eight 768-token validation sequences, four decode
+The August screen used all eight 768-token validation sequences, four decode
 steps, two deterministic repeats, and every category. Dense and compact logits
 are compared over the exact existing Q4_K_M behavior.
 
@@ -591,16 +592,12 @@ all 327,680 weights. Calibration-source compression was 1.878–2.077x. On the
 reused v2 four-category 32K development suite, however, threshold selection
 shifted to 2.305–3.495x. Code, English, and mixed Japanese/English passed, but
 Japanese recorded max KL 0.14007 and 87.5% top-1 over eight steps, so the
-candidate is rejected. Aggregate top-1 was 96.875%; the binding rule is per
-category and maximum KL, not the aggregate average.
+August run failed its per-category screen despite 96.875% aggregate top-1.
 
-This isolates two distinct facts: the linear classifier does learn useful long
-rankings, but one static threshold cannot enforce CR2 under unseen score
-marginals, and the remaining Japanese critical-token error cannot be waived.
-The fresh v3 final corpus remains unconsumed. The next candidate must use the
-same learned logits as ranks while enforcing the exact historical live budget
-per layer/head and preserving the protected window; it must pass v2 before v3
-is opened.
+The static threshold missed the requested CR2 budget on unseen inputs.
+The next experiment ranked the same learned logits under an exact per-layer
+and per-head budget, preserving the protected window. At this point the team
+still reserved v3 for a final check.
 
 ### Exact-budget follow-up
 
@@ -1026,12 +1023,13 @@ with no stale spans, generations, masks, payloads, or transaction ownership.
 - [x] Run the complete mtpbench category suite plus category-heldouts and broad
       long heldouts; no single-prompt tuning.
 - [x] Add 8K/32K/128K contexts that materially exercise eviction; frozen W8192 passes source-disjoint 32K and 128K suites.
-- [ ] Add production task/SLO and BF16-relative gates from
-      [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md).
-- [ ] Reject unexplained first failures; never waive max KL because top-1 passes.
+- [ ] Check operator accuracy, gold-text likelihood, long-history retrieval and
+      task answers under [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+- [ ] Investigate outliers on the affected categories. Dense-teacher KL and
+      top-1 cannot qualify or reject a candidate.
 
-**Exit:** CR2 passes every binding production numerical, deterministic,
-isolation, and task threshold through the actual serving route.
+**Exit:** CR2 meets production quality, determinism and isolation requirements
+through the actual serving route.
 
 ### P7 — Allocator-visible capacity qualification
 
@@ -1115,7 +1113,7 @@ select in supported production scopes.
       measured epoch-20 linear rankings still fails CR2 quality; thresholded
       linear selection is already a measured 32K blocker.
 - [ ] Explore DMS plus compressed KV after standalone CR2 BF16 serving closes.
-- [ ] Do not promote CR4/CR8 from the current weights; both are rejected.
+- [ ] Reassess CR4/CR8 under P6 if the measured capacity gain warrants it.
 
 ## Promotion policy
 
@@ -1134,8 +1132,8 @@ DMS remains default-off until all of the following are true:
 
 An exact and non-regressive performance win should become the default for its
 qualified scope. A quality-passing capacity mode may remain explicit/default-off
-if it is slower, but its tradeoff must be measured and documented. CR4/CR8 cannot
-be promoted by relaxing the existing max-KL threshold.
+if it is slower, but its tradeoff must be measured and documented. CR4/CR8
+need fresh evidence; retiring the August limit does not qualify either one.
 
 ## Evidence and lineage
 

@@ -5,6 +5,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from scripts.qwen38_dms_build_long_manifest import (
     _mixed_tokens,
@@ -17,7 +18,7 @@ from scripts.qwen38_dms_calibrate_long_bias import (
     _target_evict_fraction,
     _write_bf16_safetensors,
 )
-from scripts.qwen38_dms_integrated_quality import _prompt
+from scripts.qwen38_dms_integrated_quality import _compare, _prompt, _summary
 from scripts.qwen38_dms_integrated_quality_suite import _parse_csv
 
 
@@ -28,6 +29,23 @@ def test_long_manifest_mixed_stream_alternates_bounded_chunks() -> None:
     mixed = _mixed_tokens(en, ja, target_tokens=12, chunk_tokens=3)
 
     assert mixed == [0, 1, 2, 100, 101, 102, 3, 4, 5, 103, 104, 105]
+
+
+def test_integrated_dms_reports_drift_but_rejects_invalid_rows() -> None:
+    ref = np.array([10., -10.])
+    for logits, within in ((ref, True), (ref[::-1], False)):
+        summary = _summary([_compare(ref, logits)], max_kl=.05, min_top1=.9)
+        assert summary["legacy_passed"] is within
+        assert "passed" not in summary
+    for invalid in (ref[:1], ref * np.nan, ref * np.inf, ref[:0]):
+        with pytest.raises(ValueError):
+            _compare(ref, invalid)
+        with pytest.raises(ValueError):
+            _compare(invalid, ref)
+    with pytest.raises(ValueError):
+        _summary([], max_kl=.05, min_top1=.9)
+    with pytest.raises(ValueError):
+        _summary([{**_compare(ref, ref), "kl": np.nan}], max_kl=.05, min_top1=.9)
 
 
 def test_integrated_quality_suite_parses_category_inputs() -> None:
