@@ -69,7 +69,8 @@ def test_padded_fragments_preserve_output_and_bounds(rows, k, n, f16in):
         np.testing.assert_array_equal(_copy_from(xd, x, runtime), x)
         np.testing.assert_array_equal(_copy_from(wd, w, runtime), w)
         actual = c[guard:-guard].reshape(rows, n)
-        reference = gguf_q8_0_gemv(x.astype(np.float32), w)
+        # The kernel multiplies FP16 operands: FP32 rows are rounded when they are read.
+        reference = gguf_q8_0_gemv(x.astype(np.float16).astype(np.float32), w)
         assert np.isfinite(actual).all()
         from tests._quantized_operator import assert_operator_error
         assert_operator_error(actual, reference, bound=1e-5)

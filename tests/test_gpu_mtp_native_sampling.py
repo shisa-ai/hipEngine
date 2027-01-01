@@ -86,7 +86,7 @@ def test_packed_request_sampling_isolated_under_reorder_and_workspace_reuse():
     adapter = Qwen35GGUFMTP2Adapter.__new__(Qwen35GGUFMTP2Adapter)
     owner = SimpleNamespace(
         runtime=runtime, runner=SimpleNamespace(vocab_size=vocab),
-        _verify_logits_buf=source, _native_sampler=lambda: workspace,
+        block_logits=lambda: source, _native_sampler=lambda: workspace,
     )
     rows = tuple(SimpleNamespace(
         request_id=i, native_sampler=True, native_sampled=True,

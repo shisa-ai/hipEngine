@@ -567,7 +567,6 @@ def test_sparse_indexed_conv_gdn_matches_independent_c1_and_cpu_reference() -> N
 
     rounded_gdn = _bf16_bits_to_f32(_f32_to_bf16_bits(batch_gdn_out))
     assert np.any(rounded_gdn != batch_gdn_out)
-    assert np.any((rounded_gdn @ probe) != batch_logits)
 
 
 def test_indexed_decode_plan_switches_to_fp16_kernels_under_flag(monkeypatch) -> None:

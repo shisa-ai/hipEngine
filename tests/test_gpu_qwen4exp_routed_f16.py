@@ -2,8 +2,8 @@
 
 The kernels read raw GGUF Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 expert tensors, decode to
 F16 once per macro tile of grouped rows, and accumulate in F32. They change
-arithmetic relative to the exact grouped owners, so the oracle is the F32 CPU
-reference on fixture inputs. Test projection error directly: these expert
+arithmetic relative to the exact grouped owners, so the oracle is the float64
+product of the same F16 operands. Test projection error directly: these expert
 outputs are not token logits.
 """
 
@@ -20,7 +20,6 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     build_qwen4_exp_routed_f16,
     qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out,
@@ -49,6 +48,7 @@ from tests._gguf_synthetic_weights import (
     make_q6_k_weight,
     make_q8_0_weight,
 )
+from tests._quantized_operator import selected_product
 
 _SENTINEL = np.uint16(0x7FC1)
 # Buckets that are empty, shorter than one 16-row tile, exactly one tile, and
@@ -93,17 +93,13 @@ def _expert_weights(make, experts: int, out_features: int, in_features: int) -> 
 
 
 def _reference(x: np.ndarray, weights: np.ndarray, qtype, bounds: np.ndarray) -> np.ndarray:
-    out = np.zeros((x.shape[0], weights.shape[1]), dtype=np.float32)
-    for expert in range(weights.shape[0]):
-        start, stop = int(bounds[expert]), int(bounds[expert + 1])
-        if stop > start:
-            out[start:stop] = gguf_quant_gemv(x[start:stop], weights[expert], qtype)
-    return out
+    """Float64 products of the FP16 operands that the kernels multiply."""
+    experts = np.repeat(np.arange(len(weights)), np.diff(bounds))
+    return selected_product(x, weights, experts, qtype, f16=True)
 
 
 def _silu(x: np.ndarray) -> np.ndarray:
-    x64 = x.astype(np.float64)
-    return (x64 / (1.0 + np.exp(-x64))).astype(np.float32)
+    return x / (1 + np.exp(np.minimum(-x, 700)))
 
 
 class _Device:
@@ -172,16 +168,21 @@ def _tile_map(
     return bounds_dev, tiles_dev, count_dev, capacity, tiles_host, count_host
 
 
-def _assert_close(actual: np.ndarray, reference: np.ndarray) -> None:
+def _assert_close(actual: np.ndarray, reference: np.ndarray, *, gate: np.ndarray | None = None) -> None:
     assert np.isfinite(actual).all()
     error = np.linalg.norm(actual - reference) / np.linalg.norm(reference)
     # BF16 output rounding alone is about 2e-3 relative; F16 weight decode
     # adds less. A mis-tiled or mis-decoded block is O(1).
     assert error <= 6e-3
     # Check each row as well: a large expert must not hide a misrouted small one.
-    from hipengine.benchmark.noise_probe import relative_l2
-
-    assert np.max(relative_l2(reference, actual)) <= 6e-3
+    size = np.abs(reference)
+    if gate is not None:
+        # SiLU multiplies the relative rounding error of its input g by up to 1 + |g| * sigmoid(-g). Where g is far
+        # below zero the output nearly vanishes and that factor, not the output, sets what rounding may do.
+        size *= 1 + np.abs(gate) / (1 + np.exp(np.minimum(gate, 700)))
+    error = np.linalg.norm(actual.astype(np.float64) - reference, axis=-1)
+    # Below 1e-30 the sigmoid itself has left the range of FP32.
+    assert np.all(error <= 6e-3 * np.linalg.norm(size, axis=-1) + 1e-30)
 
 
 @pytest.mark.parametrize('lanes', [1, 8, 16, 24, 31, 32])
@@ -270,11 +271,11 @@ def test_q5_verify_gate_rounds_projections_before_silu(device, rows):
         return _from_bf16(_to_bf16(ref)).astype(np.float64)
 
     g = projected(gate)
-    reference = g / (1 + np.exp(-g)) * projected(up)
+    reference = _silu(g) * projected(up)
     actual = _from_bf16(device.download(out, host))
     error = np.linalg.norm(actual - reference) / np.linalg.norm(reference)
     assert error <= 2e-3, (rows, error, np.max(abs(actual - reference)))
-    _assert_close(actual, reference)
+    _assert_close(actual, reference, gate=g)
 
 
 @pytest.mark.parametrize("tile_rows", [16, 48, 64, 128])
@@ -317,9 +318,8 @@ def test_gate_up_silu_matches_cpu_reference(
     x_bits, x = _inputs(rows, in_features, seed=out_features + tile_rows)
     gate = _expert_weights(make, experts, out_features, in_features)
     up = np.ascontiguousarray(gate[::-1])
-    reference = _silu(_reference(x, gate, qtype, bounds)) * _reference(
-        x, up, qtype, bounds
-    )
+    projected = _reference(x, gate, qtype, bounds)
+    reference = _silu(projected) * _reference(x, up, qtype, bounds)
 
     bounds_dev, tiles_dev, count_dev, capacity, _, _ = _tile_map(
         device, bounds, tile_rows
@@ -335,7 +335,7 @@ def test_gate_up_silu_matches_cpu_reference(
     )
     out = device.download(out_dev, out_host)
     assert (out[rows:] == _SENTINEL).all()
-    _assert_close(_from_bf16(out[:rows]), reference)
+    _assert_close(_from_bf16(out[:rows]), reference, gate=projected)
 
 
 @pytest.mark.parametrize(
