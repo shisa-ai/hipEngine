@@ -55,7 +55,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -644,13 +644,51 @@ def isolated_arm(worker: Callable[..., Any], *args: Any) -> Any:
         raise GateError(f'{worker.__name__} exited without a complete capture') from exc
 
 
+@contextmanager
+def iq_pin_probe(scope, identity, *, candidate):
+    """In an isolated worker only, test removal of a legacy dense-IQ slot override."""
+    if not scope:
+        yield
+        return
+    from collections import Counter
+    from unittest.mock import patch
+    from hipengine.runtime import gguf_linear as gl
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession as Session
+
+    decode = scope == 'decode'
+    method = '_iq_dense_decode_strict_slots' if decode else '_iq_dense_mmq_strict_slots'
+    quant = 'gguf_iq3_s' if decode else 'gguf_q3_k'
+    slots = getattr(Session, method)
+    record = gl._record_gguf_linear_dispatch
+    pins, owners = set(), Counter()
+
+    def select(session):
+        current = slots(session)
+        pins.update(current)
+        return () if candidate else current
+
+    def observe(**kw):
+        if kw['quant'] == quant and (kw['rows'] == 1 if decode else kw['rows'] >= 8):
+            owners[kw['variant']] += 1
+        return record(**kw)
+
+    with patch.object(Session, method, select), patch.object(gl, '_record_gguf_linear_dispatch', observe):
+        yield
+    expected = ('local32_gemv_bf16_bf16_out' if decode else
+                'dense_wmma_w4a16_prefill_coop_bf16_bf16_out')
+    if not pins or not owners or (candidate and expected not in owners):
+        raise GateError(f'no {scope} pin or {quant} launch witness: {dict(owners)}')
+    identity['iq_pin_probe'] = dict(scope=scope, unpin=candidate, pins=sorted(pins), owners=dict(owners))
+
+
 def _reference_arm(args, gold, retrieval):
     generator, reference_identity = build_arm(
         args.model, backend=args.backend, quant=args.quant, profile=args.reference,
         max_sequence_length=args.max_sequence_length)
     try:
         items, spans = encode_items(generator, gold, retrieval)
-        reference = run_arm(generator, items, label=args.reference)
+        with iq_pin_probe(args.probe_iq_unpin, reference_identity, candidate=False):
+            reference = run_arm(generator, items, label=args.reference)
         return reference_identity, items, spans, reference
     finally:
         _close(generator)
@@ -661,10 +699,11 @@ def _candidate_arm(args, items):
         args.model, backend=args.backend, quant=args.quant, profile=args.candidate,
         max_sequence_length=args.max_sequence_length, kv_storage=args.candidate_kv_storage)
     try:
-        candidate_repeats = [
-            run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
-            for index in range(args.repeats)
-        ]
+        with iq_pin_probe(args.probe_iq_unpin, candidate_identity, candidate=True):
+            candidate_repeats = [
+                run_arm(generator, repeated_items(items) if index else items, label=f"{args.candidate} #{index + 1}")
+                for index in range(args.repeats)
+            ]
         return candidate_identity, candidate_repeats
     finally:
         _close(generator)
@@ -676,8 +715,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     started = time.time()
     reference_identity, items, spans, reference = isolated_arm(_reference_arm, args, gold, retrieval)
     candidate_identity, candidate_repeats = isolated_arm(_candidate_arm, args, items)
+    if args.probe_iq_unpin:
+        before, after = (arm['iq_pin_probe'] for arm in (reference_identity, candidate_identity))
+        if before['pins'] != after['pins'] or before['owners'].keys() == after['owners'].keys():
+            raise GateError('unpin needs matching original slots and distinct observed owners')
     verdict = evaluate(items, retrieval_spans=spans, candidate_repeats=candidate_repeats,
-                       reference=reference, limited=args.limit is not None)
+                       reference=reference, limited=args.limit is not None or bool(args.probe_iq_unpin))
     return {
         "kind": KIND,
         "schema_version": SCHEMA_VERSION,
@@ -693,8 +736,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "reference": reference_identity,
         "candidate": candidate_identity,
-        "identical_plans": reference_identity["manifest_sha256"]
-        == candidate_identity["manifest_sha256"],
+        'candidate_iq_override': args.probe_iq_unpin,
+        'identical_plans': not args.probe_iq_unpin and (
+            reference_identity['manifest_sha256'] == candidate_identity['manifest_sha256']),
         "elapsed_seconds": round(time.time() - started, 1),
         # A --limit run is a smoke test of the harness, never a gate result.
         "limit": args.limit,
@@ -711,6 +755,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="profile under test (default: production)")
     parser.add_argument("--reference", default="strict",
                         help="reference profile (default: strict)")
+    parser.add_argument('--probe-iq-unpin', choices=('decode', 'prefill'),
+                        help='diagnostic only: remove legacy dense-IQ slots in the candidate worker; never qualifies')
     parser.add_argument("--candidate-kv-storage", default=None,
                         help="K/V storage of the candidate, for a model that offers more than one")
     parser.add_argument("--gold", type=Path, nargs="+", default=DEFAULT_GOLD,
@@ -725,6 +771,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="first N items of each corpus (smoke runs; not a gate result)")
     parser.add_argument("--output", type=Path, default=None, help="write the JSON report here")
     args = parser.parse_args(argv)
+    if args.probe_iq_unpin and (args.candidate != 'production' or args.candidate_kv_storage
+                               or args.reference not in ('strict', 'production')):
+        parser.error('--probe-iq-unpin compares a production base with strict or production at unchanged KV')
     if args.limit is not None and args.limit < 1:
         parser.error('--limit must be at least 1')
     if args.repeats < 1:
@@ -770,6 +819,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  retrieval correct: reference {report['retrieval']['reference_correct']}, "
           f"candidate {report['retrieval']['candidate_correct']}; "
           f"top-1 agreement {report['diagnostics']['top1_agreement']:.4f} (diagnostic)")
+    if args.probe_iq_unpin:
+        print(f'  candidate {args.probe_iq_unpin} slots overridden; not a production result')
     if report["identical_plans"]:
         print("  note: candidate and reference resolved to the same plan")
     if args.limit is not None:

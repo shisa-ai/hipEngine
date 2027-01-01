@@ -416,6 +416,35 @@ def test_qwen35_gate_prefills_through_the_serving_call() -> None:
     assert result.argmax == [1, 2]
 
 
+@pytest.mark.parametrize('scope,rows,quant,owner', [
+    ('decode', 1, 'gguf_iq3_s', 'local32_gemv_bf16_bf16_out'),
+    ('prefill', 32, 'gguf_q3_k', 'dense_wmma_w4a16_prefill_coop_bf16_bf16_out'),
+])
+def test_iq_pin_experiment_changes_only_the_candidate_and_requires_a_witness(monkeypatch, scope, rows, quant, owner):
+    from hipengine.runtime import gguf_linear as gl
+    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession as Session
+
+    method = '_iq_dense_decode_strict_slots' if scope == 'decode' else '_iq_dense_mmq_strict_slots'
+    monkeypatch.setattr(Session, method, lambda self: ('slot',))
+    session = object.__new__(Session)
+    monkeypatch.setattr(gl, '_record_gguf_linear_dispatch', lambda **kw: None)
+    for candidate in (False, True):
+        identity = {}
+        with gate.iq_pin_probe(scope, identity, candidate=candidate):
+            assert getattr(session, method)() == (() if candidate else ('slot',))
+            gl._record_gguf_linear_dispatch(quant=quant, rows=rows, variant=owner if candidate else 'gemv_bf16_bf16_out')
+        assert getattr(session, method)() == ('slot',)
+        assert identity['iq_pin_probe']['unpin'] == candidate
+    with pytest.raises(gate.GateError, match='witness'):
+        with gate.iq_pin_probe(scope, {}, candidate=True):
+            getattr(session, method)()
+    assert getattr(session, method)() == ('slot',)
+    with pytest.raises(gate.GateError, match='witness'):
+        with gate.iq_pin_probe(scope, {}, candidate=True):
+            getattr(session, method)()
+            gl._record_gguf_linear_dispatch(quant=quant, rows=rows, variant='unrelated')
+
+
 def test_a_generator_without_a_forcing_runner_is_refused_by_name() -> None:
     with pytest.raises(gate.GateError, match="reset, prefill, step"):
         gate.forcing_runner(SimpleNamespace(runner=None))

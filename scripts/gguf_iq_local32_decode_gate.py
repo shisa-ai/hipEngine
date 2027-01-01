@@ -6,9 +6,8 @@ every position shares an identical context, and evaluates per-position
 logit-KL / top-1 with the campaign's evaluate_logits. Modeled on
 scripts/gguf_fused_moe_ffn_teacher_forced_kl.py.
 
-The campaign's production-referenced gate scores candidate production against
-the incumbent production default under the calibrated section-6.1 envelope;
-this probe measures exactly that arm pair at the actual owner change.
+This historical arm pair measures drift. It does not qualify model quality or
+remove slot pins. Use quality_gate.py --probe-iq-unpin decode for the latter.
 """
 from __future__ import annotations
 
@@ -68,15 +67,16 @@ def main() -> None:
         q: dict(entry) for q, entry in be.GGUF_IQ_DENSE_DECODE_POLICY.items()}
     base_policy = {q: dict(entry) for q, entry in candidate_policy.items()
                   if q not in ap_gated}
-    be.GGUF_IQ_DENSE_DECODE_POLICY = base_policy
     if os.environ.get("HIPENGINE_LOCAL32_GATE_NATURAL") == "1":
+        from unittest.mock import patch
         # Self-generated text (the Q3_K gate lesson, 2026-09-10): uniform
         # random token ids measure a prompt-sensitivity floor at ~1e-3 that
         # masks route differences; the model's own greedy output is the
         # realistic token distribution the campaign's real prompts
         # approximate.
         from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession as _S
-        with _S(
+        gl.clear_gguf_linear_dispatch_cache()
+        with patch.object(be, 'GGUF_IQ_DENSE_DECODE_POLICY', base_policy), _S(
             args.model, compiler_version=compiler_version,
             require_cached_build=args.require_cached_build,
             max_sequence_length=args.prompt_tokens + args.decode_tokens + 64,
@@ -110,7 +110,7 @@ def main() -> None:
         from hipengine.kernels.registry import KernelKey
         load_backend_kernel_package(backend)
         with iq_mmq.iq_dense_mmq_session(True):
-            saved = dict(be.GGUF_IQ_DENSE_DECODE_POLICY)
+            saved = be.GGUF_IQ_DENSE_DECODE_POLICY
             try:
                 for gated in ap_gated:
                     base = GGUFLinearDispatch(
@@ -130,6 +130,7 @@ def main() -> None:
             finally:
                 be.GGUF_IQ_DENSE_DECODE_POLICY = saved
 
+    original_policy = be.GGUF_IQ_DENSE_DECODE_POLICY
     _assert_owners_differ()
 
     def run(local32: bool, forced_tokens=None):
@@ -184,7 +185,7 @@ def main() -> None:
             cand_logits, _, candidate_owners = run(
                 local32=True, forced_tokens=ref_tokens[:-1])
     finally:
-        be.GGUF_IQ_DENSE_DECODE_POLICY = base_policy
+        be.GGUF_IQ_DENSE_DECODE_POLICY = original_policy
         gl.clear_gguf_linear_dispatch_cache()
 
     # The arms must have launched different kernels. Without this the probe
@@ -203,7 +204,7 @@ def main() -> None:
     ref_dec, cand_dec = ref_logits[1:], cand_logits[1:]
     metrics = evaluate_logits(ref_dec, cand_dec)
     top1 = float(np.mean(np.argmax(ref_dec, -1) == np.argmax(cand_dec, -1)))
-    finite = bool(np.all(np.isfinite(cand_logits)))
+    finite = bool(np.isfinite(cand_logits).all() and np.isfinite(ref_logits).all())
     pre = evaluate_logits(ref_logits[:1], cand_logits[:1])
     print(f"teacher-forced decode positions: {ref_dec.shape[0]}  (prompt={len(prompt)})")
     print(f"incumbent dense-IQ owners: {sorted(incumbent_owners)}")
@@ -214,12 +215,8 @@ def main() -> None:
     print(f"DECODE per-position KL:  mean={metrics.kl_mean:.4e}  max={metrics.kl_max:.4e}")
     print(f"DECODE per-position top1 agreement: {top1:.4f}")
     print(f"candidate logits finite: {finite}")
-    # The complete section-6.1 screen: the calibrated mean (<= 1e-3), the
-    # absolute per-position ceiling (max <= 5e-2), top-1 (>= 0.99), finite
-    # candidate logits, and the prefill sanity check (the decode policy must
-    # not perturb the prefill position: its KL is identically zero by
-    # construction, so any nonzero value means the arms are contaminated).
-    prefill_clean = pre.kl_mean == 0.0
+    # Decode policy cannot affect prefill. Compare the actual prefill rows.
+    prefill_clean = bool(np.array_equal(ref_logits[0], cand_logits[0]))
     gate = (
         metrics.kl_mean <= 1e-3
         and metrics.kl_max <= 5e-2
@@ -228,7 +225,7 @@ def main() -> None:
         and prefill_clean
     )
     print(
-        "PROBE GATE (mean<=1e-3 & max<=5e-2 & top1>=0.99 & finite & "
+        "HISTORICAL SCREEN (mean<=1e-3 & max<=5e-2 & top1>=0.99 & finite & "
         f"prefill-clean): {'PASS' if gate else 'FAIL'}"
     )
     if args.json is not None:
@@ -243,8 +240,11 @@ def main() -> None:
             "kl_mean": metrics.kl_mean, "kl_max": metrics.kl_max,
             "top1_agreement": top1, "candidate_finite": finite,
             "prefill_kl_sanity": pre.kl_mean, "prefill_clean": prefill_clean,
-            "probe_gate_pass": gate,
+            'legacy_probe_gate_pass': gate, 'promotion_qualified': False,
+            'capture_valid': finite and prefill_clean,
         }, indent=2) + "\n")
+    if not finite or not prefill_clean:
+        raise SystemExit('invalid capture: non-finite logits or decode policy affected prefill')
 
 
 if __name__ == "__main__":

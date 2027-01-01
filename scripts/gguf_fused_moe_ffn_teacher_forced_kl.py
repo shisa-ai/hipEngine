@@ -1,4 +1,4 @@
-"""B2 E2E correctness certification: teacher-forced per-position logit-KL for the
+"""B2 drift diagnostic: teacher-forced per-position logit-KL for the
 fused MoE FFN megakernel vs the unfused chain on the real GGUF model.
 
 Eager decode makes the fused/unfused greedy paths diverge (benign argmax ties),
@@ -74,7 +74,11 @@ def main() -> None:
         session.reset()
         cand_logits, cand_tokens = run(fused=True, forced_tokens=ref_tokens[:-1])
 
-    # Position 0 is prefill (flag-independent). Certify the decode positions.
+    # Position 0 is prefill (flag-independent). Measure drift on decode only.
+    if not np.isfinite(ref_logits).all() or not np.isfinite(cand_logits).all():
+        raise SystemExit('non-finite capture')
+    if not np.array_equal(ref_logits[0], cand_logits[0]):
+        raise SystemExit('decode-only comparison changed prefill')
     ref_dec = ref_logits[1:]
     cand_dec = cand_logits[1:]
     metrics = evaluate_logits(ref_dec, cand_dec)
@@ -88,14 +92,15 @@ def main() -> None:
     print(f"DECODE per-position top1 agreement: {top1:.4f}")
     print(f"candidate logits finite: {finite}")
     gate = metrics.kl_mean <= 0.05 and top1 >= 0.90
-    print(f"GATE (KL<=0.05 & top1>=0.90): {'PASS' if gate else 'FAIL'}")
+    print(f"Historical envelope (diagnostic only): {gate}")
     if args.json is not None:
         import json
         args.json.write_text(json.dumps({
             "decode_positions": int(ref_dec.shape[0]),
             "prompt_tokens": len(prompt),
             "kl_mean": metrics.kl_mean, "kl_max": metrics.kl_max,
-            "top1_agreement": top1, "candidate_finite": finite, "gate_pass": gate,
+            'top1_agreement': top1, 'candidate_finite': finite,
+            'legacy_gate_pass': gate, 'promotion_qualified': False,
         }, indent=2) + "\n")
 
 

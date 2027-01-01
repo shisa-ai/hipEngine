@@ -1,4 +1,4 @@
-"""Combined-stack admission gate for the shipped UD route set (gfx1100).
+"""Diagnostic comparison of the shipped UD route set (gfx1100).
 
 Compares the declared production incumbent (the session-start shipped state:
 four-quant W4A16 prefill policy on the one-wave owner, empty decode policy -
@@ -15,12 +15,9 @@ dispatcher: it engages only when both operands resolve to the admitted
 cooperative prefill owner, so the incumbent arm (one-wave variants) runs the
 two-singles path exactly like the production incumbent did.
 
-The complete section-6.1 screen binds: mean/p95/p99/max KL <=
-1e-3/5e-3/2e-2/5e-2 and top-1 >= 0.99 overall, plus finite candidate logits
-and a zero-KL prefill-only sanity arm (decode policy must not perturb
-prefill). The per-scope 97% top-1 requirement is a multi-category heldout
-property of the full gate suite; this single-prompt diagnostic binds the
-overall screen.
+Numerical thresholds reproduce a retired comparison only. Neither a single
+prompt nor the category run qualifies production. Check the selected plan
+with scripts/quality_gate.py and the task battery.
 
 ``--backend hip_gfx1151`` gates that backend's shipped decode policy against
 its own all-strict decode incumbent (empty decode table) with the shipped
@@ -76,8 +73,7 @@ def main() -> None:
     ap.add_argument(
         "--category-heldout", action="store_true",
         help="Run the 18-prompt category/heldout fixture instead of the "
-             "single natural prompt, binding the per-scope top-1 >= 0.97 "
-             "half of the section-6.1 screen.")
+             "single natural prompt, reporting per-scope top-1.")
     ap.add_argument(
         "--backend", type=str, default="hip_gfx1100",
         help="backend package whose combined stack is gated. The default "
@@ -105,17 +101,12 @@ def main() -> None:
 
     if backend == "hip_gfx1100":
         # Arm assertions: the incumbent is the frozen four-quant reference;
-        # the shipped arm must be the live default policy covering the
-        # seven-quant route set (a stale pin here would test a stack that no
-        # longer ships).
+        # Require the routes under comparison, without freezing unrelated quants.
         assert set(INCUMBENT_PREFILL) < set(SHIPPED_PREFILL), (
             "prefill arms route the same quant set; the incumbent pin is "
             "stale")
-        assert set(SHIPPED_PREFILL) == {
-            "gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
-            "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs"}, (
-            "the shipped prefill policy no longer routes the seven-quant "
-            "set; update this gate's expectation")
+        assert {'gguf_q3_k', 'gguf_iq2_s', 'gguf_iq2_xs'} <= SHIPPED_PREFILL.keys(), (
+            'the shipped prefill policy no longer includes the three additions')
         assert SHIPPED_PREFILL["gguf_iq4_xs"]["variant"].endswith(
             "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"), (
             "the shipped IQ4_XS prefill owner is not the cooperative "
@@ -197,8 +188,10 @@ def main() -> None:
     metrics = evaluate_logits(ref_logits, cand_logits)
     top1 = float(np.mean(np.argmax(ref_logits, -1) == np.argmax(cand_logits, -1)))
     finite = bool(np.all(np.isfinite(cand_logits)))
-    # Per-position KL vector for the p95/p99 percentiles of the complete
-    # section-6.1 screen.
+    if not finite or not np.isfinite(ref_logits).all():
+        raise SystemExit('invalid capture: non-finite logits')
+    if args.backend == 'hip_gfx1151' and not np.array_equal(ref_logits[0], cand_logits[0]):
+        raise SystemExit('decode-only comparison changed prefill')
     ref_lse = ref_logits - ref_logits.max(-1, keepdims=True)
     ref_p = np.exp(ref_lse)
     ref_p /= ref_p.sum(-1, keepdims=True)
@@ -222,7 +215,7 @@ def main() -> None:
         and top1 >= 0.99
         and finite
     )
-    print(f"COMBINED GATE (mean<=1e-3 & p95<=5e-3 & p99<=2e-2 & max<=5e-2 & "
+    print(f"HISTORICAL SCREEN (mean<=1e-3 & p95<=5e-3 & p99<=2e-2 & max<=5e-2 & "
           f"top1>=0.99 & finite): {'PASS' if gate else 'FAIL'}")
     if args.json is not None:
         args.json.write_text(json.dumps({
@@ -231,7 +224,7 @@ def main() -> None:
             "kl_mean": metrics.kl_mean, "kl_p95": kl_p95, "kl_p99": kl_p99,
             "kl_max": metrics.kl_max,
             "top1_agreement": top1, "candidate_finite": finite,
-            "gate_pass": gate,
+            'legacy_gate_pass': gate, 'promotion_qualified': False,
             "incumbent_prefill_variants": {
                 q: e["variant"] for q, e in INCUMBENT_PREFILL.items()},
             "shipped_prefill_variants": {
@@ -242,7 +235,7 @@ def main() -> None:
 
 
 def _run_category_heldout_gate(args, compiler_version) -> None:
-    """The 18-prompt category/heldout half of the section-6.1 screen.
+    """The historical 18-prompt category/heldout comparison.
 
     Prompts are tokenized with the model's own tokenizer
     (Qwen35GGUFTokenizer + the chat template), then extended to
@@ -251,7 +244,7 @@ def _run_category_heldout_gate(args, compiler_version) -> None:
     dual included) while the instruction content is the real fixture
     prompt. The candidate is teacher-forced on the incumbent's tokens.
 
-    Binding predicate on the position-pooled KL vector (weighted by
+    Historical predicate on the position-pooled KL vector (weighted by
     construction): mean/p95/p99/max <= 1e-3/5e-3/2e-2/5e-2, overall
     top-1 >= 0.99, per-scope top-1 >= 0.97, finite candidate logits.
     Positions above the 2e-2 p99 envelope are listed as diagnostics -
@@ -358,8 +351,10 @@ def _run_category_heldout_gate(args, compiler_version) -> None:
                     calib, _ = _arm({}, {}, ids, forced=ref_tokens[:-1])
                     session.reset()
 
-                    if not np.all(np.isfinite(cand)):
-                        candidate_finite = False
+                    if not all(np.isfinite(arm).all() for arm in (ref, cand, calib)):
+                        raise SystemExit('invalid category capture: non-finite logits')
+                    if args.backend == 'hip_gfx1151' and not np.array_equal(ref[0], cand[0]):
+                        raise SystemExit('decode-only category comparison changed prefill')
                     ref_rows.append(ref)
                     cand_rows.append(cand)
                     calib_rows.append(calib)
@@ -453,7 +448,7 @@ def _run_category_heldout_gate(args, compiler_version) -> None:
                   f"{d['position_in_prompt']} "
                   f"({'prefill' if d['is_prefill_row'] else 'decode'}): "
                   f"KL {d['kl']:.4e}")
-    print(f"CATEGORY/HELDOUT GATE (pooled mean<=1e-3 & p95<=5e-3 & p99<=2e-2 "
+    print(f"HISTORICAL SCREEN (pooled mean<=1e-3 & p95<=5e-3 & p99<=2e-2 "
           f"& max<=5e-2 & overall top1>=0.99 & per-scope top1>=0.97 & "
           f"finite): {'PASS' if gate else 'FAIL'}")
     if args.json is not None:
@@ -466,7 +461,7 @@ def _run_category_heldout_gate(args, compiler_version) -> None:
             "calibration_incumbent_vs_all_strict": calibration,
             "diagnostics_above_p99_envelope": diagnostics,
             "candidate_finite": candidate_finite,
-            "gate_pass": gate,
+            'legacy_gate_pass': gate, 'promotion_qualified': False,
         }, indent=2) + "\n")
 
 
